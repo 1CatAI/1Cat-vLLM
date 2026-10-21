@@ -260,20 +260,28 @@ def test_backend_is_registered_for_automatic_selection():
     assert Mxfp4MoeBackend.SM70_SKINNY in _get_priority_backends()
 
 
-@pytest.mark.parametrize("reduces_hidden", [True, False])
 @pytest.mark.parametrize("order", list(QpnFragmentOrder))
 @pytest.mark.parametrize("k", [128, 256, 320, 512, 640, 1024, 2048, 4096, 5120])
-def test_grouped_launch_uses_actual_alignment(k, order, reduces_hidden):
-    split = grouped_splitk(k, order, reduces_hidden)
+def test_grouped_launch_uses_actual_alignment(k, order):
+    split = grouped_splitk(k, order)
     assert (k // 16) % split == 0
 
 
 def test_m16n8k8_split_keeps_sixteen_groups_per_warp_where_it_can():
     order = QpnFragmentOrder.M16N8K8
-    assert grouped_splitk(4096, order, True) == 8
-    assert grouped_splitk(2048, order, False) == 8
-    assert grouped_splitk(640, order, False) == 4
-    assert grouped_splitk(320, order, False) == 4
+    assert grouped_splitk(4096, order) == 8
+    assert grouped_splitk(2048, order) == 8
+    assert grouped_splitk(640, order) == 4
+    assert grouped_splitk(320, order) == 4
+
+
+def test_m8n8k4_split_prefers_eight_warps():
+    order = QpnFragmentOrder.M8N8K4
+    assert grouped_splitk(4096, order) == 8
+    assert grouped_splitk(2048, order) == 8
+    assert grouped_splitk(640, order) == 8
+    # K/16 = 20: 8 does not divide, 16 neither, 10 does
+    assert grouped_splitk(320, order) == 10
 
 
 # Main's tuned split-K for the Qwen4 shape (hidden 2048, intermediate 128) on
@@ -308,7 +316,7 @@ def test_volta_qwen4_split_k_is_mains_table(monkeypatch, scale_mode):
 )
 def test_grouped_launch_rejects_unsupported_alignment(k, order):
     with pytest.raises(ValueError):
-        grouped_splitk(k, order, True)
+        grouped_splitk(k, order)
 
 
 @pytest.mark.parametrize("scale_mode", [0, 1])
@@ -518,8 +526,7 @@ def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device, order, cols, t
             out,
             False,
             tokens,
-            grouped_splitk(cols, order, True),
-            1,
+            grouped_splitk(cols, order),
             1,
             order,
         )
@@ -706,3 +713,101 @@ def test_large_mxfp4_dispatch_matches_reference(device, order):
         rtol=0,
         atol=3e-3 * reference.abs().max().item(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Dispatch by fragment order (CPU: the native operators are recorded)
+# ---------------------------------------------------------------------------
+
+_VOLTA_ONLY_MOE_OPS = (
+    "skinny_moe_qpn_w13_silu_sm70",
+    "skinny_moe_qpn_prefill_sm70",
+)
+
+
+def _record_moe_ops(monkeypatch) -> list[tuple]:
+    """Replace the grouped MoE operators by recorders of (name, splitk, order)."""
+    calls: list[tuple] = []
+
+    def grouped(*args):
+        # (..., num_tokens, splitk, scale_mode, fragment_order)
+        calls.append(("skinny_moe_qpn_sm70", args[-3], args[-1]))
+
+    monkeypatch.setattr(torch.ops._C, "skinny_moe_qpn_sm70", grouped, raising=False)
+    for name in _VOLTA_ONLY_MOE_OPS:
+        monkeypatch.setattr(
+            torch.ops._C,
+            name,
+            lambda *args, name=name: calls.append((name, None, None)),
+            raising=False,
+        )
+    return calls
+
+
+def _qwen4_shaped_experts(order, num_tokens):
+    """Hidden 2048 / intermediate 128, the shape main tuned the Volta paths for."""
+    num_experts, hidden, intermediate, top_k = 4, 2048, 128, 2
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts._scale_mode = 0
+    experts._w13_scale_mode = 0
+    experts._fragment_order = order
+    experts._scale_caches = _ScaleCaches(
+        g1=[1.0] * num_experts,
+        g2=[1.0] * num_experts,
+        g1_t=torch.ones(num_experts),
+        g2_t=torch.ones(num_experts),
+        w1_scales_u8=torch.zeros(1, dtype=torch.uint8),
+        w2_scales_u8=torch.zeros(1, dtype=torch.uint8),
+    )
+    experts.activation = lambda *args: None
+    args = dict(
+        output=torch.zeros(num_tokens, hidden, dtype=torch.float16),
+        hidden_states=torch.zeros(num_tokens, hidden, dtype=torch.float16),
+        w1=torch.zeros(num_experts, 2 * intermediate, hidden // 2, dtype=torch.uint8),
+        w2=torch.zeros(num_experts, hidden, intermediate // 2, dtype=torch.uint8),
+        topk_weights=torch.ones(num_tokens, top_k),
+        topk_ids=torch.randint(num_experts, (num_tokens, top_k), dtype=torch.int32),
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    return experts, args
+
+
+@pytest.mark.parametrize("num_tokens", [1, 6, 40, 64, 130])
+def test_m16n8k8_weights_only_reach_the_grouped_operator(monkeypatch, num_tokens):
+    # The fused w13+SiLU, the w2 four-tile split 1 and the prefill operator read
+    # the m8n8k4 fragment order; weights packed for m16n8k8 would come out wrong.
+    calls = _record_moe_ops(monkeypatch)
+    experts, args = _qwen4_shaped_experts(QpnFragmentOrder.M16N8K8, num_tokens)
+    experts.apply(**args)
+    assert [name for name, _, _ in calls] == ["skinny_moe_qpn_sm70"] * 2
+    assert all(order == QpnFragmentOrder.M16N8K8 for _, _, order in calls)
+    # Split-K 1 exists for m8n8k4 only; m16n8k8 takes 4 or 8.
+    assert all(splitk in (4, 8) for _, splitk, _ in calls)
+
+
+def test_m8n8k4_decode_keeps_the_fused_w13_and_the_four_tile_w2(monkeypatch):
+    calls = _record_moe_ops(monkeypatch)
+    experts, args = _qwen4_shaped_experts(QpnFragmentOrder.M8N8K4, 6)
+    experts.apply(**args)
+    assert calls == [
+        ("skinny_moe_qpn_w13_silu_sm70", None, None),
+        ("skinny_moe_qpn_sm70", 1, QpnFragmentOrder.M8N8K4),
+    ]
+
+
+@pytest.mark.parametrize("order", list(QpnFragmentOrder))
+def test_volta_prefill_operator_follows_the_fragment_order(monkeypatch, order):
+    monkeypatch.setattr(
+        torch.ops._C, "skinny_moe_qpn_prefill_sm70", object(), raising=False
+    )
+    experts, _ = _qwen4_shaped_experts(order, 1)
+    assert experts._volta_prefill_available() == (order == QpnFragmentOrder.M8N8K4)
