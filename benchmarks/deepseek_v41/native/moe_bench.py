@@ -12,6 +12,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, sys.argv[1])  # source tree
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+    QpnFragmentOrder,
     qpn_prepack,
     rebase_e8m0_for_fp16,
 )
@@ -97,7 +98,7 @@ layer_obj.v41_g13 = rebase_e8m0_for_fp16(s13).to(dev)
 layer_obj.v41_g2 = rebase_e8m0_for_fp16(s2).to(dev)
 for e in range(E):
     for c, s in ((w13, s13), (w2, s2)):
-        qc, qs = qpn_prepack(c[e], s[e], 32)
+        qc, qs = qpn_prepack(c[e], s[e], 32, QpnFragmentOrder.M8N8K4)
         c[e].view(-1).copy_(qc)
         s[e].view(-1).copy_(qs)
 layer_obj.v41_split13 = native._splitk(H)

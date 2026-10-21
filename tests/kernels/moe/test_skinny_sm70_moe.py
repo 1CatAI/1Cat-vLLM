@@ -12,11 +12,15 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Mxfp4SkinnySm70Experts,
     Nvfp4SkinnySm70Experts,
+    QpnFragmentOrder,
+    _fragment_tables,
     _ScaleCaches,
     grouped_splitk,
     nvfp4_skinny_scale_reason,
     qpn_prepack,
     rebase_e8m0_for_fp16,
+    skinny_w1_splitk,
+    skinny_w2_splitk,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
@@ -180,15 +184,16 @@ def test_nvfp4_gate_and_up_require_the_same_global_factor():
     assert "shared factor" in nvfp4_skinny_scale_reason(g1, torch.ones(2))
 
 
+@pytest.mark.parametrize("order", list(QpnFragmentOrder))
 @pytest.mark.parametrize("scale_group", [16, 32])
-def test_qpn_prepack_only_permutes_the_checkpoint_bytes(scale_group):
+def test_qpn_prepack_only_permutes_the_checkpoint_bytes(scale_group, order):
     generator = torch.Generator().manual_seed(2)
     codes = torch.randint(0, 256, (64, 128), generator=generator).to(torch.uint8)
     scales = torch.randint(0, 256, (64, 256 // scale_group), generator=generator).to(
         torch.uint8
     )
 
-    qc, qs = qpn_prepack(codes, scales, scale_group)
+    qc, qs = qpn_prepack(codes, scales, scale_group, order)
 
     nibbles = torch.cat([codes & 0xF, codes >> 4]).flatten()
     packed_nibbles = torch.cat([qc & 0xF, qc >> 4])
@@ -196,11 +201,56 @@ def test_qpn_prepack_only_permutes_the_checkpoint_bytes(scale_group):
     assert torch.equal(torch.sort(qs).values, torch.sort(scales.flatten()).values)
 
 
+@pytest.mark.parametrize("order", list(QpnFragmentOrder))
+def test_fragment_tables_place_every_code_and_scale_once(order):
+    code_col, code_k, scale_col = _fragment_tables(order, torch.device("cpu"))
+    positions = (code_col * 16 + code_k).flatten()
+    assert torch.equal(torch.sort(positions).values, torch.arange(512))
+    assert torch.equal(torch.sort(scale_col).values, torch.arange(32))
+
+
+def test_m16n8k8_scale_bytes_follow_their_lanes_columns():
+    # A lane reads the four scale bytes of its row group, which must belong to
+    # the columns its code words hold.
+    code_col, _, scale_col = _fragment_tables(
+        QpnFragmentOrder.M16N8K8, torch.device("cpu")
+    )
+    for lane in range(32):
+        row_group = scale_col[(lane >> 2) * 4 : (lane >> 2) * 4 + 4]
+        assert set(code_col[lane].tolist()) == set(row_group.tolist())
+
+
+@pytest.mark.parametrize("order", list(QpnFragmentOrder), ids=lambda o: o.name.lower())
+def test_vec4_w13_layout_is_packed_for_m8n8k4_only(monkeypatch, order):
+    # The vec4 w13 layout (scale mode 3) is read by the m8n8k4 fused w13+SiLU
+    # and prefill kernels only; m16n8k8 weights keep the plain fragment order.
+    for name in ("skinny_moe_qpn_w13_silu_sm70", "skinny_moe_qpn_prefill_sm70"):
+        monkeypatch.setattr(torch.ops._C, name, object(), raising=False)
+    generator = torch.Generator().manual_seed(5)
+    num_experts = 2
+    w13, s13, w2, s2, _, _ = _nvfp4_moe(generator, num_experts, 128, 64)
+    experts = _experts_with_rasters(Nvfp4SkinnySm70Experts, s13.clone(), s2.clone())
+    experts._fragment_order = order
+    layer = SimpleNamespace(
+        w13_weight=SimpleNamespace(data=w13.clone()),
+        w2_weight=SimpleNamespace(data=w2.clone()),
+    )
+    experts.process_weights_after_loading(layer)
+    plain = torch.stack(
+        [qpn_prepack(w13[e], s13[e], 16, order)[0] for e in range(num_experts)]
+    )
+    vec4 = order == QpnFragmentOrder.M8N8K4
+    assert experts._w13_scale_mode == (3 if vec4 else 0)
+    assert torch.equal(layer.w13_weight.data.view(num_experts, -1), plain) != vec4
+
+
 def test_qpn_prepack_refuses_shapes_the_kernels_do_not_tile():
     with pytest.raises(ValueError, match="N % 32"):
         qpn_prepack(
             torch.zeros(48, 64, dtype=torch.uint8),
             torch.zeros(48, 8, dtype=torch.uint8),
+            16,
+            QpnFragmentOrder.M8N8K4,
         )
 
 
@@ -210,16 +260,55 @@ def test_backend_is_registered_for_automatic_selection():
     assert Mxfp4MoeBackend.SM70_SKINNY in _get_priority_backends()
 
 
-@pytest.mark.parametrize("k", [128, 256, 320, 512, 640, 1024, 4096, 5120])
-def test_grouped_launch_uses_actual_alignment(k):
-    split = grouped_splitk(k, 16)
+@pytest.mark.parametrize("reduces_hidden", [True, False])
+@pytest.mark.parametrize("order", list(QpnFragmentOrder))
+@pytest.mark.parametrize("k", [128, 256, 320, 512, 640, 1024, 2048, 4096, 5120])
+def test_grouped_launch_uses_actual_alignment(k, order, reduces_hidden):
+    split = grouped_splitk(k, order, reduces_hidden)
     assert (k // 16) % split == 0
 
 
-@pytest.mark.parametrize("k", [0, 64, 192, 319])
-def test_grouped_launch_rejects_unsupported_alignment(k):
+def test_m16n8k8_split_keeps_sixteen_groups_per_warp_where_it_can():
+    order = QpnFragmentOrder.M16N8K8
+    assert grouped_splitk(4096, order, True) == 8
+    assert grouped_splitk(2048, order, False) == 8
+    assert grouped_splitk(640, order, False) == 4
+    assert grouped_splitk(320, order, False) == 4
+
+
+# Main's tuned split-K for the Qwen4 shape (hidden 2048, intermediate 128) on
+# Volta, per num_tokens 1..69, read off 1Cat main a040bf6a0.
+_MAIN_W1_SPLITK = {
+    0: [16] * 5 + [8] * 7 + [4] * 16 + [8] * 41,
+    1: [16] * 5 + [8] * 7 + [4] * 16 + [8] * 41,
+    2: [16] * 12 + [8] * 57,
+}
+
+
+@pytest.mark.parametrize("scale_mode", sorted(_MAIN_W1_SPLITK))
+def test_volta_qwen4_split_k_is_mains_table(monkeypatch, scale_mode):
+    # The fragment order extends the choice to other cards and shapes; it must
+    # not move main's tuned m8n8k4 values, including the tokens its table
+    # leaves to the default.
+    monkeypatch.delenv("VLLM_SM70_SKINNY_W1_SPLITK", raising=False)
+    monkeypatch.delenv("VLLM_SM70_SKINNY_W2_SPLITK", raising=False)
+    order = QpnFragmentOrder.M8N8K4
+    tokens = range(1, 70)
+    w1 = [skinny_w1_splitk(t, 2048, order, scale_mode) for t in tokens]
+    w2 = [skinny_w2_splitk(t, 128, order) for t in tokens]
+    assert w1 == _MAIN_W1_SPLITK[scale_mode]
+    assert w2 == [1] * len(tokens)
+
+
+@pytest.mark.parametrize(
+    "order,k",
+    [(order, k) for order in QpnFragmentOrder for k in (0, 319)]
+    # Volta's 8, 10 and 16 warps cannot split 4 or 12 groups; Turing's 4 can.
+    + [(QpnFragmentOrder.M8N8K4, 64), (QpnFragmentOrder.M8N8K4, 192)],
+)
+def test_grouped_launch_rejects_unsupported_alignment(k, order):
     with pytest.raises(ValueError):
-        grouped_splitk(k, 16)
+        grouped_splitk(k, order, True)
 
 
 @pytest.mark.parametrize("scale_mode", [0, 1])
@@ -263,8 +352,9 @@ def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     [
         ({}, None),
         ({"hidden_dim": 320, "intermediate_size_per_partition": 640}, None),
-        ({"hidden_dim": 192}, "hidden dimension"),
-        ({"intermediate_size_per_partition": 64}, "intermediate dimension"),
+        # Not a multiple of 64: no fragment order can tile these.
+        ({"hidden_dim": 160}, "hidden dimension"),
+        ({"intermediate_size_per_partition": 96}, "intermediate dimension"),
         ({"in_dtype": torch.bfloat16}, "FP16"),
         ({"has_bias": True}, "expert bias"),
         ({"swiglu_limit": 7.0}, None),
@@ -343,6 +433,15 @@ def device(request) -> torch.device:
     return torch.device("cuda", devices[0])
 
 
+@pytest.fixture(params=list(QpnFragmentOrder), ids=lambda o: o.name.lower())
+def order(request, device) -> QpnFragmentOrder:
+    if request.param == QpnFragmentOrder.M16N8K8 and not (
+        current_platform.has_device_capability(75, device_id=device.index)
+    ):
+        pytest.skip("the m16n8k8 MMA needs SM75 or later")
+    return request.param
+
+
 def _nvfp4_expert(generator, rows, cols):
     codes = torch.randint(0, 256, (rows, cols // 2), generator=generator)
     scales = (torch.rand(rows, cols // 16, generator=generator) * 1.5 + 0.25).to(
@@ -365,15 +464,19 @@ def test_qpn_gemm_matches_the_dequantized_weights(device, m):
     x = torch.randn(m, cols, generator=generator).to(torch.float16) * 0.1
     reference = x.float() @ _nvfp4_weight(codes, scales, global_scale).T
 
-    qc, qs = qpn_prepack(codes.to(device), scales.to(device))
+    qc, qs = qpn_prepack(
+        codes.to(device), scales.to(device), 16, QpnFragmentOrder.M8N8K4
+    )
     out = torch.ops._C.skinny_qpn_gemm_sm70(x.to(device), qc, qs, global_scale, rows)
 
     torch.testing.assert_close(out.float().cpu(), reference, rtol=2e-2, atol=2e-3)
 
 
-def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device):
+@pytest.mark.parametrize("tokens", [5, 40])
+@pytest.mark.parametrize("cols", [256, 320, 4096])
+def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device, order, cols, tokens):
     generator = torch.Generator().manual_seed(1)
-    experts, rows, cols, tokens = 2, 64, 256, 5
+    experts, rows = 2, 64
     codes = torch.randint(0, 256, (experts, rows, cols // 2), generator=generator)
     codes = codes.to(torch.uint8)
     scales = (
@@ -392,7 +495,7 @@ def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device):
     w = codes.to(device)
     s = rebased.to(device)
     for e in range(experts):
-        qc, qs = qpn_prepack(w[e], s[e], 32)
+        qc, qs = qpn_prepack(w[e], s[e], 32, order)
         w[e].view(-1).copy_(qc)
         s[e].view(-1).copy_(qs)
 
@@ -415,9 +518,10 @@ def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device):
             out,
             False,
             tokens,
-            16,
+            grouped_splitk(cols, order, True),
             1,
             1,
+            order,
         )
         torch.testing.assert_close(
             out.float().cpu(), reference[e], rtol=2e-2, atol=2e-2
@@ -451,10 +555,11 @@ def _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids):
     return out
 
 
-def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
+def _skinny_experts(device, order, w13, s13, w2, s2, g1, g2):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
     experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
     experts._scale_mode = 0
+    experts._fragment_order = order
     experts._w1_block_scales = s13
     experts._w2_block_scales = s2
     experts._scale_caches = _ScaleCaches(
@@ -470,7 +575,7 @@ def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
 
 @pytest.mark.parametrize("path", ["grouped", "dispatch"])
 @pytest.mark.parametrize("num_tokens", [1, 6, 40])
-def test_both_serving_paths_match_the_reference(device, path, num_tokens):
+def test_both_serving_paths_match_the_reference(device, order, path, num_tokens):
     generator = torch.Generator().manual_seed(4)
     num_experts, hidden_size, intermediate, top_k = 8, 256, 128, 3
     w13, s13, w2, s2, g1, g2 = _nvfp4_moe(
@@ -487,10 +592,10 @@ def test_both_serving_paths_match_the_reference(device, path, num_tokens):
     w13_d, s13_d, w2_d, s2_d = (t.to(device) for t in (w13, s13, w2, s2))
     for e in range(num_experts):
         for w, s in ((w13_d, s13_d), (w2_d, s2_d)):
-            qc, qs = qpn_prepack(w[e], s[e])
+            qc, qs = qpn_prepack(w[e], s[e], 16, order)
             w[e].view(-1).copy_(qc)
             s[e].view(-1).copy_(qs)
-    experts = _skinny_experts(device, w13_d, s13_d, w2_d, s2_d, g1, g2)
+    experts = _skinny_experts(device, order, w13_d, s13_d, w2_d, s2_d, g1, g2)
     output = torch.empty(num_tokens, hidden_size, dtype=torch.float16, device=device)
     args = dict(
         output=output,
@@ -525,7 +630,7 @@ def test_both_serving_paths_match_the_reference(device, path, num_tokens):
     )
 
 
-def test_large_mxfp4_dispatch_matches_reference(device):
+def test_large_mxfp4_dispatch_matches_reference(device, order):
     generator = torch.Generator().manual_seed(42)
     tokens, experts_count, hidden, intermediate, top_k = 513, 4, 256, 128, 2
     w13 = torch.randint(
@@ -570,10 +675,12 @@ def test_large_mxfp4_dispatch_matches_reference(device):
     w13, s13, w2, s2 = (t.to(device) for t in (w13, s13, w2, s2))
     for e in range(experts_count):
         for w, s in ((w13, s13), (w2, s2)):
-            qc, qs = qpn_prepack(w[e], s[e], 32)
+            qc, qs = qpn_prepack(w[e], s[e], 32, order)
             w[e].view(-1).copy_(qc)
             s[e].view(-1).copy_(qs)
-    experts = _skinny_experts(device, w13, s13, w2, s2, global_scales, global_scales)
+    experts = _skinny_experts(
+        device, order, w13, s13, w2, s2, global_scales, global_scales
+    )
     experts._scale_mode = 1
     output = torch.empty_like(x, device=device)
     experts.apply(
