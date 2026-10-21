@@ -641,7 +641,6 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     True,
                     m,
                     w2_splitk,
-                    1,
                     scale_mode,
                     QpnFragmentOrder.M8N8K4,
                 )
