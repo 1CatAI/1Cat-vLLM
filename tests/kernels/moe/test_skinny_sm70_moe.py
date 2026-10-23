@@ -8,7 +8,11 @@ import pytest
 import torch
 from torch import nn
 
+from vllm import _custom_ops as custom_ops
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts import (
+    skinny_sm70_moe as skinny_moe_module,
+)
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Mxfp4SkinnySm70Experts,
     Nvfp4SkinnySm70Experts,
@@ -31,6 +35,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     map_nvfp4_backend,
 )
+from vllm.model_executor.layers.fused_moe.sm70.reduction import weighted_reduce_rows
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     break_fp4_bytes,
 )
@@ -753,13 +758,26 @@ _VOLTA_ONLY_MOE_OPS = (
 
 
 def _record_moe_ops(monkeypatch) -> list[tuple]:
-    """Replace the grouped MoE operators by recorders of (name, splitk, order)."""
+    """Replace the grouped MoE operators by recorders of (name, splitk, order).
+
+    The reduction of the slot rows is a Triton kernel; on the CPU it runs as its
+    torch reference.
+    """
     calls: list[tuple] = []
 
     def grouped(*args):
         # (..., num_tokens, splitk, scale_mode, fragment_order)
         calls.append(("skinny_moe_qpn_sm70", args[-3], args[-1]))
 
+    def reduce_reference(expert_rows, topk_weights, output):
+        tokens, top_k = topk_weights.shape
+        output.copy_(
+            weighted_reduce_rows(
+                expert_rows.view(tokens, top_k, -1), topk_weights, output.dtype
+            )
+        )
+
+    monkeypatch.setattr(skinny_moe_module, "_mtp_weighted_reduce", reduce_reference)
     monkeypatch.setattr(torch.ops._C, "skinny_moe_qpn_sm70", grouped, raising=False)
     for name in _VOLTA_ONLY_MOE_OPS:
         monkeypatch.setattr(
@@ -819,6 +837,29 @@ def test_m16n8k8_weights_only_reach_the_grouped_operator(monkeypatch, num_tokens
     assert all(order == QpnFragmentOrder.M16N8K8 for _, _, order in calls)
     # Split-K 1 exists for m8n8k4 only; m16n8k8 takes 4 or 8.
     assert all(splitk in (4, 8) for _, splitk, _ in calls)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "native_tried"),
+    [(1, False), (128, False), (129, True), (512, True)],
+)
+def test_slot_row_reduction_tries_the_native_kernel_only_past_128_tokens(
+    monkeypatch, num_tokens, native_tried
+):
+    _record_moe_ops(monkeypatch)
+    native_calls: list[int] = []
+
+    def native_declines(output, y2, topk_weights):
+        native_calls.append(y2.shape[0])
+        return False
+
+    monkeypatch.setattr(
+        custom_ops, "try_native_skinny_weighted_reduce", native_declines
+    )
+    # m16n8k8 has no Volta prefill operator, so every size reaches the grouped path.
+    experts, args = _qwen4_shaped_experts(QpnFragmentOrder.M16N8K8, num_tokens)
+    experts.apply(**args)
+    assert bool(native_calls) == native_tried
 
 
 def test_m8n8k4_decode_keeps_the_fused_w13_and_the_four_tile_w2(monkeypatch):

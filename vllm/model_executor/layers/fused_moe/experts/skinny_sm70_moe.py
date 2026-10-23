@@ -28,7 +28,7 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-from vllm.model_executor.layers.fused_moe.sm70.reduction import weighted_reduce_rows
+from vllm.model_executor.layers.fused_moe.sm70.reduction import _mtp_weighted_reduce
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
@@ -45,6 +45,13 @@ _QPN_MAX_M = 16
 _SKINNY_PREFILL_ENABLE = True
 _SKINNY_PREFILL_MIN_M = 64
 _SKINNY_PREFILL_MAX_CHUNK = 8192
+# Slot-row reduction: up to this many tokens the Triton kernel serves the
+# rows; past it main's native skinny_weighted_reduce is tried first. V100,
+# CUDA graph, bytewise equal outputs: the Triton kernel is faster up to 64
+# tokens (1.6 against 2.9 us at 1 token for DeepSeek-V4's shape), about
+# even at 128 (11.2 against 11.5 us; GLM-5.3 14.9 against 14.6 us) and
+# takes 10 to 29 % longer from 512 tokens on.
+_TRITON_REDUCE_MAX_TOKENS = 128
 _SKINNY_PREFILL_WS: dict[torch.device, dict[str, torch.Tensor]] = {}
 
 
@@ -772,7 +779,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         top_k = topk_ids.size(1)
         if not 0 < top_k <= _CUDA_GRID_Y_LIMIT:
             raise ValueError("routing width exceeds the native CUDA grid-y limit")
-        bytes_per_token = top_k * (2 * (w1.size(1) + w2.size(1)) + 4 * w2.size(1))
+        bytes_per_token = top_k * 2 * (w1.size(1) + w2.size(1))
         chunk = min(_CUDA_GRID_Y_LIMIT // top_k, max(1, (128 << 20) // bytes_per_token))
         for start in range(0, num_tokens, chunk):
             end = start + chunk
@@ -1246,14 +1253,14 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             self._fragment_order,
         )
         y2_3d = y2.view(num_tokens, top_k, -1)
-        if not ops.try_native_skinny_weighted_reduce(output, y2_3d, topk_weights):
-            output.copy_(
-                weighted_reduce_rows(
-                    y2_3d,
-                    topk_weights,
-                    output.dtype,
-                )
-            )
+        # One pass over the slot rows straight into the output (the reduction
+        # moe_unpermute computes) instead of writing and re-reading two FP32
+        # copies of y2. Short chunks take the Triton kernel; longer ones first
+        # try main's native kernel, which is faster there.
+        if num_tokens <= _TRITON_REDUCE_MAX_TOKENS or not (
+            ops.try_native_skinny_weighted_reduce(output, y2_3d, topk_weights)
+        ):
+            _mtp_weighted_reduce(y2, topk_weights, output)
 
 
 class Mxfp4SkinnySm70Experts(Nvfp4SkinnySm70Experts):
