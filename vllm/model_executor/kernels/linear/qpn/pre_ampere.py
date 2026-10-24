@@ -15,6 +15,10 @@ from vllm.model_executor.kernels.linear.nvfp4.base import (
     NvFp4LinearKernel,
     NvFp4LinearLayerConfig,
 )
+from vllm.model_executor.kernels.linear.qpn.fp8_block import (
+    _QPN8_MAX_M,
+    _SM75_MMA_MAX_M,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
     FP8ScaledMMLinearKernel,
     ScaledMMLinearKernel,
@@ -162,8 +166,9 @@ class Qpn8Mxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 weights as 8-bit QPN8 codes with row-group scales.
 
     Volta and Turing have no MXFP8 GEMM; TurboMind's FP8 kernel has no 1x32
-    E8M0 layout, so both architectures use the QPN8 GEMV for decode and its
-    dequantizing cuBLAS prefill."""
+    E8M0 layout, so both architectures use the QPN8 GEMV for decode. Above 8
+    rows Turing reads the codes with its tensor-core GEMM up to 512 rows (N
+    and K divisible by 128); every other prefill dequantizes and calls cuBLAS."""
 
     @classmethod
     def is_supported(cls, compute_capability=None):
@@ -197,11 +202,16 @@ def _turing_fp8_qpn8_linear(
     decode_split_k: int,
     chains: int,
     prefetch: bool,
+    sm75_mma: bool = False,
 ) -> torch.Tensor:
     from vllm import _sm70_ops as ops
 
     out = x.new_empty((x.shape[0], n))
     if x.shape[0] == 0:
+        return out
+    # Same M bounds as the block-FP8 route (qpn/fp8_block.py).
+    if sm75_mma and _QPN8_MAX_M < x.shape[0] <= _SM75_MMA_MAX_M:
+        ops.fp8_qpn8_mma_sm75_out(out, x, codes, scales)
         return out
     # The allocation and its address are resolved inside the opaque operation.
     # Concurrent streams own separate storage; AOT artifacts retain no pointer.
@@ -234,6 +244,7 @@ def _turing_fp8_qpn8_linear_fake(
     decode_split_k: int,
     chains: int,
     prefetch: bool,
+    sm75_mma: bool = False,
 ) -> torch.Tensor:
     return x.new_empty((x.shape[0], n))
 
