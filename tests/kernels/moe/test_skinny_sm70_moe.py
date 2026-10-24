@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     map_nvfp4_backend,
 )
 from vllm.model_executor.layers.fused_moe.sm70.reduction import weighted_reduce_rows
+from vllm.model_executor.layers.fused_moe.sm70.routing import group_routing_reference
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     break_fp4_bytes,
 )
@@ -762,8 +763,8 @@ _VOLTA_ONLY_MOE_OPS = (
 def _record_moe_ops(monkeypatch) -> list[tuple]:
     """Replace the grouped MoE operators by recorders of (name, splitk, order).
 
-    The reduction of the slot rows is a Triton kernel; on the CPU it runs as its
-    torch reference.
+    The routing and the reduction of the slot rows are Triton kernels; on the CPU
+    they run as their torch references.
     """
     calls: list[tuple] = []
 
@@ -779,6 +780,7 @@ def _record_moe_ops(monkeypatch) -> list[tuple]:
             )
         )
 
+    monkeypatch.setattr(skinny_moe_module, "group_routing", group_routing_reference)
     monkeypatch.setattr(skinny_moe_module, "_mtp_weighted_reduce", reduce_reference)
     monkeypatch.setattr(torch.ops._C, "skinny_moe_qpn_sm70", grouped, raising=False)
     for name in _VOLTA_ONLY_MOE_OPS:
