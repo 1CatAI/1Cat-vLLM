@@ -146,9 +146,8 @@ __global__ void fp8_qpn8_row_group_scale_sm70_kernel(
   }
   const int k_group = static_cast<int>(index / n);
   const int col = static_cast<int>(index % n);
-  group_scales[index] =
-      __float2half(scales[static_cast<size_t>(col) * k_groups + k_group] *
-                   256.0f);
+  group_scales[index] = __float2half(
+      scales[static_cast<size_t>(col) * k_groups + k_group] * 256.0f);
 }
 
 __global__ void fp8_qpn8_channel_scale_sm70_kernel(
@@ -422,7 +421,8 @@ __global__ void fp8_qpn8_dequantize_sm70_kernel(
           : (channel_scales
                  ? group_scales[col]
                  : (row_group_scales
-                        ? group_scales[static_cast<size_t>(group >> 1) * n + col]
+                        ? group_scales[static_cast<size_t>(group >> 1) * n +
+                                       col]
                         : group_scales[(group >> 3) * tiles_n32 + tile]));
   const half2 scale2 = __halves2half2(scale, scale);
   const uint4 packed = reinterpret_cast<const uint4*>(codes)[word_index];
@@ -2952,9 +2952,9 @@ void fp8_qpn8_dequantize_sm70_out(torch::Tensor out, torch::Tensor codes,
       "N%32=K%128=0; block scales require N%128=K%128=0");
   TORCH_CHECK(codes.numel() == k * n,
               "fp8_qpn8_dequantize_sm70_out: packed code size mismatch");
-  TORCH_CHECK(channel_scales || row_group_int8 || row_group_scales ||
-                  block_scales,
-              "fp8_qpn8_dequantize_sm70_out: scale shape mismatch");
+  TORCH_CHECK(
+      channel_scales || row_group_int8 || row_group_scales || block_scales,
+      "fp8_qpn8_dequantize_sm70_out: scale shape mismatch");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(out));
   const int64_t word_count = k * n / 16;
@@ -3021,19 +3021,19 @@ void fp8_qpn8_prefill_sm70_out(torch::Tensor out, int64_t dense_weight_ptr,
 // MXFP8 row-group scales, M <= 8: the instantiations the launch configuration
 // of a dense linear can pick. M=1 gets the single-row-tile kernel.
 static void launch_fp8_qpn8_row_group_sm70(const uint8_t* codes,
-                                    const half* group_scales,
-                                    const half* input, half* output, int n,
-                                    int k, int m, int split_k,
-                                    cudaStream_t stream) {
-#define VLLM_LAUNCH_QPN8_ROW_GROUP(SPLIT)                                   \
-  do {                                                                      \
-    if (m == 1) {                                                           \
-      launch_fp8_qpn8_sm70<SPLIT, 2, true, false, true, 1, false, true>(    \
-          codes, group_scales, input, output, n, k, 1, false, stream);      \
-    } else {                                                                \
-      launch_fp8_qpn8_sm70<SPLIT, 2, true, false, false, 1, false, true>(   \
-          codes, group_scales, input, output, n, k, m, false, stream);      \
-    }                                                                       \
+                                           const half* group_scales,
+                                           const half* input, half* output,
+                                           int n, int k, int m, int split_k,
+                                           cudaStream_t stream) {
+#define VLLM_LAUNCH_QPN8_ROW_GROUP(SPLIT)                                 \
+  do {                                                                    \
+    if (m == 1) {                                                         \
+      launch_fp8_qpn8_sm70<SPLIT, 2, true, false, true, 1, false, true>(  \
+          codes, group_scales, input, output, n, k, 1, false, stream);    \
+    } else {                                                              \
+      launch_fp8_qpn8_sm70<SPLIT, 2, true, false, false, 1, false, true>( \
+          codes, group_scales, input, output, n, k, m, false, stream);    \
+    }                                                                     \
   } while (0)
   if (split_k == 8) {
     VLLM_LAUNCH_QPN8_ROW_GROUP(8);
@@ -3094,9 +3094,9 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
               "row-group scales require K%128=0");
   TORCH_CHECK(codes.numel() == n * k,
               "fp8_qpn8_gemm_sm70_out: packed code size mismatch");
-  TORCH_CHECK(channel_scales || row_group_int8 || row_group_scales ||
-                  block_scales,
-              "fp8_qpn8_gemm_sm70_out: scale shape mismatch");
+  TORCH_CHECK(
+      channel_scales || row_group_int8 || row_group_scales || block_scales,
+      "fp8_qpn8_gemm_sm70_out: scale shape mismatch");
   TORCH_CHECK(m <= 8 || channel_scales || row_group_int8,
               "fp8_qpn8_gemm_sm70_out: M=9..40 requires channel or row-group "
               "int8 scales");
