@@ -131,3 +131,26 @@ def test_qpn8_mxfp8_gemv_reads_every_32_wide_scale_when_a_warp_spans_128_k(
     assert torch.isfinite(out).all()
     error = (out.float() - reference).abs().max()
     assert error <= 2e-3 * reference.abs().max()
+
+
+@pytest.mark.parametrize(
+    "n,k,reason",
+    [
+        (4096, 8192, None),
+        (48, 128, "N % 32 == 0"),
+        # K = 160 is a valid MXFP8 width, but no split-K divides its 10 groups.
+        (64, 160, "no QPN8 launch configuration"),
+    ],
+)
+def test_qpn8_mxfp8_kernel_declines_shapes_it_cannot_pack(monkeypatch, n, k, reason):
+    """A shape QPN8 cannot pack goes to the next MXFP8 kernel at selection
+    instead of failing when the weights load."""
+    from vllm.model_executor.kernels.linear.mxfp8 import Mxfp8LinearLayerConfig
+
+    monkeypatch.setattr(pre_ampere, "_qpn8_fp8_available", lambda: (True, None))
+    ok, why = pre_ampere.Qpn8Mxfp8LinearKernel.can_implement(
+        Mxfp8LinearLayerConfig((n, k))
+    )
+    assert ok == (reason is None)
+    if reason is not None:
+        assert reason in why
