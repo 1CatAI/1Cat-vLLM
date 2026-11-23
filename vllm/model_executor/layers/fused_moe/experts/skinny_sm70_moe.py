@@ -43,9 +43,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.model_executor.layers.quantization.utils.s5_scales import (
-    S5_MAX_SPREAD,
-    S5Scales,
-    encode_s5,
+    SCALE_BITS,
+    PackedScales,
+    encode_scales,
+    scale_bits_for,
     scale_spread,
 )
 from vllm.platforms import current_platform
@@ -477,10 +478,10 @@ def skinny_w1_splitk(
 ) -> int:
     """Split-K of the w13 projection.
 
-    ``raster=False`` is a projection whose scales are not stored in the raster: five-bit
-    planes have none for the split-K 1, 2 and 4 kernels to read, and csf takes the same
-    kernels so a layer gives the same bytes whichever way its scales are stored. The
-    shape-driven choice (8, 10, 16 on Volta) replaces the tuned table.
+    ``raster=False`` is a projection whose scales are not stored in the raster: packed
+    (five- or six-bit) planes have none for the split-K 1, 2 and 4 kernels to read, and
+    csf takes the same kernels so a layer gives the same bytes whichever way its scales
+    are stored. The shape-driven choice (8, 10, 16 on Volta) replaces the tuned table.
     """
     if raster and order == QpnFragmentOrder.M8N8K4 and hidden_dim == 2048:
         # Empirically tuned on SM70 (V100) for Qwen4-35B-A3B (E=256, K=2048,
@@ -553,10 +554,12 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             tuple[CsfExpertScales | None, CsfExpertScales | None] | None
         ) = None
         self._csf_scale_entries: torch.Tensor | None = None
-        # The same scales as five-bit planes (s5_scales.py), which the kernels
-        # read in place; a projection whose rows span more than five bits carry
-        # keeps its csf planes (above) and is expanded to the raster per call.
-        self._s5: tuple[S5Scales | None, S5Scales | None] | None = None
+        # The same scales as five- or six-bit planes (s5_scales.py), which the
+        # kernels read in place; a projection whose rows span more than six bits
+        # carry keeps its csf planes (above) and is expanded to the raster per call.
+        self._packed_scales: tuple[PackedScales | None, PackedScales | None] | None = (
+            None
+        )
 
     def attach_csf_scales(self, w13: CsfExpertScales, w2: CsfExpertScales) -> None:
         """Serve compressed expert scales; call before process_weights_after_loading."""
@@ -662,10 +665,10 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 w2[e].view(-1).copy_(
                     qpn_prepack(w2[e], None, 16, self._fragment_order)[0]
                 )
-            self._s5 = self._csf_to_s5()
+            self._packed_scales = self._csf_to_packed()
             logger.info_once(
                 "Skinny MoE: expert codes re-permuted to QPN fragment order; "
-                "csf_32x2_v1 scales re-encoded as five-bit planes (%d experts)",
+                "csf_32x2_v1 scales re-encoded as bit planes (%d experts)",
                 w13.size(0),
             )
             return
@@ -719,19 +722,20 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             use_w13_vec4,
         )
 
-    def _csf_to_s5(
+    def _csf_to_packed(
         self,
-    ) -> tuple[S5Scales | None, S5Scales | None]:
-        """Re-encode the csf planes as five-bit planes where the rows fit.
+    ) -> tuple[PackedScales | None, PackedScales | None]:
+        """Re-encode the csf planes as bit planes where the rows fit.
 
         Each projection set is expanded for all experts into its shared raster
         (the expansion kernel the csf planes always went through) and measured;
-        a set whose rows span at most `S5_MAX_SPREAD` is packed and its csf
-        planes are dropped, any other keeps them.
+        a set is packed in the smallest width that carries its widest row
+        (`scale_bits_for`) and its csf planes are dropped, a set no width carries
+        keeps them.
         """
         assert self._csf_planes is not None and self._csf_scale_entries is not None
         scales = self._get_scale_caches()
-        converted: list[S5Scales | None] = []
+        converted: list[PackedScales | None] = []
         kept: list[CsfExpertScales | None] = []
         spreads: list[int] = []
         for planes, raster in zip(
@@ -749,11 +753,13 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             )
             spread = scale_spread(raster.view(experts, -1), planes.groups)
             spreads.append(spread)
-            fits = spread <= S5_MAX_SPREAD
+            bits = scale_bits_for(spread)
             converted.append(
-                encode_s5(raster.view(experts, -1), planes.groups) if fits else None
+                None
+                if bits is None
+                else encode_scales(raster.view(experts, -1), planes.groups, bits)
             )
-            kept.append(None if fits else planes)
+            kept.append(planes if bits is None else None)
         if all(plane is None for plane in kept):
             self._csf_planes = None
             self._csf_scale_entries = None
@@ -761,17 +767,19 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             self._csf_planes = (kept[0], kept[1])
         if any(plane is not None for plane in kept):
             logger.info(
-                "Skinny MoE: csf scales stay compressed where five bits do not "
-                "carry them (row spans %d / %d, limit %d)",
+                "Skinny MoE: csf scales stay compressed where %d bits do not "
+                "carry them (row spans %d / %d)",
+                SCALE_BITS[-1],
                 spreads[0],
                 spreads[1],
-                S5_MAX_SPREAD,
             )
         self._release_rasters((converted[0], converted[1]))
         return converted[0], converted[1]
 
-    def _release_rasters(self, packed: tuple[S5Scales | None, S5Scales | None]) -> None:
-        """Let go of the shared raster of every projection now served from five-bit
+    def _release_rasters(
+        self, packed: tuple[PackedScales | None, PackedScales | None]
+    ) -> None:
+        """Let go of the shared raster of every projection now served from bit
         planes (the kernels read the planes and ignore the raster argument); the
         last layer of a card to do so frees the raster."""
         caches = self._get_scale_caches()
@@ -787,9 +795,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         self._scale_caches = caches
 
     def scale_rasters_released(self) -> tuple[bool, bool]:
-        """Which projections no longer need a raster (served from five-bit planes)."""
-        s5 = self._s5 if self._s5 is not None else (None, None)
-        return s5[0] is not None, s5[1] is not None
+        """Which projections no longer need a raster (served from bit planes)."""
+        packed = self._packed_scales or (None, None)
+        return packed[0] is not None, packed[1] is not None
 
     def _scale_rasters(
         self, layer: torch.nn.Module
@@ -972,11 +980,11 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         """Whether the shared scale raster holds every expert's scales as stored.
 
         Compressed (csf) scales reach the raster only for the experts the grouped
-        operator routes to, and five-bit scales never do: the kernels that read
-        the raster directly (the Volta prefill operator, the Qwen4 fused decode)
-        must stay away from both.
+        operator routes to, and packed (five- or six-bit) scales never do: the
+        kernels that read the raster directly (the Volta prefill operator, the
+        Qwen4 fused decode) must stay away from both.
         """
-        return self._csf_planes is None and self._s5 is None
+        return self._csf_planes is None and self._packed_scales is None
 
     def _volta_prefill_available(self) -> bool:
         # The prefill operator reads the m8n8k4 fragment order only; weights
@@ -1347,15 +1355,15 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             perm, gids32, goff32 = planned
         else:
             perm, gids32, goff32 = group_routing(topk_ids)
-        s5_w13, s5_w2 = self._s5 if self._s5 is not None else (None, None)
+        packed_w13, packed_w2 = self._packed_scales or (None, None)
         if self._csf_planes is not None:
-            # Projections without five-bit planes: csf expanded to the raster here.
+            # Projections without bit planes: csf expanded to the raster here.
             assert self._csf_scale_entries is not None
-            for planes, raster, five_bit, projection in (
-                (self._csf_planes[0], scales.w1_scales_u8, s5_w13, w1),
-                (self._csf_planes[1], scales.w2_scales_u8, s5_w2, w2),
+            for planes, raster, packed, projection in (
+                (self._csf_planes[0], scales.w1_scales_u8, packed_w13, w1),
+                (self._csf_planes[1], scales.w2_scales_u8, packed_w2, w2),
             ):
-                if five_bit is None and planes is not None:
+                if packed is None and planes is not None:
                     expand_csf32_experts(
                         raster.view(projection.size(0), -1),
                         planes,
@@ -1367,12 +1375,12 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
         # Main's raster kernels (fused w13+SiLU, split-K 1, 2 and 4) round differently
-        # from the grouped operator. Five-bit planes have no raster for them; csf, whose
+        # from the grouped operator. Packed planes have no raster for them; csf, whose
         # raster holds only the routed experts, keeps away from them as well, so a layer
         # gives the same bytes whichever way its scales are stored.
         csf13, csf2 = self._csf_planes or (None, None)
-        w13_raster = s5_w13 is None and csf13 is None
-        w2_raster = s5_w2 is None and csf2 is None
+        w13_raster = packed_w13 is None and csf13 is None
+        w2_raster = packed_w2 is None and csf2 is None
         w1_splitk = skinny_w1_splitk(
             num_tokens,
             hidden_states.size(1),
@@ -1423,9 +1431,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 w1_splitk,
                 self._scale_mode,
                 self._fragment_order,
-                None if s5_w13 is None else s5_w13.base,
-                None if s5_w13 is None else s5_w13.nib,
-                None if s5_w13 is None else s5_w13.hi,
+                None if packed_w13 is None else packed_w13.base,
+                None if packed_w13 is None else packed_w13.nib,
+                None if packed_w13 is None else packed_w13.hi,
             )
             self.activation(activation, inter, y13)
         y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
@@ -1447,9 +1455,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             w2_splitk,
             self._scale_mode,
             self._fragment_order,
-            None if s5_w2 is None else s5_w2.base,
-            None if s5_w2 is None else s5_w2.nib,
-            None if s5_w2 is None else s5_w2.hi,
+            None if packed_w2 is None else packed_w2.base,
+            None if packed_w2 is None else packed_w2.nib,
+            None if packed_w2 is None else packed_w2.hi,
         )
         y2_3d = y2.view(num_tokens, top_k, -1)
         # One pass over the slot rows straight into the output (the reduction
