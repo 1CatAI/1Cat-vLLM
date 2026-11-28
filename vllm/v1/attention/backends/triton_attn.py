@@ -54,7 +54,23 @@ _logged_sm70_fp8_kv_cpp_cache_update = False
 
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
-NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+NUM_PAR_SOFTMAX_SEGMENTS = 16  # Default number of parallel tiled softmax segments
+TARGET_DECODE_GRID_3D = 64  # Minimum (num_heads_kv * num_par_softmax_segments) for 3D decode
+MAX_PAR_SOFTMAX_SEGMENTS = 128
+
+
+def _choose_num_par_softmax_segments(
+    num_heads_kv: int,
+    base_segments: int = NUM_PAR_SOFTMAX_SEGMENTS,
+    target_grid: int = TARGET_DECODE_GRID_3D,
+    max_segments: int = MAX_PAR_SOFTMAX_SEGMENTS,
+) -> int:
+    """Scale 3D decode split-K segments (power of 2) when num_heads_kv per GPU is small."""
+    if num_heads_kv <= 0 or base_segments <= 0:
+        return base_segments
+    needed = (target_grid + num_heads_kv - 1) // num_heads_kv
+    segs = max(base_segments, next_power_of_2(needed))
+    return min(segs, max_segments)
 
 
 def _sm70_fp8_kv_needs_cpp_cache_update(
@@ -155,12 +171,16 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         self.block_size = kv_cache_spec.block_size
 
         model_config = vllm_config.model_config
-        # Compatible with models with non-uniform per-layer head counts.
+        # Compatible with models with non-uniform per-layer head counts and head sizes.
         self.num_heads_q = get_num_attention_heads_from_layers(
             vllm_config, layer_names
         ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
-        self.num_heads_kv = model_config.get_num_kv_heads(vllm_config.parallel_config)
-        self.headdim = model_config.get_head_size()
+        self.num_heads_kv = getattr(
+            kv_cache_spec, "num_kv_heads", 0
+        ) or model_config.get_num_kv_heads(vllm_config.parallel_config)
+        self.headdim = getattr(
+            kv_cache_spec, "head_size", 0
+        ) or model_config.get_head_size()
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (
@@ -193,7 +213,9 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 key=lambda x: abs(x - self.seq_threshold_3D),
             )
 
-        self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
+        self.num_par_softmax_segments = _choose_num_par_softmax_segments(
+            self.num_heads_kv
+        )
         headdim_padded = next_power_of_2(self.headdim)
         self.softmax_segm_output = torch.empty(
             (
