@@ -1272,6 +1272,8 @@ serve_flash_next_nvfp4_v100.sh /models/Qwen3.8-Flash-Next-NVFP4 \
   --trust-remote-code --seed 0 --default-chat-template-kwargs '{"enable_thinking":false}'
 ```
 
+For long agent or chat sessions that mostly decode on a warm prefix cache, add `--prefer-decode`. It turns off `ple_prefill_early_request`: decode steps get 7-26% shorter and the first token of a cold prompt takes 1.2-1.8x as long (4x V100-SXM2-32GB, 8K and 64K prompts, 1 and 4 streams). [#1654](https://github.com/1CatAI/1Cat-vLLM/issues/1654)
+
 ## OpenAI and Anthropic API Examples
 
 Start one profile on port 8000. Set `model` to the `--served-model-name` used at launch. These examples target the 27B MTP4 command. When the server has `--api-key` configured, include `-H "Authorization: Bearer $VLLM_API_KEY"` and set the client-side variable to that key.
