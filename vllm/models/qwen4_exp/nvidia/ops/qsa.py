@@ -1787,7 +1787,15 @@ def qsa_select_paged_tokens(
     contiguous_keys: torch.Tensor | None = None
     key_valid: torch.Tensor | None = None
     all_visible: torch.Tensor | None = None
-    if _use_sm70_qsa_indexer_cublas(q, k_cache, page_table, bounded_columns):
+    # A query folded by the fused prefill projection (single request, TP4,
+    # chunks over 2048 tokens) holds only this rank's two row eighths, so it
+    # must take the cuBLAS TP4 folded partition below. The row and work
+    # thresholds only choose between eligible paths; declining here left a
+    # quarter-height q against full-height rows, and top-k failed with
+    # "lengths size mismatch".
+    if q_already_folded8 or _use_sm70_qsa_indexer_cublas(
+        q, k_cache, page_table, bounded_columns
+    ):
         all_visible = _qsa_visible_blocks(
             token_to_req[:rows],
             query_positions[:rows],
@@ -1807,7 +1815,9 @@ def qsa_select_paged_tokens(
         cublas_columns = min(
             capacity_columns, triton.cdiv(max(block_topk, live_blocks), 4) * 4
         )
-        if _qsa_indexer_cublas_work_supported(rows, cublas_columns):
+        if q_already_folded8 or _qsa_indexer_cublas_work_supported(
+            rows, cublas_columns
+        ):
             score_columns = cublas_columns
             logger.info_once(
                 "Using SM70 QSA indexer prefill cuBLAS path "
@@ -1846,9 +1856,15 @@ def qsa_select_paged_tokens(
             if score_columns >= 4096
             else min(256, sparse_policy().value("qsa_cublas_min_rows"))
         )
-        if smallest_partition >= tp_min_rows and (
-            _qsa_indexer_cublas_work_supported(smallest_partition, score_columns)
-            or (score_columns >= 4096 and smallest_partition * score_columns >= 524288)
+        if q_already_folded8 or (
+            smallest_partition >= tp_min_rows
+            and (
+                _qsa_indexer_cublas_work_supported(smallest_partition, score_columns)
+                or (
+                    score_columns >= 4096
+                    and smallest_partition * score_columns >= 524288
+                )
+            )
         ):
             tp_step = step
             assert all_visible is not None
