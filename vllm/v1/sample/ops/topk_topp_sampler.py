@@ -32,6 +32,10 @@ class TopKTopPSampler(nn.Module):
         super().__init__()
         self.logprobs_mode = logprobs_mode
         self.runtime = bind_topk_topp_runtime()
+        # Filter without device-to-host syncs, as the V2 runner's SamplingStates
+        # does. The default route blocks the CPU on the whole forward pass at
+        # every step, so scheduling cannot overlap the next step's GPU work.
+        self.runtime.no_host_sync = True
         # flashinfer optimization does not apply if intermediate
         # logprobs/logits after top_k/top_p need to be returned
         if (

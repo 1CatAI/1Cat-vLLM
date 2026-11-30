@@ -152,6 +152,12 @@ def test_sm70_glm53_topp_b8_8_warps_matches_rollback(
     assert torch.equal(candidate, rollback)
 
 
+def test_v1_sampler_filters_without_host_sync():
+    # A host sync in top-k/top-p filtering stalls the CPU on the forward pass
+    # of every decode step; V2 sampling states already opt out of it.
+    assert TopKTopPSampler().runtime.no_host_sync
+
+
 def test_flashinfer_sampler_default_falls_back_when_import_fails(monkeypatch):
     from vllm.v1.sample.ops import topk_topp_sampler as sampler_mod
 
