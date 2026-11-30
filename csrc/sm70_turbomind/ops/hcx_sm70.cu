@@ -423,42 +423,44 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
     __shared__ __align__(16) half tout[8][8];
     __shared__ float rr[8][4];
     TS(1);
-    // ---- 2. combine; z = fp16(out * (1 + w)) per stream feeds HC down before
-    // rrms is known
+    // ---- 2. combine; pre-scale each CTA's 32-col tile by its local RMS so
+    // fp16(o / lsc * (1 + w)) neither clips large residuals nor underflows
+    // small streams before the cross-CTA rrms is known.
     float o[4];
     {
-      const float B = __half2float(__float2half_rn(v));
+      const float B =
+          __half2float(__float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)));
       float sums[4];
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        const half h = __float2half_rn(__half2float(resv[b]) + B * g[b]);
+        const float h_f =
+            fminf(fmaxf(__half2float(resv[b]) + B * g[b], -65504.f), 65504.f);
+        const half h = __float2half_rn(h_f);
         o[b] = __half2float(h);
         if (act) res_out[row * KD + b * HD + col] = h;
-        xs[row][b * 32 + lane] =
-            act ? __float2half_rn(o[b] + o[b] * __half2float(nwv[b]))
-                : __float2half_rn(0.f);
-        float q = act ? o[b] * o[b] : 0.f;
-        if constexpr (LOCAL_SCHEDULE) {
-          sums[b] = q;
-        } else {
-#pragma unroll
-          for (int s = 16; s > 0; s >>= 1)
-            q += __shfl_xor_sync(0xffffffff, q, s);
-          if (lane == 0 && act) sq[(i * 8 + row) * 4 + b] = q;
-        }
+        sums[b] = act ? o[b] * o[b] : 0.f;
       }
-      if constexpr (LOCAL_SCHEDULE) {
-        // Interleave independent streams while retaining each XOR reduction
-        // tree.
 #pragma unroll
-        for (int s = 16; s > 0; s >>= 1) {
+      for (int s = 16; s > 0; s >>= 1) {
 #pragma unroll
-          for (int b = 0; b < 4; ++b)
-            sums[b] += __shfl_xor_sync(0xffffffff, sums[b], s);
-        }
-        if (lane == 0 && act)
-          *reinterpret_cast<float4*>(sq + (i * 8 + row) * 4) =
-              make_float4(sums[0], sums[1], sums[2], sums[3]);
+        for (int b = 0; b < 4; ++b)
+          sums[b] += __shfl_xor_sync(0xffffffff, sums[b], s);
+      }
+      if (lane == 0 && act) {
+        *reinterpret_cast<float4*>(sq + (i * 8 + row) * 4) =
+            make_float4(sums[0], sums[1], sums[2], sums[3]);
+      }
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float lsc = sqrtf(sums[b] * (1.f / 32.f) + a.eps);
+        const float inv_lsc = 1.f / lsc;
+        if (lane == 0) rr[row][b] = act ? lsc : 0.f;
+        const float o_scaled = o[b] * inv_lsc;
+        const float xs_f =
+            fminf(fmaxf(o_scaled + o_scaled * __half2float(nwv[b]), -65504.f),
+                  65504.f);
+        xs[row][b * 32 + lane] =
+            act ? __float2half_rn(xs_f) : __float2half_rn(0.f);
       }
     }
     __syncthreads();
@@ -469,7 +471,7 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
       pf_l2(p + lane * 128);
     }
     // ---- 3. per-stream HC down partials over this CTA's 128 K rows (stream b
-    // = k_local / 32)
+    // = k_local / 32), rescaled in FP32 by each stream's local RMS lsc
     if (warp < 6) {
       const int tile = warp >> 1, kh = warp & 1;
       float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
@@ -492,7 +494,9 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
                       ((e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2));
         if (rw < M) {
           *reinterpret_cast<float2*>(dpart + ((i * 8 + rw) * 96 + n) * 4 +
-                                     2 * kh) = make_float2(acc0[e], acc1[e]);
+                                     2 * kh) =
+              make_float2(acc0[e] * rr[rw][2 * kh],
+                          acc1[e] * rr[rw][2 * kh + 1]);
         }
       }
     }
@@ -587,10 +591,12 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
       float q = 0.f;
 #pragma unroll
       for (int b = 0; b < 4; ++b) q = fmaf(rr[rw][b], pb[b], q);
-      half hv = __float2half_rn(q);
+      half hv;
       if (n < 80) {
-        const float xx = divf(__half2float(hv), 4.0f);
+        const float xx = q * 0.25f;
         hv = __float2half_rn(xx * sigm(xx));
+      } else {
+        hv = __float2half_rn(q);
       }
       if (oi == oi0) TS(10);
       const int pos = rw * LW + gcol(rk, n);

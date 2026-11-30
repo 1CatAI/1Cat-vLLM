@@ -295,11 +295,17 @@ class StructuredOutputManager:
                             simulated_buf = history + list(req_tokens)
                         simulated = simulated_buf[: history_len + i + 1]
                         if reasoner.is_reasoning_end_streaming(simulated, [token]):
-                            # The marker belongs to reasoning. Constrain the
-                            # following draft rows, but do not advance the
-                            # grammar through this token.
+                            # Explicit markers (e.g. </think>) belong to
+                            # reasoning and must not advance the grammar.
+                            # Implicit content-start markers (e.g. <tool_call>)
+                            # ARE the first grammar token and must advance it.
+                            is_implicit_content_start = (
+                                getattr(reasoner, "_tool_call_token_id", None)
+                                is not None
+                                and token == reasoner._tool_call_token_id
+                            )
                             apply_bitmask = True
-                            advance_grammar = False
+                            advance_grammar = is_implicit_content_start
                             post_reasoning_end_in_window = True
                     if advance_grammar and not grammar.is_terminated():
                         if post_reasoning_end_in_window:
@@ -395,8 +401,14 @@ class StructuredOutputManager:
         # rejection under async scheduling.
         all_token_ids = request.all_token_ids
         if new_token_ids:
-            start = len(all_token_ids) - len(new_token_ids)
-            delta_ids: Iterable[int] = new_token_ids
+            start = max(
+                len(all_token_ids) - len(new_token_ids), request.num_prompt_tokens
+            )
+            delta_ids: Iterable[int] = (
+                new_token_ids
+                if start == len(all_token_ids) - len(new_token_ids)
+                else itertools.islice(all_token_ids, start, None)
+            )
         else:
             delta_from = request.num_computed_tokens - request.num_output_placeholders
             start = (
@@ -404,11 +416,13 @@ class StructuredOutputManager:
                 if delta_from >= 0
                 else max(len(all_token_ids) + delta_from, 0)
             )
+            # Never scan prompt tokens as generated reasoning-end markers.
+            start = max(start, request.num_prompt_tokens)
             delta_ids = itertools.islice(all_token_ids, start, None)
         if reasoner.is_reasoning_end_streaming(all_token_ids, delta_ids):
             structured_req.reasoning_ended = True
             structured_req.reasoning_end_token_index = self._find_reasoning_end_index(
-                reasoner, all_token_ids, start
+                reasoner, all_token_ids, start, grammar=structured_req.grammar
             )
             return True
 
@@ -416,14 +430,25 @@ class StructuredOutputManager:
 
     @staticmethod
     def _find_reasoning_end_index(
-        reasoner: "ReasoningParser", all_token_ids: Sequence[int], start: int
+        reasoner: "ReasoningParser",
+        all_token_ids: Sequence[int],
+        start: int,
+        grammar: object = None,
     ) -> int:
-        """Return the absolute index of the final reasoning-marker token."""
+        """Return the absolute index of the final reasoning-only token."""
+        tool_call_tid = getattr(reasoner, "_tool_call_token_id", None)
         prefix = list(itertools.islice(all_token_ids, start))
         for idx in range(start, len(all_token_ids)):
             token = all_token_ids[idx]
             prefix.append(token)
             if reasoner.is_reasoning_end_streaming(prefix, [token]):
+                # Implicit reasoning end via <tool_call>: only keep <tool_call>
+                # in the slice fed to the grammar when the grammar actually
+                # accepts it (plain JSON-schema grammars do not).
+                if tool_call_tid is not None and token == tool_call_tid:
+                    if grammar is None or bool(grammar.validate_tokens([token])):
+                        return idx - 1
+                    return idx
                 return idx
         # Multi-token markers may only be recognized from the complete delta.
         # Conservatively keep the whole step out of the grammar in that case.

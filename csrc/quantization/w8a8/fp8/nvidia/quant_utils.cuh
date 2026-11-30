@@ -25,7 +25,10 @@ __inline__ __device__ c10::Float8_e4m3fn
 vec_conversion<c10::Float8_e4m3fn, float>(
     const float& a, const __nv_fp8_interpretation_t fp8_type) {
     #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-  return static_cast<c10::Float8_e4m3fn>(a);
+  // Saturate finite/infinite inputs to E4M3FN max (448.0) on SM70 instead of
+  // letting non-saturating cast produce E4M3FN NaN (0x7f).
+  const float clamped = isnan(a) ? 0.0f : fminf(fmaxf(a, -448.0f), 448.0f);
+  return static_cast<c10::Float8_e4m3fn>(clamped);
     #else
   return c10::Float8_e4m3fn(__nv_cvt_float_to_fp8(a, __NV_SATFINITE, fp8_type),
                             c10::Float8_e4m3fn::from_bits());
@@ -472,8 +475,10 @@ template <>
 __inline__ __device__ uint8_t scaled_vec_conversion<uint8_t, uint16_t>(
     const uint16_t& a, const float scale,
     const __nv_fp8_interpretation_t fp8_type) {
+  const float scaled =
+      (scale != 0.0f && isfinite(scale)) ? (half_to_float(a) / scale) : 0.0f;
   __nv_fp8_storage_t res =
-      __nv_cvt_float_to_fp8(half_to_float(a) / scale, __NV_SATFINITE, fp8_type);
+      __nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, fp8_type);
   return (uint8_t)res;
 }
 
@@ -497,8 +502,9 @@ template <>
 __inline__ __device__ uint8_t scaled_vec_conversion<uint8_t, float>(
     const float& a, const float scale,
     const __nv_fp8_interpretation_t fp8_type) {
+  const float scaled = (scale != 0.0f && isfinite(scale)) ? (a / scale) : 0.0f;
   __nv_fp8_storage_t res =
-      __nv_cvt_float_to_fp8(a / scale, __NV_SATFINITE, fp8_type);
+      __nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, fp8_type);
   return (uint8_t)res;
 }
 

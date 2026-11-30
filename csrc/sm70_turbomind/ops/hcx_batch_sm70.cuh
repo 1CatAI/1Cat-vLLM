@@ -248,41 +248,48 @@ __global__ __launch_bounds__(256, 1) void hcx_batch_kernel(Args a) {
     if (G == 0 && g >= groups) break;
     const int M = rows_of(g), gr = 8 * g + row;
     const bool act = row < M;
-    const float B = __half2float(__float2half_rn(v[g]));
+    const float B =
+        __half2float(__float2half_rn(fminf(fmaxf(v[g], -65504.f), 65504.f)));
     float sums[4];
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-      float q = 0.f;
       if (act) {
-        const half h =
-            __float2half_rn(__half2float(resv[g][b]) + B * gate[g][b]);
+        const float h_f =
+            fminf(fmaxf(__half2float(resv[g][b]) + B * gate[g][b], -65504.f),
+                  65504.f);
+        const half h = __float2half_rn(h_f);
         o[g][b] = __half2float(h);
         a.res_out[gr * KD + b * HD + col] = h;
-        smem.xs[g][row][b * 32 + lane] =
-            __float2half_rn(o[g][b] + o[g][b] * __half2float(nwv[b]));
-        q = o[g][b] * o[g][b];
+        sums[b] = o[g][b] * o[g][b];
       } else {
         o[g][b] = 0.f;
-        smem.xs[g][row][b * 32 + lane] = __float2half_rn(0.f);
-      }
-      if constexpr (LOCAL_SCHEDULE) {
-        sums[b] = q;
-      } else {
-#pragma unroll
-        for (int s = 16; s > 0; s >>= 1) q += __shfl_xor_sync(0xffffffff, q, s);
-        if (lane == 0 && act) sq(g)[(i * 8 + row) * 4 + b] = q;
+        sums[b] = 0.f;
       }
     }
-    if constexpr (LOCAL_SCHEDULE) {
 #pragma unroll
-      for (int s = 16; s > 0; s >>= 1) {
+    for (int s = 16; s > 0; s >>= 1) {
 #pragma unroll
-        for (int b = 0; b < 4; ++b)
-          sums[b] += __shfl_xor_sync(0xffffffff, sums[b], s);
+      for (int b = 0; b < 4; ++b)
+        sums[b] += __shfl_xor_sync(0xffffffff, sums[b], s);
+    }
+    if (lane == 0 && act) {
+      *reinterpret_cast<float4*>(sq(g) + (i * 8 + row) * 4) =
+          make_float4(sums[0], sums[1], sums[2], sums[3]);
+    }
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const float lsc = sqrtf(sums[b] * (1.f / 32.f) + a.eps);
+      const float inv_lsc = 1.f / lsc;
+      if (lane == 0) rr[g][row][b] = act ? lsc : 0.f;
+      if (act) {
+        const float o_scaled = o[g][b] * inv_lsc;
+        const float xs_f =
+            fminf(fmaxf(o_scaled + o_scaled * __half2float(nwv[b]), -65504.f),
+                  65504.f);
+        smem.xs[g][row][b * 32 + lane] = __float2half_rn(xs_f);
+      } else {
+        smem.xs[g][row][b * 32 + lane] = __float2half_rn(0.f);
       }
-      if (lane == 0 && act)
-        *reinterpret_cast<float4*>(sq(g) + (i * 8 + row) * 4) =
-            make_float4(sums[0], sums[1], sums[2], sums[3]);
     }
   }
   TS(10);
@@ -319,7 +326,9 @@ __global__ __launch_bounds__(256, 1) void hcx_batch_kernel(Args a) {
                       ((e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2));
         if (rw < M) {
           *reinterpret_cast<float2*>(dpart(g) + ((i * 8 + rw) * 96 + n) * 4 +
-                                     2 * kh) = make_float2(acc0[e], acc1[e]);
+                                     2 * kh) =
+              make_float2(acc0[e] * rr[g][rw][2 * kh],
+                          acc1[e] * rr[g][rw][2 * kh + 1]);
         }
       }
       if (g == 0) TS(15);
@@ -428,10 +437,12 @@ __global__ __launch_bounds__(256, 1) void hcx_batch_kernel(Args a) {
       float q = 0.f;
 #pragma unroll
       for (int b = 0; b < 4; ++b) q = fmaf(rr[g][rw][b], pb[b], q);
-      half hv = __float2half_rn(q);
+      half hv;
       if (n < 80) {
-        const float xx = divf(__half2float(hv), 4.0f);
+        const float xx = q * 0.25f;
         hv = __float2half_rn(xx * sigm(xx));
+      } else {
+        hv = __float2half_rn(q);
       }
       const int pos = rw * LW + gcol(rk, n);
       const unsigned w = __half_as_ushort(hv);

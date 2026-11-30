@@ -397,6 +397,16 @@ class Sampler(nn.Module):
             return False
         if sampling_metadata.logprob_token_ids:
             return False
+        if not sampling_metadata.no_penalties:
+            return False
+        if sampling_metadata.bad_words_token_ids:
+            return False
+        if sampling_metadata.allowed_token_ids_mask is not None:
+            return False
+        if sampling_metadata.logitsprocs:
+            return False
+        if getattr(sampling_metadata, "min_p", None) is not None:
+            return False
         if not sampling_metadata.all_random:
             return False
         if sampling_metadata.top_k_cpu != (20,):

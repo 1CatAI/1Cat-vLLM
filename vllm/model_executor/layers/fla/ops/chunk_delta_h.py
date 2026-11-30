@@ -148,7 +148,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             (BV, 64),
             (1, 0),
         )
-        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(
+            p_h1,
+            (
+                tl.clamp(b_h1, -65504.0, 65504.0)
+                if p_h1.dtype.element_ty == tl.float16
+                else b_h1
+            ).to(p_h1.dtype.element_ty),
+            boundary_check=(0, 1),
+        )
         if K > 64:
             p_h2 = tl.make_block_ptr(
                 h + i_t.to(tl.int64) * stride_h,
@@ -158,7 +166,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 (BV, 64),
                 (1, 0),
             )
-            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(
+                p_h2,
+                (
+                    tl.clamp(b_h2, -65504.0, 65504.0)
+                    if p_h2.dtype.element_ty == tl.float16
+                    else b_h2
+                ).to(p_h2.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
         if K > 128:
             p_h3 = tl.make_block_ptr(
                 h + i_t.to(tl.int64) * stride_h,
@@ -168,7 +184,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 (BV, 64),
                 (1, 0),
             )
-            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(
+                p_h3,
+                (
+                    tl.clamp(b_h3, -65504.0, 65504.0)
+                    if p_h3.dtype.element_ty == tl.float16
+                    else b_h3
+                ).to(p_h3.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
         if K > 192:
             p_h4 = tl.make_block_ptr(
                 h + i_t.to(tl.int64) * stride_h,
@@ -178,31 +202,51 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 (BV, 64),
                 (1, 0),
             )
-            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(
+                p_h4,
+                (
+                    tl.clamp(b_h4, -65504.0, 65504.0)
+                    if p_h4.dtype.element_ty == tl.float16
+                    else b_h4
+                ).to(p_h4.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
 
         p_w = tl.make_block_ptr(
             w, (T, K), (stride_w, 1), (i_t * BT, 0), (BT, 64), (1, 0)
         )
         b_w = tl.load(p_w, boundary_check=(0, 1))
-        b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
+        b_h1_cast = (
+            tl.clamp(b_h1, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h1
+        )
+        b_v = tl.dot(b_w, tl.trans(b_h1_cast).to(b_w.dtype))
         if K > 64:
             p_w = tl.make_block_ptr(
                 w, (T, K), (stride_w, 1), (i_t * BT, 64), (BT, 64), (1, 0)
             )
             b_w = tl.load(p_w, boundary_check=(0, 1))
-            b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
+            b_h2_cast = (
+                tl.clamp(b_h2, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h2
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h2_cast).to(b_w.dtype))
         if K > 128:
             p_w = tl.make_block_ptr(
                 w, (T, K), (stride_w, 1), (i_t * BT, 128), (BT, 64), (1, 0)
             )
             b_w = tl.load(p_w, boundary_check=(0, 1))
-            b_v += tl.dot(b_w, tl.trans(b_h3).to(b_w.dtype))
+            b_h3_cast = (
+                tl.clamp(b_h3, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h3
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h3_cast).to(b_w.dtype))
         if K > 192:
             p_w = tl.make_block_ptr(
                 w, (T, K), (stride_w, 1), (i_t * BT, 192), (BT, 64), (1, 0)
             )
             b_w = tl.load(p_w, boundary_check=(0, 1))
-            b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
+            b_h4_cast = (
+                tl.clamp(b_h4, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h4
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h4_cast).to(b_w.dtype))
         p_v = tl.make_block_ptr(
             v, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
         )
@@ -212,7 +256,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_v = tl.make_block_ptr(
                 v_new, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
             )
-            tl.store(p_v, b_v.to(p_v.dtype.element_ty), boundary_check=(0, 1))
+            b_v_save = (
+                tl.clamp(b_v, -65504.0, 65504.0)
+                if p_v.dtype.element_ty == tl.float16
+                else b_v
+            )
+            tl.store(p_v, b_v_save.to(p_v.dtype.element_ty), boundary_check=(0, 1))
 
         last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
         if USE_G:
@@ -280,6 +329,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_h4 *= exp2(b_gk_last4)[None, :]
                 else:
                     b_h4 *= exp(b_gk_last4)[None, :]
+        if k.dtype.element_ty == tl.float16:
+            b_v = tl.clamp(b_v, -65504.0, 65504.0)
         b_v = b_v.to(k.dtype.element_ty)
 
         p_k = tl.make_block_ptr(

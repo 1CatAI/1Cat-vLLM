@@ -145,6 +145,10 @@ def fused_gdn_gating(
     decode transition. Other callers retain the historical b.dtype output.
     TODO maybe use torch.compile to replace this triton kernel
     """
+    if not a.is_contiguous():
+        a = a.contiguous()
+    if not b.is_contiguous():
+        b = b.contiguous()
     batch, num_heads = a.shape
     seq_len = 1
     grid = (batch, seq_len, triton.cdiv(num_heads, 8))

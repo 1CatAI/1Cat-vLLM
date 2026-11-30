@@ -754,8 +754,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         # Computing this scalar in the attention CTA removes page ownership
         # resolution without changing the split/tile arithmetic.
         visible = tl.maximum(tl.minimum(position + 1, length), 0)
-        selected_count = tl.minimum(visible // 4, TOPK // 4) * 4
-        selected_count += tl.minimum(visible % 4, TOPK % 4)
+        selected_count = tl.minimum(visible, TOPK)
         loop_end = tl.minimum(split_tile_end, tl.cdiv(selected_count, BLOCK_N))
     for tile in range(loop_start, loop_end):
         columns = tile * BLOCK_N + column_offsets
@@ -1394,14 +1393,16 @@ def _use_sm70_qsa_indexer_cublas(
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
     bounded_columns: int = 0,
+    total_rows: int | None = None,
 ) -> bool:
     min_rows = sparse_policy().value("qsa_cublas_min_rows")
     if bounded_columns >= 4096:
         min_rows = min(min_rows, 128)
+    effective_rows = int(q.shape[0]) if total_rows is None else int(total_rows)
     return (
         sparse_policy().value("qsa_indexer_cublas")
         and current_platform.is_device_capability_family(70)
-        and q.shape[0] >= min_rows
+        and effective_rows >= min_rows
         and _qsa_indexer_cublas_shape_supported(q, k_cache, page_table)
     )
 
@@ -1787,7 +1788,9 @@ def qsa_select_paged_tokens(
     contiguous_keys: torch.Tensor | None = None
     key_valid: torch.Tensor | None = None
     all_visible: torch.Tensor | None = None
-    if _use_sm70_qsa_indexer_cublas(q, k_cache, page_table, bounded_columns):
+    if _use_sm70_qsa_indexer_cublas(
+        q, k_cache, page_table, bounded_columns, total_rows=rows
+    ):
         all_visible = _qsa_visible_blocks(
             token_to_req[:rows],
             query_positions[:rows],
@@ -1846,9 +1849,15 @@ def qsa_select_paged_tokens(
             if score_columns >= 4096
             else min(256, sparse_policy().value("qsa_cublas_min_rows"))
         )
-        if smallest_partition >= tp_min_rows and (
-            _qsa_indexer_cublas_work_supported(smallest_partition, score_columns)
-            or (score_columns >= 4096 and smallest_partition * score_columns >= 524288)
+        if q_already_folded8 or (
+            smallest_partition >= tp_min_rows
+            and (
+                _qsa_indexer_cublas_work_supported(smallest_partition, score_columns)
+                or (
+                    score_columns >= 4096
+                    and smallest_partition * score_columns >= 524288
+                )
+            )
         ):
             tp_step = step
             assert all_visible is not None
@@ -2946,6 +2955,123 @@ def qsa_e4m3_capability_reason(dtype: torch.dtype) -> str | None:
     return "requires FP16 activations, or native BF16 tensor cores"
 
 
+_SM70_QSA_GPU_INT8_OP = None
+_SM70_QSA_GPU_INT8_PROBED = False
+_SM70_QSA_GPU_INT8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_sm70_qsa_gpu_kv_int8_op():
+    global _SM70_QSA_GPU_INT8_OP, _SM70_QSA_GPU_INT8_PROBED
+    if _SM70_QSA_GPU_INT8_PROBED:
+        return _SM70_QSA_GPU_INT8_OP
+    _SM70_QSA_GPU_INT8_PROBED = True
+    if not current_platform.is_device_capability(70):
+        return None
+    try:
+        import importlib
+
+        importlib.import_module("vllm._sm70_qsa_device_C")
+        ns = getattr(torch.ops, "vllm_sm70_qsa_device", None)
+        _SM70_QSA_GPU_INT8_OP = getattr(ns, "run_gpu_kv_int8", None)
+    except Exception:
+        _SM70_QSA_GPU_INT8_OP = None
+    return _SM70_QSA_GPU_INT8_OP
+
+
+def _try_sm70_qsa_gpu_kv_int8(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale_cache: torch.Tensor | None,
+    v_scale_cache: torch.Tensor | None,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor | None,
+    sequence_lengths: torch.Tensor | None,
+    out: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    lse: torch.Tensor | None,
+) -> bool:
+    op = _get_sm70_qsa_gpu_kv_int8_op()
+    if op is None:
+        return False
+    if (
+        k_scale_cache is None
+        or v_scale_cache is None
+        or q.dtype != torch.float16
+        or q.shape[2] != 256
+        or q.shape[1] % 6 != 0
+        or k_cache.shape[2] != 1
+        or k_cache.dtype != torch.int8
+        or v_cache.dtype != torch.int8
+        or k_scale_cache.dtype != torch.float32
+        or v_scale_cache.dtype != torch.float32
+        or q.data_ptr() % 16 != 0
+        or q.stride(0) % 8 != 0
+        or q.stride(1) % 8 != 0
+        or k_cache.data_ptr() % 8 != 0
+        or v_cache.data_ptr() % 8 != 0
+        or k_cache.stride(0) % 8 != 0
+        or k_cache.stride(1) % 8 != 0
+        or v_cache.stride(0) % 8 != 0
+        or v_cache.stride(1) % 8 != 0
+    ):
+        return False
+    pos = None
+    if query_positions is not None:
+        pos = (
+            query_positions
+            if query_positions.dtype == torch.int64 and query_positions.is_contiguous()
+            else query_positions.to(torch.int64).contiguous()
+        )
+    lens = None
+    if sequence_lengths is not None:
+        lens = (
+            sequence_lengths
+            if sequence_lengths.dtype == torch.int32
+            and sequence_lengths.is_contiguous()
+            else sequence_lengths.to(torch.int32).contiguous()
+        )
+    req = token_to_req if token_to_req.is_contiguous() else token_to_req.contiguous()
+    m_rows = q.shape[0]
+    width = logical_indices.shape[1]
+    splits = (width + 63) // 64
+    partial_buf = state_buf = None
+    if m_rows <= 32 and splits <= 64:
+        stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
+        ws_key = (q.device, splits, stream_id)
+        ws = _SM70_QSA_GPU_INT8_WORKSPACES.get(ws_key)
+        if ws is None:
+            ws = (
+                torch.empty(
+                    32 * 6 * splits * 256, dtype=torch.float32, device=q.device
+                ),
+                torch.empty(32 * 6 * splits * 2, dtype=torch.float32, device=q.device),
+            )
+            if not torch.cuda.is_current_stream_capturing():
+                _SM70_QSA_GPU_INT8_WORKSPACES[ws_key] = ws
+        partial_buf, state_buf = ws
+    op(
+        q,
+        k_cache,
+        v_cache,
+        k_scale_cache,
+        v_scale_cache,
+        logical_indices,
+        block_table,
+        req,
+        pos,
+        lens,
+        out,
+        output_gate,
+        lse,
+        partial_buf,
+        state_buf,
+    )
+    return True
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3041,6 +3167,23 @@ def qsa_sparse_paged_attention(
         if output_gate_view.stride(2) != 1:
             raise ValueError("QSA output gate must be contiguous in head dimension")
     if not q.shape[0]:
+        return out
+
+    if kv_int8_pth and _try_sm70_qsa_gpu_kv_int8(
+        q,
+        k_cache,
+        v_cache,
+        k_scale_cache,
+        v_scale_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
+        out,
+        output_gate_view,
+        lse,
+    ):
         return out
 
     if lse is None and _use_sm70_qsa_xqa_page4(

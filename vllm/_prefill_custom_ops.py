@@ -230,8 +230,11 @@ def maybe_gdn_input_prefill(
         and ba_w.shape == (24, 2560)
     ):
         return None
+    allow_strided_outputs = bool(
+        attn.gdn_policy.projection.output_projection and not attn.gdn_preparation.legacy
+    )
     mixed_qkv, z_flat, b, a = torch.ops.vllm.qwen38_fn_gdn_input_prefill(
-        hidden_states, qkvz_w, ba_w
+        hidden_states, qkvz_w, ba_w, allow_strided_outputs
     )
     z = z_flat.view(num_tokens, attn.num_v_heads // attn.tp_size, attn.head_v_dim)
     if num_tokens < 256 and attn.gdn_policy.projection.mixed_qkv_contiguous:

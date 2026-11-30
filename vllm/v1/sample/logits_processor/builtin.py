@@ -163,6 +163,30 @@ class LogitBiasLogitsProcessor(LogitsProcessor):
             logits[self.logits_slice] += self.bias_tensor
         return logits
 
+    def apply_with_spec_decode(
+        self, logits: torch.Tensor, num_draft_tokens: list[int]
+    ) -> torch.Tensor:
+        if not self.biases:
+            return logits
+        rows: list[int] = []
+        tok_ids: list[int] = []
+        biases: list[float] = []
+        row_offset = 0
+        for req_idx, n_draft in enumerate(num_draft_tokens):
+            lb = self.biases.get(req_idx)
+            if lb and n_draft > 0:
+                for d in range(n_draft):
+                    rows.extend([row_offset + d] * len(lb))
+                    tok_ids.extend(lb.keys())
+                    biases.extend(lb.values())
+            row_offset += n_draft
+        if rows:
+            idx_rows = torch.tensor(rows, dtype=torch.long, device=logits.device)
+            idx_toks = torch.tensor(tok_ids, dtype=torch.long, device=logits.device)
+            bias_t = torch.tensor(biases, dtype=logits.dtype, device=logits.device)
+            logits[idx_rows, idx_toks] += bias_t
+        return logits
+
 
 class MinTokensLogitsProcessor(LogitsProcessor):
     def __init__(

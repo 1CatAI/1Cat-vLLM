@@ -1204,15 +1204,10 @@ def enable_qwen38_sm70_fp16_gemv(
     """Replace admitted unquantized methods before checkpoint loading."""
     capability_ok = current_platform.is_device_capability((7, 0))
     contract_ok = _exact_runtime_contract(vllm_config)
-    if (
-        capability_ok
-        and contract_ok
-        and dtype == torch.float16
-        and (vllm_config or get_current_vllm_config()).speculative_config is None
-    ):
-        # The no-MTP control and candidate both use FP32 accumulation/reduction.
-        # Never recover throughput by truncating intermediate GEMM sums.
-        # MTP has separate explicit numerical-policy admission; preserve it.
+    if capability_ok and contract_ok and dtype == torch.float16:
+        # Require FP32 GEMM accumulation/reduction across both standard and
+        # speculative (MTP/DFlash2) runs to prevent M-dependent FP16 split-K
+        # precision cliffs.
         torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
         torch.backends.cuda.matmul.allow_fp16_accumulation = False

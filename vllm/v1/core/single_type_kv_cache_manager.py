@@ -1636,6 +1636,21 @@ class MambaManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         replay_boundaries: Sequence[int] = (),
     ) -> None:
+        # Under GDN/Mamba align + speculative replay (num_speculative_blocks == 0),
+        # a speculative verify round ending exactly on a Mamba block boundary
+        # (2048 * k) defers committing the temporal ssm_state checkpoint into B0
+        # until the next step's at_start replay, while postprocess_state already
+        # updates conv_state in B0. Never publish that uncommitted exact-boundary
+        # decode block into the global prefix cache (on finish or preemption);
+        # once decode advances past the boundary (> 2048 * k), the next call
+        # caches the fully committed B0 before remove_skipped_blocks nulls it.
+        if (
+            self.mamba_cache_mode == "align"
+            and self.num_speculative_blocks == 0
+            and num_tokens > request.num_prompt_tokens
+            and num_tokens % self.block_size == 0
+        ):
+            num_tokens -= 1
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         num_full_blocks = self.num_hashed_full_blocks(request, num_tokens)
         if num_cached_blocks_before >= num_full_blocks:

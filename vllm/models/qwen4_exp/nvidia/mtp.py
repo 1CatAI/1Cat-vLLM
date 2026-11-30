@@ -667,7 +667,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 hidden_states.contiguous(),
                 self.pre_fc_norm_hidden.weight,
                 self.pre_fc_norm_hidden.variance_epsilon,
-                self.hc_count,
+                1,
             ).view(num_tokens, self.hc_count, self.hidden_size)
             hidden_states = self.fc_hidden(hidden_states)
             hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states

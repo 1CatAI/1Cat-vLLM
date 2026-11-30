@@ -53,8 +53,6 @@ class Fp4MoECodec:
     def _use_raw_op(self, mode: str) -> bool:
         if not self.raw_scale:
             return False
-        if mode in ("active_grouped", "grouped_batch_reduce"):
-            return True
         return self.raw_fast_qpn
 
     def _op(self, stage: str, mode: str, *, qpn_mtp=False):

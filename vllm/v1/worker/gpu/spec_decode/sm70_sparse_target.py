@@ -313,7 +313,8 @@ class _GreedyDraftRejectionGraph:
         )
         if probe_fn is None:
             return False
-        ids, values, fallback = probe_fn(self.hidden, _TARGET_PROBE_K)
+        probe_k = _TARGET_PROBE_K if self.penalties else (self.top_k + 1)
+        ids, values, fallback = probe_fn(self.hidden, probe_k)
         if fallback is None:
             return False
         sampler = self.sampler
@@ -982,7 +983,10 @@ def try_greedy_draft_sparse_rejection(
         # No host decision: keep cutoff ties in vocabulary order and decide
         # every row on the compact candidates.
         retain_ties = True
-    probe_k = _TARGET_PROBE_K if retain_ties else batch_top_k + 1
+    has_penalties = bool(
+        np.any(rejection_sampler.sampler.penalties_state.use_penalty[idx])
+    )
+    probe_k = _TARGET_PROBE_K if (retain_ties and has_penalties) else batch_top_k + 1
     fallback = None
     if not reference_check:
         if retain_ties and hasattr(model, "get_compact_target_probe_with_fallback"):

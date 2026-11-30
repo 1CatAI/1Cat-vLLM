@@ -250,7 +250,8 @@ template <class Reader, int Split>
 void launch_qpn_pair_m16_fused_ba(torch::Tensor out, torch::Tensor input,
                                   torch::Tensor codes, torch::Tensor scales,
                                   int width, const Sm70FusedBa& fused_ba,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  float global_scale = 1.0f) {
   constexpr int kShared = 2 * Split * 512 * sizeof(float);
   auto kernel = qpn_pair_m16_kernel<Reader, Split, false, true>;
   if constexpr (kShared > 48 * 1024) {
@@ -264,7 +265,7 @@ void launch_qpn_pair_m16_fused_ba(torch::Tensor out, torch::Tensor input,
   kernel<<<width / 64 + ba_tiles, 32 * Split, kShared, stream>>>(
       reinterpret_cast<const uint8_t*>(codes.data_ptr()), scales.data_ptr(), a,
       reinterpret_cast<half*>(out.data_ptr<at::Half>()), nullptr, width,
-      static_cast<int>(input.size(1)), m, 1.0f, fused_ba);
+      static_cast<int>(input.size(1)), m, global_scale, fused_ba);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

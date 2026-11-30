@@ -88,12 +88,14 @@ def short_split_capability():
 def _run(q, k, v, table, row_lengths, *, out, softmax_scale):
     cache = workspace_cache("grouped_fp16", _WORKSPACES)
     panels = table.shape[0] * k.shape[2]
-    key = (q.device, torch.cuda.current_stream(q.device).cuda_stream)
+    key = (q.device,)
     bank = cache.setdefault(key, [])
     for partial, lse in bank:
         if partial.shape[0] >= panels:
             break
     else:
+        if not torch.cuda.is_current_stream_capturing():
+            bank.clear()
         partial = torch.empty(
             (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
         )

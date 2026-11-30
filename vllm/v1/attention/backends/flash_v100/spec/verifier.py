@@ -892,15 +892,32 @@ class VerificationExecutor:
                         slot_offsets = torch.remainder(slot_slice, key_cache.shape[1])
                         cache_k_by_slot = key_cache[slot_blocks, slot_offsets]
                         cache_v_by_slot = value_cache[slot_blocks, slot_offsets]
-                        cache_k_by_slot, cache_v_by_slot = (
-                            _kv_layout.dequantize_fp8_contiguous_kv(
-                                cache_k_by_slot,
-                                cache_v_by_slot,
-                                self.config.kv_cache_dtype,
-                                float(layer._k_scale_float),
-                                float(layer._v_scale_float),
+                        if self.config.kv_cache_dtype == "int8_per_token_head":
+                            from vllm.v1.attention.kv_codecs import (
+                                per_token_head_scales_for_kv_views,
                             )
-                        )
+
+                            k_scales, v_scales = per_token_head_scales_for_kv_views(
+                                key_cache, value_cache
+                            )
+                            cache_k_by_slot = (
+                                cache_k_by_slot.float()
+                                * k_scales[slot_blocks, slot_offsets].unsqueeze(-1)
+                            ).to(key.dtype)
+                            cache_v_by_slot = (
+                                cache_v_by_slot.float()
+                                * v_scales[slot_blocks, slot_offsets].unsqueeze(-1)
+                            ).to(value.dtype)
+                        else:
+                            cache_k_by_slot, cache_v_by_slot = (
+                                _kv_layout.dequantize_fp8_contiguous_kv(
+                                    cache_k_by_slot,
+                                    cache_v_by_slot,
+                                    self.config.kv_cache_dtype,
+                                    float(layer._k_scale_float),
+                                    float(layer._v_scale_float),
+                                )
+                            )
                         key_diff = (cache_k_by_slot - key[start:end]).abs()
                         value_diff = (cache_v_by_slot - value[start:end]).abs()
                         self.ops.tree_trace_event(

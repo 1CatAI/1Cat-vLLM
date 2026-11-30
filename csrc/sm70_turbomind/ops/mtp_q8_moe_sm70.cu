@@ -114,10 +114,9 @@ __launch_bounds__(Warps * 32, MinBlocks) void mtp_q8_0_w13_swiglu_q8_1_kernel(
   }
 
   if (lane_in_row == 0) {
-    const float g16 = __half2float(__float2half_rn(acc_g));
-    const float u16 = __half2float(__float2half_rn(acc_u));
-    const half silu = __float2half_rn(g16 / (1.0f + expf(-g16)));
-    smem_act[local_row] = __hmul(silu, __float2half_rn(u16));
+    const float silu_f = acc_g / (1.0f + expf(-acc_g));
+    const float act_f = fminf(fmaxf(silu_f * acc_u, -65504.0f), 65504.0f);
+    smem_act[local_row] = __float2half_rn(act_f);
   }
   __syncthreads();
 
@@ -184,7 +183,7 @@ __global__ __launch_bounds__(256) void mtp_q8_0_w2_reduce_kernel(
     }
     if (sub == 0) {
       const float prob = topk_weights[route];
-      smem_routed[slot][local_col] = __half2float(__float2half_rn(acc)) * prob;
+      smem_routed[slot][local_col] = acc * prob;
     }
   }
   __syncthreads();

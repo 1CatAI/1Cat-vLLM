@@ -579,6 +579,15 @@ class OpenAIServingResponses(OpenAIServing):
 
             # Run the request in the background.
             if request.stream:
+                # Register the event store entry synchronously before spawning
+                # the task so responses_background_stream_generator never races
+                # with task startup.
+                event_deque: deque[StreamingResponsesResponse] = deque()
+                new_event_signal = asyncio.Event()
+                self.event_store[request.request_id] = (event_deque, new_event_signal)
+                if not hasattr(self, "_background_stream_done"):
+                    self._background_stream_done: set[str] = set()
+                self._background_stream_done.discard(request.request_id)
                 task = asyncio.create_task(
                     self._run_background_request_stream(
                         request,
@@ -1434,15 +1443,22 @@ class OpenAIServingResponses(OpenAIServing):
         *args,
         **kwargs,
     ):
-        event_deque: deque[StreamingResponsesResponse] = deque()
-        new_event_signal = asyncio.Event()
-        self.event_store[request.request_id] = (event_deque, new_event_signal)
+        if request.request_id in self.event_store:
+            event_deque, new_event_signal = self.event_store[request.request_id]
+        else:
+            event_deque = deque()
+            new_event_signal = asyncio.Event()
+            self.event_store[request.request_id] = (event_deque, new_event_signal)
+        if not hasattr(self, "_background_stream_done"):
+            self._background_stream_done = set()
+        self._background_stream_done.discard(request.request_id)
         generator = self.responses_stream_generator(request, *args, **kwargs)
         try:
             async for event in generator:
                 event_deque.append(event)
                 new_event_signal.set()  # Signal new event available
         finally:
+            self._background_stream_done.add(request.request_id)
             new_event_signal.set()
 
     async def _run_background_request(
@@ -1478,6 +1494,15 @@ class OpenAIServingResponses(OpenAIServing):
         start_index = 0 if starting_after is None else starting_after + 1
         current_index = start_index
 
+        terminal_types = {
+            "response.completed",
+            "response.failed",
+            "response.incomplete",
+            "response.cancelled",
+            "error",
+        }
+        done_set: set[str] = getattr(self, "_background_stream_done", set())
+
         while True:
             new_event_signal.clear()
 
@@ -1485,9 +1510,12 @@ class OpenAIServingResponses(OpenAIServing):
             while current_index < len(event_deque):
                 event = event_deque[current_index]
                 yield event
-                if getattr(event, "type", "unknown") == "response.completed":
+                if getattr(event, "type", "unknown") in terminal_types:
                     return
                 current_index += 1
+
+            if response_id in done_set:
+                return
 
             await new_event_signal.wait()
 

@@ -101,8 +101,16 @@ void qsa_prep_sm70_out(torch::Tensor qkv, torch::Tensor pos,
                        torch::Tensor kc, torch::Tensor vc, torch::Tensor slot) {
   const c10::cuda::CUDAGuard guard(qkv.device());
   const int M = qkv.size(0), HQ = query.size(1), rot = cos_sin.size(1);
+  if (M == 0) return;
   TORCH_CHECK(query.size(2) == qp::D && qkv.stride(1) == 1 && rot % 16 == 0 &&
               rot <= qp::D && kc.size(2) == 1);
+  TORCH_CHECK(qkv.stride(0) % 8 == 0 && kc.stride(0) % 8 == 0 &&
+                  kc.stride(1) % 8 == 0 && vc.stride(0) % 8 == 0 &&
+                  vc.stride(1) % 8 == 0,
+              "qsa_prep_sm70 requires 16-byte aligned half strides");
+  TORCH_CHECK(
+      cos_sin.dtype() == torch::kFloat32 || cos_sin.dtype() == torch::kFloat16,
+      "qsa_prep_sm70 requires float32 or float16 cos_sin");
   TORCH_CHECK(pos.dtype() == torch::kInt64 && slot.dtype() == torch::kInt64);
   auto st = at::cuda::getCurrentCUDAStream();
 #define GO(T, P)                                                             \

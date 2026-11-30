@@ -557,7 +557,10 @@ def _hc_combine_norm_kernel(
     inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
     # Round the materialized combine result before normalization. This matches
     # the unfused combine -> RMSNorm boundary.
-    out = (res.to(tl.float32) + block.to(tl.float32) * inj).to(out_ptr.dtype.element_ty)
+    out_f = res.to(tl.float32) + block.to(tl.float32) * inj
+    if out_ptr.dtype.element_ty == tl.float16:
+        out_f = tl.clamp(out_f, -65504.0, 65504.0)
+    out = out_f.to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
 
     out = out.to(tl.float32)

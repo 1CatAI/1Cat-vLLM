@@ -271,6 +271,10 @@ if TYPE_CHECKING:
     VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS: bool = False
     VLLM_1CAT_ADAPTIVE_MTP: str = "auto"
     VLLM_1CAT_ADAPTIVE_MTP_MIN_K: int = 2
+    VLLM_SM70_AUTO_PROFILE: bool = True
+    VLLM_SM70_ADMISSION_MODE: Literal["enforce", "warn", "off"] = "enforce"
+    VLLM_SM70_UVA_EMBED_OFFLOAD: str = "auto"
+    VLLM_1CAT_DISABLE_STUDIO: bool = False
     VLLM_SM70_QUANT_BACKEND: Literal["auto", "marlin", "turbomind"] = "auto"
     VLLM_SM70_AWQ_TURBOMIND: bool = True
     VLLM_SM70_GPTQ_TURBOMIND: bool = False
@@ -3794,6 +3798,65 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("MTP verifier",),
         user_visible=False,
+    ),
+    "VLLM_SM70_AUTO_PROFILE": env_var(
+        lambda: os.getenv("VLLM_SM70_AUTO_PROFILE", "1").strip().lower()
+        not in ("0", "false", "no", "off"),
+        description=(
+            "Enable automatic zero-environment-variable SM70 (Tesla V100) "
+            "optimal defaults for unset parameters. Explicit CLI flags and "
+            "environment variables always take precedence."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 auto profile",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_ADMISSION_MODE": env_var(
+        env_with_choices(
+            "VLLM_SM70_ADMISSION_MODE", "enforce", ["enforce", "warn", "off"]
+        ),
+        description=(
+            "Preflight hardware and memory admission mode on SM70: 'enforce' "
+            "fails fast before weight load on impossible VRAM/RAM/GPU layouts, "
+            "'warn' logs without aborting, 'off' disables admission checks."
+        ),
+        category="configuration",
+        declared_default="'enforce'",
+        effective_default="'enforce'",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 preflight admission",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_UVA_EMBED_OFFLOAD": env_var(
+        lambda: os.getenv("VLLM_SM70_UVA_EMBED_OFFLOAD", "auto").strip().lower(),
+        description=(
+            "Zero-copy UVA pinned-host offload policy for SM70 embed_tokens "
+            "('auto', '1'/'on', or '0'/'off') to free GPU VRAM for long KV "
+            "contexts on 16GB/32GB V100 cards."
+        ),
+        category="configuration",
+        declared_default="'auto'",
+        effective_default="'auto'",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 UVA embedding offload",),
+        user_visible=True,
+    ),
+    "VLLM_1CAT_DISABLE_STUDIO": env_var(
+        lambda: os.getenv("VLLM_1CAT_DISABLE_STUDIO", "0").strip().lower()
+        in ("1", "true", "yes", "on"),
+        description=(
+            "Disable automatically launching companion 1Cat Studio when running "
+            "vllm serve directly."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
     ),
     # Unified V100/SM70 quantized linear backend selector. "auto" resolves to
     # TurboMind for supported SM70 quant routes; only "marlin" forces Marlin.

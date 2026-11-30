@@ -101,11 +101,20 @@ __device__ __forceinline__ void decode_e2m1x8(unsigned packed, half2 scale,
 __device__ __forceinline__ half nvfp4_fast_hmma_scale(uint8_t scale_code,
                                                       float gs_x256) {
   const unsigned code = scale_code;
-  const unsigned short bits = static_cast<unsigned short>(
-      ((code & 0x80U) << 8U) | ((code & 0x7fU) << 7U));
+  const unsigned mag = code & 0x7fU;
+  if (mag == 0x7fU) return __ushort_as_half(0x0000U);
+  const unsigned short bits =
+      static_cast<unsigned short>(((code & 0x80U) << 8U) | (mag << 7U));
   const half prepared =
       __float2half_rn(__half2float(__ushort_as_half(bits)) * gs_x256);
-  return __hmul(prepared, __ushort_as_half(0x7400U));
+  // Clamp |prepared| <= 3.998046875 (0x43ff) so * 16384.0 <= 65504.0 (finite).
+  const unsigned short pbits = __half_as_ushort(prepared);
+  const unsigned short psign = pbits & 0x8000U;
+  unsigned short pmag = pbits & 0x7fffU;
+  if (pmag > 0x7c00U) return __ushort_as_half(0x0000U);
+  if (pmag > 0x43ffU) pmag = 0x43ffU;
+  return __hmul(__ushort_as_half(static_cast<unsigned short>(psign | pmag)),
+                __ushort_as_half(0x7400U));
 }
 
 // ============================================================================
@@ -4330,34 +4339,26 @@ __global__ __launch_bounds__(320, 4) void fn_moe_finalize_shared_kernel(
       if (shared_out != nullptr) {
         const half* sh = reinterpret_cast<const half*>(&sv);
         if (shared_gate_logits != nullptr) {
-          const half g_sig =
-              __float2half_rn(1.0f / (1.0f + expf(-__half2float(gl_h))));
+          const float g_sig_f = 1.0f / (1.0f + expf(-__half2float(gl_h)));
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
-            const half r_h = __float2half_rn(sum[j]);
-            const half s_h = __hmul(g_sig, sh[j]);
-            oh[j] = SCALE_0125
-                        ? __float2half_rn(
-                              (__half2float(r_h) + __half2float(s_h)) * 0.125f)
-                        : __hadd(r_h, s_h);
+            const float val = sum[j] + g_sig_f * __half2float(sh[j]);
+            const float scaled = SCALE_0125 ? (val * 0.125f) : val;
+            oh[j] = __float2half_rn(fminf(fmaxf(scaled, -65504.f), 65504.f));
           }
         } else {
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
-            const half r_h = __float2half_rn(sum[j]);
-            oh[j] =
-                SCALE_0125
-                    ? __float2half_rn(
-                          (__half2float(r_h) + __half2float(sh[j])) * 0.125f)
-                    : __hadd(r_h, sh[j]);
+            const float val = sum[j] + __half2float(sh[j]);
+            const float scaled = SCALE_0125 ? (val * 0.125f) : val;
+            oh[j] = __float2half_rn(fminf(fmaxf(scaled, -65504.f), 65504.f));
           }
         }
       } else {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-          const half r_h = __float2half_rn(sum[j]);
-          oh[j] =
-              SCALE_0125 ? __float2half_rn(__half2float(r_h) * 0.125f) : r_h;
+          const float scaled = SCALE_0125 ? (sum[j] * 0.125f) : sum[j];
+          oh[j] = __float2half_rn(fminf(fmaxf(scaled, -65504.f), 65504.f));
         }
       }
       *reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * 2560 + c8) =
@@ -5491,9 +5492,10 @@ __global__ __launch_bounds__(256, 2) void rows_fp8_h12_kernel(
     }
   };
   auto stage_scales = [&]() {
-    constexpr float kDecodeFactor = IS_INT8 ? 1.f : 256.f;
-    found_k = found >= 0 ? __ldg(scales + found * 2) * kDecodeFactor : 0.f;
-    found_v = found >= 0 ? __ldg(scales + found * 2 + 1) * kDecodeFactor : 0.f;
+    constexpr float kKDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kVDecodeFactor = IS_INT8 ? 127.f : 256.f;
+    found_k = found >= 0 ? __ldg(scales + found * 2) * kKDecodeFactor : 0.f;
+    found_v = found >= 0 ? __ldg(scales + found * 2 + 1) * kVDecodeFactor : 0.f;
   };
   auto stage_store = [&](int b) {
     if (t < C) {
@@ -5561,7 +5563,8 @@ __global__ __launch_bounds__(256, 2) void rows_fp8_h12_kernel(
   for (int j = 0; j < ntiles; ++j) {
     const int b = j % 3, b1 = (j + 1) % 3, b2 = (j + 2) % 3;
     const bool current = count0 > 0;
-    if (!current && count1 == 0) break;
+    // Do not break early on empty tiles; windowed or gapped block tables can
+    // have valid keys after two empty tiles.
     const int tile_w = min(C, width - j * C);
     stage_index(j + 2);
     if (current) {
@@ -5724,9 +5727,10 @@ __global__ __launch_bounds__(256, 2) void rows_fp8_h12_kernel(
   __syncthreads();
 
   auto emit = [&](int grp, int h6, int dim, float sum) {
+    constexpr float kInvVBoost = IS_INT8 ? (1.f / 127.f) : 1.f;
     const int h = grp * H6 + h6;
     const float den = s.denom[h];
-    float val = den > 0.f ? __fdiv_rn(sum, den) : 0.f;
+    float val = den > 0.f ? __fdiv_rn(sum * kInvVBoost, den) : 0.f;
     if (gate != nullptr) {
       val = __half2float(__float2half_rn(val));
       const float g = __half2float(gate[row * gs0 + h * gs1 + dim]);
@@ -5843,7 +5847,8 @@ __global__ __launch_bounds__(512, 1) void rows_fp8_h12_quad_kernel(
   }
   __syncthreads();
 
-  constexpr float kDecodeFactor = IS_INT8 ? 1.f : 256.f;
+  constexpr float kKDecodeFactor = IS_INT8 ? 1.f : 256.f;
+  constexpr float kVDecodeFactor = IS_INT8 ? 127.f : 256.f;
 
   auto build_union_tile = [&](int buf) -> int {
     if (s.same_req) {
@@ -5964,8 +5969,8 @@ __global__ __launch_bounds__(512, 1) void rows_fp8_h12_quad_kernel(
             const int phys = table[s.req[0] * ts0 + logical / page];
             if (phys >= 0 && phys < blocks) {
               found = int64_t(phys) * page + logical % page;
-              fk = __ldg(scales + found * 2) * kDecodeFactor;
-              fv = __ldg(scales + found * 2 + 1) * kDecodeFactor;
+              fk = __ldg(scales + found * 2) * kKDecodeFactor;
+              fv = __ldg(scales + found * 2 + 1) * kVDecodeFactor;
             }
           }
           if (found < 0) s.qmask[buf][t] = 0;
@@ -5999,8 +6004,8 @@ __global__ __launch_bounds__(512, 1) void rows_fp8_h12_quad_kernel(
             const int phys = table[s.req[aq] * ts0 + logical / page];
             if (phys >= 0 && phys < blocks) {
               found = int64_t(phys) * page + logical % page;
-              fk = __ldg(scales + found * 2) * kDecodeFactor;
-              fv = __ldg(scales + found * 2 + 1) * kDecodeFactor;
+              fk = __ldg(scales + found * 2) * kKDecodeFactor;
+              fv = __ldg(scales + found * 2 + 1) * kVDecodeFactor;
               m = static_cast<uint8_t>(1u << aq);
             }
           }
@@ -6304,10 +6309,11 @@ __global__ __launch_bounds__(512, 1) void rows_fp8_h12_quad_kernel(
   __syncthreads();
 
   auto emit_q = [&](int qi, int grp, int h6, int dim, float sum) {
+    constexpr float kInvVBoost = IS_INT8 ? (1.f / 127.f) : 1.f;
     const int row = r_base + qi;
     const int h = grp * H6 + h6;
     const float den = s.denom[qi][h];
-    float val = den > 0.f ? __fdiv_rn(sum, den) : 0.f;
+    float val = den > 0.f ? __fdiv_rn(sum * kInvVBoost, den) : 0.f;
     if (gate != nullptr) {
       val = __half2float(__float2half_rn(val));
       const float g =
@@ -6759,12 +6765,13 @@ __global__ __launch_bounds__(384, 2) void rows_fp8_h12_pair_fast_kernel(
     }
   };
   auto stage_scales = [&]() {
-    constexpr float kDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kKDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kVDecodeFactor = IS_INT8 ? 127.f : 256.f;
     if (found >= 0) {
       const float2 kv_s = __ldg(reinterpret_cast<const float2*>(
           scales + static_cast<int64_t>(found) * 2));
-      found_k = kv_s.x * kDecodeFactor;
-      found_v = kv_s.y * kDecodeFactor;
+      found_k = kv_s.x * kKDecodeFactor;
+      found_v = kv_s.y * kVDecodeFactor;
     } else {
       found_k = 0.f;
       found_v = 0.f;
@@ -6851,7 +6858,8 @@ __global__ __launch_bounds__(384, 2) void rows_fp8_h12_pair_fast_kernel(
   for (int j = 0; j < ntiles; ++j) {
     const int b = j % 3, b1 = (j + 1) % 3, b2 = (j + 2) % 3;
     const bool current = (count0 > 0);
-    if (!current && count1 == 0) break;
+    // Do not break early on empty tiles; windowed or gapped block tables can
+    // have valid keys after two empty tiles.
     const int tile_w = min(C, total_u - j * C);
     stage_index(j + 2);
     if (current) {
@@ -7006,11 +7014,12 @@ __global__ __launch_bounds__(384, 2) void rows_fp8_h12_pair_fast_kernel(
       (gate == nullptr || (((gs0 & 1) == 0) && ((gs1 & 1) == 0)));
   auto emit_pair = [&](int h24, int dim0, float sum0, float sum1) {
     if (h24 >= 12 && !has_r1) return;
+    constexpr float kInvVBoost = IS_INT8 ? (1.f / 127.f) : 1.f;
     const int out_r = (h24 < 12) ? r0 : r1;
     const int out_h = (h24 < 12) ? h24 : (h24 - 12);
     const float den = s.denom[h24];
-    float v0 = den > 0.f ? __fdiv_rn(sum0, den) : 0.f;
-    float v1 = den > 0.f ? __fdiv_rn(sum1, den) : 0.f;
+    float v0 = den > 0.f ? __fdiv_rn(sum0 * kInvVBoost, den) : 0.f;
+    float v1 = den > 0.f ? __fdiv_rn(sum1 * kInvVBoost, den) : 0.f;
     if (gate != nullptr) {
       v0 = __half2float(__float2half_rn(v0));
       v1 = __half2float(__float2half_rn(v1));
@@ -7132,12 +7141,13 @@ __global__ __launch_bounds__(256, 2) void rows_fp8_h12_pair_fast256_kernel(
     }
   };
   auto stage_scales = [&]() {
-    constexpr float kDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kKDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kVDecodeFactor = IS_INT8 ? 127.f : 256.f;
     found_k = found >= 0 ? __ldg(scales + static_cast<int64_t>(found) * 2) *
-                               kDecodeFactor
+                               kKDecodeFactor
                          : 0.f;
     found_v = found >= 0 ? __ldg(scales + static_cast<int64_t>(found) * 2 + 1) *
-                               kDecodeFactor
+                               kVDecodeFactor
                          : 0.f;
   };
   auto stage_store = [&](int b) {
@@ -7206,7 +7216,8 @@ __global__ __launch_bounds__(256, 2) void rows_fp8_h12_pair_fast256_kernel(
   for (int j = 0; j < ntiles; ++j) {
     const int b = j % 3, b1 = (j + 1) % 3, b2 = (j + 2) % 3;
     const bool current = (count0 > 0);
-    if (!current && count1 == 0) break;
+    // Do not break early on empty tiles; windowed or gapped block tables can
+    // have valid keys after two empty tiles.
     stage_index(j + 2);
     if (current) {
       store();
@@ -7383,10 +7394,11 @@ __global__ __launch_bounds__(256, 2) void rows_fp8_h12_pair_fast256_kernel(
 
   auto emit = [&](int h24, int dim, float sum) {
     if (h24 >= 12 && !has_r1) return;
+    constexpr float kInvVBoost = IS_INT8 ? (1.f / 127.f) : 1.f;
     const int out_r = (h24 < 12) ? r0 : r1;
     const int out_h = (h24 < 12) ? h24 : (h24 - 12);
     const float den = s.denom[h24];
-    float val = den > 0.f ? __fdiv_rn(sum, den) : 0.f;
+    float val = den > 0.f ? __fdiv_rn(sum * kInvVBoost, den) : 0.f;
     if (gate != nullptr) {
       val = __half2float(__float2half_rn(val));
       const float g = __half2float(gate[out_r * gs0 + out_h * gs1 + dim]);
@@ -7504,12 +7516,13 @@ __global__ __launch_bounds__(768, 1) void rows_fp8_h12_quad_fast_kernel(
     }
   };
   auto stage_scales = [&]() {
-    constexpr float kDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kKDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kVDecodeFactor = IS_INT8 ? 127.f : 256.f;
     found_k = found >= 0 ? __ldg(scales + static_cast<int64_t>(found) * 2) *
-                               kDecodeFactor
+                               kKDecodeFactor
                          : 0.f;
     found_v = found >= 0 ? __ldg(scales + static_cast<int64_t>(found) * 2 + 1) *
-                               kDecodeFactor
+                               kVDecodeFactor
                          : 0.f;
   };
   auto stage_store = [&](int b) {
@@ -7593,7 +7606,8 @@ __global__ __launch_bounds__(768, 1) void rows_fp8_h12_quad_fast_kernel(
   for (int j = 0; j < ntiles; ++j) {
     const int b = j % 3, b1 = (j + 1) % 3, b2 = (j + 2) % 3;
     const bool current = (count0 > 0);
-    if (!current && count1 == 0) break;
+    // Do not break early on empty tiles; windowed or gapped block tables can
+    // have valid keys after two empty tiles.
     const int tile_w = min(C, total_u - j * C);
     stage_index(j + 2);
     if (current) {
@@ -7740,9 +7754,10 @@ __global__ __launch_bounds__(768, 1) void rows_fp8_h12_quad_fast_kernel(
     const int qi = h48 / 12;
     const int out_r = r_base + qi;
     if (out_r >= M) return;
+    constexpr float kInvVBoost = IS_INT8 ? (1.f / 127.f) : 1.f;
     const int out_h = h48 - qi * 12;
     const float den = s.denom[h48];
-    float val = den > 0.f ? __fdiv_rn(sum, den) : 0.f;
+    float val = den > 0.f ? __fdiv_rn(sum * kInvVBoost, den) : 0.f;
     if (gate != nullptr) {
       val = __half2float(__float2half_rn(val));
       const float g = __half2float(
@@ -8192,7 +8207,11 @@ constexpr int64_t kOSlotOutHalfBytes =
 constexpr int64_t kOSlotLseBytes =
     static_cast<int64_t>(kBulkM) * kHLocal * sizeof(float);
 constexpr int64_t kOSlotTotalFp16Bytes = kOSlotOutHalfBytes + kOSlotLseBytes;
-constexpr int64_t kOSyncOffsetFp16Bytes = 2 * kOSlotTotalFp16Bytes;
+// Place FP16 sync flags in the dedicated 256B sync footer at kOSyncOffsetBytes
+// (never inside FP32 slot 1), and keep FP32 sync flags at +64B inside the same
+// footer so mixed FP16/FP32 calls can never corrupt each other's sync state.
+constexpr int64_t kOSyncOffsetFp16Bytes = kOSyncOffsetBytes;
+constexpr int64_t kOSyncOffsetFp32Bytes = kOSyncOffsetBytes + 64;
 
 __device__ __forceinline__ unsigned ldv_u32(const unsigned* p) {
   unsigned v;
@@ -8779,19 +8798,20 @@ void dcp2_combine_gate_any_m_out(torch::Tensor partial_out,
     float* peer_buf =
         reinterpret_cast<float*>(static_cast<uintptr_t>(peer_buf_ptr));
     unsigned* my_sync = reinterpret_cast<unsigned*>(
-        static_cast<uintptr_t>(my_buf_ptr) + kOSyncOffsetBytes);
+        static_cast<uintptr_t>(my_buf_ptr) + kOSyncOffsetFp32Bytes);
     unsigned* peer_sync = reinterpret_cast<unsigned*>(
-        static_cast<uintptr_t>(peer_buf_ptr) + kOSyncOffsetBytes);
+        static_cast<uintptr_t>(peer_buf_ptr) + kOSyncOffsetFp32Bytes);
+    unsigned* fp32_seq_ptr = (seq_state.numel() >= 4) ? (seq_ptr + 2) : seq_ptr;
     for (int m0 = 0; m0 < M; m0 += kBulkM) {
       const int tm = std::min(kBulkM, M - m0);
       const int ctas = std::min((tm * kHLocal + 3) / 4, 160);
       dcp2_o_push_kernel<<<ctas, 256, 0, stream>>>(
           partial_out.data_ptr<float>(), partial_lse.data_ptr<float>(),
-          peer_buf, my_sync, peer_sync, seq_ptr, m0, tm,
+          peer_buf, my_sync, peer_sync, fp32_seq_ptr, m0, tm,
           static_cast<int>(dcp_rank));
       dcp2_o_combine_gate_kernel<<<ctas, 256, 0, stream>>>(
           partial_out.data_ptr<float>(), partial_lse.data_ptr<float>(), my_buf,
-          my_sync, seq_ptr, reinterpret_cast<const half*>(gate.data_ptr()),
+          my_sync, fp32_seq_ptr, reinterpret_cast<const half*>(gate.data_ptr()),
           gate.stride(0), gate.stride(1),
           reinterpret_cast<half*>(out.data_ptr()), out.stride(0), out.stride(1),
           m0, tm, static_cast<int>(dcp_rank));
@@ -9361,7 +9381,8 @@ __global__ __launch_bounds__(320, 2) void hc_p2p_reduce_combine_norm_kernel(
       const float sum = (__half2float(h0[j]) + __half2float(h1[j])) +
                         (__half2float(h2[j]) + __half2float(h3[j]));
       const float s = SCALED8 ? (sum * 8.0f) : sum;
-      blk[j] = __half2float(__float2half_rn(s));
+      blk[j] =
+          __half2float(__float2half_rn(fminf(fmaxf(s, -65504.f), 65504.f)));
     }
 
     const half* inj_h = reinterpret_cast<const half*>(&inj_u2);
@@ -9380,8 +9401,9 @@ __global__ __launch_bounds__(320, 2) void hc_p2p_reduce_combine_norm_kernel(
       float s_sq = 0.f;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const half hv =
-            __float2half_rn(__half2float(res_h[j]) + factor * blk[j]);
+        const float combined = fminf(
+            fmaxf(__half2float(res_h[j]) + factor * blk[j], -65504.f), 65504.f);
+        const half hv = __float2half_rn(combined);
         uh[j] = hv;
         if constexpr (NORMALIZE) {
           const float fv = __half2float(hv);
@@ -12584,7 +12606,8 @@ __global__ __launch_bounds__(256, 2) void fn_gdn_cumsum_kkt_prep_ap_kernel(
         const int c = c0 + j;
         const float gf =
             (r >= c && c < valid_len) ? exp2f((gr - s_g[c]) * kLog2E) : 0.0f;
-        ah[j] = __float2half_rn(smem.inv.s_A[r][c] * gf * s_b[c]);
+        const float aval = smem.inv.s_A[r][c] * gf * s_b[c];
+        ah[j] = __float2half_rn(fminf(fmaxf(aval, -65504.f), 65504.f));
       }
       *reinterpret_cast<uint4*>(
           a_bar_out + (static_cast<int64_t>(left + r) * kGdnH + bh) * kGdnS +
@@ -12808,18 +12831,24 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
       *reinterpret_cast<uint2*>(&smem.s_v[r][c8 + 4]) = vu2[1];
     }
 
-    // Stage H_old ([128, bv]) into s_h
+    auto clamp_f2h2 = [](float a, float b) -> half2 {
+      return __floats2half2_rn(fminf(fmaxf(a, -65504.f), 65504.f),
+                               fminf(fmaxf(b, -65504.f), 65504.f));
+    };
+
+    // Stage H_old ([128, bv]) into s_h (clamped to prevent FP16 ±Inf -> NaN
+    // state poisoning across long sequences).
     auto stage_h = [&](const float (&acc)[8], int kb) {
       const int kr0 = kb + r_off;
       const int kr2 = kr0 + 2;
       *reinterpret_cast<half2*>(&smem.s_h[kr0][c_b]) =
-          __floats2half2_rn(acc[0], acc[1]);
+          clamp_f2h2(acc[0], acc[1]);
       *reinterpret_cast<half2*>(&smem.s_h[kr2][c_b]) =
-          __floats2half2_rn(acc[2], acc[3]);
+          clamp_f2h2(acc[2], acc[3]);
       *reinterpret_cast<half2*>(&smem.s_h[kr0][c_b + 4]) =
-          __floats2half2_rn(acc[4], acc[5]);
+          clamp_f2h2(acc[4], acc[5]);
       *reinterpret_cast<half2*>(&smem.s_h[kr2][c_b + 4]) =
-          __floats2half2_rn(acc[6], acc[7]);
+          clamp_f2h2(acc[6], acc[7]);
     };
     stage_h(h0, warp * 16);
     stage_h(h1, warp * 16 + 8);
@@ -12870,17 +12899,17 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
       const half2 v67 =
           *reinterpret_cast<const half2*>(&smem.s_v[sr2][c_b + 4]);
       *reinterpret_cast<half2*>(&smem.s_v[sr0][c_b]) =
-          __floats2half2_rn(__half2float(v01.x) - ge0 * u_acc[0],
-                            __half2float(v01.y) - ge0 * u_acc[1]);
+          clamp_f2h2(__half2float(v01.x) - ge0 * u_acc[0],
+                     __half2float(v01.y) - ge0 * u_acc[1]);
       *reinterpret_cast<half2*>(&smem.s_v[sr2][c_b]) =
-          __floats2half2_rn(__half2float(v23.x) - ge2 * u_acc[2],
-                            __half2float(v23.y) - ge2 * u_acc[3]);
+          clamp_f2h2(__half2float(v23.x) - ge2 * u_acc[2],
+                     __half2float(v23.y) - ge2 * u_acc[3]);
       *reinterpret_cast<half2*>(&smem.s_v[sr0][c_b + 4]) =
-          __floats2half2_rn(__half2float(v45.x) - ge0 * u_acc[4],
-                            __half2float(v45.y) - ge0 * u_acc[5]);
+          clamp_f2h2(__half2float(v45.x) - ge0 * u_acc[4],
+                     __half2float(v45.y) - ge0 * u_acc[5]);
       *reinterpret_cast<half2*>(&smem.s_v[sr2][c_b + 4]) =
-          __floats2half2_rn(__half2float(v67.x) - ge2 * u_acc[6],
-                            __half2float(v67.y) - ge2 * u_acc[7]);
+          clamp_f2h2(__half2float(v67.x) - ge2 * u_acc[6],
+                     __half2float(v67.y) - ge2 * u_acc[7]);
     }
     __syncthreads();  // Barrier #2
 
@@ -12902,22 +12931,22 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
       const float grv0 = smem.s_grev[sr0];
       const float grv2 = smem.s_grev[sr2];
       *reinterpret_cast<half2*>(&smem.s_vd[sr0][c_b]) =
-          __floats2half2_rn(vd_acc[0], vd_acc[1]);
+          clamp_f2h2(vd_acc[0], vd_acc[1]);
       *reinterpret_cast<half2*>(&smem.s_vd[sr2][c_b]) =
-          __floats2half2_rn(vd_acc[2], vd_acc[3]);
+          clamp_f2h2(vd_acc[2], vd_acc[3]);
       *reinterpret_cast<half2*>(&smem.s_vd[sr0][c_b + 4]) =
-          __floats2half2_rn(vd_acc[4], vd_acc[5]);
+          clamp_f2h2(vd_acc[4], vd_acc[5]);
       *reinterpret_cast<half2*>(&smem.s_vd[sr2][c_b + 4]) =
-          __floats2half2_rn(vd_acc[6], vd_acc[7]);
+          clamp_f2h2(vd_acc[6], vd_acc[7]);
 
       *reinterpret_cast<half2*>(&smem.s_v[sr0][c_b]) =
-          __floats2half2_rn(vd_acc[0] * grv0, vd_acc[1] * grv0);
+          clamp_f2h2(vd_acc[0] * grv0, vd_acc[1] * grv0);
       *reinterpret_cast<half2*>(&smem.s_v[sr2][c_b]) =
-          __floats2half2_rn(vd_acc[2] * grv2, vd_acc[3] * grv2);
+          clamp_f2h2(vd_acc[2] * grv2, vd_acc[3] * grv2);
       *reinterpret_cast<half2*>(&smem.s_v[sr0][c_b + 4]) =
-          __floats2half2_rn(vd_acc[4] * grv0, vd_acc[5] * grv0);
+          clamp_f2h2(vd_acc[4] * grv0, vd_acc[5] * grv0);
       *reinterpret_cast<half2*>(&smem.s_v[sr2][c_b + 4]) =
-          __floats2half2_rn(vd_acc[6] * grv2, vd_acc[7] * grv2);
+          clamp_f2h2(vd_acc[6] * grv2, vd_acc[7] * grv2);
 
       const int idx0 = tx, idx1 = tx + 256;
       *reinterpret_cast<uint4*>(&smem.s_ap[idx0 >> 3][(idx0 & 7) * 8]) = p_pre0;

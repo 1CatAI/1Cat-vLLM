@@ -30,8 +30,10 @@ __device__ __forceinline__ uint4 ld4(const uint4* p) {
 }
 __device__ __forceinline__ bool better(float v, unsigned id, float bv,
                                        unsigned bid) {
-  if (v != v) return false;
-  if (bv != bv) return true;
+  const bool v_nan = (v != v);
+  const bool bv_nan = (bv != bv);
+  if (v_nan != bv_nan) return !v_nan;
+  if (v_nan) return id < bid;
   return v > bv || (v == bv && id < bid);
 }
 
@@ -58,15 +60,18 @@ __global__ __launch_bounds__(64) void top1x_kernel(Top1Args a) {
     const int partner = a.rank ^ (1 << hop);
     const int slot = (par * 2 + hop) * kRows + row;
     if (row < a.M) {
-      st4(a.buf[partner] + slot, make_uint4(__float_as_uint(v), id, tag, tag));
+      // Interleave tag in BOTH 64-bit halves ({v, tag, id, tag}) so a torn
+      // 16B P2P write across NVLink/PCIe can never pass the tag check with
+      // stale payload from the previous epoch.
+      st4(a.buf[partner] + slot, make_uint4(__float_as_uint(v), tag, id, tag));
       uint4 w;
       const long long t0 = clock64();
       do {
         w = ld4(a.buf[a.rank] + slot);
         if (clock64() - t0 > 4000000000LL) __trap();
-      } while (w.z != tag || w.w != tag);
+      } while (w.y != tag || w.w != tag);
       const float ov = __uint_as_float(w.x);
-      if (better(ov, w.y, v, id)) v = ov, id = w.y;
+      if (better(ov, w.z, v, id)) v = ov, id = w.z;
     }
   }
   if (row < a.M) a.out[row] = static_cast<int64_t>(id);

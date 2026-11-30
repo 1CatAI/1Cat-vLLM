@@ -8,7 +8,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import is_quantized_kv_cache
 
 FP8_MIN, FP8_MAX = get_fp8_min_max()
@@ -194,8 +194,15 @@ def _reshape_cache_per_token_head(
         mask=k_mask,
         other=0.0,
     ).to(tl.float32)
+    # Match bridge.cu sanitization for both INT8 and FP8 PTH: replace NaN
+    # with 0 and clamp ±Inf to FP16 finite range so a single bad element
+    # cannot poison k_scale. Avoid a 1e-6 floor so small-magnitude heads keep
+    # full dynamic range identical to bridge.cu.
+    k_h = tl.where(k_h == k_h, tl.clamp(k_h, -65504.0, 65504.0), 0.0)
 
-    k_scale = tl.maximum(tl.max(tl.abs(k_h)) / QUANT_MAX, 1e-6)
+    k_amax = tl.max(tl.abs(k_h))
+    k_scale = tl.where(k_amax > 0.0, k_amax * (1.0 / QUANT_MAX), 1.0)
+    k_inv = tl.where(k_amax > 0.0, QUANT_MAX / k_amax, 0.0)
     tl.store(
         k_scale_cache_ptr
         + blk * stride_ks_blk
@@ -204,7 +211,12 @@ def _reshape_cache_per_token_head(
         k_scale,
     )
 
-    k_q = tl.clamp(k_h * (1.0 / k_scale), QUANT_MIN, QUANT_MAX)
+    if key_cache_ptr.dtype.element_ty == tl.int8:
+        # Symmetric [-127, 127] with round-to-nearest-even to match bridge.cu
+        # (cvt.rni.s32.f32) and avoid toward-zero magnitude shrinkage.
+        k_q = tl.clamp(tldevice.rint(k_h * k_inv), -127.0, 127.0).to(tl.int8)
+    else:
+        k_q = tl.clamp(k_h * k_inv, QUANT_MIN, QUANT_MAX)
     tl.store(
         key_cache_ptr
         + blk * stride_kc_blk
@@ -222,8 +234,11 @@ def _reshape_cache_per_token_head(
         mask=v_mask,
         other=0.0,
     ).to(tl.float32)
+    v_h = tl.where(v_h == v_h, tl.clamp(v_h, -65504.0, 65504.0), 0.0)
 
-    v_scale = tl.maximum(tl.max(tl.abs(v_h)) / QUANT_MAX, 1e-6)
+    v_amax = tl.max(tl.abs(v_h))
+    v_scale = tl.where(v_amax > 0.0, v_amax * (1.0 / QUANT_MAX), 1.0)
+    v_inv = tl.where(v_amax > 0.0, QUANT_MAX / v_amax, 0.0)
     tl.store(
         v_scale_cache_ptr
         + blk * stride_vs_blk
@@ -232,7 +247,10 @@ def _reshape_cache_per_token_head(
         v_scale,
     )
 
-    v_q = tl.clamp(v_h * (1.0 / v_scale), QUANT_MIN, QUANT_MAX)
+    if value_cache_ptr.dtype.element_ty == tl.int8:
+        v_q = tl.clamp(tldevice.rint(v_h * v_inv), -127.0, 127.0).to(tl.int8)
+    else:
+        v_q = tl.clamp(v_h * v_inv, QUANT_MIN, QUANT_MAX)
     tl.store(
         value_cache_ptr
         + blk * stride_vc_blk

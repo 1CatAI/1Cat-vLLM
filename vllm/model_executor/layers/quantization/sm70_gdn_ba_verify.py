@@ -124,7 +124,7 @@ def apply_gdn_ba_verify(layer, x, outputs=None):
         or layer.head_v_dim != 128
         or not _gdn_ba_shard_supported(width, heads)
         or qkvz.weight.shape != (5120, width)
-        or qkvz.weight_scale_inv.shape != (1, width)
+        or qkvz.weight_scale_inv.shape not in ((1, width), (5120 // 128, width))
         or ba.weight.shape != (2 * heads, 5120)
         or ba.weight.dtype != torch.float16
         or not ba.weight.is_contiguous()

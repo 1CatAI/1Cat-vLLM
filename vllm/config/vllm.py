@@ -505,6 +505,14 @@ class VllmConfig:
         default_factory=dict, init=False, repr=False, exclude=True
     )
     """Diagnostic route capabilities, excluded from the computation graph hash."""
+    sm70_auto_profile_report: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False, exclude=True
+    )
+    """Zero-env-var SM70 auto-profile decisions, excluded from compile hash."""
+    sm70_admission_report: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False, exclude=True
+    )
+    """Preflight hardware admission summary, excluded from compile hash."""
     is_speculative_draft: bool = Field(default=False, repr=False, exclude=True)
     """Internal proposer config; target release-profile requirements do not apply.
 
@@ -1082,9 +1090,10 @@ class VllmConfig:
         # expandable_segments off around its pool (see #40812), so the KV
         # cache allocated within that context lands on stable physical pages
         # even when the env var is set.
-        if "expandable_segments:True" not in os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", ""
-        ):
+        alloc_conf = os.environ.get(
+            "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
+        )
+        if "expandable_segments:True" not in alloc_conf:
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
@@ -1154,9 +1163,18 @@ class VllmConfig:
             self.cache_config.cache_dtype = "auto"
             self.cache_config.cache_dtype_from_checkpoint = False
 
-        from vllm.models.qwen4_exp.common.kv_policy import resolve_qsa_auto_e4m3
+        from vllm.models.qwen4_exp.common.kv_policy import (
+            resolve_qsa_auto_e4m3,
+            resolve_qsa_auto_int8,
+        )
 
-        if resolve_qsa_auto_e4m3(self):
+        if resolve_qsa_auto_int8(self):
+            logger.info_once(
+                "Defaulting SM70 QSA main KV storage to per-token-head INT8 "
+                "(int8_per_token_head); pass --kv-cache-dtype explicitly to "
+                "override."
+            )
+        elif resolve_qsa_auto_e4m3(self):
             logger.info_once(
                 "Defaulting calibrated QSA main KV storage to E4M3; "
                 "activations and recurrent states retain their precision."

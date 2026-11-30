@@ -494,6 +494,7 @@ class KVBlockZeroer:
             | None
         ) = None
         self._host_union_group_mask: int = 0
+        self._host_kv_owners: list[tuple[Any, int, int]] = []
 
     def init_meta(
         self,
@@ -541,6 +542,8 @@ class KVBlockZeroer:
         hot_pages_per_block: list[int] = []
         hot_num_blocks: list[int] = []
         hot_group_masks: list[int] = []
+        host_kv_seen: dict[int, int] = {}
+        host_kv_owners: list[tuple[Any, int, int]] = []
 
         def add_segment(
             address: int, page_size_el: int, num_blocks: int, gid: int
@@ -665,6 +668,19 @@ class KVBlockZeroer:
                             host_ratio = spec.storage_block_size // host_page_size
                         assert int(host_kv.blocks) % host_ratio == 0
                         host_num_blocks = int(host_kv.blocks) // host_ratio
+                        hkv_key = id(host_kv)
+                        if (hkv_idx := host_kv_seen.get(hkv_key)) is not None:
+                            prev_hkv, prev_ratio, prev_mask = host_kv_owners[hkv_idx]
+                            host_kv_owners[hkv_idx] = (
+                                prev_hkv,
+                                max(prev_ratio, host_ratio),
+                                _merge_group_bitmask(prev_mask, gid),
+                            )
+                        else:
+                            host_kv_seen[hkv_key] = len(host_kv_owners)
+                            host_kv_owners.append(
+                                (host_kv, host_ratio, _group_bitmask(gid))
+                            )
                         hist = host_kv.history
                         if isinstance(hist, torch.Tensor) and hist.is_cuda:
                             hist_bytes = (
@@ -797,6 +813,7 @@ class KVBlockZeroer:
             )
         else:
             self._hot_inv_meta = None
+        self._host_kv_owners = host_kv_owners
 
         logger.info(
             "KV block zeroer: %d segments, %.1f MiB per block (skipped %d "
@@ -912,7 +929,11 @@ class KVBlockZeroer:
                 BLOCK_SIZE=blk_size,
             )
 
-        if self._host_copy_meta is None and self._hot_inv_meta is None:
+        if (
+            self._host_copy_meta is None
+            and self._hot_inv_meta is None
+            and not self._host_kv_owners
+        ):
             return
 
         if has_groups and group_ids is not None and self._host_union_group_mask >= 0:
@@ -923,6 +944,7 @@ class KVBlockZeroer:
             ]
             if not filtered:
                 return
+            host_pairs_with_groups = filtered
             h_src = async_tensor_h2d(
                 [p[0] for p, _ in filtered],
                 dtype=torch.int64,
@@ -944,9 +966,38 @@ class KVBlockZeroer:
             n_host_pairs = len(filtered)
             h_has_groups = True
         else:
+            host_pairs_with_groups = (
+                list(zip(pairs, group_ids))
+                if has_groups and group_ids is not None
+                else [(p, -1) for p in pairs]
+            )
             h_src, h_dst, h_grp = src, dst, grp
             n_host_pairs = len(pairs)
             h_has_groups = has_groups
+
+        if self._host_kv_owners:
+            # Ensure any pending async D2H persistence has landed in host
+            # history before copying from source blocks, and invalidate cached
+            # GPU copies of overwritten destination blocks so subsequent
+            # staged prefills never read stale pages from another request.
+            for host_kv, host_ratio, gmask in self._host_kv_owners:
+                dst_phys_blocks: list[int] = []
+                for (_, dst_blk), gid in host_pairs_with_groups:
+                    if (
+                        not h_has_groups
+                        or gmask < 0
+                        or gid < 0
+                        or gid >= 62
+                        or ((gmask >> gid) & 1) != 0
+                    ):
+                        base = int(dst_blk) * host_ratio
+                        for r in range(host_ratio):
+                            dst_phys_blocks.append(base + r)
+                if dst_phys_blocks:
+                    if hasattr(host_kv, "sync_pending_d2h"):
+                        host_kv.sync_pending_d2h()
+                    if hasattr(host_kv, "invalidate_gpu_page_cache"):
+                        host_kv.invalidate_gpu_page_cache(dst_phys_blocks)
 
         if self._host_copy_meta is not None:
             (

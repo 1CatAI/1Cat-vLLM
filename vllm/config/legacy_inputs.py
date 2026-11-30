@@ -44,3 +44,13 @@ class LegacyInputs:
 
     def is_set(self, name: str) -> bool:
         return name in self.present
+
+    def __repr__(self) -> str:
+        if not self.captured:
+            return "LegacyInputs(uncaptured)"
+        if not self.present and not self.errors:
+            return f"LegacyInputs(captured={len(self.values)}, present=0)"
+        parts = [f"captured={len(self.values)}", f"present={self.present!r}"]
+        if self.errors:
+            parts.append(f"errors={sorted(self.errors)!r}")
+        return f"LegacyInputs({', '.join(parts)})"

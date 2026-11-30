@@ -97,9 +97,13 @@ _PTH_BASE_OFFSETS: dict[tuple[int, int], set[int]] = {}
 def _record_pth_base(storage_ptr: int, block_stride: int, base_offset: int, nkv: int):
     del nkv
     key = (storage_ptr, block_stride)
-    if key not in _PTH_BASE_OFFSETS and len(_PTH_BASE_OFFSETS) >= 4096:
-        _PTH_BASE_OFFSETS.pop(next(iter(_PTH_BASE_OFFSETS)))
-    _PTH_BASE_OFFSETS.setdefault(key, set()).add(base_offset)
+    existing = _PTH_BASE_OFFSETS.pop(key, None)
+    if existing is None:
+        if len(_PTH_BASE_OFFSETS) >= 65536:
+            _PTH_BASE_OFFSETS.pop(next(iter(_PTH_BASE_OFFSETS)))
+        existing = set()
+    existing.add(base_offset)
+    _PTH_BASE_OFFSETS[key] = existing
 
 
 def split_per_token_head_kv_cache(

@@ -1614,22 +1614,37 @@ class Qwen4ExpForCausalLM(
         return self.logits_processor.get_top_tokens(head, hidden_states)
 
     def get_topk_tokens_and_logits(self, hidden_states: torch.Tensor, top_k: int):
+        head = (
+            self._sm70_target_head
+            if self._sm70_target_head is not None
+            else self.lm_head
+        )
         return self.logits_processor.get_topk_tokens_and_logits(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_topk_tokens_and_logits_with_fallback(
         self, hidden_states: torch.Tensor, top_k: int
     ):
+        head = (
+            self._sm70_target_head
+            if self._sm70_target_head is not None
+            else self.lm_head
+        )
         return self.logits_processor.get_topk_tokens_and_logits_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_compact_target_probe_with_fallback(
         self, hidden_states: torch.Tensor, top_k: int
     ):
+        head = (
+            self._sm70_target_head
+            if self._sm70_target_head is not None
+            else self.lm_head
+        )
         return self.logits_processor.get_compact_target_probe_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:

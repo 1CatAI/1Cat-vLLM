@@ -241,14 +241,28 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         if PRECOMPUTED_GATING:
-            b_g = tl.load(p_a).to(tl.float32)
+            b_g = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
             b_beta = tl.load(p_b).to(tl.float32)
         else:
             b_b = tl.load(p_b).to(tl.float32)
 
             # If the model is loaded in fp16, without the .float() here, A
             # might be -inf.
-            x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
+            a_val = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
+            dt_val = (
+                tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_dt_bias).to(tl.float32)
+            )
+            x = a_val + dt_val
             softplus_x = tl.where(
                 beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
             )
@@ -321,7 +335,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             p_v += HV * V
         p_o += HV * V
         p_b += HV
-        p_a += HV
+        p_a += HV * K if IS_KDA else HV
 
 
 def fused_sigmoid_gating_delta_rule_update(

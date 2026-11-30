@@ -211,10 +211,12 @@ __global__ void __launch_bounds__(32 * WARPS)
 #pragma unroll
     for (int sp = 0; sp < S; ++sp)
       tot += __ldcg(part + (sp * kPageRows + row) * NP + n);
-    half v = __float2half_rn(tot);
+    half v;
     if (n < 80) {
-      const float xx = div_full(__half2float(v), 4.0f);
-      v = __float2half_rn(xx * sigm(xx));
+      const float xx = div_full(tot, 4.0f);
+      v = __float2half_rn(fminf(fmaxf(xx * sigm(xx), -65504.f), 65504.f));
+    } else {
+      v = __float2half_rn(fminf(fmaxf(tot, -65504.f), 65504.f));
     }
     const uint32_t word = pk(v, tag);
     const int o = row * LW + gcol(rk, n);
@@ -588,10 +590,12 @@ __global__ void __launch_bounds__(160)
 #pragma unroll
       for (int sp = 0; sp < S; ++sp)
         tot += __ldg(part + (sp * kPageRows + row) * NP + n);
-      half v = __float2half_rn(tot);
+      half v;
       if (n < 80) {
-        const float xx = div_full(__half2float(v), 4.0f);
-        v = __float2half_rn(xx * sigm(xx));
+        const float xx = div_full(tot, 4.0f);
+        v = __float2half_rn(fminf(fmaxf(xx * sigm(xx), -65504.f), 65504.f));
+      } else {
+        v = __float2half_rn(fminf(fmaxf(tot, -65504.f), 65504.f));
       }
       const uint32_t word = pk(v, dtag);
       const int gcol = (n < 80) ? (rk * 80 + n) : (320 + n - 80);
@@ -862,10 +866,12 @@ __global__ void __launch_bounds__(160)
 #pragma unroll
       for (int sp = 0; sp < S; ++sp)
         tot += __ldg(part + (sp * kPageRows + row) * NP + n);
-      half v = __float2half_rn(tot);
+      half v;
       if (n < 80) {
-        const float xx = div_full(__half2float(v), 4.0f);
-        v = __float2half_rn(xx * sigm(xx));
+        const float xx = div_full(tot, 4.0f);
+        v = __float2half_rn(fminf(fmaxf(xx * sigm(xx), -65504.f), 65504.f));
+      } else {
+        v = __float2half_rn(fminf(fmaxf(tot, -65504.f), 65504.f));
       }
       const uint32_t word = pk(v, dtag);
       const int gcol = (n < 80) ? (rk * 80 + n) : (320 + n - 80);
@@ -1241,7 +1247,7 @@ __device__ __forceinline__ float ar_rank_sum(float v_self, uint32_t u1,
   const float near_s = (rk & 1) ? (x1 + v_self) : (v_self + x1);
   const float far_s = (rk & 1) ? (x3 + x2) : (x2 + x3);
   const float sum = (rk & 2) ? (far_s + near_s) : (near_s + far_s);
-  return __half2float(__float2half_rn(sum));
+  return __half2float(__float2half_rn(fminf(fmaxf(sum, -65504.f), 65504.f)));
 }
 
 // 1 CTA per row, 640 threads (KPT = 4): full-mesh TP4 LL (16-bit tag | FP16)
@@ -1300,10 +1306,18 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
     const uint2 p1_vec = __ldg(reinterpret_cast<const uint2*>(
         p1_in + static_cast<size_t>(row) * HD + col0));
     const half* p1_h = reinterpret_cast<const half*>(&p1_vec);
-    loc_h0 = __float2half_rn(__half2float(p0_h[0]) + __half2float(p1_h[0]));
-    loc_h1 = __float2half_rn(__half2float(p0_h[1]) + __half2float(p1_h[1]));
-    loc_h2 = __float2half_rn(__half2float(p0_h[2]) + __half2float(p1_h[2]));
-    loc_h3 = __float2half_rn(__half2float(p0_h[3]) + __half2float(p1_h[3]));
+    loc_h0 = __float2half_rn(
+        fminf(fmaxf(__half2float(p0_h[0]) + __half2float(p1_h[0]), -65504.f),
+              65504.f));
+    loc_h1 = __float2half_rn(
+        fminf(fmaxf(__half2float(p0_h[1]) + __half2float(p1_h[1]), -65504.f),
+              65504.f));
+    loc_h2 = __float2half_rn(
+        fminf(fmaxf(__half2float(p0_h[2]) + __half2float(p1_h[2]), -65504.f),
+              65504.f));
+    loc_h3 = __float2half_rn(
+        fminf(fmaxf(__half2float(p0_h[3]) + __half2float(p1_h[3]), -65504.f),
+              65504.f));
   } else {
     loc_h0 = p0_h[0];
     loc_h1 = p0_h[1];
@@ -1392,10 +1406,14 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
     const half* rh = reinterpret_cast<const half*>(&res_vec[s]);
     uint2 out_vec;
     half* oh = reinterpret_cast<half*>(&out_vec);
-    const half h0 = __float2half_rn(__half2float(rh[0]) + B0 * g[s]);
-    const half h1 = __float2half_rn(__half2float(rh[1]) + B1 * g[s]);
-    const half h2 = __float2half_rn(__half2float(rh[2]) + B2 * g[s]);
-    const half h3 = __float2half_rn(__half2float(rh[3]) + B3 * g[s]);
+    const half h0 = __float2half_rn(
+        fminf(fmaxf(__half2float(rh[0]) + B0 * g[s], -65504.f), 65504.f));
+    const half h1 = __float2half_rn(
+        fminf(fmaxf(__half2float(rh[1]) + B1 * g[s], -65504.f), 65504.f));
+    const half h2 = __float2half_rn(
+        fminf(fmaxf(__half2float(rh[2]) + B2 * g[s], -65504.f), 65504.f));
+    const half h3 = __float2half_rn(
+        fminf(fmaxf(__half2float(rh[3]) + B3 * g[s], -65504.f), 65504.f));
     oh[0] = h0;
     oh[1] = h1;
     oh[2] = h2;

@@ -220,9 +220,11 @@ class _RejectionGraph:
         self.count = self.inputs.new_empty(self.requests, dtype=torch.int32)
         self.counters = self.inputs.new_zeros(2, dtype=torch.int64)
         self.request_id = None
+        # `reference` and `compact` are mutually exclusive conditional branches
+        # attached to `prefix`, so they can safely share one branch pool.
         pools = getattr(rejection, "_sm70_dflash2_graph_pools", None)
         if pools is None:
-            pools = tuple(torch.cuda.graph_pool_handle() for _ in range(3))
+            pools = tuple(torch.cuda.graph_pool_handle() for _ in range(2))
             rejection._sm70_dflash2_graph_pools = pools
         self.pools = pools
         self.ids: torch.Tensor | None = None
@@ -287,7 +289,8 @@ class _RejectionGraph:
             "get_compact_target_probe_with_fallback",
             self.model.get_topk_tokens_and_logits_with_fallback,
         )
-        self.ids, self.values, self.fallback = probe(self.hidden, 64)
+        probe_k = 64 if self.penalties else 21
+        self.ids, self.values, self.fallback = probe(self.hidden, probe_k)
         if self.fallback is None:
             return False
         sampler = self.sampler
@@ -377,7 +380,7 @@ class _RejectionGraph:
     def capture(self):
         # Sampling is stateless in seed/position. Warmup writes only the private
         # outputs and does not advance request state or proposal random streams.
-        pool_prefix, pool_reference, pool_compact = self.pools
+        pool_prefix, pool_branch = self.pools
         with graph_capture(device=self.hidden.device):
             if not _all_ranks_support(0 if self._probe() else 801):
                 self._clear_transient()
@@ -389,9 +392,9 @@ class _RejectionGraph:
             torch.accelerator.empty_cache()
             with torch.cuda.graph(self.prefix, pool=pool_prefix):
                 self._probe()
-            with torch.cuda.graph(self.reference, pool=pool_reference):
+            with torch.cuda.graph(self.reference, pool=pool_branch):
                 self._dense()
-            with torch.cuda.graph(self.compact, pool=pool_compact):
+            with torch.cuda.graph(self.compact, pool=pool_branch):
                 self._compact()
             self._clear_transient()
         status = torch.ops._C.sm70_sampler_graph_prepare_collective(

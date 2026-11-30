@@ -10,7 +10,8 @@
 #include <climits>
 #include <cub/block/block_radix_sort.cuh>
 
-template <int Items, bool Merge, typename IdT = int64_t>
+template <int Items, bool Merge, typename IdT = int64_t,
+          bool SurfaceNaN = false>
 __global__ void select_compact_half_keys(const half* x, uint32_t* partial,
                                          float* values, IdT* ids, int n,
                                          int stride, int k, int width) {
@@ -28,8 +29,11 @@ __global__ void select_compact_half_keys(const half* x, uint32_t* partial,
       const int index = blockIdx.y * Tile + col;
       uint16_t bits = index < n ? __half_as_ushort(x[row * stride + index]) : 0;
       if ((bits & 0x7fff) == 0) bits = 0;
-      if ((bits & 0x7fff) > 0x7c00) bits = 0x7fff;
-      const uint16_t order = (bits & 0x8000) ? uint16_t(~bits) : bits ^ 0x8000;
+      const bool is_nan = (bits & 0x7fff) > 0x7c00;
+      const uint16_t nan_order = SurfaceNaN ? 0xffffU : 0U;
+      const uint16_t order =
+          is_nan ? nan_order
+                 : ((bits & 0x8000) ? uint16_t(~bits) : bits ^ 0x8000);
       keys[i] = index < n ? (uint32_t(order) << 16) | (0xffff - index) : 0;
     }
   }
@@ -51,7 +55,7 @@ __global__ void select_compact_half_keys(const half* x, uint32_t* partial,
   }
 }
 
-template <int Items, int Stage, typename IdT = int64_t>
+template <int Items, int Stage, typename IdT = int64_t, bool SurfaceNaN = false>
 __global__ void select_compact_half_wide_keys(
     const half* x, const uint64_t* src_keys, uint64_t* dst_keys, float* values,
     IdT* ids, int n, int stride, int k, int in_width, int out_width) {
@@ -68,9 +72,11 @@ __global__ void select_compact_half_wide_keys(
       if (index < n) {
         uint16_t bits = __half_as_ushort(x[row * stride + index]);
         if ((bits & 0x7fff) == 0) bits = 0;
-        if ((bits & 0x7fff) > 0x7c00) bits = 0x7fff;
+        const bool is_nan = (bits & 0x7fff) > 0x7c00;
+        const uint16_t nan_order = SurfaceNaN ? 0xffffU : 0U;
         const uint16_t order =
-            (bits & 0x8000) ? uint16_t(~bits) : bits ^ 0x8000;
+            is_nan ? nan_order
+                   : ((bits & 0x8000) ? uint16_t(~bits) : bits ^ 0x8000);
         keys[i] = (uint64_t(order) << 32) |
                   uint64_t(0xffffffffu - static_cast<uint32_t>(index));
       } else {
@@ -127,7 +133,7 @@ void sm70_compact_half_topk_out(const at::Tensor& x, at::Tensor partial,
     int tiles = (x.size(1) + 1023) / 1024, width = tiles * k;
     TORCH_CHECK(width <= 4096 && partial.scalar_type() == at::kUInt32 &&
                 partial.numel() == x.size(0) * width);
-    select_compact_half_keys<4, false, int64_t>
+    select_compact_half_keys<4, false, int64_t, true>
         <<<dim3(x.size(0), tiles), 256, 0, stream>>>(
             data, partial.data_ptr<uint32_t>(), nullptr, nullptr, x.size(1),
             x.stride(0), k, width);
@@ -146,7 +152,7 @@ void sm70_compact_half_topk_out(const at::Tensor& x, at::Tensor partial,
                 partial.numel() == x.size(0) * (w1 + w2));
     auto* stage1 = reinterpret_cast<uint64_t*>(partial.data_ptr<int64_t>());
     auto* stage2 = stage1 + x.size(0) * w1;
-    select_compact_half_wide_keys<4, 0, int64_t>
+    select_compact_half_wide_keys<4, 0, int64_t, true>
         <<<dim3(x.size(0), tiles1), 256, 0, stream>>>(
             data, nullptr, stage1, nullptr, nullptr, x.size(1), x.stride(0), k,
             0, w1);

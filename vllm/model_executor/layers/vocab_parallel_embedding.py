@@ -165,6 +165,11 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             return
 
         maybe_prepare_sm70_lm_head_top1(layer)
+        from vllm.model_executor.layers.sm70_uva_embedding import (
+            maybe_offload_sm70_uva_embedding,
+        )
+
+        maybe_offload_sm70_uva_embedding(layer)
 
     def apply(
         self,
@@ -180,6 +185,14 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        host_ptr = getattr(layer, "_sm70_uva_host_weight_ptr_gpu", None)
+        if host_ptr is not None:
+            return torch.ops.vllm.sm70_uva_embedding(
+                input_,
+                host_ptr,
+                int(layer._sm70_uva_vocab_rows),
+                int(layer._sm70_uva_hidden_size),
+            )
         return F.embedding(input_, layer.weight)
 
 
@@ -657,6 +670,14 @@ class VocabParallelEmbedding(PluggableLayer):
         selector_k: int,
         bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        bounded_ref = getattr(self, "_sm70_bounded_head_ref", None)
+        bounded = bounded_ref() if bounded_ref is not None else None
+        if bounded is not None:
+            result = bounded.maybe_get_sm70_dflash2_top20(
+                hidden_states, selector_k, bias
+            )
+            if result is not None:
+                return result
         return _maybe_sm70_dflash2_lm_head_top20(self, hidden_states, selector_k, bias)
 
     def extra_repr(self) -> str:

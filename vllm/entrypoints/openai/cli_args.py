@@ -292,6 +292,10 @@ class FrontendArgs(BaseFrontendArgs):
     """If specified, API server will add X-Request-Id header to responses."""
     disable_fastapi_docs: bool = False
     """Disable FastAPI's OpenAPI schema, Swagger UI, and ReDoc endpoint."""
+    disable_studio: bool = False
+    """Disable automatically launching companion 1Cat Studio alongside vllm serve."""
+    studio_port: int | None = None
+    """Port for companion 1Cat Studio when auto-launched by vllm serve (default: auto from 8088)."""
     h11_max_incomplete_event_size: int = H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT
     """Maximum size (bytes) of an incomplete HTTP event (header or body) for
     h11 parser. Helps mitigate header abuse. Default: 4194304 (4 MB)."""

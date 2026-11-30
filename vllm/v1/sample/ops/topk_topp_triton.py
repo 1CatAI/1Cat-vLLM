@@ -422,12 +422,17 @@ def _topk_topp_kernel(
                         num_iters += 1
                         if num_iters >= 18 or tl.abs(min_range - max_range) < 1e-9:
                             k_pivot = (max_range + min_range) / 2.0
+                            if (
+                                num_iters >= 18
+                                and tl.abs(min_range - max_range) >= 1e-9
+                            ):
+                                needs_reference = tl.full((), True, tl.int1)
                             found_pivot = 1
 
                 duplicate_logit = min_larger
                 num_duplicate_logit = num_min_larger
                 num_keep = num_duplicate_logit - (k_pivots_num - k)
-                needs_reference = num_keep < num_duplicate_logit
+                needs_reference = needs_reference | (num_keep < num_duplicate_logit)
                 num_kept = tl.zeros((), dtype=tl.uint32)
 
                 # Top-k only path. Rows that top-k leaves intact keep -inf;
@@ -490,6 +495,7 @@ def _topk_topp_kernel(
                                 sum_exp_logits += tl.sum(probs_blk)
 
                             # Fourth pass: Calculate BUFFER and get outliers
+                            num_kept_4 = tl.zeros((), dtype=tl.uint32)
                             for i in range(0, search_iters):
                                 offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(
                                     0, BLOCK_SIZE_TRUNC
@@ -502,6 +508,28 @@ def _topk_topp_kernel(
                                     other=-float("inf"),
                                 )
 
+                                outlier_mask = (probs_blk > min_logit) & mask_n_2
+                                if num_keep < num_duplicate_logit:
+                                    duplicate_mask = (
+                                        tl.abs(probs_blk - duplicate_logit) < 1e-9
+                                    )
+                                    duplicate_count = (
+                                        tl.cumsum(duplicate_mask) + num_kept_4
+                                    )
+                                    duplicate_keep_mask = (
+                                        duplicate_count <= num_keep
+                                    ) & duplicate_mask
+                                    duplicate_remove_mask = (
+                                        duplicate_mask & ~duplicate_keep_mask
+                                    )
+                                    outlier_mask = outlier_mask & (
+                                        ~duplicate_remove_mask
+                                    )
+                                    num_kept_4 += tl.sum(duplicate_keep_mask)
+
+                                probs_blk = tl.where(
+                                    outlier_mask, probs_blk, -float("inf")
+                                )
                                 probs_blk = probs_blk - max_logit
                                 probs_blk = tl.exp(probs_blk)
                                 probs_blk = probs_blk / sum_exp_logits
@@ -673,6 +701,8 @@ def _topk_topp_kernel(
                             num_iters += 1
                             if (max_range - min_range) < 1e-9 or num_iters >= 18:
                                 p_pivot = (max_range + min_range) / 2.0
+                                if num_iters >= 18 and (max_range - min_range) >= 1e-9:
+                                    needs_reference = tl.full((), True, tl.int1)
                                 found_pivot = 1
 
                         duplicate_logit = (
@@ -684,8 +714,10 @@ def _topk_topp_kernel(
                         )
                         num_kept = tl.zeros((), dtype=tl.uint32)
 
-                        # Top-k + Top-p path
-                        final_pivot = tl.log(p_pivot * sum_exp_logits) + max_logit
+                        # Top-k + Top-p path: never relax below k_pivot if
+                        # p_pivot * sum_exp_logits underflows to 0 in FP32.
+                        topp_pivot = tl.log(p_pivot * sum_exp_logits) + max_logit
+                        final_pivot = tl.maximum(k_pivot, topp_pivot)
 
         if TOPP_ENABLED and final_pivot == -float("inf"):
             #### STANDALONE TOP-P SAMPLING ####
@@ -713,21 +745,33 @@ def _topk_topp_kernel(
                 std_logit = tl.sqrt(
                     tl.maximum(sq_avg_logit - avg_logit * avg_logit, 0.0)
                 )
-                max_sample = avg_logit + std_logit * 10.0
                 sum_exp_logits = 0.0
 
-                # First pass: compute max logit and sum_exp_logits
+                # First pass: compute exact row max_logit and online
+                # sum_exp_logits relative to true max_logit (prevents exp()
+                # overflow to +inf or subnormal underflow when tile 0 is masked
+                # out or temperature is low).
                 for i in range(0, NUM_TILES):
                     offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                     mask_n = offs_n < VOCAB_SIZE
                     logits_blk = tl.load(
                         LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
                     )
-                    max_logit = tl.maximum(max_logit, tl.max(logits_blk))
-
-                    probs_blk = tl.exp(logits_blk - max_sample)
-                    probs_blk = tl.where(mask_n, probs_blk, 0.0)
-                    sum_exp_logits += tl.sum(probs_blk)
+                    blk_max = tl.max(logits_blk)
+                    new_max = tl.maximum(max_logit, blk_max)
+                    has_new = new_max > -float("inf")
+                    rescale = tl.where(
+                        (max_logit > -float("inf")) & has_new,
+                        tl.exp(max_logit - new_max),
+                        0.0,
+                    )
+                    safe_max = tl.where(has_new, new_max, 0.0)
+                    probs_blk = tl.where(
+                        mask_n & has_new, tl.exp(logits_blk - safe_max), 0.0
+                    )
+                    sum_exp_logits = sum_exp_logits * rescale + tl.sum(probs_blk)
+                    max_logit = new_max
+                max_sample = max_logit
 
                 idx = tl.cast(p * 200, tl.int32)
                 idx = tl.maximum(0, tl.minimum(idx, 199))
@@ -873,6 +917,8 @@ def _topk_topp_kernel(
                         num_iters += 1
                         if (max_range - min_range) < 1e-9 or num_iters >= 18:
                             p_pivot = (max_range + min_range) / 2.0
+                            if num_iters >= 18 and (max_range - min_range) >= 1e-9:
+                                needs_reference = tl.full((), True, tl.int1)
                             found_pivot = 1
                 else:
                     # Re-populate the buffer with full softmax probabilities
@@ -976,9 +1022,11 @@ def _topk_topp_kernel(
                         num_iters += 1
                         if (max_range - min_range) < 1e-9 or num_iters >= 18:
                             p_pivot = (max_range + min_range) / 2.0
+                            if num_iters >= 18 and (max_range - min_range) >= 1e-9:
+                                needs_reference = tl.full((), True, tl.int1)
                             found_pivot = 1
 
-                duplicate_logit = tl.log(min_larger_prob * sum_exp_logits) + max_logit
+                duplicate_logit = tl.log(min_larger_prob * sum_exp_logits) + max_sample
                 num_duplicate_logit = num_min_larger
                 num_keep = num_duplicate_logit - tl.cast(
                     (p_pivots_sum - p) / min_larger_prob, tl.uint32
@@ -997,10 +1045,22 @@ def _topk_topp_kernel(
             tl.store(REFERENCE_ROWS + row_id, needs_reference)
 
         # Sixth pass: Apply mask and store final output.
-        # If the pivot >= max logit (or is NaN), no token would
-        # survive the strict `>` keep_mask.  Skip masking.
-        # Using `not <` instead of `>=` so that NaN is also caught.
+        # If the pivot >= max logit (or is NaN), no token would survive strict
+        # `>`. When REFERENCE_ROWS is present, the caller reruns exact masking;
+        # when REFERENCE_ROWS is disabled (e.g. VLLM_V41_TOPP_NO_FENCE=1), keep
+        # only the argmax tie set (logits_blk >= max_logit) rather than
+        # unmasking the entire vocabulary.
         if not (final_pivot < max_logit):
+            if REFERENCE_ROWS is None and max_logit > -float("inf"):
+                for i in range(0, NUM_TILES):
+                    offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                    mask_n = offs_n < VOCAB_SIZE
+                    logits_blk = tl.load(
+                        LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
+                    )
+                    keep_mask = (logits_blk >= max_logit) & mask_n
+                    logits_blk = tl.where(keep_mask, logits_blk, MASK_VALUE)
+                    tl.store(LOGITS_ROW + offs_n, logits_blk, mask=mask_n)
             final_pivot = -float("inf")
         elif final_pivot != -float("inf"):
             for i in range(0, NUM_TILES):
@@ -1155,7 +1215,7 @@ def _scatter_compact_rows_kernel(
 def _float_to_ordered_u32(val):
     bits = tl.cast(val, tl.uint32, bitcast=True)
     ordered = tl.where((bits >> 31) != 0, ~bits, bits ^ 0x80000000)
-    return tl.where(val != val, 0xFFFFFFFF, ordered)
+    return tl.where(val != val, 0x00000000, ordered)
 
 
 @triton.jit
@@ -1570,14 +1630,17 @@ def apply_top_k_top_p_triton(
         return reference_logits
 
     num_sm = num_compute_units(logits.device.index)
-    NUM_PROGRAMS = min(num_sm, batch_size)
+    # Bound persistent per-program scratch buffer on large vocabularies
+    # (e.g. vocab=248K FP32: 16 rows = 15.2 MiB vs 80 rows = 75.8 MiB).
+    max_programs = 16 if vocab_size >= 131072 else num_sm
+    NUM_PROGRAMS = min(num_sm, batch_size, max_programs)
 
     runtime = bind_topk_topp_runtime() if runtime is None else runtime
     # Cache per-Triton Program buffer on each device and engine.
     buf_key = (logits.device, logits.dtype, vocab_size)
     buffer = runtime.buffers.get(buf_key)
     if buffer is None or buffer.shape[0] < NUM_PROGRAMS:
-        size = min(next_power_of_2(NUM_PROGRAMS), num_sm)
+        size = min(next_power_of_2(NUM_PROGRAMS), max_programs)
         buffer = logits.new_empty((size, vocab_size))
         runtime.buffers[buf_key] = buffer
     if buffer.shape[0] > NUM_PROGRAMS:

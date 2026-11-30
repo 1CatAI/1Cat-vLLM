@@ -53,6 +53,7 @@ def chunk_gated_delta_rule_fwd(
     A = solve_tril(
         A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
     )
+    inference_only = not torch.is_grad_enabled()
     w, u = recompute_w_u_fwd(
         k=k,
         v=v,
@@ -62,6 +63,9 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    if inference_only:
+        del A
+        A = None
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -74,6 +78,9 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
         kernel=kernels.delta_h if kernels is not None else None,
     )
+    if inference_only:
+        del w, u
+        w = None
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -86,6 +93,10 @@ def chunk_gated_delta_rule_fwd(
         core_attn_out=core_attn_out,
         kernel=kernels.output if kernels is not None else None,
     )
+    if inference_only:
+        del h, v_new
+        h = None
+        v_new = None
     if SUPPRESS_LEVEL < 3:
         return g, o, A, final_state, None, None, None
     elif SUPPRESS_LEVEL >= 3:

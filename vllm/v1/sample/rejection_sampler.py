@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 from vllm.v1.sample.logits_processor.builtin import (
+    LogitBiasLogitsProcessor,
     MinPLogitsProcessor,
     MinTokensLogitsProcessor,
 )
@@ -154,6 +155,9 @@ def _token_matching_sampling_enabled(
     if sampling_metadata.bad_words_token_ids:
         return False
     if sampling_metadata.generators:
+        return False
+    holder = sampling_metadata.thinking_budget_state_holder
+    if holder is not None and holder.has_tracked_requests():
         return False
     if any(
         not _token_matching_processor_safe(processor)
@@ -624,8 +628,6 @@ class RejectionSampler(nn.Module):
             sampling_metadata.temperature,
             metadata.cu_num_sampled_tokens,
             num_sampled_tokens,
-            replace_from=GREEDY_TEMPERATURE,
-            replace_to=1,
         )
         top_k = None
         if sampling_metadata.top_k is not None:
@@ -940,7 +942,9 @@ class RejectionSampler(nn.Module):
             )
 
         for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
-            if isinstance(processor, MinTokensLogitsProcessor):
+            if isinstance(
+                processor, (MinTokensLogitsProcessor, LogitBiasLogitsProcessor)
+            ):
                 logits = processor.apply_with_spec_decode(
                     logits, metadata.num_draft_tokens
                 )
@@ -1275,7 +1279,8 @@ def expand_batch_to_tokens(
         cu_num_tokens,
         replace_from,
         replace_to,
-        MAX_NUM_TOKENS=MAX_SPEC_LEN,  # To avoid recompilation.
+        # Include the bonus token when num_draft_tokens == MAX_SPEC_LEN.
+        MAX_NUM_TOKENS=triton.next_power_of_2(MAX_SPEC_LEN + 1),
     )
     return expanded_x
 
@@ -1603,29 +1608,30 @@ def sample_recovered_tokens_kernel(
     # recovered token samples the full target distribution.
     has_draft = draft_token_id >= 0
 
-    max_val = float("-inf")
+    max_val = 0.0
     recovered_id = 0
+    fb_max_val = 0.0
+    fb_id = 0
     for v in range(0, vocab_size, BLOCK_SIZE):
         vocab_offset = v + tl.arange(0, BLOCK_SIZE)
         vocab_mask = vocab_offset < vocab_size
 
+        target_prob = tl.load(
+            target_probs_ptr + token_idx * vocab_size + vocab_offset,
+            mask=vocab_mask,
+            other=0.0,
+        )
+        # Sanitize NaN/negative target probs before residual and fallback math.
+        target_prob = tl.where(target_prob > 0.0, target_prob, 0.0)
         if NO_DRAFT_PROBS:
-            prob = tl.load(
-                target_probs_ptr + token_idx * vocab_size + vocab_offset,
-                mask=(vocab_mask & (vocab_offset != draft_token_id)),
-                other=0.0,
-            )
+            prob = tl.where(vocab_offset != draft_token_id, target_prob, 0.0)
         else:
             draft_prob = tl.load(
                 draft_probs_ptr + token_idx * vocab_size + vocab_offset,
                 mask=vocab_mask,
                 other=0.0,
             )
-            target_prob = tl.load(
-                target_probs_ptr + token_idx * vocab_size + vocab_offset,
-                mask=vocab_mask,
-                other=0.0,
-            )
+            draft_prob = tl.where(draft_prob > 0.0, draft_prob, 0.0)
             prob = tl.where(
                 has_draft, tl.maximum(target_prob - draft_prob, 0.0), target_prob
             )
@@ -1643,12 +1649,29 @@ def sample_recovered_tokens_kernel(
         # the argmax — prevents producing recovered_id >= vocab_size
         # when all valid entries in the last tile have zero probability.
         score = prob * inv_q
-        score = tl.where(vocab_mask, score, float("-inf"))
+        score = tl.where(vocab_mask & (score == score), score, float("-inf"))
         local_max, local_id = tl.max(score, axis=0, return_indices=True)
 
         if local_max > max_val:
             max_val = local_max
             recovered_id = v + local_id
 
-    recovered_id = tl.minimum(recovered_id, vocab_size - 1)
+        # Track target distribution fallback in the same pass (zero extra loads)
+        # so an empty/underflowed residual (e.g. target_prob == draft_prob
+        # rejected by FP32 rounding) never emits bogus token 0.
+        fb_score = target_prob * inv_q
+        fb_score = tl.where(
+            vocab_mask & (fb_score == fb_score), fb_score, float("-inf")
+        )
+        fb_local_max, fb_local_id = tl.max(fb_score, axis=0, return_indices=True)
+        if fb_local_max > fb_max_val:
+            fb_max_val = fb_local_max
+            fb_id = v + fb_local_id
+
+    if max_val <= 0.0:
+        if fb_max_val > 0.0:
+            recovered_id = fb_id
+        elif has_draft:
+            recovered_id = draft_token_id
+    recovered_id = tl.minimum(tl.maximum(recovered_id, 0), vocab_size - 1)
     tl.store(output_token_ids_ptr + token_idx, recovered_id)

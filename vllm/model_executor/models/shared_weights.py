@@ -34,20 +34,26 @@ def should_share(draft_model, flag, draft, target, *, legacy=False):
     if target is None:
         return False
     if legacy:
-        target_weight = getattr(target, "weight", None)
-        draft_weight = getattr(draft, "weight", None)
+        target_weight = getattr(
+            target, "_sm70_uva_host_weight_cpu", getattr(target, "weight", None)
+        )
+        draft_weight = getattr(
+            draft, "_sm70_uva_host_weight_cpu", getattr(draft, "weight", None)
+        )
         return (
             isinstance(target_weight, torch.Tensor)
             and isinstance(draft_weight, torch.Tensor)
             and torch.equal(target_weight.cpu(), draft_weight.cpu())
         )
-    weight = draft.weight
+    weight = getattr(draft, "_sm70_uva_host_weight_cpu", draft.weight)
+    target_w = getattr(target, "_sm70_uva_host_weight_cpu", target.weight)
     if (
         weight.is_cuda
-        and torch.cuda.mem_get_info(weight.device)[0] < weight.numel() * 2
+        and target_w.is_cuda
+        and torch.cuda.mem_get_info(weight.device)[0] >= weight.numel() * 2
     ):
-        return torch.equal(weight.cpu(), target.weight.cpu())
-    return torch.equal(weight, target.weight)
+        return torch.equal(weight, target_w)
+    return torch.equal(weight.cpu(), target_w.cpu())
 
 
 def bind_shared(owner, name, value):

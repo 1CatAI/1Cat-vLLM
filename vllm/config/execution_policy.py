@@ -88,7 +88,9 @@ class ExecutionPolicy(BaseExecutionPolicy):
 class GraphPolicy(ExecutionPolicy):
     """Execution policy owned by compilation_config.runtime."""
 
-    legacy_inputs: dict[str, str | None] = Field(default_factory=dict, init=False)
+    legacy_inputs: dict[str, str | None] = Field(
+        default_factory=dict, init=False, repr=False
+    )
     """Original graph inputs for existing native parser projections."""
     decode_partition: int | None = Field(default=None, init=False)
     """Parsed partition override; None retains dynamic context selection."""

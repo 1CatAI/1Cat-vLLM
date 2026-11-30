@@ -199,6 +199,36 @@ def apply_sdpa(
     (batch_size x seq_len x num_heads x head_size)
     """
     q, k, v = (einops.rearrange(x, "b s h d -> b h s d") for x in [q, k, v])
+    is_sm70_cuda = (
+        q.is_cuda
+        and current_platform.is_cuda()
+        and not current_platform.has_device_capability(80)
+    )
+    if is_sm70_cuda:
+        # Ensure contiguous layout so PyTorch Cutlass mem_efficient_sdp runs
+        # on SM70 instead of silently falling back to O(S^2) math_sdp.
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        # Bound worst-case fallback memory on ultra-high-res images (e.g. 4K+)
+        # by chunking along query length when S > 4096.
+        seq_len = q.shape[2]
+        if seq_len > 4096:
+            chunks = []
+            for start in range(0, seq_len, 2048):
+                q_chunk = q[:, :, start : start + 2048, :]
+                chunks.append(
+                    F.scaled_dot_product_attention(
+                        q_chunk,
+                        k,
+                        v,
+                        dropout_p=0.0,
+                        scale=scale,
+                        enable_gqa=enable_gqa,
+                    )
+                )
+            output = torch.cat(chunks, dim=2)
+            return einops.rearrange(output, "b h s d -> b s h d ")
     output = F.scaled_dot_product_attention(
         q, k, v, dropout_p=0.0, scale=scale, enable_gqa=enable_gqa
     )

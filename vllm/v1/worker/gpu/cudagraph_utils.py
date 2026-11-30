@@ -591,6 +591,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         self._long_attention_graphs: dict[
             BatchExecutionDescriptor, BatchExecutionDescriptor
         ] = {}
+        from vllm.runtime_resources import runtime_resources_for
         from vllm.v1.attention.ops.sm70_grouped_long import (
             long_attention_batch_query_rows,
             long_attention_enabled,
@@ -602,8 +603,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         )
 
         attention_options = vllm_config.attention_config.flash_v100.options
+        vram_budget = runtime_resources_for(vllm_config).get("gpu_memory_budget_bytes")
+        tight_vram = isinstance(vram_budget, int) and 0 < vram_budget <= (18 << 30)
         if (
-            long_attention_enabled(attention_options)
+            not tight_vram
+            and long_attention_enabled(attention_options)
             and current_platform.is_cuda()
             and current_platform.is_device_capability((7, 0))
             and self.dp_size == 1

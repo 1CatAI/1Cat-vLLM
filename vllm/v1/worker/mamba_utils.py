@@ -256,6 +256,7 @@ def postprocess_mamba_fused_kernel(
         curr_src = (src_addr + i + offsets).to(tl.pointer_type(tl.uint8))
         curr_dst = (dst_addr + i + offsets).to(tl.pointer_type(tl.uint8))
         data = tl.load(curr_src, mask=mask)
+        tl.debug_barrier()
         tl.store(curr_dst, data, mask=mask)
 
 

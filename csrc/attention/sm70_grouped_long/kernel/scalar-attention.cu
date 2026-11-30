@@ -1489,9 +1489,9 @@ at::Tensor scalar_attention_int8_pth_candidate(
                   q.sizes() == at::IntArrayRef({1, 6, 256}) && q.is_contiguous(),
               "Scalar INT8 PTH q1 requires contiguous FP16 [1,6,256]");
   TORCH_CHECK(k.dim() == 4 && k.size(2) == 1 && k.size(3) == 256 &&
-                  k.size(1) > 0 && k.scalar_type() == at::kChar &&
+                  k.size(1) >= 16 && k.scalar_type() == at::kChar &&
                   v.sizes() == k.sizes() && v.scalar_type() == at::kChar,
-              "Scalar INT8 PTH q1 requires int8 [pages,page,1,256]");
+              "Scalar INT8 PTH q1 requires int8 [pages,page>=16,1,256]");
   TORCH_CHECK(k_scales.dim() == 3 && v_scales.sizes() == k_scales.sizes() &&
                   k_scales.scalar_type() == at::kFloat &&
                   v_scales.scalar_type() == at::kFloat &&
@@ -1552,12 +1552,14 @@ at::Tensor scalar_attention_int8_pth_candidate(
           k.stride(0), k.stride(1), v.stride(0), v.stride(1),
           k_scales.stride(0), k_scales.stride(1), v_scales.stride(0),
           v_scales.stride(1), scale);
+  const int reduce_max_partitions = static_cast<int>(std::min<int64_t>(
+      partitions, (table.size(1) * k.size(1) + 1023) / 1024));
   flash_attention_decode_reduce_kernel<256, 1024, 0, float>
       <<<dim3(1, 6, 1), 256, 0, stream>>>(
           partial.data_ptr<float>(), maximum.data_ptr<float>(),
           sums.data_ptr<float>(), lengths.data_ptr<int>(),
           active.data_ptr<int>(), reinterpret_cast<__half*>(out.data_ptr()), 1,
-          static_cast<int>(partitions), 6, partial.stride(0), partial.stride(1),
+          reduce_max_partitions, 6, partial.stride(0), partial.stride(1),
           partial.stride(2), maximum.stride(0), maximum.stride(1),
           out.stride(0), out.stride(1), 0, 0, 0, 0);
   C10_CUDA_KERNEL_LAUNCH_CHECK();

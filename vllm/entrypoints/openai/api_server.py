@@ -355,6 +355,45 @@ async def init_app_state(
 
     await collect_worker_reports(engine_client, vllm_config)
     state.args = args
+
+    from vllm.entrypoints.serve.sm70.status_monitor import OneCatStatusMonitor
+    from vllm.entrypoints.serve.sm70.studio_launcher import CompanionStudioManager
+    from vllm.sm70_profiles.summary import format_sm70_ready_banner
+
+    status_monitor = OneCatStatusMonitor(vllm_config)
+    status_monitor.start()
+    state.onecat_status_monitor = status_monitor
+
+    studio_mgr = CompanionStudioManager()
+    api_key_list = [
+        k for k in (getattr(args, "api_key", None) or [envs.VLLM_API_KEY]) if k
+    ]
+    studio_url = studio_mgr.start(
+        vllm_host=getattr(args, "host", None),
+        vllm_port=int(getattr(args, "port", None) or 8000),
+        model_path=str(args.model),
+        served_model_name=str(served_model_names[0]),
+        api_key=api_key_list[0] if api_key_list else None,
+        requested_studio_port=getattr(args, "studio_port", None),
+        disabled=bool(getattr(args, "disable_studio", False)),
+    )
+    state.onecat_studio_manager = studio_mgr
+    state.onecat_studio_url = studio_url
+    state.onecat_studio_port = studio_mgr.port
+
+    if getattr(vllm_config, "sm70_auto_profile_report", None) or (
+        getattr(vllm_config, "sm70_acceleration_report", None) or {}
+    ).get("sm70"):
+        logger.info(
+            "\n%s",
+            format_sm70_ready_banner(
+                vllm_config,
+                host=getattr(args, "host", None),
+                port=getattr(args, "port", None),
+                studio_url=studio_url,
+                studio_status=studio_mgr.status,
+            ),
+        )
     resolved_chat_template = load_chat_template(args.chat_template)
 
     # Merge default_mm_loras into the static lora_modules

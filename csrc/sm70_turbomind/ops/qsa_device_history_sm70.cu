@@ -45,6 +45,12 @@ struct Args {
   float* wout;
   float* wstate;
   int64_t qs0, qs1, is0, ts0, os0, os1, gs0, gs1, rs0, ls0;
+  // Separate-plane GPU-KV INT8 pointers & element strides (when GPU_INT8=true).
+  const int8_t* k_cache;
+  const int8_t* v_cache;
+  const float* k_scales;
+  const float* v_scales;
+  int64_t kb_s, kt_s, vb_s, vt_s, ksb_s, kst_s, vsb_s, vst_s;
 };
 
 __device__ __forceinline__ float fast_exp2(float x) {
@@ -571,7 +577,7 @@ __device__ __forceinline__ void merge_head(const Args& a, int row, int head,
 // used, with the same arithmetic as `partial` (half(e4m3 * scale), FP32
 // QK/PV). Half the tile footprint fits three CTAs per SM.
 constexpr int KP = 272;  // 8-bit tile row stride (bytes)
-template <bool IS_INT8 = false>
+template <bool IS_INT8 = false, bool GPU_INT8 = false>
 __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
   const int row = blockIdx.y, split = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -583,8 +589,10 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
   __shared__ float lut[256];
   if constexpr (!IS_INT8) lut[t] = e4m3(t);
   const int req = a.requests[row];
-  const int64_t position = a.positions[row];
-  const int length = req >= 0 && req < a.num_requests ? a.lengths[req] : 0;
+  const int64_t position = a.positions ? a.positions[row] : INT64_MAX;
+  const int length = (a.lengths && req >= 0 && req < a.num_requests)
+                         ? a.lengths[req]
+                         : INT_MAX;
   if (t < C) {
     const int col = split * C + t;
     const int logical = col < a.width ? a.indices[row * a.is0 + col] : -1;
@@ -597,8 +605,21 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
         slot = int64_t(physical) * a.page + logical % a.page;
     }
     slots[t] = slot;
-    kscale[t] = slot >= 0 ? __ldg(a.scales + slot * 2) : 0.f;
-    vscale[t] = slot >= 0 ? __ldg(a.scales + slot * 2 + 1) : 0.f;
+    if constexpr (GPU_INT8) {
+      if (slot >= 0) {
+        const int block = slot / a.page, off = slot % a.page;
+        kscale[t] = __ldg(a.k_scales + int64_t(block) * a.ksb_s +
+                          int64_t(off) * a.kst_s);
+        vscale[t] = __ldg(a.v_scales + int64_t(block) * a.vsb_s +
+                          int64_t(off) * a.vst_s);
+      } else {
+        kscale[t] = 0.f;
+        vscale[t] = 0.f;
+      }
+    } else {
+      kscale[t] = slot >= 0 ? __ldg(a.scales + slot * 2) : 0.f;
+      vscale[t] = slot >= 0 ? __ldg(a.scales + slot * 2 + 1) : 0.f;
+    }
   }
   const int head = t / 32, d8 = (t % 32) * 8;
   const uint4 qv = head < H ? __ldg(reinterpret_cast<const uint4*>(
@@ -616,10 +637,17 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
     vraw[i] = make_uint2(0, 0);
     if (slot >= 0) {
       const int block = slot / a.page, off = slot % a.page;
-      const int64_t base = (int64_t(block) * 2 * a.page + off) * D + dim;
-      kraw = __ldg(reinterpret_cast<const uint2*>(a.history + base));
-      vraw[i] = __ldg(reinterpret_cast<const uint2*>(a.history + base +
-                                                     int64_t(a.page) * D));
+      if constexpr (GPU_INT8) {
+        kraw = __ldg(reinterpret_cast<const uint2*>(
+            a.k_cache + int64_t(block) * a.kb_s + int64_t(off) * a.kt_s + dim));
+        vraw[i] = __ldg(reinterpret_cast<const uint2*>(
+            a.v_cache + int64_t(block) * a.vb_s + int64_t(off) * a.vt_s + dim));
+      } else {
+        const int64_t base = (int64_t(block) * 2 * a.page + off) * D + dim;
+        kraw = __ldg(reinterpret_cast<const uint2*>(a.history + base));
+        vraw[i] = __ldg(reinterpret_cast<const uint2*>(a.history + base +
+                                                       int64_t(a.page) * D));
+      }
     }
     *reinterpret_cast<uint2*>(&tile[token][dim]) = kraw;
   }
@@ -1310,7 +1338,8 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
 // per-key K scale multiplies the FP32 score and the per-key V scale the PV
 // weight. QK on tensor cores with FP32 accumulation and softmax; PV in FP32
 // FMAs, or with MMA_PV on tensor cores (FP16 weights, FP32 accumulation).
-template <int MIN_BLOCKS, bool MMA_PV, bool IS_INT8 = false>
+template <int MIN_BLOCKS, bool MMA_PV, bool IS_INT8 = false,
+          bool GPU_INT8 = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
   const int row = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -1324,9 +1353,9 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
   __shared__ float kscale[3][C], vscale[3][C];
   __shared__ float alpha[8], denom[8];
   const int req = a.requests[row];
-  const int64_t position = a.positions[row];
+  const int64_t position = a.positions ? a.positions[row] : INT64_MAX;
   const bool live = req >= 0 && req < a.num_requests;
-  const int length = live ? a.lengths[req] : 0;
+  const int length = (live && a.lengths) ? a.lengths[req] : INT_MAX;
   const int ntiles = (a.width + C - 1) / C;
   // Locate stages (threads t < C, key t of the located tile).
   int logical = -1;
@@ -1348,12 +1377,30 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
     }
   };
   // Scales: for E4M3, times 2^8 because tiles decode to value * 2^-8;
-  // for INT8, tiles decode to exact integer values (factor 1).
+  // for INT8, K uses factor 1 while V pre-boosts by 127.0f so p * vscale
+  // stays in FP16 normal range without ever exceeding 65504.0f (rescaled by
+  // 1/127.0f at emit, 0 loop cost).
   auto stage_scales = [&]() {
-    constexpr float kDecodeFactor = IS_INT8 ? 1.f : 256.f;
-    found_k = found >= 0 ? __ldg(a.scales + found * 2) * kDecodeFactor : 0.f;
-    found_v =
-        found >= 0 ? __ldg(a.scales + found * 2 + 1) * kDecodeFactor : 0.f;
+    constexpr float kKDecodeFactor = IS_INT8 ? 1.f : 256.f;
+    constexpr float kVDecodeFactor = IS_INT8 ? 127.f : 256.f;
+    if constexpr (GPU_INT8) {
+      if (found >= 0) {
+        const int block = found / a.page, off = found % a.page;
+        found_k = __ldg(a.k_scales + int64_t(block) * a.ksb_s +
+                        int64_t(off) * a.kst_s) *
+                  kKDecodeFactor;
+        found_v = __ldg(a.v_scales + int64_t(block) * a.vsb_s +
+                        int64_t(off) * a.vst_s) *
+                  kVDecodeFactor;
+      } else {
+        found_k = 0.f;
+        found_v = 0.f;
+      }
+    } else {
+      found_k = found >= 0 ? __ldg(a.scales + found * 2) * kKDecodeFactor : 0.f;
+      found_v =
+          found >= 0 ? __ldg(a.scales + found * 2 + 1) * kVDecodeFactor : 0.f;
+    }
   };
   auto stage_store = [&](int b) {
     if (t < C) {
@@ -1373,9 +1420,17 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
       raw[i] = make_uint2(0, 0);
       if (slot >= 0) {
         const int block = slot / a.page, off = slot % a.page;
-        raw[i] = __ldg(reinterpret_cast<const uint2*>(
-            a.history + (int64_t(block) * 2 * a.page + off) * D + dim +
-            (kv ? int64_t(a.page) * D : 0)));
+        if constexpr (GPU_INT8) {
+          const int8_t* ptr = kv ? (a.v_cache + int64_t(block) * a.vb_s +
+                                    int64_t(off) * a.vt_s + dim)
+                                 : (a.k_cache + int64_t(block) * a.kb_s +
+                                    int64_t(off) * a.kt_s + dim);
+          raw[i] = __ldg(reinterpret_cast<const uint2*>(ptr));
+        } else {
+          raw[i] = __ldg(reinterpret_cast<const uint2*>(
+              a.history + (int64_t(block) * 2 * a.page + off) * D + dim +
+              (kv ? int64_t(a.page) * D : 0)));
+        }
       }
     }
   };
@@ -1547,7 +1602,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
   }
   __syncthreads();
   auto emit = [&](int h, int dim, float sum) {
-    float value = denom[h] > 0 ? __fdiv_rn(sum, denom[h]) : 0.f;
+    constexpr float kInvVBoost = IS_INT8 ? (1.f / 127.f) : 1.f;
+    float value = denom[h] > 0 ? __fdiv_rn(sum * kInvVBoost, denom[h]) : 0.f;
     if (a.window) {
       a.partial[(int64_t(row) * H + h) * D + dim] = value;
       return;
@@ -2285,9 +2341,7 @@ __global__ __launch_bounds__(256) void protect_hot_kernel(
 
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     const int64_t visible = max(min(pos + 1, len), static_cast<int64_t>(0));
-    const int64_t selected_count =
-        min(visible / 4, static_cast<int64_t>(width / 4)) * 4 +
-        min(visible % 4, static_cast<int64_t>(width % 4));
+    const int64_t selected_count = min(visible, static_cast<int64_t>(width));
     virtual_positions[row] = selected_count - 1;
     virtual_lengths[row] = static_cast<int32_t>(selected_count);
   }
@@ -3595,6 +3649,163 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
       "Tensor(a!) out, int my_buf_ptr, int peer_buf_ptr, "
       "Tensor(b!) seq_state, int dcp_rank) -> ()");
   m.impl("dcp2_combine_gate", torch::kCUDA, &dcp2_p2p::dcp2_combine_gate_out);
+  m.def(
+      "run_gpu_kv_int8(Tensor q, Tensor k_cache, Tensor v_cache, "
+      "Tensor k_scales, Tensor v_scales, Tensor indices, Tensor table, "
+      "Tensor requests, Tensor? positions, Tensor? lengths, Tensor(a!) out, "
+      "Tensor? gate=None, Tensor(b!)? lse=None, Tensor(c!)? partial=None, "
+      "Tensor(d!)? state=None) -> ()");
+  m.impl(
+      "run_gpu_kv_int8", torch::kCUDA,
+      [](torch::Tensor q, torch::Tensor k_cache, torch::Tensor v_cache,
+         torch::Tensor k_scales, torch::Tensor v_scales, torch::Tensor indices,
+         torch::Tensor table, torch::Tensor requests,
+         std::optional<torch::Tensor> positions,
+         std::optional<torch::Tensor> lengths, torch::Tensor out,
+         std::optional<torch::Tensor> gate, std::optional<torch::Tensor> lse,
+         std::optional<torch::Tensor> partial,
+         std::optional<torch::Tensor> state) {
+        const c10::cuda::CUDAGuard guard(q.device());
+        TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf &&
+                    q.dim() == 3 && q.size(0) > 0 && q.size(1) % 6 == 0 &&
+                    q.size(2) == 256 && q.stride(2) == 1);
+        TORCH_CHECK(k_cache.is_cuda() && v_cache.is_cuda() &&
+                    k_cache.scalar_type() == at::kChar &&
+                    v_cache.scalar_type() == at::kChar && k_cache.dim() == 4 &&
+                    v_cache.dim() == 4 && k_cache.sizes() == v_cache.sizes() &&
+                    k_cache.size(2) == 1 && k_cache.size(3) == 256 &&
+                    k_cache.stride(3) == 1 && v_cache.stride(3) == 1);
+        TORCH_CHECK(
+            k_scales.is_cuda() && v_scales.is_cuda() &&
+            k_scales.scalar_type() == at::kFloat &&
+            v_scales.scalar_type() == at::kFloat && k_scales.dim() == 3 &&
+            v_scales.dim() == 3 && k_scales.size(0) == k_cache.size(0) &&
+            k_scales.size(1) == k_cache.size(1) && k_scales.size(2) == 1 &&
+            v_scales.sizes() == k_scales.sizes());
+        TORCH_CHECK(indices.is_cuda() && indices.scalar_type() == at::kInt &&
+                    indices.dim() == 2 && indices.size(0) == q.size(0) &&
+                    indices.size(1) > 0 && indices.stride(1) == 1);
+        TORCH_CHECK(table.is_cuda() && table.scalar_type() == at::kInt &&
+                    table.dim() == 2 && table.stride(1) == 1 &&
+                    requests.is_cuda() && requests.scalar_type() == at::kInt &&
+                    requests.numel() == q.size(0) && requests.is_contiguous());
+        if (positions) {
+          TORCH_CHECK(
+              positions->is_cuda() && positions->scalar_type() == at::kLong &&
+              positions->numel() == q.size(0) && positions->is_contiguous());
+        }
+        if (lengths) {
+          TORCH_CHECK(
+              lengths->is_cuda() && lengths->scalar_type() == at::kInt &&
+              lengths->numel() == table.size(0) && lengths->is_contiguous());
+        }
+        const bool out_is_f32 = out.scalar_type() == at::kFloat;
+        TORCH_CHECK(out.is_cuda() && out.sizes() == q.sizes() &&
+                    (out.scalar_type() == at::kHalf || out_is_f32) &&
+                    out.stride(2) == 1);
+        if (gate) {
+          TORCH_CHECK(gate->is_cuda() && gate->sizes() == q.sizes() &&
+                      gate->scalar_type() == at::kHalf && gate->stride(2) == 1);
+        }
+        if (lse) {
+          TORCH_CHECK(lse->is_cuda() && lse->scalar_type() == at::kFloat &&
+                      lse->dim() == 2 && lse->size(0) == q.size(0) &&
+                      lse->size(1) == q.size(1) && lse->stride(1) == 1);
+        }
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+                    q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0);
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(k_cache.data_ptr()) % 8 == 0 &&
+                    reinterpret_cast<uintptr_t>(v_cache.data_ptr()) % 8 == 0 &&
+                    k_cache.stride(0) % 8 == 0 && k_cache.stride(1) % 8 == 0 &&
+                    v_cache.stride(0) % 8 == 0 && v_cache.stride(1) % 8 == 0);
+        const int64_t M = q.size(0);
+        const int64_t total_heads = q.size(1);
+        const int64_t width = indices.size(1);
+        const int splits = static_cast<int>((width + 63) / 64);
+        const bool use_splitk = (M <= 32 && splits <= 64);
+        torch::Tensor partial_buf, state_buf;
+        if (use_splitk) {
+          const int64_t need_p = M * 6 * splits * 256;
+          const int64_t need_s = M * 6 * splits * 2;
+          if (partial && partial->is_cuda() &&
+              partial->scalar_type() == at::kFloat &&
+              partial->is_contiguous() && partial->numel() >= need_p) {
+            partial_buf = *partial;
+          } else {
+            partial_buf = at::empty({need_p}, q.options().dtype(at::kFloat));
+          }
+          if (state && state->is_cuda() && state->scalar_type() == at::kFloat &&
+              state->is_contiguous() && state->numel() >= need_s) {
+            state_buf = *state;
+          } else {
+            state_buf = at::empty({need_s}, q.options().dtype(at::kFloat));
+          }
+        }
+        const auto stream = at::cuda::getCurrentCUDAStream();
+        for (int64_t h0 = 0; h0 < total_heads; h0 += 6) {
+          auto q_sl = q.narrow(1, h0, 6);
+          auto o_sl = out.narrow(1, h0, 6);
+          device_qsa::Args a{};
+          a.q = reinterpret_cast<const half*>(q_sl.data_ptr());
+          a.k_cache = k_cache.data_ptr<int8_t>();
+          a.v_cache = v_cache.data_ptr<int8_t>();
+          a.k_scales = k_scales.data_ptr<float>();
+          a.v_scales = v_scales.data_ptr<float>();
+          a.kb_s = k_cache.stride(0);
+          a.kt_s = k_cache.stride(1);
+          a.vb_s = v_cache.stride(0);
+          a.vt_s = v_cache.stride(1);
+          a.ksb_s = k_scales.stride(0);
+          a.kst_s = k_scales.stride(1);
+          a.vsb_s = v_scales.stride(0);
+          a.vst_s = v_scales.stride(1);
+          a.indices = indices.data_ptr<int>();
+          a.table = table.data_ptr<int>();
+          a.requests = requests.data_ptr<int>();
+          a.positions = positions ? positions->data_ptr<int64_t>() : nullptr;
+          a.lengths = lengths ? lengths->data_ptr<int>() : nullptr;
+          a.out =
+              out_is_f32 ? nullptr : reinterpret_cast<half*>(o_sl.data_ptr());
+          a.out_f32 = out_is_f32 ? o_sl.data_ptr<float>() : nullptr;
+          if (gate) {
+            auto g_sl = gate->narrow(1, h0, 6);
+            a.gate = reinterpret_cast<const half*>(g_sl.data_ptr());
+            a.gs0 = g_sl.stride(0);
+            a.gs1 = g_sl.stride(1);
+          }
+          if (lse) {
+            auto l_sl = lse->narrow(1, h0, 6);
+            a.lse = l_sl.data_ptr<float>();
+            a.ls0 = l_sl.stride(0);
+          }
+          a.M = static_cast<int>(M);
+          a.blocks = static_cast<int>(k_cache.size(0));
+          a.page = static_cast<int>(k_cache.size(1));
+          a.width = static_cast<int>(width);
+          a.table_width = static_cast<int>(table.size(1));
+          a.num_requests = static_cast<int>(table.size(0));
+          a.tiles = 1;
+          a.splits = splits;
+          a.qs0 = q_sl.stride(0);
+          a.qs1 = q_sl.stride(1);
+          a.is0 = indices.stride(0);
+          a.ts0 = table.stride(0);
+          a.os0 = o_sl.stride(0);
+          a.os1 = o_sl.stride(1);
+          if (use_splitk) {
+            a.partial = partial_buf.data_ptr<float>();
+            a.state = state_buf.data_ptr<float>();
+            const dim3 grid(a.splits, a.M);
+            device_qsa::partial_fp8_lite<true, true>
+                <<<grid, 256, 0, stream>>>(a);
+            device_qsa::merge_n<6><<<a.M * 6, 256, 0, stream>>>(a);
+          } else {
+            device_qsa::rows_fp8<3, true, true, true>
+                <<<a.M, 256, 0, stream>>>(a);
+          }
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      });
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

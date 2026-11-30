@@ -255,8 +255,7 @@ def _protect(
     )
     if tl.program_id(1) == 0:
         visible = tl.maximum(tl.minimum(position + 1, length), 0)
-        selected_count = tl.minimum(visible // 4, Width // 4) * 4
-        selected_count += tl.minimum(visible % 4, Width % 4)
+        selected_count = tl.minimum(visible, Width)
         tl.store(VirtualPositions + row, selected_count - 1)
         tl.store(VirtualLengths + row, selected_count)
     valid = (columns < Width) & (logical >= 0) & (logical <= position)
@@ -929,10 +928,27 @@ class HostQSAKV:
         if not self._gpu_cache_cap or self._gpu_page_cache_hist is None:
             return
         sources_np = plan[7]
+        # Keep only the most recent unique pages up to _gpu_cache_cap so a
+        # single copy_qsa_pages launch never maps two source pages onto the
+        # same ring slot, and wait for any pending D2H read before overwriting
+        # GPU cache slots.
+        selected: list[tuple[int, int]] = []
+        seen_blks: set[int] = set()
+        for idx in range(k - 1, start_idx - 1, -1):
+            phys_blk = int(sources_np[idx])
+            if phys_blk in seen_blks:
+                continue
+            seen_blks.add(phys_blk)
+            selected.append((phys_blk, idx))
+            if len(selected) >= self._gpu_cache_cap:
+                break
+        if not selected:
+            return
+        selected.reverse()
+        self.sync_pending_d2h()
         dst_slots = []
         src_idxs = []
-        for idx in range(start_idx, k):
-            phys_blk = int(sources_np[idx])
+        for phys_blk, idx in selected:
             sl = self._alloc_gpu_cache_slot(phys_blk)
             dst_slots.append(sl)
             src_idxs.append(idx)
@@ -955,48 +971,75 @@ class HostQSAKV:
         sources_np = plan[7]
         if not self._gpu_cache_cap or self._gpu_page_cache_hist is None:
             return
-        dst_slots = []
-        src_idxs = []
-        phys_blks = []
-        for idx in range(start_idx, k):
-            phys_blk = int(sources_np[idx])
-            sl = self._alloc_gpu_cache_slot(phys_blk)
-            dst_slots.append(sl)
-            src_idxs.append(idx)
-            phys_blks.append(phys_blk)
         dev = history.device
-        dst_t, src_t = self._copy_page_pairs_async(dst_slots, src_idxs)
-        torch.ops.vllm_sm70_fn_prefill.copy_qsa_pages(
-            self._gpu_page_cache_hist,
-            self._gpu_page_cache_scales if self.fp8 else None,
-            history,
-            scales if self.fp8 else None,
-            dst_t,
-            src_t,
-        )
-        ready = torch.cuda.Event()
-        ready.record(torch.cuda.current_stream(dev))
-        if self._pending_d2h_event is not None:
-            d2h_stream.wait_event(self._pending_d2h_event)
-        d2h_stream.wait_event(ready)
-        with torch.cuda.stream(d2h_stream):
-            torch.ops.vllm_sm70_fn_prefill.async_persist_qsa_pages_batch(
-                self.history,
-                self.scales if self.fp8 else None,
+        cap = self._gpu_cache_cap
+        idx = start_idx
+        while idx < k:
+            # Wait for any in-flight D2H DMA on current_stream before reusing
+            # GPU page cache slots, and bound each batch to <= cap distinct
+            # slots so ring wrap-around cannot overwrite an earlier page
+            # before d2h_stream persists it to host memory.
+            self.sync_pending_d2h()
+            dst_slots: list[int] = []
+            src_idxs: list[int] = []
+            phys_blks: list[int] = []
+            used_slots: set[int] = set()
+            while idx < k and len(dst_slots) < cap:
+                phys_blk = int(sources_np[idx])
+                existing = int(self._gpu_cache_slot_of_block[phys_blk])
+                if existing >= 0 and existing in used_slots:
+                    break
+                sl = self._alloc_gpu_cache_slot(phys_blk)
+                if sl in used_slots:
+                    break
+                used_slots.add(sl)
+                dst_slots.append(sl)
+                src_idxs.append(idx)
+                phys_blks.append(phys_blk)
+                idx += 1
+            if not dst_slots:
+                break
+            dst_t, src_t = self._copy_page_pairs_async(dst_slots, src_idxs)
+            torch.ops.vllm_sm70_fn_prefill.copy_qsa_pages(
                 self._gpu_page_cache_hist,
                 self._gpu_page_cache_scales if self.fp8 else None,
-                phys_blks,
-                dst_slots,
+                history,
+                scales if self.fp8 else None,
+                dst_t,
+                src_t,
             )
-            done = torch.cuda.Event()
-            done.record(d2h_stream)
-            self._pending_d2h_event = done
+            ready = torch.cuda.Event()
+            ready.record(torch.cuda.current_stream(dev))
+            if self._pending_d2h_event is not None:
+                d2h_stream.wait_event(self._pending_d2h_event)
+            d2h_stream.wait_event(ready)
+            with torch.cuda.stream(d2h_stream):
+                torch.ops.vllm_sm70_fn_prefill.async_persist_qsa_pages_batch(
+                    self.history,
+                    self.scales if self.fp8 else None,
+                    self._gpu_page_cache_hist,
+                    self._gpu_page_cache_scales if self.fp8 else None,
+                    phys_blks,
+                    dst_slots,
+                )
+                done = torch.cuda.Event()
+                done.record(d2h_stream)
+                self._pending_d2h_event = done
 
     def write(self, key: torch.Tensor, value: torch.Tensor, slots: torch.Tensor):
         if key.shape[1:] != (1, self.dim) or value.shape != key.shape:
             raise ValueError("Host KV writer requires one local KV head")
         if slots.numel():
             self.sync_pending_d2h()
+            if (
+                self._gpu_cache_cap > 0
+                and slots.numel() > 64
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # Metadata builder only tracks fine-grained dirty blocks for
+                # small/decode batches; any larger non-staged direct write to
+                # host history must drop cached GPU copies to avoid stale reads.
+                self.clear_gpu_page_cache()
             _write[(slots.numel(),)](
                 key,
                 value,
@@ -1374,10 +1417,23 @@ class HostQSAKV:
             miss_ranges.append((m_start, m_prev + 1))
             for m_lo, m_hi in miss_ranges:
                 self._stage_range_from_host(plan, history, scales, m_lo, m_hi)
+            # Populate at most _gpu_cache_cap unique most-recent miss pages so
+            # ring wrap-around cannot alias two pages onto the same cache slot.
+            miss_selected: list[tuple[int, int]] = []
+            seen_miss_blks: set[int] = set()
+            for mi in reversed(miss_indices):
+                phys_blk = int(sources_np[mi])
+                if phys_blk in seen_miss_blks:
+                    continue
+                seen_miss_blks.add(phys_blk)
+                miss_selected.append((phys_blk, mi))
+                if len(miss_selected) >= self._gpu_cache_cap:
+                    break
+            miss_selected.reverse()
             inst_dst = []
             inst_src = []
-            for mi in miss_indices:
-                sl = self._alloc_gpu_cache_slot(int(sources_np[mi]))
+            for phys_blk, mi in miss_selected:
+                sl = self._alloc_gpu_cache_slot(phys_blk)
                 inst_dst.append(sl)
                 inst_src.append(mi)
             dst_c, src_c = self._copy_page_pairs_async(inst_dst, inst_src)

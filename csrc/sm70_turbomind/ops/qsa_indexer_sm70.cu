@@ -35,6 +35,7 @@ constexpr int kTopKThreads = 256;
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
 __device__ __forceinline__ uint32_t ordered_float_bits(float value) {
+  if (isnan(value)) return 0u;
   if (value == 0.0f) value = 0.0f;
   const uint32_t bits = __float_as_uint(value);
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
@@ -635,11 +636,28 @@ __global__ __launch_bounds__(kTopKThreads) void qsa_multicta_topk_kernel(
       }
       __syncthreads();
     } else if (thresh_count <= static_cast<uint32_t>(kTopK)) {
-      // Pack only the differing bits of key + (~idx) so CUB runs ~half as many
-      // radix passes (e.g. 35 bits at 250K vs 64 bits).
-      const int key_bits = (thresh_bin >= 63u && thresh_bin <= 462u)
-                               ? 19
-                               : (thresh_bin == 32u ? 1 : 26);
+      // Pack only the differing offset bits of key + (~idx) so CUB runs ~half
+      // as many radix passes (e.g. 35 bits at 250K vs 64 bits).
+      // Subtract the exact coarse bin base so non-power-of-two aligned bins
+      // (specifically >= 463 starting at 0xc7000000u) never wrap modulo 2^26.
+      uint32_t bin_base = 0u;
+      int key_bits = 26;
+      if (thresh_bin < 32u) {
+        bin_base = thresh_bin << 26;
+        key_bits = 26;
+      } else if (thresh_bin == 32u) {
+        bin_base = 0x80000000u;
+        key_bits = 1;
+      } else if (thresh_bin <= 62u) {
+        bin_base = 0x80000000u + ((thresh_bin - 33u) << 25);
+        key_bits = 25;
+      } else if (thresh_bin <= 462u) {
+        bin_base = 0xba800000u + ((thresh_bin - 63u) << 19);
+        key_bits = 19;
+      } else {
+        bin_base = 0xc7000000u + ((thresh_bin - 463u) << 25);
+        key_bits = 25;
+      }
       const uint32_t key_mask = (1u << key_bits) - 1u;
       const uint32_t idx_mask =
           idx_bits == 32 ? 0xffffffffu : ((1u << idx_bits) - 1u);
@@ -649,7 +667,7 @@ __global__ __launch_bounds__(kTopKThreads) void qsa_multicta_topk_kernel(
       for (int j = 0; j < 2; ++j) {
         const uint32_t pos = tx * 2u + j;
         if (pos < thresh_count) {
-          const uint32_t k = load_tie_k(pos) & key_mask;
+          const uint32_t k = (load_tie_k(pos) - bin_base) & key_mask;
           const uint32_t inv_idx =
               (~static_cast<uint32_t>(load_tie_i(pos))) & idx_mask;
           // Bit (key_bits + idx_bits) = 1 guarantees all real items beat 0ULL.

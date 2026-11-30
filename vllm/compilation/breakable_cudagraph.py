@@ -428,6 +428,9 @@ class BreakableCUDAGraphWrapper:
             "breakable_cudagraph.sync_prev_onload",
             get_offloader().sync_prev_onload,
         )
+        from vllm._sm70_27b_prefill_ops import drain_all_prefill_prefetchers
+
+        drain_all_prefill_prefetchers()
         assert entry.capture is not None
         self._trace_call("breakable_cudagraph.replay", entry.capture.replay)
         return entry.output
