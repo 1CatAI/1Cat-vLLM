@@ -2110,6 +2110,30 @@ def _estimate_host_qsa_kv_device_bytes(
     )
 
 
+def _outside_gmu_host_qsa_credit(vllm_config: VllmConfig) -> int:
+    """Portion of outside-GMU VRAM headroom that can absorb HostQSAKV buffers.
+
+    Preserves a hard 1.5 GiB physical safety floor below total VRAM for CUDA
+    graphs, NCCL/IPC, and runtime allocator spikes; only headroom above that
+    floor credits against `host_qsa_device_reserve`.
+    """
+    gmu = float(getattr(vllm_config.cache_config, "gpu_memory_utilization", 0.9))
+    if gmu >= 1.0:
+        return 0
+    total_gpu_memory = 0
+    try:
+        from vllm.platforms import current_platform
+
+        if current_platform.is_cuda():
+            total_gpu_memory = int(current_platform.get_device_total_memory())
+    except Exception:
+        total_gpu_memory = 0
+    if total_gpu_memory <= 0:
+        return 0
+    outside_gmu_bytes = int(total_gpu_memory * (1.0 - gmu))
+    return max(0, outside_gmu_bytes - (1536 << 20))
+
+
 def _get_kv_cache_config_csa_linear(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -2180,7 +2204,13 @@ def _get_kv_cache_config_csa_linear(
             num_blocks_hint=state_blocks
             + max(history_blocks, _host_kv_history_blocks(vllm_config)),
         )
-        effective_available_memory = max(0, available_memory - host_qsa_device_reserve)
+        outside_gmu_credit = _outside_gmu_host_qsa_credit(vllm_config)
+        effective_host_qsa_reserve = max(
+            0, host_qsa_device_reserve - outside_gmu_credit
+        )
+        effective_available_memory = max(
+            0, available_memory - effective_host_qsa_reserve
+        )
         target_history_blocks = _cap_host_kv_history_blocks_by_ram(
             vllm_config,
             layout,
@@ -2203,7 +2233,7 @@ def _get_kv_cache_config_csa_linear(
         logger.info_once(
             "Host-KV fixed pools: %d state blocks x %d B, %d history blocks, "
             "history page %d B, %d active states; total %s GiB "
-            "(host_qsa_device_reserve=%s GiB)",
+            "(host_qsa_device_reserve=%s GiB, effective=%s GiB)",
             state_blocks,
             sum(layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))),
             history_blocks,
@@ -2211,11 +2241,12 @@ def _get_kv_cache_config_csa_linear(
             active_states,
             format_gib(required),
             format_gib(host_qsa_device_reserve),
+            format_gib(effective_host_qsa_reserve),
         )
         if required > effective_available_memory:
             raise ValueError(
                 f"Host-KV fixed pools need {format_gib(required)} GiB device "
-                f"memory (+ {format_gib(host_qsa_device_reserve)} GiB HostQSAKV "
+                f"memory (+ {format_gib(effective_host_qsa_reserve)} GiB HostQSAKV "
                 f"hot-cache/staging); {format_gib(available_memory)} GiB is available"
             )
         if vllm_config.cache_config.num_gpu_blocks_override is not None:

@@ -75,13 +75,10 @@ __device__ __forceinline__ void decode(unsigned packed, half2 scale,
 __device__ __forceinline__ half nvfp4_clamp_hmma_scale(half prepared) {
   // Clamp |prepared| <= 3.998046875 (0x43ff) so * 16384.0 <= 65504.0 (finite
   // FP16 max), preventing +/-inf * 0 = NaN inside decode(). Flush NaN -> 0.
-  const unsigned short bits = __half_as_ushort(prepared);
-  const unsigned short sign = bits & 0x8000U;
-  unsigned short mag = bits & 0x7fffU;
-  if (mag > 0x7c00U) return __ushort_as_half(0x0000U);
-  if (mag > 0x43ffU) mag = 0x43ffU;
-  return __hmul(__ushort_as_half(static_cast<unsigned short>(sign | mag)),
-                __ushort_as_half(0x7400U));
+  const float f = __half2float(prepared);
+  const float clamped =
+      (f == f) ? fminf(fmaxf(f, -3.998046875f), 3.998046875f) : 0.0f;
+  return __hmul(__float2half_rn(clamped), __ushort_as_half(0x7400U));
 }
 
 __device__ __forceinline__ half nvfp4_strict_hmma_scale(uint8_t scale_code,
@@ -95,8 +92,10 @@ __device__ __forceinline__ half nvfp4_strict_hmma_scale(uint8_t scale_code,
       mag < 8U ? sub_hi : (mag == 0x7fU ? 0x0000U : (mag << 7U) + 0x2000U);
   half_bits |= (code & 0x80U) << 8U;
   const half raw_scale = *reinterpret_cast<const half*>(&half_bits);
-  const half prepared = __float2half_rn(__half2float(raw_scale) * global_scale);
-  return nvfp4_clamp_hmma_scale(prepared);
+  const float prod = __half2float(raw_scale) * global_scale;
+  const float clamped =
+      (prod == prod) ? fminf(fmaxf(prod, -3.998046875f), 3.998046875f) : 0.0f;
+  return __hmul(__float2half_rn(clamped), __ushort_as_half(0x7400U));
 }
 
 #define PACKED_MMA(C, A0, A1, B0, B1)                               \

@@ -672,7 +672,10 @@ class VocabParallelEmbedding(PluggableLayer):
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         bounded_ref = getattr(self, "_sm70_bounded_head_ref", None)
         bounded = bounded_ref() if bounded_ref is not None else None
-        if bounded is not None:
+        # Only delegate small-k probes (<= 24) to bounded QPN8 certification;
+        # wide k=64 probes (T>0 compact target rejection) are much faster via
+        # dense FP16 lm_head + compact_half_topk(64).
+        if bounded is not None and selector_k <= 24:
             result = bounded.maybe_get_sm70_dflash2_top20(
                 hidden_states, selector_k, bias
             )
