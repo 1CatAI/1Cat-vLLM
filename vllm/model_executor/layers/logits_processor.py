@@ -741,6 +741,10 @@ class LogitsProcessor(PluggableLayer):
         fallback = None
         if local_logits is not None:
             fallback = lambda: self._gather_cached_logits(local_logits)
+        elif retain_local_logits:
+            fallback = lambda: self._apply_logits_transforms(
+                self._get_logits(hidden_states, lm_head, embedding_bias)
+            )
         return top_indices.to(torch.int64), top_vals.float(), fallback
 
     def _maybe_dump_top_token_margin(

@@ -360,9 +360,13 @@ def _resample_kernel(
         )
         p_lp = x - tl.load(P_LSE + req)
         q_lp = q - tl.load(Q_LSE + req)
-        # log(max(p - q, 0)) = log p + log(max(1 - q / p, 0))
+        # log(max(p - q, 0)) = log p + log(max(1 - q / p, 0)).
+        # If FP32 rounding makes ratio >= 1.0 everywhere (empty residual), fall
+        # back to target log-probs offset by -1e4 so any positive residual wins
+        # with probability 1 while an all-zero residual draws from target p
+        # instead of emitting bogus token 0.
         ratio = tl.exp(q_lp - p_lp)
-        residual = tl.where(ratio < 1.0, p_lp + tldevice.log1p(-ratio), float("-inf"))
+        residual = tl.where(ratio < 1.0, p_lp + tldevice.log1p(-ratio), p_lp - 10000.0)
     residual = tl.where(mask, residual, float("-inf")).to(tl.float32)
     value, idx = gumbel_noised_argmax(
         residual,

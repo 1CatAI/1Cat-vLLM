@@ -484,6 +484,15 @@ def _insert_resampled_kernel(
         mask=mask,
         other=float("-inf"),
     )
+    resampled_max_val = tl.max(resampled_local_max, axis=0)
+    if (not is_bonus) and (
+        resampled_max_val == float("-inf") or resampled_max_val != resampled_max_val
+    ):
+        # Empty residual distribution (e.g. a single grammar/top-k/min-p
+        # allowed token was spuriously rejected by FP32 rounding near 1.0):
+        # keep the valid draft token already stored by _rejection_kernel
+        # instead of overwriting with bogus argmax token_id=0.
+        return
     resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
     resampled = tl.load(
         resampled_local_argmax_ptr
@@ -753,6 +762,22 @@ def _dflash2_sparse_topk_rejection_kernel(
             target_log_probs + tldevice.log1p(-ratio),
             float("-inf"),
         )
+
+    # Guard against empty/all-non-finite residual distributions (e.g. top_k=1
+    # with a rejected greedy draft or tight top_p truncation), which would
+    # otherwise feed all -inf into gumbel_noised_argmax and emit offset 0.
+    finite_residual = tl.where(
+        target_keep & (residual_logits == residual_logits),
+        residual_logits,
+        float("-inf"),
+    )
+    has_valid_residual = tl.max(finite_residual, axis=0) > float("-inf")
+    safe_target = tl.where(
+        target_keep & (target_logits == target_logits),
+        target_logits,
+        float("-inf"),
+    )
+    residual_logits = tl.where(has_valid_residual, finite_residual, safe_target)
 
     pos = tl.load(pos_ptr + resample_row)
     _, selected_offset = gumbel_noised_argmax(

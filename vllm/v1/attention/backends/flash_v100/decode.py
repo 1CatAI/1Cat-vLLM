@@ -384,6 +384,14 @@ class DecodeExecutor:
             )
             set_log_once_state("flash_v100._logged_decode_paged_prefill", True)
 
+        if self.config.kv_cache_dtype == "int8_per_token_head":
+            return self._flash_v100_decode_dense_reference(
+                layer,
+                query,
+                kv_cache,
+                attn_metadata,
+                output,
+            )
         num_actual_tokens = attn_metadata.num_actual_tokens
         query = query[:num_actual_tokens]
         out_view = output[:num_actual_tokens]
@@ -547,8 +555,14 @@ class DecodeExecutor:
         avoids full paged-KV gather after the first step, but it is still an
         oracle path rather than the final paged decode kernel.
         """
-        if _routing.uses_fp8_kv_cache(self.config.kv_cache_dtype):
-            if self.config.policy.use_flash_v100_prefill_paged:
+        if (
+            _routing.uses_fp8_kv_cache(self.config.kv_cache_dtype)
+            or self.config.kv_cache_dtype == "int8_per_token_head"
+        ):
+            if (
+                self.config.policy.use_flash_v100_prefill_paged
+                and self.config.kv_cache_dtype != "int8_per_token_head"
+            ):
                 return self._flash_v100_decode_as_paged_prefill(
                     layer,
                     query,
@@ -659,7 +673,16 @@ class DecodeExecutor:
         if query.shape[0] == 0:
             return output
 
-        key_cache, value_cache = _kv_layout.split_paged_kv_cache(kv_cache)
+        is_int8_pth = self.config.kv_cache_dtype == "int8_per_token_head"
+        if is_int8_pth:
+            from vllm.v1.attention.kv_codecs import split_per_token_head_kv_cache
+
+            key_cache, value_cache, k_scale_cache, v_scale_cache = (
+                split_per_token_head_kv_cache(kv_cache, query.shape[-1])
+            )
+        else:
+            key_cache, value_cache = _kv_layout.split_paged_kv_cache(kv_cache)
+            k_scale_cache = v_scale_cache = None
         block_size = key_cache.shape[1]
         num_kv_heads = key_cache.shape[2]
         head_dim = key_cache.shape[3]
@@ -682,22 +705,38 @@ class DecodeExecutor:
             if end <= start:
                 continue
             seq_len = int(seq_lens_host[i].item())
-            k_cont, v_cont = _kv_layout.extract_contiguous_kv_from_paged_cache(
-                kv_cache=kv_cache,
-                block_table=attn_metadata.block_table[i : i + 1],
-                seq_lens=attn_metadata.seq_lens[i : i + 1],
-                num_kv_heads=num_kv_heads,
-                head_dim=head_dim,
-                block_size=block_size,
-                total_tokens=seq_len,
-            )
-            k_cont, v_cont = _kv_layout.dequantize_fp8_contiguous_kv(
-                k_cont,
-                v_cont,
-                self.config.kv_cache_dtype,
-                float(layer._k_scale_float),
-                float(layer._v_scale_float),
-            )
+            if is_int8_pth:
+                assert k_scale_cache is not None and v_scale_cache is not None
+                tok_pos = torch.arange(seq_len, device=query.device, dtype=torch.long)
+                blk_ids = attn_metadata.block_table[i, tok_pos // block_size].to(
+                    torch.long
+                )
+                blk_offs = tok_pos % block_size
+                k_cont = (
+                    key_cache[blk_ids, blk_offs].float()
+                    * k_scale_cache[blk_ids, blk_offs].unsqueeze(-1)
+                ).to(query.dtype)
+                v_cont = (
+                    value_cache[blk_ids, blk_offs].float()
+                    * v_scale_cache[blk_ids, blk_offs].unsqueeze(-1)
+                ).to(query.dtype)
+            else:
+                k_cont, v_cont = _kv_layout.extract_contiguous_kv_from_paged_cache(
+                    kv_cache=kv_cache,
+                    block_table=attn_metadata.block_table[i : i + 1],
+                    seq_lens=attn_metadata.seq_lens[i : i + 1],
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    block_size=block_size,
+                    total_tokens=seq_len,
+                )
+                k_cont, v_cont = _kv_layout.dequantize_fp8_contiguous_kv(
+                    k_cont,
+                    v_cont,
+                    self.config.kv_cache_dtype,
+                    float(layer._k_scale_float),
+                    float(layer._v_scale_float),
+                )
             out_seq = self.ops.dense(
                 query[start:end].unsqueeze(0),
                 k_cont.unsqueeze(0),

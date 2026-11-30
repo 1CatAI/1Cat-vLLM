@@ -380,17 +380,22 @@ def wrap_long_attention(fallback):
                 bucket,
                 scope="process",
             )
-        stream = torch.cuda.current_stream(q.device).cuda_stream
-        key = (manifest["source_sha256"], bucket, 80, q.device, stream)
+        # Buffer shapes do not depend on `bucket` or capture stream; keying only
+        # by (source_sha256, 80, device) avoids unbounded bucket-key growth and
+        # warmup-vs-capture stream duplication.
+        key = (manifest["source_sha256"], 80, q.device)
         bank = _WORKSPACES.setdefault(key, [])
         panels = batch_size * (k.shape[2] if parallel_kv_heads else 1)
         # Full graphs replay in stream order, just like successive layers.
         # Reuse a larger request panel for smaller captures. Keep older panels
-        # alive when growing: an earlier graph may still reference them.
+        # alive only while capturing (an earlier graph may reference them);
+        # outside capture, replace smaller panels instead of leaking them.
         for partial, lse in bank:
             if partial.shape[0] >= panels:
                 break
         else:
+            if not torch.cuda.is_current_stream_capturing():
+                bank.clear()
             partial = torch.empty(
                 (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
             )

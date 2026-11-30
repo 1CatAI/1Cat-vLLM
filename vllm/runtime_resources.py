@@ -12,6 +12,58 @@ from typing import Any, TypeVar
 
 _Config = TypeVar("_Config")
 
+# Per-device runtime limits recorded during Worker.init_device() so kernels
+# invoked outside a set_current_vllm_config() context (such as weight
+# post-processing or forward/warmup helpers) can still read the engine's
+# true VRAM budget and dense prefill workspace ceiling without re-probing.
+_DEVICE_GPU_MEMORY_BUDGET_BYTES: dict[int, int] = {}
+_DEVICE_PREFILL_CEILING_ELEMENTS: dict[int, int] = {}
+_DEVICE_TIE_WORD_EMBEDDINGS: dict[int, bool] = {}
+
+
+def set_device_runtime_limits(
+    device_index: int,
+    *,
+    gpu_memory_budget_bytes: int | None = None,
+    prefill_ceiling_elements: int | None = None,
+    tie_word_embeddings: bool | None = None,
+) -> None:
+    if gpu_memory_budget_bytes is not None and gpu_memory_budget_bytes > 0:
+        _DEVICE_GPU_MEMORY_BUDGET_BYTES[int(device_index)] = int(
+            gpu_memory_budget_bytes
+        )
+    if prefill_ceiling_elements is not None and prefill_ceiling_elements >= 0:
+        _DEVICE_PREFILL_CEILING_ELEMENTS[int(device_index)] = int(
+            prefill_ceiling_elements
+        )
+    if tie_word_embeddings is not None:
+        _DEVICE_TIE_WORD_EMBEDDINGS[int(device_index)] = bool(tie_word_embeddings)
+
+
+def get_device_gpu_memory_budget_bytes(device_index: int) -> int | None:
+    resources = current_runtime_resources()
+    if resources is not None:
+        budget = resources.get("gpu_memory_budget_bytes")
+        if isinstance(budget, int) and budget > 0:
+            return budget
+    return _DEVICE_GPU_MEMORY_BUDGET_BYTES.get(int(device_index))
+
+
+def get_device_prefill_ceiling_elements(device_index: int) -> int:
+    resources = current_runtime_resources()
+    if resources is not None:
+        ceiling = resources.get("sm70_prefill_ceiling_elements")
+        if isinstance(ceiling, int) and ceiling > 0:
+            return ceiling
+    return _DEVICE_PREFILL_CEILING_ELEMENTS.get(int(device_index), 0)
+
+
+def get_device_tie_word_embeddings(device_index: int) -> bool | None:
+    resources = current_runtime_resources()
+    if resources is not None and "tie_word_embeddings" in resources:
+        return bool(resources["tie_word_embeddings"])
+    return _DEVICE_TIE_WORD_EMBEDDINGS.get(int(device_index))
+
 
 class _RuntimeResources(dict[str, Any]):
     """Configuration transfers carry policies, never worker-local live owners."""

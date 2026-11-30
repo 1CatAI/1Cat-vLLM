@@ -309,27 +309,37 @@ def warmup_kernels(
     # with one request so adding an operator does not silently multiply startup
     # work by max_num_seqs.
     model_runner.kv_connector.set_disabled(True)
+    kv_cache_config = model_runner.kv_cache_config
+    state_blocks = getattr(kv_cache_config, "device_state_blocks", 0) or 0
+    state_group_ids = frozenset(
+        getattr(kv_cache_config, "device_state_group_ids", ()) or ()
+    )
+    avail_history_blocks = max(1, kv_cache_config.num_blocks - max(1, state_blocks))
     try:
         num_reqs = 0
+        default_history_blocks_per_req = 1
         for profile_idx, prompt_len in enumerate(prompt_lengths):
-            max_blocks_per_req = sum(
+            history_blocks_per_req = sum(
                 block_count(prompt_len + 1 + num_spec_steps, spec)
-                for spec in kv_cache_specs
+                for gid, spec in enumerate(kv_cache_specs)
+                if not (state_blocks and gid in state_group_ids)
             )
+            max_blocks_per_req = max(1, history_blocks_per_req)
             profile_reqs = min(
                 model_runner.scheduler_config.max_num_seqs,
                 model_runner.scheduler_config.max_num_batched_tokens
                 // max(prompt_len, 1 + num_spec_steps),
-                # Reserve block 0 (null block) and ensure enough blocks.
+                # Reserve block 0 / device state pool and ensure enough history blocks.
                 max(
                     1,
-                    (model_runner.kv_cache_config.num_blocks - 1) // max_blocks_per_req,
+                    avail_history_blocks // max_blocks_per_req,
                 ),
             )
             if profile_idx:
                 profile_reqs = min(profile_reqs, 1)
             else:
                 num_reqs = profile_reqs
+                default_history_blocks_per_req = max_blocks_per_req
             if profile_reqs <= 0:
                 continue
             _warmup_cycle(
@@ -352,6 +362,12 @@ def warmup_kernels(
             # while serving it (about 1 s of TTFT per new shape).
             for count in range(num_reqs - 1, 0, -1):
                 for mixed in (False, True):
+                    if (
+                        mixed
+                        and (count + 1) * default_history_blocks_per_req
+                        > avail_history_blocks
+                    ):
+                        continue
                     _warmup_cycle(
                         model_runner,
                         worker_execute_model,
@@ -366,6 +382,38 @@ def warmup_kernels(
                         with_grammar=False,
                         admit_prefill=mixed,
                     )
+            # Pre-compile greedy verification/argmax and top-p-only sampling
+            # (top_k=0, top_p<1) Triton specializations so the first real user
+            # request never incurs a multi-second JIT latency spike.
+            extra_sampler_profiles: list[tuple[str, int, SamplingParams]] = [
+                ("greedy1", 1, SamplingParams(temperature=0.0)),
+                ("topp1", 1, SamplingParams(temperature=0.6, top_p=0.95, top_k=0)),
+            ]
+            if num_reqs >= 2:
+                extra_sampler_profiles.append(
+                    (
+                        "topp2",
+                        2,
+                        SamplingParams(temperature=0.6, top_p=0.95, top_k=0),
+                    )
+                )
+            for tag, count, sp in extra_sampler_profiles:
+                if count * default_history_blocks_per_req > avail_history_blocks:
+                    continue
+                _warmup_cycle(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    tag,
+                    count,
+                    default_prompt_len,
+                    sp,
+                    pooling_params,
+                    block_count,
+                    kv_cache_specs,
+                    with_grammar=False,
+                    admit_prefill=False,
+                )
     finally:
         model_runner.kv_connector.set_disabled(False)
     torch.accelerator.synchronize()

@@ -786,6 +786,30 @@ class Platform:
             # caching silently drops to zero hits.
             if cache_config.user_specified_mamba_block_size:
                 grid = cache_config.mamba_block_size
+                if (
+                    grid is not None
+                    and grid > 0
+                    and grid % cache_config.block_size != 0
+                    and not getattr(cache_config, "user_specified_block_size", False)
+                ):
+                    # Snap auto-derived block_size up to the smallest valid
+                    # divisor of mamba_block_size (>= block_size, multiple of
+                    # block_step) so explicit --mamba-block-size never crashes
+                    # against an auto-derived non-divisor (e.g. 704 vs 2048).
+                    candidates = [
+                        d
+                        for d in range(cache_config.block_size, grid + 1)
+                        if grid % d == 0 and d % block_step == 0
+                    ]
+                    snapped = candidates[0] if candidates else grid
+                    logger.info(
+                        "Snapping auto attention block size from %d to %d "
+                        "to divide --mamba-block-size %d in align mode.",
+                        cache_config.block_size,
+                        snapped,
+                        grid,
+                    )
+                    cache_config.block_size = snapped
                 assert grid is not None and grid % cache_config.block_size == 0, (
                     "--mamba-block-size must be a multiple of --block-size in "
                     f"align mode, got {grid} and {cache_config.block_size}"

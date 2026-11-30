@@ -12,8 +12,11 @@
 
 namespace {
 __device__ bool better(float b, int bi, float a, int ai) {
-  if (isnan(b)) return !isnan(a) || bi < ai;
-  if (isnan(a)) return false;
+  if (bi == INT_MAX) return false;
+  if (ai == INT_MAX) return true;
+  const bool b_nan = isnan(b), a_nan = isnan(a);
+  if (b_nan != a_nan) return !b_nan;
+  if (b_nan) return bi < ai;
   return b > a || (b == a && bi < ai);
 }
 

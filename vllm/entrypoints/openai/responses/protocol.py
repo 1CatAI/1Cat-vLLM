@@ -363,6 +363,9 @@ class ResponsesRequest(OpenAIBaseModel):
             top_k = default_sampling_params.get(
                 "top_k", self._DEFAULT_SAMPLING_PARAMS["top_k"]
             )
+        min_p = getattr(self, "min_p", None)
+        if min_p is None:
+            min_p = default_sampling_params.get("min_p", 0.0)
 
         if (repetition_penalty := self.repetition_penalty) is None:
             repetition_penalty = (
@@ -416,6 +419,7 @@ class ResponsesRequest(OpenAIBaseModel):
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
+            min_p=min_p,
             max_tokens=max_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop_token_ids=stop_token_ids,

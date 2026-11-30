@@ -232,7 +232,7 @@ def _precopy_mamba_align_kernel(
         return
     _copy_mamba_state_block(
         state_idx,
-        batch_idx,
+        req_idx,
         src_col,
         dst_col,
         token_bias,
@@ -304,7 +304,7 @@ def _postprocess_mamba_align_kernel(
         if not skip_full:
             _copy_mamba_state_block(
                 state_meta_idx,
-                batch_idx,
+                req_idx,
                 src_col,
                 dst_col,
                 token_bias,
@@ -348,7 +348,7 @@ def _postprocess_mamba_align_kernel(
                 if not skip_ckpt:
                     _copy_mamba_state_to_block_id(
                         state_meta_idx,
-                        batch_idx,
+                        req_idx,
                         src_col,
                         ckpt_dst_id,
                         bias_64,

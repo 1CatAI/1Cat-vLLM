@@ -276,7 +276,9 @@ class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
                 metadata._qsa_global_seq_lens_cpu = g_sl_cpu  # type: ignore[attr-defined]
                 metadata._qsa_dcp_local_seq_lens_cpu = loc_sl_cpu  # type: ignore[attr-defined]
                 if _TARGET_HOST_KV and (
-                    common_attn_metadata.num_actual_tokens <= 64 or bt_np is None
+                    common_attn_metadata.num_actual_tokens <= 64
+                    or common_attn_metadata.max_query_len <= 16
+                    or bt_np is None
                 ):
                     sl_ref = loc_sl_cpu if loc_sl_cpu is not None else g_sl_cpu
                     ub_ref = common_attn_metadata.seq_lens_cpu_upper_bound
@@ -521,7 +523,15 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 if fa2_ns is not None
                 else None
             )
-            if native_writer is not None and key.dtype == torch.float16:
+            if (
+                native_writer is not None
+                and key.is_cuda
+                and key.dtype == torch.float16
+                and value.dtype == torch.float16
+                and key.shape == value.shape
+                and self.head_size % 8 == 0
+                and self.head_size <= 512
+            ):
                 native_writer(key, value, kc, vc, ks, vs, slot_mapping)
             else:
                 triton_reshape_and_cache_flash_per_token_head_quant(
@@ -1587,7 +1597,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 and query.stride(2) == 1
                 and positions.dtype == torch.int64
                 and lengths.dtype == torch.int32
-                and not torch.cuda.is_current_stream_capturing()
             ):
                 gathered_query, local_positions, local_lengths = dcp2_rt.q_prep_any_m(
                     query,
@@ -1596,14 +1605,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     self.cp_kv_cache_interleave_size,
                 )
                 partial_output = (
-                    partial_output_buffer.view(-1)
-                    .view(torch.float16)[: m_q * 12 * 256]
-                    .view(m_q, 12, 256)
-                    if m_q * 12 * 256 * 2
-                    <= partial_output_buffer.numel()
-                    * partial_output_buffer.element_size()
+                    partial_output_buffer[:m_q]
+                    if m_q <= partial_output_buffer.shape[0]
                     else torch.empty(
-                        (m_q, 12, 256), dtype=torch.float16, device=query.device
+                        (m_q, 12, 256),
+                        dtype=partial_output_buffer.dtype,
+                        device=query.device,
                     )
                 )
                 partial_lse = (
@@ -2239,24 +2246,29 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 state = self.host_kv
                 if num_tokens > 0:
                     state.sync_pending_d2h()
-                    torch.ops.vllm_sm70_qsa_device.prep_write(
-                        raw_qkv,
-                        pos_slice,
-                        self.rotary_emb.cos_sin_cache,
-                        self.q_norm.weight,
-                        self.k_norm.weight,
-                        self.q_norm.variance_epsilon,
-                        prepared_q,
-                        prepared_k,
-                        slot_slice,
-                        state.history,
-                        state.scales,
-                        state.tags,
-                        state.page_slots,
-                        state.hot_values,
-                        state.hot_scales if state.hot_fp8 else None,
-                        state.epoch,
-                    )
+                    # Native prep_write enforces M <= 64 per launch; chunk
+                    # larger compiled decode/capture batches (e.g. 72..256)
+                    # into 64-row slices with zero overhead for M <= 64.
+                    for prep_start in range(0, num_tokens, 64):
+                        prep_end = min(prep_start + 64, num_tokens)
+                        torch.ops.vllm_sm70_qsa_device.prep_write(
+                            raw_qkv[prep_start:prep_end],
+                            pos_slice[prep_start:prep_end],
+                            self.rotary_emb.cos_sin_cache,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                            self.q_norm.variance_epsilon,
+                            prepared_q[prep_start:prep_end],
+                            prepared_k[prep_start:prep_end],
+                            slot_slice[prep_start:prep_end],
+                            state.history,
+                            state.scales,
+                            state.tags,
+                            state.page_slots,
+                            state.hot_values,
+                            state.hot_scales if state.hot_fp8 else None,
+                            state.epoch,
+                        )
                 prepared_v = raw_qkv[
                     :,
                     self.q_size * 2 + self.kv_size : self.q_size * 2 + 2 * self.kv_size,
@@ -2339,6 +2351,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             deferred_kv = getattr(self, "_host_kv_new", None)
             if deferred_kv is not None:
                 self.host_kv.write(*deferred_kv)
+        # Drop transient per-step K/V slices so QKV backing storage is not
+        # pinned across decode steps on all QSA layers.
+        self._host_kv_new = None
         if recorder is not None and self.host_kv_enabled and not dense:
             recorder.capture_cache(self.host_kv._stats, num_tokens)
         _sm70_dump_qwen_layer_tensor(

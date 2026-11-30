@@ -382,9 +382,11 @@ def native_value(rule, raw, default=None):
 
 @config
 class CapturedFlashOptions:
-    sources: dict[str, str] = Field(default_factory=dict, init=False)
+    sources: dict[str, str] = Field(default_factory=dict, init=False, repr=False)
     """Per-field source, transferred with the worker configuration."""
-    legacy_inputs: dict[str, str | None] = Field(default_factory=dict, init=False)
+    legacy_inputs: dict[str, str | None] = Field(
+        default_factory=dict, init=False, repr=False
+    )
     """Original input for provider-specific parser projections and explanation."""
     errors: dict[str, str] = Field(default_factory=dict, init=False)
     """Invalid qualified values raise only at their retained consumer checkpoint."""

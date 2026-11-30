@@ -154,7 +154,7 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
 
   const int Tc = min(T, TT);
   if (Tc > 0) {
-    const float negA = -__expf(tof(A_log[hv]));
+    const float negA = -expf(tof(A_log[hv]));
     const float dtb = tof(dt_bias[hv]);
     for (int t = warp; t < Tc; t += WARPS) {
       const half* row = p.qkv + (long long)(bos + t) * p.qkv_stride;
@@ -197,9 +197,9 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
       const float ar = __half2float(p.a[(bos + t) * p.lda + hv]);
       const float br = __half2float(p.b[(bos + t) * p.ldb + hv]);
       const float x = ar + dtb;
-      const float sp = x <= 20.f ? logf(1.f + __expf(x)) : x;
-      const float decay = __expf(negA * sp);
-      const float beta = 1.f / (1.f + __expf(-br));
+      const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
+      const float decay = expf(negA * sp);
+      const float beta = 1.f / (1.f + expf(-br));
       if (lane == 0) {
         smem.gb[t] = make_float2(decay, beta);
       }

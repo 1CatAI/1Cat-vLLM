@@ -1127,8 +1127,9 @@ class Qwen3_5ForCausalLMBase(
         hidden_states: torch.Tensor,
         top_k: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        head = self._sm70_target_head or self.lm_head
         return self.logits_processor.get_topk_tokens_and_logits(
-            self.lm_head,
+            head,
             hidden_states,
             top_k,
         )
@@ -1138,8 +1139,9 @@ class Qwen3_5ForCausalLMBase(
         hidden_states: torch.Tensor,
         top_k: int,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[], torch.Tensor | None] | None]:
+        head = self._sm70_target_head or self.lm_head
         return self.logits_processor.get_topk_tokens_and_logits_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_compact_target_probe_with_fallback(
@@ -1147,8 +1149,9 @@ class Qwen3_5ForCausalLMBase(
         hidden_states: torch.Tensor,
         top_k: int,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[], torch.Tensor | None] | None]:
+        head = self._sm70_target_head or self.lm_head
         return self.logits_processor.get_compact_target_probe_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

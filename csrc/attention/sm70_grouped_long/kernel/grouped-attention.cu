@@ -839,8 +839,7 @@ __device__ __forceinline__ uint4 load_xqa_tc_kv_vector(
     const uint64_t* cache_vec = reinterpret_cast<const uint64_t*>(kv_cache);
     const uint64_t raw = __ldg(&cache_vec[physical_offset / 8 + vec_col]);
     if (row_scales != nullptr) {
-      return flash_v100::int8_vector_to_half8_scaled(
-          raw, __float2half2_rn(row_scales[row]));
+      return flash_v100::int8_vector_to_half8_scaled_f32(raw, row_scales[row]);
     }
     return flash_v100::int8_vector_to_half8_unscaled(raw);
   } else {
@@ -943,11 +942,11 @@ __device__ __forceinline__ void load_xqa_tc_kv_panel(
           static_cast<uint64_t>(raw.z) | (static_cast<uint64_t>(raw.w) << 32);
       if constexpr (KV_DTYPE == flash_v100::KV_CACHE_DTYPE_INT8_PTH) {
         if (row_scales != nullptr) {
-          const __half2 sc2 = __float2half2_rn(row_scales[row]);
+          const float sc = row_scales[row];
           shared_vec[shared_offset] =
-              flash_v100::int8_vector_to_half8_scaled(raw_lo, sc2);
+              flash_v100::int8_vector_to_half8_scaled_f32(raw_lo, sc);
           shared_vec[shared_offset + 1] =
-              flash_v100::int8_vector_to_half8_scaled(raw_hi, sc2);
+              flash_v100::int8_vector_to_half8_scaled_f32(raw_hi, sc);
         } else {
           shared_vec[shared_offset] =
               flash_v100::int8_vector_to_half8_unscaled(raw_lo);
@@ -2735,11 +2734,11 @@ __launch_bounds__(512, 1) void flash_attention_grouped_verify_e5m2_partial_kerne
           const uint64_t lo = uint64_t(raw.x) | (uint64_t(raw.y) << 32);
           const uint64_t hi = uint64_t(raw.z) | (uint64_t(raw.w) << 32);
           if constexpr (KV_DTYPE == flash_v100::KV_CACHE_DTYPE_INT8_PTH) {
-            const __half2 v_sc2 = __float2half2_rn(s_v_scale[row]);
+            const float v_sc = s_v_scale[row];
             reinterpret_cast<uint4*>(shared_values)[offset] =
-                flash_v100::int8_vector_to_half8_scaled(lo, v_sc2);
+                flash_v100::int8_vector_to_half8_scaled_f32(lo, v_sc);
             reinterpret_cast<uint4*>(shared_values)[offset + 1] =
-                flash_v100::int8_vector_to_half8_scaled(hi, v_sc2);
+                flash_v100::int8_vector_to_half8_scaled_f32(hi, v_sc);
           } else {
             reinterpret_cast<uint4*>(shared_values)[offset] =
                 fp8_e4m3fn_vector_to_half8_lut(lo, e4m3_lut);
@@ -5061,8 +5060,8 @@ __device__ __forceinline__ void int8_2cta_store_kv_half8_unscaled_u2(
 }
 
 __device__ __forceinline__ void int8_2cta_store_kv_half8_scaled_u2(
-    uint2* dst, uint64_t raw, __half2 sc2) {
-  const uint4 h8 = flash_v100::int8_vector_to_half8_scaled(raw, sc2);
+    uint2* dst, uint64_t raw, float sc) {
+  const uint4 h8 = flash_v100::int8_vector_to_half8_scaled_f32(raw, sc);
   dst[0] = make_uint2(h8.x, h8.y);
   dst[1] = make_uint2(h8.z, h8.w);
 }
@@ -5080,13 +5079,13 @@ __device__ __forceinline__ void int8_2cta_unpack_k_32B(
 
 __device__ __forceinline__ void int8_2cta_unpack_v_32B(
     __half* smem_kv, int tok, int ld_sub, uint64_t lo0, uint64_t hi0,
-    uint64_t lo1, uint64_t hi1, __half2 v_sc2) {
+    uint64_t lo1, uint64_t hi1, float v_sc) {
   uint2* dst = reinterpret_cast<uint2*>(e4m3_2cta_kv_row_ptr(smem_kv, tok)) +
                (ld_sub << 2);
-  int8_2cta_store_kv_half8_scaled_u2(dst + 0, lo0, v_sc2);
-  int8_2cta_store_kv_half8_scaled_u2(dst + 2, hi0, v_sc2);
-  int8_2cta_store_kv_half8_scaled_u2(dst + 32, lo1, v_sc2);
-  int8_2cta_store_kv_half8_scaled_u2(dst + 34, hi1, v_sc2);
+  int8_2cta_store_kv_half8_scaled_u2(dst + 0, lo0, v_sc);
+  int8_2cta_store_kv_half8_scaled_u2(dst + 2, hi0, v_sc);
+  int8_2cta_store_kv_half8_scaled_u2(dst + 32, lo1, v_sc);
+  int8_2cta_store_kv_half8_scaled_u2(dst + 34, hi1, v_sc);
 }
 
 __device__ __forceinline__ int e4m3_2cta_active_splits(int total_kv,
@@ -5328,7 +5327,7 @@ __global__ __launch_bounds__(256, ROW_TILES == 1 ? 3 : 2) void grouped_e4m3_2cta
   const int qk_kw = warp % K_WARPS;
 
   uint64_t v_lo0 = 0, v_hi0 = 0, v_lo1 = 0, v_hi1 = 0;
-  __half2 cur_v_sc2 = __float2half2_rn(0.0f);
+  float cur_v_sc = 0.0f;
   {
     const int kv_idx = split_start + ld_tok;
     const bool valid_kv = kv_idx < split_end;
@@ -5356,10 +5355,10 @@ __global__ __launch_bounds__(256, ROW_TILES == 1 ? 3 : 2) void grouped_e4m3_2cta
                       qk_scale
                 : 0.0f;
       }
-      cur_v_sc2 = __float2half2_rn(
-          valid_kv ? __ldg(&v_scales[static_cast<int64_t>(page) * vsb +
-                                     static_cast<int64_t>(in_page) * vst])
-                   : 0.0f);
+      cur_v_sc = valid_kv
+                     ? __ldg(&v_scales[static_cast<int64_t>(page) * vsb +
+                                       static_cast<int64_t>(in_page) * vst])
+                     : 0.0f;
       int8_2cta_unpack_k_32B(smem.kv, ld_tok, ld_sub, lo0, hi0, lo1, hi1);
     } else {
       e4m3_2cta_unpack_kv_32B(smem.kv, ld_tok, ld_sub, lo0, hi0, lo1, hi1);
@@ -5422,7 +5421,7 @@ __global__ __launch_bounds__(256, ROW_TILES == 1 ? 3 : 2) void grouped_e4m3_2cta
 
     if constexpr (IS_INT8_PTH) {
       int8_2cta_unpack_v_32B(smem.kv, ld_tok, ld_sub, v_lo0, v_hi0, v_lo1,
-                             v_hi1, cur_v_sc2);
+                             v_hi1, cur_v_sc);
     } else {
       e4m3_2cta_unpack_kv_32B(smem.kv, ld_tok, ld_sub, v_lo0, v_hi0, v_lo1,
                               v_hi1);
@@ -5432,11 +5431,11 @@ __global__ __launch_bounds__(256, ROW_TILES == 1 ? 3 : 2) void grouped_e4m3_2cta
                                     v_cache + next_v_off, ld_sub,
                                     next_valid_kv);
       if constexpr (IS_INT8_PTH) {
-        cur_v_sc2 = __float2half2_rn(
-            next_valid_kv
-                ? __ldg(&v_scales[static_cast<int64_t>(npage) * vsb +
-                                  static_cast<int64_t>(next_in_page) * vst])
-                : 0.0f);
+        cur_v_sc = next_valid_kv
+                       ? __ldg(&v_scales[static_cast<int64_t>(npage) * vsb +
+                                         static_cast<int64_t>(next_in_page) *
+                                             vst])
+                       : 0.0f;
       }
     }
 

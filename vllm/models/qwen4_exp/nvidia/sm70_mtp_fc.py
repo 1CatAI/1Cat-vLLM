@@ -96,7 +96,7 @@ def maybe_combine_fc(model, embedding, hidden, *, allow_eager: bool = False):
             hidden.contiguous(),
             model.pre_fc_norm_hidden.weight,
             model.pre_fc_norm_hidden.variance_epsilon,
-            4,
+            1,
         ).view(rows, 4, 2560)
     else:
         e = model.pre_fc_norm_embedding(embedding)

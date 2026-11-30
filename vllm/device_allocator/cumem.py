@@ -265,13 +265,17 @@ class CuMemAllocator:
 
         # Expandable segments are incompatible with the memory pool used for
         # sleep mode (see https://github.com/pytorch/pytorch/issues/147851).
-        # If the user has enabled expandable segments via
-        # PYTORCH_CUDA_ALLOC_CONF, temporarily disable them for the duration
-        # of the memory pool context and restore on exit.
-        conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+        # Preserve all other user allocator keys (max_split_size_mb,
+        # garbage_collection_threshold, etc.) when temporarily disabling them.
+        conf = os.environ.get(
+            "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
+        )
         expandable_was_enabled = "expandable_segments:True" in conf
         if expandable_was_enabled:
-            torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+            disabled_conf = conf.replace(
+                "expandable_segments:True", "expandable_segments:False"
+            )
+            torch.cuda.memory._set_allocator_settings(disabled_conf)
 
         old_tag = self.current_tag
         self.current_tag = tag
@@ -305,7 +309,7 @@ class CuMemAllocator:
         finally:
             self.current_tag = old_tag
             if expandable_was_enabled:
-                torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+                torch.cuda.memory._set_allocator_settings(conf)
 
     def get_current_usage(self) -> int:
         """

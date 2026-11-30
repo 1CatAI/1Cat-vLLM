@@ -4437,7 +4437,7 @@ def try_create_peer_gemma_norm_runtime(
     world_size: int,
     ca_comm,
     *,
-    max_rows: int = 4096,
+    max_rows: int = 1024,
 ):
     if device is None or not current_platform.is_device_capability(
         70, device_id=device.index

@@ -212,6 +212,18 @@ __global__ void mxfp4_qpn_m1_sm70_kernel(const half* __restrict__ input,
   }
 }
 
+__device__ __forceinline__ half nvfp4_clamp_hmma_scale(half prepared) {
+  // Clamp |prepared| <= 3.998046875 (0x43ff) so * 16384.0 <= 65504.0 (finite
+  // FP16 max), preventing +/-inf * 0 = NaN inside dequant_e2m1x8().
+  const unsigned short bits = __half_as_ushort(prepared);
+  const unsigned short sign = bits & 0x8000U;
+  unsigned short mag = bits & 0x7fffU;
+  if (mag > 0x7c00U) return __ushort_as_half(0x0000U);
+  if (mag > 0x43ffU) mag = 0x43ffU;
+  return __hmul(__ushort_as_half(static_cast<unsigned short>(sign | mag)),
+                __ushort_as_half(0x7400U));
+}
+
 template <int kSplitK, bool kFusedSwiGLU = false, bool kStaticW13 = false,
           bool kPrefetch = false, int kSplitBlocks = 1>
 __global__ void nvfp4_qpn_m1_sm70_kernel(
@@ -315,8 +327,8 @@ __global__ void nvfp4_qpn_m1_sm70_kernel(
     // offset so that every E2M1 value can be formed with integer bit ops.
     // MXFP4 folds the matching 2^14 correction into its exponent scale;
     // NVFP4's prepared FP16 group scale needs the same correction here.
-    const half2 scale =
-        __hmul2(__halves2half2(scalar, scalar), __float2half2_rn(16384.0f));
+    const half scaled_scalar = nvfp4_clamp_hmma_scale(scalar);
+    const half2 scale = __halves2half2(scaled_scalar, scaled_scalar);
 
     half2 decoded[8];
     dequant_e2m1x8(packed0, scale, decoded);
@@ -372,9 +384,9 @@ __global__ void nvfp4_qpn_m1_sm70_kernel(
           __shfl_sync(0xffffffffu, rounded_bits, source_lane + 1)));
       if (lane < 16) {
         const float gate_f = __half2float(gate);
-        const half silu = __float2half(gate_f / (1.0f + expf(-gate_f)));
+        const float silu = gate_f / (1.0f + expf(-gate_f));
         output[static_cast<size_t>(route) * (n / 2) + tile * 16 + lane] =
-            __hmul(silu, up);
+            __float2half_rn(silu * __half2float(up));
       }
     } else {
       output[static_cast<size_t>(route) * n + tile * 32 + lane] = rounded;
@@ -427,8 +439,8 @@ __global__ void nvfp4_qwen38_w2_direct_reduce_kernel(
       const size_t scale_index =
           (static_cast<size_t>(group) * kTilesN32 + tile) * 32 + packed_col;
       const half scalar = __ldg(expert_scales + scale_index);
-      const half2 scale =
-          __hmul2(__halves2half2(scalar, scalar), __float2half2_rn(16384.0f));
+      const half scaled_scalar = nvfp4_clamp_hmma_scale(scalar);
+      const half2 scale = __halves2half2(scaled_scalar, scaled_scalar);
       half2 decoded[8];
       dequant_e2m1x8(packed0, scale, decoded);
       dequant_e2m1x8(packed1, scale, decoded + 4);
@@ -483,13 +495,30 @@ __device__ __forceinline__ half nvfp4_raw_scale_to_half(uint8_t scale_code,
                                                         half scale_hi,
                                                         half scale_lo) {
   // This fast reconstruction is selected only after a load-time exhaustive
-  // comparison with the checkpoint's prepared FP16 scales. The high/low split
-  // avoids an FP32 multiply in every QPN inner-loop iteration.
-  const unsigned half_bits =
-      (static_cast<unsigned>(scale_code) << 7U) + 0x2000U;
-  const half raw_scale = *reinterpret_cast<const half*>(&half_bits);
+  // comparison with the checkpoint's prepared FP16 scales. Handle E4M3
+  // subnormals (including 0x00 -> 0.0) and sign bit explicitly.
+  const unsigned mag = static_cast<unsigned>(scale_code) & 0x7fu;
+  const unsigned sign_bit = (static_cast<unsigned>(scale_code) & 0x80u) << 8u;
+  half raw_scale;
+  if (mag < 8u) {
+    const float sub = static_cast<float>(mag) * 0.001953125f;  // 2^-9
+    raw_scale = __float2half_rn((scale_code & 0x80u) ? -sub : sub);
+  } else if (mag == 0x7fu) {
+    return __ushort_as_half(0x0000u);
+  } else {
+    const unsigned half_bits = sign_bit | ((mag << 7U) + 0x2000U);
+    raw_scale = *reinterpret_cast<const half*>(&half_bits);
+  }
   const half correction = __hmul(raw_scale, scale_lo);
-  return __hfma(raw_scale, scale_hi, correction);
+  const half scaled = __hfma(raw_scale, scale_hi, correction);
+  const unsigned short sbits = __half_as_ushort(scaled);
+  const unsigned short smag = sbits & 0x7fffU;
+  if (smag > 0x7c00U) return __ushort_as_half(0x0000U);
+  if (smag > 0x7bffU) {
+    return __ushort_as_half(
+        static_cast<unsigned short>((sbits & 0x8000U) | 0x7bffU));
+  }
+  return scaled;
 }
 
 __global__ void nvfp4_expand_raw_scales_sm70_kernel(
@@ -710,7 +739,7 @@ __global__ void nvfp4_qpn_w13_swiglu_batch_sm70_kernel(
             __ldg(expert_scale_codes + scale_index), scale_hi, scale_lo);
       } else {
         const half prepared_scale = __ldg(expert_scales + scale_index);
-        scalar = __hmul(prepared_scale, __float2half_rn(16384.0f));
+        scalar = nvfp4_clamp_hmma_scale(prepared_scale);
       }
       const half2 scale = __halves2half2(scalar, scalar);
       half2 decoded[8];
@@ -771,9 +800,9 @@ __global__ void nvfp4_qpn_w13_swiglu_batch_sm70_kernel(
                         ? projected[projection_index][projection_col + 1]
                         : projected[1][lane];
     const float gate_f = __half2float(gate);
-    const half activated = __float2half(gate_f / (1.0f + expf(-gate_f)));
+    const float activated = gate_f / (1.0f + expf(-gate_f));
     output[static_cast<size_t>(route) * kIntermediate + blockIdx.x * 32 +
-           lane] = __hmul(activated, up);
+           lane] = __float2half_rn(activated * __half2float(up));
   }
 }
 
@@ -837,7 +866,7 @@ __global__ void nvfp4_qpn_w2_reduce_sm70_kernel(
             __ldg(expert_scale_codes + scale_index), scale_hi, scale_lo);
       } else {
         const half prepared_scale = __ldg(expert_scales + scale_index);
-        scalar = __hmul(prepared_scale, __float2half_rn(16384.0f));
+        scalar = nvfp4_clamp_hmma_scale(prepared_scale);
       }
       const half2 scale = __halves2half2(scalar, scalar);
       half2 decoded[8];
@@ -944,8 +973,8 @@ __global__ void nvfp4_glm53_moe_q8_qpn_sm70_kernel(
     const size_t scale_index =
         (static_cast<size_t>(group) * kTilesN32 + tile) * 32 + packed_col;
     const half scalar = __ldg(expert_scales + scale_index);
-    const half2 scale =
-        __hmul2(__halves2half2(scalar, scalar), __float2half2_rn(16384.0f));
+    const half scaled_scalar = nvfp4_clamp_hmma_scale(scalar);
+    const half2 scale = __halves2half2(scaled_scalar, scaled_scalar);
 
     half2 decoded[8];
     dequant_e2m1x8(packed0, scale, decoded);

@@ -1345,7 +1345,7 @@ __global__ void sm70_glm_mhc_pre_norm_kernel(
   static_assert(kHiddenPairs % kThreads == 0);
   const half2* residual2 = reinterpret_cast<const half2*>(token_residual);
   half2* layer_input2 = reinterpret_cast<half2*>(token_layer_input);
-  half2 staged_values[kPairsPerThread];
+  float2 staged_values[kPairsPerThread];
   float local_sqrsum = 0.f;
 #pragma unroll
   for (int item = 0; item < kPairsPerThread; ++item) {
@@ -1359,7 +1359,7 @@ __global__ void sm70_glm_mhc_pre_norm_kernel(
       value.y += pre_shared[stream] * residual_value.y;
     }
     local_sqrsum += value.x * value.x + value.y * value.y;
-    staged_values[item] = __floats2half2_rn(value.x, value.y);
+    staged_values[item] = value;
   }
   local_sqrsum = warp_reduce_sum(local_sqrsum);
   if (lane == 0) {
@@ -1381,7 +1381,7 @@ __global__ void sm70_glm_mhc_pre_norm_kernel(
 #pragma unroll
   for (int item = 0; item < kPairsPerThread; ++item) {
     const int hidden2 = tid + item * kThreads;
-    const float2 staged = __half22float2(staged_values[item]);
+    const float2 staged = staged_values[item];
     const float2 weight = __half22float2(norm_weight2[hidden2]);
     layer_input2[hidden2] = __floats2half2_rn(staged.x * norm_scale * weight.x,
                                               staged.y * norm_scale * weight.y);
@@ -1725,11 +1725,10 @@ __global__ void sm70_f16_gate_mul_kernel(half* out, const half* in_feats,
   const half2* w2 = reinterpret_cast<const half2*>(gate_weight);
 
   for (int idx = tid; idx < k2; idx += THREADS) {
-    const half2 a = x2[idx];
-    const half2 b = w2[idx];
-    const half2 prod = __hmul2(a, b);
-    dot += __half2float(__low2half(prod));
-    dot += __half2float(__high2half(prod));
+    const float2 af = __half22float2(x2[idx]);
+    const float2 bf = __half22float2(w2[idx]);
+    dot = __fmaf_rn(af.x, bf.x, dot);
+    dot = __fmaf_rn(af.y, bf.y, dot);
   }
   if ((k & 1) && tid == 0) {
     dot += __half2float(x_row[k - 1]) * __half2float(gate_weight[k - 1]);
@@ -1768,6 +1767,12 @@ __global__ void sm70_f16_gate_mul_kernel(half* out, const half* in_feats,
 
 __device__ __forceinline__ bool top1_better(float val, int64_t idx,
                                             float best_val, int64_t best_idx) {
+  if (idx == INT64_MAX) return false;
+  if (best_idx == INT64_MAX) return true;
+  const bool val_nan = isnan(val);
+  const bool best_nan = isnan(best_val);
+  if (val_nan != best_nan) return !val_nan;
+  if (val_nan) return idx < best_idx;
   return val > best_val || (val == best_val && idx < best_idx);
 }
 
@@ -1796,9 +1801,10 @@ __global__ void sm70_f16_lm_head_top1_stage1_kernel(
     const half2* x2 = reinterpret_cast<const half2*>(x_row);
     const half2* w2 = reinterpret_cast<const half2*>(w_row);
     for (int idx = lane; idx < k2; idx += 32) {
-      const half2 prod = __hmul2(x2[idx], w2[idx]);
-      dot += __half2float(__low2half(prod));
-      dot += __half2float(__high2half(prod));
+      const float2 af = __half22float2(x2[idx]);
+      const float2 bf = __half22float2(w2[idx]);
+      dot = __fmaf_rn(af.x, bf.x, dot);
+      dot = __fmaf_rn(af.y, bf.y, dot);
     }
     if ((k & 1) && lane == 0) {
       dot += __half2float(x_row[k - 1]) * __half2float(w_row[k - 1]);
@@ -5040,9 +5046,11 @@ __global__ void sm70_f16_rerank_keys_kernel(int64_t* keys, const half* logits,
        index += gridDim.x * Threads) {
     const uint16_t raw =
         __ldg(reinterpret_cast<const uint16_t*>(logits) + index);
-    const uint16_t ordered = raw & 0x8000U
-                                 ? static_cast<uint16_t>(~raw)
-                                 : static_cast<uint16_t>(raw ^ 0x8000U);
+    const uint16_t ordered =
+        ((raw & 0x7fffU) > 0x7c00U)
+            ? 0U
+            : (raw & 0x8000U ? static_cast<uint16_t>(~raw)
+                             : static_cast<uint16_t>(raw ^ 0x8000U));
     // int64 top-k over this key is exactly lexicographic by FP16 value
     // descending, then original vocabulary ID ascending.  Candidate IDs are
     // unique and below 2^32, so the key is collision-free.
@@ -5077,9 +5085,11 @@ __global__ void sm70_f16_rerank_topk_kernel(half* values_out, int64_t* ids_out,
     const int position = lane + offset;
     const uint16_t raw =
         __ldg(reinterpret_cast<const uint16_t*>(logits) + base + position);
-    const uint16_t ordered = raw & 0x8000U
-                                 ? static_cast<uint16_t>(~raw)
-                                 : static_cast<uint16_t>(raw ^ 0x8000U);
+    const uint16_t ordered =
+        ((raw & 0x7fffU) > 0x7c00U)
+            ? 0U
+            : (raw & 0x8000U ? static_cast<uint16_t>(~raw)
+                             : static_cast<uint16_t>(raw ^ 0x8000U));
     const uint64_t tie =
         0xffffffffULL -
         static_cast<uint32_t>(__ldg(candidate_ids + base + position));

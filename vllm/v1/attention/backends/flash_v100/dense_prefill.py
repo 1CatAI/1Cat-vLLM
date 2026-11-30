@@ -534,23 +534,26 @@ def _get_sm70_79t_q8192_padding_workspace(
     device_index = query.device.index
     if device_index is None:
         device_index = torch.accelerator.current_device_index()
-    stream_id = int(torch.cuda.current_stream(query.device).cuda_stream)
-    cache_key = (
-        device_index,
-        stream_id,
-        query.dtype,
+    # Keep a single high-water-mark flat pair per (device, dtype) instead of
+    # pinning separate 8192/4096/2048 x B buffers across streams.
+    cache_key = (device_index, query.dtype)
+    shape = (
         int(query.shape[0]),
+        int(padded_len),
         int(query.shape[2]),
         int(query.shape[3]),
-        padded_len,
     )
+    need = shape[0] * shape[1] * shape[2] * shape[3]
     workspace = cache.get(cache_key)
-    if workspace is None:
-        shape = (query.shape[0], padded_len, *query.shape[2:])
-        padded_query = torch.empty(shape, dtype=query.dtype, device=query.device)
-        workspace = padded_query, torch.empty_like(padded_query)
+    if workspace is None or workspace[0].numel() < need:
+        if not torch.cuda.is_current_stream_capturing():
+            cache.pop(cache_key, None)
+            workspace = None
+        padded_q_flat = torch.empty((need,), dtype=query.dtype, device=query.device)
+        padded_o_flat = torch.empty((need,), dtype=query.dtype, device=query.device)
+        workspace = (padded_q_flat, padded_o_flat)
         cache[cache_key] = workspace
-    return workspace
+    return workspace[0][:need].view(shape), workspace[1][:need].view(shape)
 
 
 def _run_sm70_d256_gqa_79t_q8192_dispatch(

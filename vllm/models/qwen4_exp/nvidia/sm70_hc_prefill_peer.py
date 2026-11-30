@@ -112,12 +112,12 @@ def _peer_combine_norm(
     partial += _read_partial(p1, global_row, col, HALF_BYTES, FLAG_BYTES, SUM2)
     partial += _read_partial(p2, global_row, col, HALF_BYTES, FLAG_BYTES, SUM2)
     partial += _read_partial(p3, global_row, col, HALF_BYTES, FLAG_BYTES, SUM2)
-    block = partial.to(tl.float16).to(tl.float32)
+    block = tl.clamp(partial, -65504.0, 65504.0).to(tl.float16).to(tl.float32)
     for stream in tl.static_range(4):
         position = row * 10240 + stream * 2560 + col
         residual = tl.load(hidden + position, col < 2560, 0).to(tl.float32)
         factor = 2 * tl.sigmoid(tl.load(inj + row * 4 + stream).to(tl.float32) / 4)
-        value = (residual + factor * block).to(tl.float16)
+        value = tl.clamp(residual + factor * block, -65504.0, 65504.0).to(tl.float16)
         tl.store(updated + position, value, col < 2560)
         if NORMALIZE:
             fp32 = value.to(tl.float32)
@@ -843,10 +843,11 @@ def prepare_hc_prefill_peer_runtime(vllm_config, device) -> None:
     communicator = group.device_communicator
     ca = getattr(communicator, "ca_comm", None)
     nccl = getattr(communicator, "pynccl_comm", None)
-    max_rows = min(
-        16384, max(_MAX_ROWS, vllm_config.scheduler_config.max_num_batched_tokens)
-    )
-    sched_rows = vllm_config.scheduler_config.max_num_batched_tokens
+    sched_rows = int(vllm_config.scheduler_config.max_num_batched_tokens)
+    # Size RS/AG IPC banks to the configured prefill batch bound (e.g. 4096 on
+    # 32GB -> 80 MiB, 2048 on 16GB -> 40 MiB) instead of hard-flooring at 8192
+    # rows (160 MiB), saving 80-120 MiB/GPU of non-torch IPC VRAM.
+    max_rows = min(16384, max(1024, sched_rows))
     reason = (
         "requires_tp4"
         if group.world_size != 4

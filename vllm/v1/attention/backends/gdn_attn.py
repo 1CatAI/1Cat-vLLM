@@ -461,6 +461,7 @@ class GDNAttentionMetadata:
     num_spec_decodes: int
     num_spec_decode_tokens: int
     num_actual_tokens: int
+    max_spec_query_len: int | None = None
 
     has_initial_state: torch.Tensor | None = None
 
@@ -1056,6 +1057,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 num_spec_decodes=1,
                 num_spec_decode_tokens=query_len,
                 num_actual_tokens=m.num_actual_tokens,
+                max_spec_query_len=query_len,
                 has_initial_state=None,
                 chunk_indices=None,
                 chunk_offsets=None,
@@ -1286,11 +1288,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 split_decodes_and_prefills(
                     m,
                     decode_threshold=1,
-                    # A singleton prefill must initialize speculative GDN state,
-                    # rather than consume a recycled recurrent-state slot.
-                    treat_short_extends_as_decodes=not (
-                        self.use_spec_decode and m.is_prefilling is not None
-                    ),
+                    # A singleton prefill must initialize GDN state rather than
+                    # consume a recycled recurrent-state slot (whether or not
+                    # speculative decoding is enabled).
+                    treat_short_extends_as_decodes=(m.is_prefilling is None),
                 )
             )
             num_spec_decode_tokens = 0
@@ -1740,6 +1741,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_spec_decodes=num_spec_decodes,
             num_spec_decode_tokens=num_spec_decode_tokens,
             num_actual_tokens=m.num_actual_tokens,
+            max_spec_query_len=(
+                m.max_query_len
+                if num_spec_decodes > 0 and num_prefills == 0 and num_decodes == 0
+                else None
+            ),
             has_initial_state=has_initial_state,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
@@ -2215,6 +2221,11 @@ def prepare_dflash2_gdn_group_metadata(
                 num_spec_decodes=num_spec_decodes,
                 num_spec_decode_tokens=common_gdn_metadata.num_spec_decode_tokens,
                 num_actual_tokens=num_actual_tokens,
+                max_spec_query_len=(
+                    common_gdn_metadata.num_spec_decode_tokens // num_spec_decodes
+                    if num_spec_decodes > 0
+                    else 0
+                ),
                 has_initial_state=None,
                 chunk_indices=None,
                 chunk_offsets=None,

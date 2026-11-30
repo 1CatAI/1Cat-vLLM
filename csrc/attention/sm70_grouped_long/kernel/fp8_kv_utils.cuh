@@ -52,6 +52,25 @@ __device__ __forceinline__ uint4 int8_vector_to_half8_scaled(uint64_t raw,
   return out.u;
 }
 
+__device__ __forceinline__ uint4 int8_vector_to_half8_scaled_f32(uint64_t raw,
+                                                                 float scale) {
+  const uint32_t lo = static_cast<uint32_t>(raw);
+  const uint32_t hi = static_cast<uint32_t>(raw >> 32);
+  const float2 f0 = __half22float2(int8_pair_to_half2_unscaled(lo, 0x5140u));
+  const float2 f1 = __half22float2(int8_pair_to_half2_unscaled(lo, 0x5342u));
+  const float2 f2 = __half22float2(int8_pair_to_half2_unscaled(hi, 0x5140u));
+  const float2 f3 = __half22float2(int8_pair_to_half2_unscaled(hi, 0x5342u));
+  union {
+    uint4 u;
+    __half2 h[4];
+  } out;
+  out.h[0] = __floats2half2_rn(__fmul_rn(f0.x, scale), __fmul_rn(f0.y, scale));
+  out.h[1] = __floats2half2_rn(__fmul_rn(f1.x, scale), __fmul_rn(f1.y, scale));
+  out.h[2] = __floats2half2_rn(__fmul_rn(f2.x, scale), __fmul_rn(f2.y, scale));
+  out.h[3] = __floats2half2_rn(__fmul_rn(f3.x, scale), __fmul_rn(f3.y, scale));
+  return out.u;
+}
+
 __device__ __forceinline__ float quiet_nan_f() {
   return __int_as_float(0x7fffffff);
 }

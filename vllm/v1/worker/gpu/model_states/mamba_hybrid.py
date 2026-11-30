@@ -117,6 +117,12 @@ class MambaHybridModelState(DefaultModelState):
         if self._use_dflash2_common_gdn_metadata:
             logger.info_once("DFlash2 shared GDN batch metadata fast path enabled.")
         speculative_config = vllm_config.speculative_config
+        self.num_spec = (
+            speculative_config.num_speculative_tokens
+            if speculative_config is not None
+            and speculative_config.num_speculative_tokens is not None
+            else 0
+        )
         # The shared request metadata and the fused state rows depend on the
         # draft depth only through num_spec_state_tokens, so every native MTP
         # depth qualifies. The MTP4 prefix on these names is historical.
@@ -194,7 +200,10 @@ class MambaHybridModelState(DefaultModelState):
                 "GDN speculative states are committed by replay "
                 "(no speculative state blocks)."
             )
-        if self._align_mode:
+        self._needs_non_align_spec_tail = (
+            self.cache_config.mamba_cache_mode == "none" and self.num_spec > 0
+        )
+        if self._align_mode or self._needs_non_align_spec_tail:
             self._mamba_state_idx_gpu = torch.full(
                 (self.max_num_reqs,), -2, dtype=torch.int32, device=self.device
             )
@@ -207,6 +216,7 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_group_ids: list[int] = []
             self._mamba_spec: MambaSpec | None = None
+        if self._align_mode:
             self._decode_ckpt_slots_gpu = torch.full(
                 (8, self.max_num_reqs, 2), -1, dtype=torch.int32, device=self.device
             )
@@ -333,8 +343,36 @@ class MambaHybridModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         num_computed_tokens: torch.Tensor,
     ) -> None:
-        """Move align-mode recurrent state before a real MRV2 forward."""
-        if not self._align_mode or input_batch.num_reqs == 0:
+        """Move align-mode or non-align spec-tail recurrent state before forward."""
+        if input_batch.num_reqs == 0:
+            return
+        if not self._align_mode:
+            if not self._needs_non_align_spec_tail:
+                return
+            mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
+            ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
+            block = 256
+            _preprocess_mamba_non_align_tail_kernel[
+                (triton.cdiv(input_batch.num_reqs, block),)
+            ](
+                input_batch.idx_mapping,
+                self._mamba_state_idx_gpu,
+                input_batch.query_start_loc,
+                self.num_accepted_tokens_gpu,
+                self._mamba_src_col_gpu,
+                self._mamba_token_bias_gpu,
+                input_batch.num_reqs,
+                BLOCK_SIZE=block,
+            )
+            run_mamba_align_precopy(
+                ctx,
+                input_batch.num_reqs,
+                self._mamba_state_idx_gpu,
+                self._mamba_src_col_gpu,
+                self._mamba_token_bias_gpu,
+                input_batch.idx_mapping,
+                input_batch.query_start_loc,
+            )
             return
         mamba_group_ids, mamba_spec = self._get_mamba_group_info(kv_cache_config)
         ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
@@ -660,6 +698,36 @@ class MambaHybridModelState(DefaultModelState):
                     else None
                 ),
             )
+
+
+@triton.jit
+def _preprocess_mamba_non_align_tail_kernel(
+    idx_mapping_ptr,
+    state_idx_ptr,
+    query_start_loc_ptr,
+    num_accepted_tokens_ptr,
+    src_col_ptr,
+    token_bias_ptr,
+    num_reqs,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Materialize accepted spec slot into slot 0 before 1-token non-spec decode."""
+    rows = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = rows < num_reqs
+    req_indices = tl.load(idx_mapping_ptr + rows, mask=mask, other=0)
+    num_accepted = tl.load(num_accepted_tokens_ptr + req_indices, mask=mask, other=1)
+    token_bias = tl.maximum(num_accepted - 1, 0)
+    tl.store(src_col_ptr + req_indices, 0, mask=mask)
+    tl.store(state_idx_ptr + req_indices, 0, mask=mask)
+    tl.store(token_bias_ptr + req_indices, token_bias, mask=mask)
+    query_start = tl.load(query_start_loc_ptr + rows, mask=mask, other=0)
+    query_end = tl.load(query_start_loc_ptr + rows + 1, mask=mask, other=0)
+    single_token_tail = (query_end - query_start == 1) & (token_bias > 0)
+    tl.store(
+        num_accepted_tokens_ptr + req_indices,
+        1,
+        mask=mask & single_token_tail,
+    )
 
 
 @triton.jit

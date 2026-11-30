@@ -789,6 +789,18 @@ def get_nvfp4_qpn4_dense_workspace(
     """
     elements = max(NVFP4_QPN4_DENSE_WORKSPACE_ELEMENTS, weight.numel() * 2)
     if not temporary:
+        # Share the unified FP16 linear prefill dense workspace with FP8 QPN8
+        # and NVFP4 native routes instead of retaining a second 85-170 MiB
+        # buffer per device (all linear layers execute serially on the model stream).
+        from vllm.model_executor.kernels.linear.qpn.fp8 import (
+            _get_sm70_fp8_prefill_exact_dense_workspace,
+        )
+
+        shared = _get_sm70_fp8_prefill_exact_dense_workspace(
+            weight, min_elements=elements
+        )
+        if shared is not None:
+            return shared
         device_index = weight.device.index
         if device_index is None:
             device_index = torch.accelerator.current_device_index()

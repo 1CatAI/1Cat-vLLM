@@ -324,18 +324,21 @@ class KVCacheManager:
         if any(self.partial_block_size % m.block_size for m in managers):
             logger.warning("Partial prefix cache needs nested block sizes.")
             return
+        # Keep partial prefix snapshots bounded to 25% of GPU blocks (down from
+        # 40%) so active concurrent requests and full-block parents are not
+        # starved on 16/32 GB GPUs.
         state_blocks = getattr(self.block_pool, "_device_state_blocks", 0) or 0
         if state_blocks > 0:
             mamba_groups = max(
                 1, sum(1 for m in managers if isinstance(m, MambaManager))
             )
-            max_state_entries = max(2, state_blocks * 2 // (5 * mamba_groups))
+            max_state_entries = max(2, state_blocks // (4 * mamba_groups))
             max_partial_blocks = min(
-                self.block_pool.num_gpu_blocks * 2 // 5,
+                self.block_pool.num_gpu_blocks // 4,
                 max_state_entries * len(managers),
             )
         else:
-            max_partial_blocks = self.block_pool.num_gpu_blocks * 2 // 5
+            max_partial_blocks = self.block_pool.num_gpu_blocks // 4
         self.partial_cache = PartialPrefixCache(
             block_pool=self.block_pool,
             # Leave pool headroom for active requests and full-block prefix

@@ -283,7 +283,7 @@ void qsa_dense_decode_sm70_out(torch::Tensor out, torch::Tensor q,
   a.S = splits;
   a.scale_log2 =
       (1.0f / sqrtf(static_cast<float>(qd::D))) * 1.4426950408889634f;
-  TORCH_CHECK(a.G * 5 <= qd::RT || a.T <= qd::RT / a.G,
+  TORCH_CHECK(a.G > 0 && a.G <= qd::RT && (nreq > 1 || a.T <= qd::RT / a.G),
               "rows per request must fit in 32");
   TORCH_CHECK(splits <= 128, "splits");
   TORCH_CHECK(ws_o.numel() >= nreq * HK * splits * qd::RT * qd::D &&

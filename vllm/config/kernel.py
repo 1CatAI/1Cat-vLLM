@@ -1266,13 +1266,24 @@ class KernelConfig:
         if self.sm70_sparse_target_sampling is None:
             self.sm70_sparse_target_sampling = prefer
         if self.sm70_sparse_target_reference_check is None:
-            self.sm70_sparse_target_reference_check = not qwen4_sm70
+            self.sm70_sparse_target_reference_check = True
         if self.sm70_draft_single_graph is None:
             self.sm70_draft_single_graph = prefer
         if self.sm70_mtp_refined_head is None:
             self.sm70_mtp_refined_head = prefer
         if self.sm70_mtp_bounded_target_head is None:
-            self.sm70_mtp_bounded_target_head = prefer
+            spec = getattr(cfg, "speculative_config", None)
+            spec_method = getattr(spec, "method", None)
+            dflash2_sm70 = False
+            if spec_method in ("dflash", "dflash2"):
+                from vllm.platforms import current_platform
+
+                try:
+                    cap = current_platform.get_device_capability()
+                except Exception:
+                    cap = None
+                dflash2_sm70 = cap is not None and (cap.major, cap.minor) == (7, 0)
+            self.sm70_mtp_bounded_target_head = bool(prefer or dflash2_sm70)
         if self.sm70_mtp_q8_0_experts is None:
             spec = getattr(cfg, "speculative_config", None)
             draft = getattr(spec, "draft_model_config", None)

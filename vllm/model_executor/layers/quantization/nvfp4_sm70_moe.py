@@ -131,12 +131,17 @@ def _raw_scales_match_prepared(
     sm70_ops.nvfp4_expand_raw_scales_sm70_out(
         workspace, codes, globals_, interleaved, False
     )
-    if not torch.equal(workspace, prepared):
+    if not bool(torch.isfinite(workspace).all()) or not torch.equal(
+        workspace, prepared
+    ):
         return False
     sm70_ops.nvfp4_expand_raw_scales_sm70_out(
         workspace, codes, globals_, interleaved, True
     )
-    return torch.equal(workspace, prepared * 16384.0)
+    scaled_prepared = prepared * 16384.0
+    return bool(torch.isfinite(workspace).all()) and torch.equal(
+        workspace, scaled_prepared
+    )
 
 
 def _nvfp4_policy(layer) -> Sm70NvFp4MoEConfig:
@@ -1120,7 +1125,10 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                     fused_swiglu_prefill,
                     False,
                 )
-                w13_strict = torch.equal(w13_workspace, prepared_w13_scales)
+                w13_strict = bool(
+                    torch.isfinite(w13_workspace).all()
+                    and torch.equal(w13_workspace, prepared_w13_scales)
+                )
                 self.native_ops.nvfp4_expand_raw_scales_sm70_out(
                     w2_workspace,
                     raw_w2_codes,
@@ -1128,7 +1136,10 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                     False,
                     False,
                 )
-                w2_strict = torch.equal(w2_workspace, prepared_w2_scales)
+                w2_strict = bool(
+                    torch.isfinite(w2_workspace).all()
+                    and torch.equal(w2_workspace, prepared_w2_scales)
+                )
                 strict_exact = bool(w13_strict and w2_strict)
             if not strict_exact:
                 if raw_scale_explicit:
@@ -1229,6 +1240,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         layer.sm70_nvfp4_qwen38_fused_swiglu_decode = fused_swiglu_decode
         layer.sm70_nvfp4_qwen38_fast_prefill = fast_prefill
         layer.sm70_nvfp4_qwen38_raw_scale = raw_scale
+        layer.sm70_nvfp4_qwen38_raw_fast_qpn = bool(raw_scale and raw_fast_qpn)
         layer.sm70_nvfp4_qwen38_w2_direct_reduce = bool(
             w2_direct_reduce_requested and w2_direct_reduce_available
         )
@@ -1237,15 +1249,24 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         layer.sm70_glm53_qpn_w13_q8 = glm53_qpn_w13_q8
         layer.sm70_nvfp4_graph_safe_max_tokens = _GRAPH_SAFE_MAX_TOKENS
         layer.sm70_nvfp4_compact_grouped_max_slots = _COMPACT_GROUPED_MAX_SLOTS
+        prepared_scale_qpn_safe = bool(
+            raw_scale
+            or (
+                float(prepared_w13_scales.abs().amax().item()) < 4.0
+                and float(prepared_w2_scales.abs().amax().item()) < 4.0
+            )
+        )
         grouped_supported = bool(
             num_experts == 512
             and hidden == 2560
             and intermediate in (160, 320, 640)
             and layer.sm70_nvfp4_top_k == 10
+            and prepared_scale_qpn_safe
             and (
                 not raw_scale
                 or (
-                    hasattr(self.native_ops, "has_nvfp4_grouped_raw_scale_dispatch")
+                    raw_fast_qpn
+                    and hasattr(self.native_ops, "has_nvfp4_grouped_raw_scale_dispatch")
                     and self.native_ops.has_nvfp4_grouped_raw_scale_dispatch()
                 )
             )
@@ -1504,15 +1525,53 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         num_tokens = x.shape[0]
         if num_tokens == 0:
             return x.new_empty((0, hidden))
+
+        pending_gl: torch.Tensor | None = None
+        pending_sh: torch.Tensor | None = None
+        pending_shared_mlp = None
+        pending_gl_consumed = False
+        if shared_experts is not None and num_tokens >= 320:
+            pending_shared_mlp = getattr(shared_experts, "_layer", None)
+            if bool(getattr(pending_shared_mlp, "_fn_defer_gate_to_moe", False)):
+                from vllm._sm70_flashnext_prefill_ops import (
+                    pop_pending_shared_gate_logits,
+                )
+
+                down_proj = getattr(pending_shared_mlp, "down_proj", None)
+                down_w = getattr(down_proj, "weight", None)
+                if isinstance(down_w, torch.Tensor):
+                    pending_gl = pop_pending_shared_gate_logits(
+                        x.device.index or 0, int(down_w.data_ptr())
+                    )
+                    sh_out = getattr(shared_experts, "_output", None)
+                    sh_idx = getattr(shared_experts, "_output_idx", 0)
+                    if isinstance(sh_out, (list, tuple)) and sh_idx < len(sh_out):
+                        pending_sh = sh_out[sh_idx]
+
+        def _flush_pending_shared_gate() -> None:
+            nonlocal pending_gl_consumed
+            if (
+                not pending_gl_consumed
+                and pending_gl is not None
+                and isinstance(pending_sh, torch.Tensor)
+                and pending_gl.shape[0] == pending_sh.shape[0]
+            ):
+                torch.ops.vllm_sm70_fn_prefill.shared_gate_mul_inplace(
+                    pending_sh, pending_gl
+                )
+                pending_gl_consumed = True
+
         fast_decode = getattr(layer, "sm70_fp4_decode_gemv", None)
         if fast_decode is not None:
             fast_out = fast_decode(layer, x, topk_weights, topk_ids)
             if fast_out is not None:
+                _flush_pending_shared_gate()
                 return fast_out
         grouped_prefill = getattr(layer, "sm70_fp4_prefill_grouped", None)
         if grouped_prefill is not None:
             prefill_out = grouped_prefill(layer, x, topk_weights, topk_ids)
             if prefill_out is not None:
+                _flush_pending_shared_gate()
                 return prefill_out
         interleaved_w13 = bool(
             getattr(layer, "sm70_nvfp4_qwen38_fused_swiglu_prefill", False)
@@ -1543,11 +1602,12 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 num_tokens,
                 use_batch_reduce,
             )
+            _flush_pending_shared_gate()
             return buffers["output"]
         if (
             num_tokens >= 64
             and interleaved_w13
-            and bool(getattr(layer, "sm70_nvfp4_qwen38_raw_scale", False))
+            and bool(getattr(layer, "sm70_nvfp4_qwen38_raw_fast_qpn", False))
             and int(layer.sm70_nvfp4_num_experts) == 512
             and hidden == 2560
             and int(layer.sm70_nvfp4_intermediate_size) == 160
@@ -1572,9 +1632,6 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                     and shared_experts is not None
                     and getattr(layer, "_hc_prefill_peer_consumer", False)
                 ):
-                    from vllm._sm70_flashnext_prefill_ops import (
-                        pop_pending_shared_gate_logits,
-                    )
                     from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
                         hc_prefill_sequence_parallel_active,
                     )
@@ -1582,16 +1639,21 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
 
                     runner = getattr(layer, "runner", None)
                     sh = shared_experts._output[shared_experts._output_idx]
-                    shared_mlp = getattr(shared_experts, "_layer", None)
-                    down_proj = getattr(shared_mlp, "down_proj", None)
-                    down_w = getattr(down_proj, "weight", None)
-                    pending_gl = (
-                        pop_pending_shared_gate_logits(
-                            x.device.index or 0, int(down_w.data_ptr())
-                        )
-                        if isinstance(down_w, torch.Tensor)
-                        else None
+                    shared_mlp = pending_shared_mlp or getattr(
+                        shared_experts, "_layer", None
                     )
+                    if pending_gl is None:
+                        from vllm._sm70_flashnext_prefill_ops import (
+                            pop_pending_shared_gate_logits,
+                        )
+
+                        down_proj = getattr(shared_mlp, "down_proj", None)
+                        down_w = getattr(down_proj, "weight", None)
+                        if isinstance(down_w, torch.Tensor):
+                            pending_gl = pop_pending_shared_gate_logits(
+                                x.device.index or 0, int(down_w.data_ptr())
+                            )
+                            pending_sh = sh
                     resources = current_runtime_resources()
                     owner = (
                         resources.get("hc_prefill_peer")
@@ -1611,6 +1673,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                         and sh.dtype == torch.float16
                         and sh.device == x.device
                         and sh.is_contiguous()
+                        and (pending_gl is None or pending_gl.shape[0] == num_tokens)
                     ):
                         padded_rows = ((num_tokens + 3) // 4) * 4
                         ipc_view = owner.get_next_rs_view(padded_rows)
@@ -1644,6 +1707,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                                 owner.rs_ep,
                                 owner.rank,
                             )
+                            pending_gl_consumed = True
                             out = ipc_view[:num_tokens]
                             owner.mark_rs_prestaged(
                                 int(out.data_ptr()),
@@ -1657,10 +1721,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                                 "(direct-to-IPC shared+routed*0.125f, zero-copy RS)."
                             )
                             return out
-                    if pending_gl is not None and isinstance(sh, torch.Tensor):
-                        torch.ops.vllm_sm70_fn_prefill.shared_gate_mul_inplace(
-                            sh, pending_gl
-                        )
+                _flush_pending_shared_gate()
                 out = torch.empty(
                     (num_tokens, hidden), dtype=torch.float16, device=x.device
                 )
@@ -1692,6 +1753,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                     "(conflict-free smem_idx17, L2-resident atomicAdd W2)."
                 )
                 return out
+        _flush_pending_shared_gate()
         indexed_w13 = _use_qwen38_indexed_prefill(layer, x, topk_ids)
         fused_indexed_w13 = indexed_w13 and interleaved_w13
         split_fused_indexed_w13 = fused_indexed_w13 and bool(

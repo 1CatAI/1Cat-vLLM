@@ -82,7 +82,12 @@ __global__ void sm70_sample_sorted_top20_philox_kernel(
       lane < kTopK && lane_token64 >= 0 && lane_token64 < vocab_size;
   const int lane_token = lane_valid ? static_cast<int>(lane_token64) : -1;
   const float lane_raw_value = lane < kTopK ? top_values[lane] : -FLT_MAX;
-  const float lane_value = isfinite(lane_raw_value) ? lane_raw_value : -FLT_MAX;
+  const float lane_value =
+      isnan(lane_raw_value)
+          ? -FLT_MAX
+          : (isinf(lane_raw_value)
+                 ? (lane_raw_value > 0.0f ? FLT_MAX : -FLT_MAX)
+                 : lane_raw_value);
   const int valid_count = __popc(__ballot_sync(0xffffffff, lane_valid));
   int lane_rank = 0;
 #pragma unroll
@@ -94,13 +99,17 @@ __global__ void sm70_sample_sorted_top20_philox_kernel(
       ++lane_rank;
     }
   }
+  // Initialize all kTopK slots unconditionally before scattering valid lanes
+  // so invalid candidates at lane < valid_count never leave uninitialized
+  // shared memory (which could otherwise feed garbage indices into Philox).
+  if (lane < kTopK) {
+    selected_values[lane] = -FLT_MAX;
+    selected_ids[lane] = lane;
+  }
+  __syncwarp();
   if (lane_valid) {
     selected_values[lane_rank] = lane_value;
     selected_ids[lane_rank] = static_cast<int64_t>(lane_token);
-  } else if (lane >= valid_count && lane < kTopK) {
-    // Preserve the prior fallback for malformed candidate ids.
-    selected_values[lane] = -FLT_MAX;
-    selected_ids[lane] = lane;
   }
   __syncwarp();
 

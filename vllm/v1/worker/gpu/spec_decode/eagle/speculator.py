@@ -614,6 +614,11 @@ class EagleSpeculator(TargetSamplingHooks):
         idx_mapping = self.idx_mapping[:num_reqs]
 
         # Profile the full draft so its first compilation sees multiple rows.
+        # Skip the shortcut while compiling/warming FULL CUDA graphs so the
+        # pre-capture warmup executes and AOT-compiles self.run_model before
+        # entering torch.cuda.graph(...) capture.
+        from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
+
         if (
             cudagraph_runtime_mode == CUDAGraphMode.NONE
             and (mm_inputs is None or not mm_inputs[0])
@@ -621,6 +626,7 @@ class EagleSpeculator(TargetSamplingHooks):
             and num_tokens > 64
             and 0 < num_reqs <= 64
             and not torch.cuda.is_current_stream_capturing()
+            and not is_sm70_decode_graph_compiling()
         ):
             shortcut = self.run_last_rows_prefill(
                 num_tokens,

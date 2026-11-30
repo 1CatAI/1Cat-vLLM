@@ -140,6 +140,7 @@ from .utils import (
     PPMissingLayer,
     WeightsMapper,
     _merge_multimodal_embeddings,
+    cast_overflow_tensors,
     maybe_prefix,
 )
 from .vision import (
@@ -818,6 +819,7 @@ class Qwen3_VisionTransformer(nn.Module):
         hidden_states = hidden_states.unsqueeze(1)
 
         deepstack_feature_lists = []
+        is_fp16 = hidden_states.dtype == torch.float16
         for layer_num, blk in enumerate(self.blocks):
             hidden_states = blk(
                 hidden_states,
@@ -827,6 +829,11 @@ class Qwen3_VisionTransformer(nn.Module):
                 max_seqlen=encoder_metadata["max_seqlen"],
                 sequence_lengths=encoder_metadata.get("sequence_lengths"),
             )
+            # On SM70 (FP16-only), clamp overflow after each ViT residual block
+            # before LayerNorm/merger so high-res images or long videos never
+            # turn +/-inf into NaN (matching Qwen2_5_VisionTransformer).
+            if is_fp16:
+                hidden_states = cast_overflow_tensors(hidden_states)
             if layer_num in self.deepstack_visual_indexes:
                 deepstack_merger_idx = self.deepstack_visual_indexes.index(layer_num)
                 deepstack_feature = self.deepstack_merger_list[deepstack_merger_idx](
@@ -1317,8 +1324,11 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 video_placeholder = tokenizer.decode(
                     video_repl.full, skip_special_tokens=False
                 )
-                input_ids = video_outputs.pop("input_ids")
-                video_placeholder = processor.tokenizer.batch_decode(input_ids)[0]
+                input_ids = video_outputs.pop("input_ids", None)
+                if (
+                    video_pruning_rate is None or video_pruning_rate <= 0.0
+                ) and input_ids is not None:
+                    video_placeholder = processor.tokenizer.batch_decode(input_ids)[0]
                 prompt = prompt.replace(
                     "<|vision_start|><|video_pad|><|vision_end|>",
                     video_placeholder,

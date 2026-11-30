@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -56,8 +57,44 @@ def has_sm70_27b_prefill_ops() -> bool:
     return _LOADED
 
 
-def _prefetch_dequant_enabled() -> bool:
-    return bool(envs.VLLM_SM70_27B_PREFETCH_DEQUANT)
+_TIGHT_VRAM_THRESHOLD_BYTES = 18 << 30
+_GATE_UP_TILE_ROWS = 1024
+
+
+def _is_tight_vram_budget(device: torch.device) -> bool:
+    """True on 16 GB V100 or when the engine's GPU budget is <= 18 GiB."""
+    dev_idx = device.index or 0
+    try:
+        from vllm.runtime_resources import get_device_gpu_memory_budget_bytes
+
+        budget = get_device_gpu_memory_budget_bytes(dev_idx)
+        if isinstance(budget, int) and budget > 0:
+            return budget <= _TIGHT_VRAM_THRESHOLD_BYTES
+    except Exception:
+        pass
+    try:
+        if device.type == "cuda":
+            return (
+                torch.cuda.get_device_properties(device).total_memory
+                <= _TIGHT_VRAM_THRESHOLD_BYTES
+            )
+    except Exception:
+        pass
+    return False
+
+
+def _prefetch_dequant_enabled(device: torch.device | None = None) -> bool:
+    if not envs.VLLM_SM70_27B_PREFETCH_DEQUANT:
+        return False
+    # On 16 GB V100 (or tight <= 18 GiB budgets), skip the extra 85-170 MiB
+    # ws_alt double-buffer unless the user explicitly requested it via env var.
+    if (
+        "VLLM_SM70_27B_PREFETCH_DEQUANT" not in os.environ
+        and device is not None
+        and _is_tight_vram_budget(device)
+    ):
+        return False
+    return True
 
 
 def _get_gate_up_staging(device: torch.device, m: int, n: int) -> torch.Tensor:
@@ -65,6 +102,10 @@ def _get_gate_up_staging(device: torch.device, m: int, n: int) -> torch.Tensor:
     need = m * n
     buf = _GATE_UP_STAGING.get(dev_idx)
     if buf is None or buf.numel() < need:
+        # Drop the smaller staging buffer before allocating the grown one so we
+        # never hold 2x staging memory transiently during resize.
+        _GATE_UP_STAGING.pop(dev_idx, None)
+        buf = None
         buf = torch.empty((need,), dtype=torch.float16, device=device)
         _GATE_UP_STAGING[dev_idx] = buf
     return buf[:need].view(m, n)
@@ -77,14 +118,12 @@ class _WeightDequantPrefetcher:
         self.device = device
         self.ws_alt = torch.empty((ws_numel,), dtype=torch.float16, device=device)
         self.stream = torch.cuda.Stream(device=device)
-        self.slot_done = [torch.cuda.Event(), torch.cuda.Event()]
+        self.buf_done: dict[int, torch.cuda.Event] = {}
         self.pref_ready = torch.cuda.Event()
         self.next_map: dict[int, tuple[Any, ...]] = {}
         self.prev_ptr: int | None = None
         self.pref_ptr: int | None = None
-        self.pref_slot: int = 1
         self.pref_buf: torch.Tensor | None = None
-        self.slot_has_event = [False, False]
 
     def _run_dequant(self, spec: tuple[Any, ...], dst_buf: torch.Tensor) -> None:
         kind, codes, scales, global_scale, k, n = spec
@@ -110,13 +149,12 @@ class _WeightDequantPrefetcher:
     def acquire_and_prefetch(
         self, spec: tuple[Any, ...], workspace: torch.Tensor
     ) -> tuple[torch.Tensor, int]:
-        _, codes, _, _, k, n = spec
+        cur_kind, codes, _, _, k, n = spec
         cur_ptr = int(codes.data_ptr())
         main_stream = torch.cuda.current_stream(self.device)
 
         if self.pref_ptr == cur_ptr and self.pref_buf is not None:
             main_stream.wait_event(self.pref_ready)
-            use_slot = self.pref_slot
             use_buf = self.pref_buf
             self.pref_ptr = None
             self.pref_buf = None
@@ -125,7 +163,6 @@ class _WeightDequantPrefetcher:
                 main_stream.wait_event(self.pref_ready)
                 self.pref_ptr = None
                 self.pref_buf = None
-            use_slot = 0
             use_buf = workspace
             self._run_dequant(spec, use_buf)
 
@@ -133,46 +170,74 @@ class _WeightDequantPrefetcher:
             self.next_map[self.prev_ptr] = spec
         self.prev_ptr = cur_ptr
 
+        use_buf_ptr = int(use_buf.data_ptr())
+        ws_ptr = int(workspace.data_ptr())
         nxt = self.next_map.get(cur_ptr)
         if nxt is not None:
+            nxt_kind = nxt[0]
             nxt_ptr = int(nxt[1].data_ptr())
             nxt_numel = int(nxt[4]) * int(nxt[5])
-            nxt_slot = use_slot ^ 1
-            # Never prefetch into the same backing storage currently in use.
-            nxt_buf = (
-                workspace
-                if (nxt_slot == 0 and workspace.data_ptr() != use_buf.data_ptr())
-                else self.ws_alt
-            )
+            # Only prefetch into `workspace` when the next op uses the same
+            # weight family (FP8 vs NVFP4) and `workspace` is not currently in
+            # use; otherwise target our private `self.ws_alt`.
+            if nxt_kind == cur_kind and ws_ptr != use_buf_ptr:
+                nxt_buf = workspace
+            else:
+                nxt_buf = self.ws_alt
+            nxt_buf_ptr = int(nxt_buf.data_ptr())
             if (
                 nxt_ptr != cur_ptr
-                and nxt_buf.data_ptr() != use_buf.data_ptr()
+                and nxt_buf_ptr != use_buf_ptr
                 and nxt_numel <= nxt_buf.numel()
             ):
-                if self.slot_has_event[nxt_slot]:
-                    self.stream.wait_event(self.slot_done[nxt_slot])
+                done_ev = self.buf_done.get(nxt_buf_ptr)
+                if done_ev is not None:
+                    self.stream.wait_event(done_ev)
                 with torch.cuda.stream(self.stream):
                     self._run_dequant(nxt, nxt_buf)
                     self.pref_ready.record(self.stream)
                 self.pref_ptr = nxt_ptr
-                self.pref_slot = nxt_slot
                 self.pref_buf = nxt_buf
 
-        return use_buf[: k * n].view(k, n), use_slot
+        return use_buf[: k * n].view(k, n), use_buf_ptr
 
-    def mark_consumed(self, slot: int) -> None:
+    def mark_consumed(self, buf_ptr: int) -> None:
+        if buf_ptr < 0:
+            return
         main_stream = torch.cuda.current_stream(self.device)
-        self.slot_done[slot].record(main_stream)
-        self.slot_has_event[slot] = True
+        ev = self.buf_done.get(buf_ptr)
+        if ev is None:
+            ev = torch.cuda.Event()
+            self.buf_done[buf_ptr] = ev
+        ev.record(main_stream)
 
 
 _PREFETCHERS: dict[int, _WeightDequantPrefetcher] = {}
 
 
+def _is_cudagraph_replay_active() -> bool:
+    try:
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import get_forward_context
+
+        fc = get_forward_context()
+        return fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
+    except Exception:
+        return False
+
+
 def _get_prefetcher(
     device: torch.device, ws_numel: int
 ) -> _WeightDequantPrefetcher | None:
-    if not _prefetch_dequant_enabled():
+    if not _prefetch_dequant_enabled(device):
+        return None
+    # Never run async side-stream weight prefetching while a piecewise or full
+    # CUDA graph is active (e.g. M=256 piecewise replay): captured graph pieces
+    # overwrite shared FP8/NVFP4 workspaces on the main stream without calling
+    # Python drain/mark_consumed hooks, which would otherwise race with the
+    # side-stream dequantization and corrupt activations.
+    if torch.cuda.is_current_stream_capturing() or _is_cudagraph_replay_active():
+        drain_prefill_prefetcher(device)
         return None
     dev_idx = device.index or 0
     pf = _PREFETCHERS.get(dev_idx)
@@ -181,6 +246,9 @@ def _get_prefetcher(
         _PREFETCHERS[dev_idx] = pf
     elif pf.ws_alt.numel() < ws_numel:
         pf.drain()
+        # Release old ws_alt before allocating the larger replacement (avoids 2x peak).
+        _PREFETCHERS.pop(dev_idx, None)
+        pf = None
         pf = _WeightDequantPrefetcher(device, ws_numel)
         _PREFETCHERS[dev_idx] = pf
     return pf
@@ -192,6 +260,14 @@ def drain_prefill_prefetcher(device: torch.device) -> None:
     pf = _PREFETCHERS.get(device.index or 0)
     if pf is not None and pf.pref_ptr is not None:
         pf.drain()
+
+
+def drain_all_prefill_prefetchers() -> None:
+    if not _PREFETCHERS or torch.cuda.is_current_stream_capturing():
+        return
+    for pf in _PREFETCHERS.values():
+        if pf.pref_ptr is not None:
+            pf.drain()
 
 
 def clear_sm70_27b_prefill_workspaces() -> None:
@@ -232,6 +308,17 @@ def fast_nvfp4_prefill_out(
         if pf is not None:
             pf.mark_consumed(slot)
         return
+    if m > _GATE_UP_TILE_ROWS and (n >= 16384 or _is_tight_vram_budget(x.device)):
+        for start in range(0, m, _GATE_UP_TILE_ROWS):
+            end = min(start + _GATE_UP_TILE_ROWS, m)
+            gate_up = _get_gate_up_staging(x.device, end - start, n)
+            torch.ops.vllm_sm70_27b_prefill.cublaslt_fp32_mm_out(
+                gate_up, x[start:end], dense_w
+            )
+            torch.ops.vllm_sm70_27b_prefill.silu_and_mul_out(out[start:end], gate_up)
+        if pf is not None:
+            pf.mark_consumed(slot)
+        return
     gate_up = _get_gate_up_staging(x.device, m, n)
     torch.ops.vllm_sm70_27b_prefill.cublaslt_fp32_mm_out(gate_up, x, dense_w)
     if pf is not None:
@@ -263,6 +350,17 @@ def fast_fp8_prefill_out(
         if pf is not None:
             pf.mark_consumed(slot)
         return
+    if m > _GATE_UP_TILE_ROWS and (n >= 16384 or _is_tight_vram_budget(x.device)):
+        for start in range(0, m, _GATE_UP_TILE_ROWS):
+            end = min(start + _GATE_UP_TILE_ROWS, m)
+            gate_up = _get_gate_up_staging(x.device, end - start, n)
+            torch.ops.vllm_sm70_27b_prefill.cublaslt_fp32_mm_out(
+                gate_up, x[start:end], dense_w
+            )
+            torch.ops.vllm_sm70_27b_prefill.silu_and_mul_out(out[start:end], gate_up)
+        if pf is not None:
+            pf.mark_consumed(slot)
+        return
     gate_up = _get_gate_up_staging(x.device, m, n)
     torch.ops.vllm_sm70_27b_prefill.cublaslt_fp32_mm_out(gate_up, x, dense_w)
     if pf is not None:
@@ -286,7 +384,7 @@ class Sm7027BPeerRuntime:
         rank: int,
         world_size: int,
         ca_comm: Any,
-        max_rows: int = 4096,
+        max_rows: int = 1024,
     ) -> Sm7027BPeerRuntime | None:
         if envs.VLLM_SM70_27B_DISABLE_P2P_NORM:
             logger.info_once(
@@ -353,7 +451,7 @@ class Sm7027BPeerRuntime:
         device: torch.device,
         rank: int,
         world_size: int,
-        max_rows: int = 4096,
+        max_rows: int = 1024,
     ):
         from vllm.distributed.device_communicators.custom_all_reduce import (
             CustomAllreduce,
@@ -420,7 +518,7 @@ class Sm7027BPeerRuntime:
             and not torch.cuda.is_current_stream_capturing()
             and inp.is_cuda
             and inp.ndim == 2
-            and 256 <= inp.shape[0] <= self.max_rows
+            and inp.shape[0] >= 256
             and inp.shape[1] == 5120
             and inp.dtype == torch.float16
             and residual.shape == inp.shape
@@ -448,7 +546,7 @@ class Sm7027BPeerRuntime:
         m = int(inp.shape[0])
         ws = self.world_size
         aligned = (m // ws) * ws
-        if aligned == m:
+        if aligned == m and aligned <= self.max_rows:
             residual_out = torch.empty_like(residual, dtype=torch.float32)
             self._epoch += 1
             slot = self._epoch & 1
@@ -470,28 +568,31 @@ class Sm7027BPeerRuntime:
 
         norm_out = torch.empty_like(inp)
         residual_out = torch.empty_like(residual, dtype=torch.float32)
-        self._epoch += 1
-        slot = self._epoch & 1
-        aligned_norm = torch.ops.vllm_sm70_27b_prefill.p2p_push_rs_gemma_norm_ag(
-            inp[:aligned],
-            residual[:aligned],
-            weight,
-            residual_out[:aligned],
-            self.rs_ptrs[slot],
-            self.out_ptrs[slot],
-            self.flag_ptrs,
-            self.rank,
-            float(epsilon),
-            slot,
-            self._epoch,
-            self.max_blocks,
-        )
-        norm_out[:aligned].copy_(aligned_norm)
-        norm_tail, res_tail = tail_fallback(
-            inp[aligned:], residual[aligned:], weight, epsilon
-        )
-        norm_out[aligned:].copy_(norm_tail)
-        residual_out[aligned:].copy_(res_tail)
+        for start in range(0, aligned, self.max_rows):
+            end = min(start + self.max_rows, aligned)
+            self._epoch += 1
+            slot = self._epoch & 1
+            chunk_norm = torch.ops.vllm_sm70_27b_prefill.p2p_push_rs_gemma_norm_ag(
+                inp[start:end],
+                residual[start:end],
+                weight,
+                residual_out[start:end],
+                self.rs_ptrs[slot],
+                self.out_ptrs[slot],
+                self.flag_ptrs,
+                self.rank,
+                float(epsilon),
+                slot,
+                self._epoch,
+                self.max_blocks,
+            )
+            norm_out[start:end].copy_(chunk_norm)
+        if aligned < m:
+            norm_tail, res_tail = tail_fallback(
+                inp[aligned:], residual[aligned:], weight, epsilon
+            )
+            norm_out[aligned:].copy_(norm_tail)
+            residual_out[aligned:].copy_(res_tail)
         return norm_out, residual_out
 
 

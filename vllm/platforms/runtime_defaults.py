@@ -30,12 +30,14 @@ _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 16, 32)
 _SM70_MTP_CUDAGRAPH_REQUEST_SIZES = (1, 2, 3, 4, 6, 8, 12, 16)
 
 
-_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 9, 18)
+_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8)
 
 
 # Mixed steps that join a short prompt to the resident verifier rows. Without
 # a piecewise graph each such step pays the eager launch cost of every layer.
-_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 96, 128, 160, 192, 256)
+# Power-of-two buckets avoid pinning 3 extra redundant piecewise graph pools
+# (96, 160, 192) while keeping short-prompt prefill covered up to 256 tokens.
+_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 128, 256)
 
 
 def _participating_cuda_device_ids(cfg: VllmConfig) -> tuple[int, ...]:
@@ -189,11 +191,15 @@ def _apply_qwen4exp_ple_cascade_defaults(parallel_config: ParallelConfig) -> Non
     parallel_config.ensure_ple_offload_ipc_path()
 
 
-def _sm70_nomtp_cudagraph_capture_sizes(max_num_seqs: int) -> list[int]:
+def _sm70_nomtp_cudagraph_capture_sizes(
+    max_num_seqs: int,
+    *,
+    max_reqs_cap: int = 32,
+) -> list[int]:
     # B32 is the largest concurrency with end-to-end SM70 graph validation.
     # Keep larger scheduler capacities usable through the regular piecewise
     # path without forcing an unvalidated, memory-heavy full-graph capture.
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_reqs_cap)
     capture_sizes = {
         size for size in _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES if size <= max_graph_reqs
     }
@@ -213,9 +219,11 @@ def _sm70_max_cudagraph_capture_size(
 def _sm70_mtp_cudagraph_capture_sizes(
     max_num_seqs: int,
     decode_query_len: int,
+    *,
+    max_reqs_cap: int = 16,
 ) -> list[int]:
     """Return exact SM70 MTP verifier token shapes for production requests."""
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 16)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_reqs_cap)
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }
@@ -226,21 +234,23 @@ def _sm70_mtp_cudagraph_capture_sizes(
 def _sm70_speculative_cudagraph_capture_sizes(
     max_num_seqs: int,
     decode_query_len: int,
+    *,
+    include_mixed: bool = True,
+    max_reqs_cap: int = 32,
 ) -> list[int]:
     """Return bounded auxiliary and verifier shapes without a TP contract."""
     # DFlash verification has the same B32 attention/layout coverage as
     # ordinary decode. A 16-request cap leaves C32 outside CUDA Graph replay.
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_reqs_cap)
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }
     request_sizes.add(max_graph_reqs)
     verifier_sizes = [decode_query_len * size for size in request_sizes]
-    return sorted(
-        set(_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES)
-        | set(verifier_sizes)
-        | set(_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES)
-    )
+    sizes = set(_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES) | set(verifier_sizes)
+    if include_mixed:
+        sizes |= set(_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES)
+    return sorted(sizes)
 
 
 def apply_runtime_policy_defaults(self):
@@ -519,16 +529,30 @@ def apply_runtime_policy_defaults(self):
             and _any_participating_device_is_capability(self, (7, 0))
             and defaults.value("VLLM_SM70_FLASH_ATTN_V100")
         ):
+            min_dev_bytes = _min_participating_device_bytes(self)
+            util = float(
+                getattr(self.cache_config, "gpu_memory_utilization", 0.9) or 0.9
+            )
+            tight_vram = bool(
+                min_dev_bytes is not None and int(min_dev_bytes * util) <= (18 << 30)
+            )
             # None means unspecified; explicit modes take precedence.
             if self.compilation_config.mode is None:
                 self.compilation_config.mode = CompilationMode.VLLM_COMPILE
             if self.compilation_config.cudagraph_mode is None:
+                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget), keep
+                # FULL CUDA graphs for decode/speculative verification while
+                # skipping PIECEWISE graphs to save ~300-500 MiB/GPU of graph
+                # memory without hurting decode throughput.
                 self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.FULL_AND_PIECEWISE
+                    CUDAGraphMode.FULL_DECODE_ONLY
+                    if tight_vram
+                    else CUDAGraphMode.FULL_AND_PIECEWISE
                 )
             if self.compilation_config.cudagraph_capture_sizes is None:
                 cudagraph_capture_sizes = _sm70_nomtp_cudagraph_capture_sizes(
-                    self.scheduler_config.max_num_seqs
+                    self.scheduler_config.max_num_seqs,
+                    max_reqs_cap=8 if tight_vram else 32,
                 )
                 if (
                     self.speculative_config is not None
@@ -556,6 +580,7 @@ def apply_runtime_policy_defaults(self):
                         cudagraph_capture_sizes = _sm70_mtp_cudagraph_capture_sizes(
                             self.scheduler_config.max_num_seqs,
                             decode_query_len,
+                            max_reqs_cap=8 if tight_vram else 16,
                         )
                         logger.info_once(
                             "Using split SM70 MTP verifier cudagraph token "
@@ -567,6 +592,8 @@ def apply_runtime_policy_defaults(self):
                             _sm70_speculative_cudagraph_capture_sizes(
                                 self.scheduler_config.max_num_seqs,
                                 decode_query_len,
+                                include_mixed=not tight_vram,
+                                max_reqs_cap=8 if tight_vram else 32,
                             )
                         )
                         logger.info_once(

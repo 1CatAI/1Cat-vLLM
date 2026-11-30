@@ -107,6 +107,8 @@ def commit_replayed(
     replay_counts,
     replay_map,
     stride,
+    ckpt_token=None,
+    ckpt_slot=None,
 ):
     """Commit the previous verification of rows that verify no drafts this
     step: replay their accepted tokens into the committed state (T = 0)."""
@@ -135,6 +137,6 @@ def commit_replayed(
         None,
         stride,
         replay_map,
-        None,
-        None,
+        ckpt_token,
+        ckpt_slot,
     )

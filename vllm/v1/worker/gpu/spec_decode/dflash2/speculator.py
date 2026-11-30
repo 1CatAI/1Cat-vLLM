@@ -1030,7 +1030,13 @@ class DFlash2Speculator(DFlashSpeculator):
             self._context_target_positions = torch.zeros_like(
                 self.context_positions[: max(tokens for _, tokens in shapes)]
             )
-        for _, num_tokens in shapes:
+        # Share one private CUDA graph pool across all context/metadata graphs
+        # (which execute serially on the model stream and never overlap with
+        # query graphs) and capture largest-first so smaller shapes reuse the
+        # high-water mark segments instead of creating 24 separate pools.
+        context_pool = torch.cuda.graph_pool_handle()
+        self._context_graph_pool = context_pool
+        for _, num_tokens in reversed(shapes):
             slots = (
                 [
                     self._context_slot_mappings[i][:num_tokens]
@@ -1041,8 +1047,7 @@ class DFlash2Speculator(DFlashSpeculator):
             )
             graph = torch.cuda.CUDAGraph()
             # All inputs are persistent draft buffers refreshed by propose().
-            # Separate pools keep these intermediates independent of query graphs.
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, pool=context_pool):
                 super()._precompute_context_kv(
                     self.hidden_states[:num_tokens],
                     self.context_positions[:num_tokens],
@@ -1053,13 +1058,13 @@ class DFlash2Speculator(DFlashSpeculator):
                 continue
             assert self._context_target_positions is not None
             compute = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(compute):
+            with torch.cuda.graph(compute, pool=context_pool):
                 all_k, all_v = self.model.model.compute_context_kv(
                     self.hidden_states[:num_tokens],
                     self._context_target_positions[:num_tokens],
                 )
             write = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(write):
+            with torch.cuda.graph(write, pool=context_pool):
                 self.model.model.store_context_kv(all_k, all_v, slots)
             self._context_compute_graphs[num_tokens] = compute
             self._context_store_graphs[num_tokens] = write
@@ -1070,9 +1075,11 @@ class DFlash2Speculator(DFlashSpeculator):
             sorted(self._context_kv_graphs),
             pipeline,
         )
-        self._capture_draft_metadata_graph(shapes)
+        self._capture_draft_metadata_graph(shapes, pool=context_pool)
 
-    def _capture_draft_metadata_graph(self, shapes: list[tuple[int, int]]) -> None:
+    def _capture_draft_metadata_graph(
+        self, shapes: list[tuple[int, int]], pool=None
+    ) -> None:
         from vllm.v1.attention.backends.flash_v100 import (
             FlashAttnV100Impl,
             FlashAttnV100MetadataBuilder,
@@ -1106,9 +1113,9 @@ class DFlash2Speculator(DFlashSpeculator):
                 builders.append((gid, builder))
         if not builders:
             return
-        for num_reqs, num_tokens in shapes:
+        for num_reqs, num_tokens in reversed(shapes):
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, pool=pool):
                 for gid, builder in builders:
                     builder.copy_dflash_graph_metadata(
                         self.block_tables.input_block_tables[gid][:num_reqs],

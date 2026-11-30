@@ -24,9 +24,12 @@ def _argmax_parts(
     row, part = tl.program_id(0), tl.program_id(1)
     col = part * CHUNK + tl.arange(0, CHUNK)
     v = tl.load(x + row * stride + col, col < n, float("-inf")).to(tl.float32)
+    # Sanitize NaNs so a NaN logit cannot poison best and emit INT32_MAX.
+    v = tl.where((col < n) & (v == v), v, float("-inf"))
     best = tl.max(v, 0)
     # Lowest column holding the maximum.
     index = tl.min(tl.where(v == best, col, n), 0)
+    index = tl.where(index < n, index, 0)
     tl.store(values + row * PARTS + part, best)
     tl.store(indices + row * PARTS + part, index)
 
@@ -36,10 +39,13 @@ def _argmax_combine(values, indices, out, parts, PARTS: tl.constexpr):
     row = tl.program_id(0)
     p = tl.arange(0, PARTS)
     v = tl.load(values + row * PARTS + p, p < parts, float("-inf"))
+    v = tl.where((p < parts) & (v == v), v, float("-inf"))
     i = tl.load(indices + row * PARTS + p, p < parts, 2147483647)
     best = tl.max(v, 0)
     # Parts are in column order, so the lowest index among winners is first.
-    tl.store(out + row, tl.min(tl.where(v == best, i, 2147483647), 0).to(tl.int64))
+    winner = tl.min(tl.where(v == best, i, 2147483647), 0)
+    winner = tl.where(winner < 2147483647, winner, 0)
+    tl.store(out + row, winner.to(tl.int64))
 
 
 def argmax_rows(x: torch.Tensor) -> torch.Tensor:

@@ -2126,13 +2126,53 @@ class EngineArgs:
                 )
             )
 
+        # Zero-env-var SM70 dtype guard: V100 (compute capability 7.0) lacks
+        # native bfloat16 Tensor Cores, so when dtype is left at "auto" we
+        # resolve it to "half" before ModelConfig validates bfloat16 support.
+        from vllm.sm70_profiles.admission import run_sm70_preflight_admission
+        from vllm.sm70_profiles.auto_profile import (
+            _extract_explicit_cli_flags,
+            resolve_sm70_auto_profile,
+        )
+        from vllm.sm70_profiles.hardware import probe_hardware
+
+        sm70_hw = (
+            probe_hardware(include_native_ops=False)
+            if (envs.VLLM_SM70_AUTO_PROFILE or envs.VLLM_SM70_ADMISSION_MODE != "off")
+            else None
+        )
+        auto_sm70_dtype = False
+        if (
+            sm70_hw is not None
+            and sm70_hw.is_sm70
+            and envs.VLLM_SM70_AUTO_PROFILE
+            and self.dtype == "auto"
+        ):
+            explicit_flags, _ = _extract_explicit_cli_flags()
+            if "dtype" not in explicit_flags:
+                self.dtype = "half"
+                auto_sm70_dtype = True
+
         model_config = self.create_model_config()
         self.model = model_config.model
         self.model_weights = model_config.model_weights
         self.tokenizer = model_config.tokenizer
 
         self._check_feature_supported()
+        sm70_auto_report = resolve_sm70_auto_profile(
+            self,
+            model_config,
+            usage_context=usage_context,
+            hardware=sm70_hw,
+        )
+        if auto_sm70_dtype and sm70_auto_report.enabled:
+            sm70_auto_report.applied_defaults["dtype"] = "half"
         self._maybe_apply_sm70_mtp_defaults(usage_context, model_config)
+        sm70_admission_report = run_sm70_preflight_admission(
+            self,
+            model_config,
+            hardware=sm70_hw,
+        )
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         _layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
         if (
@@ -2707,6 +2747,9 @@ class EngineArgs:
             parallel_config.tensor_parallel_size,
             policy=config.offload_config.ple,
         )
+
+        config.sm70_auto_profile_report = sm70_auto_report.to_dict()
+        config.sm70_admission_report = sm70_admission_report.to_dict()
 
         return config
 

@@ -19,23 +19,36 @@ _WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 def _history_workspace(device, width, rows):
     key = (device, width, rows)
-    if key not in _WORKSPACES:
-        reference_elements = max(
-            m * 12 * _attention_profile(m, width)[2] for m in range(1, 21)
-        )
-        native_elements = rows * 12 * ((width + 63) // 64)
-        _WORKSPACES[key] = (
-            torch.empty(
-                max(reference_elements, native_elements) * 256,
-                dtype=torch.float32,
-                device=device,
-            ),
-            torch.empty(
-                max(reference_elements, 2 * native_elements),
-                dtype=torch.float32,
-                device=device,
-            ),
-        )
+    if key in _WORKSPACES:
+        return _WORKSPACES[key]
+    # Reuse any existing workspace for the same (device, width) that already
+    # satisfies `existing_rows >= rows` (e.g., prefill PREFILL_ROWS=32 reusing
+    # the 64-row decode workspace instead of allocating a redundant 12.5 MiB copy).
+    best_existing = None
+    best_rows = None
+    for (dev, w, existing_rows), ws in _WORKSPACES.items():
+        if dev == device and w == width and existing_rows >= rows:
+            if best_rows is None or existing_rows < best_rows:
+                best_rows = existing_rows
+                best_existing = ws
+    if best_existing is not None:
+        return best_existing
+    reference_elements = max(
+        m * 12 * _attention_profile(m, width)[2] for m in range(1, 21)
+    )
+    native_elements = rows * 12 * ((width + 63) // 64)
+    _WORKSPACES[key] = (
+        torch.empty(
+            max(reference_elements, native_elements) * 256,
+            dtype=torch.float32,
+            device=device,
+        ),
+        torch.empty(
+            max(reference_elements, 2 * native_elements),
+            dtype=torch.float32,
+            device=device,
+        ),
+    )
     return _WORKSPACES[key]
 
 

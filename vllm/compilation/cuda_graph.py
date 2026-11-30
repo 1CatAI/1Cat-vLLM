@@ -438,6 +438,9 @@ class CUDAGraphWrapper:
             f"cudagraph.{self.runtime_mode.name}.sync_prev_onload",
             get_offloader().sync_prev_onload,
         )
+        from vllm._sm70_27b_prefill_ops import drain_all_prefill_prefetchers
+
+        drain_all_prefill_prefetchers()
         self._trace_call(
             f"cudagraph.{self.runtime_mode.name}.replay",
             entry.cudagraph.replay,

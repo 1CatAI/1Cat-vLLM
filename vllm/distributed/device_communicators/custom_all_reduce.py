@@ -1341,4 +1341,13 @@ class CustomAllreduce:
         if rank is None:
             rank = dist.get_rank(group=group)
         if ops is not None:
-            ops.free_shared_buffer(pointers[rank])
+            close_peer = getattr(torch.ops._C, "sm70_ring_close_mem_handle", None)
+            if close_peer is not None:
+                for i, ptr in enumerate(pointers):
+                    if i != rank and ptr:
+                        try:
+                            close_peer(ptr)
+                        except Exception:
+                            pass
+            if 0 <= rank < len(pointers) and pointers[rank]:
+                ops.free_shared_buffer(pointers[rank])

@@ -24,8 +24,10 @@ _O_SLOT_WORDS = DCP2_MAX_M * DCP2_H_LOCAL * (DCP2_DIM + 1)
 _Q_BYTES = 2 * _Q_SLOT_WORDS * 8
 _O_BYTES = 2 * _O_SLOT_WORDS * 8
 # Bulk 16B P2P slots + 256B sync footer for prefill (arbitrary M > 64).
+# Size _O_BULK_BYTES for FP32 partial_out (DCP2_DIM * 4 + 4) so both FP32 and
+# FP16 bulk combine paths fit within the IPC allocation without OOB access.
 _Q_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * DCP2_DIM * 2 + 256
-_O_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * (DCP2_DIM * 2 + 4) + 256
+_O_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * (DCP2_DIM * 4 + 4) + 256
 
 
 class Sm70Dcp2Runtime:
@@ -124,7 +126,7 @@ class Sm70Dcp2Runtime:
                 self.my_o_bulk_ptr = self.my_q_bulk_ptr + _Q_BULK_BYTES
                 self.peer_o_bulk_ptr = self.peer_q_bulk_ptr + _Q_BULK_BYTES
                 self.q_bulk_seq = torch.zeros(2, dtype=torch.int32, device=device)
-                self.o_bulk_seq = torch.zeros(2, dtype=torch.int32, device=device)
+                self.o_bulk_seq = torch.zeros(4, dtype=torch.int32, device=device)
             self._bulk_gathered_q: torch.Tensor | None = None
             self._bulk_local_positions: torch.Tensor | None = None
             self._bulk_local_lengths: torch.Tensor | None = None
@@ -213,24 +215,39 @@ class Sm70Dcp2Runtime:
         m = query.shape[0]
         b = lengths.shape[0]
         device = query.device
-        if self._bulk_gathered_q is None or self._bulk_gathered_q.shape[0] < m:
-            cap = max(m, DCP2_BULK_M)
-            self._bulk_gathered_q = torch.empty(
-                (cap, 2 * DCP2_H_LOCAL, DCP2_DIM),
+        if torch.cuda.is_current_stream_capturing():
+            # Allocate inside the active graph pool without mutating eager
+            # scratch caches, so post-capture eager calls never reference
+            # graph-private memory.
+            gq = torch.empty(
+                (m, 2 * DCP2_H_LOCAL, DCP2_DIM),
                 dtype=torch.float16,
                 device=device,
             )
-            self._bulk_local_positions = torch.empty(
-                (cap,), dtype=torch.int64, device=device
-            )
-        if self._bulk_local_lengths is None or self._bulk_local_lengths.shape[0] < b:
-            self._bulk_local_lengths = torch.empty(
-                (max(b, 128),), dtype=torch.int32, device=device
-            )
-        assert self._bulk_local_positions is not None
-        gq = self._bulk_gathered_q[:m]
-        lp = self._bulk_local_positions[:m]
-        ll = self._bulk_local_lengths[:b]
+            lp = torch.empty((m,), dtype=torch.int64, device=device)
+            ll = torch.empty((b,), dtype=torch.int32, device=device)
+        else:
+            if self._bulk_gathered_q is None or self._bulk_gathered_q.shape[0] < m:
+                cap = max(m, DCP2_BULK_M)
+                self._bulk_gathered_q = torch.empty(
+                    (cap, 2 * DCP2_H_LOCAL, DCP2_DIM),
+                    dtype=torch.float16,
+                    device=device,
+                )
+                self._bulk_local_positions = torch.empty(
+                    (cap,), dtype=torch.int64, device=device
+                )
+            if (
+                self._bulk_local_lengths is None
+                or self._bulk_local_lengths.shape[0] < b
+            ):
+                self._bulk_local_lengths = torch.empty(
+                    (max(b, 128),), dtype=torch.int32, device=device
+                )
+            assert self._bulk_local_positions is not None
+            gq = self._bulk_gathered_q[:m]
+            lp = self._bulk_local_positions[:m]
+            ll = self._bulk_local_lengths[:b]
         torch.ops.vllm_sm70_fn_prefill.dcp2_q_prep_any_m(
             query,
             gq,

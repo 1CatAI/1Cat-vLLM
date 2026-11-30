@@ -183,6 +183,8 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             reason = nvfp4_skinny_scale_reason(
                 1.0 / layer.w13_weight_global_scale,
                 1.0 / layer.w2_weight_global_scale,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
             )
             if reason is not None:
                 if self.moe.moe_backend != "auto":

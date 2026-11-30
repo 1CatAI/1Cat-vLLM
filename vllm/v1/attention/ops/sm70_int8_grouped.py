@@ -115,14 +115,15 @@ def load_grouped_int8_pth_fp32():
         batch_size = int(table.shape[0]) if table.ndim == 2 else 0
         if bucket is None and table.ndim == 2 and k.ndim == 4:
             bucket = model_capacity or int(table.shape[1]) * int(k.shape[1])
-        stream = torch.cuda.current_stream(q.device).cuda_stream
-        key = ("int8_pth_v1", bucket, 80, q.device, stream)
+        key = ("int8_pth_v1", 80, q.device)
         bank = _WORKSPACES.setdefault(key, [])
         panels = batch_size * int(k.shape[2])
         for partial, lse in bank:
             if partial.shape[0] >= panels:
                 break
         else:
+            if not torch.cuda.is_current_stream_capturing():
+                bank.clear()
             partial = torch.empty(
                 (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
             )
@@ -269,14 +270,15 @@ def load_int8_scalar_tail_attention(device: torch.device):
             and lengths.dtype == torch.int32
             and lengths.is_contiguous()
         ):
-            stream = torch.cuda.current_stream(device).cuda_stream
-            key = ("int8_pth_v1", bucket, 80, device, stream)
+            key = ("int8_pth_v1", 80, device)
             bank = _WORKSPACES.setdefault(key, [])
             panels = int(k.shape[2])
             for partial, lse in bank:
                 if partial.shape[0] >= panels:
                     break
             else:
+                if not torch.cuda.is_current_stream_capturing():
+                    bank.clear()
                 partial = torch.empty(
                     (panels, 80, 8, 6, 256), dtype=torch.float32, device=device
                 )

@@ -1773,7 +1773,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             )
 
             reason = nvfp4_skinny_scale_reason(
-                layer.w13_weight_scale_2, layer.w2_weight_scale_2
+                layer.w13_weight_scale_2,
+                layer.w2_weight_scale_2,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
             )
             if reason is not None:
                 if self.moe.moe_backend != "auto":

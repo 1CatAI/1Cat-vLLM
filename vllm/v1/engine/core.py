@@ -120,11 +120,29 @@ class EngineCore:
 
         self.vllm_config = vllm_config
         if not vllm_config.parallel_config.data_parallel_rank_local:
-            logger.info(
-                "Initializing a V1 LLM engine (v%s) with config: %s",
-                VLLM_VERSION,
-                vllm_config,
+            spec_cfg = vllm_config.speculative_config
+            spec_desc = (
+                f"{spec_cfg.method}(k={spec_cfg.num_speculative_tokens})"
+                if spec_cfg is not None
+                else "none"
             )
+            logger.info(
+                "Initializing a V1 LLM engine (v%s): model=%s, dtype=%s, "
+                "tp=%d, pp=%d, dcp=%d, max_seq_len=%s, kv_cache=%s, "
+                "prefix_cache=%s, chunked_prefill=%s, spec=%s",
+                VLLM_VERSION,
+                vllm_config.model_config.model,
+                vllm_config.model_config.dtype,
+                vllm_config.parallel_config.tensor_parallel_size,
+                vllm_config.parallel_config.pipeline_parallel_size,
+                vllm_config.parallel_config.decode_context_parallel_size,
+                vllm_config.model_config.max_model_len,
+                vllm_config.cache_config.cache_dtype,
+                vllm_config.cache_config.enable_prefix_caching,
+                vllm_config.scheduler_config.enable_chunked_prefill,
+                spec_desc,
+            )
+            logger.debug("Full VllmConfig: %s", vllm_config)
 
         self.log_stats = log_stats
 

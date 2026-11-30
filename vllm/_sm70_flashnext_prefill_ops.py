@@ -299,11 +299,15 @@ def _fn_qsa_input_prefill(
             )
             return both[..., :3584].contiguous(), both[..., 3584:].contiguous()
     if x.ndim == 2 and not torch.cuda.is_current_stream_capturing():
-        if (m & 7) == 0 and m > 2048 and idx_weight.shape == (640, 2560):
+        if (m & 7) == 0 and 2048 < m <= 16384 and idx_weight.shape == (640, 2560):
             from vllm.config.sm70_sparse import sparse_policy
             from vllm.forward_context import get_forward_context
             from vllm.runtime_resources import current_runtime_resources
 
+            policy = sparse_policy()
+            smallest_part = m >> 2
+            min_rows = min(256, int(policy.value("qsa_cublas_min_rows")))
+            min_score_elems = int(policy.value("qsa_cublas_min_score_elements"))
             resources = current_runtime_resources()
             owner = resources.get("hc_prefill_peer") if resources is not None else None
             meta = get_forward_context().attn_metadata
@@ -313,7 +317,10 @@ def _fn_qsa_input_prefill(
             if (
                 owner is not None
                 and getattr(owner, "p2p_enabled", False)
-                and sparse_policy().value("qsa_indexer_cublas")
+                and policy.value("qsa_indexer_cublas")
+                and policy.value("qsa_prefill_tp_rows")
+                and smallest_part >= min_rows
+                and smallest_part * smallest_part >= min_score_elems
                 and isinstance(meta, dict)
             ):
                 for v_meta in meta.values():
@@ -371,6 +378,7 @@ def _fn_gdn_input_prefill(
     x: torch.Tensor,
     qkvz_weight: torch.Tensor,
     ba_weight: torch.Tensor,
+    allow_strided_outputs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if x.ndim == 2 and not torch.cuda.is_current_stream_capturing():
         if x.is_contiguous():
@@ -385,7 +393,11 @@ def _fn_gdn_input_prefill(
         qkvz = torch.nn.functional.linear(x_c, qkvz_weight)
         ba = torch.nn.functional.linear(x_c, ba_weight)
     m = qkvz.shape[0]
-    if m >= 256 and not torch.cuda.is_current_stream_capturing():
+    if (
+        allow_strided_outputs
+        and m >= 256
+        and not torch.cuda.is_current_stream_capturing()
+    ):
         return qkvz[:, :2560], qkvz[:, 2560:], ba[:, :12], ba[:, 12:]
     z = qkvz.new_empty((m, 1536))
     b = qkvz.new_empty((m, 12))
@@ -399,10 +411,14 @@ def _fn_gdn_input_prefill_fake(
     x: torch.Tensor,
     qkvz_weight: torch.Tensor,
     ba_weight: torch.Tensor,
+    allow_strided_outputs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     del qkvz_weight, ba_weight
     m = x.shape[0]
     qkvz = x.new_empty((m, 4096))
+    if allow_strided_outputs:
+        ba = x.new_empty((m, 24))
+        return qkvz[:, :2560], qkvz[:, 2560:], ba[:, :12], ba[:, 12:]
     return (
         qkvz[:, :2560],
         x.new_empty((m, 1536)),

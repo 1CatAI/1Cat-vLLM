@@ -554,6 +554,24 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
 
+            # Set a conservative anti-fragmentation allocator default on SM70
+            # (16/32 GB V100) when the user did not configure one explicitly.
+            if (
+                current_platform.is_device_capability(70)
+                and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+                and not os.environ.get("PYTORCH_ALLOC_CONF")
+            ):
+                set_allocator_settings = getattr(
+                    torch._C, "_accelerator_setAllocatorSettings", None
+                )
+                if set_allocator_settings is not None:
+                    default_conf = (
+                        "max_split_size_mb:128,garbage_collection_threshold:0.8"
+                    )
+                    os.environ["PYTORCH_ALLOC_CONF"] = default_conf
+                    with suppress(Exception):
+                        set_allocator_settings(default_conf)
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
             # Initialize the distributed environment BEFORE taking
@@ -583,8 +601,31 @@ class Worker(WorkerBase):
             self.requested_memory = request_memory(init_snapshot, self.cache_config)
             # Reuse the worker's one-time capacity/admission snapshot. Optional
             # attention workspace policies must not probe free memory per call.
-            runtime_resources_for(self.vllm_config)["gpu_memory_budget_bytes"] = int(
-                self.requested_memory
+            resources = runtime_resources_for(self.vllm_config)
+            resources["gpu_memory_budget_bytes"] = int(self.requested_memory)
+            text_cfg = getattr(self.model_config, "hf_text_config", None)
+            hidden = int(getattr(text_cfg, "hidden_size", 0) or 0)
+            inter = int(getattr(text_cfg, "intermediate_size", 0) or 0)
+            tp = int(getattr(self.parallel_config, "tensor_parallel_size", 1) or 1)
+            prefill_ceiling = (
+                hidden * ((2 * inter + tp - 1) // tp)
+                if (hidden > 0 and inter > 0 and tp > 0)
+                else 0
+            )
+            resources["sm70_prefill_ceiling_elements"] = prefill_ceiling
+            tie_word_embeddings = bool(
+                getattr(text_cfg, "tie_word_embeddings", True)
+                if text_cfg is not None
+                else True
+            )
+            resources["tie_word_embeddings"] = tie_word_embeddings
+            from vllm.runtime_resources import set_device_runtime_limits
+
+            set_device_runtime_limits(
+                self.device.index or 0,
+                gpu_memory_budget_bytes=int(self.requested_memory),
+                prefill_ceiling_elements=prefill_ceiling,
+                tie_word_embeddings=tie_word_embeddings,
             )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
@@ -597,22 +638,29 @@ class Worker(WorkerBase):
         num_ubatches = 2 if self.vllm_config.parallel_config.enable_dbo else 1
         init_workspace_manager(self.device, num_ubatches)
 
-        # Construct the model runner
-        if self.use_v2_model_runner:
-            from vllm.v1.worker.gpu.model_runner import (
-                GPUModelRunner as GPUModelRunnerV2,
-            )
+        # Construct the model runner. Scope max_split_size_mb=20 on SM70 so
+        # small persistent runner buffers do not pin large allocator segments.
+        runner_allocator = (
+            self._scoped_allocator_max_split(20)
+            if current_platform.is_cuda() and current_platform.is_device_capability(70)
+            else nullcontext()
+        )
+        with runner_allocator:
+            if self.use_v2_model_runner:
+                from vllm.v1.worker.gpu.model_runner import (
+                    GPUModelRunner as GPUModelRunnerV2,
+                )
 
-            # HACK(woosuk): This is a temporary fix to avoid type errors.
-            self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
-                self.vllm_config, self.device
-            )
-        else:
-            from vllm.v1.worker.gpu_model_runner import (
-                GPUModelRunner as GPUModelRunnerV1,
-            )
+                # HACK(woosuk): This is a temporary fix to avoid type errors.
+                self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
+                    self.vllm_config, self.device
+                )
+            else:
+                from vllm.v1.worker.gpu_model_runner import (
+                    GPUModelRunner as GPUModelRunnerV1,
+                )
 
-            self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+                self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
 
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
@@ -676,32 +724,45 @@ class Worker(WorkerBase):
         decode_width = self.vllm_config.scheduler_config.max_num_seqs * (
             1 + (spec.num_speculative_tokens if spec is not None else 0)
         )
+        # Always reserve a non-zero baseline for decode/draft/sampler graph
+        # pools when graphs are enabled so KV allocation does not leave zero
+        # headroom (e.g. V1 decode-only graphs or small scaled_peak ratios).
+        min_graph_floor = (384 if spec is not None else 256) << 20
         max_capture = max(compilation.cudagraph_capture_sizes or [0])
         if max_capture <= decode_width:
-            return 0
+            logger.info(
+                "Reserving %.2f GiB baseline for decode CUDA graph pools "
+                "(max_capture=%d <= decode_width=%d) before sizing the KV cache.",
+                min_graph_floor / 2**30,
+                max_capture,
+                decode_width,
+            )
+            return min_graph_floor
         max_batched = max(
             1, int(self.vllm_config.scheduler_config.max_num_batched_tokens)
         )
         if max_capture < max_batched:
-            scaled_peak = int(
-                activation_peak * min(1.0, (1.0 * max_capture) / max_batched)
+            scaled_peak = max(
+                min_graph_floor,
+                int(activation_peak * min(1.0, (1.0 * max_capture) / max_batched)),
             )
             logger.info(
                 "Reserving %.2f GiB (scaled from %.2f GiB activation peak for "
-                "max_capture=%d / max_batched=%d) for CUDA graph pools before "
-                "sizing the KV cache.",
+                "max_capture=%d / max_batched=%d, floor=%.2f GiB) for CUDA "
+                "graph pools before sizing the KV cache.",
                 scaled_peak / 2**30,
                 activation_peak / 2**30,
                 max_capture,
                 max_batched,
+                min_graph_floor / 2**30,
             )
             return max(0, scaled_peak)
         logger.info(
             "Reserving %.2f GiB (profiled activation peak) for prefill-size "
             "CUDA graph pools before sizing the KV cache.",
-            activation_peak / 2**30,
+            max(min_graph_floor, activation_peak) / 2**30,
         )
-        return max(0, activation_peak)
+        return max(min_graph_floor, activation_peak)
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -744,6 +805,10 @@ class Worker(WorkerBase):
         # counted.
         cudart = CudaRTLibrary() if current_platform.is_cuda() else None
         stack_limit = cudart.cudaDeviceGetLimit(CUDA_LIMIT_STACK_SIZE) if cudart else 0
+        # Flush cached loading temporaries before the warmup forward so they do
+        # not inflate idle_reserved or fragment the warmup peak.
+        if current_platform.is_cuda():
+            torch.accelerator.empty_cache()
         try:
             with warmup_allocator:
                 self.model_runner.profile_run()
@@ -1214,6 +1279,10 @@ class Worker(WorkerBase):
         activate_triton_jit_monitor()
 
         self._trim_qsa_warmup_cache()
+        # Return unused allocator pages left by warmup_kernels and multimodal
+        # Triton warmup for all CUDA models before serving starts.
+        if current_platform.is_cuda():
+            torch.accelerator.empty_cache()
         self._release_compile_artifact_records()
 
         return CompilationTimes(

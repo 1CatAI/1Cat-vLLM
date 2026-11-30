@@ -1139,14 +1139,29 @@ def split_delta(delta: DeltaMessage) -> list[DeltaMessage]:
     deltas: list[DeltaMessage] = []
     if has_reasoning:
         deltas.append(DeltaMessage(reasoning=delta.reasoning))
-    if has_content:
-        deltas.append(DeltaMessage(content=delta.content))
+    tool_deltas: list[DeltaMessage] = []
     if has_tools:
         groups: dict[int | None, list[DeltaToolCall]] = {}
         for tc in delta.tool_calls:
             groups.setdefault(tc.index, []).append(tc)
         for tcs in groups.values():
-            deltas.append(DeltaMessage(tool_calls=tcs))
+            tool_deltas.append(DeltaMessage(tool_calls=tcs))
+    # If the leading tool_call delta is a continuation/close fragment (name is
+    # None), emit tool_calls BEFORE trailing content so an already-open tool
+    # call closes cleanly instead of reopening with name=None after content.
+    first_tool_is_continuation = (
+        has_tools
+        and delta.tool_calls[0].function is not None
+        and delta.tool_calls[0].function.name is None
+    )
+    if first_tool_is_continuation:
+        deltas.extend(tool_deltas)
+        if has_content:
+            deltas.append(DeltaMessage(content=delta.content))
+    else:
+        if has_content:
+            deltas.append(DeltaMessage(content=delta.content))
+        deltas.extend(tool_deltas)
     return deltas or [delta]
 
 
@@ -1242,7 +1257,7 @@ class SimpleStreamingEventProcessor:
         if target_state == _StateType.TOOL_CALL:
             assert tool_call is not None
             return handlers.open_fn(
-                self.state, tool_call.function.name, tool_call.index
+                self.state, tool_call.function.name or "", tool_call.index
             )
         return handlers.open_fn(self.state)
 

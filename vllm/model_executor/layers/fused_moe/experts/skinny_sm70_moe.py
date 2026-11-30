@@ -48,15 +48,39 @@ def grouped_splitk(k: int, preferred: int) -> int:
     raise ValueError(f"skinny grouped MoE has no split-K specialization for K={k}")
 
 
-def nvfp4_skinny_scale_reason(g1: torch.Tensor, g2: torch.Tensor) -> str | None:
-    """Check the actual FP16 rebiased global factors before weight mutation."""
+def nvfp4_skinny_scale_reason(
+    g1: torch.Tensor,
+    g2: torch.Tensor,
+    s1: torch.Tensor | None = None,
+    s2: torch.Tensor | None = None,
+) -> str | None:
+    """Check the actual FP16 rebiased global and block factors before weight mutation."""
     if g1.ndim == 2 and g1.shape[1] == 2 and not torch.equal(g1[:, 0], g1[:, 1]):
         return "gate and up global scales require a shared factor"
-    for scales in (g1, g2):
-        if not torch.isfinite(scales).all() or bool((scales < 0).any()):
+    for gscales, bscales in ((g1, s1), (g2, s2)):
+        if not torch.isfinite(gscales).all() or bool((gscales < 0).any()):
             return "global NVFP4 scales must be finite and nonnegative"
-        if not torch.isfinite((scales.float() * 2**14).half()).all():
+        gm = (gscales.float() * 2**14).half()
+        if not torch.isfinite(gm).all():
             return "global NVFP4 scale rebias exceeds FP16 range"
+        if bscales is not None and bscales.numel() > 0:
+            if bscales.dtype == torch.uint8:
+                bs_f = bscales.view(torch.float8_e4m3fn).float()
+            else:
+                bs_f = bscales.float()
+            if not torch.isfinite(bs_f).all():
+                return "block NVFP4 scales contain non-finite values"
+            gm_eff = (
+                gm[:, 0].float()
+                if (gm.ndim == 2 and gm.shape[1] == 2)
+                else gm.float().reshape(-1)
+            )
+            if bs_f.shape[0] == gm_eff.shape[0]:
+                bs_max = bs_f.abs().reshape(gm_eff.shape[0], -1).amax(dim=1)
+            else:
+                bs_max = bs_f.abs().amax()
+            if not torch.isfinite((bs_max * gm_eff).half()).all():
+                return "block * global NVFP4 scale rebias exceeds FP16 range"
     return None
 
 

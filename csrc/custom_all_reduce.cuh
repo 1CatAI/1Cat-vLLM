@@ -328,11 +328,11 @@ inline int sm70_tp4_push_allreduce_blocks(const CollectivePolicy& policy,
 }
 
 inline int sm70_tp4_push_allreduce_threads(size_t bytes) {
-  // Preserve the qualified smaller-message geometry. Larger captured decode
-  // messages reuse the same two-epoch protocol with fewer packs per thread.
-  return bytes > kSm70Tp4PushAllreduceM32Bytes
-             ? 2 * kSm70Tp4PushAllreduceThreads
-             : kSm70Tp4PushAllreduceThreads;
+  // Always keep blockDim.x == kSm70Tp4PushAllreduceThreads (128) so every
+  // packed offset stays permanently mapped to the same owner blockIdx.x across
+  // consecutive mixed-size calls, preventing per-block epoch desync races.
+  (void)bytes;
+  return kSm70Tp4PushAllreduceThreads;
 }
 
 inline int sm70_gemma_rms_norm_threads(const CollectivePolicy& policy) {
@@ -1009,7 +1009,7 @@ __global__ void __launch_bounds__(1024, 1)
   }
 
   __syncthreads();
-  if (threadIdx.x == 0) {
+  if (threadIdx.x == 0 && first_offset < packed_size) {
     local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
   }
 }
@@ -1157,7 +1157,7 @@ __global__ void __launch_bounds__(1024, 1)
   }
 
   __syncthreads();
-  if (threadIdx.x == 0) {
+  if (threadIdx.x == 0 && first_offset < packed_size) {
     local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
   }
 }
@@ -1516,27 +1516,30 @@ __global__ void __launch_bounds__(Threads, 1)
       const int vector_idx = tid + iter * Threads;
       if (vector_idx >= kVectorsPerRow) continue;
       const int global_vector_idx = vector_row_offset + vector_idx;
-      H4 reduced =
+      const H4 r0 =
           reinterpret_cast<const H4*>(input_dp.ptrs[0])[global_vector_idx];
+      float4 reduced_f =
+          make_float4(__half2float(r0.data[0]), __half2float(r0.data[1]),
+                      __half2float(r0.data[2]), __half2float(r0.data[3]));
 #pragma unroll
       for (int peer = 1; peer < ngpus; ++peer) {
         const H4 peer_value =
             reinterpret_cast<const H4*>(input_dp.ptrs[peer])[global_vector_idx];
-#pragma unroll
-        for (int i = 0; i < kVarianceVectorWidth; ++i) {
-          // NCCL's f16 Sum specialization uses __hadd/__hadd2 at every ring
-          // step. Preserve that FP16 rounding contract instead of accumulating
-          // all four inputs in FP32 and rounding only once.
-          reduced.data[i] = __hadd(reduced.data[i], peer_value.data[i]);
-        }
+        // Accumulate across ranks in FP32 to prevent intermediate FP16
+        // overflow (>65504 -> +/-inf -> NaN in RMS variance) when summing
+        // 4 or 8 partial outputs before adding the FP32 residual.
+        reduced_f.x += __half2float(peer_value.data[0]);
+        reduced_f.y += __half2float(peer_value.data[1]);
+        reduced_f.z += __half2float(peer_value.data[2]);
+        reduced_f.w += __half2float(peer_value.data[3]);
       }
       const float4 residual_value =
           reinterpret_cast<const float4*>(residual)[global_vector_idx];
       float4 value;
-      value.x = __half2float(reduced.data[0]) + residual_value.x;
-      value.y = __half2float(reduced.data[1]) + residual_value.y;
-      value.z = __half2float(reduced.data[2]) + residual_value.z;
-      value.w = __half2float(reduced.data[3]) + residual_value.w;
+      value.x = reduced_f.x + residual_value.x;
+      value.y = reduced_f.y + residual_value.y;
+      value.z = reduced_f.z + residual_value.z;
+      value.w = reduced_f.w + residual_value.w;
       row_values[iter] = value;
       // Keep the public [M, H] residual shape so the compiled model graph does
       // not change shape.  Only this rank's persistent token shard is valid;
@@ -1952,8 +1955,7 @@ __global__ void cross_device_top1_argmax(RankData* _dp, RankSignals sg,
                                          int rank, int rows) {
   barrier_at_start<ngpus>(sg, self_sg, rank);
 
-  const int row = threadIdx.x;
-  if (row < rows) {
+  for (int row = threadIdx.x; row < rows; row += blockDim.x) {
     float best_value = -std::numeric_limits<float>::infinity();
     int64_t best_index = std::numeric_limits<int64_t>::max();
 
@@ -1962,13 +1964,14 @@ __global__ void cross_device_top1_argmax(RankData* _dp, RankSignals sg,
       const float* pair = reinterpret_cast<const float*>(_dp->ptrs[i]);
       const float value = pair[2 * row];
       const int64_t index = static_cast<int64_t>(llrintf(pair[2 * row + 1]));
-      // Match full-vocabulary argmax: NaNs precede finite values, and the
-      // first original vocabulary ID wins among NaNs or equal logits.
+      // Finite logits always outrank NaN; ties and all-NaN rows break by
+      // smallest original vocabulary ID so all TP ranks agree
+      // deterministically.
       const bool value_nan = isnan(value), best_nan = isnan(best_value);
-      if ((value_nan && (!best_nan || index < best_index)) ||
-          (!value_nan && !best_nan &&
-           (value > best_value ||
-            (value == best_value && index < best_index)))) {
+      if (best_index == std::numeric_limits<int64_t>::max() ||
+          (!value_nan && (best_nan || value > best_value ||
+                          (value == best_value && index < best_index))) ||
+          (value_nan && best_nan && index < best_index)) {
         best_value = value;
         best_index = index;
       }
@@ -2986,6 +2989,51 @@ class CustomAllreduce {
         return;
       }
     }
+    if constexpr (std::is_same_v<T, half>) {
+      // Push protocols copy directly from `input` into pre-registered push
+      // buffers without reading `ptrs`. Dispatch them BEFORE appending `input`
+      // to `graph_unreg_buffers_` so captured TP4/TP8 push allreduces do not
+      // export and permanently pin hundreds of bogus activation IPC handles.
+      const int packed_size = size / d;
+      const auto push_bytes = packed_size * sizeof(typename packed_t<T>::P);
+      if (sm70_tp4_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
+              nullptr &&
+          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
+          custom_allreduce_current_device_is_sm70()) {
+        const int push_blocks =
+            sm70_tp4_push_allreduce_blocks(policy_, push_bytes, true, true);
+        if (push_blocks > 0) {
+          if (push_bytes >= 512 * 1024) {
+            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize,
+                                                 true>
+                <<<push_blocks, sm70_tp4_push_allreduce_threads(push_bytes), 0,
+                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
+                             packed_size);
+          } else {
+            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize>
+                <<<push_blocks, sm70_tp4_push_allreduce_threads(push_bytes), 0,
+                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
+                             packed_size);
+          }
+          return;
+        }
+      }
+      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
+                                                  fully_connected_) &&
+          sm70_tp8_hierarchical_allreduce_size(push_bytes)) {
+        const int push_blocks =
+            sm70_tp8_hierarchical_push_blocks(policy_, push_bytes);
+        sm70_tp8_hierarchical_reduce_push<false>
+            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
+                sm70_tp8_hierarchical_push_buffers_, input, nullptr, output,
+                rank_, packed_size);
+        return;
+      }
+    }
     if (status == cudaStreamCaptureStatusActive) {
       ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input);
@@ -3002,46 +3050,6 @@ class CustomAllreduce {
     size /= d;
     auto bytes = size * sizeof(typename packed_t<T>::P);
     if constexpr (std::is_same_v<T, half>) {
-      // The push protocol amortizes peer polling across captured collective
-      // chains. A lone eager call stays on the ordinary registered-buffer
-      // pull path.
-      if (sm70_tp4_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
-              nullptr &&
-          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
-          custom_allreduce_current_device_is_sm70()) {
-        const int push_blocks =
-            sm70_tp4_push_allreduce_blocks(policy_, bytes, true, true);
-        if (push_blocks > 0) {
-          if (bytes >= 512 * 1024) {
-            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize,
-                                                 true>
-                <<<push_blocks, sm70_tp4_push_allreduce_threads(bytes), 0,
-                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
-                             size);
-          } else {
-            sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize>
-                <<<push_blocks, sm70_tp4_push_allreduce_threads(bytes), 0,
-                   stream>>>(sm70_tp4_push_buffers_, input, output, rank_,
-                             size);
-          }
-          return;
-        }
-      }
-      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
-                                                  fully_connected_) &&
-          sm70_tp8_hierarchical_allreduce_size(bytes)) {
-        const int push_blocks =
-            sm70_tp8_hierarchical_push_blocks(policy_, bytes);
-        sm70_tp8_hierarchical_reduce_push<false>
-            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
-                sm70_tp8_hierarchical_push_buffers_, input, nullptr, output,
-                rank_, size);
-        return;
-      }
       if (sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
                                                   fully_connected_) &&
           sm70_tp8_hierarchical_allreduce_size(bytes)) {
@@ -3442,6 +3450,83 @@ class CustomAllreduce {
         return;
       }
     }
+    if constexpr (std::is_same_v<T, half>) {
+      // Dispatch TP4/TP8 sum2 push fastpaths BEFORE appending input_a/input_b
+      // to `graph_unreg_buffers_` (push kernels never read ptrs_a/ptrs_b).
+      const int packed_size = size / d;
+      const auto push_bytes = packed_size * sizeof(typename packed_t<T>::P);
+      const char* batch = policy_.raw(
+          CollectivePolicyField::sm70_tp4_push_allreduce_qwen38_batch);
+      const bool qwen38_batch =
+          (batch == nullptr || std::strcmp(batch, "1") == 0) &&
+          (push_bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
+           push_bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
+           push_bytes == kSm70Tp4PushAllreduceBytes ||
+           sm70_qwen4exp_verify_batch_bytes(push_bytes));
+      const char* batch_fastpath =
+          policy_.raw(CollectivePolicyField::sm70_qwen38_batch_fastpath);
+      const bool qwen38_m2 = push_bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&
+                             batch_fastpath != nullptr &&
+                             std::strcmp(batch_fastpath, "1") == 0 &&
+                             (batch == nullptr || std::strcmp(batch, "1") == 0);
+      const char* mtp5 =
+          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_mtp5);
+      const bool qwen38_mtp5 =
+          (mtp5 == nullptr || std::strcmp(mtp5, "1") == 0) &&
+          push_bytes == kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes;
+      const char* qwen4_exp_m1 =
+          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_sum2_m1);
+      const bool qwen4_exp_m1_enabled =
+          push_bytes == kSm70Tp4PushAllreduceQwen4ExpBytes &&
+          (qwen4_exp_m1 == nullptr || std::strcmp(qwen4_exp_m1, "1") == 0);
+
+      const char* sum2_push_any =
+          policy_.raw(CollectivePolicyField::sm70_tp4_sum2_push_any);
+      const char* small = policy_.raw(
+          CollectivePolicyField::sm70_tp4_push_allreduce_small_messages);
+      const bool generic_small =
+          sum2_push_any != nullptr && std::strcmp(sum2_push_any, "1") == 0 &&
+          small != nullptr && std::strcmp(small, "1") == 0 && push_bytes > 0 &&
+          push_bytes <= kSm70Tp4PushAllreduceM8Bytes && push_bytes % 16 == 0;
+
+      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
+                                                  fully_connected_) &&
+          sm70_tp8_hierarchical_allreduce_size(push_bytes)) {
+        const int push_blocks =
+            sm70_tp8_hierarchical_push_blocks(policy_, push_bytes);
+        sm70_tp8_hierarchical_reduce_push<true>
+            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
+                sm70_tp8_hierarchical_push_buffers_, input_a, input_b, output,
+                rank_, packed_size);
+        return;
+      }
+      if (sm70_tp4_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
+              nullptr &&
+          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
+          (generic_small || qwen38_batch || qwen38_m2 || qwen38_mtp5 ||
+           qwen4_exp_m1_enabled) &&
+          custom_allreduce_current_device_is_sm70()) {
+        const int push_blocks =
+            sm70_tp4_push_allreduce_blocks(policy_, push_bytes, generic_small);
+        if (push_blocks > 0) {
+          if (generic_small && !logged_sum2_generic_push_.exchange(true)) {
+            std::cerr << "V41 sum2 generic push active bytes=" << push_bytes
+                      << " blocks=" << push_blocks << " rank=" << rank_
+                      << std::endl;
+          }
+          sm70_cross_device_reduce_sum2_1stage_push<
+              kSm70Tp4PushAllreduceWorldSize>
+              <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
+                  sm70_tp4_push_buffers_, input_a, input_b, output, rank_,
+                  packed_size);
+          return;
+        }
+      }
+    }
     if (status == cudaStreamCaptureStatusActive) {
       ptrs_a = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input_a);
@@ -3459,81 +3544,6 @@ class CustomAllreduce {
 
     size /= d;
     auto bytes = size * sizeof(typename packed_t<T>::P);
-    if constexpr (std::is_same_v<T, half>) {
-      const char* batch = policy_.raw(
-          CollectivePolicyField::sm70_tp4_push_allreduce_qwen38_batch);
-      const bool qwen38_batch =
-          (batch == nullptr || std::strcmp(batch, "1") == 0) &&
-          (bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
-           bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
-           bytes == kSm70Tp4PushAllreduceBytes ||
-           sm70_qwen4exp_verify_batch_bytes(bytes));
-      const char* batch_fastpath =
-          policy_.raw(CollectivePolicyField::sm70_qwen38_batch_fastpath);
-      const bool qwen38_m2 = bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&
-                             batch_fastpath != nullptr &&
-                             std::strcmp(batch_fastpath, "1") == 0 &&
-                             (batch == nullptr || std::strcmp(batch, "1") == 0);
-      const char* mtp5 =
-          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_mtp5);
-      const bool qwen38_mtp5 =
-          (mtp5 == nullptr || std::strcmp(mtp5, "1") == 0) &&
-          bytes == kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes;
-      const char* qwen4_exp_m1 =
-          policy_.raw(CollectivePolicyField::sm70_tp4_push_allreduce_sum2_m1);
-      const bool qwen4_exp_m1_enabled =
-          bytes == kSm70Tp4PushAllreduceQwen4ExpBytes &&
-          (qwen4_exp_m1 == nullptr || std::strcmp(qwen4_exp_m1, "1") == 0);
-
-      // Reuse ordinary TP4's bounded 16-byte admission. The opt-in is
-      // communicator-owned; unset/zero preserves sum2's existing selectors.
-      const char* sum2_push_any =
-          policy_.raw(CollectivePolicyField::sm70_tp4_sum2_push_any);
-      const char* small = policy_.raw(
-          CollectivePolicyField::sm70_tp4_push_allreduce_small_messages);
-      const bool generic_small =
-          sum2_push_any != nullptr && std::strcmp(sum2_push_any, "1") == 0 &&
-          small != nullptr && std::strcmp(small, "1") == 0 && bytes > 0 &&
-          bytes <= kSm70Tp4PushAllreduceM8Bytes && bytes % 16 == 0;
-
-      if (sm70_tp8_hierarchical_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          sm70_tp8_hierarchical_custom_ar_enabled(policy_, world_size_,
-                                                  fully_connected_) &&
-          sm70_tp8_hierarchical_allreduce_size(bytes)) {
-        const int push_blocks =
-            sm70_tp8_hierarchical_push_blocks(policy_, bytes);
-        sm70_tp8_hierarchical_reduce_push<true>
-            <<<push_blocks, kSm70Tp8HierarchicalPushThreads, 0, stream>>>(
-                sm70_tp8_hierarchical_push_buffers_, input_a, input_b, output,
-                rank_, size);
-        return;
-      }
-      if (sm70_tp4_push_buffers_registered_ &&
-          status == cudaStreamCaptureStatusActive &&
-          policy_.raw(CollectivePolicyField::custom_allreduce_algo) ==
-              nullptr &&
-          world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
-          (generic_small || qwen38_batch || qwen38_m2 || qwen38_mtp5 ||
-           qwen4_exp_m1_enabled) &&
-          custom_allreduce_current_device_is_sm70()) {
-        const int push_blocks =
-            sm70_tp4_push_allreduce_blocks(policy_, bytes, generic_small);
-        if (push_blocks > 0) {
-          if (generic_small && !logged_sum2_generic_push_.exchange(true)) {
-            std::cerr << "V41 sum2 generic push active bytes=" << bytes
-                      << " blocks=" << push_blocks << " rank=" << rank_
-                      << std::endl;
-          }
-          sm70_cross_device_reduce_sum2_1stage_push<
-              kSm70Tp4PushAllreduceWorldSize>
-              <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
-                  sm70_tp4_push_buffers_, input_a, input_b, output, rank_,
-                  size);
-          return;
-        }
-      }
-    }
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
     const char* env_algo =

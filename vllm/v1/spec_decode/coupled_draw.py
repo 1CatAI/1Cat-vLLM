@@ -171,10 +171,11 @@ def _keyed_block(
             x = x / (t * scale)
         seed = row_seed(tl.load(keys + r), tl.load(positions + r * p_stride))
         x = x + gumbel(seed, v.to(tl.int64))
-    x = tl.where(valid, x, float("-inf"))
+    x = tl.where(valid & (x == x), x, float("-inf"))
     m = tl.max(x, 0)
+    best_i = tl.min(tl.where(x == m, v, 2147483647), 0)
     tl.store(best_val + r * NB + pid, m)
-    tl.store(best_idx + r * NB + pid, tl.min(tl.where(x == m, v, 2147483647), 0))
+    tl.store(best_idx + r * NB + pid, tl.where(best_i < 2147483647, best_i, 0))
 
 
 @triton.jit
@@ -185,9 +186,11 @@ def _keyed_reduce(
     b = tl.arange(0, PB)
     valid = b < NB
     val = tl.load(best_val + r * NB + b, valid, float("-inf"))
+    val = tl.where(valid & (val == val), val, float("-inf"))
     idx = tl.load(best_idx + r * NB + b, valid, 2147483647)
     m = tl.max(val, 0)
     token = tl.min(tl.where(val == m, idx, 2147483647), 0)
+    token = tl.where(token < 2147483647, token, 0)
     tl.store(out + r * o_stride, token.to(tl.int64))
 
 

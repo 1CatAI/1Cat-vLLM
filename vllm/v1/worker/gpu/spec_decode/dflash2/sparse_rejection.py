@@ -605,7 +605,9 @@ def try_dflash2_sparse_target_rejection(
         int(input_batch.cu_num_logits_np[-1]) >= 2
         and getattr(states, "vocab_size", 0) >= 32768
     )
-    probe_k = _TARGET_PROBE_K if retain_ties else req_top_k + 1
+    penalties = rejection_sampler.sampler.penalties_state
+    has_penalties = bool(np.any(penalties.use_penalty[input_batch.idx_mapping_np]))
+    probe_k = _TARGET_PROBE_K if (retain_ties and has_penalties) else req_top_k + 1
     fallback = None
     if retain_ties and hasattr(model, "get_compact_target_probe_with_fallback"):
         target_topk_ids, target_topk_logits, fallback = (

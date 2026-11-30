@@ -654,8 +654,18 @@ class Scheduler(SchedulerInterface):
         end = start + num_new_tokens
         # The rest of the prompt fits this step and no tail checkpoint is
         # wanted: do not split it at the last cacheable (replay) boundary.
-        skip_tail = end >= prefill_end and not getattr(
-            self.cache_config, "mamba_tail_checkpoint", True
+        # However, if `start` is mid-block (e.g. partial prefix cache hit) and
+        # `end` crosses the block boundary, we must still stop at that boundary
+        # so the stale mid-block Mamba state is not cached under a full-block
+        # hash.
+        next_block_boundary = (start // block_size + 1) * block_size
+        crosses_partial_block = (start % block_size != 0) and (
+            end > next_block_boundary
+        )
+        skip_tail = (
+            end >= prefill_end
+            and not crosses_partial_block
+            and not getattr(self.cache_config, "mamba_tail_checkpoint", True)
         )
         if skip_tail:
             last_cache_position = 0
@@ -1300,7 +1310,7 @@ class Scheduler(SchedulerInterface):
                     - request.num_tokens
                     - request.num_output_placeholders
                 )
-                if num_scheduled_spec_tokens not in (flat_len, tree_len):
+                if flat_len < num_scheduled_spec_tokens < tree_len:
                     _ddtree_debug_log(
                         "schedule restoring flat req=%s scheduled_spec=%d "
                         "flat_len=%d tree_len=%d num_new_before=%d",
@@ -1312,7 +1322,7 @@ class Scheduler(SchedulerInterface):
                     )
                     num_new_tokens -= num_scheduled_spec_tokens - flat_len
 
-            if num_new_tokens == 0:
+            if num_new_tokens <= 0:
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -1509,6 +1519,19 @@ class Scheduler(SchedulerInterface):
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request_id,
                         )
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                # Under async scheduling with multiple steps in flight, do not
+                # resume a preempted request until its stale in-flight steps
+                # have drained; otherwise the returning stale output collides
+                # with the resumed run.
+                if (
+                    self.scheduler_config.async_scheduling
+                    and request.status == RequestStatus.PREEMPTED
+                    and request.num_in_flight_steps > 0
+                ):
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -2621,6 +2644,13 @@ class Scheduler(SchedulerInterface):
                 request.num_kv_load_outputs_to_discard -= 1
                 continue
 
+            if request.async_tokens_to_discard > 0:
+                # The request was force-preempted in reset_prefix_cache; drop
+                # one stale in-flight async output frame before applying any
+                # speculative rejection rollback to the resumed request.
+                request.async_tokens_to_discard -= 1
+                continue
+
             req_index = model_runner_output.req_id_to_index[req_id]
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
@@ -3360,11 +3390,9 @@ class Scheduler(SchedulerInterface):
                 self._preempt_request(request, timestamp)
                 # For async scheduling, any output frames already in flight at
                 # preemption time are now stale and must be discarded when they
-                # return. num_output_placeholders is exactly that count: 0 if
-                # the engine has drained (e.g. pause_generation(keep) waited
-                # for idle), 1 for vanilla async mid-step, or 1 + spec/PP frames
-                # otherwise.
-                request.async_tokens_to_discard = request.num_output_placeholders
+                # return. num_in_flight_steps counts exact in-flight frames
+                # (1 per async step, NOT 1 + num_spec_tokens placeholders).
+                request.async_tokens_to_discard = request.num_in_flight_steps
                 request.num_output_placeholders = 0
 
             # Clear scheduled request ids cache. Since we are forcing preemption

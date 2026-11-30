@@ -31,17 +31,20 @@ def clear_sm70_nvfp4_native_workspaces() -> None:
     _code_workspaces.clear()
 
 
-def _engine_prefill_ceiling_elements() -> int:
+def _engine_prefill_ceiling_elements(device_index: int | None = None) -> int:
     from vllm.config import get_current_vllm_config_or_none
     from vllm.distributed.parallel_state import (
         get_tensor_model_parallel_world_size,
         model_parallel_is_initialized,
     )
+    from vllm.runtime_resources import get_device_prefill_ceiling_elements
 
     cfg = get_current_vllm_config_or_none()
     model_cfg = getattr(cfg, "model_config", None)
     text_cfg = getattr(model_cfg, "hf_text_config", None)
     if text_cfg is None:
+        if device_index is not None:
+            return get_device_prefill_ceiling_elements(device_index)
         return 0
     hidden = int(getattr(text_cfg, "hidden_size", 0) or 0)
     inter = int(getattr(text_cfg, "intermediate_size", 0) or 0)
@@ -49,6 +52,8 @@ def _engine_prefill_ceiling_elements() -> int:
         get_tensor_model_parallel_world_size() if model_parallel_is_initialized() else 1
     )
     if hidden <= 0 or inter <= 0 or tp <= 0:
+        if device_index is not None:
+            return get_device_prefill_ceiling_elements(device_index)
         return 0
     return hidden * ((2 * inter + tp - 1) // tp)
 
@@ -63,20 +68,26 @@ def _shared_fp8_prefill_workspace(
         "_sm70_fp8_prefill_dense_workspaces",
         qpn_fp8._sm70_fp8_prefill_dense_workspaces,
     )
+    pools = (
+        (pool,)
+        if pool is qpn_fp8._sm70_fp8_prefill_dense_workspaces
+        else (pool, qpn_fp8._sm70_fp8_prefill_dense_workspaces)
+    )
     best: torch.Tensor | None = None
-    for key, candidate in pool.items():
-        if (
-            isinstance(key, tuple)
-            and len(key) >= 2
-            and key[0] == device
-            and key[1] == torch.float16
-            and isinstance(candidate, torch.Tensor)
-            and candidate.is_cuda
-            and candidate.dtype == torch.float16
-            and candidate.numel() >= min_elements
-            and (best is None or candidate.numel() > best.numel())
-        ):
-            best = candidate
+    for p in pools:
+        for key, candidate in p.items():
+            if (
+                isinstance(key, tuple)
+                and len(key) >= 2
+                and key[0] == device
+                and key[1] == torch.float16
+                and isinstance(candidate, torch.Tensor)
+                and candidate.is_cuda
+                and candidate.dtype == torch.float16
+                and candidate.numel() >= min_elements
+                and (best is None or candidate.numel() > best.numel())
+            ):
+                best = candidate
     return best
 
 
@@ -85,7 +96,7 @@ def _get_native_prefill_dense_workspace(
 ) -> torch.Tensor | None:
     device = codes.device.index
     assert device is not None
-    target_elements = max(elements, _engine_prefill_ceiling_elements())
+    target_elements = max(elements, _engine_prefill_ceiling_elements(device))
     shared = _shared_fp8_prefill_workspace(device, target_elements)
     if shared is not None:
         return shared
@@ -119,14 +130,20 @@ def _get_bundled_prefill_code_workspace(
     device = weight.device.index
     assert device is not None
     elements = dense_workspace.numel() // 2
-    key = (device, elements)
-    workspace = _code_workspaces.get(key)
-    if workspace is None:
-        try:
-            workspace = torch.empty(elements, dtype=torch.uint8, device=weight.device)
-        except torch.OutOfMemoryError:
-            return None
-        _code_workspaces[key] = workspace
+    workspace = _code_workspaces.get(device)
+    if workspace is not None and workspace.numel() >= elements:
+        return workspace[:elements]
+    capturing = torch.cuda.is_current_stream_capturing()
+    if workspace is not None and not capturing:
+        _code_workspaces.pop(device, None)
+        workspace = None
+    elif workspace is not None and capturing:
+        _retained_dense_workspaces.append(workspace)
+    try:
+        workspace = torch.empty(elements, dtype=torch.uint8, device=weight.device)
+    except torch.OutOfMemoryError:
+        return None
+    _code_workspaces[device] = workspace
     return workspace
 
 

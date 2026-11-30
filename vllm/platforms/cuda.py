@@ -502,6 +502,10 @@ class CudaPlatformBase(Platform):
                 AttentionBackendEnum.FLASHINFER,
             ]
         else:
+            # Keep TORCH_SDPA ahead of TRITON_ATTN on < SM80 (Volta):
+            # TRITON_ATTN ViT kernels can hang on SM70 non-power-of-2 head dims;
+            # O(S^2) SDPA memory spikes are bounded in vit_attn_wrappers.apply_sdpa
+            # via contiguous Q/K/V (enabling mem_efficient_sdp) and Q-chunking.
             return [
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.TORCH_SDPA,

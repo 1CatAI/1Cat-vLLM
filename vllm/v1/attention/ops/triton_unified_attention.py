@@ -561,7 +561,13 @@ def kernel_unified_attention(
             )
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
-            P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
+            # For INT8 KV, v_scale = absmax/127; pre-boosting by 127.0 maps
+            # v_scale * 127.0 == absmax <= 65504.0 (overflow-proof in FP16 while
+            # preserving FP16 normal precision for long-tail attention weights).
+            if value_cache_ptr.dtype.element_ty == tl.int8:
+                P_v = (P * (v_token_head_scales[None, :] * 127.0)).to(V.dtype)
+            else:
+                P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
             if PV_INPUT_PRECISION == "":
                 acc += tl.dot(P_v, V)
             else:
@@ -573,6 +579,8 @@ def kernel_unified_attention(
                 acc += tl.dot(P.to(V.dtype), V, input_precision=PV_INPUT_PRECISION)
 
     # ---- Epilogue ---------------------------------------------------------
+    if USE_PER_TOKEN_HEAD_SCALES and value_cache_ptr.dtype.element_ty == tl.int8:
+        acc *= 1.0 / 127.0
     if IS_3D:
         if USE_FP8_Q_DESCALE:
             acc *= value_scale
@@ -630,7 +638,7 @@ def kernel_unified_attention(
             NUM_SEGMENTS_PER_SEQ,
         )
     else:
-        acc = acc / L[:, None]
+        acc = tl.where(L[:, None] > 0.0, acc / L[:, None], 0.0)
         if USE_FP8_Q_DESCALE:
             acc *= value_scale
         if USE_FP8:
@@ -706,10 +714,12 @@ def reduce_segments(
 
     # number of segments for this particular sequence
     num_segments = NUM_SEGMENTS_PER_SEQ
-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+    tiles_per_segment = tl.maximum(cdiv_fn(seq_len, num_segments * TILE_SIZE), 1)
 
     # create masks for subsequent loads
-    act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
+    act_num_segments = tl.where(
+        seq_len > 0, cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE), 0
+    )
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
     )
@@ -723,10 +733,16 @@ def reduce_segments(
     )
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
     overall_max = tl.max(segm_max)
+    has_valid_segm = overall_max > float("-inf")
+    segm_scale = tl.where(
+        segm_mask & has_valid_segm & (segm_max > float("-inf")),
+        tl.exp(segm_max - tl.where(has_valid_segm, overall_max, 0.0)),
+        0.0,
+    )
 
     # load and rescale segment exp sums
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
-    segm_expsum = segm_expsum * tl.exp(segm_max - overall_max)
+    segm_expsum = segm_expsum * segm_scale
     overall_expsum = tl.sum(segm_expsum)
 
     # load, rescale, and add segment attention outputs
@@ -742,10 +758,10 @@ def reduce_segments(
         mask=segm_mask[:, None] & dim_mask[None, :],
         other=0.0,
     )
-    segm_output *= tl.exp(segm_max - overall_max)[:, None]
+    segm_output *= segm_scale[:, None]
     acc_sum = tl.sum(segm_output, axis=0)
-    # safely divide by overall_expsum, returning 0.0 if overall_expsum is 0
-    acc = tl.where(overall_expsum == 0.0, 0.0, acc_sum / overall_expsum)
+    # safely divide by overall_expsum, returning 0.0 if overall_expsum is 0 or non-positive
+    acc = tl.where(overall_expsum > 0.0, acc_sum / overall_expsum, 0.0)
 
     if USE_FP8:
         acc = acc * tl.load(out_scale_inv)

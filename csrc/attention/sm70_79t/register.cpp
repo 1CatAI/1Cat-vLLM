@@ -76,6 +76,8 @@ std::shared_ptr<ScoreWorkspace> get_score_workspace(const at::Tensor& query,
 
 extern "C" int64_t onecat_sm70_q8000_accumulation_bits();
 extern "C" int64_t onecat_sm70_q8192_accumulation_bits();
+extern "C" int64_t onecat_sm70_q4096_accumulation_bits();
+extern "C" int64_t onecat_sm70_q2048_accumulation_bits();
 
 namespace flash {
 at::Tensor sm70_d256_gqa_architecture_fwd(const at::Tensor& q,
@@ -220,7 +222,9 @@ TORCH_LIBRARY_FRAGMENT(_vllm_fa2_C, ops) {
       .def("close", &onecat_sm70_prefill::PrefillOwner::close);
   ops.def("sm70_d256_gqa_accumulation_bits() -> int", []() -> int64_t {
     return onecat_sm70_q8000_accumulation_bits() == 32 &&
-                   onecat_sm70_q8192_accumulation_bits() == 32
+                   onecat_sm70_q8192_accumulation_bits() == 32 &&
+                   onecat_sm70_q4096_accumulation_bits() == 32 &&
+                   onecat_sm70_q2048_accumulation_bits() == 32
                ? 32
                : 16;
   });

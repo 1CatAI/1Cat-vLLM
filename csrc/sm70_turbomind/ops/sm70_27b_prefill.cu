@@ -68,7 +68,7 @@ struct CachedDescs {
 struct DevLtState {
   cublasLtHandle_t handle = nullptr;
   void* workspace = nullptr;
-  size_t workspace_bytes = 32ULL * 1024ULL * 1024ULL;
+  size_t workspace_bytes = 8ULL * 1024ULL * 1024ULL;
 };
 
 static std::mutex g_lt_mu;
@@ -269,8 +269,8 @@ __global__ void silu_and_mul_vec_kernel(half* __restrict__ out,
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const float gate = __half2float(gh[i]);
-        const float silu = gate / (1.0f + __expf(-gate));
-        oh[i] = __hmul(__float2half(silu), uh[i]);
+        const float silu = gate / (1.0f + expf(-gate));
+        oh[i] = __float2half_rn(silu * __half2float(uh[i]));
       }
       reinterpret_cast<uint4*>(row_out)[v] = o4;
     }
@@ -278,8 +278,8 @@ __global__ void silu_and_mul_vec_kernel(half* __restrict__ out,
   }
   for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
     const float gate = __half2float(row_in[col]);
-    const float silu = gate / (1.0f + __expf(-gate));
-    row_out[col] = __hmul(__float2half(silu), row_in[hidden + col]);
+    const float silu = gate / (1.0f + expf(-gate));
+    row_out[col] = __float2half_rn(silu * __half2float(row_in[hidden + col]));
   }
 }
 
@@ -567,11 +567,26 @@ __global__ void __launch_bounds__(320, 2)
                             static_cast<size_t>(lrow) * VECS + c);
         }
       }
-      uint4 red = hadd_u4(pval[0], pval[1]);
-      if constexpr (NGPU == 4) {
-        red = hadd_u4(hadd_u4(red, pval[2]), pval[3]);
+      float2 f0 = make_float2(0.0f, 0.0f);
+      float2 f1 = make_float2(0.0f, 0.0f);
+      float2 f2 = make_float2(0.0f, 0.0f);
+      float2 f3 = make_float2(0.0f, 0.0f);
+#pragma unroll
+      for (int p = 0; p < NGPU; ++p) {
+        const half2* ph2 = reinterpret_cast<const half2*>(&pval[p]);
+        const float2 p0 = __half22float2(ph2[0]);
+        const float2 p1 = __half22float2(ph2[1]);
+        const float2 p2 = __half22float2(ph2[2]);
+        const float2 p3 = __half22float2(ph2[3]);
+        f0.x += p0.x;
+        f0.y += p0.y;
+        f1.x += p1.x;
+        f1.y += p1.y;
+        f2.x += p2.x;
+        f2.y += p2.y;
+        f3.x += p3.x;
+        f3.y += p3.y;
       }
-      const half2* rh2 = reinterpret_cast<const half2*>(&red);
 
       const size_t g_idx = row_u4 + c;
       const float4* res_p =
@@ -579,11 +594,6 @@ __global__ void __launch_bounds__(320, 2)
       float4* res_out_p = reinterpret_cast<float4*>(residual_out) + g_idx * 2;
       float4 r0 = res_p[0];
       float4 r1 = res_p[1];
-
-      float2 f0 = __half22float2(rh2[0]);
-      float2 f1 = __half22float2(rh2[1]);
-      float2 f2 = __half22float2(rh2[2]);
-      float2 f3 = __half22float2(rh2[3]);
 
       float4 o0 =
           make_float4(f0.x + r0.x, f0.y + r0.y, f1.x + r0.z, f1.y + r0.w);

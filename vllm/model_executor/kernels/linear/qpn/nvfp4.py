@@ -306,6 +306,13 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
                     "route is unavailable; retaining TurboMind for "
                     f"large M. Missing ops: {missing_prefill_ops}."
                 )
+            elif not (0.0 < qpn2_global_scale < 65504.0 / (448.0 * 16384.0)):
+                logger.warning_once(
+                    "SM70 NVFP4 QPN2-packed prefill skipped because "
+                    "weight_global_scale=%.6g exceeds the FP16 2**14 bias "
+                    "safe ceiling; retaining TurboMind for large M.",
+                    qpn2_global_scale,
+                )
             else:
                 qpn2_prefill_enabled = True
         sm70_tm.prepare_nvfp4_linear(

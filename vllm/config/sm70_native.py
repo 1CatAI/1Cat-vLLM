@@ -382,10 +382,10 @@ class Sm70NativeConfig:
     """Native Marlin moe metadata cache override; None retains selection."""
     values: tuple[str, ...] = Field(default=(), init=False)
     """Frozen native ABI values, prepared once for this format."""
-    sources: dict[str, str] = Field(default_factory=dict, init=False)
+    sources: dict[str, str] = Field(default_factory=dict, init=False, repr=False)
     """Provenance of the captured values; excluded from graph fingerprints."""
 
-    legacy_inputs: dict[str, str] | None = Field(default=None, init=False)
+    legacy_inputs: dict[str, str] | None = Field(default=None, init=False, repr=False)
     """Raw native dialect captured by the parent engine before worker transfer."""
 
     def capture_inputs(self) -> None:

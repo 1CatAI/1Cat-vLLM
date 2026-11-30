@@ -356,6 +356,11 @@ __device__ __forceinline__ uint64_t pack_int8_8(const float vals[8],
   return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
 }
 
+__device__ __forceinline__ float sanitize_kv(float x) {
+  if (isfinite(x)) return x;
+  return isnan(x) ? 0.0f : copysignf(65504.0f, x);
+}
+
 template <typename SlotT>
 __global__ __launch_bounds__(128) void sm70_reshape_and_cache_int8_pth_kernel(
     const __half* __restrict__ key, const __half* __restrict__ value,
@@ -415,14 +420,16 @@ __global__ __launch_bounds__(128) void sm70_reshape_and_cache_int8_pth_kernel(
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
           const float2 f2 = __half22float2(kv_u.h[p]);
-          k_vals[iter][2 * p + 0] = f2.x;
-          k_vals[iter][2 * p + 1] = f2.y;
-          k_amax = fmaxf(k_amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+          const float x0 = sanitize_kv(f2.x);
+          const float x1 = sanitize_kv(f2.y);
+          k_vals[iter][2 * p + 0] = x0;
+          k_vals[iter][2 * p + 1] = x1;
+          k_amax = fmaxf(k_amax, fmaxf(fabsf(x0), fabsf(x1)));
         }
       } else {
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
-          const float fk = __half2float(k_src[col + c]);
+          const float fk = sanitize_kv(__half2float(k_src[col + c]));
           k_vals[iter][c] = fk;
           k_amax = fmaxf(k_amax, fabsf(fk));
         }
@@ -436,14 +443,16 @@ __global__ __launch_bounds__(128) void sm70_reshape_and_cache_int8_pth_kernel(
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
           const float2 f2 = __half22float2(vv_u.h[p]);
-          v_vals[iter][2 * p + 0] = f2.x;
-          v_vals[iter][2 * p + 1] = f2.y;
-          v_amax = fmaxf(v_amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+          const float x0 = sanitize_kv(f2.x);
+          const float x1 = sanitize_kv(f2.y);
+          v_vals[iter][2 * p + 0] = x0;
+          v_vals[iter][2 * p + 1] = x1;
+          v_amax = fmaxf(v_amax, fmaxf(fabsf(x0), fabsf(x1)));
         }
       } else {
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
-          const float fv = __half2float(v_src[col + c]);
+          const float fv = sanitize_kv(__half2float(v_src[col + c]));
           v_vals[iter][c] = fv;
           v_amax = fmaxf(v_amax, fabsf(fv));
         }
@@ -457,6 +466,8 @@ __global__ __launch_bounds__(128) void sm70_reshape_and_cache_int8_pth_kernel(
     v_amax = fmaxf(v_amax, __shfl_xor_sync(0xffffffffu, v_amax, mask));
   }
 
+  k_amax = isfinite(k_amax) ? fminf(k_amax, 65504.0f) : 65504.0f;
+  v_amax = isfinite(v_amax) ? fminf(v_amax, 65504.0f) : 65504.0f;
   const float k_sc = k_amax > 0.0f ? k_amax * (1.0f / 127.0f) : 1.0f;
   const float v_sc = v_amax > 0.0f ? v_amax * (1.0f / 127.0f) : 1.0f;
   const float k_inv = k_amax > 0.0f ? 127.0f / k_amax : 0.0f;
@@ -554,20 +565,22 @@ __global__ void int8_pth_paged_kv_to_fp16_kernel(
         *reinterpret_cast<const uint64_t*>(key_cache + key_input_offset);
     const uint64_t vraw =
         *reinterpret_cast<const uint64_t*>(value_cache + value_input_offset);
-    const __half2 k_sc2 = __float2half2_rn(k_sc);
-    const __half2 v_sc2 = __float2half2_rn(v_sc);
     const uint32_t klo = static_cast<uint32_t>(kraw);
     const uint32_t khi = static_cast<uint32_t>(kraw >> 32);
     const uint32_t vlo = static_cast<uint32_t>(vraw);
     const uint32_t vhi = static_cast<uint32_t>(vraw >> 32);
-    kr.h[0] = __hmul2(bridge_int8_pair_unscaled(klo, 0x5140u), k_sc2);
-    kr.h[1] = __hmul2(bridge_int8_pair_unscaled(klo, 0x5342u), k_sc2);
-    kr.h[2] = __hmul2(bridge_int8_pair_unscaled(khi, 0x5140u), k_sc2);
-    kr.h[3] = __hmul2(bridge_int8_pair_unscaled(khi, 0x5342u), k_sc2);
-    vr.h[0] = __hmul2(bridge_int8_pair_unscaled(vlo, 0x5140u), v_sc2);
-    vr.h[1] = __hmul2(bridge_int8_pair_unscaled(vlo, 0x5342u), v_sc2);
-    vr.h[2] = __hmul2(bridge_int8_pair_unscaled(vhi, 0x5140u), v_sc2);
-    vr.h[3] = __hmul2(bridge_int8_pair_unscaled(vhi, 0x5342u), v_sc2);
+    auto scale_pair_f32 = [](__half2 unscaled, float sc) -> __half2 {
+      const float2 f = __half22float2(unscaled);
+      return __floats2half2_rn(__fmul_rn(f.x, sc), __fmul_rn(f.y, sc));
+    };
+    kr.h[0] = scale_pair_f32(bridge_int8_pair_unscaled(klo, 0x5140u), k_sc);
+    kr.h[1] = scale_pair_f32(bridge_int8_pair_unscaled(klo, 0x5342u), k_sc);
+    kr.h[2] = scale_pair_f32(bridge_int8_pair_unscaled(khi, 0x5140u), k_sc);
+    kr.h[3] = scale_pair_f32(bridge_int8_pair_unscaled(khi, 0x5342u), k_sc);
+    vr.h[0] = scale_pair_f32(bridge_int8_pair_unscaled(vlo, 0x5140u), v_sc);
+    vr.h[1] = scale_pair_f32(bridge_int8_pair_unscaled(vlo, 0x5342u), v_sc);
+    vr.h[2] = scale_pair_f32(bridge_int8_pair_unscaled(vhi, 0x5140u), v_sc);
+    vr.h[3] = scale_pair_f32(bridge_int8_pair_unscaled(vhi, 0x5342u), v_sc);
   }
 
   const int output_block_offset = token_idx / output_block_size;

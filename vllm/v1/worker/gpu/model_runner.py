@@ -1012,6 +1012,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     capture_target_sampler(self.model, self.rejection_sampler)
         if self._ple_offload_connector is not None:
             self._ple_offload_connector.release_outputs()
+        torch.accelerator.empty_cache()
 
         end_time = time.perf_counter()
         end_free_gpu_memory = torch.cuda.mem_get_info()[0]
@@ -1644,9 +1645,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Hybrid Mamba align-mode prefix caching migrates recurrent state
             # across block boundaries before attention metadata consumes it.
+            # Pass request-indexed block tables so PP-pipelined postprocess_state
+            # always resolves each req_idx against its own row even after a
+            # later step overwrites input_block_tables.
+            req_block_tables = tuple(bt.gpu for bt in self.block_tables.block_tables)
             self.model_state.preprocess_state(
                 input_batch,
-                block_tables,
+                req_block_tables,
                 self.kv_cache_config,
                 self.req_states.num_computed_tokens.gpu,
             )
@@ -1888,8 +1893,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # next-step drafts are applied from the PP-depth slot ring.
             self.postprocess_num_computed_tokens(input_batch)
             if not all_decode_next:
+                # In a mixed prefill + spec-decode batch on a non-last PP rank,
+                # only prefill requests lack a sampled count from the last rank;
+                # decode requests will receive their actual accepted count from
+                # the PP ring and must not be prematurely overwritten with 1.
+                if (
+                    input_batch.is_prefilling_np is not None
+                    and not input_batch.is_prefilling_np.all()
+                ):
+                    prefill_mask = torch.as_tensor(
+                        input_batch.is_prefilling_np,
+                        dtype=torch.bool,
+                        device=input_batch.idx_mapping.device,
+                    )
+                    pp_idx_mapping = torch.where(
+                        prefill_mask, input_batch.idx_mapping, -1
+                    )
+                else:
+                    pp_idx_mapping = input_batch.idx_mapping
                 self.model_state.postprocess_state(
-                    input_batch.idx_mapping,
+                    pp_idx_mapping,
                     0,
                     self.req_states.num_computed_tokens.gpu,
                 )
