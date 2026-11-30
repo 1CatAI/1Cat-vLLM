@@ -776,7 +776,7 @@ class HostQSAKV:
                 cap_pages = min(self.blocks, int(pre_hist.shape[0]))
             else:
                 cap_pages = min(
-                    self.blocks, max(16, min(128, 32768 // max(1, page_size)))
+                    self.blocks, max(16, min(128, 16384 // max(1, page_size)))
                 )
                 pre_hist = pre_scales = None
             if cap_pages > 0:

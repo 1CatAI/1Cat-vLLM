@@ -880,7 +880,7 @@ class MTPBoundedTargetHead(nn.Module):
         k_req = min(int(top_k), valid_vocab)
         if (
             not 1 <= rows <= _MAX_BOUNDED_ROWS
-            or not 1 <= k_req <= 24
+            or not 1 <= k_req <= 64
             or valid_vocab < _CANDIDATE_TOPK_KEEP
         ):
             return None

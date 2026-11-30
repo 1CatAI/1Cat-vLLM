@@ -289,7 +289,7 @@ class _RejectionGraph:
             "get_compact_target_probe_with_fallback",
             self.model.get_topk_tokens_and_logits_with_fallback,
         )
-        probe_k = 64 if self.penalties else 21
+        probe_k = 64
         self.ids, self.values, self.fallback = probe(self.hidden, probe_k)
         if self.fallback is None:
             return False

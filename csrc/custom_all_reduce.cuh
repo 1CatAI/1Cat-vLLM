@@ -106,8 +106,10 @@ constexpr size_t kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes =
 constexpr size_t kSm70Tp4PushAllreduceQwen38M2Bytes = 2 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M4Bytes = 4 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M8Bytes = 8 * 2560 * sizeof(half);
+constexpr int kSm70Tp4PushAllreduceMaxTiles =
+    kSm70Tp4PushAllreduceMaxBytes / (kSm70Tp4PushAllreduceThreads * 16);
 constexpr size_t kSm70Tp4PushAllreduceSignalBytes =
-    ((kSm70Tp4PushAllreduceBlocks * sizeof(uint32_t) + 127) / 128) * 128;
+    ((kSm70Tp4PushAllreduceMaxTiles * sizeof(uint32_t) + 127) / 128) * 128;
 constexpr size_t kSm70Tp4PushAllreduceGenericBufferBytes =
     kSm70Tp4PushAllreduceSignalBytes + kSm70Tp4PushAllreduceEpochs *
                                            kSm70Tp4PushAllreduceWorldSize *
@@ -328,11 +330,13 @@ inline int sm70_tp4_push_allreduce_blocks(const CollectivePolicy& policy,
 }
 
 inline int sm70_tp4_push_allreduce_threads(size_t bytes) {
-  // Always keep blockDim.x == kSm70Tp4PushAllreduceThreads (128) so every
-  // packed offset stays permanently mapped to the same owner blockIdx.x across
-  // consecutive mixed-size calls, preventing per-block epoch desync races.
-  (void)bytes;
-  return kSm70Tp4PushAllreduceThreads;
+  // Per-128-pack-tile epochs keep every packed offset mapped to an invariant
+  // epoch word across mixed-size calls, so larger captured decode messages
+  // safely use 256 threads/block (fewer serial push-poll rounds and higher
+  // NVLink write concurrency without epoch desync).
+  return bytes > kSm70Tp4PushAllreduceM16Bytes
+             ? 2 * kSm70Tp4PushAllreduceThreads
+             : kSm70Tp4PushAllreduceThreads;
 }
 
 inline int sm70_gemma_rms_norm_threads(const CollectivePolicy& policy) {
@@ -940,13 +944,14 @@ __global__ void __launch_bounds__(1024, 1)
   auto* local_storage =
       const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
   auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
-  const uint32_t epoch = local_epochs[blockIdx.x];
   constexpr int packed_stride = kSm70Tp4PushAllreduceMaxBytes / sizeof(P);
-  const int epoch_offset = epoch * ngpus * packed_stride;
   const int first_offset = blockIdx.x * blockDim.x + threadIdx.x;
 
   for (int offset = first_offset; offset < packed_size;
        offset += gridDim.x * blockDim.x) {
+    const int tile = offset / kSm70Tp4PushAllreduceThreads;
+    const uint32_t epoch = local_epochs[tile];
+    const int epoch_offset = epoch * ngpus * packed_stride;
     P value = reinterpret_cast<const P*>(input)[offset];
 #pragma unroll
     for (int element = 0; element < P::size; ++element) {
@@ -1009,8 +1014,14 @@ __global__ void __launch_bounds__(1024, 1)
   }
 
   __syncthreads();
-  if (threadIdx.x == 0 && first_offset < packed_size) {
-    local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
+  if ((threadIdx.x % kSm70Tp4PushAllreduceThreads) == 0 &&
+      first_offset < packed_size) {
+    for (int offset = first_offset; offset < packed_size;
+         offset += gridDim.x * blockDim.x) {
+      const int tile = offset / kSm70Tp4PushAllreduceThreads;
+      local_epochs[tile] =
+          (local_epochs[tile] + 1) % kSm70Tp4PushAllreduceEpochs;
+    }
   }
 }
 
@@ -1096,13 +1107,14 @@ __global__ void __launch_bounds__(1024, 1)
   auto* local_storage =
       const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
   auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
-  const uint32_t epoch = local_epochs[blockIdx.x];
   constexpr int packed_stride = kSm70Tp4PushAllreduceMaxBytes / sizeof(P);
-  const int epoch_offset = epoch * ngpus * packed_stride;
   const int first_offset = blockIdx.x * blockDim.x + threadIdx.x;
 
   for (int offset = first_offset; offset < packed_size;
        offset += gridDim.x * blockDim.x) {
+    const int tile = offset / kSm70Tp4PushAllreduceThreads;
+    const uint32_t epoch = local_epochs[tile];
+    const int epoch_offset = epoch * ngpus * packed_stride;
     P value_a = reinterpret_cast<const P*>(input_a)[offset];
     const P value_b = reinterpret_cast<const P*>(input_b)[offset];
     packed_assign_add(value_a, value_b);
@@ -1157,8 +1169,14 @@ __global__ void __launch_bounds__(1024, 1)
   }
 
   __syncthreads();
-  if (threadIdx.x == 0 && first_offset < packed_size) {
-    local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
+  if ((threadIdx.x % kSm70Tp4PushAllreduceThreads) == 0 &&
+      first_offset < packed_size) {
+    for (int offset = first_offset; offset < packed_size;
+         offset += gridDim.x * blockDim.x) {
+      const int tile = offset / kSm70Tp4PushAllreduceThreads;
+      local_epochs[tile] =
+          (local_epochs[tile] + 1) % kSm70Tp4PushAllreduceEpochs;
+    }
   }
 }
 

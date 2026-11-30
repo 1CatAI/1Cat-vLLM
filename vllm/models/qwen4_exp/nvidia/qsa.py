@@ -1198,7 +1198,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     1, int(vllm_config.parallel_config.decode_context_parallel_size)
                 )
                 pg_sz = max(1, int(vllm_config.cache_config.block_size) // dcp_sz)
-                cap_pages = max(16, min(128, 32768 // pg_sz))
+                cap_pages = max(16, min(128, 16384 // pg_sz))
                 self._prealloc_gpu_page_cache = (
                     torch.empty(
                         (cap_pages, 2, pg_sz, 1, self.head_dim),
