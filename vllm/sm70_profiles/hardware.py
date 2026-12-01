@@ -591,7 +591,7 @@ def probe_hardware(
                 if cap is not None:
                     import torch
 
-                    count = torch.cuda.device_count()
+                    count = torch.accelerator.device_count()
                     for idx in range(count):
                         gpus.append(
                             GpuDeviceSnapshot(
@@ -635,8 +635,40 @@ def probe_hardware(
                     try:
                         import torch
 
-                        if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+                        if (
+                            torch.accelerator.is_available()
+                            and torch.accelerator.device_count() >= 2
+                        ):
                             has_p2p = bool(torch.cuda.can_device_access_peer(0, 1))
+                    except Exception:
+                        has_p2p = False
+                else:
+                    # Probe PCIe P2P via nvidia-smi without initializing CUDA in
+                    # the parent process before worker spawn/fork.
+                    try:
+                        import subprocess
+
+                        proc = subprocess.run(
+                            ["nvidia-smi", "topo", "-p2p", "r"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3.0,
+                            check=False,
+                        )
+                        out = proc.stdout if proc.returncode == 0 else ""
+                        if out:
+                            gpu_rows = [
+                                line.split()[1:]
+                                for line in out.splitlines()
+                                if line.strip().startswith("GPU")
+                            ]
+                            if len(gpu_rows) >= 2:
+                                has_p2p = any(
+                                    cell == "OK"
+                                    for r_idx, row in enumerate(gpu_rows)
+                                    for c_idx, cell in enumerate(row)
+                                    if r_idx != c_idx
+                                )
                     except Exception:
                         has_p2p = False
                 snap.has_p2p = has_p2p

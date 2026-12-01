@@ -98,14 +98,44 @@ def _token_list(rendered: Any) -> list[int]:
     return list(rendered)
 
 
-def _count_reasoning_tokens(reasoning_parser, token_ids_per_choice) -> int | None:
+def _prompt_opened_unclosed_reasoning(
+    reasoning_parser: Any, prompt_token_ids: GenericSequence[int] | None
+) -> bool:
+    if not prompt_token_ids:
+        return False
+    start_id = getattr(reasoning_parser, "start_token_id", None)
+    end_id = getattr(reasoning_parser, "end_token_id", None)
+    if start_id is None or end_id is None:
+        return False
+    last_start = -1
+    last_end = -1
+    for idx, tid in enumerate(prompt_token_ids):
+        if tid == start_id:
+            last_start = idx
+        elif tid == end_id:
+            last_end = idx
+    return last_start > last_end
+
+
+def _count_reasoning_tokens(
+    reasoning_parser,
+    token_ids_per_choice,
+    prompt_token_ids: GenericSequence[int] | None = None,
+) -> int | None:
     if reasoning_parser is None or token_ids_per_choice is None:
         return None
-    counts = [
-        reasoning_parser.count_reasoning_tokens(ids)
-        for ids in token_ids_per_choice
-        if ids
-    ]
+    prompt_open = _prompt_opened_unclosed_reasoning(reasoning_parser, prompt_token_ids)
+    end_id = getattr(reasoning_parser, "end_token_id", None)
+    counts = []
+    for ids in token_ids_per_choice:
+        if not ids:
+            continue
+        cnt = reasoning_parser.count_reasoning_tokens(ids)
+        if cnt == 0 and prompt_open and (end_id is None or end_id not in ids):
+            # Prompt opened reasoning (e.g. Qwen3.5/3.8 `<think>\n`) and
+            # generation stopped before emitting `</think>` (finish=length).
+            cnt = len(ids)
+        counts.append(cnt)
     return sum(counts) if counts else None
 
 
@@ -393,12 +423,10 @@ class _PrefixCacheBoundaries:
                 dumped_tools,
                 tools_digest=tools_digest,
             )
-            if (
-                system
-                and len(system) < n
-                and tuple(prompt_token_ids[: len(system)]) == system
-            ):
-                boundaries.append(len(system))
+            if system:
+                common = self._common_prefix_len(prompt_token_ids, system)
+                if 64 <= common < n:
+                    boundaries.append(common)
             if dumped_tools and sys_msgs:
                 tools_only = self._system_prompt(
                     tokenizer,
@@ -2044,6 +2072,7 @@ class OpenAIServingChat(OpenAIServing):
             reasoning_tokens = _count_reasoning_tokens(
                 reasoning_parser,
                 generated_ids_per_choice if reasoning_parser is not None else None,
+                prompt_token_ids=last_prompt_token_ids,
             )
             # once the final token is handled, if stream_options.include_usage
             # is sent, send the usage
@@ -2566,7 +2595,9 @@ class OpenAIServingChat(OpenAIServing):
         )
 
         reasoning_tokens = _count_reasoning_tokens(
-            reasoning_parser, [output.token_ids for output in final_res.outputs]
+            reasoning_parser,
+            [output.token_ids for output in final_res.outputs],
+            prompt_token_ids=final_res.prompt_token_ids,
         )
         if reasoning_tokens is not None:
             usage.completion_tokens_details = CompletionTokenUsageInfo(

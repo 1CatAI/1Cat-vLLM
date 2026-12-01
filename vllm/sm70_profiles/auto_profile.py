@@ -256,16 +256,54 @@ def resolve_sm70_auto_profile(
             report.degradations.append(
                 "pcie_no_p2p: disabled custom P2P all-reduce (using safe NCCL ring)"
             )
-        if kc is not None and "hc_ll_shard" not in explicit_kc_keys:
-            if getattr(kc, "hc_ll_shard", True):
-                kc.hc_ll_shard = False
-                report.applied_defaults["kernel_config.hc_ll_shard"] = False
-                report.degradations.append(
-                    "pcie_no_p2p: disabled NVLink hc_ll_shard push path"
-                )
+        if (
+            kc is not None
+            and "hc_ll_shard" not in explicit_kc_keys
+            and getattr(kc, "hc_ll_shard", True)
+        ):
+            kc.hc_ll_shard = False
+            report.applied_defaults["kernel_config.hc_ll_shard"] = False
+            report.degradations.append(
+                "pcie_no_p2p: disabled NVLink hc_ll_shard push path"
+            )
 
-    # 2. Complete partial --speculative-config cleanly (e.g. only {"model": "..."}).
+    # 2. Auto-enable native MTP4 on Qwen3.8-27B servers when embedded MTP layers
+    # exist and the user has not explicitly configured/disabled speculation.
     spec_cfg = getattr(engine_args, "speculative_config", None)
+    mtp_opt_out = os.getenv(
+        "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS", ""
+    ).strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if (
+        spec_cfg is None
+        and family == "qwen38_27b"
+        and is_server
+        and not mtp_opt_out
+        and "speculative_config" not in explicit_flags
+        and not getattr(model_config, "is_moe", False)
+    ):
+        text_cfg = getattr(model_config, "hf_text_config", None)
+        mtp_layers = int(
+            getattr(text_cfg, "mtp_num_hidden_layers", 0)
+            or getattr(text_cfg, "num_nextn_predict_layers", 0)
+            or 0
+        )
+        if mtp_layers > 0:
+            spec_cfg = {
+                "method": "mtp",
+                "num_speculative_tokens": 4,
+                "draft_sample_method": "greedy",
+                "attention_backend": "FLASH_ATTN_V100",
+                "use_local_argmax_reduction": True,
+            }
+            engine_args.speculative_config = spec_cfg
+            report.applied_defaults["speculative_config"] = "mtp4"
+
+    # 2b. Complete partial --speculative-config cleanly (e.g. only {"model": "..."}).
     if isinstance(spec_cfg, dict):
         if "method" not in spec_cfg and isinstance(spec_cfg.get("model"), str):
             inferred = _infer_draft_method(spec_cfg["model"])
@@ -483,8 +521,8 @@ def resolve_sm70_auto_profile(
             _apply_kc("qsa_host_kv_state_blocks", 88, 0)
             _apply_kc("qsa_host_kv_history_blocks", 384, 0)
             report.degradations.append(
-                f"host_ram_{host_ram_tier} ({hw.host_memory.usable_gib:.0f} GiB usable): "
-                "scaled QSA host KV pool to medium tier"
+                f"host_ram_{host_ram_tier} ({hw.host_memory.usable_gib:.0f} GiB "
+                "usable): scaled QSA host KV pool to medium tier"
             )
         else:
             # 16 GB VRAM or compact physical host RAM (<44 GiB usable): stay safe.
@@ -508,7 +546,8 @@ def resolve_sm70_auto_profile(
             if vram_tier == "16gb":
                 _apply_kc("qsa_host_indexer_history", True, False)
             report.degradations.append(
-                f"compact_tier (vram={vram_tier}, host_ram={hw.host_memory.usable_gib:.0f} GiB): "
+                f"compact_tier (vram={vram_tier}, "
+                f"host_ram={hw.host_memory.usable_gib:.0f} GiB): "
                 "applied conservative QSA host KV pool"
             )
 
