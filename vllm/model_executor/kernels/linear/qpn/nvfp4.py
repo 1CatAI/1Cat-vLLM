@@ -251,6 +251,47 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
             prefix = getattr(layer, "prefix", "") or ""
             state = getattr(layer, sm70_tm.STATE_ATTR, None)
             tp_size = getattr(layer, "tp_size", 1)
+            # Auxiliary hidden-state capture (e.g. DFlash2 target_layer_ids or
+            # Eagle3 aux layers) breaks AllReduceFusionPass after the captured
+            # layer's mlp.down_proj, leaving a plain all_reduce consumer. Never
+            # register DirectPush on down_proj layers that feed aux capture.
+            down_proj_blocked = ".layers.63." in prefix
+            if prefix.endswith(".mlp.down_proj") and not down_proj_blocked:
+                from vllm.config import get_current_vllm_config_or_none
+
+                vllm_cfg = get_current_vllm_config_or_none()
+                spec_cfg = (
+                    getattr(vllm_cfg, "speculative_config", None)
+                    if vllm_cfg is not None
+                    else None
+                )
+                spec_method = (
+                    getattr(spec_cfg, "method", None) if spec_cfg is not None else None
+                )
+                if spec_method in ("dflash", "dflash2", "eagle3"):
+                    aux_layers: set[int] = set()
+                    draft_mc = getattr(spec_cfg, "draft_model_config", None)
+                    draft_hf = getattr(draft_mc, "hf_config", None)
+                    dflash_cfg = (
+                        getattr(draft_hf, "dflash_config", None)
+                        if draft_hf is not None
+                        else None
+                    )
+                    if isinstance(dflash_cfg, dict):
+                        tids = dflash_cfg.get("target_layer_ids") or ()
+                        aux_layers.update(int(x) for x in tids)
+                    if not aux_layers:
+                        # Conservative fallback if target_layer_ids unavailable.
+                        down_proj_blocked = True
+                    else:
+                        # Parse `.layers.<idx>.` and block both pre- and
+                        # post-layer capture indexing conventions.
+                        after = prefix.split(".layers.", 1)[1]
+                        idx_str = after.split(".", 1)[0]
+                        if idx_str.isdigit():
+                            layer_idx = int(idx_str)
+                            if layer_idx in aux_layers or (layer_idx + 1) in aux_layers:
+                                down_proj_blocked = True
             if (
                 state is not None
                 and not self.config.gated_silu
@@ -264,7 +305,7 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
                 and not prefix.startswith("mtp.")
                 and ".mtp." not in prefix
                 and (
-                    (prefix.endswith(".mlp.down_proj") and ".layers.63." not in prefix)
+                    (prefix.endswith(".mlp.down_proj") and not down_proj_blocked)
                     or prefix.endswith(".self_attn.o_proj")
                     or (
                         prefix.endswith(".linear_attn.out_proj")
