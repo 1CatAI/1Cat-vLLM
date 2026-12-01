@@ -83,17 +83,19 @@ def _is_tight_vram_budget(device: torch.device) -> bool:
     return False
 
 
-def _prefetch_dequant_enabled(device: torch.device | None = None) -> bool:
+def _prefetch_dequant_enabled(
+    device: torch.device | None = None, ws_numel: int = 0
+) -> bool:
     if not envs.VLLM_SM70_27B_PREFETCH_DEQUANT:
         return False
-    # On 16 GB V100 (or tight <= 18 GiB budgets), skip the extra 85-170 MiB
-    # ws_alt double-buffer unless the user explicitly requested it via env var.
-    if (
-        "VLLM_SM70_27B_PREFETCH_DEQUANT" not in os.environ
-        and device is not None
-        and _is_tight_vram_budget(device)
-    ):
-        return False
+    # On 16 GB V100 (or tight <= 18 GiB budgets), or TP1 where ws_alt would
+    # permanently pin >= 300 MiB (ws_numel >= 150M FP16 elems) during decode,
+    # skip ws_alt unless explicitly requested via env var.
+    if "VLLM_SM70_27B_PREFETCH_DEQUANT" not in os.environ:
+        if ws_numel >= 150_000_000:
+            return False
+        if device is not None and _is_tight_vram_budget(device):
+            return False
     return True
 
 
@@ -229,7 +231,7 @@ def _is_cudagraph_replay_active() -> bool:
 def _get_prefetcher(
     device: torch.device, ws_numel: int
 ) -> _WeightDequantPrefetcher | None:
-    if not _prefetch_dequant_enabled(device):
+    if not _prefetch_dequant_enabled(device, ws_numel):
         return None
     # Never run async side-stream weight prefetching while a piecewise or full
     # CUDA graph is active (e.g. M=256 piecewise replay): captured graph pieces
@@ -308,7 +310,7 @@ def fast_nvfp4_prefill_out(
         if pf is not None:
             pf.mark_consumed(slot)
         return
-    if m > _GATE_UP_TILE_ROWS and (n >= 16384 or _is_tight_vram_budget(x.device)):
+    if m > _GATE_UP_TILE_ROWS:
         for start in range(0, m, _GATE_UP_TILE_ROWS):
             end = min(start + _GATE_UP_TILE_ROWS, m)
             gate_up = _get_gate_up_staging(x.device, end - start, n)
@@ -350,7 +352,7 @@ def fast_fp8_prefill_out(
         if pf is not None:
             pf.mark_consumed(slot)
         return
-    if m > _GATE_UP_TILE_ROWS and (n >= 16384 or _is_tight_vram_budget(x.device)):
+    if m > _GATE_UP_TILE_ROWS:
         for start in range(0, m, _GATE_UP_TILE_ROWS):
             end = min(start + _GATE_UP_TILE_ROWS, m)
             gate_up = _get_gate_up_staging(x.device, end - start, n)

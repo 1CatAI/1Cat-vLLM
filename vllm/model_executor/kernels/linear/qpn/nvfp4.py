@@ -261,16 +261,13 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
                 )
                 and getattr(layer, "bias", None) is None
                 and ".layers." in prefix
+                and not prefix.startswith("mtp.")
+                and ".mtp." not in prefix
                 and (
-                    (
-                        prefix.endswith(".mlp.down_proj")
-                        and ".mtp." not in prefix
-                        and ".layers.63." not in prefix
-                    )
-                    or (prefix.endswith(".self_attn.o_proj") and ".mtp." not in prefix)
+                    (prefix.endswith(".mlp.down_proj") and ".layers.63." not in prefix)
+                    or prefix.endswith(".self_attn.o_proj")
                     or (
                         prefix.endswith(".linear_attn.out_proj")
-                        and ".mtp." not in prefix
                         and ".layers.0." not in prefix
                     )
                 )

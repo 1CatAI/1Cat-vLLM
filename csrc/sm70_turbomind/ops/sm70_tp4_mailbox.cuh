@@ -27,6 +27,7 @@ struct Sm70Tp4PublishedMailbox {
   int world_size = 0;  // 2 or 4
   int rank = -1;
   bool ready = false;
+  bool allow_direct_push = true;
   bool pushed_active = false;
   const void* pushed_ptr = nullptr;
   int pushed_m = 0;

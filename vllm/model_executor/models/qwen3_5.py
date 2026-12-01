@@ -563,10 +563,12 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 _fused_norm_ok = (
                     _pure_spec
                     and self.norm.weight.shape == (128,)
+                    and self.norm.weight.dtype in (torch.float16, torch.float32)
                     and self.norm.weight.is_contiguous()
                     and self.norm.group_size is None
                     and self.norm.norm_before_gate
                     and self.norm.activation in ("silu", "swish")
+                    and int(_lm.num_spec_decodes) * (z_size // 128) <= 4096
                     and hasattr(torch.ops._C, "sm70_gdn_verify_gated_norm_out")
                 )
 
@@ -582,11 +584,14 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 _fused_norm_ok
                 and _lm is not None
                 and _conv_batch_ok
+                and getattr(_lm, "num_actual_tokens", num_tokens) == num_tokens
                 and hidden_states.ndim == 2
                 and hidden_states.dtype == torch.float16
                 and hidden_states.size(1) == 5120
                 and getattr(self.in_proj_qkvz, "sm70_nvfp4_qpn2_native", False)
+                and getattr(self.in_proj_qkvz, "bias", None) is None
                 and self.conv1d.bias is None
+                and self.conv1d.weight.is_contiguous()
                 and self.activation in ("silu", "swish")
                 and not self.gqa_interleaved_layout
                 and self.head_k_dim == 128
@@ -656,7 +661,7 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                     ):
                         _x_2d = (
                             hidden_states
-                            if hidden_states.stride(1) == 1
+                            if hidden_states.is_contiguous()
                             else hidden_states.contiguous()
                         )
                         _sm70_nvfp4_native.drain_prefill_prefetcher(_x_2d.device)
@@ -699,6 +704,9 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 and mixed_qkvzba.ndim == 2
                 and mixed_qkvzba.dtype == torch.float16
                 and mixed_qkvzba.stride(1) == 1
+                and mixed_qkvzba.stride(0) % 4 == 0
+                and mixed_qkvzba.data_ptr() % 8 == 0
+                and z_start % 4 == 0
                 and hasattr(torch.ops._C, "sm70_gdn_rmsnorm_gated_out")
             ):
                 zero_copy_spec_split = True

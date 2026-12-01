@@ -20,6 +20,7 @@
 #include <mutex>
 #include <map>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "nvfp4_qpn2_layout.cuh"
@@ -592,31 +593,27 @@ __device__ __forceinline__ void gdn_in_conv1d_epilogue_seq_w4(
     const half (*s_qkv)[32], half* __restrict__ output,
     const half* __restrict__ conv_weight, half* __restrict__ conv_state,
     const int* __restrict__ state_indices, const int* __restrict__ accepted,
-    const int* __restrict__ cu, int seq, int max_tokens, int output_tile, int n,
-    int m, int num_cache_lines, long long idx_stride, int w_row_stride,
+    const int* __restrict__ cu, int seq, int output_tile, int n, int m,
+    int num_cache_lines, int state_len, long long idx_stride, int w_row_stride,
     int w_col_stride, long long st_seq_stride, long long st_dim_stride,
     long long st_tok_stride) {
   const int lane = threadIdx.x & 31;
   const int ch = output_tile * 32 + lane;
   const int slot = state_indices[static_cast<long long>(seq) * idx_stride];
-  const int row0 = seq * max_tokens;
-  const int row_end = min(row0 + max_tokens, m);
   if (slot < 0 || slot >= num_cache_lines) {
-    for (int r = row0; r < row_end; ++r) {
-      output[static_cast<size_t>(r) * n + ch] = s_qkv[r][lane];
-    }
     return;
   }
   const int bos = cu[seq];
   const int eos = cu[seq + 1];
   const int seqlen = eos - bos;
-  if (seqlen <= 0 || seqlen > 8) {
-    for (int r = row0; r < row_end; ++r) {
-      output[static_cast<size_t>(r) * n + ch] = s_qkv[r][lane];
-    }
+  if (bos < 0 || eos > m || seqlen <= 0 || seqlen > 8 ||
+      (2 + seqlen) > state_len) {
     return;
   }
   const int acc_off = accepted[seq] - 1;
+  if (acc_off < 0 || (acc_off + 2) >= state_len) {
+    return;
+  }
   half* st_base = conv_state + static_cast<long long>(slot) * st_seq_stride +
                   static_cast<long long>(ch) * st_dim_stride;
   half col0 = st_base[(acc_off + 0) * st_tok_stride];
@@ -653,7 +650,7 @@ __launch_bounds__(32 * SplitK, SplitK == 8 ? 4 : 2) void nvfp4_qpn2_gdn_in_conv1
     const half* __restrict__ conv_weight, half* __restrict__ conv_state,
     const int* __restrict__ state_indices, const int* __restrict__ accepted,
     const int* __restrict__ cu, int n, int m, float global_scale, int qkv_tiles,
-    int num_cache_lines, long long idx_stride, int w_row_stride,
+    int num_cache_lines, int state_len, long long idx_stride, int w_row_stride,
     int w_col_stride, long long st_seq_stride, long long st_dim_stride,
     long long st_tok_stride) {
   constexpr int K = 5120;
@@ -718,15 +715,19 @@ __launch_bounds__(32 * SplitK, SplitK == 8 ? 4 : 2) void nvfp4_qpn2_gdn_in_conv1
         for (int k_warp = 0; k_warp < SplitK; ++k_warp) {
           value += partials[k_warp][element];
         }
-        s_qkv[output_row][output_col] = __float2half(value);
+        const half out_h = __float2half(value);
+        s_qkv[output_row][output_col] = out_h;
+        output[static_cast<size_t>(output_row) * n + output_tile * 32 +
+               output_col] = out_h;
       }
     }
     __syncthreads();
     if (threadIdx.x < 32) {
       gdn_in_conv1d_epilogue_seq_w4(
           s_qkv, output, conv_weight, conv_state, state_indices, accepted, cu,
-          0, m, output_tile, n, m, num_cache_lines, idx_stride, w_row_stride,
-          w_col_stride, st_seq_stride, st_dim_stride, st_tok_stride);
+          0, output_tile, n, m, num_cache_lines, state_len, idx_stride,
+          w_row_stride, w_col_stride, st_seq_stride, st_dim_stride,
+          st_tok_stride);
     }
   } else if (threadIdx.x < 256) {
     const int element = threadIdx.x;
@@ -752,10 +753,10 @@ __launch_bounds__(256, 2) void nvfp4_qpn2_coop_batch_gdn_in_conv1d_sm70_kernel(
     const half* __restrict__ input, half* __restrict__ output,
     const half* __restrict__ conv_weight, half* __restrict__ conv_state,
     const int* __restrict__ state_indices, const int* __restrict__ accepted,
-    const int* __restrict__ cu, int n, int m, int batch, int max_tokens,
-    float global_scale, int qkv_tiles, int num_cache_lines,
-    long long idx_stride, int w_row_stride, int w_col_stride,
-    long long st_seq_stride, long long st_dim_stride, long long st_tok_stride) {
+    const int* __restrict__ cu, int n, int m, int batch, float global_scale,
+    int qkv_tiles, int num_cache_lines, int state_len, long long idx_stride,
+    int w_row_stride, int w_col_stride, long long st_seq_stride,
+    long long st_dim_stride, long long st_tok_stride) {
   constexpr int K = 5120;
   constexpr int Split = 8;
   constexpr int RowTiles = 5;
@@ -825,11 +826,10 @@ __launch_bounds__(256, 2) void nvfp4_qpn2_coop_batch_gdn_in_conv1d_sm70_kernel(
 #pragma unroll
       for (int w = 0; w < Split; ++w) sum += partial[w][e];
       const half out_h = __float2half(sum);
+      output[static_cast<size_t>(row) * n + output_tile * 32 + (e & 31)] =
+          out_h;
       if (is_qkv) {
         s_qkv[row][e & 31] = out_h;
-      } else {
-        output[static_cast<size_t>(row) * n + output_tile * 32 + (e & 31)] =
-            out_h;
       }
     }
     if (tr + 1 < RowTiles || is_qkv) __syncthreads();
@@ -837,8 +837,8 @@ __launch_bounds__(256, 2) void nvfp4_qpn2_coop_batch_gdn_in_conv1d_sm70_kernel(
 
   if (is_qkv && warp < batch) {
     gdn_in_conv1d_epilogue_seq_w4(s_qkv, output, conv_weight, conv_state,
-                                  state_indices, accepted, cu, warp, max_tokens,
-                                  output_tile, n, m, num_cache_lines,
+                                  state_indices, accepted, cu, warp,
+                                  output_tile, n, m, num_cache_lines, state_len,
                                   idx_stride, w_row_stride, w_col_stride,
                                   st_seq_stride, st_dim_stride, st_tok_stride);
   }
@@ -2511,7 +2511,7 @@ void nvfp4_qpn2_gated_sm70_impl(torch::Tensor out, torch::Tensor input,
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       if (k16_output != nullptr) {
-        vllm::sm70::k16_publish(out, twin);
+        vllm::sm70::k16_publish(out, twin, stream);
       } else {
         vllm::sm70::k16_clear();
       }
@@ -2620,25 +2620,21 @@ void nvfp4_qpn2_compact_tm_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
                                          torch::Tensor scales,
                                          double global_scale, int64_t k_ld,
                                          int64_t q_ld, bool gated_silu) {
-  // Match TurboMind's per-device/per-stream scratch lifetime. Every layer
-  // restores its own scales before GEMM on that stream. Keeping each size alive
-  // also preserves pointers captured by earlier graphs when a new shape
-  // arrives.
+  // Bounded single high-water-mark scratch buffer per device (replaces
+  // unbounded (device, stream, numel) map that retained stale buffers across
+  // streams).
   const at::cuda::OptionalCUDAGuard guard(device_of(input));
-  using Key = std::tuple<int, cudaStream_t, int64_t>;
   static std::mutex mutex;
-  static std::map<Key, torch::Tensor> scratch;
+  static std::unordered_map<int, torch::Tensor> scratch;
   std::lock_guard<std::mutex> lock(mutex);
   const int64_t rows = input.size(1) / 16;
   const int64_t cols = weight.size(1) * 8;
-  const Key key{input.get_device(), at::cuda::getCurrentCUDAStream(),
-                rows * cols};
-  auto& storage = scratch[key];
-  if (!storage.defined()) {
-    storage =
-        torch::empty({rows * cols}, input.options().dtype(torch::kFloat16));
+  const int64_t need = rows * cols;
+  auto& storage = scratch[input.get_device()];
+  if (!storage.defined() || storage.numel() < need) {
+    storage = torch::empty({need}, input.options().dtype(torch::kFloat16));
   }
-  auto expanded = storage.view({rows, cols});
+  auto expanded = storage.narrow(0, 0, need).view({rows, cols});
   nvfp4_qpn2_restore_tm_scales_sm70_out(expanded, scales, global_scale);
   nvfp4_gemm_sm70_out(out, input, weight, expanded, 16, k_ld, q_ld, gated_silu);
 }
@@ -2736,8 +2732,9 @@ bool try_nvfp4_qpn2_gemm_direct_push_sm70_out(
       ((k == 8704 && split_k == 16) || (k == 3072 && split_k == 16));
   const bool m_small = (m >= 1 && m <= 8);
   const bool m_batch5 = (m >= 33 && m <= 40);
-  if (mb.ready && (tp4_ok || tp2_ok) && (m_small || m_batch5) && n == 5120 &&
-      accumulator_chains == 2 && rebias && !qpn2_bundled_views(codes, scales)) {
+  if (mb.ready && mb.allow_direct_push && (tp4_ok || tp2_ok) &&
+      (m_small || m_batch5) && n == 5120 && accumulator_chains == 2 && rebias &&
+      !qpn2_bundled_views(codes, scales)) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
@@ -2914,12 +2911,20 @@ void nvfp4_qpn2_gdn_in_conv1d_sm70_out(
               qkv_channels % 32 == 0);
   TORCH_CHECK(gscale > 0.0f && gscale <= 65504.0f / (16384.0f * 480.0f));
   TORCH_CHECK(!qpn2_bundled_views(codes, scales));
-  TORCH_CHECK(conv_weight.dtype() == torch::kHalf &&
+  TORCH_CHECK(conv_weight.is_cuda() && conv_state.is_cuda() &&
+              state_indices.is_cuda() && accepted.is_cuda() && cu.is_cuda());
+  TORCH_CHECK(conv_weight.get_device() == input.get_device() &&
+              conv_state.get_device() == input.get_device() &&
+              state_indices.get_device() == input.get_device() &&
+              accepted.get_device() == input.get_device() &&
+              cu.get_device() == input.get_device());
+  TORCH_CHECK(conv_weight.dim() == 2 && conv_weight.dtype() == torch::kHalf &&
               conv_state.dtype() == torch::kHalf &&
               conv_weight.size(0) == qkv_channels && conv_weight.size(1) == 4 &&
               conv_state.dim() == 3 && conv_state.size(1) == qkv_channels &&
               conv_state.size(2) >= max_tokens + 2);
   TORCH_CHECK(accepted.numel() == batch && cu.numel() == batch + 1 &&
+              accepted.is_contiguous() && cu.is_contiguous() &&
               state_indices.dtype() == torch::kInt32 &&
               accepted.dtype() == torch::kInt32 && cu.dtype() == torch::kInt32);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
@@ -2928,6 +2933,7 @@ void nvfp4_qpn2_gdn_in_conv1d_sm70_out(
       reinterpret_cast<const half*>(input.data_ptr<at::Half>());
   const int qkv_tiles = static_cast<int>(qkv_channels >> 5);
   const int num_cache_lines = static_cast<int>(conv_state.size(0));
+  const int state_len = static_cast<int>(conv_state.size(2));
   const long long idx_stride = state_indices.stride(0);
   if (batch == 1 && m <= 8) {
     vllm::sm70::k16_clear();
@@ -2941,7 +2947,7 @@ void nvfp4_qpn2_gdn_in_conv1d_sm70_out(
           reinterpret_cast<half*>(conv_state.data_ptr<at::Half>()),
           state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
           cu.data_ptr<int>(), n, m, gscale, qkv_tiles, num_cache_lines,
-          idx_stride, static_cast<int>(conv_weight.stride(0)),
+          state_len, idx_stride, static_cast<int>(conv_weight.stride(0)),
           static_cast<int>(conv_weight.stride(1)), conv_state.stride(0),
           conv_state.stride(1), conv_state.stride(2));
     } else {
@@ -2952,7 +2958,7 @@ void nvfp4_qpn2_gdn_in_conv1d_sm70_out(
           reinterpret_cast<half*>(conv_state.data_ptr<at::Half>()),
           state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
           cu.data_ptr<int>(), n, m, gscale, qkv_tiles, num_cache_lines,
-          idx_stride, static_cast<int>(conv_weight.stride(0)),
+          state_len, idx_stride, static_cast<int>(conv_weight.stride(0)),
           static_cast<int>(conv_weight.stride(1)), conv_state.stride(0),
           conv_state.stride(1), conv_state.stride(2));
     }
@@ -2967,8 +2973,8 @@ void nvfp4_qpn2_gdn_in_conv1d_sm70_out(
         reinterpret_cast<const half*>(conv_weight.data_ptr<at::Half>()),
         reinterpret_cast<half*>(conv_state.data_ptr<at::Half>()),
         state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
-        cu.data_ptr<int>(), n, m, batch, max_tokens, gscale, qkv_tiles,
-        num_cache_lines, idx_stride, static_cast<int>(conv_weight.stride(0)),
+        cu.data_ptr<int>(), n, m, batch, gscale, qkv_tiles, num_cache_lines,
+        state_len, idx_stride, static_cast<int>(conv_weight.stride(0)),
         static_cast<int>(conv_weight.stride(1)), conv_state.stride(0),
         conv_state.stride(1), conv_state.stride(2));
   }

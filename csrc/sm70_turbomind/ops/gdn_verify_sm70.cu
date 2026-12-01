@@ -34,6 +34,7 @@ struct P {
   const int* idx;
   const int* nacc;
   long long s_state;  // state slot stride (elements)
+  int num_slots;      // state.size(0)
   int s_idx;          // ssm_state_indices row stride
   int qkv_stride;
   int H, HV;
@@ -176,9 +177,10 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
     if (REPLAY && !p.rmap) round_done(p);
     return;
   }
+  const int acc_idx = REPLAY ? 0 : (p.nacc ? p.nacc[n] - 1 : 0);
   const int slot0 =
-      p.idx[n * p.s_idx + (REPLAY ? 0 : (p.nacc ? p.nacc[n] - 1 : 0))];
-  if (slot0 < 0) {
+      (acc_idx >= 0 && acc_idx < p.s_idx) ? p.idx[n * p.s_idx + acc_idx] : -1;
+  if (slot0 < 0 || slot0 >= p.num_slots) {
     if constexpr (FusedNorm) {
       const int cta_row0_pad = blockIdx.x * CTA_ROWS;
       const int row0_pad = cta_row0_pad + warp * ROWS;
@@ -193,6 +195,14 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
     }
     if (REPLAY && !p.rmap) round_done(p);
     return;
+  }
+
+  const int rs = REPLAY && p.rmap ? (p.rmap[n] >> 1) : n;
+  if constexpr (REPLAY) {
+    if (rs < 0 || rs >= p.nmax) {
+      if (!p.rmap) round_done(p);
+      return;
+    }
   }
 
   const int cta_row0 = blockIdx.x * CTA_ROWS;
@@ -217,7 +227,6 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
       !REPLAY ? 0u
               : (p.rmap ? (unsigned)(p.rmap[n] & 1) : (__ldcg(p.ctr) & 1u));
   const long long SEQ = seq_floats(p.H, p.HV);
-  const int rs = REPLAY && p.rmap ? (p.rmap[n] >> 1) : n;
   float* cur =
       REPLAY ? p.rbuf + ((long long)side * p.nmax + rs) * SEQ : nullptr;
   const float* prv =
@@ -453,7 +462,10 @@ static void sm70_gdn_verify_impl(
   TORCH_CHECK(tmax >= 1 && tmax <= TMAX);
   TORCH_CHECK(state.dtype() == torch::kFloat32 && state.size(-1) == KD &&
               state.size(-2) == KD);
-  TORCH_CHECK(qkv.stride(1) == 1 && qkv.dtype() == torch::kHalf);
+  TORCH_CHECK(qkv.stride(1) == 1 && qkv.dtype() == torch::kHalf &&
+                  qkv.stride(0) % 4 == 0 &&
+                  reinterpret_cast<uintptr_t>(qkv.data_ptr()) % 8 == 0,
+              "qkv must be fp16 with 8-byte aligned rows");
   const int N = cu.size(0) - 1;
   TORCH_CHECK(qkv.size(0) <= N * TMAX);
   P p{};
@@ -466,6 +478,7 @@ static void sm70_gdn_verify_impl(
   p.idx = idx.data_ptr<int>();
   p.nacc = nacc ? nacc->data_ptr<int>() : nullptr;
   p.s_state = state.stride(0);
+  p.num_slots = static_cast<int>(state.size(0));
   p.s_idx = idx.dim() == 2 ? idx.stride(0) : 1;
   p.qkv_stride = qkv.stride(0);
   p.H = H;
@@ -478,8 +491,10 @@ static void sm70_gdn_verify_impl(
   if constexpr (FusedNorm) {
     TORCH_CHECK(z.has_value() && norm_w.has_value());
     TORCH_CHECK(z->dim() == 3 && z->dtype() == torch::kHalf &&
-                z->size(1) == HV && z->size(2) == KD && z->stride(2) == 1 &&
-                z->stride(1) == KD);
+                    z->size(1) == HV && z->size(2) == KD && z->stride(2) == 1 &&
+                    z->stride(1) == KD && z->stride(0) % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(z->data_ptr()) % 8 == 0,
+                "z must be fp16 [T, HV, 128] with 8-byte aligned rows");
     TORCH_CHECK(norm_w->dim() == 1 && norm_w->size(0) == KD &&
                 norm_w->is_contiguous() &&
                 (norm_w->dtype() == torch::kFloat32 ||
@@ -688,10 +703,11 @@ __launch_bounds__(BlockThreads, BlockThreads == 32 ? 32 : 16) void sm70_gdn_caus
     half* __restrict__ qkv, const half* __restrict__ weight,
     half* __restrict__ conv_state, const int* __restrict__ state_indices,
     const int* __restrict__ accepted, const int* __restrict__ cu,
-    half* __restrict__ core_out, int batch, int channels, int max_tokens,
-    int num_cache_lines, long long idx_stride, long long x_row_stride,
-    int w_row_stride, int w_col_stride, long long st_seq_stride,
-    long long st_dim_stride, long long st_tok_stride, int value_width) {
+    half* __restrict__ core_out, int batch, int rows, int channels,
+    int max_tokens, int num_cache_lines, int state_len, long long idx_stride,
+    long long x_row_stride, int w_row_stride, int w_col_stride,
+    long long st_seq_stride, long long st_dim_stride, long long st_tok_stride,
+    int value_width) {
   const int seq = blockIdx.x;
   const int ch = blockIdx.y * BlockThreads + threadIdx.x;
   if (seq >= batch || ch >= channels) return;
@@ -711,8 +727,11 @@ __launch_bounds__(BlockThreads, BlockThreads == 32 ? 32 : 16) void sm70_gdn_caus
   const int bos = cu[seq];
   const int eos = cu[seq + 1];
   const int seqlen = eos - bos;
-  if (seqlen <= 0 || seqlen > 8) return;
+  if (bos < 0 || eos > rows || seqlen <= 0 || seqlen > 8 ||
+      (2 + seqlen) > state_len)
+    return;
   const int acc_off = accepted[seq] - 1;
+  if (acc_off < 0 || (acc_off + 2) >= state_len) return;
 
   half* st_base = conv_state + static_cast<long long>(slot) * st_seq_stride +
                   static_cast<long long>(ch) * st_dim_stride;
@@ -776,6 +795,7 @@ void sm70_gdn_causal_conv1d_spec_out(torch::Tensor qkv, torch::Tensor weight,
   TORCH_CHECK(core_out.is_contiguous());
   const int value_width = static_cast<int>(core_out.size(1) * core_out.size(2));
   const int num_cache_lines = static_cast<int>(conv_state.size(0));
+  const int state_len = static_cast<int>(conv_state.size(2));
   const auto stream = at::cuda::getCurrentCUDAStream();
   if (batch <= 2) {
     const dim3 grid(batch, (channels + 31) / 32);
@@ -785,10 +805,11 @@ void sm70_gdn_causal_conv1d_spec_out(torch::Tensor qkv, torch::Tensor weight,
         reinterpret_cast<half*>(conv_state.data_ptr()),
         state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
         cu.data_ptr<int>(), reinterpret_cast<half*>(core_out.data_ptr()), batch,
-        channels, max_tokens, num_cache_lines, state_indices.stride(0),
-        qkv.stride(0), static_cast<int>(weight.stride(0)),
-        static_cast<int>(weight.stride(1)), conv_state.stride(0),
-        conv_state.stride(1), conv_state.stride(2), value_width);
+        rows, channels, max_tokens, num_cache_lines, state_len,
+        state_indices.stride(0), qkv.stride(0),
+        static_cast<int>(weight.stride(0)), static_cast<int>(weight.stride(1)),
+        conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
+        value_width);
   } else {
     const dim3 grid(batch, (channels + 63) / 64);
     sm70_gdn_causal_conv1d_spec_w4_kernel<64><<<grid, 64, 0, stream>>>(
@@ -797,10 +818,11 @@ void sm70_gdn_causal_conv1d_spec_out(torch::Tensor qkv, torch::Tensor weight,
         reinterpret_cast<half*>(conv_state.data_ptr()),
         state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
         cu.data_ptr<int>(), reinterpret_cast<half*>(core_out.data_ptr()), batch,
-        channels, max_tokens, num_cache_lines, state_indices.stride(0),
-        qkv.stride(0), static_cast<int>(weight.stride(0)),
-        static_cast<int>(weight.stride(1)), conv_state.stride(0),
-        conv_state.stride(1), conv_state.stride(2), value_width);
+        rows, channels, max_tokens, num_cache_lines, state_len,
+        state_indices.stride(0), qkv.stride(0),
+        static_cast<int>(weight.stride(0)), static_cast<int>(weight.stride(1)),
+        conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
+        value_width);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -815,7 +837,8 @@ void sm70_gdn_rmsnorm_gated_out(torch::Tensor x, torch::Tensor z,
   TORCH_CHECK(x.dtype() == torch::kHalf && z.dtype() == torch::kHalf &&
               out.dtype() == torch::kHalf);
   TORCH_CHECK(x.is_contiguous() && out.is_contiguous() && z.stride(2) == 1 &&
-              z.stride(1) == 128);
+              z.stride(1) == 128 && z.stride(0) % 4 == 0 &&
+              reinterpret_cast<uintptr_t>(z.data_ptr()) % 8 == 0);
   TORCH_CHECK(weight.dim() == 1 && weight.size(0) == 128 &&
               weight.is_contiguous());
   const int num_tokens = static_cast<int>(x.size(0));
@@ -870,7 +893,7 @@ __global__ __launch_bounds__(512, 2) void sm70_mtp_hot_local_top1_kernel(
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const half* row_ptr = logits + static_cast<long long>(row) * hot_count;
-  float best_val = -3.402823466e+38f;
+  float best_val = -INFINITY;
   int best_idx = 0;
   const int vec_count = hot_count >> 2;
   const uint2* vptr = reinterpret_cast<const uint2*>(row_ptr);
@@ -917,7 +940,7 @@ __global__ __launch_bounds__(512, 2) void sm70_mtp_hot_local_top1_kernel(
   }
   __syncthreads();
   if (warp == 0) {
-    float bv = lane < 16 ? s_val[lane] : -3.402823466e+38f;
+    float bv = lane < 16 ? s_val[lane] : -INFINITY;
     int bi = lane < 16 ? s_idx[lane] : hot_count;
 #pragma unroll
     for (int offset = 8; offset > 0; offset >>= 1) {
@@ -949,6 +972,10 @@ void sm70_mtp_hot_local_top1_out(torch::Tensor pairs, torch::Tensor logits,
   const int rows = static_cast<int>(logits.size(0));
   const int hot_count = static_cast<int>(logits.size(1));
   if (rows == 0 || hot_count == 0) return;
+  TORCH_CHECK(hot_count % 4 == 0 &&
+                  reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0,
+              "sm70_mtp_hot_local_top1_out requires 8-byte aligned rows and "
+              "hot_count % 4 == 0");
   const auto stream = at::cuda::getCurrentCUDAStream();
   sm70_mtp_hot_local_top1_kernel<<<rows, 512, 0, stream>>>(
       pairs.data_ptr<float>(), reinterpret_cast<const half*>(logits.data_ptr()),

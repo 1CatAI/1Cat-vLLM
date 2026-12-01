@@ -577,10 +577,10 @@ def _build_balanced_hot_vocab_ids(vocab: int, hot_total: int) -> torch.Tensor:
             if len(selected) >= hot_total:
                 break
 
-    # Prioritize BPE merge-order English/code tokens first so code acceptance is
-    # preserved (~99.8%+), then fill the rest with frequency-ranked tokens
-    # (covering Chinese and domain tokens).
-    bpe_budget = min(65536, hot_total)
+    # Prioritize core BPE merge-order English/code tokens first so code
+    # acceptance stays ~99.8%+, while reserving ~24K+ slots (for 73K total) for
+    # frequency-ranked CJK, multilingual, and domain tokens (>= 65536).
+    bpe_budget = min(49152, hot_total)
     for tid in range(min(bpe_budget, vocab)):
         if len(selected) >= hot_total:
             break
@@ -780,6 +780,7 @@ class MTPRefinedHead(nn.Module):
                         del buf_p, buf_s
                 del owned_packed, owned_scales
             codes, scales = torch.ops._C.nvfp4_qpn2_prepare_sm70(my_packed, my_scales)
+            del my_packed, my_scales
             if (
                 per_rank < 16384
                 and hasattr(torch.ops._C, "nvfp4_qpn2_bundle_sm70")
@@ -787,6 +788,8 @@ class MTPRefinedHead(nn.Module):
                 and width % 64 == 0
             ):
                 codes, scales = torch.ops._C.nvfp4_qpn2_bundle_sm70(codes, scales)
+            if device.type == "cuda":
+                torch.accelerator.empty_cache()
             self.register_buffer("codes", codes, persistent=False)
             self.register_buffer("scales", scales, persistent=False)
             self.register_buffer(
@@ -887,6 +890,7 @@ class MTPRefinedHead(nn.Module):
                 packed[begin : begin + 512] = flat[:, ::2] | (flat[:, 1::2] << 4)
                 raw_scales[begin : begin + 512] = scale
         codes, scales = torch.ops._C.nvfp4_qpn2_prepare_sm70(packed, raw_scales)
+        del packed, raw_scales
         if (
             rows < 16384
             and hasattr(torch.ops._C, "nvfp4_qpn2_bundle_sm70")
@@ -894,6 +898,8 @@ class MTPRefinedHead(nn.Module):
             and width % 64 == 0
         ):
             codes, scales = torch.ops._C.nvfp4_qpn2_bundle_sm70(codes, scales)
+        if head.weight.is_cuda:
+            torch.accelerator.empty_cache()
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
         logger.info_once(

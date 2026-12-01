@@ -87,7 +87,11 @@ class SpecReplayState:
         self.plain_ckpt_token = torch.full((max_rows,), -1, **i32)
         self.plain_ckpt_slot = torch.full((num_groups, max_rows), -1, **i32)
         self.empty_starts = torch.zeros(max_rows + 1, **i32)
-        self._rows_host = torch.empty(2 * max_rows, dtype=torch.int32, pin_memory=True)
+        self._rows_host_ring = [
+            torch.empty(2 * max_rows, dtype=torch.int32, pin_memory=True)
+            for _ in range(4)
+        ]
+        self._rows_ring_idx = 0
         self._rows = torch.empty(2 * max_rows, **i32)
         self.group_of: dict[str, int] = {}
         self._buffers: dict[str, torch.Tensor] = {}
@@ -122,6 +126,11 @@ class SpecReplayState:
         """Fill this step's row tables before the forward (eager)."""
         if num_reqs == 0:
             return
+        if mamba_block_size > 0 and mamba_block_size <= TMAX:
+            raise ValueError(
+                f"GDN speculative replay requires mamba_block_size > {TMAX}, "
+                f"got {mamba_block_size}."
+            )
         drafts = (
             np.zeros(num_reqs, dtype=np.int64)
             if num_draft_tokens_per_req is None
@@ -136,10 +145,12 @@ class SpecReplayState:
         spec_rows = np.flatnonzero(spec)
         plain_rows = np.flatnonzero(~spec)
         num_spec, num_plain = spec_rows.size, plain_rows.size
-        rows_np = self._rows_host.numpy()
+        rows_host = self._rows_host_ring[self._rows_ring_idx]
+        self._rows_ring_idx = (self._rows_ring_idx + 1) & 3
+        rows_np = rows_host.numpy()
         rows_np[:num_spec] = spec_rows
         rows_np[self.max_rows : self.max_rows + num_plain] = plain_rows
-        self._rows.copy_(self._rows_host, non_blocking=True)
+        self._rows.copy_(rows_host, non_blocking=True)
         block = triton.next_power_of_2(max(self.max_rows, 16))
         has_decode_ckpt = decode_ckpt_slots is not None and mamba_block_size >= 128
         _prepare_replay_rows_kernel[(2,)](
@@ -223,25 +234,29 @@ def _prepare_replay_rows_kernel(
     if which == 0:
         live = offsets < num_spec
         rows = tl.load(rows_ptr + offsets, mask=live, other=0)
-        req = tl.load(idx_mapping_ptr + rows, mask=live, other=0)
-        verified = tl.load(verified_ptr + req, mask=live, other=0)
-        accepted = tl.load(accepted_ptr + req, mask=live, other=0)
-        replay = tl.where(live & (verified != 0), accepted, 0)
-        side = tl.load(side_ptr + req, mask=live, other=0) ^ 1
-        tl.store(side_ptr + req, side, mask=live)
-        tl.store(verified_ptr + req, 1, mask=live)
+        req = tl.load(idx_mapping_ptr + rows, mask=live, other=-1)
+        valid = live & (req >= 0)
+        safe_req = tl.where(valid, req, 0)
+        verified = tl.load(verified_ptr + safe_req, mask=valid, other=0)
+        accepted = tl.load(accepted_ptr + safe_req, mask=valid, other=0)
+        replay = tl.where(valid & (verified != 0), accepted, 0)
+        side = tl.load(side_ptr + safe_req, mask=valid, other=0) ^ 1
+        tl.store(side_ptr + safe_req, side, mask=valid)
+        tl.store(verified_ptr + safe_req, 1, mask=valid)
         tl.store(spec_replay_ptr + offsets, replay, mask=in_table)
         tl.store(
-            spec_map_ptr + offsets, tl.where(live, 2 * req + side, 0), mask=in_table
+            spec_map_ptr + offsets,
+            tl.where(valid, 2 * safe_req + side, 0),
+            mask=in_table,
         )
         # The in-round position (if any) that completes a Mamba block or a
         # 64-token decode checkpoint. Since end - start <= TMAX (8) < 64 and
         # MAMBA_BLOCK_SIZE is a multiple of 64, at most one 64-token boundary
         # lies in (computed, computed + end - start].
         if MAMBA_BLOCK_SIZE > 0:
-            computed = tl.load(num_computed_ptr + req, mask=live, other=0)
-            start = tl.load(query_start_loc_ptr + rows, mask=live, other=0)
-            end = tl.load(query_start_loc_ptr + rows + 1, mask=live, other=0)
+            computed = tl.load(num_computed_ptr + safe_req, mask=valid, other=0)
+            start = tl.load(query_start_loc_ptr + rows, mask=valid, other=0)
+            end = tl.load(query_start_loc_ptr + rows + 1, mask=valid, other=0)
             boundary = ((computed + end - start) // MAMBA_BLOCK_SIZE) * MAMBA_BLOCK_SIZE
             # A round ending exactly on the boundary runs in the block that ends
             # there ((seq_len - 1) // block): an in-round checkpoint would land in
@@ -250,9 +265,9 @@ def _prepare_replay_rows_kernel(
             # accepted tokens stores that boundary from its replay instead.
             # (Decode checkpoints use their own slots, never the running one.)
             ends_on_boundary = ((computed + end - start) % MAMBA_BLOCK_SIZE) == 0
-            has_full_ckpt = live & (boundary > computed) & (ends_on_boundary == 0)
+            has_full_ckpt = valid & (boundary > computed) & (ends_on_boundary == 0)
             at_start = (
-                live
+                valid
                 & (replay > 0)
                 & (computed > 0)
                 & ((computed % MAMBA_BLOCK_SIZE) == 0)
@@ -261,13 +276,13 @@ def _prepare_replay_rows_kernel(
             if HAS_DECODE_CKPT:
                 boundary64 = ((computed + end - start) // 64) * 64
                 has_dec_ckpt = (
-                    live
+                    valid
                     & (boundary64 > computed)
                     & (boundary64 % MAMBA_BLOCK_SIZE != 0)
                 )
                 parity = (boundary64 // 64) & 1
                 slot0 = tl.load(
-                    decode_ckpt_slots_ptr + req * 2 + parity,
+                    decode_ckpt_slots_ptr + safe_req * 2 + parity,
                     mask=has_dec_ckpt,
                     other=-1,
                 )
@@ -321,25 +336,27 @@ def _prepare_replay_rows_kernel(
     else:
         live = offsets < num_plain
         rows = tl.load(rows_ptr + MAX_ROWS + offsets, mask=live, other=0)
-        req = tl.load(idx_mapping_ptr + rows, mask=live, other=0)
-        verified = tl.load(verified_ptr + req, mask=live, other=0)
-        accepted = tl.load(accepted_ptr + req, mask=live, other=0)
-        replay = tl.where(live & (verified != 0), accepted, 0)
-        side = tl.load(side_ptr + req, mask=live, other=0)
-        tl.store(verified_ptr + req, 0, mask=live)
+        req = tl.load(idx_mapping_ptr + rows, mask=live, other=-1)
+        valid = live & (req >= 0)
+        safe_req = tl.where(valid, req, 0)
+        verified = tl.load(verified_ptr + safe_req, mask=valid, other=0)
+        accepted = tl.load(accepted_ptr + safe_req, mask=valid, other=0)
+        replay = tl.where(valid & (verified != 0), accepted, 0)
+        side = tl.load(side_ptr + safe_req, mask=valid, other=0)
+        tl.store(verified_ptr + safe_req, 0, mask=valid)
         tl.store(plain_replay_ptr + offsets, replay, mask=in_table)
         # No current tokens: replay the side the last verification wrote.
         tl.store(
             plain_map_ptr + offsets,
-            tl.where(live, 2 * req + (side ^ 1), 0),
+            tl.where(valid, 2 * safe_req + (side ^ 1), 0),
             mask=in_table,
         )
         if MAMBA_BLOCK_SIZE > 0:
             # If the previous speculative round ended on a Mamba block boundary,
             # its boundary checkpoint was deferred; persist it once replayed here.
-            computed = tl.load(num_computed_ptr + req, mask=live, other=0)
+            computed = tl.load(num_computed_ptr + safe_req, mask=valid, other=0)
             at_start = (
-                live
+                valid
                 & (replay > 0)
                 & (computed > 0)
                 & ((computed % MAMBA_BLOCK_SIZE) == 0)

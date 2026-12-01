@@ -3785,7 +3785,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # The full-forward opaque operator executes this code outside Dynamo.
         # In traced paths, keep the existing zero allocation. Never expose an
         # uninitialized buffer to a fallback or profiling warmup.
-        if not torch.compiler.is_compiling():
+        if not torch.compiler.is_compiling() and not getattr(
+            self, "_sm70_conv1d_fused_done", False
+        ):
             metadata_raw = get_forward_context().attn_metadata
             if isinstance(metadata_raw, dict):
                 metadata = metadata_raw.get(self.prefix)

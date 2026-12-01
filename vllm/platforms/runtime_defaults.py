@@ -539,14 +539,20 @@ def apply_runtime_policy_defaults(self):
             # None means unspecified; explicit modes take precedence.
             if self.compilation_config.mode is None:
                 self.compilation_config.mode = CompilationMode.VLLM_COMPILE
+            phase_pure_mtp = bool(
+                getattr(self.scheduler_config, "split_mtp_phase_pure", False)
+                and self.speculative_config is not None
+                and self.speculative_config.method == "mtp"
+            )
             if self.compilation_config.cudagraph_mode is None:
-                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget), keep
-                # FULL CUDA graphs for decode/speculative verification while
-                # skipping PIECEWISE graphs to save ~300-500 MiB/GPU of graph
+                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget) or
+                # phase-pure MTP (decode and prefill are separated so piecewise
+                # mixed graphs are unused), keep FULL decode graphs while
+                # skipping PIECEWISE graphs to save ~350-550 MiB/GPU of graph
                 # memory without hurting decode throughput.
                 self.compilation_config.cudagraph_mode = (
                     CUDAGraphMode.FULL_DECODE_ONLY
-                    if tight_vram
+                    if (tight_vram or phase_pure_mtp)
                     else CUDAGraphMode.FULL_AND_PIECEWISE
                 )
             if self.compilation_config.cudagraph_capture_sizes is None:
@@ -592,7 +598,7 @@ def apply_runtime_policy_defaults(self):
                             _sm70_speculative_cudagraph_capture_sizes(
                                 self.scheduler_config.max_num_seqs,
                                 decode_query_len,
-                                include_mixed=not tight_vram,
+                                include_mixed=not (tight_vram or phase_pure_mtp),
                                 max_reqs_cap=8 if tight_vram else 32,
                             )
                         )
@@ -694,9 +700,9 @@ def apply_runtime_policy_defaults(self):
                 )
             inductor = self.compilation_config.inductor_compile_config
             inductor["combo_kernels"] = True
-            # An explicit benchmark_combo_kernel=False is kept: its trial
-            # tensors can exceed the free memory left on 16 GiB devices.
-            inductor.setdefault("benchmark_combo_kernel", True)
+            # Disable trial-tensor combo benchmarking on tight <= 18 GiB (16 GB
+            # V100) devices where trial tensors can trigger capture-time OOM.
+            inductor.setdefault("benchmark_combo_kernel", not tight_vram)
             logger.info_once(
                 "Using combo_kernels=True and benchmark_combo_kernel=%s "
                 "for SM70 Flash-V100 0.0.3 compile graph quality parity.",

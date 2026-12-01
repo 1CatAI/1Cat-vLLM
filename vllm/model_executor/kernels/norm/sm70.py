@@ -222,8 +222,15 @@ def _sm70_dflash2_gemma_fused_add_rms_boundary(
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
-        1 <= x.shape[0] <= 64
+        x.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and x.device == residual.device == weight.device
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= 64
         and x.shape[1] == 5120
+        and residual.shape == x.shape
+        and weight.shape == (5120,)
         and x.dtype == torch.float16
         and residual.dtype == torch.float32
         and weight.dtype in (torch.float16, torch.float32)
@@ -322,9 +329,15 @@ def _sm70_gemma_fused_add_rms_norm_eager(
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
-        x.ndim == 2
+        x.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and x.device == residual.device == weight.device
+        and x.ndim == 2
         and 1 <= x.shape[0] <= 64
         and x.shape[1] == 5120
+        and residual.shape == x.shape
+        and weight.shape == (5120,)
         and x.dtype == torch.float16
         and residual.dtype == torch.float32
         and weight.dtype in (torch.float16, torch.float32)

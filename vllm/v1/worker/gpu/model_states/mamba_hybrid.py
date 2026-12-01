@@ -251,6 +251,8 @@ class MambaHybridModelState(DefaultModelState):
 
     def remove_request(self, req_index: int) -> None:
         super().remove_request(req_index)
+        if self._spec_replay is not None:
+            self._spec_replay.reset_request(req_index)
         if self._align_mode:
             self._decode_ckpt_cpu[:, req_index, :] = -1
             self._decode_ckpt_dirty = True

@@ -292,6 +292,7 @@ def _certify_local_topk(
     Start: tl.constexpr,
     Block: tl.constexpr,
     WideIds: tl.constexpr,
+    TightFp32: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     lane = tl.arange(0, Block)
@@ -318,6 +319,10 @@ def _certify_local_topk(
     cutoff = _compute_upper_bound(coarse, coefficient, norm_sum, xnorm, subnorm).to(
         tl.float32
     )
+    if TightFp32:
+        # Account for up to 1 FP16 ULP (2^-10 relative + 2^-14 subnormal)
+        # between FP16-rounded kth_val and exact FP32 logit before certifying.
+        cutoff = cutoff + tl.abs(cutoff) * 0.0009765625 + 6.103515625e-5
     flag = valid & (cutoff == cutoff) & (cutoff != float("inf")) & (kth_val > cutoff)
     tl.store(Flags + row, flag.to(tl.int32))
     out_mask = out_lane < KReq
@@ -473,10 +478,11 @@ def _prepare_proposal(weight, native_ops):
                 exact.float(), torch.full_like(exact.float(), float("inf"))
             )
             coefficients[begin : begin + 512] = rounded
-    codes, scales = native_ops.fp8_qpn8_prepare_sm70(quant, scales)
-    del quant
+    raw_scales = scales
+    codes, scales = native_ops.fp8_qpn8_prepare_sm70(quant, raw_scales)
+    del quant, raw_scales
     if weight.is_cuda:
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
     return codes, scales, coefficients
 
 
@@ -743,6 +749,7 @@ def _bounded_local_topk(
         start,
         cand_block,
         wide_ids,
+        fp32_logits,
         num_warps=4,
     )
 
@@ -805,6 +812,10 @@ def _bounded_local_topk(
 
         local_ids = (out_ids - start).contiguous()
         indexed_fp32_logits(x, weight, local_ids, out_vals)
+        # Re-sort descending by exact FP32 logits so TP1 / single-row callers
+        # never observe out-of-order FP16 ties in top-p/top-k nucleus checks.
+        out_vals, order = torch.sort(out_vals, dim=-1, descending=True, stable=True)
+        out_ids = out_ids.gather(-1, order)
     return out_vals, out_ids
 
 

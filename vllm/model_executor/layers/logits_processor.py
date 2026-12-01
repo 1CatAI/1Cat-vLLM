@@ -311,7 +311,7 @@ class LogitsProcessor(PluggableLayer):
             top1_getter = getattr(lm_head, "maybe_get_sm70_lm_head_top1", None)
             local_top1 = (
                 None
-                if top1_getter is None
+                if top1_getter is None or self.soft_cap is not None or self.scale != 1.0
                 else top1_getter(hidden_states, embedding_bias)
             )
             if local_top1 is None:

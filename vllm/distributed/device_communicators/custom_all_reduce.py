@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import cast
 
 import regex as re
@@ -586,6 +586,8 @@ class CustomAllreduce:
                 yield
             finally:
                 self._IS_CAPTURING = False
+                if hasattr(torch.ops._C, "sm70_reset_direct_push_mailbox"):
+                    torch.ops._C.sm70_reset_direct_push_mailbox()
             # Register only after successful capture. On failure a peer can
             # still be inside CUDA work: a CPU collective here hides the error
             # and prevents the executor from terminating the failed worker.
@@ -794,6 +796,17 @@ class CustomAllreduce:
             and inp.shape[1] == 5120
         )
 
+    def _tp4_push_norm_active(self, inp: torch.Tensor, residual: torch.Tensor) -> bool:
+        algo = self._policy.native.raw("custom_allreduce_algo")
+        return bool(
+            self.sm70_tp4_push_buffer_ptrs is not None
+            and algo in (None, "1stage", "oneshot")
+            and residual.dtype == torch.float32
+            and inp.ndim == 2
+            and 1 <= inp.shape[0] <= 64
+            and inp.shape[1] == 5120
+        )
+
     def _tp2_push_ar_active(self, inp: torch.Tensor) -> bool:
         nbytes = inp.numel() * inp.element_size()
         return bool(
@@ -815,7 +828,9 @@ class CustomAllreduce:
             raise RuntimeError("Ordered all-reduce RMSNorm is unavailable")
         normalized_out = torch.empty_like(inp)
         residual_out = torch.empty_like(residual)
-        direct_push = self._tp2_push_norm_active(inp, residual)
+        direct_push = self._tp2_push_norm_active(
+            inp, residual
+        ) or self._tp4_push_norm_active(inp, residual)
         registered = direct_push or (
             self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
         )
@@ -894,8 +909,11 @@ class CustomAllreduce:
             raise RuntimeError("SM70 TP4 fused all-reduce RMSNorm is unavailable")
         normalized_out = torch.empty_like(inp)
         residual_out = torch.empty_like(residual, dtype=torch.float32)
-        registered = self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
-        if registered:
+        direct_push = self._tp4_push_norm_active(inp, residual)
+        registered = direct_push or (
+            self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
+        )
+        if not direct_push and registered:
             safe_inp = self._ipc_graph_input(inp)
             registered = safe_inp is not None
             if safe_inp is not None:
@@ -1345,9 +1363,7 @@ class CustomAllreduce:
             if close_peer is not None:
                 for i, ptr in enumerate(pointers):
                     if i != rank and ptr:
-                        try:
+                        with suppress(Exception):
                             close_peer(ptr)
-                        except Exception:
-                            pass
             if 0 <= rank < len(pointers) and pointers[rank]:
                 ops.free_shared_buffer(pointers[rank])

@@ -2266,8 +2266,8 @@ __global__ __launch_bounds__(640, 1) void sm70_mtp_row_recv_gemma_rms_norm(
       total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
     }
     if (tid == 0) {
-      inverse = rsqrtf(__fadd_rn(
-          __fmul_rn(total, 1.0f / static_cast<float>(Width)), epsilon));
+      inverse = rsqrtf(
+          __fadd_rn(__fdiv_rn(total, static_cast<float>(Width)), epsilon));
     }
   }
   __syncthreads();
@@ -2298,6 +2298,7 @@ __global__ __launch_bounds__(640, 1) void sm70_mtp_row_recv_gemma_rms_norm(
           empty_v4);
     }
   }
+  __syncthreads();
   if (tid == 0) {
     meta->generation[row] = generation;
   }
@@ -2399,8 +2400,8 @@ __global__ __launch_bounds__(640, 1) void sm70_tp2_row_recv_gemma_rms_norm(
       total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
     }
     if (tid == 0) {
-      inverse = rsqrtf(__fadd_rn(
-          __fmul_rn(total, 1.0f / static_cast<float>(Width)), epsilon));
+      inverse = rsqrtf(
+          __fadd_rn(__fdiv_rn(total, static_cast<float>(Width)), epsilon));
     }
   }
   __syncthreads();
@@ -2419,6 +2420,7 @@ __global__ __launch_bounds__(640, 1) void sm70_tp2_row_recv_gemma_rms_norm(
   }
   __stcg(reinterpret_cast<uint4*>(data + epoch * sizeof(P)) + pack,
          *reinterpret_cast<const uint4*>(&empty));
+  __syncthreads();
   if (tid == 0) meta->generation[row] = generation;
 }
 
@@ -2486,8 +2488,8 @@ __global__ __launch_bounds__(640, 1) void sm70_local_row_gemma_rms_norm(
       total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
     }
     if (tid == 0) {
-      inverse = rsqrtf(__fadd_rn(
-          __fmul_rn(total, 1.0f / static_cast<float>(Width)), epsilon));
+      inverse = rsqrtf(
+          __fadd_rn(__fdiv_rn(total, static_cast<float>(Width)), epsilon));
     }
   }
   __syncthreads();
@@ -3546,6 +3548,20 @@ class CustomAllreduce {
            fully_connected_ && sm70_tp4_push_buffers_registered_;
   }
 
+  bool sm70_direct_push_allowed() const {
+    const char* algo =
+        policy_.raw(CollectivePolicyField::custom_allreduce_algo);
+    if (world_size_ == 2) {
+      return algo == nullptr;
+    }
+    if (world_size_ == 4) {
+      if (algo == nullptr) return true;
+      return std::strcmp(algo, "1stage") == 0 ||
+             std::strcmp(algo, "oneshot") == 0;
+    }
+    return false;
+  }
+
   template <int ngpus, typename ResidualT, typename WeightT,
             bool EightWarpOrder = false>
   void sm70_allreduce_gemma_rms_norm(
@@ -3660,6 +3676,10 @@ class CustomAllreduce {
               static_cast<const char*>(sm70_tp4_push_buffers_.ptrs[peer]) +
               kSm70MtpNormOffset;
         }
+        TORCH_CHECK(
+            !(producer_pushed && rotated_order),
+            "TP4 DirectPush cannot fall back to rotated_order push allreduce "
+            "on the same mailbox");
         if (producer_pushed && !rotated_order) {
           switch (rank_) {
             case 0:

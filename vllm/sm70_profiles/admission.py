@@ -258,7 +258,8 @@ def run_sm70_preflight_admission(
                 severity="reject",
                 code="insufficient_gpus",
                 message=(
-                    f"Requested {requested_gpus} GPUs (TP={tp}, PP={pp}, DP_local={dp_local}), "
+                    f"Requested {requested_gpus} GPUs "
+                    f"(TP={tp}, PP={pp}, DP_local={dp_local}), "
                     f"but only {hw.gpu_count} visible SM70 GPU(s) were detected."
                 ),
                 suggestion=(
@@ -292,7 +293,7 @@ def run_sm70_preflight_admission(
         and cpu_ple_bytes == 0
         and gpu_weight_bytes > 40 * _GIB
     ):
-        # Conservative GPU fraction for Qwen4Exp NVFP4 (~45 GB GPU weights out of ~68 GB)
+        # Conservative GPU fraction for Qwen4Exp NVFP4 (~45 GB of ~68 GB)
         cpu_ple_bytes = int(gpu_weight_bytes * 0.35)
         gpu_weight_bytes = gpu_weight_bytes - cpu_ple_bytes
 
@@ -339,6 +340,10 @@ def run_sm70_preflight_admission(
         runtime_floor_gib += qsa_gpu_bytes / _GIB
     elif isinstance(spec_cfg, dict) and spec_cfg.get("method") in ("dflash", "dflash2"):
         runtime_floor_gib += 0.5
+    elif isinstance(spec_cfg, dict) and spec_cfg.get("method") == "mtp":
+        # Account for SM70 MTP bounded target head (~1.20 GiB / TP) and hot/full
+        # NVFP4 draft head (~0.20–0.67 GiB / TP) resident before KV sizing.
+        runtime_floor_gib += 1.45 / max(1, tp)
     est_total_vram_gib = per_rank_weight_gib + per_rank_draft_gib + runtime_floor_gib
 
     report.estimated_weight_vram_per_rank_gib = round(per_rank_weight_gib, 2)
@@ -385,9 +390,9 @@ def run_sm70_preflight_admission(
                         severity="reject",
                         code="foreign_gpu_vram_occupied",
                         message=(
-                            f"Foreign process(es) occupy GPU VRAM ({pids_str}), leaving only "
-                            f"{min_target_free_gib:.1f} GiB free vs estimated "
-                            f"{est_total_vram_gib:.1f} GiB/rank required."
+                            f"Foreign process(es) occupy GPU VRAM ({pids_str}), "
+                            f"leaving only {min_target_free_gib:.1f} GiB free vs "
+                            f"estimated {est_total_vram_gib:.1f} GiB/rank required."
                         ),
                         suggestion=(
                             f"Stop stale GPU processes (`kill {kill_pids}`) or select "
@@ -397,8 +402,8 @@ def run_sm70_preflight_admission(
                 )
             else:
                 suggestion = (
-                    f"Use --tensor-parallel-size {recommended_tp} (or higher quantization / "
-                    "more GPUs)."
+                    f"Use --tensor-parallel-size {recommended_tp} "
+                    "(or higher quantization / more GPUs)."
                     if recommended_tp > tp
                     else (
                         "Model weights exceed available GPU VRAM on this host; use a "
@@ -412,8 +417,9 @@ def run_sm70_preflight_admission(
                         message=(
                             f"Estimated VRAM per rank is {est_total_vram_gib:.1f} GiB "
                             f"(weights {per_rank_weight_gib:.1f} + draft "
-                            f"{per_rank_draft_gib:.1f} + runtime {runtime_floor_gib:.1f}), "
-                            f"exceeding free VRAM {min_target_free_gib:.1f} GiB on V100."
+                            f"{per_rank_draft_gib:.1f} + runtime "
+                            f"{runtime_floor_gib:.1f}), exceeding free VRAM "
+                            f"{min_target_free_gib:.1f} GiB on V100."
                         ),
                         suggestion=suggestion,
                     )
@@ -430,7 +436,10 @@ def run_sm70_preflight_admission(
                         f"Other GPU process(es) are active ({pids_str}); "
                         f"free VRAM is {min_target_free_gib:.1f} GiB."
                     ),
-                    suggestion="Ensure --gpu-memory-utilization leaves headroom or stop unused jobs.",
+                    suggestion=(
+                        "Ensure --gpu-memory-utilization leaves headroom "
+                        "or stop unused jobs."
+                    ),
                 )
             )
         elif est_total_vram_gib > min_target_free_gib * 0.88:
@@ -439,10 +448,15 @@ def run_sm70_preflight_admission(
                     severity="warn",
                     code="tight_vram_headroom",
                     message=(
-                        f"Tight VRAM headroom: estimated {est_total_vram_gib:.1f} GiB/rank "
-                        f"vs {min_target_free_gib:.1f} GiB free (limited KV cache capacity)."
+                        f"Tight VRAM headroom: estimated "
+                        f"{est_total_vram_gib:.1f} GiB/rank vs "
+                        f"{min_target_free_gib:.1f} GiB free "
+                        "(limited KV cache capacity)."
                     ),
-                    suggestion="Consider lowering --max-model-len or using --kv-cache-dtype int8_per_token_head.",
+                    suggestion=(
+                        "Consider lowering --max-model-len or using "
+                        "--kv-cache-dtype int8_per_token_head."
+                    ),
                 )
             )
 
@@ -462,11 +476,13 @@ def run_sm70_preflight_admission(
                     severity="reject",
                     code="insufficient_host_ram",
                     message=(
-                        f"Estimated host physical RAM demand is {est_host_ram_gib:.1f} GiB "
-                        f"(workers={worker_rss_gib:.1f}, QSA_host_KV={qsa_host_kv_gib:.1f}, "
-                        f"PLE_cache={ple_row_cache_gib:.1f}), exceeding physical available "
-                        f"RAM {hw.host_memory.available_gib:.1f} GiB "
-                        f"(swap {report.swap_excluded_gib:.1f} GiB is strictly excluded)."
+                        f"Estimated host physical RAM demand is "
+                        f"{est_host_ram_gib:.1f} GiB "
+                        f"(workers={worker_rss_gib:.1f}, "
+                        f"QSA_host_KV={qsa_host_kv_gib:.1f}, "
+                        f"PLE_cache={ple_row_cache_gib:.1f}), exceeding physical "
+                        f"available RAM {hw.host_memory.available_gib:.1f} GiB "
+                        f"(swap {report.swap_excluded_gib:.1f} GiB is excluded)."
                     ),
                     suggestion=(
                         "Reduce --max-model-len, --max-num-seqs, or "
@@ -480,11 +496,15 @@ def run_sm70_preflight_admission(
                     severity="warn",
                     code="tight_host_ram",
                     message=(
-                        f"Estimated host RAM {est_host_ram_gib:.1f} GiB exceeds usable "
-                        f"budget {hw.host_memory.usable_gib:.1f} GiB (after OS headroom "
+                        f"Estimated host RAM {est_host_ram_gib:.1f} GiB exceeds "
+                        f"usable budget {hw.host_memory.usable_gib:.1f} GiB "
+                        f"(after OS headroom "
                         f"{hw.host_memory.os_headroom_bytes / _GIB:.1f} GiB)."
                     ),
-                    suggestion="Monitor RSS or reduce qsa_host_kv_history_blocks if memory pressure rises.",
+                    suggestion=(
+                        "Monitor RSS or reduce qsa_host_kv_history_blocks "
+                        "if memory pressure rises."
+                    ),
                 )
             )
 
@@ -498,11 +518,14 @@ def run_sm70_preflight_admission(
                     severity="info",
                     code="partial_native_sm70_ops",
                     message=(
-                        f"{len(missing)} optional SM70 native op(s) not present in loaded "
-                        f"_C extension ({', '.join(missing[:4])}"
+                        f"{len(missing)} optional SM70 native op(s) not present in "
+                        f"loaded _C extension ({', '.join(missing[:4])}"
                         f"{'...' if len(missing) > 4 else ''})."
                     ),
-                    suggestion="Upgrade to the latest 1Cat-vLLM SM70 wheel for all native fast paths.",
+                    suggestion=(
+                        "Upgrade to the latest 1Cat-vLLM SM70 wheel "
+                        "for all native fast paths."
+                    ),
                 )
             )
 
