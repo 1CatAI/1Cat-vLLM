@@ -1462,6 +1462,17 @@ void register_sm70_tp2_push_allreduce_buffer(
     ipc_ptrs[peer] = reinterpret_cast<void*>(fake_ipc_ptrs[peer]);
   }
   fa->register_sm70_tp2_push_buffer(ipc_ptrs);
+  auto& mb = vllm::sm70::tp4_published_mailbox();
+  for (int peer = 0; peer < 2; ++peer) {
+    mb.ptrs[peer] =
+        static_cast<char*>(ipc_ptrs[peer]) + vllm::kSm70Tp2NormOffset;
+  }
+  mb.ptrs[2] = nullptr;
+  mb.ptrs[3] = nullptr;
+  mb.world_size = 2;
+  mb.rank = fa->rank_;
+  mb.ready = true;
+  mb.pushed_active = false;
 }
 
 void register_sm70_tp4_push_allreduce_buffer(
@@ -1480,6 +1491,7 @@ void register_sm70_tp4_push_allreduce_buffer(
     mb.ptrs[peer] =
         static_cast<char*>(ipc_ptrs[peer]) + vllm::kSm70MtpNormOffset;
   }
+  mb.world_size = 4;
   mb.rank = fa->rank_;
   mb.ready = true;
   mb.pushed_active = false;
@@ -1564,4 +1576,60 @@ fptr_t open_mem_handle(torch::Tensor& mem_handle) {
 
 void free_shared_buffer(fptr_t buffer) {
   AT_CUDA_CHECK(cudaFree(reinterpret_cast<void*>(buffer)));
+}
+
+void sm70_local_gemma_fused_add_rms_norm_out(torch::Tensor normalized_out,
+                                             torch::Tensor residual_out,
+                                             torch::Tensor input,
+                                             torch::Tensor residual,
+                                             torch::Tensor weight,
+                                             double epsilon) {
+  TORCH_CHECK(input.is_cuda() && residual.is_cuda() && weight.is_cuda() &&
+              normalized_out.is_cuda() && residual_out.is_cuda());
+  TORCH_CHECK(input.is_contiguous() && residual.is_contiguous() &&
+              weight.is_contiguous() && normalized_out.is_contiguous() &&
+              residual_out.is_contiguous());
+  TORCH_CHECK(input.dim() == 2 && input.size(1) == 5120 &&
+              input.scalar_type() == at::ScalarType::Half &&
+              residual.scalar_type() == at::ScalarType::Float &&
+              normalized_out.scalar_type() == at::ScalarType::Half &&
+              residual_out.scalar_type() == at::ScalarType::Float &&
+              (weight.scalar_type() == at::ScalarType::Float ||
+               weight.scalar_type() == at::ScalarType::Half));
+  const int num_tokens = static_cast<int>(input.size(0));
+  TORCH_CHECK(num_tokens > 0 && num_tokens <= 64);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  torch::Tensor k16_twin;
+  half* k16_out = nullptr;
+  if (num_tokens > 8) {
+    k16_out = vllm::sm70::k16_twin_for(normalized_out, k16_twin);
+  }
+  const auto* in_ptr = reinterpret_cast<const half*>(input.data_ptr());
+  const auto* res_ptr = reinterpret_cast<const float*>(residual.data_ptr());
+  auto* norm_ptr = reinterpret_cast<half*>(normalized_out.data_ptr());
+  auto* res_out_ptr = reinterpret_cast<float*>(residual_out.data_ptr());
+  const float eps_f = static_cast<float>(epsilon);
+  const bool w_f32 = (weight.scalar_type() == at::ScalarType::Float);
+  if (w_f32) {
+    vllm::sm70_local_row_gemma_rms_norm<float><<<num_tokens, 640, 0, stream>>>(
+        in_ptr, res_ptr, weight.data_ptr<float>(), norm_ptr, k16_out,
+        res_out_ptr, eps_f);
+  } else {
+    vllm::sm70_local_row_gemma_rms_norm<half><<<num_tokens, 640, 0, stream>>>(
+        in_ptr, res_ptr, reinterpret_cast<const half*>(weight.data_ptr()),
+        norm_ptr, k16_out, res_out_ptr, eps_f);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (k16_out != nullptr) vllm::sm70::k16_publish(normalized_out, k16_twin);
+}
+
+TORCH_LIBRARY_FRAGMENT(_C, ops) {
+  ops.def(
+      "sm70_local_gemma_fused_add_rms_norm_out(Tensor(a!) normalized_out, "
+      "Tensor(b!) residual_out, Tensor input, Tensor residual, Tensor weight, "
+      "float epsilon) -> ()");
+  ops.impl("sm70_local_gemma_fused_add_rms_norm_out", torch::kCUDA,
+           &sm70_local_gemma_fused_add_rms_norm_out);
 }

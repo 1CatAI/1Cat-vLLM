@@ -59,6 +59,12 @@ inline void k16_publish(const torch::Tensor& raw, const torch::Tensor& twin) {
   slot.packed = twin;
 }
 
+inline bool k16_handoff_matches(const torch::Tensor& input) {
+  auto& slot = k16_handoff();
+  return slot.raw.defined() && slot.raw.data_ptr() == input.data_ptr() &&
+         slot.raw.sizes() == input.sizes();
+}
+
 // The K16 activations of `input`, from the handoff slot or from a pack launch.
 // `holder` keeps the selected buffer alive for the caller; consuming a handoff
 // clears the slot immediately so reused addresses never see stale activations.

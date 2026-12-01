@@ -417,8 +417,8 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
   }
   if constexpr (FusedNorm) {
     if (Tc > 0) {
-      __syncthreads();
       __threadfence();
+      __syncthreads();
       __shared__ bool is_last;
       if (threadIdx.x == 0) {
         const unsigned prev =

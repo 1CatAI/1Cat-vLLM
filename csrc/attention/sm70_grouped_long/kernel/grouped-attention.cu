@@ -5336,8 +5336,13 @@ __global__ __launch_bounds__(256, ROW_TILES == 1 ? 3 : 2) void grouped_e4m3_2cta
     int page = 0;
     int in_page = 0;
     if (valid_kv) {
-      page = __ldg(&page_ids[kv_idx / page_size]);
-      in_page = kv_idx % page_size;
+      if (page_size == 2048) {
+        page = __ldg(&page_ids[kv_idx >> 11]);
+        in_page = kv_idx & 2047;
+      } else {
+        page = __ldg(&page_ids[kv_idx / page_size]);
+        in_page = kv_idx % page_size;
+      }
       k_off = page * kb + in_page * kt;
       v_off = page * vb + in_page * vt;
     }
@@ -5381,8 +5386,13 @@ __global__ __launch_bounds__(256, ROW_TILES == 1 ? 3 : 2) void grouped_e4m3_2cta
       next_valid_kv = nkv_idx < split_end;
       int64_t next_k_off = 0;
       if (next_valid_kv) {
-        npage = __ldg(&page_ids[nkv_idx / page_size]);
-        next_in_page = nkv_idx % page_size;
+        if (page_size == 2048) {
+          npage = __ldg(&page_ids[nkv_idx >> 11]);
+          next_in_page = nkv_idx & 2047;
+        } else {
+          npage = __ldg(&page_ids[nkv_idx / page_size]);
+          next_in_page = nkv_idx % page_size;
+        }
         next_k_off = npage * kb + next_in_page * kt;
         next_v_off = npage * vb + next_in_page * vt;
       }

@@ -73,8 +73,9 @@ _SM70_NVFP4_QPN2_CONFIGS = {
     (5120, 3584, False): (16, 2),
     # Qwen3.8 GDN qkvzba is logically N=4120 on TP4 and N=8240 on TP2. QPN2
     # consumes the zero-padded physical N=4128 / N=8256 layout and crops rows.
+    # On TP2 (258 tiles), SplitK=8 (4 CTAs/SM -> 320 slots) fits in one wave.
     (5120, 4128, False): (16, 2),
-    (5120, 8256, False): (16, 2),
+    (5120, 8256, False): (8, 2),
     (5120, 8704, False): (8, 2),
     (5120, 8704, True): (8, 2),
     (4352, 5120, False): (16, 2),
@@ -249,16 +250,23 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
             layer.sm70_nvfp4_qpn2 = True
             prefix = getattr(layer, "prefix", "") or ""
             state = getattr(layer, sm70_tm.STATE_ATTR, None)
+            tp_size = getattr(layer, "tp_size", 1)
             if (
                 state is not None
                 and not self.config.gated_silu
                 and n == 5120
-                and k in (4352, 1536)
-                and getattr(layer, "tp_size", 1) == 4
+                and (
+                    (tp_size == 4 and k in (4352, 1536))
+                    or (tp_size == 2 and k in (8704, 3072))
+                )
                 and getattr(layer, "bias", None) is None
                 and ".layers." in prefix
                 and (
-                    (prefix.endswith(".mlp.down_proj") and ".layers.63." not in prefix)
+                    (
+                        prefix.endswith(".mlp.down_proj")
+                        and ".mtp." not in prefix
+                        and ".layers.63." not in prefix
+                    )
                     or (prefix.endswith(".self_attn.o_proj") and ".mtp." not in prefix)
                     or (
                         prefix.endswith(".linear_attn.out_proj")

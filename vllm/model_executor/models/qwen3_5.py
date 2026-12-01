@@ -571,11 +571,17 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 )
 
             mixed_qkvzba = None
+            _spec_batch = int(_lm.num_spec_decodes) if _lm is not None else 0
+            _conv_batch_ok = (_spec_batch == 1 and 1 <= num_tokens <= 8) or (
+                1 <= _spec_batch <= 8
+                and 33 <= num_tokens <= 40
+                and num_tokens % _spec_batch == 0
+                and 1 <= (num_tokens // _spec_batch) <= 8
+            )
             if (
                 _fused_norm_ok
                 and _lm is not None
-                and _lm.num_spec_decodes == 1
-                and 1 <= num_tokens <= 8
+                and _conv_batch_ok
                 and hidden_states.ndim == 2
                 and hidden_states.dtype == torch.float16
                 and hidden_states.size(1) == 5120
@@ -591,12 +597,12 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 and _lm.ddtree_parent_ids is None
                 and _lm.spec_query_start_loc is not None
                 and _lm.spec_query_start_loc.dtype == torch.int32
-                and _lm.spec_query_start_loc.numel() >= 2
+                and _lm.spec_query_start_loc.numel() >= _spec_batch + 1
                 and _lm.spec_query_start_loc.is_contiguous()
                 and _lm.spec_state_indices_tensor is not None
                 and _lm.spec_state_indices_tensor.dtype == torch.int32
                 and _lm.spec_state_indices_tensor.ndim == 2
-                and _lm.spec_state_indices_tensor.shape[0] >= 1
+                and _lm.spec_state_indices_tensor.shape[0] >= _spec_batch
                 and hasattr(torch.ops._C, "nvfp4_qpn2_gdn_in_conv1d_sm70_out")
             ):
                 _slot_sel = _lm.spec_state_slot_selectors
@@ -606,7 +612,7 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 if (
                     _slot_sel is not None
                     and _slot_sel.dtype == torch.int32
-                    and _slot_sel.numel() >= 1
+                    and _slot_sel.numel() >= _spec_batch
                     and _slot_sel.is_contiguous()
                     and _kv_cache is not None
                     and _kv_cache[0].numel() > 0
@@ -635,12 +641,13 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                             _logical_n,
                         )
                     )
+                    _max_tok = num_tokens // _spec_batch
                     if (
                         _state is not None
                         and _conv_state.dtype == torch.float16
                         and _conv_state.ndim == 3
                         and _conv_state.shape[1] == qkv_size
-                        and _conv_state.shape[2] >= num_tokens + 2
+                        and _conv_state.shape[2] >= _max_tok + 2
                         and _padded_n % 32 == 0
                         and qkv_size <= _padded_n
                         and 0.0
@@ -666,9 +673,9 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                             float(_state.global_scale),
                             self.conv1d.weight.view(qkv_size, 4),
                             _conv_state,
-                            _lm.spec_state_indices_tensor[:1, 0],
-                            _slot_sel[:1],
-                            _lm.spec_query_start_loc[:2],
+                            _lm.spec_state_indices_tensor[:_spec_batch, 0],
+                            _slot_sel[:_spec_batch],
+                            _lm.spec_query_start_loc[: _spec_batch + 1],
                             qkv_size,
                         )
                         mixed_qkvzba = _out_2d[:, :_logical_n]

@@ -391,7 +391,7 @@ __global__ __launch_bounds__(
 template <int SplitK, int NAcc, int RowTiles = 1, bool TurboMindLayout = false,
           bool CacheCodes = false, bool BundledScales = false, int KUnroll = 4,
           bool RebiasedScale = false, int TileColumns = 32,
-          bool DirectPush = false, int PushRank = 0>
+          bool DirectPush = false, int PushWorld = 4, int PushRank = 0>
 __device__ __forceinline__ void nvfp4_qpn2_accumulate_sm70(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output, int n, int k,
@@ -406,8 +406,9 @@ __device__ __forceinline__ void nvfp4_qpn2_accumulate_sm70(
     if (threadIdx.x < m) {
       const auto* meta =
           reinterpret_cast<const volatile uint32_t*>(mb.ptrs[PushRank]);
-      s_epoch[threadIdx.x] =
-          ((meta[threadIdx.x] + 1) & 1u) * 4 * vllm::sm70::kSm70PublishedStride;
+      s_epoch[threadIdx.x] = ((meta[threadIdx.x] + 1) & 1u) *
+                             (PushWorld == 4 ? 4 : 1) *
+                             vllm::sm70::kSm70PublishedStride;
     }
   }
 
@@ -531,17 +532,25 @@ __device__ __forceinline__ void nvfp4_qpn2_accumulate_sm70(
           const int pack = output_row * vllm::sm70::kSm70PublishedPacksPerRow +
                            output_tile * 4 + (lane_col >> 3);
           const uint4 pack_v4 = make_uint4(w0, w1, w2, w3);
+          if constexpr (PushWorld == 4) {
 #pragma unroll
-          for (int peer = 0; peer < 4; ++peer) {
-            if (peer != PushRank) {
-              char* dst = static_cast<char*>(mb.ptrs[peer]) +
-                          vllm::sm70::kSm70PublishedMetaBytes;
-              vllm::sm70::sm70_mb_store_v4(
-                  pack_v4,
-                  dst + (epoch + PushRank * vllm::sm70::kSm70PublishedStride +
-                         pack) *
-                            16);
+            for (int peer = 0; peer < 4; ++peer) {
+              if (peer != PushRank) {
+                char* dst = static_cast<char*>(mb.ptrs[peer]) +
+                            vllm::sm70::kSm70PublishedMetaBytes;
+                vllm::sm70::sm70_mb_store_v4(
+                    pack_v4,
+                    dst + (epoch + PushRank * vllm::sm70::kSm70PublishedStride +
+                           pack) *
+                              16);
+              }
             }
+          } else {
+            static_assert(PushWorld == 2);
+            constexpr int Peer = 1 - PushRank;
+            char* dst = static_cast<char*>(mb.ptrs[Peer]) +
+                        vllm::sm70::kSm70PublishedMetaBytes;
+            vllm::sm70::sm70_mb_store_v4(pack_v4, dst + (epoch + pack) * 16);
           }
         }
       }
@@ -565,7 +574,7 @@ __device__ __forceinline__ void nvfp4_qpn2_accumulate_sm70(
   }
 }
 
-template <int K, int SplitK, int PushRank>
+template <int K, int SplitK, int PushWorld, int PushRank>
 __global__
 __launch_bounds__(32 * SplitK, SplitK == 8 ? 4 : 2) void nvfp4_qpn2_projection_direct_push_sm70_kernel(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
@@ -573,40 +582,41 @@ __launch_bounds__(32 * SplitK, SplitK == 8 ? 4 : 2) void nvfp4_qpn2_projection_d
     int m, float global_scale, vllm::sm70::Sm70Tp4MailboxPtrs mb) {
   constexpr int KUnroll = K == 1536 ? 6 : 4;
   nvfp4_qpn2_accumulate_sm70<SplitK, 2, 1, false, false, false, KUnroll, true,
-                             32, true, PushRank>(codes, scales, input, output,
-                                                 n, K, m, global_scale, mb);
+                             32, true, PushWorld, PushRank>(
+      codes, scales, input, output, n, K, m, global_scale, mb);
 }
 
-// Fused GDN in_proj_qkvzba (NVFP4 QPN2, K=5120, SplitK=16, M<=8, batch=1) +
-// 4-tap causal conv1d + SiLU on the QKV prefix tiles (output_tile < qkv_tiles).
-// Exact bit-for-bit match with separate nvfp4_qpn2_gemm +
-// _conv_gate_zero_kernel.
-__device__ __noinline__ void gdn_in_conv1d_epilogue_w4(
+// Fused GDN in_proj_qkvzba + 4-tap causal conv1d + SiLU on QKV prefix tiles.
+// Exact bit-for-bit match with separate nvfp4_qpn2_gemm + conv1d.
+__device__ __forceinline__ void gdn_in_conv1d_epilogue_seq_w4(
     const half (*s_qkv)[32], half* __restrict__ output,
     const half* __restrict__ conv_weight, half* __restrict__ conv_state,
     const int* __restrict__ state_indices, const int* __restrict__ accepted,
-    const int* __restrict__ cu, int output_tile, int n, int m,
-    int num_cache_lines, int w_row_stride, int w_col_stride,
-    long long st_seq_stride, long long st_dim_stride, long long st_tok_stride) {
-  const int lane = threadIdx.x;
+    const int* __restrict__ cu, int seq, int max_tokens, int output_tile, int n,
+    int m, int num_cache_lines, long long idx_stride, int w_row_stride,
+    int w_col_stride, long long st_seq_stride, long long st_dim_stride,
+    long long st_tok_stride) {
+  const int lane = threadIdx.x & 31;
   const int ch = output_tile * 32 + lane;
-  const int slot = state_indices[0];
+  const int slot = state_indices[static_cast<long long>(seq) * idx_stride];
+  const int row0 = seq * max_tokens;
+  const int row_end = min(row0 + max_tokens, m);
   if (slot < 0 || slot >= num_cache_lines) {
-    for (int t = 0; t < m; ++t) {
-      output[static_cast<size_t>(t) * n + ch] = s_qkv[t][lane];
+    for (int r = row0; r < row_end; ++r) {
+      output[static_cast<size_t>(r) * n + ch] = s_qkv[r][lane];
     }
     return;
   }
-  const int bos = cu[0];
-  const int eos = cu[1];
+  const int bos = cu[seq];
+  const int eos = cu[seq + 1];
   const int seqlen = eos - bos;
   if (seqlen <= 0 || seqlen > 8) {
-    for (int t = 0; t < m; ++t) {
-      output[static_cast<size_t>(t) * n + ch] = s_qkv[t][lane];
+    for (int r = row0; r < row_end; ++r) {
+      output[static_cast<size_t>(r) * n + ch] = s_qkv[r][lane];
     }
     return;
   }
-  const int acc_off = accepted[0] - 1;
+  const int acc_off = accepted[seq] - 1;
   half* st_base = conv_state + static_cast<long long>(slot) * st_seq_stride +
                   static_cast<long long>(ch) * st_dim_stride;
   half col0 = st_base[(acc_off + 0) * st_tok_stride];
@@ -635,16 +645,18 @@ __device__ __noinline__ void gdn_in_conv1d_epilogue_w4(
   }
 }
 
-__global__ __launch_bounds__(512, 2) void nvfp4_qpn2_gdn_in_conv1d_sm70_kernel(
+template <int SplitK>
+__global__
+__launch_bounds__(32 * SplitK, SplitK == 8 ? 4 : 2) void nvfp4_qpn2_gdn_in_conv1d_sm70_kernel(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output,
     const half* __restrict__ conv_weight, half* __restrict__ conv_state,
     const int* __restrict__ state_indices, const int* __restrict__ accepted,
     const int* __restrict__ cu, int n, int m, float global_scale, int qkv_tiles,
-    int num_cache_lines, int w_row_stride, int w_col_stride,
-    long long st_seq_stride, long long st_dim_stride, long long st_tok_stride) {
+    int num_cache_lines, long long idx_stride, int w_row_stride,
+    int w_col_stride, long long st_seq_stride, long long st_dim_stride,
+    long long st_tok_stride) {
   constexpr int K = 5120;
-  constexpr int SplitK = 16;
   constexpr int GroupsK16 = K >> 4;
   constexpr int GroupsPerWarp = GroupsK16 / SplitK;
   __shared__ float partials[SplitK][256];
@@ -711,10 +723,10 @@ __global__ __launch_bounds__(512, 2) void nvfp4_qpn2_gdn_in_conv1d_sm70_kernel(
     }
     __syncthreads();
     if (threadIdx.x < 32) {
-      gdn_in_conv1d_epilogue_w4(s_qkv, output, conv_weight, conv_state,
-                                state_indices, accepted, cu, output_tile, n, m,
-                                num_cache_lines, w_row_stride, w_col_stride,
-                                st_seq_stride, st_dim_stride, st_tok_stride);
+      gdn_in_conv1d_epilogue_seq_w4(
+          s_qkv, output, conv_weight, conv_state, state_indices, accepted, cu,
+          0, m, output_tile, n, m, num_cache_lines, idx_stride, w_row_stride,
+          w_col_stride, st_seq_stride, st_dim_stride, st_tok_stride);
     }
   } else if (threadIdx.x < 256) {
     const int element = threadIdx.x;
@@ -729,6 +741,106 @@ __global__ __launch_bounds__(512, 2) void nvfp4_qpn2_gdn_in_conv1d_sm70_kernel(
       output[static_cast<size_t>(output_row) * n + output_tile * 32 +
              output_col] = __float2half(value);
     }
+  }
+}
+
+// Batch (C8, M=33..40, batch<=8) fused GDN in_proj_qkvzba +
+// 4-tap causal conv1d + SiLU (1 warp per sequence in parallel).
+__global__
+__launch_bounds__(256, 2) void nvfp4_qpn2_coop_batch_gdn_in_conv1d_sm70_kernel(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const half* __restrict__ input, half* __restrict__ output,
+    const half* __restrict__ conv_weight, half* __restrict__ conv_state,
+    const int* __restrict__ state_indices, const int* __restrict__ accepted,
+    const int* __restrict__ cu, int n, int m, int batch, int max_tokens,
+    float global_scale, int qkv_tiles, int num_cache_lines,
+    long long idx_stride, int w_row_stride, int w_col_stride,
+    long long st_seq_stride, long long st_dim_stride, long long st_tok_stride) {
+  constexpr int K = 5120;
+  constexpr int Split = 8;
+  constexpr int RowTiles = 5;
+  constexpr int Groups = K >> 4;
+  constexpr int PerWarp = Groups / Split;
+  __shared__ float partial[Split][256];
+  __shared__ half s_qkv[40][32];
+
+  const int lane = threadIdx.x & 31;
+  const int qp = (lane >> 2) & 3;
+  const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int warp = threadIdx.x >> 5;
+  const int output_tile = blockIdx.x;
+  const int begin = warp * PerWarp;
+  const int end = begin + PerWarp;
+
+  const Nvfp4PairReader<false, false, true> reader(codes, scales, output_tile,
+                                                   Groups, lane, global_scale);
+
+  float accum[RowTiles][8] = {};
+  uint2 next_codes = reader.codes.load(begin);
+  uint8_t next_scale = __ldg(reader.scales + static_cast<size_t>(begin) * 32);
+#pragma unroll 1
+  for (int group = begin; group < end; ++group) {
+    const uint2 cur_codes = next_codes;
+    const uint8_t cur_scale = next_scale;
+    if (group + 1 < end) {
+      next_codes = reader.codes.load(group + 1);
+      next_scale = __ldg(reader.scales + static_cast<size_t>(group + 1) * 32);
+    }
+    const half2 scale = nvfp4_effective_scale(cur_scale, global_scale);
+    half2 weights[8];
+    dequant_e2m1x8<true>(cur_codes.x, scale, weights);
+    dequant_e2m1x8<true>(cur_codes.y, scale, weights + 4);
+    const unsigned* b = reinterpret_cast<const unsigned*>(weights);
+    const half* a_group = input + static_cast<size_t>(group) * m * 16;
+#pragma unroll
+    for (int tr = 0; tr < RowTiles; ++tr) {
+      const int row = tr * 8 + local_row;
+      const int safe_row = row < m ? row : 0;
+      const half* a = a_group + safe_row * 16;
+      const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(a));
+      const uint4 a23 = __ldg(reinterpret_cast<const uint4*>(a + 8));
+      const unsigned* a0 = reinterpret_cast<const unsigned*>(&a01);
+      const unsigned* a1 = reinterpret_cast<const unsigned*>(&a23);
+      VLLM_SM70_QPN2_MMA(accum[tr], a0[0], a0[1], b[0], b[1]);
+      VLLM_SM70_QPN2_MMA(accum[tr], a0[2], a0[3], b[2], b[3]);
+      VLLM_SM70_QPN2_MMA(accum[tr], a1[0], a1[1], b[4], b[5]);
+      VLLM_SM70_QPN2_MMA(accum[tr], a1[2], a1[3], b[6], b[7]);
+    }
+  }
+
+  const bool is_qkv = (output_tile < qkv_tiles);
+#pragma unroll
+  for (int tr = 0; tr < RowTiles; ++tr) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int c = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+      partial[warp][r * 32 + qp * 8 + c] = accum[tr][i];
+    }
+    __syncthreads();
+    const int e = threadIdx.x;
+    const int row = tr * 8 + (e >> 5);
+    if (row < m) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < Split; ++w) sum += partial[w][e];
+      const half out_h = __float2half(sum);
+      if (is_qkv) {
+        s_qkv[row][e & 31] = out_h;
+      } else {
+        output[static_cast<size_t>(row) * n + output_tile * 32 + (e & 31)] =
+            out_h;
+      }
+    }
+    if (tr + 1 < RowTiles || is_qkv) __syncthreads();
+  }
+
+  if (is_qkv && warp < batch) {
+    gdn_in_conv1d_epilogue_seq_w4(s_qkv, output, conv_weight, conv_state,
+                                  state_indices, accepted, cu, warp, max_tokens,
+                                  output_tile, n, m, num_cache_lines,
+                                  idx_stride, w_row_stride, w_col_stride,
+                                  st_seq_stride, st_dim_stride, st_tok_stride);
   }
 }
 
@@ -1038,16 +1150,28 @@ __global__ __launch_bounds__(
 // Single-phase zero-spill cooperative batch GEMM for M=9..64 (16- or 32-col).
 template <int Split, int NAcc, int RowTiles, bool TurboMindLayout,
           bool BundledScales, int TileColumns, int MinBlocks,
-          bool RebiasedScale>
+          bool RebiasedScale, bool DirectPush = false, int PushWorld = 4,
+          int PushRank = 0>
 __global__
 __launch_bounds__(Split* TileColumns, MinBlocks) void nvfp4_qpn2_coop_batch_sm70_kernel(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const half* __restrict__ input, half* __restrict__ output, int n, int k,
-    int m, float global_scale) {
+    int m, float global_scale, vllm::sm70::Sm70Tp4MailboxPtrs mb = {}) {
   static_assert(RowTiles >= 2 && RowTiles <= 5);
   static_assert(TileColumns == 16 || TileColumns == 32);
   constexpr int QuadsPerTile = TileColumns / 8;
   __shared__ float partial[Split][8 * TileColumns];
+  __shared__ int s_epoch[DirectPush ? 64 : 1];
+  if constexpr (DirectPush) {
+    static_assert(TileColumns == 32 && Split == 8);
+    if (threadIdx.x < m) {
+      const auto* meta =
+          reinterpret_cast<const volatile uint32_t*>(mb.ptrs[PushRank]);
+      s_epoch[threadIdx.x] = ((meta[threadIdx.x] + 1) & 1u) *
+                             (PushWorld == 4 ? 4 : 1) *
+                             vllm::sm70::kSm70PublishedStride;
+    }
+  }
 
   const int lane = threadIdx.x & 31;
   const int qp = (lane >> 2) & 3;
@@ -1069,10 +1193,22 @@ __launch_bounds__(Split* TileColumns, MinBlocks) void nvfp4_qpn2_coop_batch_sm70
       codes, scales, tile, groups, mapped_lane, global_scale);
 
   float accum[RowTiles][NAcc][8] = {};
+  uint2 next_codes = reader.codes.load(begin);
+  uint8_t next_scale = __ldg(reader.scales + static_cast<size_t>(begin) *
+                                                 (BundledScales ? 288 : 32));
 #pragma unroll 1
   for (int group = begin; group < end; ++group) {
+    const uint2 cur_codes = next_codes;
+    const uint8_t cur_scale = next_scale;
+    if (group + 1 < end) {
+      next_codes = reader.codes.load(group + 1);
+      next_scale = __ldg(reader.scales + static_cast<size_t>(group + 1) *
+                                             (BundledScales ? 288 : 32));
+    }
+    const half2 scale = nvfp4_effective_scale(cur_scale, global_scale);
     half2 weights[8];
-    reader.load(group, weights);
+    dequant_e2m1x8<RebiasedScale>(cur_codes.x, scale, weights);
+    dequant_e2m1x8<RebiasedScale>(cur_codes.y, scale, weights + 4);
     const unsigned* b = reinterpret_cast<const unsigned*>(weights);
     const half* a_group = input + static_cast<size_t>(group) * m * 16;
 #pragma unroll
@@ -1102,14 +1238,61 @@ __launch_bounds__(Split* TileColumns, MinBlocks) void nvfp4_qpn2_coop_batch_sm70
           accum[tr][0][i];
     }
     __syncthreads();
-    for (int e = threadIdx.x; e < 8 * TileColumns; e += blockDim.x) {
-      const int row = row_base + tr * 8 + e / TileColumns;
+    if constexpr (DirectPush) {
+      const int e = threadIdx.x;
+      const int row = row_base + tr * 8 + (e >> 5);
+      const int lane_col = e & 31;
       if (row < m) {
         float sum = 0.0f;
 #pragma unroll
         for (int w = 0; w < Split; ++w) sum += partial[w][e];
-        output[static_cast<size_t>(row) * n + output_tile * TileColumns +
-               e % TileColumns] = __float2half(sum);
+        const half out_h = __float2half(sum);
+        output[static_cast<size_t>(row) * n + output_tile * 32 + lane_col] =
+            out_h;
+        const uint16_t bits =
+            vllm::sm70::sm70_mb_escape_u16(__half_as_ushort(out_h));
+        const unsigned hi = __shfl_down_sync(0xffffffffu, bits, 1);
+        const unsigned w0 = static_cast<unsigned>(bits) | (hi << 16);
+        const unsigned w1 = __shfl_down_sync(0xffffffffu, w0, 2);
+        const unsigned w2 = __shfl_down_sync(0xffffffffu, w0, 4);
+        const unsigned w3 = __shfl_down_sync(0xffffffffu, w0, 6);
+        if ((lane_col & 7) == 0) {
+          const int epoch = s_epoch[row];
+          const int pack = row * vllm::sm70::kSm70PublishedPacksPerRow +
+                           output_tile * 4 + (lane_col >> 3);
+          const uint4 pack_v4 = make_uint4(w0, w1, w2, w3);
+          if constexpr (PushWorld == 4) {
+#pragma unroll
+            for (int peer = 0; peer < 4; ++peer) {
+              if (peer != PushRank) {
+                char* dst = static_cast<char*>(mb.ptrs[peer]) +
+                            vllm::sm70::kSm70PublishedMetaBytes;
+                vllm::sm70::sm70_mb_store_v4(
+                    pack_v4,
+                    dst + (epoch + PushRank * vllm::sm70::kSm70PublishedStride +
+                           pack) *
+                              16);
+              }
+            }
+          } else {
+            static_assert(PushWorld == 2);
+            constexpr int Peer = 1 - PushRank;
+            char* dst = static_cast<char*>(mb.ptrs[Peer]) +
+                        vllm::sm70::kSm70PublishedMetaBytes;
+            vllm::sm70::sm70_mb_store_v4(pack_v4, dst + (epoch + pack) * 16);
+          }
+        }
+      }
+    } else {
+      for (int e = threadIdx.x; e < 8 * TileColumns; e += blockDim.x) {
+        const int row = row_base + tr * 8 + e / TileColumns;
+        if (row < m) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int w = 0; w < Split; ++w) sum += partial[w][e];
+          output[static_cast<size_t>(row) * n + output_tile * TileColumns +
+                 e % TileColumns] = __float2half(sum);
+        }
       }
     }
     if (tr + 1 < RowTiles) __syncthreads();
@@ -1272,10 +1455,22 @@ __launch_bounds__(256, 2) void nvfp4_qpn2_phased_gated_batch_sm70_kernel(
     const int logical = physical + phase * kPhysicalWarps;
     const int begin = logical * per_warp;
     const int end = begin + per_warp;
-#pragma unroll 2
+    uint2 next_codes = reader.codes.load(begin);
+    uint8_t next_scale = __ldg(reader.scales + static_cast<size_t>(begin) *
+                                                   (BundledScales ? 288 : 32));
+#pragma unroll 1
     for (int group = begin; group < end; ++group) {
+      const uint2 cur_codes = next_codes;
+      const uint8_t cur_scale = next_scale;
+      if (group + 1 < end) {
+        next_codes = reader.codes.load(group + 1);
+        next_scale = __ldg(reader.scales + static_cast<size_t>(group + 1) *
+                                               (BundledScales ? 288 : 32));
+      }
+      const half2 scale = nvfp4_effective_scale(cur_scale, global_scale);
       half2 weights[8];
-      reader.load(group, weights);
+      dequant_e2m1x8<RebiasedScale>(cur_codes.x, scale, weights);
+      dequant_e2m1x8<RebiasedScale>(cur_codes.y, scale, weights + 4);
       const unsigned* b = reinterpret_cast<const unsigned*>(weights);
       const half* a_group = input + static_cast<size_t>(group) * m * 16;
 #pragma unroll
@@ -1338,6 +1533,110 @@ __launch_bounds__(256, 2) void nvfp4_qpn2_phased_gated_batch_sm70_kernel(
       }
     }
     if (phase + 1 < kSplits / kPhysicalWarps) __syncthreads();
+  }
+}
+
+// Quadpair-split 16-column single-phase gated-SiLU batch kernel for RowTiles==5
+// (M=33..40). Within every warp, qp=0,1 compute 16 gate columns and qp=2,3
+// compute the matching 16 up columns on the SAME K-group: 100% uniform L1
+// activation broadcasts, only 40 accum regs (REG:121 STACK:0), 4 KiB SMEM
+// (preserving 112 KiB L1), and 272 CTAs on 80 SMs (4:3 balance vs 2:1).
+template <int RowTiles, bool RebiasedScale, int FixedM = 0, int FixedK = 0>
+__global__
+__launch_bounds__(128, 3) void nvfp4_qpn2_qp_split_gated_batch_sm70_kernel(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const half* __restrict__ input, half* __restrict__ output,
+    half* __restrict__ k16_output, int hidden, int k_arg, int m_arg,
+    float global_scale) {
+  static_assert(RowTiles == 5);
+  constexpr int kSplit = 4;
+  const int k = FixedK > 0 ? FixedK : k_arg;
+  const int m = FixedM > 0 ? FixedM : m_arg;
+  __shared__ float partial[2][kSplit][128];
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int qp = (lane >> 2) & 3;
+  const int proj = qp >> 1;     // 0 = gate (qp 0,1), 1 = up (qp 2,3)
+  const int local_qp = qp & 1;  // 0 or 1
+  const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int row_base = FixedM > 0 ? 0 : (blockIdx.x * RowTiles * 8);
+  const int out_tile = blockIdx.y;  // 0 .. hidden/16 - 1
+  const int tile = (out_tile >> 1) + proj * (hidden >> 5);
+  const int mapped_lane = (lane & 19) | ((local_qp + (out_tile & 1) * 2) << 2);
+  const int groups = k >> 4;
+  const int per_warp = groups / kSplit;
+  const int begin = warp * per_warp;
+  const int end = begin + per_warp;
+
+  const Nvfp4PairReader<false, false, RebiasedScale> reader(
+      codes, scales, tile, groups, mapped_lane, global_scale);
+
+  float accum[RowTiles][8] = {};
+  uint2 next_codes = reader.codes.load(begin);
+  uint8_t next_scale = __ldg(reader.scales + static_cast<size_t>(begin) * 32);
+#pragma unroll 1
+  for (int group = begin; group < end; ++group) {
+    const uint2 cur_codes = next_codes;
+    const uint8_t cur_scale = next_scale;
+    if (group + 1 < end) {
+      next_codes = reader.codes.load(group + 1);
+      next_scale = __ldg(reader.scales + static_cast<size_t>(group + 1) * 32);
+    }
+    const half2 scale = nvfp4_effective_scale(cur_scale, global_scale);
+    half2 weights[8];
+    dequant_e2m1x8<RebiasedScale>(cur_codes.x, scale, weights);
+    dequant_e2m1x8<RebiasedScale>(cur_codes.y, scale, weights + 4);
+    const unsigned* b = reinterpret_cast<const unsigned*>(weights);
+    const half* a_group = input + static_cast<size_t>(group) * m * 16;
+#pragma unroll
+    for (int tr = 0; tr < RowTiles; ++tr) {
+      const half* a;
+      if constexpr (FixedM == 40) {
+        a = a_group + (tr * 8 + local_row) * 16;
+      } else {
+        const int row = row_base + tr * 8 + local_row;
+        const int safe_row = row < m ? row : 0;
+        a = a_group + safe_row * 16;
+      }
+      const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(a));
+      const uint4 a23 = __ldg(reinterpret_cast<const uint4*>(a + 8));
+      const unsigned* a0 = reinterpret_cast<const unsigned*>(&a01);
+      const unsigned* a1 = reinterpret_cast<const unsigned*>(&a23);
+      VLLM_SM70_QPN2_MMA(accum[tr], a0[0], a0[1], b[0], b[1]);
+      VLLM_SM70_QPN2_MMA(accum[tr], a0[2], a0[3], b[2], b[3]);
+      VLLM_SM70_QPN2_MMA(accum[tr], a1[0], a1[1], b[4], b[5]);
+      VLLM_SM70_QPN2_MMA(accum[tr], a1[2], a1[3], b[6], b[7]);
+    }
+  }
+
+#pragma unroll
+  for (int tr = 0; tr < RowTiles; ++tr) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int c = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+      partial[proj][warp][r * 16 + local_qp * 8 + c] = accum[tr][i];
+    }
+    __syncthreads();
+    const int e = threadIdx.x;
+    const int row = row_base + tr * 8 + (e >> 4);
+    if (FixedM == 40 || row < m) {
+      const float sg = partial[0][0][e] + partial[0][1][e] + partial[0][2][e] +
+                       partial[0][3][e];
+      const float su = partial[1][0][e] + partial[1][1][e] + partial[1][2][e] +
+                       partial[1][3][e];
+      const half gh = __float2half(sg);
+      const half uh = __float2half(su);
+      const float gf = __half2float(gh);
+      const half result = __hmul(__float2half(gf / (1.0f + expf(-gf))), uh);
+      const int col = out_tile * 16 + (e & 15);
+      output[static_cast<size_t>(row) * hidden + col] = result;
+      if (k16_output != nullptr) {
+        k16_output[vllm::sm70::k16_half_index(row, col, m)] = result;
+      }
+    }
+    if (tr + 1 < RowTiles) __syncthreads();
   }
 }
 
@@ -1492,6 +1791,17 @@ void launch_qpn2_coop_batch(const uint8_t* codes, const uint8_t* scales,
       }
     }
   } else if ((n / 32) * row_blocks >= sms) {
+    if constexpr (RowTiles == 5 && !TurboMindLayout && !BundledScales) {
+      // N=3072/3584 (96/112 32-col CTAs on 80 SMs) suffer 2:1 wave-2 imbalance;
+      // 16-col (192/224 CTAs, 128t, 4 CTAs/SM) is bit-exact and faster on V100.
+      if (rebias && (n == 3072 || n == 3584) && k == 5120 && row_blocks == 1) {
+        const dim3 grid16(1, n / 16);
+        nvfp4_qpn2_coop_batch_sm70_kernel<8, 1, 5, false, false, 16, 4, true>
+            <<<grid16, 128, 0, stream>>>(codes, scales, packed_input, output, n,
+                                         k, m, global_scale);
+        return;
+      }
+    }
     const dim3 grid(row_blocks, n / 32);
     if (RowTiles == 5 || !can_split16) {
       // For RowTiles == 5 (M=33..40), Split=8 with 256 threads hits 2 CTAs/SM
@@ -1565,18 +1875,38 @@ void launch_qpn2_paired_gated_batch(const uint8_t* codes, const uint8_t* scales,
     auto launch_phased = [&](auto kernel) {
       // 40 KiB static SMEM per CTA fits 2 CTAs/SM under Volta's 96 KiB SMEM
       // carveout.
-      static thread_local int configured_dev = -1;
+      static thread_local std::unordered_set<uint64_t> configured;
       int dev = 0;
       cudaGetDevice(&dev);
-      if (configured_dev != dev) {
+      const uint64_t key =
+          (static_cast<uint64_t>(dev) << 48) ^
+          reinterpret_cast<uintptr_t>(reinterpret_cast<const void*>(kernel));
+      if (configured.find(key) == configured.end()) {
         cudaFuncSetAttribute(kernel,
                              cudaFuncAttributePreferredSharedMemoryCarveout,
                              cudaSharedmemCarveoutMaxShared);
-        configured_dev = dev;
+        configured.insert(key);
       }
       kernel<<<grid, 256, 0, stream>>>(codes, scales, packed_input, output,
                                        k16_output, hidden, k, m, global_scale);
     };
+    if constexpr (!TurboMindLayout && !BundledScales) {
+      if (rebias && k == 5120 && row_blocks == 1 && (hidden / 16) >= sms) {
+        const dim3 grid16(1, hidden / 16);
+        if (m == 40) {
+          nvfp4_qpn2_qp_split_gated_batch_sm70_kernel<5, true, 40, 5120>
+              <<<grid16, 128, 0, stream>>>(codes, scales, packed_input, output,
+                                           k16_output, hidden, k, m,
+                                           global_scale);
+        } else {
+          nvfp4_qpn2_qp_split_gated_batch_sm70_kernel<5, true, 0, 5120>
+              <<<grid16, 128, 0, stream>>>(codes, scales, packed_input, output,
+                                           k16_output, hidden, k, m,
+                                           global_scale);
+        }
+        return;
+      }
+    }
     if (rebias) {
       if (m == 40 && k == 5120) {
         launch_phased(nvfp4_qpn2_phased_gated_batch_sm70_kernel<
@@ -1624,28 +1954,51 @@ void launch_qpn2(const uint8_t* codes, const uint8_t* scales, const half* input,
     // including the reserved E4M3 code interpreted as 480 by this decoder.
     if (m <= 2 * kQpn2RowsPerCta && global_scale > 0 &&
         global_scale <= 65504.0f / (16384.0f * 480.0f)) {
+      const int sms =
+          at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
       if constexpr (SplitK == 8) {
-        if (k == 1536 && n == 5120) {
-          nvfp4_qpn2_projection_sm70_kernel<1536, 32, 8, TurboMindLayout,
+        if (k == 5120 && row_blocks == 1 && n / 32 >= sms) {
+          nvfp4_qpn2_projection_sm70_kernel<5120, 32, 8, TurboMindLayout,
                                             BundledScales>
               <<<grid, 256, 0, stream>>>(codes, scales, input, output, n, k, m,
                                          global_scale);
           return;
         }
+        if (k % 128 == 0) {
+          auto kernel =
+              k == 1536
+                  ? nvfp4_qpn2_projection_sm70_kernel<
+                        1536, 32, 8, TurboMindLayout, BundledScales>
+                  : (k == 3072
+                         ? nvfp4_qpn2_projection_sm70_kernel<
+                               3072, 32, 8, TurboMindLayout, BundledScales>
+                         : (k == 5120
+                                ? nvfp4_qpn2_projection_sm70_kernel<
+                                      5120, 32, 8, TurboMindLayout,
+                                      BundledScales>
+                                : (k == 6144
+                                       ? nvfp4_qpn2_projection_sm70_kernel<
+                                             6144, 32, 8, TurboMindLayout,
+                                             BundledScales>
+                                       : nvfp4_qpn2_projection_sm70_kernel<
+                                             0, 32, 8, TurboMindLayout,
+                                             BundledScales>)));
+          kernel<<<grid, 256, 0, stream>>>(codes, scales, input, output, n, k,
+                                           m, global_scale);
+          return;
+        }
       }
       if constexpr (SplitK == 16) {
-        const int sms =
-            at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         const dim3 narrow_grid = TurboMindLayout ? dim3(row_blocks, n / 16)
                                                  : dim3(n / 16, row_blocks);
         if (k == 5120) {
           const int ctas_32 = (n / 32) * row_blocks;
-          if (n / 32 < sms) {
+          if (n / 32 < sms || ((n == 3072 || n == 3584) && row_blocks == 1)) {
             nvfp4_qpn2_projection_sm70_kernel<5120, 16, 16, TurboMindLayout,
                                               BundledScales>
                 <<<narrow_grid, 256, 0, stream>>>(codes, scales, input, output,
                                                   n, k, m, global_scale);
-          } else if (row_blocks == 1 && ctas_32 > 2 * sms && ctas_32 <= 224) {
+          } else if (row_blocks == 1 && ctas_32 > 2 * sms) {
             nvfp4_qpn2_projection_sm70_kernel<5120, 32, 8, TurboMindLayout,
                                               BundledScales>
                 <<<grid, 256, 0, stream>>>(codes, scales, input, output, n, k,
@@ -1666,12 +2019,22 @@ void launch_qpn2(const uint8_t* codes, const uint8_t* scales, const half* input,
                   : (k == 8704
                          ? nvfp4_qpn2_projection_sm70_kernel<
                                8704, 32, 16, TurboMindLayout, BundledScales>
-                         : (k == 3072 ? nvfp4_qpn2_projection_sm70_kernel<
-                                            3072, 32, 16, TurboMindLayout,
-                                            BundledScales>
-                                      : nvfp4_qpn2_projection_sm70_kernel<
-                                            0, 32, 16, TurboMindLayout,
-                                            BundledScales>));
+                         : (k == 17408
+                                ? nvfp4_qpn2_projection_sm70_kernel<
+                                      17408, 32, 16, TurboMindLayout,
+                                      BundledScales>
+                                : (k == 3072
+                                       ? nvfp4_qpn2_projection_sm70_kernel<
+                                             3072, 32, 16, TurboMindLayout,
+                                             BundledScales>
+                                       : (k == 6144
+                                              ? nvfp4_qpn2_projection_sm70_kernel<
+                                                    6144, 32, 16,
+                                                    TurboMindLayout,
+                                                    BundledScales>
+                                              : nvfp4_qpn2_projection_sm70_kernel<
+                                                    0, 32, 16, TurboMindLayout,
+                                                    BundledScales>))));
           kernel<<<grid, 512, 0, stream>>>(codes, scales, input, output, n, k,
                                            m, global_scale);
           return;
@@ -2198,8 +2561,9 @@ void nvfp4_qpn2_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
                               double global_scale, int64_t split_k,
                               int64_t accumulator_chains) {
   const auto m = input.size(0);
-  if (m >= 1 && m <= 8 && out.size(1) == 5120 &&
-      (input.size(1) == 4352 || input.size(1) == 1536) &&
+  const auto k = input.size(1);
+  if (((m >= 1 && m <= 8) || (m >= 33 && m <= 40)) && out.size(1) == 5120 &&
+      (k == 4352 || k == 1536 || k == 8704 || k == 3072) &&
       !direct_push_weight_ptrs().empty() &&
       direct_push_weight_ptrs().count(codes.data_ptr()) &&
       try_nvfp4_qpn2_gemm_direct_push_sm70_out(out, input, codes, scales,
@@ -2364,55 +2728,142 @@ bool try_nvfp4_qpn2_gemm_direct_push_sm70_out(
   const int n = static_cast<int>(out.size(1));
   const float gscale = static_cast<float>(global_scale);
   const bool rebias = gscale > 0.0f && gscale <= 65504.0f / (16384.0f * 480.0f);
-  if (mb.ready && mb.rank >= 0 && mb.rank < 4 && m >= 1 && m <= 8 &&
-      n == 5120 && (k == 4352 || k == 1536) && accumulator_chains == 2 &&
-      rebias && !qpn2_bundled_views(codes, scales) &&
-      ((k == 4352 && split_k == 16) || (k == 1536 && split_k == 8))) {
+  const bool tp4_ok =
+      mb.world_size == 4 && mb.rank >= 0 && mb.rank < 4 &&
+      ((k == 4352 && split_k == 16) || (k == 1536 && split_k == 8));
+  const bool tp2_ok =
+      mb.world_size == 2 && mb.rank >= 0 && mb.rank < 2 &&
+      ((k == 8704 && split_k == 16) || (k == 3072 && split_k == 16));
+  const bool m_small = (m >= 1 && m <= 8);
+  const bool m_batch5 = (m >= 33 && m <= 40);
+  if (mb.ready && (tp4_ok || tp2_ok) && (m_small || m_batch5) && n == 5120 &&
+      accumulator_chains == 2 && rebias && !qpn2_bundled_views(codes, scales)) {
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    AT_CUDA_CHECK(cudaStreamIsCapturing(stream, &cap_status));
+    // DirectPush pairs producer -> fused AR+Norm inside the same captured
+    // graph. In eager or across piecewise attention graph-breaks, skip push so
+    // non-captured or unfused callers never leave a dangling mailbox.
+    if (cap_status != cudaStreamCaptureStatusActive) {
+      mb.pushed_active = false;
+      return false;
+    }
     TORCH_CHECK(!mb.pushed_active,
-                "Dangling SM70 TP4 direct-push mailbox before next producer "
+                "Dangling SM70 TP direct-push mailbox before next producer "
                 "(k=",
                 k, ", m=", m, ")");
     check_qpn2_tensors(out, input, codes, scales, false);
-    vllm::sm70::k16_clear();
-    const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     vllm::sm70::Sm70Tp4MailboxPtrs ptrs{};
     for (int i = 0; i < 4; ++i) ptrs.ptrs[i] = mb.ptrs[i];
     const auto* code_ptr = codes.data_ptr<uint8_t>();
     const auto* scale_ptr = scales.data_ptr<uint8_t>();
-    const auto* input_ptr =
-        reinterpret_cast<const half*>(input.data_ptr<at::Half>());
     auto* output_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
-    const dim3 grid(n / 32, 1);
-    auto launch = [&]<int KVal, int SplitVal>() {
-      const int threads = 32 * SplitVal;
-      switch (mb.rank) {
-        case 0:
-          nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 0>
+    if (m_small) {
+      vllm::sm70::k16_clear();
+      const auto* input_ptr =
+          reinterpret_cast<const half*>(input.data_ptr<at::Half>());
+      const dim3 grid(n / 32, 1);
+      auto launch_tp4 = [&]<int KVal, int SplitVal>() {
+        const int threads = 32 * SplitVal;
+        switch (mb.rank) {
+          case 0:
+            nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 4, 0>
+                <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
+                                               output_ptr, n, k, m, gscale,
+                                               ptrs);
+            break;
+          case 1:
+            nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 4, 1>
+                <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
+                                               output_ptr, n, k, m, gscale,
+                                               ptrs);
+            break;
+          case 2:
+            nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 4, 2>
+                <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
+                                               output_ptr, n, k, m, gscale,
+                                               ptrs);
+            break;
+          case 3:
+            nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 4, 3>
+                <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
+                                               output_ptr, n, k, m, gscale,
+                                               ptrs);
+            break;
+        }
+      };
+      auto launch_tp2 = [&]<int KVal, int SplitVal>() {
+        const int threads = 32 * SplitVal;
+        if (mb.rank == 0) {
+          nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 2, 0>
               <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
                                              output_ptr, n, k, m, gscale, ptrs);
-          break;
-        case 1:
-          nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 1>
+        } else {
+          nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 2, 1>
               <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
                                              output_ptr, n, k, m, gscale, ptrs);
-          break;
-        case 2:
-          nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 2>
-              <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
-                                             output_ptr, n, k, m, gscale, ptrs);
-          break;
-        case 3:
-          nvfp4_qpn2_projection_direct_push_sm70_kernel<KVal, SplitVal, 3>
-              <<<grid, threads, 0, stream>>>(code_ptr, scale_ptr, input_ptr,
-                                             output_ptr, n, k, m, gscale, ptrs);
-          break;
+        }
+      };
+      if (mb.world_size == 4) {
+        if (k == 4352) {
+          launch_tp4.template operator()<4352, 16>();
+        } else {
+          launch_tp4.template operator()<1536, 8>();
+        }
+      } else {
+        if (k == 8704) {
+          launch_tp2.template operator()<8704, 16>();
+        } else {
+          launch_tp2.template operator()<3072, 16>();
+        }
       }
-    };
-    if (k == 4352) {
-      launch.template operator()<4352, 16>();
     } else {
-      launch.template operator()<1536, 8>();
+      // M=33..40 (C8) cooperative batch DirectPush (RowTiles=5, Split=8, 256t).
+      torch::Tensor packed_input;
+      auto* packed_ptr =
+          vllm::sm70::k16_packed_input(input, packed_input, stream);
+      const dim3 grid(1, n / 32);
+      if (mb.world_size == 4) {
+        switch (mb.rank) {
+          case 0:
+            nvfp4_qpn2_coop_batch_sm70_kernel<8, 1, 5, false, false, 32, 2,
+                                              true, true, 4, 0>
+                <<<grid, 256, 0, stream>>>(code_ptr, scale_ptr, packed_ptr,
+                                           output_ptr, n, k, m, gscale, ptrs);
+            break;
+          case 1:
+            nvfp4_qpn2_coop_batch_sm70_kernel<8, 1, 5, false, false, 32, 2,
+                                              true, true, 4, 1>
+                <<<grid, 256, 0, stream>>>(code_ptr, scale_ptr, packed_ptr,
+                                           output_ptr, n, k, m, gscale, ptrs);
+            break;
+          case 2:
+            nvfp4_qpn2_coop_batch_sm70_kernel<8, 1, 5, false, false, 32, 2,
+                                              true, true, 4, 2>
+                <<<grid, 256, 0, stream>>>(code_ptr, scale_ptr, packed_ptr,
+                                           output_ptr, n, k, m, gscale, ptrs);
+            break;
+          case 3:
+            nvfp4_qpn2_coop_batch_sm70_kernel<8, 1, 5, false, false, 32, 2,
+                                              true, true, 4, 3>
+                <<<grid, 256, 0, stream>>>(code_ptr, scale_ptr, packed_ptr,
+                                           output_ptr, n, k, m, gscale, ptrs);
+            break;
+        }
+      } else {
+        if (mb.rank == 0) {
+          nvfp4_qpn2_coop_batch_sm70_kernel<8, 1, 5, false, false, 32, 2, true,
+                                            true, 2, 0>
+              <<<grid, 256, 0, stream>>>(code_ptr, scale_ptr, packed_ptr,
+                                         output_ptr, n, k, m, gscale, ptrs);
+        } else {
+          nvfp4_qpn2_coop_batch_sm70_kernel<8, 1, 5, false, false, 32, 2, true,
+                                            true, 2, 1>
+              <<<grid, 256, 0, stream>>>(code_ptr, scale_ptr, packed_ptr,
+                                         output_ptr, n, k, m, gscale, ptrs);
+        }
+      }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     mb.pushed_active = true;
@@ -2453,34 +2904,74 @@ void nvfp4_qpn2_gdn_in_conv1d_sm70_out(
   const int m = static_cast<int>(input.size(0));
   const int k = static_cast<int>(input.size(1));
   const int n = static_cast<int>(out.size(1));
+  const int batch = static_cast<int>(state_indices.numel());
   const float gscale = static_cast<float>(global_scale);
-  TORCH_CHECK(m >= 1 && m <= 8 && k == 5120 && n % 32 == 0 &&
-              qkv_channels > 0 && qkv_channels <= n && qkv_channels % 32 == 0);
+  TORCH_CHECK(batch >= 1 && batch <= 8 && m % batch == 0);
+  const int max_tokens = m / batch;
+  TORCH_CHECK(max_tokens >= 1 && max_tokens <= 8 &&
+              ((batch == 1 && m <= 8) || (m >= 33 && m <= 40)) && k == 5120 &&
+              n % 32 == 0 && qkv_channels > 0 && qkv_channels <= n &&
+              qkv_channels % 32 == 0);
   TORCH_CHECK(gscale > 0.0f && gscale <= 65504.0f / (16384.0f * 480.0f));
   TORCH_CHECK(!qpn2_bundled_views(codes, scales));
   TORCH_CHECK(conv_weight.dtype() == torch::kHalf &&
               conv_state.dtype() == torch::kHalf &&
               conv_weight.size(0) == qkv_channels && conv_weight.size(1) == 4 &&
               conv_state.dim() == 3 && conv_state.size(1) == qkv_channels &&
-              conv_state.size(2) >= m + 2);
-  TORCH_CHECK(state_indices.numel() == 1 && accepted.numel() == 1 &&
-              cu.numel() == 2 && state_indices.dtype() == torch::kInt32 &&
+              conv_state.size(2) >= max_tokens + 2);
+  TORCH_CHECK(accepted.numel() == batch && cu.numel() == batch + 1 &&
+              state_indices.dtype() == torch::kInt32 &&
               accepted.dtype() == torch::kInt32 && cu.dtype() == torch::kInt32);
-  vllm::sm70::k16_clear();
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  nvfp4_qpn2_gdn_in_conv1d_sm70_kernel<<<n / 32, 512, 0, stream>>>(
-      codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(),
-      reinterpret_cast<const half*>(input.data_ptr<at::Half>()),
-      reinterpret_cast<half*>(out.data_ptr<at::Half>()),
-      reinterpret_cast<const half*>(conv_weight.data_ptr<at::Half>()),
-      reinterpret_cast<half*>(conv_state.data_ptr<at::Half>()),
-      state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
-      cu.data_ptr<int>(), n, m, gscale, static_cast<int>(qkv_channels >> 5),
-      static_cast<int>(conv_state.size(0)),
-      static_cast<int>(conv_weight.stride(0)),
-      static_cast<int>(conv_weight.stride(1)), conv_state.stride(0),
-      conv_state.stride(1), conv_state.stride(2));
+  const auto* input_ptr =
+      reinterpret_cast<const half*>(input.data_ptr<at::Half>());
+  const int qkv_tiles = static_cast<int>(qkv_channels >> 5);
+  const int num_cache_lines = static_cast<int>(conv_state.size(0));
+  const long long idx_stride = state_indices.stride(0);
+  if (batch == 1 && m <= 8) {
+    vllm::sm70::k16_clear();
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const bool use_split8 = (n / 32) > 2 * sms;
+    if (use_split8) {
+      nvfp4_qpn2_gdn_in_conv1d_sm70_kernel<8><<<n / 32, 256, 0, stream>>>(
+          codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(), input_ptr,
+          reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+          reinterpret_cast<const half*>(conv_weight.data_ptr<at::Half>()),
+          reinterpret_cast<half*>(conv_state.data_ptr<at::Half>()),
+          state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
+          cu.data_ptr<int>(), n, m, gscale, qkv_tiles, num_cache_lines,
+          idx_stride, static_cast<int>(conv_weight.stride(0)),
+          static_cast<int>(conv_weight.stride(1)), conv_state.stride(0),
+          conv_state.stride(1), conv_state.stride(2));
+    } else {
+      nvfp4_qpn2_gdn_in_conv1d_sm70_kernel<16><<<n / 32, 512, 0, stream>>>(
+          codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(), input_ptr,
+          reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+          reinterpret_cast<const half*>(conv_weight.data_ptr<at::Half>()),
+          reinterpret_cast<half*>(conv_state.data_ptr<at::Half>()),
+          state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
+          cu.data_ptr<int>(), n, m, gscale, qkv_tiles, num_cache_lines,
+          idx_stride, static_cast<int>(conv_weight.stride(0)),
+          static_cast<int>(conv_weight.stride(1)), conv_state.stride(0),
+          conv_state.stride(1), conv_state.stride(2));
+    }
+  } else {
+    // Batch (C8, M=33..40) fused GDN in_proj + Conv1d.
+    torch::Tensor packed_input;
+    auto* packed_ptr =
+        vllm::sm70::k16_packed_input(input, packed_input, stream);
+    nvfp4_qpn2_coop_batch_gdn_in_conv1d_sm70_kernel<<<n / 32, 256, 0, stream>>>(
+        codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(), packed_ptr,
+        reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+        reinterpret_cast<const half*>(conv_weight.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(conv_state.data_ptr<at::Half>()),
+        state_indices.data_ptr<int>(), accepted.data_ptr<int>(),
+        cu.data_ptr<int>(), n, m, batch, max_tokens, gscale, qkv_tiles,
+        num_cache_lines, idx_stride, static_cast<int>(conv_weight.stride(0)),
+        static_cast<int>(conv_weight.stride(1)), conv_state.stride(0),
+        conv_state.stride(1), conv_state.stride(2));
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

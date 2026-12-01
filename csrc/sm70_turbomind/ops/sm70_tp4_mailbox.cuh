@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// Shared SM70 TP4 direct-push mailbox contract between NVFP4 QPN2 producer
+// Shared SM70 TP2/TP4 direct-push mailbox contract between NVFP4 QPN2 producer
 // GEMMs and sm70_mtp_row_recv_gemma_rms_norm (bit-exact with standalone
 // sm70_mtp_row_push_allreduce_gemma_rms_norm).
 #pragma once
@@ -11,9 +11,8 @@
 
 namespace vllm::sm70 {
 
-constexpr int kSm70PublishedWidth = 5120;
-constexpr int kSm70PublishedPacksPerRow = kSm70PublishedWidth / 8;  // 640
 constexpr int kSm70PublishedMaxRows = 64;
+constexpr int kSm70PublishedPacksPerRow = 640;  // 5120 half / 8 half per uint4
 constexpr int kSm70PublishedStride =
     kSm70PublishedMaxRows * kSm70PublishedPacksPerRow;  // 40960
 constexpr size_t kSm70PublishedMetaBytes = 4096;
@@ -25,6 +24,7 @@ struct Sm70Tp4MailboxPtrs {
 
 struct Sm70Tp4PublishedMailbox {
   void* ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+  int world_size = 0;  // 2 or 4
   int rank = -1;
   bool ready = false;
   bool pushed_active = false;

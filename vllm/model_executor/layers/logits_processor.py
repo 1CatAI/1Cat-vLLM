@@ -299,13 +299,14 @@ class LogitsProcessor(PluggableLayer):
 
         local_pair = None
         pair_getter = getattr(lm_head, "maybe_get_sm70_lm_head_top1_pair", None)
-        if (
-            pair_getter is not None
-            and tp_size > 1
-            and self.soft_cap is None
-            and self.scale == 1.0
-        ):
+        if pair_getter is not None and self.soft_cap is None and self.scale == 1.0:
             local_pair = pair_getter(hidden_states, embedding_bias)
+        if local_pair is not None and tp_size == 1:
+            top_tokens = local_pair[:, 1].to(torch.int64)
+            self._maybe_dump_top_token_margin(
+                lm_head, hidden_states, embedding_bias, top_tokens
+            )
+            return top_tokens
         if local_pair is None:
             top1_getter = getattr(lm_head, "maybe_get_sm70_lm_head_top1", None)
             local_top1 = (

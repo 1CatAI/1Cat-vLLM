@@ -718,13 +718,14 @@ __global__ __launch_bounds__(
   scale2 = __halves2half2(loaded_scale, loaded_scale);
   float first_sum_up[kUpRegSlots] = {};
 
+  constexpr int kNAcc = (RowTiles == 5) ? 1 : 2;
 #pragma unroll
   for (int phase = 0; phase < 2; ++phase) {
-    float accum[kRowTiles][2][8];
+    float accum[kRowTiles][kNAcc][8];
 #pragma unroll
     for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
 #pragma unroll
-      for (int chain = 0; chain < 2; ++chain) {
+      for (int chain = 0; chain < kNAcc; ++chain) {
 #pragma unroll
         for (int index = 0; index < 8; ++index) {
           accum[row_tile][chain][index] = 0.0f;
@@ -810,9 +811,11 @@ __global__ __launch_bounds__(
         const unsigned* a0 = reinterpret_cast<const unsigned*>(&input01);
         const unsigned* a1 = reinterpret_cast<const unsigned*>(&input23);
         VLLM_SM70_MMA_8N8K4(accum[row_tile][0], a0[0], a0[1], b[0], b[1]);
-        VLLM_SM70_MMA_8N8K4(accum[row_tile][1], a0[2], a0[3], b[2], b[3]);
+        VLLM_SM70_MMA_8N8K4(accum[row_tile][1 % kNAcc], a0[2], a0[3], b[2],
+                            b[3]);
         VLLM_SM70_MMA_8N8K4(accum[row_tile][0], a1[0], a1[1], b[4], b[5]);
-        VLLM_SM70_MMA_8N8K4(accum[row_tile][1], a1[2], a1[3], b[6], b[7]);
+        VLLM_SM70_MMA_8N8K4(accum[row_tile][1 % kNAcc], a1[2], a1[3], b[6],
+                            b[7]);
       }
     }
 
@@ -820,7 +823,9 @@ __global__ __launch_bounds__(
     for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
 #pragma unroll
       for (int index = 0; index < 8; ++index) {
-        accum[row_tile][0][index] += accum[row_tile][1][index];
+        if constexpr (kNAcc == 2) {
+          accum[row_tile][0][index] += accum[row_tile][1][index];
+        }
         const int output_row =
             row_tile * 8 + (index & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
         const int output_col =
