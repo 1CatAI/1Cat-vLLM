@@ -186,9 +186,10 @@ class MambaHybridModelState(DefaultModelState):
 
         self._spec_replay: SpecReplayState | None = None
         if spec_replay_enabled(vllm_config):
-            if not self._align_mode:
+            if self.cache_config.mamba_cache_mode not in ("align", "none"):
                 raise ValueError(
-                    "GDN speculative replay requires mamba_cache_mode='align'."
+                    "GDN speculative replay requires mamba_cache_mode "
+                    "in ('align', 'none')."
                 )
             # Up to 8 Mamba KV groups; the layers' group map is bound once the
             # KV cache layout is known.
@@ -351,6 +352,27 @@ class MambaHybridModelState(DefaultModelState):
                 return
             mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
             ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
+            pure_spec_replay = bool(
+                self._spec_replay is not None
+                and input_batch.num_draft_tokens_per_req is not None
+                and not np.any(input_batch.is_prefilling_np)
+                and np.all(input_batch.num_draft_tokens_per_req > 0)
+            )
+            if self._spec_replay is not None:
+                self._spec_replay.prepare(
+                    input_batch.idx_mapping,
+                    input_batch.query_start_loc,
+                    num_computed_tokens,
+                    input_batch.num_draft_tokens_per_req,
+                    input_batch.is_prefilling_np,
+                    input_batch.num_reqs,
+                    ctx.block_table_ptrs,
+                    ctx.block_table_stride_req,
+                    0,
+                    decode_ckpt_slots=None,
+                )
+            if pure_spec_replay:
+                return
             block = 256
             _preprocess_mamba_non_align_tail_kernel[
                 (triton.cdiv(input_batch.num_reqs, block),)

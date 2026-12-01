@@ -238,70 +238,86 @@ def _prepare_replay_rows_kernel(
         # 64-token decode checkpoint. Since end - start <= TMAX (8) < 64 and
         # MAMBA_BLOCK_SIZE is a multiple of 64, at most one 64-token boundary
         # lies in (computed, computed + end - start].
-        computed = tl.load(num_computed_ptr + req, mask=live, other=0)
-        start = tl.load(query_start_loc_ptr + rows, mask=live, other=0)
-        end = tl.load(query_start_loc_ptr + rows + 1, mask=live, other=0)
-        boundary = ((computed + end - start) // MAMBA_BLOCK_SIZE) * MAMBA_BLOCK_SIZE
-        # A round ending exactly on the boundary runs in the block that ends
-        # there ((seq_len - 1) // block): an in-round checkpoint would land in
-        # the running slot and overwrite its committed state with unverified
-        # positions. Skip it; a round that starts on a boundary after replaying
-        # accepted tokens stores that boundary from its replay instead.
-        # (Decode checkpoints use their own slots, never the running one.)
-        ends_on_boundary = ((computed + end - start) % MAMBA_BLOCK_SIZE) == 0
-        has_full_ckpt = live & (boundary > computed) & (ends_on_boundary == 0)
-        at_start = (
-            live & (replay > 0) & (computed > 0) & ((computed % MAMBA_BLOCK_SIZE) == 0)
-        )
-        full_column = has_full_ckpt | at_start
-        if HAS_DECODE_CKPT:
-            boundary64 = ((computed + end - start) // 64) * 64
-            has_dec_ckpt = (
-                live & (boundary64 > computed) & (boundary64 % MAMBA_BLOCK_SIZE != 0)
+        if MAMBA_BLOCK_SIZE > 0:
+            computed = tl.load(num_computed_ptr + req, mask=live, other=0)
+            start = tl.load(query_start_loc_ptr + rows, mask=live, other=0)
+            end = tl.load(query_start_loc_ptr + rows + 1, mask=live, other=0)
+            boundary = ((computed + end - start) // MAMBA_BLOCK_SIZE) * MAMBA_BLOCK_SIZE
+            # A round ending exactly on the boundary runs in the block that ends
+            # there ((seq_len - 1) // block): an in-round checkpoint would land in
+            # the running slot and overwrite its committed state with unverified
+            # positions. Skip it; a round that starts on a boundary after replaying
+            # accepted tokens stores that boundary from its replay instead.
+            # (Decode checkpoints use their own slots, never the running one.)
+            ends_on_boundary = ((computed + end - start) % MAMBA_BLOCK_SIZE) == 0
+            has_full_ckpt = live & (boundary > computed) & (ends_on_boundary == 0)
+            at_start = (
+                live
+                & (replay > 0)
+                & (computed > 0)
+                & ((computed % MAMBA_BLOCK_SIZE) == 0)
             )
-            parity = (boundary64 // 64) & 1
-            slot0 = tl.load(
-                decode_ckpt_slots_ptr + req * 2 + parity,
-                mask=has_dec_ckpt,
-                other=-1,
-            )
-            has_dec_ckpt = has_dec_ckpt & (slot0 >= 0)
-            in_round = has_full_ckpt | has_dec_ckpt
-            has_ckpt = in_round | at_start
-            active_boundary = tl.where(has_full_ckpt, boundary, boundary64)
-            ckpt_token = tl.where(in_round, active_boundary - 1 - computed, -1)
-        else:
-            has_ckpt = has_full_ckpt | at_start
-            ckpt_token = tl.where(has_full_ckpt, boundary - 1 - computed, -1)
-        tl.store(spec_ckpt_token_ptr + offsets, ckpt_token, mask=in_table)
-        column = tl.where(
-            has_full_ckpt,
-            boundary // MAMBA_BLOCK_SIZE - 1,
-            computed // MAMBA_BLOCK_SIZE - 1,
-        )
-        for group in tl.static_range(NUM_GROUPS):
-            table = tl.load(block_table_ptrs_ptr + group).to(tl.pointer_type(tl.int32))
-            full_slot = tl.load(
-                table + req * block_table_stride + column,
-                mask=full_column & (req >= 0),
-                other=-1,
-            )
+            full_column = has_full_ckpt | at_start
             if HAS_DECODE_CKPT:
-                dec_slot = tl.load(
-                    decode_ckpt_slots_ptr
-                    + (group * DECODE_CKPT_MAX_REQS + req) * 2
-                    + parity,
+                boundary64 = ((computed + end - start) // 64) * 64
+                has_dec_ckpt = (
+                    live
+                    & (boundary64 > computed)
+                    & (boundary64 % MAMBA_BLOCK_SIZE != 0)
+                )
+                parity = (boundary64 // 64) & 1
+                slot0 = tl.load(
+                    decode_ckpt_slots_ptr + req * 2 + parity,
                     mask=has_dec_ckpt,
                     other=-1,
                 )
-                slot = tl.where(full_column, full_slot, dec_slot)
+                has_dec_ckpt = has_dec_ckpt & (slot0 >= 0)
+                in_round = has_full_ckpt | has_dec_ckpt
+                has_ckpt = in_round | at_start
+                active_boundary = tl.where(has_full_ckpt, boundary, boundary64)
+                ckpt_token = tl.where(in_round, active_boundary - 1 - computed, -1)
             else:
-                slot = full_slot
-            tl.store(
-                spec_ckpt_slot_ptr + group * MAX_ROWS + offsets,
-                tl.where(has_ckpt, slot, -1),
-                mask=in_table,
+                has_ckpt = has_full_ckpt | at_start
+                ckpt_token = tl.where(has_full_ckpt, boundary - 1 - computed, -1)
+            tl.store(spec_ckpt_token_ptr + offsets, ckpt_token, mask=in_table)
+            column = tl.where(
+                has_full_ckpt,
+                boundary // MAMBA_BLOCK_SIZE - 1,
+                computed // MAMBA_BLOCK_SIZE - 1,
             )
+            for group in tl.static_range(NUM_GROUPS):
+                table = tl.load(block_table_ptrs_ptr + group).to(
+                    tl.pointer_type(tl.int32)
+                )
+                full_slot = tl.load(
+                    table + req * block_table_stride + column,
+                    mask=full_column & (req >= 0),
+                    other=-1,
+                )
+                if HAS_DECODE_CKPT:
+                    dec_slot = tl.load(
+                        decode_ckpt_slots_ptr
+                        + (group * DECODE_CKPT_MAX_REQS + req) * 2
+                        + parity,
+                        mask=has_dec_ckpt,
+                        other=-1,
+                    )
+                    slot = tl.where(full_column, full_slot, dec_slot)
+                else:
+                    slot = full_slot
+                tl.store(
+                    spec_ckpt_slot_ptr + group * MAX_ROWS + offsets,
+                    tl.where(has_ckpt, slot, -1),
+                    mask=in_table,
+                )
+        else:
+            tl.store(spec_ckpt_token_ptr + offsets, -1, mask=in_table)
+            for group in tl.static_range(NUM_GROUPS):
+                tl.store(
+                    spec_ckpt_slot_ptr + group * MAX_ROWS + offsets,
+                    -1,
+                    mask=in_table,
+                )
     else:
         live = offsets < num_plain
         rows = tl.load(rows_ptr + MAX_ROWS + offsets, mask=live, other=0)
@@ -318,22 +334,35 @@ def _prepare_replay_rows_kernel(
             tl.where(live, 2 * req + (side ^ 1), 0),
             mask=in_table,
         )
-        # If the previous speculative round ended on a Mamba block boundary,
-        # its boundary checkpoint was deferred; persist it once replayed here.
-        computed = tl.load(num_computed_ptr + req, mask=live, other=0)
-        at_start = (
-            live & (replay > 0) & (computed > 0) & ((computed % MAMBA_BLOCK_SIZE) == 0)
-        )
-        column = computed // MAMBA_BLOCK_SIZE - 1
-        for group in tl.static_range(NUM_GROUPS):
-            table = tl.load(block_table_ptrs_ptr + group).to(tl.pointer_type(tl.int32))
-            slot = tl.load(
-                table + req * block_table_stride + column,
-                mask=at_start & (req >= 0),
-                other=-1,
+        if MAMBA_BLOCK_SIZE > 0:
+            # If the previous speculative round ended on a Mamba block boundary,
+            # its boundary checkpoint was deferred; persist it once replayed here.
+            computed = tl.load(num_computed_ptr + req, mask=live, other=0)
+            at_start = (
+                live
+                & (replay > 0)
+                & (computed > 0)
+                & ((computed % MAMBA_BLOCK_SIZE) == 0)
             )
-            tl.store(
-                plain_ckpt_slot_ptr + group * MAX_ROWS + offsets,
-                tl.where(at_start, slot, -1),
-                mask=in_table,
-            )
+            column = computed // MAMBA_BLOCK_SIZE - 1
+            for group in tl.static_range(NUM_GROUPS):
+                table = tl.load(block_table_ptrs_ptr + group).to(
+                    tl.pointer_type(tl.int32)
+                )
+                slot = tl.load(
+                    table + req * block_table_stride + column,
+                    mask=at_start & (req >= 0),
+                    other=-1,
+                )
+                tl.store(
+                    plain_ckpt_slot_ptr + group * MAX_ROWS + offsets,
+                    tl.where(at_start, slot, -1),
+                    mask=in_table,
+                )
+        else:
+            for group in tl.static_range(NUM_GROUPS):
+                tl.store(
+                    plain_ckpt_slot_ptr + group * MAX_ROWS + offsets,
+                    -1,
+                    mask=in_table,
+                )

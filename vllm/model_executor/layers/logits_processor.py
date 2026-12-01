@@ -588,10 +588,18 @@ class LogitsProcessor(PluggableLayer):
 
         stage_start = _cuda_stage_start(profile_enabled)
         local_logits = None
-        local_candidates = lm_head.maybe_get_sm70_dflash2_top20(
-            hidden_states,
-            top_k,
-            embedding_bias,
+        # Wide compact target probes (k > 24, e.g. T>0 top_k=20 with probe_k=64)
+        # fail local QPN8 certification at high entropy and fall back to a slow
+        # masked FP16 head; dense FP16 GEMM + compact_half_topk is both faster
+        # and retains local_logits for free cutoff-guard fallback.
+        local_candidates = (
+            None
+            if (compact_target_probe and top_k > 24)
+            else lm_head.maybe_get_sm70_dflash2_top20(
+                hidden_states,
+                top_k,
+                embedding_bias,
+            )
         )
         if local_candidates is None:
             logits = lm_head.quant_method.apply(
@@ -619,12 +627,17 @@ class LogitsProcessor(PluggableLayer):
             local_k = min(top_k, logits.shape[-1])
             stage_start = _cuda_stage_start(profile_enabled)
             selected = None
-            if compact_target_probe and local_k == 64:
+            if compact_target_probe and 1 <= local_k <= 64:
                 from vllm.model_executor.layers.sm70_compact_topk import (
                     compact_half_topk,
                 )
 
                 selected = compact_half_topk(logits)
+                if selected is not None and local_k < 64:
+                    selected = (
+                        selected[0][..., :local_k],
+                        selected[1][..., :local_k],
+                    )
             if selected is None:
                 local_vals, local_indices = torch.topk(
                     logits.float() if logits_float is None else logits_float,

@@ -36,6 +36,7 @@ def verify_bound(
     state_indices,
     slot_selectors,
     replay=None,
+    fused_norm=None,
 ):
     """Native verification over ``requests`` sequences of at most
     ``state_indices.shape[1]`` tokens each; ``replay`` commits by replay."""
@@ -70,29 +71,60 @@ def verify_bound(
     rbuf = rn = rmap = ckt = cks = None
     if replay is not None:
         rbuf, rn, rmap, ckt, cks = replay
-    torch.ops._C.sm70_gdn_verify_out(
-        mixed_qkv,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        state,
-        verify_out.view(-1, heads, 128),
-        query_start[: requests + 1],
-        state_indices,
-        None if replay is not None else slot_selectors,
-        contract.local_k_heads,
-        heads,
-        contract.head_k_dim**-0.5,
-        1,
-        rbuf,
-        rn,
-        None,
-        per_request if requests > 1 or replay is not None else tokens,
-        rmap,
-        ckt,
-        cks,
-    )
+    if fused_norm is not None and hasattr(
+        torch.ops._C, "sm70_gdn_verify_gated_norm_out"
+    ):
+        z, norm_w, norm_eps = fused_norm
+        torch.ops._C.sm70_gdn_verify_gated_norm_out(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            verify_out.view(-1, heads, 128),
+            query_start[: requests + 1],
+            state_indices,
+            None if replay is not None else slot_selectors,
+            contract.local_k_heads,
+            heads,
+            contract.head_k_dim**-0.5,
+            1,
+            rbuf,
+            rn,
+            None,
+            per_request if requests > 1 or replay is not None else tokens,
+            rmap,
+            ckt,
+            cks,
+            z,
+            norm_w,
+            float(norm_eps),
+        )
+    else:
+        torch.ops._C.sm70_gdn_verify_out(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            verify_out.view(-1, heads, 128),
+            query_start[: requests + 1],
+            state_indices,
+            None if replay is not None else slot_selectors,
+            contract.local_k_heads,
+            heads,
+            contract.head_k_dim**-0.5,
+            1,
+            rbuf,
+            rn,
+            None,
+            per_request if requests > 1 or replay is not None else tokens,
+            rmap,
+            ckt,
+            cks,
+        )
     return verify_out, state
 
 

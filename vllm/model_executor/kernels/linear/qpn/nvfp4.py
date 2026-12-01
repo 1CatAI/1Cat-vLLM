@@ -247,6 +247,28 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
                 k, n, self.config.gated_silu
             )
             layer.sm70_nvfp4_qpn2 = True
+            prefix = getattr(layer, "prefix", "") or ""
+            state = getattr(layer, sm70_tm.STATE_ATTR, None)
+            if (
+                state is not None
+                and not self.config.gated_silu
+                and n == 5120
+                and k in (4352, 1536)
+                and getattr(layer, "tp_size", 1) == 4
+                and getattr(layer, "bias", None) is None
+                and ".layers." in prefix
+                and (
+                    (prefix.endswith(".mlp.down_proj") and ".layers.63." not in prefix)
+                    or (prefix.endswith(".self_attn.o_proj") and ".mtp." not in prefix)
+                    or (
+                        prefix.endswith(".linear_attn.out_proj")
+                        and ".mtp." not in prefix
+                        and ".layers.0." not in prefix
+                    )
+                )
+                and hasattr(torch.ops._C, "nvfp4_qpn2_register_direct_push_weight")
+            ):
+                torch.ops._C.nvfp4_qpn2_register_direct_push_weight(state.weight)
             logger.info_once(
                 "SM70 NVFP4 retains one native QPN2 layout with shared "
                 "bounded prefill scratch."

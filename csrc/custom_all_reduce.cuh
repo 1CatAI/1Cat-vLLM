@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sm70_turbomind/ops/sm70_tp4_mailbox.cuh"
+
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -2158,6 +2160,149 @@ __launch_bounds__(640, 1) void sm70_mtp_row_push_allreduce_gemma_rms_norm(
   }
 }
 
+// Zero-hop receive-only TP4 AllReduce + Gemma RMSNorm paired with a direct-push
+// NVFP4 producer epilogue (nvfp4_qpn2_projection_direct_push_sm70_kernel).
+// All 3 remote peers pushed directly into local inbox during the producer GEMM,
+// eliminating both NVLink hops (push + scatter-broadcast) while preserving the
+// exact rank-order FP32 reduction and 8-warp RMSNorm variance tree.
+template <typename Weight, int Rank>
+__global__ __launch_bounds__(640, 1) void sm70_mtp_row_recv_gemma_rms_norm(
+    const half* __restrict__ input, const float* __restrict__ residual,
+    const Weight* __restrict__ weight, half* __restrict__ output,
+    half* __restrict__ k16_output, float* __restrict__ residual_out,
+    const void* local_buffer, float epsilon) {
+  constexpr int Width = 5120, Stride = kSm70MtpNormRows * Width / 8;
+  using P = typename packed_t<half>::P;
+  using A = typename packed_t<half>::A;
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int pack = row * 640 + tid, column = tid * 8;
+  char* local = const_cast<char*>(reinterpret_cast<const char*>(local_buffer));
+  auto* meta = reinterpret_cast<volatile Sm70MtpNormMeta*>(local);
+  const uint32_t generation = meta->generation[row] + 1;
+  const int epoch = (generation & 1) * 4 * Stride;
+  char* data = local + kSm70MtpNormMetaBytes;
+
+  // Hoist local HBM reads above the inbox check.
+  P own = reinterpret_cast<const P*>(input)[pack];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) sm70_push_escape_sentinel(own.data[i]);
+  const float4 ra = reinterpret_cast<const float4*>(residual)[pack * 2];
+  const float4 rb = reinterpret_cast<const float4*>(residual)[pack * 2 + 1];
+  float weights[8];
+  if constexpr (std::is_same_v<Weight, float>) {
+    const float4 w0 = __ldg(reinterpret_cast<const float4*>(weight + column));
+    const float4 w1 =
+        __ldg(reinterpret_cast<const float4*>(weight + column) + 1);
+    weights[0] = w0.x;
+    weights[1] = w0.y;
+    weights[2] = w0.z;
+    weights[3] = w0.w;
+    weights[4] = w1.x;
+    weights[5] = w1.y;
+    weights[6] = w1.z;
+    weights[7] = w1.w;
+  } else {
+    const uint4 w_u4 = __ldg(reinterpret_cast<const uint4*>(weight) + tid);
+    const P packed_weight = *reinterpret_cast<const P*>(&w_u4);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      weights[i] = __half2float(packed_weight.data[i]);
+  }
+  P empty;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    *reinterpret_cast<uint16_t*>(&empty.data[i]) =
+        kSm70Tp4PushAllreduceSentinel;
+
+  P peers[4];
+  peers[Rank] = own;
+  uint32_t arrived = (1u << Rank);
+  while (arrived != 0xfu) {
+#pragma unroll
+    for (int peer = 0; peer < 4; ++peer) {
+      if (peer != Rank && !(arrived & (1u << peer))) {
+        sm70_push_load_volatile_16b(
+            peers[peer], data + (epoch + peer * Stride) * sizeof(P), pack);
+        bool peer_missing = false;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          peer_missing |= sm70_push_is_sentinel(peers[peer].data[i]);
+        if (!peer_missing) arrived |= (1u << peer);
+      }
+    }
+  }
+  const P sum = sm70_push_reduce<P, 4, A>(peers);
+
+  const float rv[8] = {ra.x, ra.y, ra.z, ra.w, rb.x, rb.y, rb.z, rb.w};
+  float values[8];
+  float local_sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    values[i] = __fadd_rn(__half2float(sum.data[i]), rv[i]);
+    local_sq = __fadd_rn(local_sq, __fmul_rn(values[i], values[i]));
+  }
+  const float4 v0 = make_float4(values[0], values[1], values[2], values[3]);
+  const float4 v1 = make_float4(values[4], values[5], values[6], values[7]);
+  reinterpret_cast<float4*>(residual_out)[pack * 2] = v0;
+  reinterpret_cast<float4*>(residual_out)[pack * 2 + 1] = v1;
+
+  // All 20 warps reduce sum-of-squares directly in registers (zero 20 KiB SMEM
+  // roundtrip, all 640 threads active).
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_sq =
+        __fadd_rn(local_sq, __shfl_down_sync(0xffffffffu, local_sq, offset));
+  }
+  __shared__ float warp_sum[20];
+  __shared__ float inverse;
+  if ((tid & 31) == 0) {
+    warp_sum[tid >> 5] = local_sq;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float total = tid < 20 ? warp_sum[tid] : 0.0f;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
+    }
+    if (tid == 0) {
+      inverse = rsqrtf(__fadd_rn(
+          __fmul_rn(total, 1.0f / static_cast<float>(Width)), epsilon));
+    }
+  }
+  __syncthreads();
+  const float inv = inverse;
+  P normalized;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float w = weights[i] + 1.0f;
+    normalized.data[i] =
+        __float2half_rn(__fmul_rn(__fmul_rn(values[i], inv), w));
+  }
+  reinterpret_cast<P*>(output)[pack] = normalized;
+  if (k16_output != nullptr) {
+    const size_t packed_offset =
+        (static_cast<size_t>(tid >> 1) * gridDim.x + row) * 2 + (tid & 1);
+    reinterpret_cast<P*>(k16_output)[packed_offset] = normalized;
+  }
+  // Defer mailbox sentinel resets off the RMSNorm critical path.
+  // Local L2-coherent non-volatile stores avoid volatile scoreboard stalls;
+  // kernel completion fences them before the next producer layer starts.
+  const uint4 empty_v4 = *reinterpret_cast<const uint4*>(&empty);
+#pragma unroll
+  for (int peer = 0; peer < 4; ++peer) {
+    if (peer != Rank) {
+      __stcg(
+          reinterpret_cast<uint4*>(data + (epoch + peer * Stride) * sizeof(P)) +
+              pack,
+          empty_v4);
+    }
+  }
+  if (tid == 0) {
+    meta->generation[row] = generation;
+  }
+}
+
 // Single-hop TP2 push AllReduce + Gemma RMSNorm: each thread pushes one 16B
 // pack directly to its peer while overlapping local residual/weight loads,
 // achieving 1.0x payload bandwidth in a single one-way NVLink hop.
@@ -3247,6 +3392,19 @@ class CustomAllreduce {
 
     if constexpr (ngpus == 4 && std::is_same_v<ResidualT, float>) {
       if (!benchmark_reference && sm70_push_norm_mtp_ready(num_tokens)) {
+        auto& mb = vllm::sm70::tp4_published_mailbox();
+        if (mb.pushed_active &&
+            (mb.pushed_ptr != static_cast<const void*>(input) ||
+             mb.pushed_m != num_tokens)) {
+          TORCH_CHECK(false, "Direct-push mailbox mismatch: pushed_ptr=",
+                      mb.pushed_ptr, " input=", static_cast<const void*>(input),
+                      " pushed_m=", mb.pushed_m, " num_tokens=", num_tokens);
+        }
+        const bool producer_pushed =
+            mb.pushed_active &&
+            mb.pushed_ptr == static_cast<const void*>(input) &&
+            mb.pushed_m == num_tokens;
+        mb.pushed_active = false;
         const char* algorithm =
             policy_.raw(CollectivePolicyField::custom_allreduce_algo);
         bool rotated_order =
@@ -3269,6 +3427,35 @@ class CustomAllreduce {
           mtp_buffers.ptrs[peer] =
               static_cast<const char*>(sm70_tp4_push_buffers_.ptrs[peer]) +
               kSm70MtpNormOffset;
+        }
+        if (producer_pushed && !rotated_order) {
+          switch (rank_) {
+            case 0:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 0>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+            case 1:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 1>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+            case 2:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 2>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+            case 3:
+              sm70_mtp_row_recv_gemma_rms_norm<WeightT, 3>
+                  <<<num_tokens, 640, 0, stream>>>(
+                      input, residual, weight, normalized_out, k16_out,
+                      residual_out, mtp_buffers.ptrs[rank_], epsilon);
+              break;
+          }
+          return;
         }
         switch (rank_) {
           case 0:

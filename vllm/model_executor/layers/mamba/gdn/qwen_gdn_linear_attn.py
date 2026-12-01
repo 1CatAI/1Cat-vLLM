@@ -2780,9 +2780,38 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         layer_name = _encode_layer_name(self.prefix)
         total_start = self._gdn_profiler.start()
         z_shape_og = z.shape
-        fast_norm_out = prefill_ops.maybe_gdn_rmsnorm_gated(
-            self, core_attn_out, z, num_tokens, layer_name
-        )
+        if getattr(self, "_sm70_norm_fused_done", False):
+            self._sm70_norm_fused_done = False
+            core_attn_out = core_attn_out.reshape(num_tokens, -1)
+            fast_norm_out = core_attn_out
+        elif (
+            not torch.compiler.is_compiling()
+            and 1 <= num_tokens <= 64
+            and core_attn_out.dtype == torch.float16
+            and z.dtype == torch.float16
+            and core_attn_out.ndim == 3
+            and z.ndim == 3
+            and core_attn_out.shape == z.shape
+            and core_attn_out.shape[2] == 128
+            and core_attn_out.is_contiguous()
+            and z.stride(2) == 1
+            and z.stride(1) == 128
+            and self.norm.weight.shape == (128,)
+            and self.norm.weight.is_contiguous()
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and self.norm.activation in ("silu", "swish")
+            and hasattr(torch.ops._C, "sm70_gdn_rmsnorm_gated_out")
+        ):
+            torch.ops._C.sm70_gdn_rmsnorm_gated_out(
+                core_attn_out, z, self.norm.weight, core_attn_out, self.norm.eps
+            )
+            core_attn_out = core_attn_out.reshape(num_tokens, -1)
+            fast_norm_out = core_attn_out
+        else:
+            fast_norm_out = prefill_ops.maybe_gdn_rmsnorm_gated(
+                self, core_attn_out, z, num_tokens, layer_name
+            )
         if fast_norm_out is not None:
             core_attn_out = fast_norm_out
         else:
@@ -3735,8 +3764,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and mixed_qkv.shape == (tokens, channels)
             and mixed_qkv.stride(1) == 1
             and a.shape == b.shape == (tokens, value_heads)
-            and a.is_contiguous()
-            and b.is_contiguous()
+            and (
+                (a.is_contiguous() and b.is_contiguous())
+                or (
+                    getattr(self, "verification_update", None) is not None
+                    and a.stride(1) == 1
+                    and b.stride(1) == 1
+                )
+            )
             and conv_state.dtype == torch.float16
             and conv_state.ndim == 3
             and conv_state.shape[1] == channels
@@ -4066,7 +4101,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         precomputed_gating = None
         # 1.1: Process the multi-query part
-        if self._can_use_sm70_gdn_preprocess(
+        if getattr(self, "_sm70_conv1d_fused_done", False):
+            self._sm70_conv1d_fused_done = False
+            mixed_qkv_spec = mixed_qkv
+        elif self._can_use_sm70_gdn_preprocess(
             mixed_qkv, a, b, conv_state, attn_metadata
         ):
             assert spec_state_indices_tensor is not None
@@ -4537,6 +4575,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and core_attn_out.is_contiguous()
                     and core_attn_out.dtype == mixed_qkv_spec.dtype
                 )
+                _fused_z = getattr(self, "_sm70_fused_norm_z", None)
+                self._sm70_fused_norm_z = None
+                _use_fused_norm = (
+                    _fused_z is not None
+                    and direct_verify_out
+                    and _fused_z.shape == core_attn_out.shape
+                )
                 verified = (
                     self.verification_update(
                         self.A_log,
@@ -4553,10 +4598,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         spec_state_indices_tensor,
                         spec_state_slot_selectors,
                         replay=self._spec_replay_args() if spec_replay else None,
+                        fused_norm=(
+                            (_fused_z, self.norm.weight, self.norm.eps)
+                            if _use_fused_norm
+                            else None
+                        ),
                     )
                     if self.verification_update is not None
                     else None
                 )
+                if verified is not None and _use_fused_norm:
+                    self._sm70_norm_fused_done = True
                 if verified is None and spec_replay:
                     raise RuntimeError(
                         "GDN speculative replay: the CUDA verifier rejected "
@@ -5467,7 +5519,10 @@ def qwen_gdn_attention_core_spec_commit(
             )
             return core_attn_out
         precomputed_gating = None
-        if self._can_use_sm70_gdn_preprocess(
+        if getattr(self, "_sm70_conv1d_fused_done", False):
+            self._sm70_conv1d_fused_done = False
+            mixed_qkv_spec = mixed_qkv
+        elif self._can_use_sm70_gdn_preprocess(
             mixed_qkv, a, b, conv_state, attn_metadata
         ):
             assert spec_state_indices_tensor is not None
@@ -5521,6 +5576,13 @@ def qwen_gdn_attention_core_spec_commit(
                 and core_attn_out.dtype == mixed_qkv_spec.dtype
                 and core_attn_out.shape[0] >= mixed_qkv_spec.shape[0]
             )
+            _fused_z = getattr(self, "_sm70_fused_norm_z", None)
+            self._sm70_fused_norm_z = None
+            _use_fused_norm = (
+                _fused_z is not None
+                and direct_verify_out
+                and _fused_z.shape == core_attn_out.shape
+            )
             verified = self.verification_update(
                 self.A_log,
                 self.dt_bias,
@@ -5540,6 +5602,11 @@ def qwen_gdn_attention_core_spec_commit(
                     if getattr(self, "_spec_replay", False)
                     else None
                 ),
+                fused_norm=(
+                    (_fused_z, self.norm.weight, self.norm.eps)
+                    if _use_fused_norm
+                    else None
+                ),
             )
             if verified is None and getattr(self, "_spec_replay", False):
                 raise RuntimeError(
@@ -5550,6 +5617,8 @@ def qwen_gdn_attention_core_spec_commit(
                     f"state={ssm_state.dtype})."
                 )
             if verified is not None:
+                if _use_fused_norm:
+                    self._sm70_norm_fused_done = True
                 if not direct_verify_out:
                     core_attn_out[: mixed_qkv_spec.shape[0]] = verified[0].squeeze(0)
                 _sm70_dump_gdn_core_tensor(

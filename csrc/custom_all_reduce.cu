@@ -7,11 +7,19 @@
 #include <iostream>
 #include <torch/all.h>
 
+#include "sm70_turbomind/ops/sm70_tp4_mailbox.cuh"
 #include "custom_all_reduce.cuh"
 #include "sm70_turbomind/ops/activation_pack_sm70.cuh"
 #if !defined(USE_ROCM)
   #include "sm70_qwen38_hc_batch.cuh"
 #endif
+
+namespace vllm::sm70 {
+Sm70Tp4PublishedMailbox& tp4_published_mailbox() {
+  static Sm70Tp4PublishedMailbox* inst = new Sm70Tp4PublishedMailbox();
+  return *inst;
+}
+}  // namespace vllm::sm70
 
 // Fake pointer type, must match fptr_t type in ops.h.
 // We use this type alias to indicate when pointers are passed in as int64_t.
@@ -661,7 +669,9 @@ void sm70_all_reduce_gemma_rms_norm_impl(
     torch::Tensor k16_twin;
     half* k16_out = nullptr;
     if constexpr (kWorldSize == 4) {
-      if (!benchmark_reference && fa->sm70_push_norm_batch_ready(num_tokens)) {
+      if (!benchmark_reference && num_tokens > 8 &&
+          (fa->sm70_push_norm_mtp_ready(num_tokens) ||
+           fa->sm70_push_norm_batch_ready(num_tokens))) {
         k16_out = vllm::sm70::k16_twin_for(normalized_out, k16_twin);
       }
     } else {
@@ -1465,6 +1475,14 @@ void register_sm70_tp4_push_allreduce_buffer(
     ipc_ptrs[peer] = reinterpret_cast<void*>(fake_ipc_ptrs[peer]);
   }
   fa->register_sm70_tp4_push_buffer(ipc_ptrs);
+  auto& mb = vllm::sm70::tp4_published_mailbox();
+  for (int peer = 0; peer < 4; ++peer) {
+    mb.ptrs[peer] =
+        static_cast<char*>(ipc_ptrs[peer]) + vllm::kSm70MtpNormOffset;
+  }
+  mb.rank = fa->rank_;
+  mb.ready = true;
+  mb.pushed_active = false;
 }
 
 void register_sm70_tp8_hierarchical_push_allreduce_buffer(

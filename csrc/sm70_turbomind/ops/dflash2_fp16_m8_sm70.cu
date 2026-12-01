@@ -86,17 +86,38 @@ __global__ void dflash2_fp16_m8_kernel(half* __restrict__ output,
 namespace {
 
 // Retain the dense head's FP32 partitions, including its final FP32 sum.
-// Changing that schedule can change FP16 rounding at close logits.
-template <int Width, int Partitions>
-__global__ void fp16_candidate_scores_sm70_kernel(
-    half* __restrict__ scores, const half* __restrict__ input,
-    const half* __restrict__ weight, const int* __restrict__ ids,
-    int vocabulary, int candidates) {
+// Each CTA scores Warps (8) candidates of one row: all threads cooperatively
+// load activation[Width] once (8x less activation traffic), and each warp
+// streams its own candidate weight row in coalesced 512-byte chunks through a
+// tiny 4 KiB per-CTA staging buffer (14 KiB total SMEM -> high occupancy).
+template <int Width, int Partitions, int Warps>
+__global__ __launch_bounds__(
+    Warps * 32,
+    4) void fp16_candidate_scores_sm70_kernel(half* __restrict__ scores,
+                                              const half* __restrict__ input,
+                                              const half* __restrict__ weight,
+                                              const int* __restrict__ ids,
+                                              int vocabulary, int candidates) {
+  constexpr int ChunkGroups =
+      16;  // 16 groups * 16 halves = 256 halves = 32 uint4
   constexpr int PrefetchGroups = 4;
-  static_assert((Width / 16) % (Partitions * PrefetchGroups) == 0);
+  static_assert((Width / 16) % (Partitions * ChunkGroups) == 0);
+  static_assert(ChunkGroups % PrefetchGroups == 0);
   const int row = blockIdx.x;
-  const int candidate = blockIdx.y;
-  const int lane = threadIdx.x;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int candidate = blockIdx.y * Warps + warp;
+
+  __shared__ __align__(16) half activation[Width];
+  __shared__ __align__(16) half cand_chunk[Warps][ChunkGroups * 16];
+  const uint4* input_v4 =
+      reinterpret_cast<const uint4*>(input + static_cast<int64_t>(row) * Width);
+  for (int vector = threadIdx.x; vector < Width / 8; vector += Warps * 32) {
+    reinterpret_cast<uint4*>(activation)[vector] = __ldg(input_v4 + vector);
+  }
+  __syncthreads();
+
+  if (candidate >= candidates) return;
   const int token = ids[row * candidates + candidate];
   if (token < 0 || token >= vocabulary) {
     if (lane == 0) {
@@ -105,53 +126,50 @@ __global__ void fp16_candidate_scores_sm70_kernel(
     return;
   }
 
-  __shared__ __align__(16) half activation[Width];
-  __shared__ __align__(16) half candidate_weight[Width];
   const half* weight_row = weight + static_cast<int64_t>(token) * Width;
-  for (int vector = lane; vector < Width / 8; vector += 32) {
-    reinterpret_cast<uint4*>(activation)[vector] =
-        __ldg(reinterpret_cast<const uint4*>(input + row * Width) + vector);
-    reinterpret_cast<uint4*>(candidate_weight)[vector] =
-        __ldg(reinterpret_cast<const uint4*>(weight_row) + vector);
-  }
-  __syncwarp();
-
   float accumulator[Partitions][8] = {};
 #pragma unroll
   for (int part = 0; part < Partitions; ++part) {
-    for (int first = part * (Width / 16 / Partitions);
-         first < (part + 1) * (Width / 16 / Partitions);
-         first += PrefetchGroups) {
-      uint4 weight_first[PrefetchGroups];
-      uint4 weight_second[PrefetchGroups];
+    const int part_begin = part * (Width / 16 / Partitions);
+    const int part_end = (part + 1) * (Width / 16 / Partitions);
+    for (int chunk = part_begin; chunk < part_end; chunk += ChunkGroups) {
+      reinterpret_cast<uint4*>(cand_chunk[warp])[lane] =
+          __ldg(reinterpret_cast<const uint4*>(weight_row + chunk * 16) + lane);
+      __syncwarp();
 #pragma unroll
-      for (int group = 0; group < PrefetchGroups; ++group) {
-        weight_first[group] = make_uint4(0, 0, 0, 0);
-        weight_second[group] = make_uint4(0, 0, 0, 0);
-        if (lane == 0) {
-          const half* address = candidate_weight + (first + group) * 16;
-          weight_first[group] = *reinterpret_cast<const uint4*>(address);
-          weight_second[group] = *reinterpret_cast<const uint4*>(address + 8);
+      for (int off = 0; off < ChunkGroups; off += PrefetchGroups) {
+        uint4 weight_first[PrefetchGroups];
+        uint4 weight_second[PrefetchGroups];
+#pragma unroll
+        for (int group = 0; group < PrefetchGroups; ++group) {
+          weight_first[group] = make_uint4(0, 0, 0, 0);
+          weight_second[group] = make_uint4(0, 0, 0, 0);
+          if (lane == 0) {
+            const half* address = cand_chunk[warp] + (off + group) * 16;
+            weight_first[group] = *reinterpret_cast<const uint4*>(address);
+            weight_second[group] = *reinterpret_cast<const uint4*>(address + 8);
+          }
+        }
+#pragma unroll
+        for (int group = 0; group < PrefetchGroups; ++group) {
+          uint4 input_first = make_uint4(0, 0, 0, 0);
+          uint4 input_second = make_uint4(0, 0, 0, 0);
+          if ((lane & 19) == 0) {
+            const half* address = activation + (chunk + off + group) * 16;
+            input_first = *reinterpret_cast<const uint4*>(address);
+            input_second = *reinterpret_cast<const uint4*>(address + 8);
+          }
+          MMA(accumulator[part], input_first.x, input_first.y,
+              weight_first[group].x, weight_first[group].y);
+          MMA(accumulator[part], input_first.z, input_first.w,
+              weight_first[group].z, weight_first[group].w);
+          MMA(accumulator[part], input_second.x, input_second.y,
+              weight_second[group].x, weight_second[group].y);
+          MMA(accumulator[part], input_second.z, input_second.w,
+              weight_second[group].z, weight_second[group].w);
         }
       }
-#pragma unroll
-      for (int group = 0; group < PrefetchGroups; ++group) {
-        uint4 input_first = make_uint4(0, 0, 0, 0);
-        uint4 input_second = make_uint4(0, 0, 0, 0);
-        if ((lane & 19) == 0) {
-          const half* address = activation + (first + group) * 16;
-          input_first = *reinterpret_cast<const uint4*>(address);
-          input_second = *reinterpret_cast<const uint4*>(address + 8);
-        }
-        MMA(accumulator[part], input_first.x, input_first.y,
-            weight_first[group].x, weight_first[group].y);
-        MMA(accumulator[part], input_first.z, input_first.w,
-            weight_first[group].z, weight_first[group].w);
-        MMA(accumulator[part], input_second.x, input_second.y,
-            weight_second[group].x, weight_second[group].y);
-        MMA(accumulator[part], input_second.z, input_second.w,
-            weight_second[group].z, weight_second[group].w);
-      }
+      __syncwarp();
     }
   }
   if (lane == 0) {
@@ -202,13 +220,16 @@ void sm70_fp16_candidate_scores_out(torch::Tensor scores, torch::Tensor input,
   // The qualified wider shard's multirow cuBLAS projection uses two K
   // partitions; a single row and the narrower shard retain one chain.
   const bool two_part = input.size(0) > 1 && weight.size(0) > 65536;
-  auto kernel = width == 2560
-                    ? (two_part ? fp16_candidate_scores_sm70_kernel<2560, 2>
-                                : fp16_candidate_scores_sm70_kernel<2560, 1>)
-                    : (two_part ? fp16_candidate_scores_sm70_kernel<5120, 2>
-                                : fp16_candidate_scores_sm70_kernel<5120, 1>);
-  kernel<<<dim3(input.size(0), ids.size(1)), 32, 0,
-           at::cuda::getCurrentCUDAStream()>>>(
+  constexpr int kWarps = 8;
+  const dim3 grid(input.size(0), (ids.size(1) + kWarps - 1) / kWarps);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto kernel =
+      width == 2560
+          ? (two_part ? fp16_candidate_scores_sm70_kernel<2560, 2, kWarps>
+                      : fp16_candidate_scores_sm70_kernel<2560, 1, kWarps>)
+          : (two_part ? fp16_candidate_scores_sm70_kernel<5120, 2, kWarps>
+                      : fp16_candidate_scores_sm70_kernel<5120, 1, kWarps>);
+  kernel<<<grid, kWarps * 32, 0, stream>>>(
       reinterpret_cast<half*>(scores.data_ptr()),
       reinterpret_cast<const half*>(input.data_ptr()),
       reinterpret_cast<const half*>(weight.data_ptr()), ids.data_ptr<int>(),

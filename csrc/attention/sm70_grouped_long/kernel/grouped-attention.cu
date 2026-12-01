@@ -5845,7 +5845,7 @@ void resolve_e4m3_split160_workspace(at::Tensor& partial, at::Tensor& lse,
                                      int& max_splits) {
   const int64_t kv_heads = panels / std::max<int64_t>(1, batch_size);
   const int base_splits =
-      query_len == 1 ? 240 : (query_len <= 4 ? 160 : 80);
+      query_len == 1 ? 240 : (query_len <= 5 ? 160 : 80);
   const int target_splits = std::max(
       20, base_splits / static_cast<int>(std::max<int64_t>(1, batch_size)));
   const int64_t panel_splits = panels * target_splits;
@@ -6058,7 +6058,7 @@ at::Tensor private_grouped_e4m3_fp32_paged(
                                   stream, partial_ptr, lse_ptr, max_splits);
   const int64_t max_possible_kv = block_table.size(1) * k.size(1);
   const int panel_split_cap = std::max(
-      20, (row_tiles == 1 ? 240 : (query_len <= 4 ? 160 : 80)) /
+      20, (row_tiles == 1 ? 240 : (query_len <= 5 ? 160 : 80)) /
               static_cast<int>(std::max<int64_t>(1, batch_size)));
   const int l2_split_cap = std::max(
       10,
@@ -6368,7 +6368,7 @@ at::Tensor private_grouped_int8_pth_fp32_paged(
                                   stream, partial_ptr, lse_ptr, max_splits);
   const int64_t max_possible_kv = block_table.size(1) * k.size(1);
   const int panel_split_cap = std::max(
-      20, (row_tiles == 1 ? 240 : (query_len <= 4 ? 160 : 80)) /
+      20, (row_tiles == 1 ? 240 : (query_len <= 5 ? 160 : 80)) /
               static_cast<int>(std::max<int64_t>(1, batch_size)));
   const int l2_split_cap = std::max(
       10,

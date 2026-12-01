@@ -418,6 +418,7 @@ if TYPE_CHECKING:
     VLLM_SM70_DFLASH2_FUSED_GDN_METADATA: bool = False
     VLLM_SM70_MTP4_SHARED_GDN_METADATA: bool = True
     VLLM_SM70_MTP4_FUSED_GDN_METADATA: bool = True
+    VLLM_SM70_MTP_HOT_NVFP4_VOCAB: int = 73728
     VLLM_SM70_DFLASH2_GDN_METADATA_SHADOW: bool = False
     VLLM_SM70_DFLASH2_GDN_SYNC_ASSERT: bool = False
     VLLM_SM70_DFLASH2_FUSED_GDN_VERIFY: bool = False
@@ -6553,6 +6554,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("Gated DeltaNet",),
+        user_visible=False,
+    ),
+    # Balanced hot-vocabulary size for SM70 NVFP4 MTP draft head (0 disables).
+    "VLLM_SM70_MTP_HOT_NVFP4_VOCAB": env_var(
+        lambda: int(os.getenv("VLLM_SM70_MTP_HOT_NVFP4_VOCAB", "73728")),
+        description=(
+            "Number of high-frequency vocabulary rows quantized into the SM70 "
+            "NVFP4 MTP draft head (73728 = 65536 core BPE + 8192 Chinese). "
+            "Set 0 to disable."
+        ),
+        category="configuration",
+        declared_default="73728",
+        effective_default="73728",
+        automatic_conditions=(),
+        acceleration_paths=("Speculative Decoding",),
         user_visible=False,
     ),
     # Debug-only oracle: materialize the legacy advanced-indexing contract and

@@ -253,7 +253,7 @@ def _dflash2_gdn_group_metadata_kernel(
     if USE_SEQ_LEN_START:
         seq_len = tl.load(seq_lens + rows, mask=live_state_mask, other=0)
         state_columns = columns + tl.maximum((seq_len - 1) // MAMBA_BLOCK_SIZE, 0)
-        live_state_mask &= state_columns < block_table_stride
+    live_state_mask &= state_columns < block_table_stride
     state_ids = tl.load(
         block_table + rows * block_table_stride + state_columns,
         mask=live_state_mask,
@@ -2077,6 +2077,15 @@ def prepare_dflash2_gdn_group_metadata(
     ):
         return None
 
+    min_block_cols = width
+    if mamba_cache_mode == "none":
+        from vllm.model_executor.layers.mamba.gdn.spec_replay import (
+            spec_replay_enabled,
+        )
+
+        if spec_replay_enabled(first_builder.vllm_config):
+            min_block_cols = 1
+
     input_tables: list[torch.Tensor] = []
     output_states: list[torch.Tensor] = []
     builder_ids: list[int] = []
@@ -2104,7 +2113,7 @@ def prepare_dflash2_gdn_group_metadata(
             or block_table.dtype != torch.int32
             or block_table.ndim != 2
             or block_table.shape[0] < num_spec_decodes
-            or block_table.shape[1] < width
+            or block_table.shape[1] < min_block_cols
             or not block_table.is_contiguous()
             or state_output.device != num_accepted_tokens.device
             or state_output.dtype != torch.int32

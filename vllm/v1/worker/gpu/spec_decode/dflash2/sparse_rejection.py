@@ -605,7 +605,19 @@ def try_dflash2_sparse_target_rejection(
         int(input_batch.cu_num_logits_np[-1]) >= 2
         and getattr(states, "vocab_size", 0) >= 32768
     )
-    probe_k = _TARGET_PROBE_K if retain_ties else req_top_k + 1
+    penalties = rejection_sampler.sampler.penalties_state
+    has_penalties = bool(np.any(penalties.use_penalty[idx]))
+    if retain_ties:
+        # When penalties are absent and req_top_k <= 20, probing req_top_k + 4
+        # (24) retains cutoff-tie slack while keeping MTPBoundedTargetHead's
+        # 64-candidate FP8->FP16 certification margin wide (~40 ranks).
+        probe_k = (
+            min(_TARGET_PROBE_K, req_top_k + 4)
+            if (not has_penalties and req_top_k <= 20)
+            else _TARGET_PROBE_K
+        )
+    else:
+        probe_k = req_top_k + 1
     fallback = None
     if retain_ties and hasattr(model, "get_compact_target_probe_with_fallback"):
         target_topk_ids, target_topk_logits, fallback = (
@@ -622,8 +634,7 @@ def try_dflash2_sparse_target_rejection(
             sample_hidden_states, probe_k
         )
     floors = None
-    penalties = rejection_sampler.sampler.penalties_state
-    if np.any(penalties.use_penalty[idx]):
+    if has_penalties:
         # The contract admits penalties only on this wide, tie-retaining probe.
         floors = _penalize_probe(
             target_topk_logits,

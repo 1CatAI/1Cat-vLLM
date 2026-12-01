@@ -12,16 +12,23 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 import vllm.envs as envs
 from vllm import _sm70_ops as sm70_ops
 from vllm._sm70.policy import NativeBindings, call_native, register_policy_op
 from vllm.config.sm70_native import capture_linear_native_config
+from vllm.distributed.parallel_state import (
+    get_tp_group,
+    model_parallel_is_initialized,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.qwen3_5_mtp_sm70_head import (
+    _DEFAULT_RANKING,
     _hot_rows,
     _mtp_head_shard_rows,
+    load_hot_ranking,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -473,6 +480,133 @@ register_policy_op(
 )
 
 
+@triton.jit
+def _remap_hot_pair_ids(Pairs, HotIds, HotCount: tl.constexpr):
+    row = tl.program_id(0)
+    local_id = tl.load(Pairs + row * 2 + 1).to(tl.int32)
+    local_id = tl.maximum(0, tl.minimum(local_id, HotCount - 1))
+    global_id = tl.load(HotIds + local_id)
+    tl.store(Pairs + row * 2 + 1, global_id.to(tl.float32))
+
+
+def _hot_nvfp4_head(
+    x,
+    codes,
+    scales,
+    global_scale,
+    hot_ids,
+    native_policy=None,
+):
+    x = x.contiguous()
+    rows = x.shape[0]
+    hot = hot_ids.shape[0]
+    logits = torch.empty(rows, hot, device=x.device, dtype=torch.float16)
+    split_k = (
+        16 if ((x.shape[1] // 16) % 16 == 0 and (rows > 16 or hot >= 16384)) else 8
+    )
+    call_native(
+        sm70_ops.nvfp4_qpn2_gemm_sm70_out,
+        native_policy,
+        logits,
+        x,
+        codes,
+        scales,
+        global_scale,
+        split_k,
+        2,
+    )
+    pairs = torch.empty((rows, 2), device=x.device, dtype=torch.float32)
+    if hasattr(torch.ops._C, "sm70_mtp_hot_local_top1_out"):
+        torch.ops._C.sm70_mtp_hot_local_top1_out(pairs, logits, hot_ids)
+    else:
+        partial = torch.empty(
+            (rows, (hot + 511) // 512, 2), device=x.device, dtype=torch.float32
+        )
+        torch.ops._C.qwen38_mtp_local_top1_sm70_out(pairs, partial, logits, hot, 0)
+        _remap_hot_pair_ids[(rows,)](pairs, hot_ids, hot, num_warps=1)
+    return pairs
+
+
+def _hot_nvfp4_head_fake(
+    x,
+    codes,
+    scales,
+    global_scale,
+    hot_ids,
+    native_policy=None,
+):
+    return x.new_empty((x.shape[0], 2), dtype=torch.float32)
+
+
+register_policy_op(
+    "sm70_mtp_hot_nvfp4_head",
+    "(Tensor x, Tensor codes, Tensor scales, float global_scale, "
+    "Tensor hot_ids, str[]? native_policy=None) -> Tensor",
+    _hot_nvfp4_head,
+    _hot_nvfp4_head_fake,
+)
+
+
+def _build_balanced_hot_vocab_ids(vocab: int, hot_total: int) -> torch.Tensor:
+    """Build deterministic sorted global hot token IDs combining mandatory
+    special tokens, top BPE English/code tokens, and frequency-ranked tokens
+    (including Chinese/multilingual) from the shipped ranking asset."""
+    seen = bytearray(vocab)
+    selected: list[int] = []
+
+    mandatory: list[int] = []
+    ranking_list: list[int] = []
+    if _DEFAULT_RANKING.is_file():
+        obj = torch.load(str(_DEFAULT_RANKING), map_location="cpu", weights_only=True)
+        if isinstance(obj, dict):
+            if "mandatory_token_ids" in obj:
+                mandatory = [int(v) for v in obj["mandatory_token_ids"].tolist()]
+            if "global_ranking" in obj:
+                ranking_list = [int(v) for v in obj["global_ranking"].tolist()]
+        else:
+            ranking_list = [
+                int(v) for v in load_hot_ranking(str(_DEFAULT_RANKING)).tolist()
+            ]
+    else:
+        mandatory = list(range(max(0, vocab - 280), vocab))
+
+    for tid in mandatory:
+        if 0 <= tid < vocab and not seen[tid]:
+            seen[tid] = 1
+            selected.append(tid)
+            if len(selected) >= hot_total:
+                break
+
+    # Prioritize BPE merge-order English/code tokens first so code acceptance is
+    # preserved (~99.8%+), then fill the rest with frequency-ranked tokens
+    # (covering Chinese and domain tokens).
+    bpe_budget = min(65536, hot_total)
+    for tid in range(min(bpe_budget, vocab)):
+        if len(selected) >= hot_total:
+            break
+        if not seen[tid]:
+            seen[tid] = 1
+            selected.append(tid)
+
+    for tid in ranking_list:
+        if len(selected) >= hot_total:
+            break
+        if 0 <= tid < vocab and not seen[tid]:
+            seen[tid] = 1
+            selected.append(tid)
+
+    if len(selected) < hot_total:
+        for tid in range(vocab):
+            if len(selected) >= hot_total:
+                break
+            if not seen[tid]:
+                seen[tid] = 1
+                selected.append(tid)
+
+    selected.sort()
+    return torch.tensor(selected, dtype=torch.int64)
+
+
 class MTPRefinedHead(nn.Module):
     """Score original weights for candidates from a complete-vocabulary proposal."""
 
@@ -505,14 +639,176 @@ class MTPRefinedHead(nn.Module):
             and rows % 32 == 0
             and width % 16 == 0
         )
+        thresholds = torch.tensor(
+            [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=head.weight.device
+        )
+        self._hot_direct = False
+        if model_parallel_is_initialized():
+            tp_group = get_tp_group()
+            world_size = tp_group.world_size
+            tp_rank = tp_group.rank_in_group
+        else:
+            tp_group = None
+            world_size = 1
+            tp_rank = 0
+        full_vocab = rows * world_size
+        hot_total = int(envs.VLLM_SM70_MTP_HOT_NVFP4_VOCAB)
+        use_hot_direct = bool(
+            not self.qpn8_channel_fp8
+            and full_vocab == 248320
+            and 0 < hot_total < full_vocab
+            and hot_total % (32 * world_size) == 0
+            and hasattr(torch.ops._C, "qwen38_mtp_local_top1_sm70_out")
+        )
+        if use_hot_direct:
+            per_rank = hot_total // world_size
+            device = head.weight.device
+            all_hot = _build_balanced_hot_vocab_ids(full_vocab, hot_total)
+            owner = all_hot // rows
+            owned_global = all_hot[owner == tp_rank]
+            owned_local = (owned_global - self.start).to(device=device)
+            dense = head.weight.detach() if self.reference_mma else None
+            if dense is not None:
+                local_max = (
+                    float(dense[owned_local].abs().max().float().item())
+                    if owned_local.numel() > 0
+                    else 0.0
+                )
+            else:
+                owned_fp16 = (
+                    _hot_rows(head, owned_local)
+                    if owned_local.numel() > 0
+                    else torch.empty((0, width), dtype=torch.float16, device=device)
+                )
+                local_max = (
+                    float(owned_fp16.abs().max().float().item())
+                    if owned_fp16.numel() > 0
+                    else 0.0
+                )
+            if world_size > 1 and tp_group is not None:
+                max_t = torch.tensor([local_max], dtype=torch.float32, device=device)
+                dist.all_reduce(
+                    max_t, op=dist.ReduceOp.MAX, group=tp_group.device_group
+                )
+                local_max = float(max_t.item())
+            global_scale = max(local_max, 1e-12) / 2688.0
+            self.global_scale = global_scale
+
+            n_owned = int(owned_local.numel())
+            owned_packed = torch.empty(
+                (n_owned, width // 2), device=device, dtype=torch.uint8
+            )
+            owned_scales = torch.empty(
+                (n_owned, width // 16), device=device, dtype=torch.float8_e4m3fn
+            )
+            for begin in range(0, n_owned, 512):
+                end = min(begin + 512, n_owned)
+                chunk_fp16 = (
+                    dense[owned_local[begin:end]]
+                    if dense is not None
+                    else owned_fp16[begin:end]
+                )
+                values = chunk_fp16.float().reshape(-1, width // 16, 16)
+                scale = (values.abs().amax(-1) / 6 / global_scale).to(
+                    torch.float8_e4m3fn
+                )
+                effective = (
+                    (scale.float() * global_scale).half().float().clamp_min(1e-12)
+                )
+                code = torch.bucketize(
+                    (values.abs() / effective.unsqueeze(-1)).contiguous(), thresholds
+                ).to(torch.uint8)
+                code |= (values < 0).to(torch.uint8) * 8
+                flat = code.flatten(1)
+                owned_packed[begin:end] = flat[:, ::2] | (flat[:, 1::2] << 4)
+                owned_scales[begin:end] = scale
+
+            my_start = tp_rank * per_rank
+            my_end = my_start + per_rank
+            if world_size == 1 or tp_group is None:
+                my_packed = owned_packed
+                my_scales = owned_scales
+            else:
+                my_packed = torch.empty(
+                    (per_rank, width // 2), device=device, dtype=torch.uint8
+                )
+                my_scales = torch.empty(
+                    (per_rank, width // 16), device=device, dtype=torch.float8_e4m3fn
+                )
+                chunk_sz = 4096
+                for src in range(world_size):
+                    src_positions = torch.nonzero(owner == src, as_tuple=False).reshape(
+                        -1
+                    )
+                    src_count = int(src_positions.numel())
+                    if src_count == 0:
+                        continue
+                    src_global_rank = tp_group.ranks[src]
+                    for off in range(0, src_count, chunk_sz):
+                        cur = min(chunk_sz, src_count - off)
+                        if tp_rank == src:
+                            buf_p = owned_packed[off : off + cur].contiguous()
+                            buf_s = (
+                                owned_scales[off : off + cur]
+                                .view(torch.uint8)
+                                .contiguous()
+                            )
+                        else:
+                            buf_p = torch.empty(
+                                (cur, width // 2), device=device, dtype=torch.uint8
+                            )
+                            buf_s = torch.empty(
+                                (cur, width // 16), device=device, dtype=torch.uint8
+                            )
+                        dist.broadcast(
+                            buf_p, src=src_global_rank, group=tp_group.device_group
+                        )
+                        dist.broadcast(
+                            buf_s, src=src_global_rank, group=tp_group.device_group
+                        )
+                        pos_chunk = src_positions[off : off + cur]
+                        hit = (pos_chunk >= my_start) & (pos_chunk < my_end)
+                        if bool(hit.any()):
+                            src_idx = (
+                                torch.nonzero(hit, as_tuple=False)
+                                .reshape(-1)
+                                .to(device=device)
+                            )
+                            dst_idx = (pos_chunk[hit] - my_start).to(device=device)
+                            my_packed[dst_idx] = buf_p[src_idx]
+                            my_scales.view(torch.uint8)[dst_idx] = buf_s[src_idx]
+                        del buf_p, buf_s
+                del owned_packed, owned_scales
+            codes, scales = torch.ops._C.nvfp4_qpn2_prepare_sm70(my_packed, my_scales)
+            if (
+                per_rank < 16384
+                and hasattr(torch.ops._C, "nvfp4_qpn2_bundle_sm70")
+                and per_rank % 32 == 0
+                and width % 64 == 0
+            ):
+                codes, scales = torch.ops._C.nvfp4_qpn2_bundle_sm70(codes, scales)
+            self.register_buffer("codes", codes, persistent=False)
+            self.register_buffer("scales", scales, persistent=False)
+            self.register_buffer(
+                "hot_ids",
+                all_hot[my_start:my_end].to(device=device, dtype=torch.int32),
+                persistent=False,
+            )
+            self._hot_direct = True
+            logger.info_once(
+                "SM70 MTP balanced hot-vocabulary NVFP4 draft head enabled: "
+                "%d total hot ids (%d rows/rank, direct NVFP4 top-1, "
+                "zero target drift).",
+                hot_total,
+                per_rank,
+            )
+            return
+
         packed = torch.empty(
             rows, width // 2, device=head.weight.device, dtype=torch.uint8
         )
         raw_scales = torch.empty(
             rows, width // 16, device=head.weight.device, dtype=torch.float8_e4m3fn
-        )
-        thresholds = torch.tensor(
-            [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=head.weight.device
         )
         if self.qpn8_channel_fp8:
             # Reuse the target head's resident QPN8 FP8 weights directly for
@@ -629,6 +925,16 @@ class MTPRefinedHead(nn.Module):
             or not 1 <= hidden_states.shape[0] <= _MAX_ROWS
         ):
             return None
+        if self._hot_direct:
+            return self.native_ops.invoke(
+                torch.ops.vllm.sm70_mtp_hot_nvfp4_head,
+                hidden_states,
+                self.codes,
+                self.scales,
+                self.global_scale,
+                self.hot_ids,
+                self.native_ops.arguments,
+            )
         if self.qpn8_channel_fp8:
             return self.native_ops.invoke(
                 torch.ops.vllm.sm70_mtp_refined_head_qpn8_fp8,

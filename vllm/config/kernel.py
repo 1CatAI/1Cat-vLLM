@@ -1316,7 +1316,7 @@ class KernelConfig:
             self.sm70_gdn_spec_replay = bool(
                 prefer
                 and cache is not None
-                and getattr(cache, "mamba_cache_mode", None) == "align"
+                and getattr(cache, "mamba_cache_mode", None) in ("align", "none")
                 and getattr(cache, "mamba_ssm_cache_dtype", "auto")
                 in ("auto", "float32")
                 and spec is not None

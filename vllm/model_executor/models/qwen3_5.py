@@ -460,6 +460,7 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
             apply_gdn_ba_verify,
         )
 
+        zero_copy_spec_split = False
         fused_verify_projection = None
         if not _sm70_gdn_projection_dump_requested(layer_name):
             fused_verify_projection = apply_gdn_ba_verify(self, hidden_states)
@@ -535,7 +536,150 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 b = ba[..., :ba_size]
                 a = _sm70_compile_graph_slice_dim(ba, -1, ba_size, ba_size)
         else:
-            mixed_qkvzba, _ = self.in_proj_qkvz(hidden_states)
+            self._sm70_conv1d_fused_done = False
+            self._sm70_fused_norm_z = None
+            self._sm70_norm_fused_done = False
+            _lm = None
+            _pure_spec = False
+            _fused_norm_ok = False
+            if (
+                not torch.compiler.is_compiling()
+                and 1 <= num_tokens <= 64
+                and self.head_v_dim == 128
+                and z_size % 128 == 0
+                and not self.gdn_policy.projection.mixed_qkv_contiguous
+                and getattr(self, "verification_update", None) is not None
+            ):
+                from vllm.forward_context import get_forward_context
+
+                _am = get_forward_context().attn_metadata
+                _lm = _am.get(self.prefix) if isinstance(_am, dict) else None
+                _pure_spec = (
+                    _lm is not None
+                    and getattr(_lm, "num_prefills", 1) == 0
+                    and getattr(_lm, "num_decodes", 1) == 0
+                    and getattr(_lm, "num_spec_decodes", 0) > 0
+                )
+                _fused_norm_ok = (
+                    _pure_spec
+                    and self.norm.weight.shape == (128,)
+                    and self.norm.weight.is_contiguous()
+                    and self.norm.group_size is None
+                    and self.norm.norm_before_gate
+                    and self.norm.activation in ("silu", "swish")
+                    and hasattr(torch.ops._C, "sm70_gdn_verify_gated_norm_out")
+                )
+
+            mixed_qkvzba = None
+            if (
+                _fused_norm_ok
+                and _lm is not None
+                and _lm.num_spec_decodes == 1
+                and 1 <= num_tokens <= 8
+                and hidden_states.ndim == 2
+                and hidden_states.dtype == torch.float16
+                and hidden_states.size(1) == 5120
+                and getattr(self.in_proj_qkvz, "sm70_nvfp4_qpn2_native", False)
+                and self.conv1d.bias is None
+                and self.activation in ("silu", "swish")
+                and not self.gqa_interleaved_layout
+                and self.head_k_dim == 128
+                and qkv_size % 32 == 0
+                and self.conv1d.weight.shape == (qkv_size, 1, 4)
+                and self.conv1d.weight.dtype == torch.float16
+                and _lm.spec_sequence_masks is not None
+                and _lm.ddtree_parent_ids is None
+                and _lm.spec_query_start_loc is not None
+                and _lm.spec_query_start_loc.dtype == torch.int32
+                and _lm.spec_query_start_loc.numel() >= 2
+                and _lm.spec_query_start_loc.is_contiguous()
+                and _lm.spec_state_indices_tensor is not None
+                and _lm.spec_state_indices_tensor.dtype == torch.int32
+                and _lm.spec_state_indices_tensor.ndim == 2
+                and _lm.spec_state_indices_tensor.shape[0] >= 1
+                and hasattr(torch.ops._C, "nvfp4_qpn2_gdn_in_conv1d_sm70_out")
+            ):
+                _slot_sel = _lm.spec_state_slot_selectors
+                if _slot_sel is None or _slot_sel.numel() == 0:
+                    _slot_sel = _lm.num_accepted_tokens
+                _kv_cache = getattr(self, "kv_cache", None)
+                if (
+                    _slot_sel is not None
+                    and _slot_sel.dtype == torch.int32
+                    and _slot_sel.numel() >= 1
+                    and _slot_sel.is_contiguous()
+                    and _kv_cache is not None
+                    and _kv_cache[0].numel() > 0
+                ):
+                    from vllm.model_executor.layers.mamba.mamba_utils import (
+                        is_conv_state_dim_first,
+                    )
+                    from vllm.model_executor.layers.quantization import (
+                        sm70_turbomind as _sm70_tm,
+                    )
+                    from vllm.model_executor.layers.quantization.utils import (
+                        sm70_nvfp4_native as _sm70_nvfp4_native,
+                    )
+
+                    _conv_state = (
+                        _kv_cache[0]
+                        if is_conv_state_dim_first()
+                        else _kv_cache[0].transpose(-1, -2)
+                    )
+                    _state = getattr(self.in_proj_qkvz, _sm70_tm.STATE_ATTR, None)
+                    _logical_n = self.in_proj_qkvz.output_size_per_partition
+                    _padded_n = int(
+                        getattr(
+                            self.in_proj_qkvz,
+                            "sm70_nvfp4_qpn2_output_size",
+                            _logical_n,
+                        )
+                    )
+                    if (
+                        _state is not None
+                        and _conv_state.dtype == torch.float16
+                        and _conv_state.ndim == 3
+                        and _conv_state.shape[1] == qkv_size
+                        and _conv_state.shape[2] >= num_tokens + 2
+                        and _padded_n % 32 == 0
+                        and qkv_size <= _padded_n
+                        and 0.0
+                        < float(_state.global_scale)
+                        <= 65504.0 / (16384.0 * 480.0)
+                    ):
+                        _x_2d = (
+                            hidden_states
+                            if hidden_states.stride(1) == 1
+                            else hidden_states.contiguous()
+                        )
+                        _sm70_nvfp4_native.drain_prefill_prefetcher(_x_2d.device)
+                        _out_2d = torch.empty(
+                            (num_tokens, _padded_n),
+                            dtype=torch.float16,
+                            device=hidden_states.device,
+                        )
+                        torch.ops._C.nvfp4_qpn2_gdn_in_conv1d_sm70_out(
+                            _out_2d,
+                            _x_2d,
+                            _state.weight,
+                            _state.scales,
+                            float(_state.global_scale),
+                            self.conv1d.weight.view(qkv_size, 4),
+                            _conv_state,
+                            _lm.spec_state_indices_tensor[:1, 0],
+                            _slot_sel[:1],
+                            _lm.spec_query_start_loc[:2],
+                            qkv_size,
+                        )
+                        mixed_qkvzba = _out_2d[:, :_logical_n]
+                        self._sm70_conv1d_fused_done = True
+                        logger.info_once(
+                            "SM70 fused NVFP4 GDN in_proj + causal conv1d route hit.",
+                            scope="local",
+                        )
+
+            if mixed_qkvzba is None:
+                mixed_qkvzba, _ = self.in_proj_qkvz(hidden_states)
             mixed_qkvzba = _sm70_dump_gdn_projection_tensor(
                 "in_proj_qkvzba", layer_name, mixed_qkvzba
             )
@@ -544,6 +688,31 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
             a_start = ba_start + ba_size
             mixed_qkv = mixed_qkvzba[..., :qkv_size]
             if (
+                _pure_spec
+                and mixed_qkvzba.ndim == 2
+                and mixed_qkvzba.dtype == torch.float16
+                and mixed_qkvzba.stride(1) == 1
+                and hasattr(torch.ops._C, "sm70_gdn_rmsnorm_gated_out")
+            ):
+                zero_copy_spec_split = True
+            if zero_copy_spec_split:
+                z = mixed_qkvzba[:, z_start:ba_start].as_strided(
+                    (num_tokens, z_size // 128, 128),
+                    (mixed_qkvzba.stride(0), 128, 1),
+                )
+                b = mixed_qkvzba[:, ba_start:a_start]
+                a = mixed_qkvzba[:, a_start : a_start + ba_size]
+                if _fused_norm_ok:
+                    self._sm70_fused_norm_z = z
+                    logger.info_once(
+                        "SM70 fused GDN verify + gated RMSNorm route hit.",
+                        scope="local",
+                    )
+                logger.info_once(
+                    "SM70 zero-copy strided QKVZBA verifier split route hit.",
+                    scope="local",
+                )
+            elif (
                 self.enable_sm70_dflash2_fused_gdn_combined_split
                 and _can_implement_sm70_combined_gdn_split(
                     num_tokens, mixed_qkvzba.dtype, qkv_size, z_size, ba_size
@@ -573,17 +742,18 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
         if self.gdn_policy.projection.mixed_qkv_contiguous:
             mixed_qkv = mixed_qkv.contiguous()
         z = _sm70_dump_gdn_projection_tensor("split_z", layer_name, z)
-        if (
-            self.head_v_dim == 128
-            and z.ndim == 2
-            and z.dtype == torch.float16
-            and has_sm70_27b_prefill_ops()
-        ):
-            z = z.view(z.size(0), -1, 128)
-        else:
-            z = z.contiguous().reshape(z.size(0), -1, self.head_v_dim)
-        b = b.contiguous()
-        a = a.contiguous()
+        if not zero_copy_spec_split:
+            if (
+                self.head_v_dim == 128
+                and z.ndim == 2
+                and z.dtype == torch.float16
+                and has_sm70_27b_prefill_ops()
+            ):
+                z = z.view(z.size(0), -1, 128)
+            else:
+                z = z.contiguous().reshape(z.size(0), -1, self.head_v_dim)
+            b = b.contiguous()
+            a = a.contiguous()
 
         core_attn_out = self._allocate_core_attn_out(mixed_qkv, a, b, hidden_states)
         conv_state_cache, ssm_state_cache = _resolve_qwen_gdn_kv_cache_args(
