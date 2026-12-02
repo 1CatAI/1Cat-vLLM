@@ -609,8 +609,15 @@ _EXT = None
 _COUNTERS: dict[int, torch.Tensor] = {}
 _MAX_COUNTERS = 16384
 _LOCAL_SPLITS = int(os.environ.get("INK_ATTN_LOCAL_SPLITS", "16"))
-_GLOBAL_SPLITS = int(os.environ.get("INK_ATTN_GLOBAL_SPLITS", "64"))
-_GLOBAL_CTAS = int(os.environ.get("INK_ATTN_GLOBAL_CTAS", "256"))
+_GLOBAL_SPLITS_ENV = os.environ.get("INK_ATTN_GLOBAL_SPLITS")
+_GLOBAL_CTAS_ENV = os.environ.get("INK_ATTN_GLOBAL_CTAS")
+_GLOBAL_SPLITS = int(_GLOBAL_SPLITS_ENV) if _GLOBAL_SPLITS_ENV is not None else 64
+_GLOBAL_CTAS = int(_GLOBAL_CTAS_ENV) if _GLOBAL_CTAS_ENV is not None else 256
+# NaN-preserving FP8 decode uses fewer registers (168 vs 254 for FP16) and
+# benefits from a higher split/CTA budget on SM70; keep FP16 defaults untouched
+# and always honor explicit INK_ATTN_GLOBAL_SPLITS / INK_ATTN_GLOBAL_CTAS overrides.
+_FP8_GLOBAL_SPLITS = int(_GLOBAL_SPLITS_ENV) if _GLOBAL_SPLITS_ENV is not None else 108
+_FP8_GLOBAL_CTAS = int(_GLOBAL_CTAS_ENV) if _GLOBAL_CTAS_ENV is not None else 432
 
 
 def _ext():
@@ -702,13 +709,17 @@ def plan_decode_splits(
     num_kv_heads: int,
     max_query_len: int,
     rel_extent: int = 1024,
+    *,
+    is_fp8_kv: bool = False,
 ) -> int:
     """KV split count (CTAs per request x KV head x token group). Depends on
-    the batch only, so it holds for every replay of a CUDA graph."""
+    the batch and KV dtype only, so it holds for every replay of a CUDA graph."""
     ntg = 1 if max_query_len <= 4 else 2
     work = num_reqs * num_kv_heads * ntg
     if is_local:
         return max(1, min(_LOCAL_SPLITS, 128 // work))
+    if is_fp8_kv:
+        return max(1, min(_FP8_GLOBAL_SPLITS, _FP8_GLOBAL_CTAS // work))
     return max(1, min(_GLOBAL_SPLITS, _GLOBAL_CTAS // work))
 
 

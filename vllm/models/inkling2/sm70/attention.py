@@ -936,7 +936,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             softmax_scale=self.scaling,
             window=self.sliding_window if self.is_local else 0,
             num_splits=plan_decode_splits(
-                self.is_local, md.num_reqs, self.num_kv_heads, md.max_query_len
+                self.is_local,
+                md.num_reqs,
+                self.num_kv_heads,
+                md.max_query_len,
+                is_fp8_kv=(kv_cache.dtype == torch.float8_e4m3fn),
             ),
             qk_clip=self.qk_clip,
             rel_clip=self.rel_clip,

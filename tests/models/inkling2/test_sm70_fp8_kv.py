@@ -470,3 +470,44 @@ def test_production_kv_conv_prologue_non_monotonic_pages_and_sentinels() -> None
             )
             torch.accelerator.synchronize()
             assert (o_fp8 - o_deq).abs().max().item() == 0.0
+
+
+def test_fp8_decode_split_policy_and_override() -> None:
+    """FP8 global decode defaults to 108/432, FP16 keeps 64/256, and explicit
+    INK_ATTN_GLOBAL_SPLITS / INK_ATTN_GLOBAL_CTAS overrides always apply."""
+    import os
+    import subprocess
+    import sys
+
+    from vllm.models.inkling2.sm70.ops.decode_attention import plan_decode_splits
+
+    # Default process (no env overrides): FP16 untouched, FP8 uses 108/432.
+    assert plan_decode_splits(False, 1, 4, 1, is_fp8_kv=False) == 64
+    assert plan_decode_splits(False, 2, 4, 1, is_fp8_kv=False) == 32
+    assert plan_decode_splits(False, 4, 4, 1, is_fp8_kv=False) == 16
+    assert plan_decode_splits(False, 1, 4, 1, is_fp8_kv=True) == 108
+    assert plan_decode_splits(False, 2, 4, 1, is_fp8_kv=True) == 54
+    assert plan_decode_splits(False, 4, 4, 1, is_fp8_kv=True) == 27
+    # Local sliding-window layers stay unaffected.
+    assert plan_decode_splits(True, 1, 4, 1, is_fp8_kv=True) == plan_decode_splits(
+        True, 1, 4, 1, is_fp8_kv=False
+    )
+
+    # Explicit env override must fall back cleanly to 64/256 for FP8 too.
+    env = os.environ.copy()
+    env["INK_ATTN_GLOBAL_SPLITS"] = "64"
+    env["INK_ATTN_GLOBAL_CTAS"] = "256"
+    code = (
+        "from vllm.models.inkling2.sm70.ops.decode_attention import plan_decode_splits;"
+        "assert plan_decode_splits(False, 1, 4, 1, is_fp8_kv=True) == 64;"
+        "assert plan_decode_splits(False, 4, 4, 1, is_fp8_kv=True) == 16;"
+        "print('OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "OK" in proc.stdout
