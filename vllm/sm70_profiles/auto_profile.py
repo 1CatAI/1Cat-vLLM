@@ -309,6 +309,32 @@ def resolve_sm70_auto_profile(
             }
             engine_args.speculative_config = spec_cfg
             report.applied_defaults["speculative_config"] = "mtp4"
+    elif (
+        spec_cfg is None
+        and family == "inkling2"
+        and is_server
+        and not mtp_opt_out
+        and "speculative_config" not in explicit_flags
+    ):
+        text_cfg = getattr(model_config, "hf_text_config", None)
+        hf_cfg = getattr(model_config, "hf_config", None)
+        mtp_cfg = getattr(text_cfg, "mtp_config", None) or getattr(
+            hf_cfg, "mtp_config", None
+        )
+        if mtp_cfg:
+            block_sz = (
+                int(mtp_cfg.get("block_size", 8))
+                if isinstance(mtp_cfg, dict)
+                else int(getattr(mtp_cfg, "block_size", 8) or 8)
+            )
+            num_spec = max(1, block_sz - 1)
+            spec_cfg = {
+                "method": "dspark",
+                "num_speculative_tokens": num_spec,
+                "draft_sample_method": "probabilistic",
+            }
+            engine_args.speculative_config = spec_cfg
+            report.applied_defaults["speculative_config"] = f"dspark{num_spec}"
 
     # 2b. Complete partial --speculative-config cleanly (e.g. only {"model": "..."}).
     if isinstance(spec_cfg, dict):
@@ -319,7 +345,16 @@ def resolve_sm70_auto_profile(
                 report.applied_defaults["speculative_config.method"] = inferred
 
         spec_method = spec_cfg.get("method")
-        if spec_method == "dflash":
+        if spec_method == "dspark":
+            if "num_speculative_tokens" not in spec_cfg:
+                spec_cfg["num_speculative_tokens"] = 7
+                report.applied_defaults["speculative_config.num_speculative_tokens"] = 7
+            if "draft_sample_method" not in spec_cfg:
+                spec_cfg["draft_sample_method"] = "probabilistic"
+                report.applied_defaults["speculative_config.draft_sample_method"] = (
+                    "probabilistic"
+                )
+        elif spec_method == "dflash":
             if "num_speculative_tokens" not in spec_cfg:
                 spec_cfg["num_speculative_tokens"] = 7
                 report.applied_defaults["speculative_config.num_speculative_tokens"] = 7
@@ -513,13 +548,12 @@ def resolve_sm70_auto_profile(
         # Unknown host RAM conservatively maps to medium rather than high to avoid
         # unexpectedly allocating ~2 GiB GPU hot cache + giant pinned host pools.
         if vram_tier == "32gb" and host_ram_tier == "high":
-            # 131K hot tokens (0.77 GiB across 12 QSA layers) + 131K prefill stage
-            # (130 MiB) + 16K draft hot cache (16 MiB) saves ~1.13 GiB/GPU vs 262K
-            # so 700+ history blocks (~1.4M tokens) fit cleanly at 0.89 util with
-            # >2 GiB safety headroom and zero hit-rate loss for <=131K contexts.
-            _apply_kc("qsa_host_kv_hot_tokens", 131072, 8192)
-            _apply_kc("qsa_host_kv_draft_hot_tokens", 16384, None)
-            _apply_kc("qsa_host_kv_prefill_stage_tokens", 131072, 0)
+            # 262K hot tokens covers c=8 @ 64K (8 * 32K = 256K local under DCP=2)
+            # without PCIe miss thrashing, and 64K draft hot tokens (+48 MiB)
+            # eliminates 4-way set-associative conflicts at c=8 (8 * 2048 top-k).
+            _apply_kc("qsa_host_kv_hot_tokens", 262144, 8192)
+            _apply_kc("qsa_host_kv_draft_hot_tokens", 65536, None)
+            _apply_kc("qsa_host_kv_prefill_stage_tokens", 262144, 0)
             _apply_kc("qsa_host_kv_state_blocks", 176, 0)
             _apply_kc("qsa_host_kv_history_blocks", 768, 0)
         elif vram_tier == "32gb" and host_ram_tier in ("medium", "unknown"):
@@ -559,8 +593,47 @@ def resolve_sm70_auto_profile(
                 "applied conservative QSA host KV pool"
             )
 
+    elif family == "inkling2":
+        # Inkling 2 Mini (Loop architecture + DSpark7): uses custom rel_attention
+        # with float16 KV, bounded 2048-token prefill budget (fits comfortably in
+        # 32 GiB at ~30.4 GiB peak with 942K KV), and native inkling parsers.
+        if _can_set(
+            "kv_cache_dtype", getattr(engine_args, "kv_cache_dtype", "auto"), "auto"
+        ):
+            _apply("kv_cache_dtype", "float16")
+
+        if _can_set(
+            "enable_prefix_caching",
+            getattr(engine_args, "enable_prefix_caching", None),
+            None,
+        ):
+            _apply("enable_prefix_caching", True)
+
+        target_batched = 1024 if vram_tier == "16gb" else 2048
+        if _can_set(
+            "max_num_batched_tokens",
+            getattr(engine_args, "max_num_batched_tokens", None),
+            None,
+        ):
+            _apply("max_num_batched_tokens", target_batched)
+
+        target_seqs = 4 if vram_tier == "16gb" else 8
+        if _can_set("max_num_seqs", getattr(engine_args, "max_num_seqs", None), None):
+            _apply("max_num_seqs", target_seqs)
+
+        if is_server and _can_set(
+            "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+        ):
+            _apply("reasoning_parser", "inkling")
+
+        if vram_tier == "16gb":
+            report.degradations.append(
+                "vram_16gb: bounded Inkling2 max_num_batched_tokens=1024 "
+                "and max_num_seqs=4"
+            )
+
     else:
-        # Generic SM70 / Inkling2 / other hybrid models: safe conservative tuning.
+        # Generic SM70 / other hybrid models: safe conservative tuning.
         target_batched = 2048 if vram_tier == "16gb" else 4096
         target_seqs = 16 if vram_tier == "16gb" else 64
         if _can_set(

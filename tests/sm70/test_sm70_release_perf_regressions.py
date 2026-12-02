@@ -138,3 +138,23 @@ def test_push_allreduce_per_tile_epochs_and_branchless_nvfp4_clamp():
         REPO_ROOT / "csrc/sm70_turbomind/ops/nvfp4_grouped_decode_sm70.cu"
     ).read_text()
     assert "fminf(fmaxf(prod, -3.998046875f), 3.998046875f)" in cu
+
+
+def test_v156_engine_opt_guards():
+    gdn_src = (
+        REPO_ROOT / "vllm/model_executor/layers/fla/ops/sm70/gdn_prefill.py"
+    ).read_text()
+    assert "h_v == 3 * h_k" in gdn_src
+    assert "n_groups = h_k // 4" in gdn_src
+    assert "active_state = state_arg.index_select(0, safe_idx)" in gdn_src
+
+    sched_src = (REPO_ROOT / "vllm/v1/core/sched/scheduler.py").read_text()
+    assert "self._split_mtp_preserve_block_floor" in sched_src
+
+    ple_src = (REPO_ROOT / "vllm/v1/ple_offload/worker.py").read_text()
+    assert "def _effective_host_mem()" in ple_src
+    assert "Stopping PLE RAM prefault early" in ple_src
+
+    utils_src = (REPO_ROOT / "vllm/v1/worker/utils.py").read_text()
+    assert "unique_shards = kv_heads * dcp" in utils_src
+    assert "dcp_slot = in_head % dcp" in utils_src

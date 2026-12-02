@@ -477,6 +477,17 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.split_mtp_prefill_cap,
             self.max_num_scheduled_tokens,
         )
+        # Preserve full-block (2048-tok) concurrent prefill alignment for
+        # Flash-Next (QSA host-KV / HCX MoE where 2048 tok takes ~250 ms) and
+        # non-hybrid models, while allowing dense hybrid models (e.g. Qwen3.8-27B
+        # where 2048 tok at 64K stalls decode for >700 ms) to step down to
+        # 1024/512 sub-block chunks under mamba_cache_mode="align".
+        _kc = vllm_config.kernel_config
+        self._split_mtp_preserve_block_floor = (
+            not vllm_config.model_config.is_hybrid
+            or bool(getattr(_kc, "qsa_host_kv", False))
+            or bool(getattr(_kc, "sm70_hcx", False))
+        )
 
         self.enable_return_routed_experts = (
             vllm_config.model_config.enable_return_routed_experts
@@ -873,12 +884,16 @@ class Scheduler(SchedulerInterface):
                         ),
                         default=0,
                     )
-                    # Preserve full-block chunk alignment on large-block hybrid
-                    # KV/state pools (e.g. block_size=2048) so long concurrent
-                    # prefills avoid sub-block 1024/512 fragmentation.
-                    _block_aligned_floor = max(
-                        self.cache_config.block_size,
-                        self.mamba_state_block_size or 0,
+                    # Preserve full-block chunk alignment on Flash-Next / large-block
+                    # non-hybrid pools, while letting dense hybrid models (e.g. 27B)
+                    # step down to 1024/512 chunks at long context to bound stalls.
+                    _block_aligned_floor = (
+                        max(
+                            self.cache_config.block_size,
+                            self.mamba_state_block_size or 0,
+                        )
+                        if self._split_mtp_preserve_block_floor
+                        else 0
                     )
                     if _max_prefill_computed >= 49152:
                         _concurrent_cap = min(
