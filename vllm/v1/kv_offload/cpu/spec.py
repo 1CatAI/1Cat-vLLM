@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterator
 
 from vllm.config import VllmConfig
@@ -253,6 +254,28 @@ class CPUOffloadingSpec(OffloadingSpec):
         return self._manager
 
     def create_handlers(self, kv_caches: CanonicalKVCaches) -> CpuGpuOffloadingHandlers:
+        if os.environ.get("VLLM_SM70_KV_OFFLOAD_GKV1", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ) or bool(self.extra_config.get("sm70_gkv1_compress", False)):
+            from vllm.v1.kv_offload.cpu.sm70_gkv1_codec import (
+                maybe_create_sm70_gkv1_handlers,
+            )
+
+            return maybe_create_sm70_gkv1_handlers(  # type: ignore[return-value]
+                kv_caches=kv_caches,
+                block_size_factor=self.block_size_factor,
+                num_cpu_blocks=self.num_blocks,
+                group_page_sizes=(
+                    self.cpu_group_page_sizes if self.partition_by_group else None
+                ),
+                group_num_blocks=(
+                    self.cpu_group_num_blocks if self.partition_by_group else None
+                ),
+                extra_config=self.extra_config,
+            )
         return CpuGpuOffloadingHandlers(
             kv_caches=kv_caches,
             block_size_factor=self.block_size_factor,

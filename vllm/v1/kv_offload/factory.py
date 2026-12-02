@@ -61,3 +61,8 @@ OffloadingSpecFactory.register_spec(
     "vllm.v1.kv_offload.tiering.spec",
     "TieringOffloadingSpec",
 )
+OffloadingSpecFactory.register_spec(
+    "Sm70Gkv1CPUOffloadingSpec",
+    "vllm.v1.kv_offload.cpu.sm70_gkv1_codec",
+    "Sm70Gkv1CPUOffloadingSpec",
+)
