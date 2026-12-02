@@ -98,7 +98,7 @@ def _make_engine_args(**overrides) -> SimpleNamespace:
         "mamba_block_size": None,
         "max_num_batched_tokens": None,
         "max_num_seqs": None,
-        "gpu_memory_utilization": 0.9,
+        "gpu_memory_utilization": 0.92,
         "tensor_parallel_size": 4,
         "pipeline_parallel_size": 1,
         "data_parallel_size_local": None,
@@ -235,6 +235,7 @@ def test_auto_profile_flash_next_tiers_and_pcie_degradation(
     assert args_hi.kernel_config.qsa_host_kv is True
     assert args_hi.kernel_config.qsa_host_kv_dtype == "int8_per_token_head"
     assert args_hi.kernel_config.qsa_host_kv_hot_tokens == 262144
+    assert args_hi.kernel_config.qsa_host_kv_draft_hot_tokens == 65536
     assert args_hi.kernel_config.qsa_host_kv_prefill_stage_tokens == 262144
     assert args_hi.kernel_config.qsa_host_kv_state_blocks == 176
     assert args_hi.kernel_config.qsa_host_kv_history_blocks == 768
@@ -265,6 +266,40 @@ def test_auto_profile_flash_next_tiers_and_pcie_degradation(
     assert args_lo.kernel_config.qsa_host_indexer_history is True
     assert args_lo.max_num_batched_tokens == 2048
     assert len(rep_lo.degradations) >= 2
+
+
+def test_auto_profile_inkling2_loop_defaults():
+    args = _make_engine_args(reasoning_parser="")
+    model_cfg = SimpleNamespace(
+        model="/models/Inkling-2-Mini",
+        architectures=["Inkling2LoopForConditionalGeneration"],
+        is_moe=True,
+        hf_text_config=SimpleNamespace(
+            model_type="inkling2_loop",
+            hidden_size=2560,
+            layer_types=[],
+            mtp_config={"block_size": 8},
+        ),
+    )
+    hw = _make_hw(gpu_count=4, vram_gib=32.0, interconnect="nvlink")
+    rep = resolve_sm70_auto_profile(
+        args,
+        model_cfg,
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=hw,
+        argv=["/models/Inkling-2-Mini", "-tp", "4"],
+    )
+    assert rep.family == "inkling2"
+    assert args.kv_cache_dtype == "float16"
+    assert args.enable_prefix_caching is True
+    assert args.max_num_batched_tokens == 2048
+    assert args.max_num_seqs == 8
+    assert args.reasoning_parser == "inkling"
+    assert args.speculative_config == {
+        "method": "dspark",
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+    }
 
 
 def test_preflight_admission_rejects_impossible_vram_and_foreign_pid(tmp_path: Path):
@@ -463,7 +498,7 @@ def test_studio_capabilities_and_companion_recursion_guard(
     assert caps["studio_managed_env"] == "ONECAT_STUDIO_MANAGED"
     assert caps["studio_attach_env"] == "ONECAT_STUDIO_ATTACH_PORT"
 
-    # When launched by 1Cat Studio (ONECAT_STUDIO_MANAGED=1), never spawn a second Studio.
+    # When launched by 1Cat Studio (ONECAT_STUDIO_MANAGED=1), never spawn another.
     monkeypatch.setenv("ONECAT_STUDIO_MANAGED", "1")
     mgr = CompanionStudioManager()
     assert (

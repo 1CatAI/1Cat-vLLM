@@ -89,25 +89,38 @@ def _shared_replica_host_pool(pool_size: int, device: torch.device):
         return None
     parallel = config.parallel_config
     tp = parallel.tensor_parallel_size
-    if (
-        parallel.pipeline_parallel_size != 1
-        or parallel.data_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-    ):
+    dcp = parallel.decode_context_parallel_size
+    if parallel.pipeline_parallel_size != 1 or parallel.data_parallel_size != 1:
         return None
     try:
         kv_heads = config.model_config.get_total_num_kv_heads()
     except Exception:  # noqa: BLE001 - models without a KV head count
         return None
-    if tp <= 1 or kv_heads >= tp or tp % kv_heads:
+    # Under DCP >= 1, ranks hold (kv_head_idx, dcp_rank) shards. Ranks only
+    # write identical KV history when the same (kv_head_idx, dcp_rank) pair is
+    # replicated across multiple TP ranks (i.e. tp // dcp > kv_heads).
+    unique_shards = kv_heads * dcp
+    if tp <= 1 or unique_shards >= tp or tp % unique_shards:
         return None
     group = get_tp_group()
-    replicas = tp // kv_heads
+    replicas = tp // unique_shards
     rank = group.rank_in_group
-    leader = rank % replicas == 0
+    if dcp == 1:
+        shard_id = rank // replicas
+        leader = rank % replicas == 0
+    else:
+        # TP ranks partition into kv_heads contiguous head groups of size
+        # (tp // kv_heads), and within each head group dcp ranks stripe across
+        # context partitions: replica ranks share (head_group, rank % dcp).
+        ranks_per_kv_head = tp // kv_heads
+        head_group = rank // ranks_per_kv_head
+        in_head = rank % ranks_per_kv_head
+        dcp_slot = in_head % dcp
+        shard_id = head_group * dcp + dcp_slot
+        leader = (in_head // dcp) == 0
     tokens = [uuid.uuid4().hex if rank == 0 else None]
     dist.broadcast_object_list(tokens, src=group.ranks[0], group=group.cpu_group)
-    path = f"/dev/shm/vllm-host-kv-{tokens[0]}-{rank // replicas}"
+    path = f"/dev/shm/vllm-host-kv-{tokens[0]}-{shard_id}"
     created = False
     try:
         if leader:

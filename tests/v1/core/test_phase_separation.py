@@ -467,3 +467,11 @@ def test_split_mtp_phase_pure_preserves_large_block_alignment_at_long_context(
     p_long = scheduler.schedule()
     assert p_long.num_scheduled_tokens == {"long_64k": 2048}
     assert scheduler._split_mtp_decode_steps_due == 4
+
+    # Dense hybrid models (e.g. 27B without QSA host-KV / HCX) step down to
+    # 1024/512 sub-block chunks at >=16K / >=49K so 64K prefill does not stall
+    # resident decoders for >700 ms.
+    scheduler._split_mtp_preserve_block_floor = False
+    scheduler._split_mtp_decode_steps_due = 0
+    p_dense_long = scheduler.schedule()
+    assert p_dense_long.num_scheduled_tokens == {"long_64k": 512}
