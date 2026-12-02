@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -10,6 +11,7 @@ import torch.nn as nn
 
 from vllm.config import SpeculativeConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.kernel import adaptive_mtp_min_k, is_adaptive_mtp_enabled
 from vllm.config.sm70_moe import unquantized_moe_policy
 from vllm.distributed.parallel_state import GraphCaptureContext
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -203,6 +205,7 @@ class EagleSpeculator(TargetSamplingHooks):
         # Optionally record every draft decode step in one graph, so the
         # per-step host work (slot mappings, metadata) leaves the critical path.
         self.multistep_cudagraph_manager: DecodeEagleCudaGraphManager | None = None
+        self.adaptive_multistep_managers: dict[int, DecodeEagleCudaGraphManager] = {}
         if (
             cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and self.num_speculative_steps > 2
@@ -215,6 +218,28 @@ class EagleSpeculator(TargetSamplingHooks):
                 decode_query_len=1,
             )
             self.multistep_cudagraph_manager.pool = self.prefill_cudagraph_manager.pool
+            if is_adaptive_mtp_enabled(
+                self.speculative_config, self.num_speculative_steps
+            ):
+                k_min = adaptive_mtp_min_k(
+                    self.num_speculative_steps, self.speculative_config
+                )
+                for k in range(max(2, k_min), self.num_speculative_steps):
+                    mgr = DecodeEagleCudaGraphManager(
+                        self.vllm_config,
+                        self.device,
+                        cudagraph_mode,
+                        decode_query_len=1,
+                    )
+                    single_descs = [
+                        d
+                        for d in mgr._capture_descs.get(CUDAGraphMode.FULL, [])
+                        if d.num_tokens == 1 and d.num_reqs == 1
+                    ]
+                    if single_descs:
+                        mgr._capture_descs = {CUDAGraphMode.FULL: single_descs}
+                        mgr.pool = self.prefill_cudagraph_manager.pool
+                        self.adaptive_multistep_managers[k] = mgr
 
         # These routines execute serially in the runner. Share the capture
         # stream's library workspaces while keeping target/draft graph pools
@@ -227,6 +252,7 @@ class EagleSpeculator(TargetSamplingHooks):
                 self.prefill_cudagraph_manager,
                 self.decode_cudagraph_manager,
                 self.multistep_cudagraph_manager,
+                *self.adaptive_multistep_managers.values(),
             ):
                 if manager is not None:
                     manager.capture_context = capture_context
@@ -687,10 +713,13 @@ class EagleSpeculator(TargetSamplingHooks):
         )
         if steps <= 1:
             return
-        multistep = getattr(self, "multistep_cudagraph_manager", None)
+        multistep = (
+            getattr(self, "multistep_cudagraph_manager", None)
+            if steps == self.num_speculative_steps
+            else getattr(self, "adaptive_multistep_managers", {}).get(steps)
+        )
         if (
-            steps == self.num_speculative_steps
-            and multistep is not None
+            multistep is not None
             and self.vllm_config.kernel_config.capture_all_draft_steps
             and batch_desc.cg_mode == CUDAGraphMode.FULL
             and batch_desc in multistep.graphs
@@ -750,13 +779,16 @@ class EagleSpeculator(TargetSamplingHooks):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        *,
+        steps: int | None = None,
     ) -> None:
         """Every draft decode step with its own slot mappings and metadata."""
         del attn_metadata, slot_mappings
+        num_steps = self.num_speculative_steps if steps is None else steps
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         idx_mapping = self.idx_mapping[:num_reqs]
-        for step in range(1, self.num_speculative_steps):
+        for step in range(1, num_steps):
             step_slot_mappings = self.block_tables.compute_slot_mappings(
                 idx_mapping,
                 query_start_loc,
@@ -936,6 +968,29 @@ class EagleSpeculator(TargetSamplingHooks):
                 logger.info(
                     "Captured %d single-graph MTP draft decode shapes.",
                     len(multistep.graphs),
+                )
+            finally:
+                self._mtp_decode_end()
+
+        adaptive_multistep = getattr(self, "adaptive_multistep_managers", {})
+        if adaptive_multistep:
+            self._mtp_decode_begin()
+            try:
+                for k, mgr in sorted(adaptive_multistep.items()):
+                    mgr.capture(
+                        partial(self._generate_all_draft_steps, steps=k),
+                        self.model_state,
+                        self.input_buffers,
+                        self.block_tables,
+                        self.attn_groups,
+                        self.kv_cache_config,
+                        progress_bar_desc=(
+                            f"Capturing single-graph adaptive MTP draft (k={k})"
+                        ),
+                    )
+                logger.info(
+                    "Captured single-graph adaptive MTP draft decode shapes for k=%s.",
+                    sorted(adaptive_multistep),
                 )
             finally:
                 self._mtp_decode_end()

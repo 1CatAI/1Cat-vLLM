@@ -4021,7 +4021,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 mixed_qkv.is_contiguous()
                 or (
                     attn_metadata.spec_sequence_masks is not None
-                    and (mixed_qkv.shape[0] in (5, 20) or spec_replay)
+                    and (mixed_qkv.shape[0] in (3, 4, 5, 6, 12, 20, 24) or spec_replay)
                     and mixed_qkv.stride(1) == 1
                     and mixed_qkv.stride(0) >= mixed_qkv.shape[1]
                 )
@@ -4442,7 +4442,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and (
                         mixed_qkv_spec.is_contiguous()
                         or (
-                            (mixed_qkv_spec.shape[0] in (5, 20) or spec_replay)
+                            (
+                                mixed_qkv_spec.shape[0] in (3, 4, 5, 6, 12, 20, 24)
+                                or spec_replay
+                            )
                             and mixed_qkv_spec.stride(1) == 1
                             and mixed_qkv_spec.stride(0) >= mixed_qkv_spec.shape[1]
                         )

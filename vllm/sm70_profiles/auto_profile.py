@@ -539,6 +539,10 @@ def resolve_sm70_auto_profile(
         _apply_kc("qsa_host_kv_draft_dtype", "int8_per_token_head", "float16")
         _apply_kc("qsa_host_kv_hot_dtype", "int8_per_token_head", "auto")
         _apply_kc("qsa_host_kv_trim_warmup_cache", True, None)
+        if vram_tier == "32gb" and tp in (2, 4):
+            # Lossless on target verification (full 248K FP16 head); trims
+            # draft-only lm_head GEMM by ~3.5x (~700 us/rd on Dynamic MTP5).
+            _apply_kc("sm70_draft_hot_vocab", 65536, 0)
 
         if tp == 4 and hw.interconnect == "nvlink":
             _apply_kc("hc_weight_storage", "sharded", None)
