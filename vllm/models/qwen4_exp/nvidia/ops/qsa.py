@@ -1964,7 +1964,7 @@ def qsa_select_paged_tokens(
                 )
                 if (
                     sparse_policy().qsa_decode_partition_topk
-                    and q.shape[0] in (5, 10)
+                    and 3 <= q.shape[0] <= 12
                     and page_table.shape[0] == 1
                     and score_columns >= 32768
                 ):
