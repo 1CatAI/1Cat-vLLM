@@ -1456,7 +1456,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "csrc/moe/marlin_moe_wna16/sm70_marlin_u8b128_gemm.cu"
       "csrc/moe/marlin_moe_wna16/sm70_marlin_fp8_gemm.cu"
       "csrc/moe/marlin_moe_wna16/sm70_marlin_nvfp4_gemm.cu"
-      "csrc/moe/marlin_moe_wna16/sm70_marlin_mxfp4_gemm.cu")
+      "csrc/moe/marlin_moe_wna16/sm70_marlin_mxfp4_gemm.cu"
+      "csrc/moe/marlin_moe_wna16/sm70_marlin_p2p_borrowing.cu")
     set_gencode_flags_for_srcs(
       SRCS "${MARLIN_MOE_SM70_SRC}"
       CUDA_ARCHS "${MARLIN_MOE_SM70_ARCHS}")
