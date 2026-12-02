@@ -154,6 +154,15 @@ class Inkling2AttentionMetadataBuilder(
 
 
 class Inkling2AttentionBackend(AttentionBackend):
+    supported_kv_cache_dtypes = (
+        "auto",
+        "fp16",
+        "float16",
+        "half",
+        "fp8",
+        "fp8_e4m3",
+    )
+
     @staticmethod
     def get_name() -> str:
         return "INKLING2_SM70"
@@ -201,6 +210,9 @@ def _kv_cache_spec(
             dtype=dtype,
             sliding_window=sliding_window,
         )
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype in ("fp8", "fp8_e4m3"):
+        dtype = torch.float8_e4m3fn
     return FullAttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
@@ -359,9 +371,18 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
         vllm_config = get_current_vllm_config()
         cache_dtype = vllm_config.cache_config.cache_dtype
-        if cache_dtype not in ("auto", "float16", "half"):
+        if cache_dtype not in ("auto", "float16", "half", "fp8", "fp8_e4m3"):
             raise ValueError(
-                f"Inkling2 on SM70 supports an fp16 KV cache only, got {cache_dtype}"
+                "Inkling2 on SM70 supports fp16 or fp8_e4m3 KV cache, "
+                f"got {cache_dtype}"
+            )
+        if cache_dtype in ("fp8", "fp8_e4m3") and (
+            vllm_config.speculative_config is not None
+        ):
+            raise ValueError(
+                "Inkling2 on SM70 does not yet support fp8_e4m3 KV cache "
+                "combined with speculative decoding; use --kv-cache-dtype "
+                "float16 with DSpark or omit --speculative-config for FP8 KV."
             )
         self.max_decode_query_len = max_decode_query_len(
             self.num_heads, self.num_kv_heads

@@ -184,6 +184,15 @@ class InklingSconvMetadataBuilder(AttentionMetadataBuilder[InklingSconvMetadata]
 class InklingSconvBackend(AttentionBackend):
     """Metadata-only backend: the convs run out-of-band in the model."""
 
+    supported_kv_cache_dtypes = (
+        "auto",
+        "fp16",
+        "float16",
+        "half",
+        "fp8",
+        "fp8_e4m3",
+    )
+
     @staticmethod
     def get_name() -> str:
         return "INKLING_SCONV_SWA"
