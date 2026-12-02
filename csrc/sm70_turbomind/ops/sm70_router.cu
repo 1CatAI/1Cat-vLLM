@@ -37,6 +37,16 @@ void launch_top10(torch::Tensor weights, torch::Tensor ids,
   check_output(ids, logits, at::kInt);
   check_output(source, logits, at::kInt);
   const int m = logits.size(0);
+  if (m >= 1 && m <= 8 &&
+      reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0) {
+    vllm::sm70_router::select_and_plan_m8_kernel<false>
+        <<<1, m * 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<const half*>(logits.data_ptr()),
+            weights.data_ptr<float>(), ids.data_ptr<int>(),
+            source.data_ptr<int>(), nullptr, nullptr, nullptr, nullptr, m);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   const int warps = m >= 4 ? 4 : 1;
   vllm::sm70_router::select_kernel<<<(m + warps - 1) / warps, warps * 32, 0,
                                      at::cuda::getCurrentCUDAStream()>>>(

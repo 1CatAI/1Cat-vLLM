@@ -320,10 +320,38 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             include_fused=True,
         )
 
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        fused_name = getattr(self, "_sm70_hcx_fused_moe_name", None)
+        if fused_name is not None and not self.is_sequence_parallel:
+            from vllm.compilation.sm70_decode_graph import (
+                use_sm70_decode_graph_semantics,
+            )
+
+            if use_sm70_decode_graph_semantics():
+                return torch.ops.vllm.qwen38_sm70_fused_moe_decode(
+                    hidden_states.view(-1, hidden_states.shape[-1]),
+                    fused_name,
+                )
+        return super().forward(hidden_states)
+
     def forward_partials(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Leave large HC-prefill contributions separate until the row owner."""
+        fused_name = getattr(self, "_sm70_hcx_fused_moe_name", None)
+        if fused_name is not None and not self.is_sequence_parallel:
+            from vllm.compilation.sm70_decode_graph import (
+                use_sm70_decode_graph_semantics,
+            )
+
+            if use_sm70_decode_graph_semantics():
+                return (
+                    torch.ops.vllm.qwen38_sm70_fused_moe_decode(
+                        hidden_states.view(-1, hidden_states.shape[-1]),
+                        fused_name,
+                    ),
+                    None,
+                )
         if self.experts.is_internal_router:
             router_logits = hidden_states
         else:
@@ -584,6 +612,7 @@ def enable_sm70_hcx(
     from .sm70_hcx import (
         get_hcx_runtime,
         pack_output_projection,
+        register_fused_moe_block,
         register_moe_runner,
         register_output_projection,
     )
@@ -685,6 +714,9 @@ def enable_sm70_hcx(
             layer.mlp.sm70_hcx_packed_outputs = True
             layer.mlp.experts._hc_prefill_peer_consumer = True
             register_moe_runner(prefix, runner)
+            if not diagnostic:
+                register_fused_moe_block(prefix, layer.mlp)
+                layer.mlp._sm70_hcx_fused_moe_name = prefix
         if previous_moe:
             layer.attn_hyper_connection._hcx_moe_payload = True
             layer.attn_hyper_connection.enable_partial_inputs(prefix + ".attn", runtime)

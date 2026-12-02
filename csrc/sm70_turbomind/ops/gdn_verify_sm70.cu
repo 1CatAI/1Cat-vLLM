@@ -114,16 +114,22 @@ __device__ __forceinline__ void gdn_verify_run_fused_norm(const P& p, int bos,
       sq = __fadd_rn(sq, __shfl_down_sync(0xffffffffu, sq, s));
     }
     sq = __shfl_sync(0xffffffffu, sq, 0);
+    const bool is_sigmoid = p.norm_eps < 0.0f;
+    const float eps = is_sigmoid ? -p.norm_eps : p.norm_eps;
     const float mean = __fmul_rn(sq, 1.0f / 128.0f);
-    const float rstd = rsqrtf(__fadd_rn(mean, p.norm_eps));
-    const float y0 = __fmul_rn(__fmul_rn(__fmul_rn(x0, rstd), w0),
-                               z0 / __fadd_rn(1.0f, expf(-z0)));
-    const float y1 = __fmul_rn(__fmul_rn(__fmul_rn(x1, rstd), w1),
-                               z1 / __fadd_rn(1.0f, expf(-z1)));
-    const float y2 = __fmul_rn(__fmul_rn(__fmul_rn(x2, rstd), w2),
-                               z2 / __fadd_rn(1.0f, expf(-z2)));
-    const float y3 = __fmul_rn(__fmul_rn(__fmul_rn(x3, rstd), w3),
-                               z3 / __fadd_rn(1.0f, expf(-z3)));
+    const float rstd = rsqrtf(__fadd_rn(mean, eps));
+    const float g0 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z0)))
+                                : (z0 / __fadd_rn(1.0f, expf(-z0)));
+    const float g1 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z1)))
+                                : (z1 / __fadd_rn(1.0f, expf(-z1)));
+    const float g2 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z2)))
+                                : (z2 / __fadd_rn(1.0f, expf(-z2)));
+    const float g3 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z3)))
+                                : (z3 / __fadd_rn(1.0f, expf(-z3)));
+    const float y0 = __fmul_rn(__fmul_rn(__fmul_rn(x0, rstd), w0), g0);
+    const float y1 = __fmul_rn(__fmul_rn(__fmul_rn(x1, rstd), w1), g1);
+    const float y2 = __fmul_rn(__fmul_rn(__fmul_rn(x2, rstd), w2), g2);
+    const float y3 = __fmul_rn(__fmul_rn(__fmul_rn(x3, rstd), w3), g3);
     const half2 o01 = __floats2half2_rn(y0, y1);
     const half2 o23 = __floats2half2_rn(y2, y3);
     uint2 ov;
@@ -983,7 +989,108 @@ void sm70_mtp_hot_local_top1_out(torch::Tensor pairs, torch::Tensor logits,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+namespace {
+template <bool Pow2>
+__global__ __launch_bounds__(1024, 2) void sm70_qsa_localize_dcp_kernel(
+    const int32_t* __restrict__ src, int32_t* __restrict__ dst,
+    int64_t src_stride, int64_t dst_stride, int width, int world, int rank,
+    int interleave, int log2_inter, int log2_wi, int world_mask,
+    int inter_mask) {
+  const int row = blockIdx.x;
+  const int t = threadIdx.x;
+  const int warp = t >> 5;
+  const int lane = t & 31;
+  const int32_t* srow = src + row * src_stride;
+  int32_t* drow = dst + row * dst_stride;
+  __shared__ int s_wcnt[32];
+  __shared__ int s_woff[32];
+  __shared__ int s_chunk_total;
+
+  int base_pos = 0;
+  for (int base = 0; base < width; base += 1024) {
+    const int c = base + t;
+    const int tok = (c < width) ? __ldg(srow + c) : -1;
+    bool owned = false;
+    int local_tok = -1;
+    if (tok >= 0) {
+      if constexpr (Pow2) {
+        owned = (((tok >> log2_inter) & world_mask) == rank);
+        if (owned) {
+          local_tok = ((tok >> log2_wi) << log2_inter) | (tok & inter_mask);
+        }
+      } else {
+        owned = (((tok / interleave) % world) == rank);
+        if (owned) {
+          local_tok =
+              (tok / (world * interleave)) * interleave + (tok % interleave);
+        }
+      }
+    }
+    const unsigned mask = __ballot_sync(0xffffffffu, owned);
+    const int lane_off = __popc(mask & ((1u << lane) - 1u));
+    if (lane == 0) s_wcnt[warp] = __popc(mask);
+    __syncthreads();
+    if (warp == 0) {
+      int v = s_wcnt[lane];
+      const int orig = v;
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const int prev = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += prev;
+      }
+      s_woff[lane] = v - orig;
+      if (lane == 31) s_chunk_total = v;
+    }
+    __syncthreads();
+    if (owned) {
+      drow[base_pos + s_woff[warp] + lane_off] = local_tok;
+    }
+    base_pos += s_chunk_total;
+    if (base + 1024 < width) __syncthreads();
+  }
+  for (int c = base_pos + t; c < width; c += 1024) {
+    drow[c] = -1;
+  }
+}
+}  // namespace
+
+void sm70_qsa_localize_dcp_out(torch::Tensor src, torch::Tensor dst,
+                               int64_t dcp_world_size, int64_t dcp_rank,
+                               int64_t interleave_size) {
+  const c10::cuda::CUDAGuard guard(src.device());
+  const int rows = static_cast<int>(src.size(0));
+  const int width = static_cast<int>(src.size(1));
+  if (rows == 0 || width == 0) return;
+  TORCH_CHECK(src.dim() == 2 && dst.dim() == 2 && src.sizes() == dst.sizes() &&
+              src.dtype() == torch::kInt32 && dst.dtype() == torch::kInt32 &&
+              src.stride(1) == 1 && dst.stride(1) == 1);
+  const int world = static_cast<int>(dcp_world_size);
+  const int rank = static_cast<int>(dcp_rank);
+  const int inter = static_cast<int>(interleave_size);
+  const bool pow2 = (world > 0 && (world & (world - 1)) == 0 && inter > 0 &&
+                     (inter & (inter - 1)) == 0);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  if (pow2) {
+    const int log2_i = __builtin_ctz(inter);
+    const int log2_w = __builtin_ctz(world);
+    sm70_qsa_localize_dcp_kernel<true><<<rows, 1024, 0, stream>>>(
+        src.data_ptr<int32_t>(), dst.data_ptr<int32_t>(), src.stride(0),
+        dst.stride(0), width, world, rank, inter, log2_i, log2_i + log2_w,
+        world - 1, inter - 1);
+  } else {
+    sm70_qsa_localize_dcp_kernel<false><<<rows, 1024, 0, stream>>>(
+        src.data_ptr<int32_t>(), dst.data_ptr<int32_t>(), src.stride(0),
+        dst.stride(0), width, world, rank, inter, 0, 0, 0, 0);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 TORCH_LIBRARY_FRAGMENT(_C, ops) {
+  ops.def(
+      "sm70_qsa_localize_dcp_out(Tensor src, Tensor(a!) dst, "
+      "int dcp_world_size, int dcp_rank, int interleave_size) -> ()");
+  ops.impl("sm70_qsa_localize_dcp_out", torch::kCUDA,
+           &sm70_qsa_localize_dcp_out);
   ops.def(
       "sm70_gdn_rmsnorm_gated_out(Tensor x, Tensor z, Tensor weight, "
       "Tensor(a!) out, float eps) -> ()");

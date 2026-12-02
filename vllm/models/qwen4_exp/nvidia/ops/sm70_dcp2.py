@@ -103,6 +103,12 @@ class Sm70Dcp2Runtime:
             return
 
         self.bulk_enabled = has_sm70_flashnext_prefill_ops()
+        self.has_fused_prep_write = hasattr(
+            torch.ops.vllm_sm70_qsa_device, "prep_write_dcp2_q"
+        )
+        self.has_fused_merge_combine = hasattr(
+            torch.ops.vllm_sm70_qsa_device, "dcp2_merge_combine_gate"
+        ) and hasattr(torch.ops.vllm_sm70_qsa_device, "run_hot_fp8_partial")
         total = (
             _Q_BYTES
             + _O_BYTES
@@ -205,6 +211,55 @@ class Sm70Dcp2Runtime:
         )
         return gq, lp, ll
 
+    def prep_write_q(
+        self,
+        raw_qkv: torch.Tensor,
+        rope_pos: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        key_out: torch.Tensor,
+        slots: torch.Tensor,
+        state,
+        logical_positions: torch.Tensor,
+        lengths: torch.Tensor,
+        interleave: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m = raw_qkv.shape[0]
+        b = lengths.shape[0]
+        gq = self.gathered_q[:m]
+        lp = self.local_positions[:m]
+        ll = self.local_lengths[:b]
+        torch.ops.vllm_sm70_qsa_device.prep_write_dcp2_q(
+            raw_qkv,
+            rope_pos,
+            cos_sin_cache,
+            q_norm_weight,
+            k_norm_weight,
+            eps,
+            key_out,
+            slots,
+            state.history,
+            state.scales,
+            state.tags,
+            state.page_slots,
+            state.hot_values,
+            state.hot_scales if state.hot_fp8 else None,
+            state.epoch,
+            gq,
+            logical_positions.contiguous(),
+            lengths.contiguous(),
+            lp,
+            ll,
+            self.my_q_ptr,
+            self.peer_q_ptr,
+            self.q_seq,
+            self.dcp_rank,
+            int(interleave),
+        )
+        return gq, lp, ll
+
     def q_prep_any_m(
         self,
         query: torch.Tensor,
@@ -273,6 +328,26 @@ class Sm70Dcp2Runtime:
         torch.ops.vllm_sm70_qsa_device.dcp2_combine_gate(
             partial_output,
             partial_lse,
+            gate,
+            output,
+            self.my_o_ptr,
+            self.peer_o_ptr,
+            self.o_seq,
+            self.dcp_rank,
+        )
+
+    def merge_combine_gate(
+        self,
+        partial: torch.Tensor,
+        state: torch.Tensor,
+        splits: int,
+        gate: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        torch.ops.vllm_sm70_qsa_device.dcp2_merge_combine_gate(
+            partial,
+            state,
+            int(splits),
             gate,
             output,
             self.my_o_ptr,
