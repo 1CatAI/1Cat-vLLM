@@ -784,6 +784,230 @@ def run_ab_benchmark() -> None:
         )
 
 
+def test_sm70_copy_engine_gate_and_v2_lfu_parity() -> None:
+    """Verify starvation-bounded Sm70CopyEngineGate + persistent HBM2 LFU D2D parity."""
+    import threading
+
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+        int4_w4a16_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
+    from vllm.model_executor.layers.fused_moe.experts.sm70_marlin_hybrid_offload import (
+        MarlinHybridOffloadExperts,
+        Sm70CopyEngineGate,
+        clear_shared_cold_slot_pools,
+        get_sm70_marlin_hybrid_offload_config,
+        partition_marlin_moe_layer_for_hybrid_offload,
+        quantize_experts_to_marlin_u4b8,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import make_wna16_moe_kernel
+    from vllm.v1.worker.workspace import init_workspace_manager, is_workspace_manager_initialized
+
+    # 1. Multi-thread CopyEngineGate starvation bound (4 peer threads x 2 offload threads)
+    gate = Sm70CopyEngineGate(max_peer_streak=4, timeout_secs=5.0)
+    errors: list[str] = []
+
+    def _peer_worker() -> None:
+        for _ in range(25):
+            with gate.acquire_peer_graph():
+                time.sleep(0.0005)
+
+    def _offload_worker() -> None:
+        for _ in range(12):
+            with gate.acquire_offload_batch():
+                time.sleep(0.0008)
+
+    threads = [threading.Thread(target=_peer_worker) for _ in range(4)] + [
+        threading.Thread(target=_offload_worker) for _ in range(2)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=15.0)
+        if th.is_alive():
+            errors.append("thread hung")
+    assert not errors, f"Sm70CopyEngineGate stress failed: {errors}"
+    st_gate = gate.stats()
+    assert st_gate["peer_acquisitions"] == 100
+    assert st_gate["offload_acquisitions"] == 24
+    assert st_gate["max_observed_peer_streak"] <= 4
+
+    # 2. Config env parsing check (defaults stay v1-compatible)
+    cfg_default = get_sm70_marlin_hybrid_offload_config()
+    assert cfg_default.num_lfu_slots >= 0
+
+    if not torch.cuda.is_available():
+        return
+
+    if not is_workspace_manager_initialized():
+        init_workspace_manager(torch.device("cuda:0"))
+    clear_shared_cold_slot_pools()
+
+    E, H, I, top_k, group_size = 16, 5120, 2304, 4, 128
+    moe_cfg = FusedMoEConfig(
+        num_experts=E,
+        experts_per_token=top_k,
+        hidden_dim=H,
+        intermediate_size_per_partition=I,
+        num_local_experts=E,
+        num_logical_experts=E,
+        activation=MoEActivation.SILU,
+        device="cuda:0",
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.float16,
+    )
+    gen = torch.Generator(device="cuda:0").manual_seed(901)
+    w1_fp16 = torch.randn((E, 2 * I, H), dtype=torch.float16, device="cuda:0", generator=gen) * 0.04
+    w2_fp16 = torch.randn((E, H, I), dtype=torch.float16, device="cuda:0", generator=gen) * 0.04
+    bank = quantize_experts_to_marlin_u4b8(w1_fp16, w2_fp16, group_size=group_size)
+    del w1_fp16, w2_fp16
+
+    def _mk_layer() -> torch.nn.Module:
+        empty_g = torch.empty((E, 0), dtype=torch.int32, device="cuda:0")
+        layer = torch.nn.Module()
+        layer.layer_id = 0
+        layer.register_parameter("w13_qweight", torch.nn.Parameter(bank.w1_q.clone(), requires_grad=False))
+        layer.register_parameter("w2_qweight", torch.nn.Parameter(bank.w2_q.clone(), requires_grad=False))
+        layer.register_parameter("w13_scales", torch.nn.Parameter(bank.w1_s.clone(), requires_grad=False))
+        layer.register_parameter("w2_scales", torch.nn.Parameter(bank.w2_s.clone(), requires_grad=False))
+        layer.register_parameter("w13_g_idx", torch.nn.Parameter(empty_g.clone(), requires_grad=False))
+        layer.register_parameter("w2_g_idx", torch.nn.Parameter(empty_g.clone(), requires_grad=False))
+        layer.register_parameter("w13_g_idx_sort_indices", torch.nn.Parameter(empty_g.clone(), requires_grad=False))
+        layer.register_parameter("w2_g_idx_sort_indices", torch.nn.Parameter(empty_g.clone(), requires_grad=False))
+        return layer
+
+    ref_layer = _mk_layer()
+    ref_qcfg = int4_w4a16_moe_quant_config(
+        w1_scale=ref_layer.w13_scales,
+        w2_scale=ref_layer.w2_scales,
+        w1_zp=None,
+        w2_zp=None,
+        block_shape=[0, group_size],
+    )
+    ref_kernel = make_wna16_moe_kernel(
+        moe_quant_config=ref_qcfg,
+        moe_config=moe_cfg,
+        experts_cls=MarlinExperts,
+        is_k_full=True,
+        w13_g_idx=ref_layer.w13_g_idx,
+        w2_g_idx=ref_layer.w2_g_idx,
+        w13_g_idx_sort_indices=ref_layer.w13_g_idx_sort_indices,
+        w2_g_idx_sort_indices=ref_layer.w2_g_idx_sort_indices,
+    )
+
+    off_layer = _mk_layer()
+    state = partition_marlin_moe_layer_for_hybrid_offload(
+        off_layer,
+        num_hot_experts=4,
+        num_slots_per_bank=4,
+        policy="first",
+        overlapped=True,
+        set_weight_aliases=True,
+        num_lfu_slots=4,
+        lfu_promote_budget=4,
+        lfu_min_hits=1.0,
+        enable_copy_gate=True,
+        copy_gate=gate,
+        enable_ptr_table=True,
+    )
+    assert state is not None and state.lfu_cache is not None and state.copy_gate is gate
+    off_qcfg = int4_w4a16_moe_quant_config(
+        w1_scale=off_layer.w13_scales,
+        w2_scale=off_layer.w2_scales,
+        w1_zp=None,
+        w2_zp=None,
+        block_shape=[0, group_size],
+    )
+    off_kernel = make_wna16_moe_kernel(
+        moe_quant_config=off_qcfg,
+        moe_config=moe_cfg,
+        experts_cls=MarlinExperts,
+        is_k_full=True,
+        w13_g_idx=off_layer.w13_g_idx,
+        w2_g_idx=off_layer.w2_g_idx,
+        w13_g_idx_sort_indices=off_layer.w13_g_idx_sort_indices,
+        w2_g_idx_sort_indices=off_layer.w2_g_idx_sort_indices,
+        hybrid_offload_state=state,
+    )
+    assert isinstance(off_kernel.fused_experts, MarlinHybridOffloadExperts)
+
+    # 8 steps: steps 0..5 hit cold [4,5,6,7] repeatedly (D2D promoted on step 0, served from HBM2 on 1..5);
+    # steps 6..7 test 100%-LFU-hit zero-PCIe fast path (miss_idx == 0) + eviction safety!
+    max_err = 0.0
+    for step in range(8):
+        x = torch.randn((32, H), dtype=torch.float16, device="cuda:0") * 0.2
+        if step >= 6:
+            ids = torch.tensor(
+                [[0, 1, 4, 5] if (t % 2 == 0) else [2, 3, 6, 7] for t in range(32)],
+                dtype=torch.int32,
+                device="cuda:0",
+            )
+        else:
+            ids = torch.tensor(
+                [[0, 1, 4, 5] if (t % 2 == 0) else [2, 6, 7, 8 + (step % 4)] for t in range(32)],
+                dtype=torch.int32,
+                device="cuda:0",
+            )
+        w = torch.full((32, top_k), 0.25, dtype=torch.float32, device="cuda:0")
+        y_ref = ref_kernel.apply(
+            hidden_states=x,
+            w1=ref_layer.w13_qweight,
+            w2=ref_layer.w2_qweight,
+            topk_weights=w,
+            topk_ids=ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=E,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        y_v2 = off_kernel.apply(
+            hidden_states=x,
+            w1=off_layer.w13_qweight,
+            w2=off_layer.w2_qweight,
+            topk_weights=w,
+            topk_ids=ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=E,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        err = (y_v2 - y_ref).abs().max().item()
+        max_err = max(max_err, err)
+        assert err < 1e-2, f"v2 LFU step {step} parity error {err}"
+        state.lfu_cache.check_invariants()
+
+    lfu = state.lfu_cache
+    assert lfu.d2d_promotions >= 4, f"Expected >=4 zero-PCIe D2D promotions, got {lfu.d2d_promotions}"
+    assert lfu.pcie_copies_saved >= 24, f"Expected >=24 PCIe copies saved, got {lfu.pcie_copies_saved}"
+
+    # If optional 1-CTA Sm70ExpertPtrTable native library is loaded, verify 0 GPU table errors!
+    ptr_verified = "n/a"
+    if lfu.ptr_table is not None and lfu.ptr_table.native is not None:
+        err_dev = torch.zeros((1,), dtype=torch.int32, device="cuda:0")
+        lfu.ptr_table.native.verify_expert_ptr_table(
+            lfu.ptr_table.table.data_ptr(),
+            lfu.ptr_table.hbm_mask.data_ptr(),
+            E,
+            lfu.ptr_table.mask_words,
+            err_dev.data_ptr(),
+        )
+        torch.cuda.synchronize()
+        assert int(err_dev.item()) == 0
+        ptr_verified = "1-CTA_GPU_OK"
+
+    print(
+        f"PASS v2 LFU+D2D+CopyGate FusedMoE Parity: max_err={max_err:.6f}, "
+        f"hit_rate={lfu.hit_rate:.1%}, pcie_saved={lfu.pcie_copies_saved}, "
+        f"d2d_promotes={lfu.d2d_promotions}, ptr_table={ptr_verified}"
+    )
+    clear_shared_cold_slot_pools()
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--bench", action="store_true")
@@ -791,5 +1015,6 @@ if __name__ == "__main__":
     test_marlin_hybrid_offload_experts_fused_moe_hook_parity()
     test_quantization_method_hooks_parity()
     test_sm70_marlin_hybrid_offload_parity()
+    test_sm70_copy_engine_gate_and_v2_lfu_parity()
     if args.bench:
         run_ab_benchmark()

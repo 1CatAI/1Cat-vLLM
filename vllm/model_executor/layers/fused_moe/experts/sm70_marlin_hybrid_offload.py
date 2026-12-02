@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -29,6 +31,15 @@ _ENV_HOT_EXPERTS = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_HOT_EXPERTS"
 _ENV_SLOTS = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_SLOTS"
 _ENV_POLICY = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_POLICY"
 _ENV_OVERLAP = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_OVERLAP"
+_ENV_LFU_SLOTS = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_LFU_SLOTS"
+_ENV_LFU_PROMOTE_BUDGET = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_LFU_PROMOTE_BUDGET"
+_ENV_LFU_DECAY = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_LFU_DECAY"
+_ENV_LFU_MIN_HITS = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_LFU_MIN_HITS"
+_ENV_COPY_GATE = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_COPY_GATE"
+_ENV_PTR_TABLE = "VLLM_SM70_MARLIN_HYBRID_OFFLOAD_PTR_TABLE"
+
+MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING = 4
+PEER_GRAPH_GATE_TIMEOUT_SECS = 120.0
 
 
 @dataclass(frozen=True)
@@ -39,10 +50,23 @@ class Sm70MarlinHybridOffloadConfig:
     num_slots_per_bank: int = 8
     policy: str = "norm"
     overlapped: bool = True
+    num_lfu_slots: int = 0
+    lfu_promote_budget: int = 2
+    lfu_decay: float = 0.95
+    lfu_min_hits: float = 1.2
+    enable_copy_gate: bool = False
+    enable_ptr_table: bool = False
 
     @property
     def enabled(self) -> bool:
         return self.hot_experts > 0
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
 
 
 def get_sm70_marlin_hybrid_offload_config() -> Sm70MarlinHybridOffloadConfig:
@@ -62,15 +86,201 @@ def get_sm70_marlin_hybrid_offload_config() -> Sm70MarlinHybridOffloadConfig:
     if policy not in ("norm", "first"):
         policy = "norm"
 
-    raw_ovlp = os.environ.get(_ENV_OVERLAP, "1").strip().lower()
-    overlapped = raw_ovlp not in ("0", "false", "no", "off")
+    overlapped = _parse_bool_env(_ENV_OVERLAP, True)
+
+    raw_lfu = os.environ.get(_ENV_LFU_SLOTS, "0").strip()
+    try:
+        num_lfu_slots = max(0, int(raw_lfu)) if raw_lfu else 0
+    except ValueError:
+        num_lfu_slots = 0
+
+    raw_budget = os.environ.get(_ENV_LFU_PROMOTE_BUDGET, "2").strip()
+    try:
+        lfu_promote_budget = max(0, int(raw_budget)) if raw_budget else 2
+    except ValueError:
+        lfu_promote_budget = 2
+
+    raw_decay = os.environ.get(_ENV_LFU_DECAY, "0.95").strip()
+    try:
+        lfu_decay = min(1.0, max(0.5, float(raw_decay))) if raw_decay else 0.95
+    except ValueError:
+        lfu_decay = 0.95
+
+    raw_min_hits = os.environ.get(_ENV_LFU_MIN_HITS, "1.2").strip()
+    try:
+        lfu_min_hits = max(0.0, float(raw_min_hits)) if raw_min_hits else 1.2
+    except ValueError:
+        lfu_min_hits = 1.2
+
+    enable_copy_gate = _parse_bool_env(_ENV_COPY_GATE, False)
+    enable_ptr_table = _parse_bool_env(_ENV_PTR_TABLE, False)
 
     return Sm70MarlinHybridOffloadConfig(
         hot_experts=hot_experts,
         num_slots_per_bank=num_slots,
         policy=policy,
         overlapped=overlapped,
+        num_lfu_slots=num_lfu_slots,
+        lfu_promote_budget=lfu_promote_budget,
+        lfu_decay=lfu_decay,
+        lfu_min_hits=lfu_min_hits,
+        enable_copy_gate=enable_copy_gate,
+        enable_ptr_table=enable_ptr_table,
     )
+
+
+class Sm70CopyEngineGate:
+    """Starvation-bounded Copy Engine arbiter between peer P2P copies and host offload DMA.
+
+    Peer traffic keeps low-latency priority until `max_peer_streak` consecutive peer
+    admissions occur while an offload batch is waiting, at which point an offload wave
+    is admitted before peer traffic resumes.
+    """
+
+    def __init__(
+        self,
+        max_peer_streak: int = MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING,
+        timeout_secs: float = PEER_GRAPH_GATE_TIMEOUT_SECS,
+        allow_reentrant_peer: bool = False,
+    ) -> None:
+        self.max_peer_streak = max(1, int(max_peer_streak))
+        self.timeout_secs = float(timeout_secs)
+        self.allow_reentrant_peer = bool(allow_reentrant_peer)
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._peer_active = 0
+        self._offload_active = 0
+        self._offload_waiting = 0
+        self._peer_waiting = 0
+        self._peer_streak = 0
+        self._yield_to_offload = False
+        self.peer_acquisitions = 0
+        self.offload_acquisitions = 0
+        self.offload_waves_granted = 0
+        self.max_observed_peer_streak = 0
+
+    def _should_yield_locked(self) -> bool:
+        return self._yield_to_offload or (
+            self._offload_waiting > 0 and self._peer_streak >= self.max_peer_streak
+        )
+
+    def should_yield_to_offload(self) -> bool:
+        with self._lock:
+            return self._should_yield_locked()
+
+    def has_peer_activity(self) -> bool:
+        with self._lock:
+            return self._peer_active > 0 or self._peer_waiting > 0
+
+    @contextmanager
+    def acquire_peer_graph(self, timeout_secs: Optional[float] = None) -> Iterator[None]:
+        budget = self.timeout_secs if timeout_secs is None else float(timeout_secs)
+        deadline = time.monotonic() + budget
+        with self._cv:
+            waited = False
+            while True:
+                blocked_by_offload = self._offload_active > 0
+                blocked_by_yield = self._should_yield_locked() and (
+                    (not self.allow_reentrant_peer) or self._peer_active == 0
+                )
+                if not blocked_by_offload and not blocked_by_yield:
+                    break
+                if not waited:
+                    self._peer_waiting += 1
+                    waited = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self._peer_waiting -= 1
+                    raise TimeoutError(
+                        f"Sm70CopyEngineGate peer acquisition timed out after {budget:.1f}s"
+                    )
+                self._cv.wait(timeout=remaining)
+            if waited:
+                self._peer_waiting -= 1
+            self._peer_active += 1
+            self.peer_acquisitions += 1
+            if self._offload_waiting > 0:
+                self._peer_streak += 1
+                if self._peer_streak > self.max_observed_peer_streak:
+                    self.max_observed_peer_streak = self._peer_streak
+                if self._peer_streak >= self.max_peer_streak:
+                    self._yield_to_offload = True
+            else:
+                self._peer_streak = 0
+        try:
+            yield
+        finally:
+            with self._cv:
+                self._peer_active -= 1
+                if self._peer_active == 0:
+                    self._cv.notify_all()
+
+    @contextmanager
+    def acquire_offload_batch(self, timeout_secs: Optional[float] = None) -> Iterator[None]:
+        budget = self.timeout_secs if timeout_secs is None else float(timeout_secs)
+        deadline = time.monotonic() + budget
+        with self._cv:
+            waited = False
+            while True:
+                peer_priority = (
+                    self._peer_waiting > 0
+                    and not self._yield_to_offload
+                    and self._peer_streak < self.max_peer_streak
+                )
+                if self._peer_active == 0 and not peer_priority:
+                    break
+                if not waited:
+                    self._offload_waiting += 1
+                    waited = True
+                if self._peer_streak >= self.max_peer_streak:
+                    self._yield_to_offload = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self._offload_waiting -= 1
+                    if self._offload_waiting == 0:
+                        self._yield_to_offload = False
+                    self._cv.notify_all()
+                    raise TimeoutError(
+                        f"Sm70CopyEngineGate offload acquisition timed out after {budget:.1f}s"
+                    )
+                self._cv.wait(timeout=remaining)
+            if waited:
+                self._offload_waiting -= 1
+            if self._yield_to_offload:
+                self.offload_waves_granted += 1
+            self._offload_active += 1
+            self.offload_acquisitions += 1
+            self._peer_streak = 0
+            self._yield_to_offload = False
+        try:
+            yield
+        finally:
+            with self._cv:
+                self._offload_active -= 1
+                if self._offload_active == 0:
+                    self._cv.notify_all()
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "peer_acquisitions": self.peer_acquisitions,
+                "offload_acquisitions": self.offload_acquisitions,
+                "offload_waves_granted": self.offload_waves_granted,
+                "max_observed_peer_streak": self.max_observed_peer_streak,
+            }
+
+
+_SHARED_COPY_GATE_LOCK = threading.Lock()
+_SHARED_COPY_GATE: Optional[Sm70CopyEngineGate] = None
+
+
+def get_shared_copy_engine_gate() -> Sm70CopyEngineGate:
+    """Process-wide CopyEngineGate shared across peer P2P and host-offload modules."""
+    global _SHARED_COPY_GATE
+    with _SHARED_COPY_GATE_LOCK:
+        if _SHARED_COPY_GATE is None:
+            _SHARED_COPY_GATE = Sm70CopyEngineGate()
+        return _SHARED_COPY_GATE
 
 
 def _tensor_nbytes(t: Optional[torch.Tensor]) -> int:
@@ -357,6 +567,347 @@ def get_or_create_shared_cold_slot_pool(
         return pool
 
 
+class MarlinLfuColdSlotCache:
+    """Per-layer persistent HBM2 LFU cold-expert cache with zero-PCIe D2D promotion.
+
+    Retains recurring Zipf cold experts in persistent HBM2 slots across decode/prefill
+    steps, eliminating redundant PCIe Gen3 H2D transfers. Promotions copy directly
+    Device-to-Device (HBM2 -> HBM2) from the transient `SharedLayerColdSlotPool` bank
+    where a cold miss was just executed, enforcing `PatchBeforeOverwrite` and
+    `NoEvictProtected` invariants (and optionally syncing a 1-CTA `Sm70ExpertPtrTable`
+    when native bindings are available).
+    """
+
+    def __init__(
+        self,
+        *,
+        num_local_experts: int,
+        num_cold: int,
+        hot_expert_ids: Sequence[int],
+        cold_expert_ids: Sequence[int],
+        num_lfu_slots: int,
+        cold_w1: torch.Tensor,
+        cold_w2: torch.Tensor,
+        cold_w1_scale: torch.Tensor,
+        cold_w2_scale: torch.Tensor,
+        cold_w1_zp: Optional[torch.Tensor],
+        cold_w2_zp: Optional[torch.Tensor],
+        cold_w1_bias: Optional[torch.Tensor],
+        cold_w2_bias: Optional[torch.Tensor],
+        device: torch.device,
+        promote_budget: int = 2,
+        decay: float = 0.95,
+        promote_min_hits: float = 1.2,
+        enable_ptr_table: bool = False,
+    ) -> None:
+        self.num_local_experts = int(num_local_experts)
+        self.num_cold = int(num_cold)
+        self.num_slots = min(max(1, int(num_lfu_slots)), self.num_cold)
+        self.device = device
+        self.promote_budget = max(0, int(promote_budget))
+        self.decay = float(decay)
+        self.promote_min_hits = float(promote_min_hits)
+        self.cold_expert_ids = list(cold_expert_ids)
+
+        self.w1 = torch.empty((self.num_slots, *cold_w1.shape[1:]), dtype=cold_w1.dtype, device=device)
+        self.w2 = torch.empty((self.num_slots, *cold_w2.shape[1:]), dtype=cold_w2.dtype, device=device)
+        self.w1_scale = torch.empty(
+            (self.num_slots, *cold_w1_scale.shape[1:]), dtype=cold_w1_scale.dtype, device=device
+        )
+        self.w2_scale = torch.empty(
+            (self.num_slots, *cold_w2_scale.shape[1:]), dtype=cold_w2_scale.dtype, device=device
+        )
+        self.w1_zp = (
+            torch.empty((self.num_slots, *cold_w1_zp.shape[1:]), dtype=cold_w1_zp.dtype, device=device)
+            if cold_w1_zp is not None
+            else None
+        )
+        self.w2_zp = (
+            torch.empty((self.num_slots, *cold_w2_zp.shape[1:]), dtype=cold_w2_zp.dtype, device=device)
+            if cold_w2_zp is not None
+            else None
+        )
+        self.w1_bias = (
+            torch.empty(
+                (self.num_slots, *cold_w1_bias.shape[1:]), dtype=cold_w1_bias.dtype, device=device
+            )
+            if cold_w1_bias is not None
+            else None
+        )
+        self.w2_bias = (
+            torch.empty(
+                (self.num_slots, *cold_w2_bias.shape[1:]), dtype=cold_w2_bias.dtype, device=device
+            )
+            if cold_w2_bias is not None
+            else None
+        )
+
+        self.cold_to_lfu_dev = torch.full((self.num_cold,), -1, dtype=torch.int32, device=device)
+        self.cold_to_lfu: Dict[int, int] = {}
+        self.slot_owner: List[int] = [-1] * self.num_slots
+        self.scores: Dict[int, float] = {}
+        self.generation: List[int] = [1] * self.num_local_experts
+
+        self.total_cold_requests = 0
+        self.cache_hits = 0
+        self.pcie_copies_saved = 0
+        self.promotions = 0
+        self.evictions = 0
+        self.d2d_promotions = 0
+
+        self.ptr_table: Any = None
+        self._patch_op_cls: Any = None
+        if enable_ptr_table:
+            self._try_init_ptr_table(
+                hot_expert_ids=hot_expert_ids,
+                cold_w1=cold_w1,
+                cold_w2=cold_w2,
+                cold_w1_scale=cold_w1_scale,
+                cold_w2_scale=cold_w2_scale,
+            )
+
+    def _try_init_ptr_table(
+        self,
+        *,
+        hot_expert_ids: Sequence[int],
+        cold_w1: torch.Tensor,
+        cold_w2: torch.Tensor,
+        cold_w1_scale: torch.Tensor,
+        cold_w2_scale: torch.Tensor,
+    ) -> None:
+        try:
+            from volta_phase2.idea7_ptr_table_lfu import Sm70ExpertPtrTable
+            from volta_phase2.native_lib import Sm70PtrPatchOpC
+        except Exception:
+            return
+        tbl = Sm70ExpertPtrTable(num_experts=self.num_local_experts, device=str(self.device))
+        if tbl.native is None:
+            return
+        hot_set = set(int(e) for e in hot_expert_ids)
+        ops = []
+        for e in range(self.num_local_experts):
+            is_hot = e in hot_set
+            ops.append(
+                Sm70PtrPatchOpC(
+                    expert_id=e,
+                    slot_id=e,
+                    new_is_hbm=1 if is_hot else 0,
+                    pad0=0,
+                    w1_ptr=1 if is_hot else cold_w1.data_ptr(),
+                    w1_scale_ptr=1 if is_hot else cold_w1_scale.data_ptr(),
+                    w2_ptr=1 if is_hot else cold_w2.data_ptr(),
+                    w2_scale_ptr=1 if is_hot else cold_w2_scale.data_ptr(),
+                    w1_zp_ptr=0,
+                    w2_zp_ptr=0,
+                    generation=1,
+                )
+            )
+        tbl.apply_patches(ops)
+        self.ptr_table = tbl
+        self._patch_op_cls = Sm70PtrPatchOpC
+
+    @property
+    def hit_rate(self) -> float:
+        return self.cache_hits / max(self.total_cold_requests, 1)
+
+    def memory_footprint_bytes(self) -> int:
+        return sum(
+            _tensor_nbytes(t)
+            for t in (
+                self.w1,
+                self.w2,
+                self.w1_scale,
+                self.w2_scale,
+                self.w1_zp,
+                self.w2_zp,
+                self.w1_bias,
+                self.w2_bias,
+                self.cold_to_lfu_dev,
+            )
+        )
+
+    def step_decay(self) -> None:
+        if self.decay >= 1.0:
+            return
+        dead: List[int] = []
+        for cid, sc in self.scores.items():
+            nxt = sc * self.decay
+            if nxt < 1e-4 and cid not in self.cold_to_lfu:
+                dead.append(cid)
+            else:
+                self.scores[cid] = nxt
+        for cid in dead:
+            del self.scores[cid]
+
+    def observe_cold_indices(self, uniq_cold_indices: Sequence[int]) -> Tuple[List[int], List[int]]:
+        hits: List[int] = []
+        misses: List[int] = []
+        for cid in uniq_cold_indices:
+            c = int(cid)
+            self.total_cold_requests += 1
+            self.scores[c] = self.scores.get(c, 0.0) + 1.0
+            if c in self.cold_to_lfu:
+                self.cache_hits += 1
+                self.pcie_copies_saved += 1
+                hits.append(c)
+            else:
+                misses.append(c)
+        return hits, misses
+
+    def plan_promotions(
+        self,
+        misses: Sequence[int],
+        protected: Set[int],
+    ) -> Dict[int, Tuple[int, int]]:
+        """Select up to `promote_budget` recurring misses -> (lfu_slot, evicted_cold_idx)."""
+        if self.promote_budget <= 0 or not misses:
+            return {}
+        ranked = sorted(misses, key=lambda c: self.scores.get(c, 0.0), reverse=True)
+        plan: Dict[int, Tuple[int, int]] = {}
+        reserved_slots: Set[int] = set()
+
+        for cid in ranked:
+            if len(plan) >= self.promote_budget:
+                break
+            c = int(cid)
+            if c in self.cold_to_lfu:
+                continue
+            cand_score = self.scores.get(c, 0.0)
+            free_slot = -1
+            for s in range(self.num_slots):
+                if self.slot_owner[s] < 0 and s not in reserved_slots:
+                    free_slot = s
+                    break
+            if free_slot >= 0:
+                if cand_score >= min(1.0, self.promote_min_hits):
+                    plan[c] = (free_slot, -1)
+                    reserved_slots.add(free_slot)
+                continue
+
+            if cand_score < self.promote_min_hits:
+                continue
+
+            victim_slot = -1
+            victim_score = float("inf")
+            for s in range(self.num_slots):
+                if s in reserved_slots:
+                    continue
+                owner = self.slot_owner[s]
+                if owner < 0 or owner in protected:
+                    continue
+                sc = self.scores.get(owner, 0.0)
+                if sc < victim_score:
+                    victim_score = sc
+                    victim_slot = s
+            if victim_slot >= 0 and cand_score >= victim_score:
+                plan[c] = (victim_slot, self.slot_owner[victim_slot])
+                reserved_slots.add(victim_slot)
+        return plan
+
+    def demote_before_overwrite(
+        self,
+        evicted_cold_idx: int,
+        lfu_slot: int,
+        state: "MarlinHybridOffloadLayerState",
+    ) -> None:
+        """Enforce PatchBeforeOverwrite: demote evicted mapping before slot write."""
+        if evicted_cold_idx < 0:
+            return
+        self.cold_to_lfu.pop(evicted_cold_idx, None)
+        self.slot_owner[lfu_slot] = -1
+        self.cold_to_lfu_dev[evicted_cold_idx] = -1
+        self.evictions += 1
+
+        if self.ptr_table is not None and self._patch_op_cls is not None:
+            e_local = self.cold_expert_ids[evicted_cold_idx]
+            self.generation[e_local] += 1
+            op = self._patch_op_cls(
+                expert_id=e_local,
+                slot_id=evicted_cold_idx,
+                new_is_hbm=0,
+                pad0=0,
+                w1_ptr=state.cold_w1.data_ptr(),
+                w1_scale_ptr=state.cold_w1_scale.data_ptr(),
+                w2_ptr=state.cold_w2.data_ptr(),
+                w2_scale_ptr=state.cold_w2_scale.data_ptr(),
+                w1_zp_ptr=0,
+                w2_zp_ptr=0,
+                generation=self.generation[e_local],
+            )
+            self.ptr_table.apply_patches([op])
+
+    def copy_from_bank_d2d(
+        self,
+        lfu_slot: int,
+        pool: SharedLayerColdSlotPool,
+        bank_idx: int,
+        bank_slot_i: int,
+    ) -> None:
+        """Zero-PCIe HBM2 Device-to-Device promotion from the active cold bank slot."""
+        self.w1[lfu_slot].copy_(pool.w1_banks[bank_idx][bank_slot_i], non_blocking=True)
+        self.w2[lfu_slot].copy_(pool.w2_banks[bank_idx][bank_slot_i], non_blocking=True)
+        self.w1_scale[lfu_slot].copy_(pool.w1_scale_banks[bank_idx][bank_slot_i], non_blocking=True)
+        self.w2_scale[lfu_slot].copy_(pool.w2_scale_banks[bank_idx][bank_slot_i], non_blocking=True)
+        if self.w1_zp is not None and pool.w1_zp_banks is not None:
+            self.w1_zp[lfu_slot].copy_(pool.w1_zp_banks[bank_idx][bank_slot_i], non_blocking=True)
+        if self.w2_zp is not None and pool.w2_zp_banks is not None:
+            self.w2_zp[lfu_slot].copy_(pool.w2_zp_banks[bank_idx][bank_slot_i], non_blocking=True)
+        if self.w1_bias is not None and pool.w1_bias_banks is not None:
+            self.w1_bias[lfu_slot].copy_(
+                pool.w1_bias_banks[bank_idx][bank_slot_i], non_blocking=True
+            )
+        if self.w2_bias is not None and pool.w2_bias_banks is not None:
+            self.w2_bias[lfu_slot].copy_(
+                pool.w2_bias_banks[bank_idx][bank_slot_i], non_blocking=True
+            )
+        self.d2d_promotions += 1
+
+    def finish_promote(
+        self,
+        cold_idx: int,
+        lfu_slot: int,
+    ) -> None:
+        self.slot_owner[lfu_slot] = cold_idx
+        self.cold_to_lfu[cold_idx] = lfu_slot
+        self.cold_to_lfu_dev[cold_idx] = lfu_slot
+        self.promotions += 1
+
+        if self.ptr_table is not None and self._patch_op_cls is not None:
+            e_local = self.cold_expert_ids[cold_idx]
+            self.generation[e_local] += 1
+            op = self._patch_op_cls(
+                expert_id=e_local,
+                slot_id=lfu_slot,
+                new_is_hbm=1,
+                pad0=0,
+                w1_ptr=self.w1[lfu_slot].data_ptr(),
+                w1_scale_ptr=self.w1_scale[lfu_slot].data_ptr(),
+                w2_ptr=self.w2[lfu_slot].data_ptr(),
+                w2_scale_ptr=self.w2_scale[lfu_slot].data_ptr(),
+                w1_zp_ptr=self.w1_zp[lfu_slot].data_ptr() if self.w1_zp is not None else 0,
+                w2_zp_ptr=self.w2_zp[lfu_slot].data_ptr() if self.w2_zp is not None else 0,
+                generation=self.generation[e_local],
+            )
+            self.ptr_table.apply_patches([op])
+
+    def check_invariants(self) -> None:
+        seen_owners: Set[int] = set()
+        for s, owner in enumerate(self.slot_owner):
+            if owner >= 0:
+                assert owner not in seen_owners, f"Duplicate LFU owner cold_idx={owner}"
+                seen_owners.add(owner)
+                assert self.cold_to_lfu.get(owner) == s, (
+                    f"cold_to_lfu[{owner}]={self.cold_to_lfu.get(owner)} != slot {s}"
+                )
+        assert len(self.cold_to_lfu) == len(seen_owners), "LFU slot map bijection broken"
+        dev_list = self.cold_to_lfu_dev.cpu().tolist()
+        for cid in range(self.num_cold):
+            expected = self.cold_to_lfu.get(cid, -1)
+            assert int(dev_list[cid]) == expected, (
+                f"GPU cold_to_lfu_dev[{cid}]={dev_list[cid]} != expected {expected}"
+            )
+
+
 @dataclass
 class MarlinHybridOffloadLayerState:
     num_local_experts: int
@@ -382,6 +933,8 @@ class MarlinHybridOffloadLayerState:
     pinned_cold_ram_bytes: int
     _cached_ep_key: Optional[int] = None
     _cached_hot_ep_map: Optional[torch.Tensor] = None
+    lfu_cache: Optional[MarlinLfuColdSlotCache] = None
+    copy_gate: Optional[Sm70CopyEngineGate] = None
 
 
 def partition_marlin_moe_layer_for_hybrid_offload(
@@ -405,6 +958,13 @@ def partition_marlin_moe_layer_for_hybrid_offload(
     w13_sort_attr: Optional[str] = "w13_g_idx_sort_indices",
     w2_sort_attr: Optional[str] = "w2_g_idx_sort_indices",
     set_weight_aliases: bool = False,
+    num_lfu_slots: int = 0,
+    lfu_promote_budget: int = 2,
+    lfu_decay: float = 0.95,
+    lfu_min_hits: float = 1.2,
+    enable_copy_gate: bool = False,
+    copy_gate: Optional[Sm70CopyEngineGate] = None,
+    enable_ptr_table: bool = False,
 ) -> Optional[MarlinHybridOffloadLayerState]:
     """Partition repacked Marlin MoE weights on `layer` into HBM2 hot + pinned CPU cold tiers."""
     w1 = getattr(layer, w13_attr, None)
@@ -584,6 +1144,36 @@ def partition_marlin_moe_layer_for_hybrid_offload(
     for c_slot, e_id in enumerate(cold_ids):
         local_to_cold_cpu[e_id] = c_slot
 
+    lfu_cache: Optional[MarlinLfuColdSlotCache] = None
+    if num_lfu_slots > 0 and len(cold_ids) > 0:
+        lfu_cache = MarlinLfuColdSlotCache(
+            num_local_experts=num_experts,
+            num_cold=len(cold_ids),
+            hot_expert_ids=hot_ids,
+            cold_expert_ids=cold_ids,
+            num_lfu_slots=num_lfu_slots,
+            cold_w1=cold_w1,
+            cold_w2=cold_w2,
+            cold_w1_scale=cold_w1_scale,
+            cold_w2_scale=cold_w2_scale,
+            cold_w1_zp=cold_w1_zp,
+            cold_w2_zp=cold_w2_zp,
+            cold_w1_bias=cold_w1_bias,
+            cold_w2_bias=cold_w2_bias,
+            device=w1.device,
+            promote_budget=lfu_promote_budget,
+            decay=lfu_decay,
+            promote_min_hits=lfu_min_hits,
+            enable_ptr_table=enable_ptr_table,
+        )
+        hot_bytes += lfu_cache.memory_footprint_bytes()
+
+    active_gate = (
+        copy_gate
+        if copy_gate is not None
+        else (get_shared_copy_engine_gate() if enable_copy_gate else None)
+    )
+
     state = MarlinHybridOffloadLayerState(
         num_local_experts=num_experts,
         num_hot=num_hot_experts,
@@ -606,6 +1196,8 @@ def partition_marlin_moe_layer_for_hybrid_offload(
         original_vram_bytes=orig_bytes,
         resident_hot_vram_bytes=hot_bytes,
         pinned_cold_ram_bytes=pinned_bytes,
+        lfu_cache=lfu_cache,
+        copy_gate=active_gate,
     )
     layer._sm70_marlin_hybrid_offload = state  # type: ignore[attr-defined]
     torch.cuda.empty_cache()
@@ -628,14 +1220,20 @@ def maybe_enable_sm70_marlin_hybrid_offload(
         major, _minor = torch.cuda.get_device_capability(torch.cuda.current_device())
         if major != 7:
             return None
-    return partition_marlin_moe_layer_for_hybrid_offload(
-        layer,
-        num_hot_experts=cfg.hot_experts,
-        num_slots_per_bank=cfg.num_slots_per_bank,
-        policy=cfg.policy,
-        overlapped=cfg.overlapped,
-        **partition_kwargs,
-    )
+    defaults: Dict[str, Any] = {
+        "num_hot_experts": cfg.hot_experts,
+        "num_slots_per_bank": cfg.num_slots_per_bank,
+        "policy": cfg.policy,
+        "overlapped": cfg.overlapped,
+        "num_lfu_slots": cfg.num_lfu_slots,
+        "lfu_promote_budget": cfg.lfu_promote_budget,
+        "lfu_decay": cfg.lfu_decay,
+        "lfu_min_hits": cfg.lfu_min_hits,
+        "enable_copy_gate": cfg.enable_copy_gate,
+        "enable_ptr_table": cfg.enable_ptr_table,
+    }
+    defaults.update(partition_kwargs)
+    return partition_marlin_moe_layer_for_hybrid_offload(layer, **defaults)
 
 
 class MarlinHybridOffloadExperts(MarlinExperts):
@@ -787,6 +1385,73 @@ class MarlinHybridOffloadExperts(MarlinExperts):
             clamp_limit=self.gemm1_clamp_limit,
         )
 
+    def _run_lfu_marlin(
+        self,
+        lfu: MarlinLfuColdSlotCache,
+        pool: SharedLayerColdSlotPool,
+        x_sub: torch.Tensor,
+        slot_ids_sub: torch.Tensor,
+        w_sub: torch.Tensor,
+        activation: MoEActivation,
+        apply_router_weight_on_input: bool,
+        cache13: torch.Tensor,
+        cache2: torch.Tensor,
+        sub_out: torch.Tensor,
+    ) -> torch.Tensor:
+        return fused_marlin_moe(
+            hidden_states=x_sub,
+            w1=lfu.w1,
+            w2=lfu.w2,
+            bias1=lfu.w1_bias if self.w1_bias is not None else None,
+            bias2=lfu.w2_bias if self.w2_bias is not None else None,
+            w1_scale=lfu.w1_scale,
+            w2_scale=lfu.w2_scale,
+            topk_weights=w_sub,
+            topk_ids=slot_ids_sub,
+            quant_type_id=self.quant_type_id,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            global_num_experts=lfu.num_slots,
+            activation=activation,
+            activation_func=self.activation,
+            moe_sum=None,
+            expert_map=None,
+            input_global_scale1=self.a1_gscale,
+            input_global_scale2=self.a2_gscale,
+            global_scale1=self.g1_alphas,
+            global_scale2=self.g2_alphas,
+            g_idx1=None,
+            g_idx2=None,
+            sort_indices1=None,
+            sort_indices2=None,
+            w1_zeros=lfu.w1_zp if self.w1_zp is not None else None,
+            w2_zeros=lfu.w2_zp if self.w2_zp is not None else None,
+            workspace=pool.workspace,
+            intermediate_cache13=cache13,
+            intermediate_cache2=cache2,
+            is_k_full=self.is_k_full,
+            output=sub_out,
+            input_dtype=self.input_dtype,
+            clamp_limit=self.gemm1_clamp_limit,
+        )
+
+    @staticmethod
+    def _copy_chunk_guarded(
+        pool: SharedLayerColdSlotPool,
+        bank_idx: int,
+        chunk_eids: Sequence[int],
+        state: MarlinHybridOffloadLayerState,
+        *,
+        non_blocking: bool,
+    ) -> None:
+        gate = state.copy_gate
+        if gate is None:
+            pool.copy_chunk_to_bank(bank_idx, chunk_eids, state, non_blocking=non_blocking)
+            return
+        with gate.acquire_offload_batch():
+            pool.copy_chunk_to_bank(bank_idx, chunk_eids, state, non_blocking=non_blocking)
+            if gate.has_peer_activity() and non_blocking:
+                pool.h2d_stream.synchronize()
+
     def apply(
         self,
         output: torch.Tensor,
@@ -922,12 +1587,44 @@ class MarlinHybridOffloadExperts(MarlinExperts):
         )
         flat_x = hidden_states.unsqueeze(1).expand(M, top_k, K).reshape(-1, K)
 
-        cold_tok = flat_tok[cold_idx]
-        x_cold = flat_x[cold_idx].contiguous()
-        w_cold = flat_w[cold_idx].unsqueeze(1).contiguous()
-        cold_chunks = self._prepare_cold_chunks(cold_slot[cold_idx].to(torch.int32))
+        lfu = state.lfu_cache
+        promote_plan: Dict[int, Tuple[int, int]] = {}
+        lfu_hit_idx: Optional[torch.Tensor] = None
+        lfu_hit_slots: Optional[torch.Tensor] = None
 
-        max_pairs = max(int(hot_idx.numel()), int(cold_idx.numel()), 1)
+        if lfu is not None:
+            cold_slots_all = cold_slot[cold_idx].to(torch.int32)
+            lfu.step_decay()
+            uniq_cold_list = [int(x) for x in torch.unique(cold_slots_all).tolist()]
+            _lfu_hits, miss_cold_list = lfu.observe_cold_indices(uniq_cold_list)
+            promote_plan = lfu.plan_promotions(miss_cold_list, protected=set(uniq_cold_list))
+
+            lfu_slot_per_pair = lfu.cold_to_lfu_dev[cold_slots_all.to(torch.int64)]
+            hit_mask = lfu_slot_per_pair >= 0
+            lfu_hit_idx = cold_idx[hit_mask]
+            lfu_hit_slots = lfu_slot_per_pair[hit_mask]
+            miss_idx = cold_idx[~hit_mask]
+        else:
+            miss_idx = cold_idx
+
+        has_lfu = lfu is not None and lfu_hit_idx is not None and lfu_hit_idx.numel() > 0
+        has_miss = miss_idx.numel() > 0
+
+        if has_miss:
+            cold_tok = flat_tok[miss_idx]
+            x_cold = flat_x[miss_idx].contiguous()
+            w_cold = flat_w[miss_idx].unsqueeze(1).contiguous()
+            cold_chunks = self._prepare_cold_chunks(cold_slot[miss_idx].to(torch.int32))
+        else:
+            cold_tok = x_cold = w_cold = None
+            cold_chunks = []
+
+        max_pairs = max(
+            int(hot_idx.numel()),
+            int(lfu_hit_idx.numel()) if has_lfu and lfu_hit_idx is not None else 0,
+            int(miss_idx.numel()),
+            1,
+        )
         cache13, cache2 = pool.get_nonblocking_caches(
             max_pairs, w13_shard_n, N, K, hidden_states.dtype
         )
@@ -942,19 +1639,17 @@ class MarlinHybridOffloadExperts(MarlinExperts):
         else:
             x_hot = ids_hot = w_hot = hot_tok = y_hot_buf = None
 
-        base_bank = pool.bank_index(state.layer_id)
-        def_s = torch.cuda.current_stream(output.device)
+        if has_lfu:
+            assert lfu_hit_idx is not None and lfu_hit_slots is not None
+            x_lfu = flat_x[lfu_hit_idx].contiguous()
+            ids_lfu = lfu_hit_slots.to(torch.int32).unsqueeze(1).contiguous()
+            w_lfu = flat_w[lfu_hit_idx].unsqueeze(1).contiguous()
+            lfu_tok = flat_tok[lfu_hit_idx]
+            y_lfu_buf = torch.empty((lfu_hit_idx.numel(), K), dtype=output.dtype, device=output.device)
+        else:
+            x_lfu = ids_lfu = w_lfu = lfu_tok = y_lfu_buf = None
 
-        if state.overlapped:
-            prep_ev = torch.cuda.Event()
-            prep_ev.record(def_s)
-
-            with torch.cuda.stream(pool.h2d_stream):
-                pool.h2d_stream.wait_event(prep_ev)
-                pool.copy_chunk_to_bank(base_bank, cold_chunks[0][0], state, non_blocking=True)
-            ev0 = torch.cuda.Event()
-            ev0.record(pool.h2d_stream)
-
+        def _run_hot_and_lfu() -> None:
             if has_hot:
                 assert x_hot is not None and ids_hot is not None and w_hot is not None
                 assert y_hot_buf is not None and hot_tok is not None
@@ -993,10 +1688,58 @@ class MarlinHybridOffloadExperts(MarlinExperts):
                     clamp_limit=self.gemm1_clamp_limit,
                 )
                 output.index_add_(0, hot_tok, y_hot_buf)
+            if has_lfu:
+                assert lfu is not None and x_lfu is not None and ids_lfu is not None
+                assert w_lfu is not None and y_lfu_buf is not None and lfu_tok is not None
+                self._run_lfu_marlin(
+                    lfu=lfu,
+                    pool=pool,
+                    x_sub=x_lfu,
+                    slot_ids_sub=ids_lfu,
+                    w_sub=w_lfu,
+                    activation=activation,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    cache13=cache13,
+                    cache2=cache2,
+                    sub_out=y_lfu_buf,
+                )
+                output.index_add_(0, lfu_tok, y_lfu_buf)
+
+        def _promote_chunk_d2d(cur_bank: int, chunk_eids: Sequence[int]) -> None:
+            if lfu is None or not promote_plan:
+                return
+            for slot_i, cold_local in enumerate(chunk_eids):
+                info = promote_plan.get(int(cold_local))
+                if info is None:
+                    continue
+                lfu_slot, evicted_cold = info
+                lfu.demote_before_overwrite(evicted_cold, lfu_slot, state)
+                lfu.copy_from_bank_d2d(lfu_slot, pool, cur_bank, slot_i)
+                lfu.finish_promote(int(cold_local), lfu_slot)
+
+        if not has_miss:
+            _run_hot_and_lfu()
+            return
+
+        base_bank = pool.bank_index(state.layer_id)
+        def_s = torch.cuda.current_stream(output.device)
+        assert cold_tok is not None and x_cold is not None and w_cold is not None
+
+        if state.overlapped:
+            prep_ev = torch.cuda.Event()
+            prep_ev.record(def_s)
+
+            with torch.cuda.stream(pool.h2d_stream):
+                pool.h2d_stream.wait_event(prep_ev)
+                self._copy_chunk_guarded(pool, base_bank, cold_chunks[0][0], state, non_blocking=True)
+            ev0 = torch.cuda.Event()
+            ev0.record(pool.h2d_stream)
+
+            _run_hot_and_lfu()
 
             def_s.wait_event(ev0)
             bank_done_ev: List[Optional[torch.cuda.Event]] = [None, None]
-            for c_idx, (_chunk_eids, perm_sub, slot_ids_sub) in enumerate(cold_chunks):
+            for c_idx, (chunk_eids, perm_sub, slot_ids_sub) in enumerate(cold_chunks):
                 cur_bank = (base_bank + c_idx) % pool.num_banks
                 next_ev: Optional[torch.cuda.Event] = None
                 if c_idx + 1 < len(cold_chunks):
@@ -1006,7 +1749,7 @@ class MarlinHybridOffloadExperts(MarlinExperts):
                         prev_done = bank_done_ev[nxt_bank]
                         if prev_done is not None:
                             pool.h2d_stream.wait_event(prev_done)
-                        pool.copy_chunk_to_bank(nxt_bank, nxt_eids, state, non_blocking=True)
+                        self._copy_chunk_guarded(pool, nxt_bank, nxt_eids, state, non_blocking=True)
                     next_ev = torch.cuda.Event()
                     next_ev.record(pool.h2d_stream)
 
@@ -1019,7 +1762,7 @@ class MarlinHybridOffloadExperts(MarlinExperts):
                     x_sub,
                     slot_ids_sub,
                     w_sub,
-                    len(_chunk_eids),
+                    len(chunk_eids),
                     activation,
                     apply_router_weight_on_input,
                     cache13,
@@ -1027,54 +1770,18 @@ class MarlinHybridOffloadExperts(MarlinExperts):
                     sub_out,
                 )
                 output.index_add_(0, cold_tok[perm_sub], sub_out)
+                _promote_chunk_d2d(cur_bank, chunk_eids)
                 done_ev = torch.cuda.Event()
                 done_ev.record(def_s)
                 bank_done_ev[cur_bank] = done_ev
                 if next_ev is not None:
                     def_s.wait_event(next_ev)
         else:
-            if has_hot:
-                assert x_hot is not None and ids_hot is not None and w_hot is not None
-                assert y_hot_buf is not None and hot_tok is not None
-                fused_marlin_moe(
-                    hidden_states=x_hot,
-                    w1=w1,
-                    w2=w2,
-                    bias1=self.w1_bias,
-                    bias2=self.w2_bias,
-                    w1_scale=self.w1_scale,
-                    w2_scale=self.w2_scale,
-                    topk_weights=w_hot,
-                    topk_ids=ids_hot,
-                    global_scale1=self.g1_alphas,
-                    global_scale2=self.g2_alphas,
-                    input_global_scale1=self.a1_gscale,
-                    input_global_scale2=self.a2_gscale,
-                    w1_zeros=self.w1_zp,
-                    w2_zeros=self.w2_zp,
-                    quant_type_id=self.quant_type_id,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    global_num_experts=state.num_hot,
-                    activation=activation,
-                    activation_func=self.activation,
-                    moe_sum=None,
-                    expert_map=None,
-                    output=y_hot_buf,
-                    intermediate_cache13=cache13,
-                    intermediate_cache2=cache2,
-                    g_idx1=self.w13_g_idx,
-                    g_idx2=self.w2_g_idx,
-                    sort_indices1=self.w13_g_idx_sort_indices,
-                    sort_indices2=self.w2_g_idx_sort_indices,
-                    is_k_full=self.is_k_full,
-                    input_dtype=self.input_dtype,
-                    clamp_limit=self.gemm1_clamp_limit,
-                )
-                output.index_add_(0, hot_tok, y_hot_buf)
+            _run_hot_and_lfu()
 
             for c_idx, (chunk_eids, perm_sub, slot_ids_sub) in enumerate(cold_chunks):
                 cur_bank = (base_bank + c_idx) % pool.num_banks
-                pool.copy_chunk_to_bank(cur_bank, chunk_eids, state, non_blocking=False)
+                self._copy_chunk_guarded(pool, cur_bank, chunk_eids, state, non_blocking=False)
                 torch.cuda.synchronize(output.device)
                 x_sub = x_cold[perm_sub].contiguous()
                 w_sub = w_cold[perm_sub].contiguous()
@@ -1093,6 +1800,7 @@ class MarlinHybridOffloadExperts(MarlinExperts):
                     sub_out,
                 )
                 output.index_add_(0, cold_tok[perm_sub], sub_out)
+                _promote_chunk_d2d(cur_bank, chunk_eids)
 
 
 @dataclass
