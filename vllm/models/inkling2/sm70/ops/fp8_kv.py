@@ -29,6 +29,12 @@ __device__ __forceinline__ uint32_t fp8x2_to_half2_bits(uint32_t pair) {
   scaled.u = (hi & 0x80008000u) | ((hi & 0x7f007f00u) >> 1);
   scale.u = 0x5c005c00u;  // half2(256.0f, 256.0f)
   out.h2 = __hmul2(scaled.h2, scale.h2);
+  // Preserve E4M3FN NaN encodings: only 0x7f/0xff yield |out| == 0x5f80 (480.0);
+  // OR-ing 0x7e00 turns 0x5f80/0xdf80 into exact PyTorch qNaN 0x7f80/0xff80
+  // with zero branches.
+  const uint32_t nan_lo = ((pair & 0x7fu) == 0x7fu) ? 0x00007e00u : 0u;
+  const uint32_t nan_hi = ((pair & 0x7f00u) == 0x7f00u) ? 0x7e000000u : 0u;
+  out.u |= (nan_lo | nan_hi);
   return out.u;
 }
 

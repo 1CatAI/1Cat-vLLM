@@ -184,41 +184,78 @@ __global__ void __launch_bounds__(96 * NTT, MINB) prefill_attn_kernel(
   for (int f = 0; f < D / 16; ++f) wmma::fill_fragment(acc[f], 0.f);
 
   const int* bt = BT + (int64_t)req * stride_bt;
-  int4 buf[NLD];
+  constexpr int NLD_FP8 = (BN * 16 + NT - 1) / NT;  // 16-byte packed FP8 loads/thread
+  int4 buf[FP8_KV ? 1 : NLD];
+  uint4 buf_fp8[FP8_KV ? NLD_FP8 : 1];
   auto load_tile = [&](int n) {
+    if constexpr (FP8_KV) {
 #pragma unroll
-    for (int it = 0; it < NLD; ++it) {
-      const int idx = it * NT + tid;
-      int4 v = make_int4(0, 0, 0, 0);
-      if (idx < BN * 32) {
-        const int row = idx >> 5, c = idx & 31;
-        const int key = n * BN + row;
-        bool ok = key < seqlen_k;
-        if (window > 0) ok = ok && key > pos_lo - window;
-        if (ok) {
-          const int64_t pg = bt[key / page];
-          const int64_t off = pg * stride_kv_blk + (int64_t)(key % page) * stride_kv_slot +
-                              kvh * stride_kv_h + c * 8;
-          if constexpr (FP8_KV) {
-            const uint8_t* src = reinterpret_cast<const uint8_t*>(KV) + off;
-            v = unpack_fp8x8_to_int4(*reinterpret_cast<const uint64_t*>(src));
-          } else {
+      for (int it = 0; it < NLD_FP8; ++it) {
+        const int idx = it * NT + tid;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (idx < BN * 16) {
+          const int row = idx >> 4, c16 = idx & 15;
+          const int key = n * BN + row;
+          bool ok = key < seqlen_k;
+          if (window > 0) ok = ok && key > pos_lo - window;
+          if (ok) {
+            const int64_t pg = bt[key / page];
+            const int64_t off = pg * stride_kv_blk + (int64_t)(key % page) * stride_kv_slot +
+                                kvh * stride_kv_h + c16 * 16;
+            v = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(KV) + off));
+          }
+        }
+        buf_fp8[it] = v;
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < NLD; ++it) {
+        const int idx = it * NT + tid;
+        int4 v = make_int4(0, 0, 0, 0);
+        if (idx < BN * 32) {
+          const int row = idx >> 5, c = idx & 31;
+          const int key = n * BN + row;
+          bool ok = key < seqlen_k;
+          if (window > 0) ok = ok && key > pos_lo - window;
+          if (ok) {
+            const int64_t pg = bt[key / page];
+            const int64_t off = pg * stride_kv_blk + (int64_t)(key % page) * stride_kv_slot +
+                                kvh * stride_kv_h + c * 8;
             const __half* src = reinterpret_cast<const __half*>(KV) + off;
             v = *reinterpret_cast<const int4*>(src);
           }
         }
+        buf[it] = v;
       }
-      buf[it] = v;
     }
   };
   auto store_tile = [&]() {
+    if constexpr (FP8_KV) {
 #pragma unroll
-    for (int it = 0; it < NLD; ++it) {
-      const int idx = it * NT + tid;
-      if (idx < BN * 32) {
-        const int row = idx >> 5, c = idx & 31;
-        __half* dst = (c < 16) ? (sK + row * LDK + c * 8) : (sV + row * LDK + (c - 16) * 8);
-        *reinterpret_cast<int4*>(dst) = buf[it];
+      for (int it = 0; it < NLD_FP8; ++it) {
+        const int idx = it * NT + tid;
+        if (idx < BN * 16) {
+          const int row = idx >> 4, c16 = idx & 15;
+          __half* dst = (c16 < 8) ? (sK + row * LDK + c16 * 16)
+                                  : (sV + row * LDK + (c16 - 8) * 16);
+          const uint4 raw = buf_fp8[it];
+          const uint2 h0 = unpack_fp8x4_to_uint2(raw.x);
+          const uint2 h1 = unpack_fp8x4_to_uint2(raw.y);
+          const uint2 h2 = unpack_fp8x4_to_uint2(raw.z);
+          const uint2 h3 = unpack_fp8x4_to_uint2(raw.w);
+          *reinterpret_cast<int4*>(dst) = make_int4((int)h0.x, (int)h0.y, (int)h1.x, (int)h1.y);
+          *reinterpret_cast<int4*>(dst + 8) = make_int4((int)h2.x, (int)h2.y, (int)h3.x, (int)h3.y);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < NLD; ++it) {
+        const int idx = it * NT + tid;
+        if (idx < BN * 32) {
+          const int row = idx >> 5, c = idx & 31;
+          __half* dst = (c < 16) ? (sK + row * LDK + c * 8) : (sV + row * LDK + (c - 16) * 8);
+          *reinterpret_cast<int4*>(dst) = buf[it];
+        }
       }
     }
   };
@@ -444,6 +481,11 @@ void prefill_attention_cuda(
     int64_t window, int64_t extent, double scale, int64_t variant) {
   const bool fp8_kv = kv.scalar_type() == at::kByte;
   TORCH_CHECK(fp8_kv || kv.scalar_type() == at::kHalf, "kv must be fp16 or uint8 (fp8_e4m3fn)");
+  if (fp8_kv) {
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0 &&
+                kv.stride(0) % 16 == 0 && kv.stride(1) % 16 == 0 && kv.stride(2) % 16 == 0,
+                "fp8 kv must be 16-byte aligned for vectorized LDG.E.128");
+  }
   if (fp8_kv) {
     switch (variant) {
       case 0: launch<2, 32, 1, true>(q, r, proj, kv, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
