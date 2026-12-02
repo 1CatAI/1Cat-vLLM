@@ -45,9 +45,14 @@ def test_mixed_fp8_kv_cache_spec_and_v2_fallback_guard() -> None:
     for dt in ("fp8", "fp8_e4m3"):
         cfg = _fake_vllm_config(dt)
         full = _kv_cache_spec(cfg, num_kv_heads=2, head_dim=128, sliding_window=None)
+        draft_full = _kv_cache_spec(
+            cfg, num_kv_heads=2, head_dim=128, sliding_window=None, force_fp16=True
+        )
         swa = _kv_cache_spec(cfg, num_kv_heads=2, head_dim=128, sliding_window=1024)
         assert isinstance(full, FullAttentionSpec)
         assert full.dtype == torch.float8_e4m3fn
+        assert isinstance(draft_full, FullAttentionSpec)
+        assert draft_full.dtype == torch.float16
         assert isinstance(swa, SlidingWindowSpec)
         assert swa.dtype == torch.float16
 
@@ -511,3 +516,116 @@ def test_fp8_decode_split_policy_and_override() -> None:
         check=True,
     )
     assert "OK" in proc.stdout
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_fp8_verify_partial_rejection_rollback_and_next_commit() -> None:
+    """Exercise multi-token DSpark verify (max_query_len=8, ntg=2) over production
+    FP8 KV writes, simulate partial rejection + KV slot rollback/overwrite, and
+    verify exact 0.0 parity on the next committed decode step."""
+    from vllm.models.inkling2.sm70.ops import decode_attention as da1
+
+    torch.manual_seed(77)
+    device = "cuda:0"
+    bs = 64
+    h_kv = 2
+    h_q = 6
+    hd = 128
+    d_rel = 16
+    ext = 1024
+    base_len = 61  # crosses 63/64 page boundary during the 8-token verify step
+    verify_len = 8  # 1 anchor + 7 draft tokens -> ntg=2 (2x TQ=4)
+    accepted = 3  # force partial rejection of the last 5 draft tokens
+
+    phys_pages = [3, 1]
+    kv_fp8 = torch.zeros((5, bs, h_kv, 2 * hd), dtype=torch.float8_e4m3fn, device=device)
+    conv_cache = torch.zeros((40, 4, h_kv, 2 * hd), dtype=torch.float16, device=device)
+    k_w = torch.randn(h_kv * hd, 4, dtype=torch.float16, device=device) * 0.2
+    v_w = torch.randn(h_kv * hd, 4, dtype=torch.float16, device=device) * 0.2
+    conv_bt = torch.arange(40, dtype=torch.int32, device=device).view(1, 40)
+    kv_bt = torch.tensor([phys_pages], dtype=torch.int32, device=device)
+
+    def _slot_map(start: int, length: int) -> torch.Tensor:
+        return torch.tensor(
+            [phys_pages[pos // bs] * bs + (pos % bs) for pos in range(start, start + length)],
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def _write_tokens(start: int, length: int) -> None:
+        k_in = torch.randn(length, h_kv * hd, dtype=torch.float16, device=device)
+        v_in = torch.randn(length, h_kv * hd, dtype=torch.float16, device=device)
+        pos = torch.arange(start, start + length, dtype=torch.int64, device=device)
+        da1.kv_conv_prologue(
+            k_in,
+            v_in,
+            k_w,
+            v_w,
+            None,
+            None,
+            conv_cache,
+            pos,
+            conv_bt,
+            torch.zeros(length, dtype=torch.int32, device=device),
+            pos.clone(),
+            torch.tensor([0], dtype=torch.int32, device=device),
+            kv_fp8[..., :hd],
+            kv_fp8[..., hd:],
+            _slot_map(start, length),
+            clip_threshold=10.0,
+            norm_eps=1e-6,
+        )
+
+    q_scale = torch.ones(h_q, hd, dtype=torch.float16, device=device)
+    r_scale = torch.ones(h_q, d_rel, dtype=torch.float16, device=device)
+    rel_proj = torch.randn(d_rel, ext, dtype=torch.float16, device=device) * 0.1
+
+    def _check_decode(nq: int, seq_len: int) -> None:
+        kv_deq = kv_fp8.to(torch.float16)
+        q = torch.randn(nq, h_q, hd, dtype=torch.float16, device=device)
+        r = torch.randn(nq, h_q, d_rel, dtype=torch.float16, device=device)
+        g = torch.randn(nq, h_q * hd, dtype=torch.float16, device=device)
+        s = torch.randn(nq, h_q, dtype=torch.float16, device=device)
+        tau = torch.ones(nq, dtype=torch.float32, device=device)
+        cu_q = torch.tensor([0, nq], dtype=torch.int32, device=device)
+        sl = torch.tensor([seq_len], dtype=torch.int32, device=device)
+        o_fp8 = torch.empty(nq, h_q * hd, dtype=torch.float16, device=device)
+        o_deq = torch.empty_like(o_fp8)
+        for cache, out in ((kv_fp8, o_fp8), (kv_deq, o_deq)):
+            da1.decode_attention(
+                q,
+                r,
+                q_scale,
+                r_scale,
+                tau,
+                rel_proj,
+                cache,
+                g,
+                s,
+                out,
+                block_table=kv_bt,
+                seq_lens=sl,
+                cu_seqlens_q=cu_q,
+                max_query_len=nq,
+                num_actual_tokens=nq,
+                softmax_scale=hd**-0.5,
+                window=0,
+                num_splits=8,
+                qk_clip=10.0,
+                rel_clip=10.0,
+            )
+        torch.accelerator.synchronize()
+        assert (o_fp8 - o_deq).abs().max().item() == 0.0
+
+    # 1. Prefill base prefix, then write & verify 8 speculative tokens (crossing 63/64).
+    _write_tokens(0, base_len)
+    _write_tokens(base_len, verify_len)
+    _check_decode(verify_len, base_len + verify_len)
+
+    # 2. Partial rejection: keep `accepted` tokens, roll back and overwrite rejected slots
+    #    with a new 4-token verify batch, then run the next committed decode step.
+    rollback_pos = base_len + accepted
+    _write_tokens(rollback_pos, 4)
+    _check_decode(4, rollback_pos + 4)
+    _write_tokens(rollback_pos + 4, 1)
+    _check_decode(1, rollback_pos + 5)
