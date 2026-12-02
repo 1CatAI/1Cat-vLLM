@@ -458,6 +458,26 @@ class CompressedTensorsWNA16MarlinMoEMethod(CompressedTensorsMoEMethod):
 
         layer.workspace = marlin_make_workspace_new(device, 4)
 
+        from vllm.model_executor.layers.fused_moe.experts.sm70_marlin_hybrid_offload import (  # noqa: E501
+            maybe_enable_sm70_marlin_hybrid_offload,
+        )
+
+        maybe_enable_sm70_marlin_hybrid_offload(
+            layer,
+            w13_attr="w13_weight_packed",
+            w2_attr="w2_weight_packed",
+            w13_scale_attr="w13_weight_scale",
+            w2_scale_attr="w2_weight_scale",
+            w13_zp_attr=None,
+            w2_zp_attr=None,
+            w13_bias_attr=None,
+            w2_bias_attr=None,
+            w13_g_idx_attr="w13_weight_g_idx",
+            w2_g_idx_attr="w2_weight_g_idx",
+            w13_sort_attr="w13_g_idx_sort_indices",
+            w2_sort_attr="w2_g_idx_sort_indices",
+        )
+
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
@@ -481,10 +501,15 @@ class CompressedTensorsWNA16MarlinMoEMethod(CompressedTensorsMoEMethod):
         layer.w2_weight = layer.w2_weight_packed
         assert all([w is not None for w in [layer.w13_weight, layer.w2_weight]])
         assert self.moe_quant_config is not None
+        offload_state = getattr(layer, "_sm70_marlin_hybrid_offload", None)
         if (
             prepare_finalize.activation_format
             == mk.FusedMoEActivationFormat.BatchedExperts
         ):
+            if offload_state is not None:
+                raise NotImplementedError(
+                    "sm70 Marlin hybrid offload requires Standard FusedMoEActivationFormat."
+                )
             max_num_tokens_per_rank = prepare_finalize.max_num_tokens_per_rank()
             assert max_num_tokens_per_rank is not None
             return BatchedMarlinExperts(
@@ -497,6 +522,21 @@ class CompressedTensorsWNA16MarlinMoEMethod(CompressedTensorsMoEMethod):
                 w13_g_idx_sort_indices=layer.w13_g_idx_sort_indices,
                 w2_g_idx_sort_indices=layer.w2_g_idx_sort_indices,
                 is_k_full=self.is_k_full,
+            )
+        elif offload_state is not None:
+            from vllm.model_executor.layers.fused_moe.experts.sm70_marlin_hybrid_offload import (  # noqa: E501
+                MarlinHybridOffloadExperts,
+            )
+
+            return MarlinHybridOffloadExperts(
+                moe_config=self.moe,
+                quant_config=self.moe_quant_config,
+                w13_g_idx=layer.w13_weight_g_idx,
+                w2_g_idx=layer.w2_weight_g_idx,
+                w13_g_idx_sort_indices=layer.w13_g_idx_sort_indices,
+                w2_g_idx_sort_indices=layer.w2_g_idx_sort_indices,
+                is_k_full=self.is_k_full,
+                offload_state=offload_state,
             )
         else:
             return MarlinExperts(

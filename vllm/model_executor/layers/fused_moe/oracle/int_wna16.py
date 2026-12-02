@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import sys
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -166,6 +166,7 @@ def make_wna16_moe_kernel(
     w13_g_idx_sort_indices: torch.Tensor | None,
     w2_g_idx_sort_indices: torch.Tensor | None,
     routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    hybrid_offload_state: Any = None,
 ) -> mk.FusedMoEKernel:
     from vllm.model_executor.layers.fused_moe.all2all_utils import (
         maybe_make_prepare_finalize,
@@ -212,6 +213,22 @@ def make_wna16_moe_kernel(
             w13_g_idx_sort_indices=w13_g_idx_sort_indices,
             w2_g_idx_sort_indices=w2_g_idx_sort_indices,
             is_k_full=is_k_full,
+        )
+    elif hybrid_offload_state is not None:
+        assert experts_cls == MarlinExperts
+        from vllm.model_executor.layers.fused_moe.experts.sm70_marlin_hybrid_offload import (  # noqa: E501
+            MarlinHybridOffloadExperts,
+        )
+
+        experts = MarlinHybridOffloadExperts(
+            moe_config=moe_config,
+            quant_config=moe_quant_config,
+            w13_g_idx=w13_g_idx,
+            w2_g_idx=w2_g_idx,
+            w13_g_idx_sort_indices=w13_g_idx_sort_indices,
+            w2_g_idx_sort_indices=w2_g_idx_sort_indices,
+            is_k_full=is_k_full,
+            offload_state=hybrid_offload_state,
         )
     else:
         assert experts_cls == MarlinExperts
