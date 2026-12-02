@@ -1018,6 +1018,7 @@ std::vector<torch::Tensor> gguf_dmv13_decode_pack(torch::Tensor raw,
                                                   int64_t gtype,
                                                   int64_t num_threads);
 void ple_fast_lane_stop(int64_t handle);
+void ple_fast_lane_publish_seq(torch::Tensor request, int64_t seq);
 
 void gguf_lattice_dequantize_sm70_out(torch::Tensor out, torch::Tensor weight,
                                       torch::Tensor stats, int64_t source_type,

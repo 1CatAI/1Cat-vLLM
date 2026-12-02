@@ -22,9 +22,9 @@ from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
-# header: sequence, tokens, requests, owner-active, reserved...
+# header: sequence, tokens, requests, owner-active, consumed-seq, reserved...
 _HEADER = 8
-_SEQ, _TOKENS, _REQS, _ACTIVE = 0, 1, 2, 3
+_SEQ, _TOKENS, _REQS, _ACTIVE, _CONSUMED = 0, 1, 2, 3, 4
 _STAT_NAMES = (
     "requests",
     "rows",
@@ -121,6 +121,47 @@ class FastLaneRequest:
         """Whether the owner's native thread is serving this slot."""
         return bool(self.host[_ACTIVE].item())
 
+    def reserve_seq(self) -> int:
+        """Reserve the next monotonic sequence number for this request slot."""
+        self._seq += 1
+        return self._seq
+
+    def publish_cpu(
+        self,
+        input_ids,
+        query_start_loc,
+        ngram_context,
+        num_reqs: int,
+        num_tokens: int,
+        seq: int,
+        shutdown_event: threading.Event | None = None,
+    ) -> None:
+        """Stage a prompt-only early request directly from host arrays."""
+        if not (0 < num_reqs <= self.max_reqs and 0 < num_tokens <= self.max_tokens):
+            raise ValueError("PLE fast lane CPU request exceeds its capacity")
+        prev_seq = seq - 1
+        while int(self.host[_CONSUMED].item()) < prev_seq:
+            if shutdown_event is not None and shutdown_event.is_set():
+                return
+            if not self.active:
+                raise RuntimeError("PLE fast lane stopped while staging early prefill")
+            time.sleep(20e-6)
+        buf = self.host.numpy()
+        starts_off = _HEADER
+        ctx_off = starts_off + self.max_reqs + 1
+        ids_off = ctx_off + self.max_reqs * 2
+        buf[starts_off : starts_off + num_reqs + 1] = query_start_loc
+        if ngram_context is not None:
+            buf[ctx_off : ctx_off + num_reqs * 2] = ngram_context.reshape(-1)
+        buf[ids_off : ids_off + num_tokens] = input_ids
+        buf[_TOKENS] = num_tokens
+        buf[_REQS] = num_reqs
+        publish_op = getattr(torch.ops._C, "ple_fast_lane_publish_seq", None)
+        if publish_op is not None:
+            publish_op(self.host, seq)
+        else:
+            self.host[_SEQ] = seq
+
     def publish(
         self,
         input_ids: torch.Tensor,
@@ -131,7 +172,7 @@ class FastLaneRequest:
     ) -> None:
         if not (0 < num_reqs <= self.max_reqs and 0 < num_tokens <= self.max_tokens):
             raise ValueError("PLE fast lane request exceeds its capacity")
-        self._seq += 1
+        seq = self.reserve_seq()
         _publish_request_kernel[(1,)](
             input_ids,
             query_start_loc,
@@ -139,7 +180,7 @@ class FastLaneRequest:
             self._mapped,
             num_tokens,
             num_reqs,
-            self._seq,
+            seq,
             MAX_REQS=self.max_reqs,
             CONTEXT=ngram_context.stride(0),
             BLOCK=self._block,

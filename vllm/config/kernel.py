@@ -1227,9 +1227,7 @@ class KernelConfig:
         prefer = self.prefer_speculative_runner(cfg)
         qwen4_sm70 = self._prefer_qwen4_sm70(cfg)
         if self.ple_prefill_early_request is None:
-            # Keep ple_prefill_early_request disabled by default so TP0 retains
-            # the native C++ PLE fast lane (~0.2ms decode vs 4-10ms Python/ZMQ).
-            self.ple_prefill_early_request = False
+            self.ple_prefill_early_request = qwen4_sm70
         if self.sm70_qsa_prep is None:
             self.sm70_qsa_prep = qwen4_sm70
         if self.sm70_hcx is None:

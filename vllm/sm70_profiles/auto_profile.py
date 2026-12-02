@@ -469,7 +469,7 @@ def resolve_sm70_auto_profile(
         ):
             _apply("decode_context_parallel_size", 2)
 
-        target_batched = 2048 if vram_tier == "16gb" else 4096
+        target_batched = 2048 if vram_tier == "16gb" else 8192
         if _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),

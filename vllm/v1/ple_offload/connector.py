@@ -49,6 +49,7 @@ class _PendingPleOffloadRequest:
     request: PleOffloadRequest
     d2h_done_event: torch.cuda.Event | None
     cpu_inputs: PleCpuInputs | None = None
+    use_fast_lane: bool = False
 
 
 def _cuda_check(result: Any, operation: str) -> Any:
@@ -155,6 +156,9 @@ class PleOffloadConnector:
         self._pinned_input_buffers: list[torch.Tensor] = []
         self.draft_ring = self._create_draft_ring(vllm_config)
         self.fast_lane = self._create_fast_lane(vllm_config)
+        self._early_fast_lane_queued_seq = 0
+        self._early_fast_lane_published_seq = 0
+        self._early_fast_lane_cond = threading.Condition()
         # MRV2 may queue more than one batch under asynchronous scheduling.
         # MRV1 remains strictly serialized and retains its existing depth-one
         # CPU staging contract.
@@ -199,7 +203,6 @@ class PleOffloadConnector:
         scheduler = vllm_config.scheduler_config
         if (
             self.tp_rank != 0
-            or self.early_prefill
             or not self._uses_cuda_inputs
             or self._ngram_context_source is None
             or self._ngram_context_source.shape[-1] != 2
@@ -455,6 +458,22 @@ class PleOffloadConnector:
     ) -> None:
         """Wait for one staged batch and publish its request."""
         request = pending.request
+        if pending.use_fast_lane:
+            assert self.fast_lane is not None
+            assert pending.cpu_inputs is not None
+            self.fast_lane.publish_cpu(
+                pending.cpu_inputs.input_ids,
+                pending.cpu_inputs.query_start_loc,
+                pending.cpu_inputs.ngram_context,
+                request.num_reqs,
+                request.num_tokens,
+                request.seq,
+                shutdown_event=self._request_shutdown,
+            )
+            with self._early_fast_lane_cond:
+                self._early_fast_lane_published_seq = request.seq
+                self._early_fast_lane_cond.notify_all()
+            return
         event = pending.d2h_done_event
         if pending.cpu_inputs is not None:
             # The worker reads the shared buffers until it finishes a request.
@@ -609,6 +628,34 @@ class PleOffloadConnector:
             return
         fast_lane = self.fast_lane
         if fast_lane is not None and fast_lane.active:
+            if cpu_inputs is not None and num_reqs > 0 and num_tokens > 0:
+                # Overlapped prompt-only prefill through the native C++ lane:
+                # stage host inputs off the model thread without waiting for
+                # the previous chunk's GPU forward to finish.
+                seq = fast_lane.reserve_seq()
+                self._early_fast_lane_queued_seq = seq
+                self._request_queue.put_nowait(
+                    _PendingPleOffloadRequest(
+                        PleOffloadRequest(
+                            dp_rank=self.dp_rank,
+                            num_tokens=num_tokens,
+                            num_reqs=num_reqs,
+                            seq=seq,
+                        ),
+                        None,
+                        cpu_inputs,
+                        use_fast_lane=True,
+                    )
+                )
+                return
+            if self._early_fast_lane_queued_seq > self._early_fast_lane_published_seq:
+                with self._early_fast_lane_cond:
+                    while (
+                        self._early_fast_lane_published_seq
+                        < self._early_fast_lane_queued_seq
+                        and not self._request_shutdown.is_set()
+                    ):
+                        self._early_fast_lane_cond.wait(timeout=0.05)
             # The owner's native thread serves this mapped request directly.
             assert self._ngram_context_source is not None
             fast_lane.publish(
@@ -717,6 +764,9 @@ class PleOffloadConnector:
         self._early_result_release = None
         if (shutdown := getattr(self, "_request_shutdown", None)) is not None:
             shutdown.set()
+        if (cond := getattr(self, "_early_fast_lane_cond", None)) is not None:
+            with cond:
+                cond.notify_all()
         request_thread = self._request_thread
         if request_thread is not None and request_thread.is_alive():
             try:

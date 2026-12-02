@@ -289,6 +289,9 @@ class Lane {
     hash(tokens, starts, context, num_tokens, num_reqs);
     if (config_.ring != nullptr)
       check_window(tokens, starts, context, num_reqs);
+    // Input body has been completely consumed into rows_; release slot [4] so
+    // an overlapped early-prefill producer may stage the next request.
+    __atomic_store_n(&config_.request[4], last_seq_, __ATOMIC_RELEASE);
     const int64_t hashed = now_ns();
 
     // The consumers must have released the previous result.
@@ -623,4 +626,11 @@ void ple_fast_lane_stop(int64_t handle) {
     lane = std::move(it->second);
     lanes.erase(it);
   }
+}
+
+void ple_fast_lane_publish_seq(torch::Tensor request, int64_t seq) {
+  TORCH_CHECK(request.device().is_cpu() && request.scalar_type() == at::kLong &&
+                  request.is_contiguous() && request.numel() >= 1,
+              "PLE fast lane request must be a contiguous CPU int64 tensor");
+  __atomic_store_n(request.data_ptr<int64_t>(), seq, __ATOMIC_RELEASE);
 }

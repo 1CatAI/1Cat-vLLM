@@ -242,6 +242,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("ple_fast_lane_stats", &ple_fast_lane_stats);
   ops.def("ple_fast_lane_stop(int handle) -> ()");
   ops.impl("ple_fast_lane_stop", &ple_fast_lane_stop);
+  ops.def("ple_fast_lane_publish_seq(Tensor request, int seq) -> ()");
+  ops.impl("ple_fast_lane_publish_seq", torch::kCPU,
+           &ple_fast_lane_publish_seq);
   // GGUF -> dense_mv (dmv13) decode+pack on the host (startup weight prep).
   ops.def(
       "gguf_dmv13_decode_pack(Tensor raw, int gtype, int num_threads) -> "

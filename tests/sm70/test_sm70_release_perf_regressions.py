@@ -27,16 +27,30 @@ from types import SimpleNamespace
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_ple_fast_lane_not_disabled_by_default_early_prefill():
-    src = (REPO_ROOT / "vllm/config/kernel.py").read_text()
-    assert "self.ple_prefill_early_request = False" in src
+def test_ple_fast_lane_coexists_with_early_prefill():
+    ksrc = (REPO_ROOT / "vllm/config/kernel.py").read_text()
+    assert "self.ple_prefill_early_request = qwen4_sm70" in ksrc
+
+    csrc = (REPO_ROOT / "vllm/v1/ple_offload/connector.py").read_text()
+    assert "or self.early_prefill" not in csrc
+    assert "use_fast_lane=True" in csrc
+
+    fl_src = (REPO_ROOT / "vllm/v1/ple_offload/fast_lane.py").read_text()
+    assert "def publish_cpu(" in fl_src
+
+    cpp_src = (REPO_ROOT / "csrc/ple_fast_lane.cpp").read_text()
+    assert (
+        "__atomic_store_n(&config_.request[4], last_seq_, __ATOMIC_RELEASE)" in cpp_src
+    )
 
 
 def test_flashnext_static_weight_slots_and_page_cache_bounded():
     peer_src = (
         REPO_ROOT / "vllm/models/qwen4_exp/nvidia/sm70_hc_prefill_peer.py"
     ).read_text()
-    assert "self.num_static_w_slots = 0" in peer_src
+    assert (
+        "self.num_static_w_slots = 100 if total_vram >= (28 << 30) else 0" in peer_src
+    )
 
     qsa_src = (REPO_ROOT / "vllm/models/qwen4_exp/nvidia/qsa.py").read_text()
     assert "16384 // pg_sz" in qsa_src

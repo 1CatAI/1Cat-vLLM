@@ -56,7 +56,13 @@ case "$MODEL" in
   flashnext)
     target=$MODEL_DIR/Qwen3.8-Flash-Next-NVFP4
     draft=$MODEL_DIR/Qwen3.8-Flash-Next-mtp
-    args+=(--served-model-name "${SERVED_MODEL_NAME:-qwen3.8-flash-next-nvfp4}"
+    args=(--host "$HOST" --port "$PORT" --tensor-parallel-size "$TENSOR_PARALLEL_SIZE" --dtype half
+      --max-model-len "$MAX_MODEL_LEN" --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}" --max-num-seqs "$MAX_NUM_SEQS"
+      --attention-backend FLASH_ATTN_V100 --enable-prefix-caching --partial-prefix-cache
+      --block-size 2048 --mamba-block-size 2048 --mixed-prefill-step-latency-ms 0
+      --enable-prompt-tokens-details --enable-auto-tool-choice --tool-call-parser qwen3_coder
+      --reasoning-parser qwen3 --trust-remote-code --seed 0
+      --served-model-name "${SERVED_MODEL_NAME:-qwen3.8-flash-next-nvfp4}"
       --decode-context-parallel-size 2
       --kv-cache-dtype float16 --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.89}"
       --mamba-cache-mode align
@@ -64,6 +70,7 @@ case "$MODEL" in
       --default-chat-template-kwargs "${CHAT_TEMPLATE_KWARGS:-$thinking_off}"
       --kernel-config '{"sm70_hcx": true, "sm70_qsa_prep": true, "sm70_hcx_local_schedule": true, "hc_weight_storage": "sharded", "qsa_host_kv": true, "qsa_host_kv_dtype": "int8_per_token_head", "qsa_host_kv_draft_dtype": "int8_per_token_head", "qsa_host_kv_hot_dtype": "int8_per_token_head", "qsa_host_kv_hot_tokens": 262144, "qsa_host_kv_prefill_stage_tokens": 262144, "qsa_host_kv_trim_warmup_cache": true, "qsa_host_kv_state_blocks": 176, "qsa_host_kv_history_blocks": 768}'
       --speculative-config "{\"method\": \"mtp\", \"model\": \"$draft\", \"num_speculative_tokens\": 5, \"draft_sample_method\": \"greedy\"}")
+    [ -n "${VLLM_API_KEY:-}" ] && args+=(--api-key "$VLLM_API_KEY")
     ;;
   inkling2)
     target=$MODEL_DIR/Inkling-2-Mini

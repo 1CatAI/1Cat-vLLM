@@ -181,10 +181,11 @@ class HcPrefillPeerRuntime:
             padded_max_rows = ((max_rows + 3) // 4) * 4
             self.rs_bank_bytes = padded_max_rows * 2560 * 2
             self.w_bank_bytes = (88 * 10240 + 2560 * 320) * 2
-            # Dynamic 4-slot P2P unpack/gather handles prefill without pinning
-            # 100 static weight slots (~344 MiB permanent non_torch IPC VRAM),
-            # keeping Flash-Next's KV pool and peak VRAM safely inside 32 GiB.
-            self.num_static_w_slots = 0
+            # Pin 100 static HC weight slots (~344 MiB) on 32GB V100 to avoid
+            # per-layer dynamic P2P weight unpack/gather during prefill; keep
+            # 0 on 16GB V100 where VRAM headroom is tighter.
+            total_vram = torch.cuda.get_device_properties(local_dev).total_memory
+            self.num_static_w_slots = 100 if total_vram >= (28 << 30) else 0
             self.ag_bank_bytes = padded_max_rows * 2560 * 2
             self.sync_bytes = 256
             self.total_bytes = (
