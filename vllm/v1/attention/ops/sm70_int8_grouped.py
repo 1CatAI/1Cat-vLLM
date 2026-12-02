@@ -16,6 +16,7 @@ from vllm.v1.attention.kv_codecs import (
 )
 from vllm.v1.attention.ops.sm70_grouped import MAX_CONTEXT
 from vllm.v1.attention.ops.sm70_grouped_long import (
+    _CAPTURED_WORKSPACE_IDS,
     _WORKSPACES,
     BUILTIN_MANIFEST,
     BUILTIN_QUERY_ROWS,
@@ -118,18 +119,25 @@ def load_grouped_int8_pth_fp32():
         key = ("int8_pth_v1", 80, q.device)
         bank = _WORKSPACES.setdefault(key, [])
         panels = batch_size * int(k.shape[2])
+        capturing = torch.cuda.is_current_stream_capturing()
         for partial, lse in bank:
             if partial.shape[0] >= panels:
+                if capturing:
+                    _CAPTURED_WORKSPACE_IDS.add(id(partial))
                 break
         else:
-            if not torch.cuda.is_current_stream_capturing():
-                bank.clear()
+            if not capturing:
+                bank[:] = [
+                    pair for pair in bank if id(pair[0]) in _CAPTURED_WORKSPACE_IDS
+                ]
             partial = torch.empty(
                 (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
             )
             lse = torch.empty(
                 (panels, 80, 8, 6, 2), dtype=torch.float32, device=q.device
             )
+            if capturing:
+                _CAPTURED_WORKSPACE_IDS.add(id(partial))
             bank.append((partial, lse))
         if panels == 1:
             partial_view, lse_view = partial[0], lse[0]
@@ -273,18 +281,25 @@ def load_int8_scalar_tail_attention(device: torch.device):
             key = ("int8_pth_v1", 80, device)
             bank = _WORKSPACES.setdefault(key, [])
             panels = int(k.shape[2])
+            capturing = torch.cuda.is_current_stream_capturing()
             for partial, lse in bank:
                 if partial.shape[0] >= panels:
+                    if capturing:
+                        _CAPTURED_WORKSPACE_IDS.add(id(partial))
                     break
             else:
-                if not torch.cuda.is_current_stream_capturing():
-                    bank.clear()
+                if not capturing:
+                    bank[:] = [
+                        pair for pair in bank if id(pair[0]) in _CAPTURED_WORKSPACE_IDS
+                    ]
                 partial = torch.empty(
                     (panels, 80, 8, 6, 256), dtype=torch.float32, device=device
                 )
                 lse = torch.empty(
                     (panels, 80, 8, 6, 2), dtype=torch.float32, device=device
                 )
+                if capturing:
+                    _CAPTURED_WORKSPACE_IDS.add(id(partial))
                 bank.append((partial, lse))
             if panels == 1:
                 partial_view, lse_view = partial[0], lse[0]

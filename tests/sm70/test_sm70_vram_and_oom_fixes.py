@@ -524,7 +524,26 @@ def test_p2_tight_vram_graph_modes_hc_peer_and_auto_profile_block_size():
     assert "_rerank_qpn8_fp8" in rh_src
 
     impl_src = (REPO_ROOT / "vllm/v1/attention/backends/flash_v100/impl.py").read_text()
-    assert "min(requested // 32, 128 << 20)" in impl_src
+    assert "min(requested // 32, 128 << 20)" not in impl_src
+    assert "budget = requested // 32" in impl_src
+    from vllm.v1.attention.backends.flash_v100.config import Fp8BridgeWorkspacePlan
+
+    # Verify 16 GB V100 (gmu=0.80..0.90) keeps head_groups >= 1 at 128K & 256K
+    # across TP4/TP2/TP1 so long-context prefill never collapses to Triton.
+    for gmu in (0.80, 0.85, 0.90):
+        budget_16g = int(16 * (1 << 30) * gmu) // 32
+        for tp in (4, 2, 1):
+            for mml in (131072, 262144):
+                plan = Fp8BridgeWorkspacePlan.build(
+                    budget_bytes=budget_16g,
+                    max_model_len=mml,
+                    max_query_tokens=2048,
+                    block_size=2048,
+                    num_kv_heads=4 // tp,
+                    num_heads=24 // tp,
+                    head_size=256,
+                )
+                assert plan.head_groups >= 1, (gmu, tp, mml, plan)
 
 
 def test_p2_uva_embedding_offload_guards_and_cuda_parity():

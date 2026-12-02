@@ -39,6 +39,10 @@ REQUIRED_MEMBERS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"^vllm/_sm70_sparse_attention_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
     ),
     (
+        "SM70 Flash-Next prefill extension",
+        re.compile(r"^vllm/_sm70_flashnext_prefill_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
+    ),
+    (
         "SM70 H3 W8A16 extension",
         re.compile(r"^vllm/_h3_w8a16_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
     ),

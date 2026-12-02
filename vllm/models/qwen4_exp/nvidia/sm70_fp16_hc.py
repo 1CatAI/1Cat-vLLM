@@ -1105,7 +1105,11 @@ def prepare_sharded_hc_storage(model, vllm_config) -> None:
                             layer.weight.detach().to(target_dev), requires_grad=False
                         )
                         layer._hc_cpu_staging = False
-                        _prepare_hc_batch_weight(layer)
+                        if (
+                            getattr(layer, "_sm70_qwen38_hc_batch_role", None)
+                            is not None
+                        ):
+                            _prepare_hc_batch_weight(layer)
         vllm_config.kernel_config.hc_weight_storage = "replicated"
         logger.info_once(
             "Retaining replicated HC weights (%s); TP4 LL transport unavailable.",

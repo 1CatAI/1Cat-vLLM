@@ -390,7 +390,7 @@ def apply_runtime_policy_defaults(self):
                 )
             if (
                 mm_cfg.mm_encoder_batch_size == 0
-                and mm_cfg.get_limit_per_prompt("image") > 1
+                and mm_cfg.get_limit_per_prompt("image") >= 1
             ):
                 mm_cfg.mm_encoder_batch_size = 1
         self.apply_model_runtime_defaults(defaults, "prefill", is_sm70=True)

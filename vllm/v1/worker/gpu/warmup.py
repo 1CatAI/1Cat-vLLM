@@ -56,6 +56,7 @@ def _reserved_block_count(
     num_lookahead_tokens: int,
     max_model_len: int,
     max_encoder_len: int,
+    dcp_size: int = 1,
 ) -> int:
     """Match the scheduler's block reservation in hand-built warmup batches."""
     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
@@ -68,20 +69,23 @@ def _reserved_block_count(
     # blocks of a 130-block pool and pushed later groups past its end.
     if isinstance(kv_cache_spec, (CircularBufferSpec, KpoolTailSpec)):
         return 1
+    block_size = kv_cache_spec.global_block_size(dcp_size)
     if isinstance(kv_cache_spec, CrossAttentionSpec):
-        return cdiv(max_encoder_len, kv_cache_spec.block_size)
+        return cdiv(max_encoder_len, block_size)
     num_speculative_blocks = 0
     if isinstance(kv_cache_spec, MambaSpec):
         num_speculative_blocks = kv_cache_spec.num_speculative_blocks
         if kv_cache_spec.mamba_cache_mode == "align":
-            return cdiv(num_tokens, kv_cache_spec.block_size) + num_speculative_blocks
+            return cdiv(num_tokens, block_size) + num_speculative_blocks
     num_tokens = min(num_tokens + num_lookahead_tokens, max_model_len)
-    return cdiv(num_tokens, kv_cache_spec.block_size) + num_speculative_blocks
+    return cdiv(num_tokens, block_size) + num_speculative_blocks
 
 
 def _warmup_block_counter(
     model_runner: GPUModelRunner,
 ) -> Callable[[int, KVCacheSpec], int]:
+    dcp_size = getattr(model_runner, "dcp_size", 1)
+
     def block_count(num_tokens: int, kv_cache_spec: KVCacheSpec) -> int:
         return _reserved_block_count(
             num_tokens,
@@ -89,6 +93,7 @@ def _warmup_block_counter(
             num_lookahead_tokens=model_runner.vllm_config.num_lookahead_tokens,
             max_model_len=model_runner.max_model_len,
             max_encoder_len=getattr(model_runner.model_state, "max_encoder_len", 0),
+            dcp_size=dcp_size,
         )
 
     return block_count

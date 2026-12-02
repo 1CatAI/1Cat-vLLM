@@ -369,6 +369,14 @@ _sm70_prefill_profiled_workspaces: set[tuple[torch.device, int]] = set()
 
 
 def profile_sm70_prefill_workspace(query: torch.Tensor, num_kv_heads: int) -> None:
+    q_rows = int(query.shape[0])
+    in_q2048_band = 1024 <= q_rows <= 2048
+    in_q4096_band = (
+        _config.SM70_79T_Q4096_MIN_QUERY_LEN
+        <= q_rows
+        <= _config.SM70_79T_Q4096_QUERY_LEN
+    )
+    in_q8000_band = q_rows >= _config.SM70_79T_CORE_QUERY_LEN
     if (
         not _config.options().value("prefill_d256_gqa_arch_128k_experimental")
         or not _config.options().value("fa2_d256_prefill")
@@ -378,17 +386,16 @@ def profile_sm70_prefill_workspace(query: torch.Tensor, num_kv_heads: int) -> No
         or query.ndim != 3
         or query.shape[2] != 256
         or query.shape[1] != 6 * num_kv_heads
-        or query.shape[0] < _config.SM70_79T_Q4096_MIN_QUERY_LEN
-        or _config.SM70_79T_Q4096_QUERY_LEN
-        < query.shape[0]
-        < _config.SM70_79T_CORE_QUERY_LEN
+        or not (in_q2048_band or in_q4096_band or in_q8000_band)
         or not current_platform.is_device_capability(70)
         or torch.cuda.is_current_stream_capturing()
     ):
         return
-    if query.shape[0] <= _config.SM70_79T_Q4096_QUERY_LEN:
+    if in_q2048_band:
+        q_len = 2048
+    elif in_q4096_band:
         q_len = _config.SM70_79T_Q4096_QUERY_LEN
-    elif query.shape[0] == _config.SM70_79T_CORE_QUERY_LEN:
+    elif q_rows == _config.SM70_79T_CORE_QUERY_LEN:
         q_len = _config.SM70_79T_CORE_QUERY_LEN
     else:
         q_len = _config.SM70_79T_MAX_QUERY_LEN
@@ -396,7 +403,9 @@ def profile_sm70_prefill_workspace(query: torch.Tensor, num_kv_heads: int) -> No
     profiled = workspace_cache("prefill_profiled", _sm70_prefill_profiled_workspaces)
     if cache_key in profiled:
         return
-    if q_len == _config.SM70_79T_Q4096_QUERY_LEN:
+    if q_len == 2048:
+        op = _ops.get_sm70_d256_gqa_architecture_q2048_op()
+    elif q_len == _config.SM70_79T_Q4096_QUERY_LEN:
         op = _ops.get_sm70_d256_gqa_architecture_q4096_op()
     elif q_len == _config.SM70_79T_CORE_QUERY_LEN:
         op = _ops.get_sm70_d256_gqa_architecture_op()
@@ -1591,7 +1600,10 @@ def _try_sm70_27b_v3_architecture(
                 padded_fringe = ((fringe_q + 63) // 64) * 64
                 if padded_fringe == fringe_q:
                     fq = query[:, :fringe_q].contiguous()
-                    fout = splitd_out[:, :fringe_q]
+                    fout_view = splitd_out[:, :fringe_q]
+                    fout = (
+                        fout_view if fout_view.is_contiguous() else torch.empty_like(fq)
+                    )
                     fpref = 0
                 else:
                     fq = torch.zeros(
@@ -1601,6 +1613,7 @@ def _try_sm70_27b_v3_architecture(
                     )
                     fpref = padded_fringe - fringe_q
                     fq[:, fpref:].copy_(query[:, :fringe_q])
+                    fout_view = splitd_out[:, :fringe_q]
                     fout = torch.empty_like(fq)
                 fk = key[:, :fringe_kv].contiguous()
                 fv = value[:, :fringe_kv].contiguous()
@@ -1609,8 +1622,8 @@ def _try_sm70_27b_v3_architecture(
                 )
                 if res is None:
                     dense_op(fq, fk, fv, fout, softmax_scale, True)
-                if fpref:
-                    splitd_out[:, :fringe_q].copy_(fout[:, fpref:])
+                if fpref or fout is not fout_view:
+                    fout_view.copy_(fout[:, fpref:])
                 return splitd_out
     except torch.OutOfMemoryError:
         return None

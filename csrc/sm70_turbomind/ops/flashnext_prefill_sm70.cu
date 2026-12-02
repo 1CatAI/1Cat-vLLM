@@ -12686,8 +12686,9 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
   const int seq_len = seq_end - seq_start;
   const int num_iters = (seq_len + kGdnS - 1) / kGdnS;
   const int state_slot = (state_indices != nullptr) ? state_indices[bb] : bb;
-  const bool init_valid = use_initial_state && (has_initial_state == nullptr ||
-                                                has_initial_state[bb]);
+  const bool init_valid =
+      use_initial_state && state_slot >= 0 &&
+      (has_initial_state == nullptr || has_initial_state[bb]);
 
   const int tx = threadIdx.x;
   const int lane = tx & 31;
@@ -12726,7 +12727,41 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
     load_h_tile(h1, warp * 16 + 8);
   }
 
-  if (num_iters <= 0) return;
+  if (num_iters <= 0) {
+    if (store_final_state && (!inplace_final_state || state_slot >= 0)) {
+      float* dst =
+          inplace_final_state
+              ? (h0_state + (static_cast<int64_t>(state_slot) * kGdnH + bh) *
+                                (kGdnK * kGdnV))
+              : (ht_out +
+                 (static_cast<int64_t>(bb) * kGdnH + bh) * (kGdnK * kGdnV));
+      auto store_h_empty = [&](const float (&acc)[8], int kb) {
+        const int kr0 = kb + r_off;
+        const int kr2 = kr0 + 2;
+        auto wr = [&](int kr, int vc, float val) {
+          if (vc < bv) {
+            const int gc = col_start + vc;
+            if (state_layout_vlk) {
+              dst[gc * kGdnK + kr] = val;
+            } else {
+              dst[kr * kGdnV + gc] = val;
+            }
+          }
+        };
+        wr(kr0, c_b, acc[0]);
+        wr(kr0, c_b + 1, acc[1]);
+        wr(kr2, c_b, acc[2]);
+        wr(kr2, c_b + 1, acc[3]);
+        wr(kr0, c_b + 4, acc[4]);
+        wr(kr0, c_b + 5, acc[5]);
+        wr(kr2, c_b + 4, acc[6]);
+        wr(kr2, c_b + 5, acc[7]);
+      };
+      store_h_empty(h0, warp * 16);
+      store_h_empty(h1, warp * 16 + 8);
+    }
+    return;
+  }
 
   // Software-pipelined chunk prefetch registers (~46 regs out of 127 free regs
   // at 1 CTA/SM -> <= 185 regs <= 255 max, ZERO spills, 0.0 bit-exact diff!):
@@ -13038,7 +13073,7 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
     __syncthreads();  // Barrier #4 before next chunk overwrites smem
   }
 
-  if (store_final_state) {
+  if (store_final_state && (!inplace_final_state || state_slot >= 0)) {
     float* dst =
         inplace_final_state
             ? (h0_state + (static_cast<int64_t>(state_slot) * kGdnH + bh) *

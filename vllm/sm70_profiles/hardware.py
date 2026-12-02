@@ -663,10 +663,30 @@ def probe_hardware(
                                 if line.strip().startswith("GPU")
                             ]
                             if len(gpu_rows) >= 2:
-                                has_p2p = any(
-                                    cell == "OK"
-                                    for r_idx, row in enumerate(gpu_rows)
-                                    for c_idx, cell in enumerate(row)
+                                vis_env = os.environ.get(
+                                    "CUDA_VISIBLE_DEVICES", ""
+                                ).strip()
+                                vis_indices: list[int] | None = None
+                                if vis_env:
+                                    parsed = [
+                                        int(tok.strip())
+                                        for tok in vis_env.split(",")
+                                        if tok.strip().isdigit()
+                                    ]
+                                    if len(parsed) >= 2 and all(
+                                        0 <= idx < len(gpu_rows) for idx in parsed
+                                    ):
+                                        vis_indices = parsed
+                                check_idx = (
+                                    vis_indices
+                                    if vis_indices is not None
+                                    else list(range(len(gpu_rows)))
+                                )
+                                has_p2p = all(
+                                    c_idx < len(gpu_rows[r_idx])
+                                    and gpu_rows[r_idx][c_idx] == "OK"
+                                    for r_idx in check_idx
+                                    for c_idx in check_idx
                                     if r_idx != c_idx
                                 )
                     except Exception:

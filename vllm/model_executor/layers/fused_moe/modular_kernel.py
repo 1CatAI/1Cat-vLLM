@@ -1192,21 +1192,11 @@ class FusedMoEKernelModularImpl:
         self,
         shared_experts: SharedExperts | None,
     ) -> bool:
-        if shared_experts is not None:
-            return False
-        if unquantized_moe_policy().value("disable_inplace"):
-            return False
-        if not unquantized_moe_policy().value("legacy_tiles"):
-            return False
-        if not current_platform.is_cuda():
-            return False
-        capability = current_platform.get_device_capability()
-        if capability is None or capability.major != 7 or capability.minor != 0:
-            return False
-        quant_config = self.fused_experts.quant_config
-        if quant_config.quant_dtype is not None:
-            return False
-        return quant_config.weight_quant_dtype is None
+        # Returning an input-aliasing tensor behind torch.ops.vllm.moe_forward
+        # (whose fake tensor returns a fresh non-aliasing empty_like) violates
+        # AOTAutograd/Inductor aliasing invariants under torch.compile (#1664).
+        del shared_experts
+        return False
 
     def _can_use_sm70_0dot3_functional_experts(
         self,

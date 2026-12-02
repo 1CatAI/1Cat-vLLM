@@ -472,7 +472,7 @@ class CudaGraphManager:
                         # Prepare inputs and get forward function
                         compile_full_graph = (
                             desc.cg_mode != CUDAGraphMode.PIECEWISE
-                            and graph_policy().compile_graph
+                            and graph_policy(self.vllm_config).compile_graph
                             and _worker_device_is_pre_ampere()
                         )
                         if not compile_full_graph:

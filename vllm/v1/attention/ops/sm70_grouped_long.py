@@ -22,6 +22,7 @@ BUILTIN_MAX_CONTEXT = 262144
 MANIFEST_ENV = "VLLM_SM70_E4M3_LONG_ATTENTION_MANIFEST"
 DISABLE_ENV = "VLLM_SM70_E4M3_LONG_ATTENTION"
 _WORKSPACES: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+_CAPTURED_WORKSPACE_IDS: set[int] = set()
 
 
 # The grouped long-context route is compiled into the shipped FA2 extension, so
@@ -390,18 +391,25 @@ def wrap_long_attention(fallback):
         # Reuse a larger request panel for smaller captures. Keep older panels
         # alive only while capturing (an earlier graph may reference them);
         # outside capture, replace smaller panels instead of leaking them.
+        capturing = torch.cuda.is_current_stream_capturing()
         for partial, lse in bank:
             if partial.shape[0] >= panels:
+                if capturing:
+                    _CAPTURED_WORKSPACE_IDS.add(id(partial))
                 break
         else:
-            if not torch.cuda.is_current_stream_capturing():
-                bank.clear()
+            if not capturing:
+                bank[:] = [
+                    pair for pair in bank if id(pair[0]) in _CAPTURED_WORKSPACE_IDS
+                ]
             partial = torch.empty(
                 (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
             )
             lse = torch.empty(
                 (panels, 80, 8, 6, 2), dtype=torch.float32, device=q.device
             )
+            if capturing:
+                _CAPTURED_WORKSPACE_IDS.add(id(partial))
             bank.append((partial, lse))
         if panels == 1:
             partial, lse = partial[0], lse[0]

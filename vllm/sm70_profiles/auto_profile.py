@@ -270,16 +270,23 @@ def resolve_sm70_auto_profile(
     # 2. Auto-enable native MTP4 on Qwen3.8-27B servers when embedded MTP layers
     # exist and the user has not explicitly configured/disabled speculation.
     spec_cfg = getattr(engine_args, "speculative_config", None)
-    mtp_opt_out = os.getenv(
-        "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS", ""
-    ).strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
+    has_spec_cli = bool(
+        getattr(engine_args, "spec_method", None)
+        or getattr(engine_args, "spec_model", None)
+        or getattr(engine_args, "spec_tokens", None)
+        or (explicit_flags & {"spec_method", "spec_model", "spec_tokens"})
+    )
+    mtp_opt_out = (
+        os.getenv("VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS", "").strip().lower()
+        in ("0", "false", "no", "off")
+        or os.getenv("VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS", "").strip().lower()
+        in ("1", "true", "yes", "on")
+        or os.getenv("VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS", "").strip().lower()
+        in ("1", "true", "yes", "on")
     )
     if (
         spec_cfg is None
+        and not has_spec_cli
         and family == "qwen38_27b"
         and is_server
         and not mtp_opt_out
@@ -408,7 +415,8 @@ def resolve_sm70_auto_profile(
             "dflash",
             "dflash2",
         ):
-            default_util = CacheConfig.gpu_memory_utilization
+            raw_util = CacheConfig.gpu_memory_utilization
+            default_util = getattr(raw_util, "default", raw_util)
             if _can_set(
                 "gpu_memory_utilization",
                 getattr(engine_args, "gpu_memory_utilization", default_util),
@@ -497,9 +505,9 @@ def resolve_sm70_auto_profile(
         _apply_kc("qsa_host_kv_hot_dtype", "int8_per_token_head", "auto")
         _apply_kc("qsa_host_kv_trim_warmup_cache", True, None)
 
-        if tp == 4 and hw.interconnect != "pcie_no_p2p":
+        if tp == 4 and hw.interconnect == "nvlink":
             _apply_kc("hc_weight_storage", "sharded", None)
-        elif hw.interconnect == "pcie_no_p2p":
+        elif hw.interconnect in ("pcie_p2p", "pcie_no_p2p"):
             _apply_kc("hc_weight_storage", "replicated", None)
 
         # Unknown host RAM conservatively maps to medium rather than high to avoid

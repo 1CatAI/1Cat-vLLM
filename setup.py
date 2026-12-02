@@ -949,8 +949,9 @@ class precompiled_wheel_utils:
                     r"flash_qla/ops/gated_delta_rule/chunk/sm70/[^/]+\.so"
                 )
                 sm70_ext_regex = re.compile(
-                    r"vllm/_sm70_(?:sampler|exact_reduce|sparse_attention|qsa_device"
-                    r"|qsa_indexer|router)_C(?:\.[^/]+)?\.so$"
+                    r"vllm/(?:_sm70_(?:sampler|exact_reduce|sparse_attention|qsa_device"
+                    r"|qsa_indexer|router|flashnext_prefill)_C|_gguf_expert_cache_C)"
+                    r"(?:\.[^/]+)?\.so$"
                 )
                 h3_ext_regex = re.compile(
                     r"vllm/_h3_(?:w8a16|flashinfer|flashattn)_C(?:\.[^/]+)?\.so$"
