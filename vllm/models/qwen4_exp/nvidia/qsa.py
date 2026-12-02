@@ -1526,25 +1526,33 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 local_block_size=self.host_kv.page_size,
             )[:, : self.host_kv.width]
             dcp2_rt = getattr(self, "_sm70_dcp2_runtime", None)
+            pre_gathered = getattr(self, "_dcp2_pre_gathered", None)
+            self._dcp2_pre_gathered = None
             if (
                 dcp2_rt is not None
                 and dcp2_rt.enabled
                 and dcp_world_size == 2
                 and query.dtype == torch.float16
                 and 0 < m_q <= 64
-                and query.shape[1] == 6
+                and (
+                    (pre_gathered is not None and query.shape[1] == 12)
+                    or query.shape[1] == 6
+                )
                 and query.shape[2] == 256
                 and query.stride(2) == 1
                 and positions.dtype == torch.int64
                 and lengths.dtype == torch.int32
                 and 0 < lengths.shape[0] <= 128
             ):
-                gathered_query, local_positions, local_lengths = dcp2_rt.q_prep(
-                    query,
-                    positions,
-                    lengths,
-                    self.cp_kv_cache_interleave_size,
-                )
+                if pre_gathered is not None:
+                    gathered_query, local_positions, local_lengths = pre_gathered
+                else:
+                    gathered_query, local_positions, local_lengths = dcp2_rt.q_prep(
+                        query,
+                        positions,
+                        lengths,
+                        self.cp_kv_cache_interleave_size,
+                    )
                 partial_output = (
                     partial_output_buffer[:m_q]
                     if partial_output_buffer.dtype == torch.float32
@@ -1559,6 +1567,84 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         (m_q, 12, 256), dtype=torch.float32, device=query.device
                     )
                 )
+                state = self.host_kv
+                ws = getattr(state, "device_history_workspace", None)
+                if (
+                    dcp2_rt.has_fused_merge_combine
+                    and ws is not None
+                    and getattr(state, "device_history_hot", False)
+                    and getattr(state, "hot_fp8", False)
+                    and not getattr(self, "_host_kv_write_deferred", False)
+                    and not (
+                        self.host_kv_prefill_stage_tokens
+                        and m_q > max(state.resolve_rows, self.host_kv_decode_rows)
+                    )
+                    and m_q <= state.resolve_rows
+                    and local_indices.shape[1] == state.width
+                    and gathered_query.data_ptr() % 16 == 0
+                    and gathered_query.stride(2) == 1
+                    and gathered_query.stride(0) % 8 == 0
+                    and gathered_query.stride(1) % 8 == 0
+                    and local_indices.dtype == torch.int32
+                    and local_indices.stride(1) == 1
+                    and table.dtype == torch.int32
+                    and table.stride(1) == 1
+                    and requests.dtype == torch.int32
+                    and requests.is_contiguous()
+                    and local_positions.dtype == torch.int64
+                    and local_positions.is_contiguous()
+                    and local_lengths.dtype == torch.int32
+                    and local_lengths.is_contiguous()
+                ):
+                    hot_tiles = (
+                        3
+                        if (m_q >= 16 and local_indices.shape[1] >= 1024)
+                        else (2 if m_q >= 32 else 1)
+                    )
+                    splits = (local_indices.shape[1] + 64 * hot_tiles - 1) // (
+                        64 * hot_tiles
+                    )
+                    partial_ws, state_ws = ws
+                    if (
+                        splits <= 64
+                        and partial_ws.numel() >= m_q * 12 * splits * 256
+                        and state_ws.numel() >= m_q * 12 * splits * 2
+                    ):
+                        resolved = state.resolve_hot(
+                            local_indices,
+                            table,
+                            requests,
+                            local_positions,
+                            local_lengths,
+                        )
+                        torch.ops.vllm_sm70_qsa_device.run_hot_fp8_partial(
+                            gathered_query,
+                            state.history,
+                            state.scales,
+                            local_indices,
+                            table,
+                            requests,
+                            local_positions,
+                            local_lengths,
+                            partial_output,
+                            partial_ws,
+                            state_ws,
+                            state.hot_values,
+                            resolved,
+                            state.hot_scales,
+                            hot_tiles,
+                            getattr(state, "page_slots", None),
+                            getattr(state, "tags", None),
+                        )
+                        dcp2_rt.merge_combine_gate(
+                            partial_ws,
+                            state_ws,
+                            splits,
+                            gate.view_as(output),
+                            output,
+                        )
+                        state.device_history_reason = None
+                        return
                 partial_lse = (
                     partial_lse_buffer[:m_q]
                     if m_q <= partial_lse_buffer.shape[0]
@@ -2230,11 +2316,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
         impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
         if self.host_kv_enabled:
+            self._dcp2_pre_gathered: (
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+            ) = None
             if query.dim() == 2:
                 raw_qkv = query[:num_tokens]
-                prepared_q = raw_qkv.new_empty(
-                    (num_tokens, self.num_heads, self.head_dim)
-                )
                 prepared_k = raw_qkv.new_empty((num_tokens, 1, self.head_dim))
                 text_positions = positions[0] if positions.dim() == 2 else positions
                 pos_slice = text_positions[:num_tokens]
@@ -2244,31 +2330,70 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 if not slot_slice.is_contiguous():
                     slot_slice = slot_slice.contiguous()
                 state = self.host_kv
-                if num_tokens > 0:
+                dcp2_rt = getattr(self, "_sm70_dcp2_runtime", None)
+                use_fused_prep_dcp2 = (
+                    num_tokens > 0
+                    and num_tokens <= 64
+                    and getattr(self, "qsa_dcp_sharded", False)
+                    and dcp2_rt is not None
+                    and dcp2_rt.enabled
+                    and dcp2_rt.has_fused_prep_write
+                    and impl.dcp_world_size == 2
+                    and self.num_heads == 6
+                    and self.head_dim == 256
+                    and raw_qkv.dtype == torch.float16
+                    and output_gate is not None
+                    and side_metadata.logical_positions.dtype == torch.int64
+                    and side_metadata.seq_lens.dtype == torch.int32
+                    and 0 < side_metadata.seq_lens.shape[0] <= 128
+                )
+                if use_fused_prep_dcp2 and dcp2_rt is not None:
                     state.sync_pending_d2h()
-                    # Native prep_write enforces M <= 64 per launch; chunk
-                    # larger compiled decode/capture batches (e.g. 72..256)
-                    # into 64-row slices with zero overhead for M <= 64.
-                    for prep_start in range(0, num_tokens, 64):
-                        prep_end = min(prep_start + 64, num_tokens)
-                        torch.ops.vllm_sm70_qsa_device.prep_write(
-                            raw_qkv[prep_start:prep_end],
-                            pos_slice[prep_start:prep_end],
-                            self.rotary_emb.cos_sin_cache,
-                            self.q_norm.weight,
-                            self.k_norm.weight,
-                            self.q_norm.variance_epsilon,
-                            prepared_q[prep_start:prep_end],
-                            prepared_k[prep_start:prep_end],
-                            slot_slice[prep_start:prep_end],
-                            state.history,
-                            state.scales,
-                            state.tags,
-                            state.page_slots,
-                            state.hot_values,
-                            state.hot_scales if state.hot_fp8 else None,
-                            state.epoch,
-                        )
+                    gq, lp, ll = dcp2_rt.prep_write_q(
+                        raw_qkv,
+                        pos_slice,
+                        self.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        prepared_k,
+                        slot_slice,
+                        state,
+                        side_metadata.logical_positions[:num_tokens],
+                        side_metadata.seq_lens,
+                        self.cp_kv_cache_interleave_size,
+                    )
+                    self._dcp2_pre_gathered = (gq, lp, ll)
+                    prepared_q = gq
+                else:
+                    prepared_q = raw_qkv.new_empty(
+                        (num_tokens, self.num_heads, self.head_dim)
+                    )
+                    if num_tokens > 0:
+                        state.sync_pending_d2h()
+                        # Native prep_write enforces M <= 64 per launch; chunk
+                        # larger compiled decode/capture batches (e.g. 72..256)
+                        # into 64-row slices with zero overhead for M <= 64.
+                        for prep_start in range(0, num_tokens, 64):
+                            prep_end = min(prep_start + 64, num_tokens)
+                            torch.ops.vllm_sm70_qsa_device.prep_write(
+                                raw_qkv[prep_start:prep_end],
+                                pos_slice[prep_start:prep_end],
+                                self.rotary_emb.cos_sin_cache,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                self.q_norm.variance_epsilon,
+                                prepared_q[prep_start:prep_end],
+                                prepared_k[prep_start:prep_end],
+                                slot_slice[prep_start:prep_end],
+                                state.history,
+                                state.scales,
+                                state.tags,
+                                state.page_slots,
+                                state.hot_values,
+                                state.hot_scales if state.hot_fp8 else None,
+                                state.epoch,
+                            )
                 prepared_v = raw_qkv[
                     :,
                     self.q_size * 2 + self.kv_size : self.q_size * 2 + 2 * self.kv_size,

@@ -104,6 +104,15 @@ def qsa_localize_dcp_indices(
         return out
     if not indices.is_cuda:
         raise ValueError("QSA DCP localization requires CUDA buffers")
+    if hasattr(torch.ops._C, "sm70_qsa_localize_dcp_out"):
+        torch.ops._C.sm70_qsa_localize_dcp_out(
+            indices,
+            out,
+            dcp_world_size,
+            dcp_rank,
+            interleave_size,
+        )
+        return out
     _localize_indices[(indices.shape[0],)](
         indices,
         out,

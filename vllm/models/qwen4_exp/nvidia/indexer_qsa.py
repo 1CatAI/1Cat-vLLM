@@ -237,6 +237,12 @@ class QSAIndexer(nn.Module):
             qsa_store_cache_rows,
         )
 
+        if self.skip_topk and out is not None:
+            # Draft steps >= 1 reuse step-0 top-k indices; their speculative
+            # raw/compressed key slots are never read during drafting and are
+            # overwritten by the accepted tokens on the next round's step 0.
+            return out
+
         raw_metadata, compressed_metadata = metadata
         num_tokens = raw_metadata.num_actual_tokens
         hidden_states = hidden_states[:num_tokens]

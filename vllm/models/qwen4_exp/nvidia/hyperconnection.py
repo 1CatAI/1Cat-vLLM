@@ -303,6 +303,12 @@ class GatedResidual(nn.Module):
     def _partial_pair(self, block_output, expected_rows: int | None = None):
         if isinstance(block_output, tuple):
             return block_output
+        if (
+            expected_rows is not None
+            and expected_rows > 0
+            and block_output.shape[0] == expected_rows
+        ):
+            return block_output, None
         if getattr(self, "_hcx_moe_payload", False) or (
             expected_rows is not None
             and expected_rows > 0
@@ -361,7 +367,9 @@ class GatedResidual(nn.Module):
             return torch.ops.vllm.qwen38_sm70_hcx_combine_and_mix(
                 hidden_states, prev_block_output, prev_injection, self._hcx_name
             )
-        prev_block_output = self._reduce_partial(prev_block_output)
+        prev_block_output = self._reduce_partial(
+            prev_block_output, hidden_states.shape[0]
+        )
         return self._combine_and_mix_reduced(
             hidden_states, prev_block_output, prev_injection
         )
@@ -402,7 +410,7 @@ class GatedResidual(nn.Module):
             return torch.ops.vllm.qwen38_sm70_hcx_combine(
                 hidden_states, block_output, injection, self._hcx_name
             )
-        block_output = self._reduce_partial(block_output)
+        block_output = self._reduce_partial(block_output, hidden_states.shape[0])
         return hc_combine(hidden_states, block_output, injection, self.hc_count)
 
     @property

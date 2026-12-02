@@ -34,6 +34,7 @@ HCX_MAX_M = 8
 HCX_BATCH_M = 8
 _OUTPUT_PROJECTIONS: dict[str, tuple] = {}
 _MOE_RUNNERS: dict[str, Any] = {}
+_FUSED_MOE_BLOCKS: dict[str, Any] = {}
 _PREFILL_SEQUENCE_PARALLEL: ContextVar[bool] = ContextVar(
     "qwen4_exp_hc_prefill_sequence_parallel", default=False
 )
@@ -88,6 +89,10 @@ def register_output_projection(name, layer, defer):
 
 def register_moe_runner(name, runner):
     _MOE_RUNNERS[name] = runner
+
+
+def register_fused_moe_block(name, moe_block):
+    _FUSED_MOE_BLOCKS[name] = moe_block
 
 
 def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
@@ -232,6 +237,209 @@ def _moe_output_fake(shared, fused, name, trunc_size):
     return fused.new_empty((2 * fused.shape[0], trunc_size))
 
 
+def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
+    moe_block = _FUSED_MOE_BLOCKS[name]
+    m = x.shape[0]
+    layer = moe_block.experts
+    shared_expert = moe_block.shared_expert
+    if (
+        2 <= m <= HCX_BATCH_M
+        and x.ndim == 2
+        and x.shape[1] == HD
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and shared_expert is not None
+        and getattr(layer, "sm70_nvfp4_grouped_batch", False)
+        and int(getattr(layer, "sm70_nvfp4_num_experts", 0)) == 512
+        and int(getattr(layer, "sm70_nvfp4_hidden_size", 0)) == HD
+        and int(getattr(layer, "sm70_nvfp4_intermediate_size", 0)) == 160
+        and int(getattr(layer, "sm70_nvfp4_top_k", 0)) == 10
+        and getattr(layer, "sm70_fp4_codec", None) is not None
+        and getattr(layer, "_nvfp4_grouped_rows", None) is not None
+        and not torch.backends.cuda.matmul.allow_fp16_accumulation
+        and hasattr(torch.ops._C, "qwen38_router_shared_up_batch_fp32_sm70_out")
+        and hasattr(torch.ops._C, "nvfp4_select_and_plan_sm70_out")
+        and hasattr(torch.ops._C, "nvfp4_grouped_w13_raw_preplanned_sm70_out")
+        and hasattr(torch.ops._C, "nvfp4_grouped_w2_batch_reduce_raw_shared_sm70_out")
+    ):
+        import vllm.envs as envs
+        from vllm.config.sm70_runtime import capture_runtime_trace
+
+        packed_shared = getattr(
+            shared_expert.gate_up_proj, "_sm70_mtp_shared_packed", None
+        )
+        router_w = getattr(moe_block.gate, "_sm70_mtp_router_packed", None)
+        if router_w is None:
+            router_w = getattr(moe_block.gate, "weight", None)
+        down_w = getattr(shared_expert.down_proj, "weight", None)
+        gate_w = (
+            getattr(shared_expert.expert_gate, "weight", None)
+            if getattr(shared_expert, "expert_gate", None) is not None
+            else None
+        )
+        if (
+            not envs.VLLM_BATCH_INVARIANT
+            and not capture_runtime_trace().qwen_mlp_internals
+            and isinstance(packed_shared, torch.Tensor)
+            and isinstance(router_w, torch.Tensor)
+            and isinstance(down_w, torch.Tensor)
+            and isinstance(gate_w, torch.Tensor)
+            and tuple(packed_shared.shape) == (10, 160, 2, 32, 8)
+            and tuple(router_w.shape) in ((64, 40, 2, 4, 8, 8), (512, HD))
+            and tuple(down_w.shape) == (HD, 160)
+            and tuple(gate_w.shape) == (1, HD)
+            and down_w.dtype == gate_w.dtype == torch.float16
+            and down_w.is_contiguous()
+            and gate_w.is_contiguous()
+            and down_w.data_ptr() % 16 == 0
+            and gate_w.data_ptr() % 16 == 0
+        ):
+            from vllm.model_executor.layers.fused_moe.sm70.fp4_workspace import (
+                NvFp4MoEWorkspace,
+            )
+
+            codec = layer.sm70_fp4_codec
+            buffers = NvFp4MoEWorkspace.get_grouped(layer, m, need_routed=False)
+            router_logits = x.new_empty((m, 512))
+            shared_act = x.new_empty((m, 160))
+            if (
+                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+                and m in (5, 10, 15, 20)
+            ):
+                torch.ops._C.qwen38_router_shared_up_batch_sm70_out(
+                    router_logits, shared_act, x, router_w, packed_shared
+                )
+            else:
+                torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
+                    router_logits, shared_act, x, router_w, packed_shared
+                )
+            topk_weights = torch.empty((m, 10), dtype=torch.float32, device=x.device)
+            topk_ids = torch.empty((m, 10), dtype=torch.int32, device=x.device)
+            source = torch.empty((m, 10), dtype=torch.int32, device=x.device)
+            rows = layer._nvfp4_grouped_rows
+            experts = layer._nvfp4_grouped_experts
+            sizes = layer._nvfp4_grouped_sizes
+            total = layer._nvfp4_grouped_total
+            torch.ops._C.nvfp4_select_and_plan_sm70_out(
+                topk_weights,
+                topk_ids,
+                source,
+                rows,
+                experts,
+                sizes,
+                total,
+                router_logits,
+            )
+            interleaved = bool(
+                getattr(layer, "sm70_nvfp4_qwen38_fused_swiglu_prefill", False)
+            )
+            w13_split_k = 8 if 6 <= m <= 8 else 4
+            use_raw = bool(codec.raw_scale and codec.raw_fast_qpn)
+            out = x.new_empty((m, HD))
+            if use_raw:
+                torch.ops._C.nvfp4_grouped_w13_raw_preplanned_sm70_out(
+                    buffers["intermediate"],
+                    x,
+                    layer.w13_tm_weight,
+                    layer.w13_raw_scale_codes,
+                    layer.w13_raw_global_scales,
+                    topk_ids.view(-1),
+                    rows,
+                    experts,
+                    sizes,
+                    total,
+                    w13_split_k,
+                    interleaved,
+                )
+                torch.ops._C.nvfp4_grouped_w2_batch_reduce_raw_shared_sm70_out(
+                    out,
+                    buffers["intermediate"],
+                    layer.w2_tm_weight,
+                    layer.w2_raw_scale_codes,
+                    layer.w2_raw_global_scales,
+                    topk_weights,
+                    rows,
+                    experts,
+                    sizes,
+                    total,
+                    x,
+                    shared_act,
+                    down_w,
+                    gate_w,
+                )
+            else:
+                torch.ops._C.nvfp4_grouped_w13_preplanned_sm70_out(
+                    buffers["intermediate"],
+                    x,
+                    layer.w13_tm_weight,
+                    layer.w13_tm_scales,
+                    topk_ids.view(-1),
+                    rows,
+                    experts,
+                    sizes,
+                    total,
+                    w13_split_k,
+                    interleaved,
+                )
+                torch.ops._C.nvfp4_grouped_w2_batch_reduce_shared_sm70_out(
+                    out,
+                    buffers["intermediate"],
+                    layer.w2_tm_weight,
+                    layer.w2_tm_scales,
+                    topk_weights,
+                    rows,
+                    experts,
+                    sizes,
+                    total,
+                    x,
+                    shared_act,
+                    down_w,
+                    gate_w,
+                )
+            logger.info_once(
+                "SM70 Wave-5 fused 4-launch MoE decode enabled "
+                "(router+shared_up -> select+plan -> w13 -> w2+shared_down)."
+            )
+            return out
+
+    # Fallback (M=1, M>8, or non-qualified shapes): return single-plane [M, HD].
+    if 2 <= m <= HCX_BATCH_M:
+        logger.warning_once(
+            "SM70 Wave-5 fallback for m=%d (grouped_batch=%s, codec=%s, "
+            "rows=%s, shared=%s).",
+            m,
+            getattr(layer, "sm70_nvfp4_grouped_batch", False),
+            getattr(layer, "sm70_fp4_codec", None) is not None,
+            getattr(layer, "_nvfp4_grouped_rows", None) is not None,
+            shared_expert is not None,
+        )
+    runner = moe_block.experts.runner
+    if moe_block.experts.is_internal_router:
+        router_logits = x
+    else:
+        router_logits, _ = moe_block.gate(x)
+    shared, fused, hidden_dim = runner._forward_outputs(x, router_logits)
+    if (
+        0 < m <= HCX_BATCH_M
+        or hc_prefill_sequence_parallel_active()
+        or can_defer_ll_allreduce(m)
+    ):
+        first = fused[..., :hidden_dim]
+        return first if shared is None else (first + shared[..., :hidden_dim])
+    reduced = runner._maybe_sm70_moe_sum2_allreduce(shared, fused, hidden_dim)
+    if reduced is None:
+        summed = fused if shared is None else (shared + fused)
+        reduced = runner._maybe_reduce_final_output(summed, hidden_dim)
+    return reduced
+
+
+def _fused_moe_decode_fake(x: torch.Tensor, name: str) -> torch.Tensor:
+    del name
+    return torch.empty_like(x)
+
+
 direct_register_custom_op(
     "qwen38_sm70_hcx_output_projection",
     _output_projection,
@@ -247,6 +455,11 @@ direct_register_custom_op(
     "qwen38_sm70_hcx_moe_output",
     _moe_output,
     fake_impl=_moe_output_fake,
+)
+direct_register_custom_op(
+    "qwen38_sm70_fused_moe_decode",
+    _fused_moe_decode,
+    fake_impl=_fused_moe_decode_fake,
 )
 
 
