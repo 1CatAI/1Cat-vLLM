@@ -1124,12 +1124,13 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         free_after_warmup = int(torch.cuda.mem_get_info(self.device)[0])
         actual_used = max(0, int(self.init_snapshot.free_memory) - free_after_warmup)
-        budget_remaining = int(self.requested_memory) - actual_used
         # Two independent upper bounds:
-        # 1. Stay within the user's gpu_memory_utilization cap (budget_remaining).
+        # 1. Stay within the user's gpu_memory_utilization cap while keeping
+        #    transient activation headroom inside that budget.
         # 2. Keep the profiled transient activation peak + 256 MiB margin
         #    physically free on the GPU (free_after_warmup - safety_reserve).
         safety_reserve = int(getattr(self, "peak_activation_memory", 0)) + (256 << 20)
+        budget_remaining = int(self.requested_memory) - actual_used - safety_reserve
         reclaimable = max(0, min(budget_remaining, free_after_warmup - safety_reserve))
         extra_blocks = self.model_runner.max_extensible_kv_cache_extra_blocks(
             reclaimable

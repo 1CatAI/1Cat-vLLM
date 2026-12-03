@@ -344,6 +344,8 @@ class _TransitionScorer:
             and weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
             and isinstance(weight_scale, torch.Tensor)
             and (weight.shape[0] == hidden or weight.shape[1] == hidden)
+            and weight_scale.numel()
+            in (1, weight.shape[0] if weight.shape[1] == hidden else weight.shape[1])
         )
         sm70_fp8_qpn8_gather = (
             bool(getattr(lm_head, "sm70_fp8_qpn8", False))

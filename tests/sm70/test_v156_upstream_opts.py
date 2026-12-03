@@ -425,3 +425,79 @@ def test_vmm_extensible_buffer_zero_recapture_cuda_graph():
         assert buf.logical_bytes == init_blocks * block_bytes
     finally:
         buf.close()
+
+
+def test_vmm_measure_extra_blocks_subtracts_safety_reserve_from_budget(monkeypatch):
+    from vllm.v1.worker.gpu_worker import Worker
+
+    worker = Worker.__new__(Worker)
+    worker.device = torch.device("cpu")
+    worker.init_snapshot = SimpleNamespace(free_memory=32 << 30)
+    worker.requested_memory = 20 << 30
+    worker.peak_activation_memory = 2 << 30
+    seen_reclaimable: list[int] = []
+
+    def _capture_extra(reclaimable: int) -> int:
+        seen_reclaimable.append(reclaimable)
+        return 0
+
+    worker.model_runner = SimpleNamespace(
+        _vmm_kv_state=object(),
+        max_extensible_kv_cache_extra_blocks=_capture_extra,
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda *a, **k: None)
+    # 16 GiB physically free after warmup -> actual_used = 16 GiB, so
+    # requested(20 GiB) - actual_used(16 GiB) = 4 GiB before reserve, and
+    # 4 GiB - (2 GiB + 256 MiB) = 1.75 GiB after safety_reserve.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (16 << 30, 32 << 30))
+    assert worker.measure_extensible_kv_cache_extra_blocks() == 0
+    assert seen_reclaimable == [(20 << 30) - (16 << 30) - ((2 << 30) + (256 << 20))]
+
+
+def test_dspine_2d_blockwise_fp8_lm_head_falls_back_to_quant_method():
+    from vllm.model_executor.models.qwen3_dspine import _TransitionScorer
+
+    hidden = 128
+    vocab = 256
+    quant_called = []
+
+    class _FakeQuantMethod:
+        def apply(self, layer, x, bias=None):
+            quant_called.append(x.shape)
+            return torch.ones((x.shape[0], vocab), dtype=x.dtype, device=x.device)
+
+    fake_injection = SimpleNamespace(
+        num_layers=1,
+        feature_scale=1.0,
+        project=lambda _idx, u: u.float(),
+        refine=lambda _idx, u, _r, _e: u.expand(-1, -1, 4, -1),
+    )
+    fake_lm_head = SimpleNamespace(
+        weight=torch.zeros((vocab, hidden), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones((vocab // 128, hidden // 128), dtype=torch.float32),
+        weight_scale_inv=None,
+        quant_method=_FakeQuantMethod(),
+        tp_size=1,
+    )
+    fake_lm = SimpleNamespace(
+        model=SimpleNamespace(
+            config=SimpleNamespace(hidden_size=hidden),
+            injection=fake_injection,
+            transfer_codebook=torch.zeros((vocab, hidden), dtype=torch.float16),
+            norm=SimpleNamespace(
+                weight=torch.ones(hidden, dtype=torch.float16),
+                variance_epsilon=1e-6,
+            ),
+        ),
+        lm_head=fake_lm_head,
+    )
+    scorer = _TransitionScorer(fake_lm, top_k=4)
+
+    candidate_ids = torch.tensor([[[0, 1, 2, 3], [4, 5, 6, 7]]], dtype=torch.int64)
+    unary_logits = torch.zeros((1, 2, 4), dtype=torch.float32)
+    hidden_states = torch.randn(1, 2, hidden * 2, dtype=torch.float16)
+    anchor_token_ids = torch.tensor([1], dtype=torch.int64)
+    out = scorer(candidate_ids, unary_logits, hidden_states, anchor_token_ids)
+    assert out.shape == (1, 2, 4, 4)
+    assert len(quant_called) == 1
