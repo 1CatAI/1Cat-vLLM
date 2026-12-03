@@ -477,6 +477,7 @@ class AutoGPTQLinearMethod(LinearMethodBase):
                 sm70_tm.prepare_gptq_linear(
                     layer,
                     group_size=self.quant_config.group_size,
+                    symmetric=self.quant_config.is_sym,
                 )
                 layer.qweight = torch.nn.Parameter(
                     torch.empty(0, dtype=torch.int32, device=layer.qweight.device),

@@ -252,6 +252,13 @@ def _uses_split_gdn_input_projections(
     quant_config: QuantizationConfig | None,
 ) -> bool:
     """Return True when qkv/z and b/a use different precisions."""
+    if quant_config is not None:
+        get_name = getattr(quant_config, "get_name", None)
+        if callable(get_name) and get_name() == "bitsandbytes":
+            # BitsAndBytes quantizes HF's 4 separate in_proj_* modules 1:1 and
+            # does not support fused qkvzba parameter shapes (#428).
+            return True
+
     ignored_modules: list[str] = []
 
     def add_ignored_modules(value: object) -> None:
@@ -272,10 +279,16 @@ def _uses_split_gdn_input_projections(
         "exclude_modules",
     ):
         add_ignored_modules(getattr(quant_config, attr_name, None))
-    raw_config = getattr(quant_config, "config", None)
-    if isinstance(raw_config, dict):
-        add_ignored_modules(raw_config.get("ignore"))
-        add_ignored_modules(raw_config.get("exclude_modules"))
+    for cfg_attr in ("config", "full_config"):
+        raw_config = getattr(quant_config, cfg_attr, None)
+        if isinstance(raw_config, dict):
+            for key in (
+                "ignore",
+                "exclude_modules",
+                "modules_to_not_convert",
+                "ignored_layers",
+            ):
+                add_ignored_modules(raw_config.get(key))
     if any(
         module_name == "linear_attn"
         or module_name.endswith(".linear_attn")

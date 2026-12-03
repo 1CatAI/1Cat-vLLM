@@ -22,6 +22,7 @@ from vllm.v1.attention.kv_codecs import (
     resolve_kv_codec,
 )
 from vllm.v1.attention.ops.sm70_grouped_long import (
+    _CAPTURED_WORKSPACE_IDS,
     _WORKSPACES,
     context_table_supported,
     long_attention_capability,
@@ -241,23 +242,31 @@ def wrap_e4m3_decode_attention(fallback):
                 **kwargs,
             )
 
-        stream = torch.cuda.current_stream(q.device).cuda_stream
         ws_tag = "int8_pth_v1" if is_int8_pth else manifest["source_sha256"]
-        key = (ws_tag, bucket, 80, q.device, stream)
+        key = (ws_tag, 80, q.device)
         bank = _WORKSPACES.setdefault(key, [])
         panels = batch_size * (
             int(k.shape[2]) if (is_int8_pth or parallel_kv_heads) else 1
         )
+        capturing = torch.cuda.is_current_stream_capturing()
         for partial_buf, lse_buf in bank:
             if partial_buf.shape[0] >= panels:
+                if capturing:
+                    _CAPTURED_WORKSPACE_IDS.add(id(partial_buf))
                 break
         else:
+            if not capturing:
+                bank[:] = [
+                    pair for pair in bank if id(pair[0]) in _CAPTURED_WORKSPACE_IDS
+                ]
             partial_buf = torch.empty(
                 (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
             )
             lse_buf = torch.empty(
                 (panels, 80, 8, 6, 2), dtype=torch.float32, device=q.device
             )
+            if capturing:
+                _CAPTURED_WORKSPACE_IDS.add(id(partial_buf))
             bank.append((partial_buf, lse_buf))
         if panels == 1:
             partial_view, lse_view = partial_buf[0], lse_buf[0]

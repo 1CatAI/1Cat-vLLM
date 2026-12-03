@@ -191,8 +191,11 @@ class INCConfig(QuantizationConfig):
                 layer_name.startswith(name) for name in self.block_name_to_quantize
             )
 
-        # 3. Handle fused MoE
-        if self.extra_config and "fusedmoe" in layer.__class__.__name__.lower():
+        # 3. Handle fused MoE / RoutedExperts (#1029)
+        layer_cls_name = layer.__class__.__name__.lower()
+        if self.extra_config and (
+            "fusedmoe" in layer_cls_name or isinstance(layer, RoutedExperts)
+        ):
             moe_configs = [
                 get_config(name, quantized)
                 for name in self.extra_config

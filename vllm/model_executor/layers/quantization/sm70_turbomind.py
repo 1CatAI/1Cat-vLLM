@@ -399,6 +399,7 @@ def prepare_gptq_linear(
     layer: torch.nn.Module,
     group_size: int,
     interleave_gated_silu: bool = False,
+    symmetric: bool = False,
 ) -> None:
     if group_size not in GPTQ_GROUP_SIZES:
         raise RuntimeError(
@@ -413,7 +414,13 @@ def prepare_gptq_linear(
 
     qweight = unpack_gptq_weight(layer.qweight.data)
     scales = layer.scales.data.to(torch.float16).contiguous()
-    zeros = unpack_gptq_zeros(layer.qzeros.data)
+    # Symmetric GPTQ/AutoRound (is_sym=True) uses implicit zero-point 8 and may
+    # leave layer.qzeros uninitialized or packed with 0x88888888 (#719).
+    zeros = (
+        symmetric_int4_zeros_like(scales)
+        if symmetric
+        else unpack_gptq_zeros(layer.qzeros.data)
+    )
     tm_weight, tm_scales, meta = sm70_ops.uint4_sm70_prepare(
         qweight, scales, zeros, group_size, interleave_gated_silu
     )

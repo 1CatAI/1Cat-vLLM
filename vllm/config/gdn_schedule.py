@@ -22,7 +22,8 @@ GDN_SCHEDULE_FIELDS = {
     "sigmoid_warps": ("VLLM_SM70_FUSED_SIGMOID_GATING_WARPS", None, "positive"),
     "sigmoid_stages": ("VLLM_SM70_FUSED_SIGMOID_GATING_STAGES", None, "positive"),
     "kkt_enabled": ("VLLM_SM70_GDN_KKT_SCHEDULE", True, "exact"),
-    "kkt_bk": ("VLLM_SM70_GDN_KKT_BK", [32, 64], "list"),
+    # KKT_BK=64 triggers CUDA IMA on V100 Triton autotune (#488); default [32].
+    "kkt_bk": ("VLLM_SM70_GDN_KKT_BK", [32], "list"),
     "kkt_warps": ("VLLM_SM70_GDN_KKT_WARPS", [4], "list"),
     "kkt_stages": ("VLLM_SM70_GDN_KKT_STAGES", [2], "list"),
     "delta_h_enabled": ("VLLM_SM70_GDN_DELTA_H_SCHEDULE", True, "exact"),

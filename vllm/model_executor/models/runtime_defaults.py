@@ -343,16 +343,40 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
         }
     if phase == "collectives":
         args = (cfg.model_config, cfg.speculative_config, cfg.parallel_config)
-        if is_sm70 and (
-            _is_sm70_mtp_verifier_contract(*args)
-            or _is_sm70_qwen35_collective_contract(
-                cfg.model_config, cfg.parallel_config
+        is_qwen35_collective = _is_sm70_qwen35_collective_contract(
+            cfg.model_config, cfg.parallel_config
+        )
+        is_qwen35_tp8_gemma_native = (
+            cfg.model_config is not None
+            and bool(
+                set(getattr(cfg.model_config, "architectures", ()) or ())
+                & {
+                    "Qwen3_5ForConditionalGeneration",
+                    "Qwen3_5ForCausalLM",
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                }
             )
-        ):
+            and getattr(cfg.model_config, "dtype", None) == torch.float16
+            and getattr(
+                getattr(cfg.model_config, "hf_text_config", None),
+                "hidden_size",
+                None,
+            )
+            == 5120
+            and getattr(cfg.parallel_config, "tensor_parallel_size", 0) == 8
+            and getattr(cfg.parallel_config, "pipeline_parallel_size", 0) == 1
+        )
+        if is_sm70 and (_is_sm70_mtp_verifier_contract(*args) or is_qwen35_collective):
             # The model's opaque FP32-residual norm has the same contract on
             # every admitted shard. The pass checks the active communicator;
             # explicit typed/legacy overrides keep their normal precedence.
             defaults.setdefault("VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION", "1")
+        if is_sm70 and (
+            _is_sm70_mtp_verifier_contract(*args)
+            or is_qwen35_collective
+            or is_qwen35_tp8_gemma_native
+        ):
             compile_graph = getattr(
                 cfg.compilation_config.runtime, "compile_graph", None
             )

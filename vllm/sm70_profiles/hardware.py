@@ -715,26 +715,40 @@ def probe_hardware(
                         )
                         out = proc.stdout if proc.returncode == 0 else ""
                         if out:
-                            gpu_rows = [
-                                line.split()[1:]
-                                for line in out.splitlines()
-                                if line.strip().startswith("GPU")
-                            ]
+                            gpu_rows = []
+                            for line in out.splitlines():
+                                # Data rows start at column 0 with "GPU<idx>\t...";
+                                # the header row starts with leading whitespace
+                                # ("\tGPU0\tGPU1...") and must be skipped.
+                                if not line.startswith("GPU"):
+                                    continue
+                                parts = line.split()
+                                if (
+                                    len(parts) >= 2
+                                    and parts[0].startswith("GPU")
+                                    and parts[0][3:].isdigit()
+                                    and not parts[1].startswith("GPU")
+                                ):
+                                    gpu_rows.append(parts[1:])
                             if len(gpu_rows) >= 2:
                                 vis_env = os.environ.get(
                                     "CUDA_VISIBLE_DEVICES", ""
                                 ).strip()
                                 vis_indices: list[int] | None = None
                                 if vis_env:
-                                    parsed = [
-                                        int(tok.strip())
+                                    raw_tokens = [
+                                        tok.strip()
                                         for tok in vis_env.split(",")
-                                        if tok.strip().isdigit()
+                                        if tok.strip()
                                     ]
-                                    if len(parsed) >= 2 and all(
-                                        0 <= idx < len(gpu_rows) for idx in parsed
+                                    if raw_tokens and all(
+                                        tok.isdigit() for tok in raw_tokens
                                     ):
-                                        vis_indices = parsed
+                                        parsed = [int(tok) for tok in raw_tokens]
+                                        if len(parsed) >= 2 and all(
+                                            0 <= idx < len(gpu_rows) for idx in parsed
+                                        ):
+                                            vis_indices = parsed
                                 check_idx = (
                                     vis_indices
                                     if vis_indices is not None

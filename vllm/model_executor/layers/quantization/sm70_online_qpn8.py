@@ -310,7 +310,13 @@ def maybe_prepare_online_qpn8(layer: nn.Module) -> bool:
         return True
     if getattr(layer, _STATE_ATTR, False):
         return True
-    if not layer_policy().value("online_qpn8") or not _exact_runtime_contract():
+    if not layer_policy().value("online_qpn8"):
+        return False
+    if not _exact_runtime_contract():
+        logger.warning_once(
+            "VLLM_SM70_QWEN4_EXP_ONLINE_QPN8=1 requested, but skipped because "
+            "the runtime contract does not match (#419)."
+        )
         return False
     if any(not hasattr(torch.ops._C, name) for name in _REQUIRED_OPS):
         raise RuntimeError(
@@ -324,6 +330,11 @@ def maybe_prepare_online_qpn8(layer: nn.Module) -> bool:
         or weight.ndim != 2
         or not current_platform.is_device_capability(70)
     ):
+        logger.warning_once(
+            "VLLM_SM70_QWEN4_EXP_ONLINE_QPN8=1 skipped for layer %s "
+            "(unsupported weight dtype/shape/device, #419).",
+            getattr(layer, "prefix", ""),
+        )
         return False
 
     logical_n, k = (int(dim) for dim in weight.shape)

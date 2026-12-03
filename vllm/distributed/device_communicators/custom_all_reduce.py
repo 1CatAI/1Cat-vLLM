@@ -353,10 +353,22 @@ class CustomAllreduce:
         # where custom allreduce is not supported
         # this checks hardware and driver support for NVLink
         assert current_platform.is_cuda_alike()
+        if os.environ.get("NCCL_P2P_DISABLE", "").strip() == "1":
+            logger.warning(
+                "Custom allreduce is disabled because NCCL_P2P_DISABLE=1 is set."
+            )
+            return
         fully_connected = current_platform.is_fully_connected(physical_device_ids)
         tp8_hierarchical = False
         hierarchical_peer_ranks: tuple[int, ...] | None = None
-        if world_size > 2 and not fully_connected:
+        if not fully_connected and (
+            world_size > 2
+            or (
+                device_capability is not None
+                and device_capability.major == 7
+                and world_size == 2
+            )
+        ):
             sm70_tp8_candidate = (
                 self._policy.tp8_hierarchical
                 and world_size == 8
@@ -367,8 +379,9 @@ class CustomAllreduce:
             if not sm70_tp8_candidate:
                 logger.warning(
                     "Custom allreduce is disabled because it's not supported on"
-                    " more than two PCIe-only GPUs. To silence this warning, "
-                    "specify disable_custom_all_reduce=True explicitly."
+                    " PCIe-only GPUs (world_size=%d). To silence this warning, "
+                    "specify disable_custom_all_reduce=True explicitly.",
+                    world_size,
                 )
                 return
 
@@ -405,14 +418,27 @@ class CustomAllreduce:
         # On AMD GPU, p2p is always enabled between XGMI connected GPUs
         if tp8_hierarchical or current_platform.is_rocm():
             p2p_ok = True
-        elif verify_p2p:
-            p2p_ok = _group_p2p_verified(
-                self.group,
-                device.index,
-                [device_ids.index(physical) for physical in physical_device_ids],
-            )
         else:
-            p2p_ok = _can_p2p(rank, world_size)
+            try:
+                group_device_indices = [
+                    device_ids.index(physical) for physical in physical_device_ids
+                ]
+            except ValueError:
+                group_device_indices = None
+            if verify_p2p or (
+                group_device_indices is not None
+                and group_device_indices != list(range(world_size))
+            ):
+                if group_device_indices is None:
+                    p2p_ok = False
+                else:
+                    p2p_ok = _group_p2p_verified(
+                        self.group,
+                        device.index,
+                        group_device_indices,
+                    )
+            else:
+                p2p_ok = _can_p2p(rank, world_size)
         if not p2p_ok:
             logger.warning(
                 "Custom allreduce is disabled because your platform lacks "

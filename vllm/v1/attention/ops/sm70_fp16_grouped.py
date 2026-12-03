@@ -20,6 +20,7 @@ from vllm.v1.attention.ops.sm70_workspaces import workspace_cache
 
 OPERATOR = "sm70_grouped_fp16_fwd"
 _WORKSPACES: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+_CAPTURED_WORKSPACE_IDS: set[int] = set()
 
 
 def grouped_context_limit() -> int:
@@ -35,6 +36,7 @@ def grouped_context_limit() -> int:
 
 def clear_grouped_fp16_workspaces():
     _WORKSPACES.clear()
+    _CAPTURED_WORKSPACE_IDS.clear()
 
 
 def load_grouped_fp16_fp32():
@@ -90,16 +92,21 @@ def _run(q, k, v, table, row_lengths, *, out, softmax_scale):
     panels = table.shape[0] * k.shape[2]
     key = (q.device,)
     bank = cache.setdefault(key, [])
+    capturing = torch.cuda.is_current_stream_capturing()
     for partial, lse in bank:
         if partial.shape[0] >= panels:
+            if capturing:
+                _CAPTURED_WORKSPACE_IDS.add(id(partial))
             break
     else:
-        if not torch.cuda.is_current_stream_capturing():
-            bank.clear()
+        if not capturing:
+            bank[:] = [pair for pair in bank if id(pair[0]) in _CAPTURED_WORKSPACE_IDS]
         partial = torch.empty(
             (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
         )
         lse = torch.empty((panels, 80, 8, 6, 2), dtype=torch.float32, device=q.device)
+        if capturing:
+            _CAPTURED_WORKSPACE_IDS.add(id(partial))
         bank.append((partial, lse))
     partial, lse = (
         (partial[0], lse[0]) if panels == 1 else (partial[:panels], lse[:panels])

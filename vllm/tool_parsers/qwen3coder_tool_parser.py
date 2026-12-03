@@ -930,6 +930,7 @@ class Qwen3CoderToolParser(ToolParser):
     ) -> list[int]:
         """Find parameter tags without treating inline or nested examples as markup."""
         positions: list[int] = []
+        seen_names: set[str] = set()
         search_idx = 0
         ranges = nested_ranges or []
         while True:
@@ -967,6 +968,12 @@ class Qwen3CoderToolParser(ToolParser):
                 continue
             if param_config and name not in param_config and not after_function_header:
                 continue
+            if not at_line_boundary and after_close and name in seen_names:
+                # Inline literal `</parameter><parameter=dup>` inside a string
+                # argument whose parameter name was already seen is not a real
+                # structural boundary (#1638).
+                continue
+            seen_names.add(name)
             positions.append(position)
         return positions
 

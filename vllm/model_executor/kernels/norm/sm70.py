@@ -447,8 +447,12 @@ def use_long_prefill_fused(
     x: torch.Tensor,
     residual: torch.Tensor | None,
 ) -> bool:
+    # Do not trace the opaque long-prefill custom op into torch.compile graphs:
+    # warmup traces at MNBT >= 256, which would freeze out Inductor's fused
+    # decode Gemma RMSNorm kernel for M < 256 (#1658).
     return (
         policy.gemma_long_prefill_fused
+        and not torch.compiler.is_compiling()
         and residual is not None
         and x.is_cuda
         and current_platform.is_device_capability(70)
