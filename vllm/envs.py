@@ -1241,6 +1241,7 @@ if TYPE_CHECKING:
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
+    VLLM_EXTENSIBLE_KV_CACHE: bool | None = None
     VLLM_PLE_CPU_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD_NUM_THREADS: int = 0
@@ -18965,6 +18966,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="None",
         effective_default="Computed when unset: maybe_convert_bool(None)",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Flag to control CUDA VMM extensible KV cache post-warmup expansion.
+    "VLLM_EXTENSIBLE_KV_CACHE": env_var(
+        lambda: maybe_convert_bool(os.getenv("VLLM_EXTENSIBLE_KV_CACHE", None)),
+        description=(
+            "Enable CUDA VMM extensible KV cache post-warmup expansion to "
+            "reclaim unused post-capture VRAM into extra KV blocks without "
+            "CUDA graph recapture. Defaults to enabled on SM70 CUDA when "
+            "eligible."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="Enabled on SM70 CUDA when eligible",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,

@@ -81,10 +81,13 @@ from vllm.v1.spec_decode.profiling import create_step_profiler
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.async_utils import AsyncOutput, AsyncPoolingOutput
 from vllm.v1.worker.gpu.attn_utils import (
+    VmmKVCacheState,
     build_slot_mappings_by_layer,
+    expand_kv_cache_vmm,
     get_kv_cache_spec,
     init_attn_backend,
     init_kv_cache,
+    rollback_kv_cache_vmm,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import (
@@ -484,7 +487,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if not load_dummy_weights:
             prepare_communication_buffer_for_model(self.model)
-            if self.speculator is not None:
+            if (
+                self.speculator is not None
+                and getattr(self.speculator, "model", None) is not None
+            ):
                 prepare_communication_buffer_for_model(self.speculator.model)
 
         # Initialize the components that require the model.
@@ -659,6 +665,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         self.kv_caches: list[torch.Tensor] = []
+        vmm_state_out: list[VmmKVCacheState] = []
         kv_caches_dict = init_kv_cache(
             self.kv_caches,
             self.compilation_config.static_forward_context,
@@ -668,8 +675,90 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.cache_config.cache_dtype,
             kernel_block_sizes,
             self.vllm_config,
+            vmm_state_out=vmm_state_out,
+        )
+        self._vmm_kv_state: VmmKVCacheState | None = (
+            vmm_state_out[0] if vmm_state_out else None
         )
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+
+    def max_extensible_kv_cache_extra_blocks(self, reclaimable_bytes: int) -> int:
+        """Compute max extra KV blocks fitting within ``reclaimable_bytes``."""
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is None or reclaimable_bytes <= 0:
+            return 0
+        total_bpb = sum(vmm_state.bytes_per_block)
+        if total_bpb <= 0:
+            return 0
+        hi = reclaimable_bytes // total_bpb
+        if hi <= 0:
+            return 0
+
+        def _fits(extra: int) -> bool:
+            needed = 0
+            for (idx, buf), bpb in zip(vmm_state.buffers, vmm_state.bytes_per_block):
+                new_bytes = vmm_state.kv_cache_config.kv_cache_tensors[idx].size + (
+                    extra * bpb
+                )
+                if not buf.can_fit(new_bytes):
+                    return False
+                needed += buf.extra_physical_bytes_for(new_bytes)
+                if needed > reclaimable_bytes:
+                    return False
+            return True
+
+        lo = 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def expand_extensible_kv_cache(self, extra_blocks: int) -> bool:
+        """Expand VMM-backed KV caches in place (zero CUDA graph recapture)."""
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is None or extra_blocks <= 0:
+            return False
+        try:
+            expand_kv_cache_vmm(
+                vmm_state=vmm_state,
+                extra_blocks=extra_blocks,
+                runner_kv_caches=self.kv_caches,
+                forward_context=self.compilation_config.static_forward_context,
+                attn_groups=self.attn_groups,
+                cache_dtype=self.cache_config.cache_dtype,
+                kernel_block_sizes=self._kernel_block_sizes,
+            )
+            self.cache_config.num_gpu_blocks = vmm_state.kv_cache_config.num_blocks
+            if hasattr(self, "_kv_block_zeroer"):
+                self._init_kv_zero_meta()
+            return True
+        except Exception as exc:
+            logger.warning(
+                "VMM KV cache expansion by +%d blocks failed; keeping initial "
+                "allocation: %s",
+                extra_blocks,
+                exc,
+            )
+            return False
+
+    def rollback_extensible_kv_cache(self) -> None:
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is None:
+            return
+        rollback_kv_cache_vmm(
+            vmm_state=vmm_state,
+            runner_kv_caches=self.kv_caches,
+            forward_context=self.compilation_config.static_forward_context,
+            attn_groups=self.attn_groups,
+            cache_dtype=self.cache_config.cache_dtype,
+            kernel_block_sizes=self._kernel_block_sizes,
+        )
+        self.cache_config.num_gpu_blocks = vmm_state.kv_cache_config.num_blocks
+        if hasattr(self, "_kv_block_zeroer"):
+            self._init_kv_zero_meta()
 
     def _init_kv_zero_meta(self) -> None:
         """Precompute metadata used to clear newly allocated cache blocks."""
@@ -1031,6 +1120,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if req_idx is None:
             return False
         self.model_state.remove_request(req_idx)
+        if self.speculator is not None and hasattr(self.speculator, "remove_request"):
+            self.speculator.remove_request(req_idx)
         if self.pp_handler is not None:
             self.pp_handler.on_req_idx_freed(req_idx)
         if self.encoder_cache is not None:

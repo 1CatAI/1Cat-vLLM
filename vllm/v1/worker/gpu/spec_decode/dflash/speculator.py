@@ -10,7 +10,10 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.speculative import get_dflash_model_draft_tokens
+from vllm.config.speculative import (
+    get_dflash_model_draft_tokens,
+    get_dflash_sample_from_anchor,
+)
 from vllm.diagnostics import diagnostic_channel, diagnostics_for
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -57,8 +60,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         # A lookup-augmented DFlash2 proposal may be wider than the checkpoint
         # block. The model still emits only its trained block; lookup fills the
         # remaining target-verification positions.
+        # Fill-in layout: bonus + K mask queries (1 + K).
+        # Anchor-first layout (`sample_from_anchor=True`): K queries where the
+        # anchor query itself predicts the first draft token (upstream vllm#68827).
         self.draft_block = get_dflash_model_draft_tokens(self.speculative_config)
-        self.num_query_per_req = 1 + self.draft_block
+        self.sample_from_anchor = get_dflash_sample_from_anchor(self.speculative_config)
+        self.num_query_per_req = (
+            self.draft_block if self.sample_from_anchor else 1 + self.draft_block
+        )
         draft_query_capacity = self.max_num_reqs * self.num_query_per_req
         if draft_query_capacity > self.max_num_tokens:
             # The target's token budget and the draft query batch are disjoint.
@@ -96,20 +105,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.requires_non_causal = dflash_has_any_non_causal(
             self.draft_model_config.hf_config
         )
-
-        # Whether the anchor query position is itself a prediction. DFlash default uses
-        # the anchor as the bonus token (only mask tokens predict); DSpark samples from
-        # the anchor and the N-1 mask token positions. See _prepare_dflash_inputs_kernel
-        dflash_config = (
-            getattr(self.draft_model_config.hf_config, "dflash_config", None) or {}
-        )
-        if dflash_config.get("sample_from_anchor", False):
-            raise ValueError(
-                "sample_from_anchor=True is not supported for DFlash. "
-                "DFlash uses a fixed 1+N query layout where the anchor "
-                "is the bonus token."
-            )
-        self.sample_from_anchor = False
 
         # Context positions for the K/V precompute. Populated by
         # prepare_dflash_inputs, and processed by the model's

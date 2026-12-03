@@ -199,6 +199,9 @@ def share_lm_head(draft, target_model, target_language_model, contract, *, log=l
                     "Detected MTP model with topk_indices_buffer. Sharing target model "
                     "topk_indices_buffer with the draft model."
                 )
+        adopt_buffers = getattr(draft, "adopt_target_buffers", None)
+        if callable(adopt_buffers):
+            adopt_buffers(target_language_model)
     return shared
 
 

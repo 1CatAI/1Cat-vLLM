@@ -1109,6 +1109,64 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
+    def measure_extensible_kv_cache_extra_blocks(self) -> int:
+        """Measure post-warmup VRAM headroom reclaimable via CUDA VMM."""
+        if (
+            self.model_runner is None
+            or not hasattr(self.model_runner, "max_extensible_kv_cache_extra_blocks")
+            or getattr(self.model_runner, "_vmm_kv_state", None) is None
+            or not hasattr(self, "init_snapshot")
+            or not hasattr(self, "requested_memory")
+        ):
+            return 0
+        torch.accelerator.synchronize()
+        gc.collect()
+        torch.accelerator.empty_cache()
+        free_after_warmup = int(torch.cuda.mem_get_info(self.device)[0])
+        actual_used = max(0, int(self.init_snapshot.free_memory) - free_after_warmup)
+        budget_remaining = int(self.requested_memory) - actual_used
+        # Two independent upper bounds:
+        # 1. Stay within the user's gpu_memory_utilization cap (budget_remaining).
+        # 2. Keep the profiled transient activation peak + 256 MiB margin
+        #    physically free on the GPU (free_after_warmup - safety_reserve).
+        safety_reserve = int(getattr(self, "peak_activation_memory", 0)) + (256 << 20)
+        reclaimable = max(0, min(budget_remaining, free_after_warmup - safety_reserve))
+        extra_blocks = self.model_runner.max_extensible_kv_cache_extra_blocks(
+            reclaimable
+        )
+        logger.info(
+            "VMM KV post-warmup probe: free=%.2f GiB, actual_used=%.2f GiB, "
+            "requested=%.2f GiB, reserve=%.2f GiB, reclaimable=%.2f GiB -> +%d blocks",
+            free_after_warmup / (1 << 30),
+            actual_used / (1 << 30),
+            self.requested_memory / (1 << 30),
+            safety_reserve / (1 << 30),
+            reclaimable / (1 << 30),
+            extra_blocks,
+        )
+        return extra_blocks
+
+    def expand_extensible_kv_cache(self, extra_blocks: int) -> bool:
+        if self.model_runner is None or not hasattr(
+            self.model_runner, "expand_extensible_kv_cache"
+        ):
+            return False
+        ok = bool(self.model_runner.expand_extensible_kv_cache(extra_blocks))
+        if ok:
+            self.cache_config.num_gpu_blocks = (
+                self.model_runner.kv_cache_config.num_blocks
+            )
+        return ok
+
+    def rollback_extensible_kv_cache(self) -> None:
+        if self.model_runner is not None and hasattr(
+            self.model_runner, "rollback_extensible_kv_cache"
+        ):
+            self.model_runner.rollback_extensible_kv_cache()
+            self.cache_config.num_gpu_blocks = (
+                self.model_runner.kv_cache_config.num_blocks
+            )
+
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         if self.vllm_config.kernel_config.topology_all_reduce.enabled and not getattr(

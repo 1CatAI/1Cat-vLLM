@@ -23,6 +23,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
 logger = init_logger(__name__)
 
 ROWS_PER_REQUEST = 8
+SUPPORTED_ROWS_PER_REQUEST = (8, 16)
 # Up to 4 requests share one (prefix, reference, compact) CUDA graph memory
 # pool triple (~170 MiB total when captured from max_reqs down to 1).
 MAX_GRAPH_REQUESTS = 4
@@ -173,11 +174,22 @@ def _snapshot_sampling_inputs(
 
 
 class _RejectionGraph:
-    def __init__(self, model, speculator, rejection, hidden, batch, sparse, penalties):
+    def __init__(
+        self,
+        model,
+        speculator,
+        rejection,
+        hidden,
+        batch,
+        sparse,
+        penalties,
+        rows_per_request: int = ROWS_PER_REQUEST,
+    ):
         self.requests = batch.num_reqs
+        self.rows_per_request = rows_per_request
         # Penalties are a trace constant: graphs without them launch no kernel.
         self.penalties = penalties
-        rows = self.requests * ROWS_PER_REQUEST
+        rows = self.requests * self.rows_per_request
         self.hidden = torch.empty_like(hidden)
         self.inputs = torch.empty_like(batch.input_ids[:rows])
         self.positions = torch.empty_like(batch.positions[:rows])
@@ -186,7 +198,7 @@ class _RejectionGraph:
         self.mapping = batch.idx_mapping[: self.requests].clone()
         self.expanded = batch.expanded_idx_mapping[:rows].clone()
         self.local = torch.arange(
-            ROWS_PER_REQUEST,
+            self.rows_per_request,
             dtype=batch.expanded_local_pos.dtype,
             device=hidden.device,
         ).repeat(self.requests)
@@ -215,7 +227,7 @@ class _RejectionGraph:
             self.draft_logits = shared
         self.dense_pointer = self.inputs.new_empty(1, dtype=torch.int64)
         self.output = self.inputs.new_empty(
-            (self.requests, ROWS_PER_REQUEST), dtype=torch.int64
+            (self.requests, self.rows_per_request), dtype=torch.int64
         )
         self.count = self.inputs.new_empty(self.requests, dtype=torch.int32)
         self.counters = self.inputs.new_zeros(2, dtype=torch.int64)
@@ -273,7 +285,7 @@ class _RejectionGraph:
             ids.shape[1] * ids.shape[2],
             ids.stride(0),
             fixed_ids.stride(0),
-            ROWS_PER_REQUEST,
+            self.rows_per_request,
             triton.next_power_of_2(ids.shape[1] * ids.shape[2]),
             num_warps=1,
         )
@@ -447,14 +459,15 @@ def try_graph_rejection(
     pre_capture_only: bool = False,
 ) -> SamplerOutput | None:
     """Caller has checked the positive-temperature compact sampling contract."""
+    rows_per_req = int(rejection.num_speculative_steps) + 1
     if (
-        not 1 <= getattr(batch, "num_reqs", 0) <= MAX_GRAPH_REQUESTS
-        or batch.num_tokens != batch.num_reqs * ROWS_PER_REQUEST
-        or hidden.shape[0] != batch.num_reqs * ROWS_PER_REQUEST
-        or rejection.num_speculative_steps != ROWS_PER_REQUEST - 1
+        rows_per_req not in SUPPORTED_ROWS_PER_REQUEST
+        or not 1 <= getattr(batch, "num_reqs", 0) <= MAX_GRAPH_REQUESTS
+        or batch.num_tokens != batch.num_reqs * rows_per_req
+        or hidden.shape[0] != batch.num_reqs * rows_per_req
         or not np.array_equal(
             batch.cu_num_logits_np,
-            np.arange(batch.num_reqs + 1) * ROWS_PER_REQUEST,
+            np.arange(batch.num_reqs + 1) * rows_per_req,
         )
         or get_tensor_model_parallel_world_size() != 4
         or not hasattr(model, "get_topk_tokens_and_logits_with_fallback")
@@ -466,7 +479,7 @@ def try_graph_rejection(
         or sparse[0].stride(0) != sparse[1].stride(0)
     ):
         return None
-    rows = batch.num_reqs * ROWS_PER_REQUEST
+    rows = batch.num_reqs * rows_per_req
     states = rejection.sampler.sampling_states
     idx = batch.idx_mapping_np
     penalties = bool(np.any(rejection.sampler.penalties_state.use_penalty[idx]))
@@ -500,7 +513,14 @@ def try_graph_rejection(
             graphs[key] = None
             return None
         candidate = _RejectionGraph(
-            model, speculator, rejection, hidden, batch, sparse, penalties
+            model,
+            speculator,
+            rejection,
+            hidden,
+            batch,
+            sparse,
+            penalties,
+            rows_per_request=rows_per_req,
         )
         graphs[key] = candidate if candidate.capture() else None
     graph = graphs[key]
@@ -523,13 +543,16 @@ def pre_capture_dflash2_sampler_graphs(
     from types import SimpleNamespace
 
     sparse = speculator.get_sparse_draft_logits()
+    rows_per_req = (
+        int(rejection.num_speculative_steps) + 1 if rejection is not None else 0
+    )
     if (
         rejection is None
         or sparse is None
         or speculator.draft_logits is None
         or speculator.device.type != "cuda"
         or torch.cuda.get_device_capability(speculator.device) != (7, 0)
-        or int(rejection.num_speculative_steps) != ROWS_PER_REQUEST - 1
+        or rows_per_req not in SUPPORTED_ROWS_PER_REQUEST
         or get_tensor_model_parallel_world_size() != 4
         or not hasattr(model, "get_topk_tokens_and_logits_with_fallback")
         or not hasattr(torch.ops._C, "sm70_sampler_graph_prepare_collective")
@@ -579,7 +602,7 @@ def pre_capture_dflash2_sampler_graphs(
             # Capture from largest batch down to 1 so the shared pools allocate
             # the high-water mark once and smaller batches reuse the same blocks.
             for requests in range(max_reqs, 0, -1):
-                rows = requests * ROWS_PER_REQUEST
+                rows = requests * rows_per_req
                 if (
                     input_buffers is not None
                     and input_buffers.input_ids.shape[0] >= rows
@@ -592,16 +615,16 @@ def pre_capture_dflash2_sampler_graphs(
                     positions = torch.zeros(rows, dtype=torch.int64, device=device)
                 mapping_np = np.arange(requests, dtype=np.int32)
                 mapping = torch.arange(requests, dtype=torch.int32, device=device)
-                cu_np = np.arange(requests + 1, dtype=np.int32) * ROWS_PER_REQUEST
+                cu_np = np.arange(requests + 1, dtype=np.int32) * rows_per_req
                 dummy_batch = SimpleNamespace(
                     num_reqs=requests,
                     num_tokens=rows,
                     req_ids=[f"_sm70_dflash2_warmup_{r}" for r in range(requests)],
                     idx_mapping_np=mapping_np,
                     idx_mapping=mapping,
-                    expanded_idx_mapping=mapping.repeat_interleave(ROWS_PER_REQUEST),
+                    expanded_idx_mapping=mapping.repeat_interleave(rows_per_req),
                     expanded_local_pos=torch.arange(
-                        ROWS_PER_REQUEST, dtype=torch.int32, device=device
+                        rows_per_req, dtype=torch.int32, device=device
                     ).repeat(requests),
                     input_ids=input_ids,
                     positions=positions,

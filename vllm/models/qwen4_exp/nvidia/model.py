@@ -719,7 +719,12 @@ def enable_sm70_hcx(
                 layer.mlp._sm70_hcx_fused_moe_name = prefix
         if previous_moe:
             layer.attn_hyper_connection._hcx_moe_payload = True
-            layer.attn_hyper_connection.enable_partial_inputs(prefix + ".attn", runtime)
+            # PLE layers call attn_hc.combine() then attn_hc.mix() separately
+            # rather than combine_and_mix(), so keep 5D sharded HC storage
+            # instead of packing 6D _hcx_down weights that bypass _sharded_hc_project.
+            layer.attn_hyper_connection.enable_partial_inputs(
+                prefix + ".attn", None if layer.ple is not None else runtime
+            )
             status["prepared_modules"] += 1
         layer.attn_hyper_connection._defer_ag_peers_min_m = 12288
         layer.mlp_hyper_connection.enable_partial_inputs(prefix + ".mlp", runtime)
