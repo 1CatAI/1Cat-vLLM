@@ -561,6 +561,41 @@ def query_nvml_driver_version() -> str:
     return ""
 
 
+def has_tp4_direct_nvlink(gpus: list[GpuDeviceSnapshot]) -> bool | None:
+    """Check the HC topology when the four TP GPUs can be identified."""
+    from vllm.third_party import pynvml
+
+    uuids = [gpu.uuid for gpu in gpus]
+    if len(uuids) != 4 or len(set(uuids)) != 4 or not all(uuids):
+        return None
+    try:
+        pynvml.nvmlInit()
+        try:
+            handles = [pynvml.nvmlDeviceGetHandleByUUID(uuid) for uuid in uuids]
+            direct = [
+                [
+                    i == j
+                    or pynvml.nvmlDeviceGetP2PStatus(
+                        source, destination, pynvml.NVML_P2P_CAPS_INDEX_NVLINK
+                    )
+                    == pynvml.NVML_P2P_STATUS_OK
+                    for j, destination in enumerate(handles)
+                ]
+                for i, source in enumerate(handles)
+            ]
+        finally:
+            pynvml.nvmlShutdown()
+    except pynvml.NVMLError:
+        return None
+
+    # On four ranks, two bidirectional peers per rank guarantee the ring
+    # required by the HC communicator. A full mesh meets the same condition.
+    return all(
+        sum(direct[i][j] and direct[j][i] for j in range(4) if i != j) >= 2
+        for i in range(4)
+    )
+
+
 def probe_hardware(
     *,
     include_native_ops: bool = True,

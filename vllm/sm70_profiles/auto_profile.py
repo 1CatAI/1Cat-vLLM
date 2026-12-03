@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from vllm.logger import init_logger
-from vllm.sm70_profiles.hardware import HardwareSnapshot, probe_hardware
+from vllm.sm70_profiles.hardware import (
+    HardwareSnapshot,
+    has_tp4_direct_nvlink,
+    probe_hardware,
+)
 
 logger = init_logger(__name__)
 
@@ -544,8 +548,19 @@ def resolve_sm70_auto_profile(
             # draft-only lm_head GEMM by ~3.5x (~700 us/rd on Dynamic MTP5).
             _apply_kc("sm70_draft_hot_vocab", 65536, 0)
 
-        if tp == 4 and hw.interconnect == "nvlink":
-            _apply_kc("hc_weight_storage", "sharded", None)
+        if tp == 4:
+            if (
+                kc is not None
+                and "hc_weight_storage" not in explicit_kc_keys
+                and kc.hc_weight_storage is None
+            ):
+                direct = has_tp4_direct_nvlink(hw.gpus) if kc.hc_ll_shard else False
+                if direct is not None or hw.interconnect == "nvlink":
+                    # Preserve the automatic NVLink default when the TP group
+                    # is unknown. The worker can still select replicated storage.
+                    storage = "replicated" if direct is False else "sharded"
+                    _apply_kc("hc_weight_storage", storage, None)
+                    kc.hc_weight_storage_auto = storage == "sharded"
         elif hw.interconnect in ("pcie_p2p", "pcie_no_p2p"):
             _apply_kc("hc_weight_storage", "replicated", None)
 
