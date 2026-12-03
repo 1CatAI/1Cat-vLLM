@@ -55,7 +55,7 @@ def noncausal_batch(config, ops, request, record: _plan.RecordRoute):
             kv_cache_dtype=config.kv_cache_dtype,
             k_scale=float(request.layer._k_scale_float),
             v_scale=float(request.layer._v_scale_float),
-            causal=False,
+            causal=request.causal,
             window_size=request.window_size,
         ),
     )

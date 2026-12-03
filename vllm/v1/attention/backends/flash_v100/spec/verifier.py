@@ -24,6 +24,7 @@ from vllm.v1.attention.kv_codecs import (
 from vllm.v1.attention.ops.sm70_e4m3_decode import wrap_e4m3_decode_attention
 from vllm.v1.attention.ops.sm70_grouped import (
     grouped_e4m3_fp32_allowed,
+    grouped_e4m3_fp32_groups_allowed,
     grouped_fp16_fp32_reason,
     try_eager_grouped_fp32,
 )
@@ -525,6 +526,70 @@ class VerificationExecutor:
                 _routing.ROUTE_SPECS["prefill_smallq_e4m3_grouped_fp32"].name
             )
             return
+        if grouped_op is not None and partition_size_hint is None:
+            parent_bt = getattr(attn_metadata, "block_table", None)
+            num_reqs = (
+                int(parent_bt.shape[0])
+                if parent_bt is not None and parent_bt.ndim == 2
+                else 0
+            )
+            rows = int(query.shape[0]) if query.ndim == 3 else 0
+            if (
+                parent_bt is not None
+                and 1 <= num_reqs <= 8
+                and rows == num_reqs * 16
+                and (
+                    num_reqs == 1
+                    or (
+                        (starts := getattr(attn_metadata, "query_start_loc_cpu", None))
+                        is not None
+                        and starts.device.type == "cpu"
+                        and starts.numel() >= num_reqs + 1
+                        and int(starts[0]) == 0
+                        and int(starts[num_reqs]) == rows
+                        and bool(
+                            (starts[1 : num_reqs + 1] - starts[:num_reqs] == 16).all()
+                        )
+                    )
+                )
+            ):
+                group_table = parent_bt.repeat_interleave(2, dim=0).contiguous()
+                if grouped_e4m3_fp32_groups_allowed(
+                    self.grouped_admission,
+                    query,
+                    key_cache,
+                    value_cache,
+                    group_table,
+                    seq_lens,
+                    causal=bool(getattr(attn_metadata, "causal", True)),
+                    out=out,
+                ):
+                    grouped_op(
+                        query,
+                        key_cache,
+                        value_cache,
+                        group_table,
+                        seq_lens,
+                        out=out,
+                        softmax_scale=self.config.scale,
+                        k_scale=float(layer._k_scale_float),
+                        v_scale=float(layer._v_scale_float),
+                    )
+                    logger.info_once(
+                        "FLASH_ATTN_V100 E4M3/INT8 grouped FP32 q16 split route "
+                        "selected (rows=%d, groups=%d, page=%d).",
+                        rows,
+                        num_reqs * 2,
+                        key_cache.shape[1],
+                        scope="process",
+                    )
+                    _routing.log_fp8_kv_cache_route(
+                        "decode", self.config.kv_cache_dtype, "grouped_fp32"
+                    )
+                    _routing.record_route(
+                        _routing.ROUTE_SPECS["prefill_smallq_e4m3_grouped_fp32"].name
+                    )
+                    return
         if (
             grouped_op is not None
             and not _routing.is_cuda_graph_capturing(query)

@@ -546,7 +546,7 @@ class DSpineDecoderLayer(DFlashQwen3DecoderLayer):
         attn = self.self_attn
         attn._sm70_dflash2_qk_rope = bool(
             config.hidden_size == 5120
-            and draft_tokens == 7
+            and draft_tokens in (7, 15)
             and tp in (2, 4)
             and is_sm70
             and (attn.q_size, attn.kv_size) in {(1024, 256), (2048, 512)}
@@ -570,7 +570,7 @@ class DSpineDecoderLayer(DFlashQwen3DecoderLayer):
             ):
                 if isinstance(projection.quant_method, UnquantizedLinearMethod):
                     projection._sm70_dflash2_fp16_m8 = True
-                    projection._sm70_dflash2_fp8_m8 = draft_tokens == 7
+                    projection._sm70_dflash2_fp8_m8 = draft_tokens in (7, 15)
 
 
 @ignore_torch_compile

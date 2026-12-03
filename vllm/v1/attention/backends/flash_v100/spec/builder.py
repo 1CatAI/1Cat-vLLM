@@ -96,7 +96,7 @@ def initialize_builder(self: Any, spec_config) -> None:
         use_dflash
         and not self._is_speculative_draft_model
         and getattr(spec_config, "num_speculative_tokens", None) in (7, 15)
-        and get_dflash_model_draft_tokens(spec_config) == 7
+        and get_dflash_model_draft_tokens(spec_config) in (7, 15)
         and selector_engine
     )
     # Native MTP targets verify the same short causal windows as DFlash2.
