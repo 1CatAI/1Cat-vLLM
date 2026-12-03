@@ -49,6 +49,9 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.model_executor.models.dflash_sm70 import (
     DFLASH_SM70_WIDE_OUTPUT_SCALE,
     DFlashSM70MLP,
@@ -207,9 +210,11 @@ class AdjacentCausalInjection(nn.Module):
         return features.to(gemm_dtype)
 
     def token_features(self, codebook: torch.Tensor, token_ids: torch.Tensor):
-        return (codebook[token_ids.long()].float() * self.feature_scale).to(
-            codebook.dtype
-        )
+        ids = token_ids.long()
+        valid = (ids >= 0) & (ids < codebook.shape[0])
+        safe_ids = torch.where(valid, ids, torch.zeros_like(ids))
+        features = codebook[safe_ids].float() * self.feature_scale
+        return torch.where(valid.unsqueeze(-1), features, 0.0).to(codebook.dtype)
 
     def _fp32_weights(self, final_layer_idx: int) -> dict[str, torch.Tensor]:
         # Exact-sender refinement runs its predecessor path in FP32. Cache the
@@ -264,6 +269,16 @@ class _TransitionScorer:
     def __init__(self, causal_lm: DSpineQwen3ForCausalLM, top_k: int) -> None:
         self._lm = causal_lm
         self.top_k = top_k
+        self._qpn8_inv_perm: torch.Tensor | None = None
+
+    def _get_qpn8_inv_perm(self, device: torch.device) -> torch.Tensor:
+        if self._qpn8_inv_perm is None or self._qpn8_inv_perm.device != device:
+            self._qpn8_inv_perm = torch.tensor(
+                (0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15),
+                device=device,
+                dtype=torch.long,
+            )
+        return self._qpn8_inv_perm
 
     def __call__(self, candidate_ids, unary_logits, hidden_states, anchor_token_ids):
         lm = self._lm
@@ -282,9 +297,15 @@ class _TransitionScorer:
             dim=1,
         ).long()
         receiver_features = injection.project(final_idx, unit_final)
-        exact_features = (
-            model.transfer_codebook[predecessor_ids].float() * injection.feature_scale
+        cb_size = model.transfer_codebook.shape[0]
+        pred_valid = (predecessor_ids >= 0) & (predecessor_ids < cb_size)
+        safe_pred = torch.where(
+            pred_valid, predecessor_ids, torch.zeros_like(predecessor_ids)
         )
+        exact_features = (
+            model.transfer_codebook[safe_pred].float() * injection.feature_scale
+        )
+        exact_features = torch.where(pred_valid.unsqueeze(-1), exact_features, 0.0)
         refined = injection.refine(
             final_idx,
             unit_final.float()[:, :, None, :],
@@ -301,20 +322,178 @@ class _TransitionScorer:
 
         lm_head = lm.lm_head
         ids = candidate_ids.long()
-        weight = lm_head.weight
-        if lm_head.tp_size > 1:
-            shard = lm_head.shard_indices
-            start = shard.org_vocab_start_index
-            end = shard.org_vocab_end_index
-            owned = (ids >= start) & (ids < end)
-            local = torch.where(owned, ids - start, torch.zeros_like(ids))
-            successor = weight[local].float()
-            scores = torch.einsum("bnkh,bnjh->bnkj", normalized, successor)
+        weight = getattr(lm_head, "weight", None)
+        quant_method = getattr(lm_head, "quant_method", None)
+        unquantized_row_gather = (
+            (
+                quant_method is None
+                or isinstance(
+                    quant_method,
+                    (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+                )
+            )
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and weight.shape[1] == hidden
+        )
+        weight_scale = getattr(lm_head, "weight_scale", None)
+        weight_scale_inv = getattr(lm_head, "weight_scale_inv", None)
+        fp8_row_gather = (
+            isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and isinstance(weight_scale, torch.Tensor)
+            and (weight.shape[0] == hidden or weight.shape[1] == hidden)
+        )
+        sm70_fp8_qpn8_gather = (
+            bool(getattr(lm_head, "sm70_fp8_qpn8", False))
+            and not bool(getattr(lm_head, "sm70_int8_qpn8", False))
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and weight.dtype == torch.uint8
+            and weight.is_contiguous()
+            and weight.shape[0] == hidden
+            and weight.shape[0] % 16 == 0
+            and weight.shape[1] > 0
+            and weight.shape[1] % 32 == 0
+            and isinstance(weight_scale_inv, torch.Tensor)
+            and weight_scale_inv.dtype == torch.float16
+            and (
+                (
+                    bool(getattr(lm_head, "sm70_fp8_channel_scale", False))
+                    and weight_scale_inv.numel() == weight.shape[1]
+                )
+                or (
+                    not bool(getattr(lm_head, "sm70_fp8_channel_scale", False))
+                    and weight.shape[0] % 128 == 0
+                    and weight_scale_inv.shape
+                    == (weight.shape[0] // 128, weight.shape[1] // 32)
+                )
+            )
+        )
+        if sm70_fp8_qpn8_gather:
+            # SM70 QPN8 packs [V_local, H] FP8 E4M3FN bytes into contiguous
+            # [V_local // 32, H // 16, 32, 16] tiles with a fixed inner-16
+            # physical permutation and FP16 scales pre-multiplied by 256.
+            # Gathering only the candidate columns avoids a full-vocab GEMM.
+            bsz, steps, k_pred, _ = normalized.shape
+            k_succ = ids.shape[-1]
+            local_vocab = weight.shape[1]
+            if lm_head.tp_size > 1:
+                shard = lm_head.shard_indices
+                start = shard.org_vocab_start_index
+                end = min(shard.org_vocab_end_index, start + local_vocab)
+                owned = (ids >= start) & (ids < end)
+                local_ids = torch.where(owned, ids - start, torch.zeros_like(ids))
+            else:
+                owned = (ids >= 0) & (ids < local_vocab)
+                local_ids = torch.where(owned, ids, torch.zeros_like(ids))
+
+            flat_ids = local_ids.reshape(-1)
+            tile = flat_ids >> 5
+            col_in_tile = flat_ids & 31
+            lane = (
+                (col_in_tile & 3)
+                | (((col_in_tile >> 3) & 3) << 2)
+                | (((col_in_tile >> 2) & 1) << 4)
+            )
+            codes_4d = weight.view(local_vocab // 32, hidden // 16, 32, 16)
+            raw_u16 = codes_4d[tile, :, lane, :].to(torch.int16)
+            # Match fp8x8_to_half2x4_fast: E4M3 byte -> FP16(value / 256).
+            w_phys = (
+                (((raw_u16 & 0x80) << 8) | ((raw_u16 & 0x7F) << 7))
+                .view(torch.float16)
+                .float()
+            )
+            if bool(getattr(lm_head, "sm70_fp8_channel_scale", False)):
+                sc = weight_scale_inv.reshape(-1)[flat_ids].float().view(-1, 1, 1)
+                w_phys = (w_phys * sc).reshape(bsz * steps, k_succ, hidden)
+            else:
+                sc = weight_scale_inv[:, tile].t().float().unsqueeze(-1)
+                w_phys = (w_phys.reshape(-1, hidden // 128, 128) * sc).reshape(
+                    bsz * steps, k_succ, hidden
+                )
+            inv_perm = self._get_qpn8_inv_perm(normalized.device)
+            norm_phys = (
+                normalized.reshape(bsz * steps, k_pred, hidden // 16, 16)
+                .index_select(-1, inv_perm)
+                .reshape(bsz * steps, k_pred, hidden)
+            )
+            scores = torch.bmm(norm_phys, w_phys.transpose(1, 2)).view(
+                bsz, steps, k_pred, k_succ
+            )
             scores = scores * owned.unsqueeze(-2)
-            scores = tensor_model_parallel_all_reduce(scores)
+            if lm_head.tp_size > 1:
+                scores = tensor_model_parallel_all_reduce(scores)
+        elif unquantized_row_gather or fp8_row_gather:
+            w_rows = weight if weight.shape[1] == hidden else weight.t()
+            scale_flat = (
+                weight_scale.reshape(-1)
+                if fp8_row_gather and weight_scale is not None
+                else None
+            )
+            per_channel_scale = (
+                scale_flat is not None and scale_flat.numel() == w_rows.shape[0]
+            )
+            if lm_head.tp_size > 1:
+                shard = lm_head.shard_indices
+                start = shard.org_vocab_start_index
+                end = min(shard.org_vocab_end_index, start + w_rows.shape[0])
+                owned = (ids >= start) & (ids < end)
+                local = torch.where(owned, ids - start, torch.zeros_like(ids))
+                successor = w_rows[local].float()
+                if scale_flat is not None:
+                    scale = (
+                        scale_flat[local].float().unsqueeze(-1)
+                        if per_channel_scale
+                        else scale_flat.float()
+                    )
+                    successor = successor * scale
+                scores = torch.einsum("bnkh,bnjh->bnkj", normalized, successor)
+                scores = scores * owned.unsqueeze(-2)
+                scores = tensor_model_parallel_all_reduce(scores)
+            else:
+                local_vocab = w_rows.shape[0]
+                owned = (ids >= 0) & (ids < local_vocab)
+                safe_ids = torch.where(owned, ids, torch.zeros_like(ids))
+                successor = w_rows[safe_ids].float()
+                if scale_flat is not None:
+                    scale = (
+                        scale_flat[safe_ids].float().unsqueeze(-1)
+                        if per_channel_scale
+                        else scale_flat.float()
+                    )
+                    successor = successor * scale
+                scores = torch.einsum("bnkh,bnjh->bnkj", normalized, successor)
+                scores = scores * owned.unsqueeze(-2)
         else:
-            successor = weight[ids].float()
-            scores = torch.einsum("bnkh,bnjh->bnkj", normalized, successor)
+            # Quantized target LM heads (e.g. CompressedTensors / NVFP4 / FP8)
+            # do not expose raw [V_local, H] rows for direct indexing; project
+            # through quant_method.apply and gather candidate logits cleanly.
+            bsz, steps, k_pred, _ = normalized.shape
+            k_succ = ids.shape[-1]
+            flat_norm = normalized.to(hidden_states.dtype).reshape(
+                bsz * steps * k_pred, hidden
+            )
+            flat_logits = lm_head.quant_method.apply(lm_head, flat_norm, bias=None)
+            logits = flat_logits.view(bsz, steps, k_pred, -1)
+            if lm_head.tp_size > 1:
+                shard = lm_head.shard_indices
+                start = shard.org_vocab_start_index
+                end = min(shard.org_vocab_end_index, start + logits.shape[-1])
+                owned = (ids >= start) & (ids < end)
+                local = torch.where(owned, ids - start, torch.zeros_like(ids))
+                gather_idx = local.unsqueeze(-2).expand(bsz, steps, k_pred, k_succ)
+                scores = torch.gather(logits, dim=-1, index=gather_idx).float()
+                scores = scores * owned.unsqueeze(-2)
+                scores = tensor_model_parallel_all_reduce(scores)
+            else:
+                local_vocab = logits.shape[-1]
+                owned = (ids >= 0) & (ids < local_vocab)
+                safe_ids = torch.where(owned, ids, torch.zeros_like(ids))
+                gather_idx = safe_ids.unsqueeze(-2).expand(bsz, steps, k_pred, k_succ)
+                scores = torch.gather(logits, dim=-1, index=gather_idx).float()
+                scores = scores * owned.unsqueeze(-2)
         return scores
 
 

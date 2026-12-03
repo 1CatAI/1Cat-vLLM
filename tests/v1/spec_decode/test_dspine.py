@@ -69,14 +69,16 @@ TENCENT_CONFIG = {
 
 
 def _config(**overrides):
-    raw = copy.deepcopy(TENCENT_CONFIG)
+    raw: dict[str, object] = copy.deepcopy(TENCENT_CONFIG)
+    dflash_cfg = raw["dflash_config"]
+    assert isinstance(dflash_cfg, dict)
     for key, value in overrides.items():
         if key.startswith("dflash_config."):
-            raw["dflash_config"][key.split(".", 1)[1]] = value
+            dflash_cfg[key.split(".", 1)[1]] = value
         else:
             raw[key] = value
     config = Qwen3Config(**{k: v for k, v in raw.items() if k != "dflash_config"})
-    config.dflash_config = raw["dflash_config"]
+    config.dflash_config = dflash_cfg
     return config
 
 
@@ -346,3 +348,221 @@ def test_transition_scores_match_reference_from_unit_rms_state(
         for bounds in ((0, half), (half, vocab))
     ]
     torch.testing.assert_close(shards[0] + shards[1], actual)
+
+
+def _pack_qpn8_cpu(qweight_u8: torch.Tensor) -> torch.Tensor:
+    """Reference CPU mirror of fp8_qpn8_prepack_sm70_kernel."""
+    n, k = qweight_u8.shape
+    assert n % 32 == 0 and k % 16 == 0
+    phys_perm = torch.tensor(
+        [0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15], dtype=torch.long
+    )
+    lane_from_col = torch.tensor(
+        [(c & 3) | (((c >> 3) & 3) << 2) | (((c >> 2) & 1) << 4) for c in range(32)],
+        dtype=torch.long,
+    )
+    codes_4d = torch.empty((n // 32, k // 16, 32, 16), dtype=torch.uint8)
+    src = qweight_u8.view(n // 32, 32, k // 16, 16)
+    for col in range(32):
+        lane = int(lane_from_col[col])
+        for lk in range(16):
+            pk = int(phys_perm[lk])
+            codes_4d[:, :, lane, pk] = src[:, col, :, lk]
+    return codes_4d.reshape(k, n).contiguous()
+
+
+def test_transition_scores_sm70_qpn8_channel_and_block_scales(
+    fp32_injection, monkeypatch
+):
+    torch.manual_seed(2)
+    # Hidden size 128 supports both channel_scale and 128x128 block_scale.
+    monkeypatch.setattr(dspine, "ReplicatedLinear", _Linear)
+    monkeypatch.setattr(dspine, "_bf16_round", lambda x: x)
+    inj = dspine.AdjacentCausalInjection(
+        hidden_size=128,
+        transfer_dim=16,
+        message_dim=8,
+        num_layers=3,
+        block_size=8,
+        params_dtype=torch.float32,
+        eps=1e-6,
+        prefix="injection",
+    )
+    for p in inj.parameters():
+        p.data.normal_(0, 0.2)
+
+    vocab, k, reqs, steps = 64, 4, 2, 7
+    codebook = torch.randn(vocab, 16) * 0.05
+    norm_w = torch.rand(128) + 0.5
+    cand = torch.randint(0, vocab, (reqs, steps, k))
+    anchors = torch.randint(0, vocab, (reqs,))
+    final_pre = torch.randn(reqs, steps, 128) * 50
+    unit = final_pre / dspine._rms(final_pre)
+    hidden = torch.cat((torch.zeros_like(unit), unit), dim=-1)
+
+    qweight = (torch.randn(vocab, 128) * 0.2).to(torch.float8_e4m3fn)
+    codes = _pack_qpn8_cpu(qweight.view(torch.uint8))
+
+    # 1) Per-channel FP8 QPN8 scales (pre-multiplied by 256, stored as FP16).
+    ch_scales_f32 = torch.rand(vocab, 1) * 0.1 + 0.02
+    ch_scales_qpn8 = (ch_scales_f32.reshape(1, vocab) * 256.0).to(torch.float16)
+    head_ref_ch = qweight.float() * (ch_scales_qpn8.reshape(vocab, 1).float() / 256.0)
+    expected_ch = _Reference(inj).scores(
+        norm_w, 1e-6, head_ref_ch, codebook, cand, final_pre, anchors
+    )
+
+    lm_ch = types.SimpleNamespace(
+        lm_head=types.SimpleNamespace(
+            weight=codes,
+            weight_scale_inv=ch_scales_qpn8,
+            sm70_fp8_qpn8=True,
+            sm70_fp8_channel_scale=True,
+            tp_size=1,
+        ),
+        model=types.SimpleNamespace(
+            config=types.SimpleNamespace(hidden_size=128),
+            injection=inj,
+            transfer_codebook=codebook,
+            norm=types.SimpleNamespace(weight=norm_w, variance_epsilon=1e-6),
+        ),
+    )
+    actual_ch = dspine._TransitionScorer(lm_ch, top_k=k)(cand, None, hidden, anchors)
+    torch.testing.assert_close(actual_ch, expected_ch, rtol=1e-4, atol=1e-3)
+
+    # TP2 sharded QPN8 channel-scale sums to unsharded result.
+    monkeypatch.setattr(dspine, "tensor_model_parallel_all_reduce", lambda t: t)
+    half = vocab // 2
+    tp_shards = []
+    for start, end in ((0, half), (half, vocab)):
+        shard_codes = _pack_qpn8_cpu(qweight[start:end].view(torch.uint8))
+        shard_scales = ch_scales_qpn8[:, start:end].contiguous()
+        lm_tp = types.SimpleNamespace(
+            lm_head=types.SimpleNamespace(
+                weight=shard_codes,
+                weight_scale_inv=shard_scales,
+                sm70_fp8_qpn8=True,
+                sm70_fp8_channel_scale=True,
+                tp_size=2,
+                shard_indices=types.SimpleNamespace(
+                    org_vocab_start_index=start, org_vocab_end_index=end
+                ),
+            ),
+            model=lm_ch.model,
+        )
+        tp_shards.append(
+            dspine._TransitionScorer(lm_tp, top_k=k)(cand, None, hidden, anchors)
+        )
+    torch.testing.assert_close(tp_shards[0] + tp_shards[1], actual_ch)
+
+    # 2) Block-scaled (128x128) FP8 QPN8 scales: [K//128, N//32] FP16.
+    blk_scales_qpn8 = ((torch.rand(1, vocab // 32) * 0.1 + 0.02) * 256.0).to(
+        torch.float16
+    )
+    head_ref_blk = qweight.float() * (
+        blk_scales_qpn8.reshape(vocab // 32).repeat_interleave(32).float().unsqueeze(-1)
+        / 256.0
+    )
+    expected_blk = _Reference(inj).scores(
+        norm_w, 1e-6, head_ref_blk, codebook, cand, final_pre, anchors
+    )
+    lm_blk = types.SimpleNamespace(
+        lm_head=types.SimpleNamespace(
+            weight=codes,
+            weight_scale_inv=blk_scales_qpn8,
+            sm70_fp8_qpn8=True,
+            sm70_fp8_channel_scale=False,
+            tp_size=1,
+        ),
+        model=lm_ch.model,
+    )
+    actual_blk = dspine._TransitionScorer(lm_blk, top_k=k)(cand, None, hidden, anchors)
+    torch.testing.assert_close(actual_blk, expected_blk, rtol=1e-4, atol=1e-3)
+
+
+def test_transition_scores_quantized_lm_head_fallback_and_oob_masking(
+    fp32_injection, monkeypatch
+):
+    torch.manual_seed(3)
+    vocab, k, reqs, steps = 50, 4, 2, 7
+    codebook = torch.randn(vocab, 16) * 0.05
+    head_w = torch.randn(vocab, 64)
+    norm_w = torch.rand(64) + 0.5
+    cand = torch.randint(0, vocab, (reqs, steps, k))
+    anchors = torch.randint(0, vocab, (reqs,))
+    final_pre = torch.randn(reqs, steps, 64) * 50
+    unit = final_pre / dspine._rms(final_pre)
+    hidden = torch.cat((torch.zeros_like(unit), unit), dim=-1)
+
+    expected = _Reference(fp32_injection).scores(
+        norm_w, 1e-6, head_w, codebook, cand, final_pre, anchors
+    )
+
+    class _FakeQuantMethod:
+        def apply(self, layer, x, bias=None):
+            return F.linear(x.float(), layer._dense_weight)
+
+    lm_q = types.SimpleNamespace(
+        lm_head=types.SimpleNamespace(
+            weight=torch.zeros(64, vocab, dtype=torch.uint8),
+            _dense_weight=head_w,
+            quant_method=_FakeQuantMethod(),
+            tp_size=1,
+        ),
+        model=types.SimpleNamespace(
+            config=types.SimpleNamespace(hidden_size=64),
+            injection=fp32_injection,
+            transfer_codebook=codebook,
+            norm=types.SimpleNamespace(weight=norm_w, variance_epsilon=1e-6),
+        ),
+    )
+    actual_q = dspine._TransitionScorer(lm_q, top_k=k)(cand, None, hidden, anchors)
+    torch.testing.assert_close(actual_q, expected, rtol=1e-4, atol=1e-3)
+
+    # Out-of-range / negative pad token IDs (e.g. warmup dummy tokens) must
+    # mask safely instead of triggering out-of-bounds indexing.
+    bad_anchors = torch.tensor([-1, vocab + 10], dtype=torch.long)
+    bad_cand = cand.clone()
+    bad_cand[0, 0, 0] = -1
+    bad_cand[1, 1, 2] = vocab + 5
+    feats = fp32_injection.token_features(codebook, bad_anchors)
+    assert torch.all(feats == 0)
+    scores_oob = dspine._TransitionScorer(lm_q, top_k=k)(
+        bad_cand, None, hidden, bad_anchors
+    )
+    assert torch.isfinite(scores_oob).all()
+    assert torch.all(scores_oob[0, 0, :, 0] == 0)
+    assert torch.all(scores_oob[1, 1, :, 2] == 0)
+
+
+def test_sm70_dflash2_qualification_admits_block16():
+    from vllm.model_executor.models.config import (
+        sm70_dflash2_nvfp4_qualified,
+        sm70_dflash2_verifier_qualified,
+    )
+
+    model = types.SimpleNamespace(
+        architectures=["Qwen3_5ForCausalLM"],
+        dtype=torch.float16,
+        hf_text_config=types.SimpleNamespace(
+            hidden_size=5120,
+            num_attention_heads=24,
+            num_key_value_heads=4,
+            head_dim=256,
+        ),
+    )
+    parallel = types.SimpleNamespace(
+        pipeline_parallel_size=1, enable_dbo=False, ubatch_size=1
+    )
+    for steps, expected in ((7, True), (15, True), (5, False)):
+        spec = types.SimpleNamespace(
+            method="dflash",
+            num_speculative_tokens=steps,
+            draft_model_config=types.SimpleNamespace(
+                hf_config=types.SimpleNamespace(dflash_config={"selector_top_k": 16})
+            ),
+        )
+        cfg = types.SimpleNamespace(
+            model_config=model, speculative_config=spec, parallel_config=parallel
+        )
+        assert sm70_dflash2_nvfp4_qualified(cfg) is expected
+        assert sm70_dflash2_verifier_qualified(model, spec, parallel) is expected

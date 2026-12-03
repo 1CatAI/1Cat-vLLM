@@ -167,7 +167,7 @@ def sm70_dflash2_nvfp4_qualified(vllm_config: "VllmConfig") -> bool:
         and str(getattr(model, "dtype", "")) in ("torch.float16", "float16")
     )
     workload = (
-        (method == "dflash" and steps == 7 and selector == 16)
+        (method == "dflash" and steps in (7, 15) and selector == 16)
         or (method == "mtp" and 1 <= steps <= 7)
         or non_spec_model
     )
@@ -967,7 +967,8 @@ def sm70_dflash2_verifier_qualified(
         and getattr(hf_text_config, "num_key_value_heads", None) == 4
         and getattr(hf_text_config, "head_dim", None) == 256
         and getattr(speculative_config, "method", None) == "dflash"
-        and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0) == 7
+        and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+        in (7, 15)
         and selector_top_k == 16
         and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
         and not getattr(parallel_config, "enable_dbo", False)
