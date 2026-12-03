@@ -1459,10 +1459,15 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
 
         impl = getattr(layer, "impl", None)
         if impl is not None:
-            if hasattr(impl, "_k_scale_cache"):
-                impl._k_scale_cache = None
-            if hasattr(impl, "_v_scale_cache"):
-                impl._v_scale_cache = None
+            for attr in (
+                "_key_cache_view",
+                "_value_cache_view",
+                "_k_scale_cache",
+                "_v_scale_cache",
+                "_pth_cache_key",
+            ):
+                if hasattr(impl, attr):
+                    setattr(impl, attr, None)
 
 
 def is_residual_scattered_for_sp(

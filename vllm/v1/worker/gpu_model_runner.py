@@ -12769,13 +12769,18 @@ class GPUModelRunner(
                 layer.kv_cache = (
                     torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
                 )
-            # Clean up quantized KV cache scale views
+            # Clean up quantized KV cache payload/scale views
             # (int8_per_token_head, fp8_per_token_head)
             if hasattr(layer, "impl"):
-                if hasattr(layer.impl, "_k_scale_cache"):
-                    layer.impl._k_scale_cache = None
-                if hasattr(layer.impl, "_v_scale_cache"):
-                    layer.impl._v_scale_cache = None
+                for attr in (
+                    "_key_cache_view",
+                    "_value_cache_view",
+                    "_k_scale_cache",
+                    "_v_scale_cache",
+                    "_pth_cache_key",
+                ):
+                    if hasattr(layer.impl, attr):
+                        setattr(layer.impl, attr, None)
 
         gc.collect()
         torch.accelerator.empty_cache()
