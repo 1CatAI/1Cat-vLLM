@@ -266,8 +266,15 @@ def _run_fp8_prefill_bridge(
         )
         return exact_result, True
     if kv_pad:
-        # The paged kernel reads the real sequence lengths.
+        # The paged kernel reads the real sequence lengths, so drop the
+        # dense-only query padding and refresh cu_q to match exact_query.
         exact_query, exact_out, tail_prefix = query, out, 0
+        cu_q, _ = _dense_prefill.uniform_cu_seqlens(
+            exact_query,
+            batch_size=1,
+            query_len=q_len,
+            kv_len=seq_len,
+        )
     exact_result = _dense_prefill.try_sm70_fa2_d256_prefill(
         exact_query,
         key_out,

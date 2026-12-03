@@ -4,7 +4,7 @@
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import LayerNameType, direct_register_custom_op
 
 
@@ -26,13 +26,18 @@ def _e4m3_satfinite(value):
 
 
 @triton.jit
+def _sanitize_fp16_finite(values):
+    # Match bridge.cu and triton_reshape_and_cache_flash.py: replace NaN with
+    # 0 and clamp ±Inf to FP16 finite range so a single non-finite element
+    # cannot poison the per-token-head scale for the entire 256-dim head.
+    return tl.where(values == values, tl.clamp(values, -65504.0, 65504.0), 0.0)
+
+
+@triton.jit
 def _int8_sat_rne(scaled):
-    rounded = tl.where(
-        scaled >= 0.0,
-        tl.floor(scaled + 0.5),
-        -tl.floor(-scaled + 0.5),
-    )
-    return tl.maximum(-127.0, tl.minimum(127.0, rounded)).to(tl.int8)
+    # Match bridge.cu (cvt.rni.s32.f32) and triton_reshape_and_cache_flash.py
+    # with round-to-nearest-even symmetric quantization in [-127, 127].
+    return tl.clamp(tldevice.rint(scaled), -127.0, 127.0).to(tl.int8)
 
 
 # Prefill chunks can have any length. Keep length-dependent values out of the
@@ -128,7 +133,7 @@ def _qk_norm_rope(
                 sc_base = blk * SCALE_BLOCK + tok_off * SCALE_TOKEN
                 if head >= Q_HEADS:
                     kh = head - Q_HEADS
-                    pf = processed.to(tl.float32)
+                    pf = _sanitize_fp16_finite(processed.to(tl.float32))
                     amax = tl.max(tl.abs(pf), 0)
                     k_sc = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
                     inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
@@ -139,7 +144,9 @@ def _qk_norm_rope(
                     tl.store(KScale + sc_base + kh * SCALE_HEAD, k_sc)
                 elif head < KV_HEADS:
                     v_off = Q_HEADS * 512 + (KV_HEADS + head) * 256
-                    value = tl.load(QKV + token * ROW + v_off + col).to(tl.float32)
+                    value = _sanitize_fp16_finite(
+                        tl.load(QKV + token * ROW + v_off + col).to(tl.float32)
+                    )
                     amax = tl.max(tl.abs(value), 0)
                     v_sc = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
                     inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)

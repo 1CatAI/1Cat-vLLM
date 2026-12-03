@@ -19,8 +19,11 @@ class _AttentionLayer(nn.Module):
         super().__init__()
         self.kv_cache = kv_cache
         self.impl = SimpleNamespace(
+            _key_cache_view=torch.ones(1),
+            _value_cache_view=torch.ones(1),
             _k_scale_cache=torch.ones(1),
             _v_scale_cache=torch.ones(1),
+            _pth_cache_key=(1, 0, (1,), (1,)),
         )
 
 
@@ -33,8 +36,11 @@ def test_clear_layer_kv_caches_detaches_tensor_and_scale_views():
     assert isinstance(tensor_layer.kv_cache, torch.Tensor)
     assert tensor_layer.kv_cache.numel() == 0
     assert list_layer.kv_cache == []
+    assert tensor_layer.impl._key_cache_view is None
+    assert tensor_layer.impl._value_cache_view is None
     assert tensor_layer.impl._k_scale_cache is None
     assert tensor_layer.impl._v_scale_cache is None
+    assert tensor_layer.impl._pth_cache_key is None
 
 
 def test_compile_wrapper_cleanup_is_idempotent():

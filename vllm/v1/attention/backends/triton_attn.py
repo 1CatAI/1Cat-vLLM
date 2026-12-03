@@ -558,7 +558,15 @@ class TritonAttentionImpl(AttentionImpl):
     _pth_cache_key: tuple[int, int, tuple[int, ...], tuple[int, ...]] | None = None
 
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
-        """Bind 16-byte-aligned block-planar payload and FP32 scale views."""
+        """Bind 16-byte-aligned block-planar payload and FP32 scale views.
+
+        This helper only refreshes metadata views and must never fill or
+        overwrite the scale buffer: fused KV writers populate per-token-head
+        scales directly in ``kv_cache`` before a fallback to
+        ``TritonAttentionImpl`` ever runs, so filling scales here would
+        silently corrupt cached prefix blocks and the current turn's KV
+        entries.
+        """
         cache_key = (
             int(kv_cache.untyped_storage().data_ptr()),
             int(kv_cache.storage_offset()),
@@ -570,9 +578,6 @@ class TritonAttentionImpl(AttentionImpl):
         from vllm.v1.attention.kv_codecs import split_per_token_head_kv_cache
 
         kc, vc, ks, vs = split_per_token_head_kv_cache(kv_cache, self.head_size)
-        if self._pth_cache_key != cache_key:
-            ks.fill_(1.0)
-            vs.fill_(1.0)
         self._key_cache_view = kc
         self._value_cache_view = vc
         self._k_scale_cache = ks
