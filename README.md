@@ -1186,7 +1186,7 @@ The wheel SHA256 is `0558021651c41ab111609d121cef029c09224de4b6e6f8fd362754dfdd8
 
 ## Docker and 1Cat Studio
 
-Docker requires a CUDA-compatible host driver and the NVIDIA Container Toolkit. The build contacts Ubuntu, PyPI, PyTorch and NVIDIA package sources. Mount model directories under `/models` using the names in the launch commands below. The Docker preset expects two directories for its selected model, including `Qwen3.8-27B-DFlash2` for `MODEL=27b` or `Qwen3.8-Flash-Next-mtp` for `MODEL=flashnext`. The bundle's `README-docker.en.md` documents mirrors and environment options.
+Docker requires a CUDA-compatible host driver and the NVIDIA Container Toolkit. The build contacts Ubuntu, PyPI, PyTorch and NVIDIA package sources. Mount model directories under `/models` using the names in the launch commands below. `MODEL=27b` expects `Qwen3.8-27B-NVFP4` and `Qwen3.8-27B-DFlash2`; `MODEL=flashnext` uses the MTP layers bundled in `Qwen3.8-Flash-Next-NVFP4` automatically (an external `Qwen3.8-Flash-Next-mtp` directory is optional). The entrypoint also forwards trailing CLI arguments (`"$@"`) in addition to `EXTRA_ARGS`. The bundle's `README-docker.en.md` documents mirrors and environment options.
 
 ```bash
 archive=1cat-vllm-1.5.3-docker.tar.gz

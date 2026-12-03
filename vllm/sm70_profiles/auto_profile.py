@@ -545,7 +545,20 @@ def resolve_sm70_auto_profile(
             _apply_kc("sm70_draft_hot_vocab", 65536, 0)
 
         if tp == 4 and hw.interconnect == "nvlink":
-            _apply_kc("hc_weight_storage", "sharded", None)
+            if hw.tp4_nvlink_hc_qualified is False:
+                _apply_kc("hc_weight_storage", "replicated", None)
+                if "kernel_config.hc_weight_storage" in report.applied_defaults:
+                    report.degradations.append(
+                        "nvlink_non_ring_tp4: selected replicated HC storage "
+                        "(requires >=2 direct NVLink peers per rank)"
+                    )
+            else:
+                _apply_kc("hc_weight_storage", "sharded", None)
+                if (
+                    kc is not None
+                    and "kernel_config.hc_weight_storage" in report.applied_defaults
+                ):
+                    kc.hc_weight_storage_auto = True
         elif hw.interconnect in ("pcie_p2p", "pcie_no_p2p"):
             _apply_kc("hc_weight_storage", "replicated", None)
 

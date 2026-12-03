@@ -95,7 +95,11 @@ def _legacy_decision_log(draft, name, share, log):
 
 
 def share_embeddings(draft, target_language_model, contract, *, pp_size=1, log=logger):
-    if pp_size != 1 and not contract.embedding_on_pipeline_stage:
+    allow_pp_stage_embed = bool(
+        contract.embedding_on_pipeline_stage
+        or getattr(draft, "share_target_io_weights", False)
+    )
+    if pp_size != 1 and not allow_pp_stage_embed:
         if contract.legacy:
             log.info(
                 "The draft model's vocab embedding will be loaded separately"
@@ -117,16 +121,13 @@ def share_embeddings(draft, target_language_model, contract, *, pp_size=1, log=l
     else:
         target_inner = (
             getattr(target_language_model, "model", target_language_model)
-            if contract.embedding_on_pipeline_stage
+            if allow_pp_stage_embed
             else target_language_model.model
         )
         target_embed = getattr(target_inner, "embed_tokens", None) or getattr(
             target_inner, "embedding", None
         )
-        if target_embed is None or (
-            contract.embedding_on_pipeline_stage
-            and isinstance(target_embed, PPMissingLayer)
-        ):
+        if target_embed is None or isinstance(target_embed, PPMissingLayer):
             return False
     draft_embed = (
         draft.model.embed_tokens

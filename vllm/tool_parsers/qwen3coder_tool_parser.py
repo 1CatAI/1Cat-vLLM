@@ -76,10 +76,7 @@ def _skip_ws(text: str, pos: int) -> int:
 
 
 def _is_inside_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
-    for start, end in ranges:
-        if start <= pos < end:
-            return True
-    return False
+    return any(start <= pos < end for start, end in ranges)
 
 
 def _is_nested_tool_call_opener(
@@ -237,6 +234,7 @@ def _find_xml_block_end(
     tool_call_end_token: str,
     tool_call_prefix: str,
     is_complete: bool,
+    function_end_token: str = "</function>",
 ) -> tuple[int | None, int | None]:
     """Find the closing ``</tool_call>`` balancing nested tool-call examples."""
     tc_depth = 1
@@ -272,9 +270,16 @@ def _find_xml_block_end(
                 scan = next_close + end_len
                 continue
             last_close_idx = next_close
-            tc_depth -= 1
-            if tc_depth == 0:
+            if tc_depth == 1:
+                if (
+                    not text[body_start:next_close]
+                    .rstrip()
+                    .endswith(function_end_token)
+                ):
+                    scan = next_close + end_len
+                    continue
                 return (next_close, next_close + end_len)
+            tc_depth -= 1
             scan = next_close + end_len
         else:
             break
@@ -340,6 +345,7 @@ def _find_nested_tool_ranges(
                         tool_call_end_token=tool_call_end_token,
                         tool_call_prefix=tool_call_prefix,
                         is_complete=is_complete,
+                        function_end_token=function_end_token,
                     )
                 if blk_end is None:
                     ranges.append((next_tc, n))
@@ -618,8 +624,9 @@ class Qwen3CoderToolParser(ToolParser):
                     )
                 break
 
-            # Allow optional markdown code fence right after <tool_call> (e.g. ```json\n{...}\n```)
-            # OR Flash-Next hybrid prefix `<function={"name": ..., "arguments": ...}`.
+            # Allow optional markdown code fence right after <tool_call>
+            # (e.g. ```json\n{...}\n```) OR Flash-Next hybrid prefix
+            # `<function={"name": ..., "arguments": ...}`.
             json_probe = ws_end
             if text.startswith("```", json_probe):
                 fence_nl = text.find("\n", json_probe + 3)
@@ -677,6 +684,7 @@ class Qwen3CoderToolParser(ToolParser):
                     tool_call_end_token=self.tool_call_end_token,
                     tool_call_prefix=self.tool_call_prefix,
                     is_complete=is_complete,
+                    function_end_token=self.function_end_token,
                 )
                 blocks.append(
                     _ToolBlock("xml", tc_idx, blk_end, ws_end, body_end, True)
@@ -727,6 +735,7 @@ class Qwen3CoderToolParser(ToolParser):
                     tool_call_end_token=self.tool_call_end_token,
                     tool_call_prefix=self.tool_call_prefix,
                     is_complete=is_complete,
+                    function_end_token=self.function_end_token,
                 )
                 if blk_end is None:
                     fn_ranges = _find_nested_tool_ranges(
@@ -758,7 +767,7 @@ class Qwen3CoderToolParser(ToolParser):
         *,
         is_complete: bool = True,
     ) -> int:
-        """Find the first ``</function>`` outside literal nested tool spans."""
+        """Find the closing ``</function>`` outside literal nested tool spans."""
         scan = start_offset
         end_len = len(self.function_end_token)
         while True:
@@ -774,7 +783,20 @@ class Qwen3CoderToolParser(ToolParser):
             if quoted:
                 scan = pos + end_len
                 continue
-            return pos
+            suffix = _skip_ws(text, pos + end_len)
+            if suffix >= len(text):
+                return pos if is_complete else -1
+            rem = text[suffix:]
+            if rem.startswith(self.tool_call_end_token) or rem.startswith(
+                self.tool_call_prefix
+            ):
+                return pos
+            if not is_complete and (
+                self.tool_call_end_token.startswith(rem)
+                or self.tool_call_prefix.startswith(rem)
+            ):
+                return -1
+            scan = pos + end_len
 
     def _convert_param_value(
         self, param_value: str, param_name: str, param_config: dict, func_name: str
@@ -840,10 +862,43 @@ class Qwen3CoderToolParser(ToolParser):
                 or any(tok.startswith(rem) for tok in container_prefixes)
                 or (rem.startswith(self.parameter_prefix) and ">" not in rem)
             )
+            if not could_be_structural and rem.startswith(self.function_end_token):
+                after_fn = rem[len(self.function_end_token) :].lstrip()
+                if (
+                    not after_fn
+                    or after_fn.startswith(self.tool_call_end_token)
+                    or after_fn.startswith(self.tool_call_prefix)
+                    or self.tool_call_end_token.startswith(after_fn)
+                    or self.tool_call_prefix.startswith(after_fn)
+                ):
+                    could_be_structural = True
             if could_be_structural:
                 safe_end = close_idx
                 break
             search_from = close_idx + len(self.parameter_end_token)
+
+        # Also hold back bare `</function>` whose suffix could still complete
+        # into `</tool_call>` or a sibling `<function=` when `</parameter>` was
+        # omitted.
+        fn_search = max(0, min_offset)
+        while True:
+            fn_idx = raw_body.find(self.function_end_token, fn_search)
+            if fn_idx == -1 or fn_idx >= safe_end:
+                break
+            if _is_inside_ranges(fn_idx, nested_ranges):
+                fn_search = fn_idx + len(self.function_end_token)
+                continue
+            after_fn = raw_body[fn_idx + len(self.function_end_token) :].lstrip()
+            if (
+                not after_fn
+                or after_fn.startswith(self.tool_call_end_token)
+                or after_fn.startswith(self.tool_call_prefix)
+                or self.tool_call_end_token.startswith(after_fn)
+                or self.tool_call_prefix.startswith(after_fn)
+            ):
+                safe_end = fn_idx
+                break
+            fn_search = fn_idx + len(self.function_end_token)
 
         lt_idx = raw_body.rfind("<", 0, safe_end)
         if lt_idx != -1:
@@ -908,12 +963,7 @@ class Qwen3CoderToolParser(ToolParser):
             is_structural = at_line_boundary or after_close or after_function_header
             if not is_structural:
                 continue
-            if (
-                param_config
-                and name not in param_config
-                and not after_close
-                and not after_function_header
-            ):
+            if param_config and name not in param_config and not after_function_header:
                 continue
             positions.append(position)
         return positions
@@ -955,6 +1005,14 @@ class Qwen3CoderToolParser(ToolParser):
                 return position
             search_idx = position + len(self.parameter_end_token)
 
+    def _effective_tools(self) -> list[Any]:
+        if self.tools:
+            return self.tools
+        req = getattr(self, "streaming_request", None)
+        if req is not None and getattr(req, "tools", None):
+            return req.tools
+        return []
+
     def _parse_xml_function_call(self, function_call_str: str) -> ToolCall | None:
         # Extract function name
         end_index = function_call_str.find(">")
@@ -963,7 +1021,7 @@ class Qwen3CoderToolParser(ToolParser):
         function_name = function_call_str[:end_index]
         if not _is_valid_function_name(function_name):
             return None
-        param_config = find_tool_properties(self.tools, function_name)
+        param_config = find_tool_properties(self._effective_tools(), function_name)
         parameters = function_call_str[end_index + 1 :]
         nested_ranges = _find_nested_tool_ranges(
             parameters,
@@ -1046,7 +1104,7 @@ class Qwen3CoderToolParser(ToolParser):
                 break
             fn_name = block_body[name_start:name_end]
             if not _is_valid_function_name(fn_name):
-                # Malformed <function=bad\n</function> — skip past closing tag if present.
+                # Malformed <function=bad\n</function>: skip past closing tag.
                 fn_close = block_body.find(self.function_end_token, name_start)
                 if fn_close == -1:
                     break
@@ -1130,6 +1188,8 @@ class Qwen3CoderToolParser(ToolParser):
         self,
         tool_text: str,
         nested_ranges: list[tuple[int, int]],
+        *,
+        is_complete: bool = True,
     ) -> None:
         """Finalize one streamed XML function and its JSON argument state."""
         self.json_closed = True
@@ -1137,7 +1197,12 @@ class Qwen3CoderToolParser(ToolParser):
         func_start = tool_text.find(self.tool_call_prefix) + len(self.tool_call_prefix)
         func_header_end = tool_text.find(">", func_start)
         func_content_end = (
-            self._find_outer_function_end(tool_text, func_header_end + 1, nested_ranges)
+            self._find_outer_function_end(
+                tool_text,
+                func_header_end + 1,
+                nested_ranges,
+                is_complete=is_complete,
+            )
             if func_header_end != -1
             else -1
         )
@@ -1175,6 +1240,8 @@ class Qwen3CoderToolParser(ToolParser):
         model_output: str,
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
+        prev_request = self.streaming_request
+        self.streaming_request = request
         try:
             blocks = self._scan_tool_blocks(model_output, is_complete=True)
             if not blocks:
@@ -1224,6 +1291,8 @@ class Qwen3CoderToolParser(ToolParser):
             return ExtractedToolCallInformation(
                 tools_called=False, tool_calls=[], content=model_output
             )
+        finally:
+            self.streaming_request = prev_request
 
     @staticmethod
     def _append_delta_tool_call(
@@ -1557,7 +1626,7 @@ class Qwen3CoderToolParser(ToolParser):
                 )
 
             param_config = find_tool_properties(
-                self.tools, self.current_function_name or ""
+                self._effective_tools(), self.current_function_name or ""
             )
             param_starts = self._parameter_start_positions(
                 tool_text, param_config, nested_ranges=nested_ranges
@@ -1709,7 +1778,9 @@ class Qwen3CoderToolParser(ToolParser):
                     )
 
                 if not self.json_closed and not self.in_param and outer_fn_end != -1:
-                    self._finish_streaming_function(tool_text, nested_ranges)
+                    self._finish_streaming_function(
+                        tool_text, nested_ranges, is_complete=block_closed
+                    )
                     combined += "}"
 
                 return DeltaMessage(
@@ -1722,7 +1793,9 @@ class Qwen3CoderToolParser(ToolParser):
                 )
 
             if not self.json_closed and not self.in_param and outer_fn_end != -1:
-                self._finish_streaming_function(tool_text, nested_ranges)
+                self._finish_streaming_function(
+                    tool_text, nested_ranges, is_complete=block_closed
+                )
                 return DeltaMessage(
                     tool_calls=[
                         DeltaToolCall(

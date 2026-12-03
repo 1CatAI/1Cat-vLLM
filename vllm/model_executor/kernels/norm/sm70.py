@@ -227,7 +227,7 @@ def _sm70_dflash2_gemma_fused_add_rms_boundary(
         and weight.is_cuda
         and x.device == residual.device == weight.device
         and x.ndim == 2
-        and 1 <= x.shape[0] <= 64
+        and 1 <= x.shape[0] < 256
         and x.shape[1] == 5120
         and residual.shape == x.shape
         and weight.shape == (5120,)
@@ -334,7 +334,7 @@ def _sm70_gemma_fused_add_rms_norm_eager(
         and weight.is_cuda
         and x.device == residual.device == weight.device
         and x.ndim == 2
-        and 1 <= x.shape[0] <= 64
+        and 1 <= x.shape[0] < 256
         and x.shape[1] == 5120
         and residual.shape == x.shape
         and weight.shape == (5120,)

@@ -265,16 +265,23 @@ def _uses_split_gdn_input_projections(
         except TypeError:
             return
 
-    for attr_name in ("modules_to_not_convert", "ignored_layers", "ignore"):
+    for attr_name in (
+        "modules_to_not_convert",
+        "ignored_layers",
+        "ignore",
+        "exclude_modules",
+    ):
         add_ignored_modules(getattr(quant_config, attr_name, None))
     raw_config = getattr(quant_config, "config", None)
     if isinstance(raw_config, dict):
         add_ignored_modules(raw_config.get("ignore"))
+        add_ignored_modules(raw_config.get("exclude_modules"))
     if any(
         module_name == "linear_attn"
         or module_name.endswith(".linear_attn")
-        or ("linear_attn.in_proj_a" in module_name)
-        or ("linear_attn.in_proj_b" in module_name)
+        or module_name.endswith(".linear_attn.*")
+        or ("in_proj_a" in module_name)
+        or ("in_proj_b" in module_name)
         for module_name in ignored_modules
     ):
         return True

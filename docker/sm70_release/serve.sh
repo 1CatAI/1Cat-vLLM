@@ -55,7 +55,12 @@ case "$MODEL" in
     ;;
   flashnext)
     target=$MODEL_DIR/Qwen3.8-Flash-Next-NVFP4
-    draft=$MODEL_DIR/Qwen3.8-Flash-Next-mtp
+    # Separate MTP dir is optional: NVIDIA/RadixArk checkpoints bundle mtp.* (#1648).
+    spec_draft_arg=""
+    if [ -d "$MODEL_DIR/Qwen3.8-Flash-Next-mtp" ]; then
+      draft=$MODEL_DIR/Qwen3.8-Flash-Next-mtp
+      spec_draft_arg=", \"model\": \"$draft\""
+    fi
     args=(--host "$HOST" --port "$PORT" --tensor-parallel-size "$TENSOR_PARALLEL_SIZE" --dtype half
       --max-model-len "$MAX_MODEL_LEN" --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}" --max-num-seqs "$MAX_NUM_SEQS"
       --attention-backend FLASH_ATTN_V100 --enable-prefix-caching --partial-prefix-cache
@@ -69,7 +74,7 @@ case "$MODEL" in
       --limit-mm-per-prompt '{"video": 0, "audio": 0}' --mamba-ssm-cache-dtype float32
       --default-chat-template-kwargs "${CHAT_TEMPLATE_KWARGS:-$thinking_off}"
       --kernel-config '{"sm70_hcx": true, "sm70_qsa_prep": true, "sm70_hcx_local_schedule": true, "hc_weight_storage": "sharded", "qsa_host_kv": true, "qsa_host_kv_dtype": "int8_per_token_head", "qsa_host_kv_draft_dtype": "int8_per_token_head", "qsa_host_kv_hot_dtype": "int8_per_token_head", "qsa_host_kv_hot_tokens": 262144, "qsa_host_kv_draft_hot_tokens": 65536, "qsa_host_kv_prefill_stage_tokens": 262144, "qsa_host_kv_trim_warmup_cache": true, "qsa_host_kv_state_blocks": 176, "qsa_host_kv_history_blocks": 768}'
-      --speculative-config "{\"method\": \"mtp\", \"model\": \"$draft\", \"num_speculative_tokens\": 5, \"draft_sample_method\": \"greedy\"}")
+      --speculative-config "{\"method\": \"mtp\"${spec_draft_arg}, \"num_speculative_tokens\": 5, \"draft_sample_method\": \"greedy\"}")
     [ -n "${VLLM_API_KEY:-}" ] && args+=(--api-key "$VLLM_API_KEY")
     ;;
   inkling2)
@@ -96,4 +101,4 @@ for path in "$target" ${draft:+"$draft"}; do
 done
 
 # shellcheck disable=SC2086
-exec python -m vllm.entrypoints.cli.main serve "$target" "${args[@]}" ${EXTRA_ARGS:-}
+exec python -m vllm.entrypoints.cli.main serve "$target" "${args[@]}" ${EXTRA_ARGS:-} "$@"

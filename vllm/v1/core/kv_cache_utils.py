@@ -2252,7 +2252,29 @@ def _get_kv_cache_config_csa_linear(
         if vllm_config.cache_config.num_gpu_blocks_override is not None:
             raise ValueError("A bounded state pool derives its logical block capacity")
     else:
-        num_blocks = available_memory // layout.bytes_per_block
+        effective_available_memory = available_memory
+        if layout.host_main_kv_names:
+            host_qsa_device_reserve = _estimate_host_qsa_kv_device_bytes(
+                vllm_config,
+                kv_cache_groups,
+                layout.host_main_kv_names,
+                num_blocks_hint=max(1, available_memory // layout.bytes_per_block),
+            )
+            outside_gmu_credit = _outside_gmu_host_qsa_credit(vllm_config)
+            effective_host_qsa_reserve = max(
+                0, host_qsa_device_reserve - outside_gmu_credit
+            )
+            effective_available_memory = max(
+                0, available_memory - effective_host_qsa_reserve
+            )
+            logger.info_once(
+                "Host-KV shared pool reserving %s GiB for HostQSAKV "
+                "hot-cache/staging (raw=%s GiB, effective=%s GiB).",
+                format_gib(effective_host_qsa_reserve),
+                format_gib(host_qsa_device_reserve),
+                format_gib(effective_host_qsa_reserve),
+            )
+        num_blocks = effective_available_memory // layout.bytes_per_block
     if (
         layout.host_main_kv_names
         and not state_blocks

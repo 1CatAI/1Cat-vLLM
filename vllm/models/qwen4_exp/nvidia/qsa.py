@@ -1365,6 +1365,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
             if not self.host_kv_is_draft:
                 _TARGET_HOST_KV.append(self.host_kv)
+            if (
+                not self.host_kv_device_reference
+                and self.host_kv_prefill_stage_tokens > 0
+            ):
+                # Preallocate all shared prefill stage slots during startup so
+                # slot 1 cannot fail lazily mid-prefill after warmup fragmentation
+                # consumes headroom (#1679). Idempotent across layers (_STAGES is
+                # keyed by (device.index, budget, slot)).
+                for _slot in range(self.host_kv_prefill_stage_slots):
+                    self.host_kv._stage_views(self.host_kv_prefill_stage_tokens, _slot)
             logger.info_once(
                 "QSA encoded history initialized: storage=%s, dtype=%s, hot_tokens=%d; "
                 "direct device M1..20/H6/D256=%s, fallback_reason=%s; "

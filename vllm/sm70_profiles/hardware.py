@@ -9,6 +9,7 @@ degrade gracefully when CUDA, NVML, or Linux ``/proc`` files are unavailable.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import threading
@@ -144,6 +145,7 @@ class HardwareSnapshot:
     )
     has_nvlink: bool = False
     has_p2p: bool = False
+    tp4_nvlink_hc_qualified: bool | None = None
     host_memory: HostMemorySnapshot = field(default_factory=HostMemorySnapshot)
     native_ops: dict[str, bool] = field(default_factory=dict)
 
@@ -159,6 +161,7 @@ class HardwareSnapshot:
             "interconnect": self.interconnect,
             "has_nvlink": self.has_nvlink,
             "has_p2p": self.has_p2p,
+            "tp4_nvlink_hc_qualified": self.tp4_nvlink_hc_qualified,
             "host_memory": self.host_memory.to_dict(),
             "gpus": [gpu.to_dict() for gpu in self.gpus],
             "native_ops": dict(self.native_ops),
@@ -561,6 +564,57 @@ def query_nvml_driver_version() -> str:
     return ""
 
 
+def _probe_tp4_nvlink_hc_qualified(physical_indices: list[int]) -> bool | None:
+    """Return True iff the first 4 visible GPUs form a TP4 NVLink ring/mesh.
+
+    TP4 sharded HyperConnection transport requires >=2 direct bidirectional
+    NVLink peers per rank (4-ring or full mesh). Two isolated NVLink pairs have
+    active links on every GPU (degree 1) and must fall back to replicated HC
+    storage (#1647). Uses read-only NVML P2P status so no CUDA context is
+    created in the parent process.
+    """
+    if len(physical_indices) < 4:
+        return None
+    lib = _load_nvml()
+    if lib is None or lib.nvmlInit_v2() != 0:
+        return None
+    try:
+        fn = getattr(lib, "nvmlDeviceGetP2PStatus", None)
+        if fn is None:
+            return None
+        handles = []
+        for idx in physical_indices[:4]:
+            handle = ctypes.c_void_p()
+            if (
+                lib.nvmlDeviceGetHandleByIndex_v2(
+                    ctypes.c_uint(idx), ctypes.byref(handle)
+                )
+                != 0
+            ):
+                return None
+            handles.append(handle)
+        # NVML_P2P_CAPS_INDEX_NVLINK == 2, NVML_P2P_STATUS_OK == 0
+        direct = [[False] * 4 for _ in range(4)]
+        status = ctypes.c_uint(0)
+        for i in range(4):
+            for j in range(4):
+                if i == j:
+                    continue
+                rc = fn(handles[i], handles[j], ctypes.c_uint(2), ctypes.byref(status))
+                if rc != 0:
+                    return None
+                direct[i][j] = status.value == 0
+        return all(
+            sum(1 for j in range(4) if j != i and direct[i][j] and direct[j][i]) >= 2
+            for i in range(4)
+        )
+    except Exception:
+        return None
+    finally:
+        with contextlib.suppress(Exception):
+            lib.nvmlShutdown()
+
+
 def probe_hardware(
     *,
     include_native_ops: bool = True,
@@ -629,6 +683,10 @@ def probe_hardware(
             if all_nvlink:
                 snap.interconnect = "nvlink"
                 snap.has_p2p = True
+                if len(gpus) >= 4:
+                    snap.tp4_nvlink_hc_qualified = _probe_tp4_nvlink_hc_qualified(
+                        [g.index for g in gpus[:4]]
+                    )
             else:
                 has_p2p = False
                 if probe_torch_p2p:

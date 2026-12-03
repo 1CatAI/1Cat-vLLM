@@ -249,6 +249,7 @@ class CustomAllreduce:
         symm_mem_enabled=False,
         long_prefill_fusion_enabled=False,
         verify_p2p=False,
+        enable_direct_push=True,
     ) -> None:
         """
         Args:
@@ -477,7 +478,8 @@ class CustomAllreduce:
             )
             self._native.register_buffer(self._ptr, self.long_prefill_output_ptrs)
         if (
-            self._policy.tp4_push
+            enable_direct_push
+            and self._policy.tp4_push
             and world_size == 2
             and fully_connected
             and current_platform.is_cuda()
@@ -493,7 +495,8 @@ class CustomAllreduce:
                 logger,
             )
         if (
-            self._policy.tp4_push
+            enable_direct_push
+            and self._policy.tp4_push
             and world_size == 4
             and fully_connected
             and current_platform.is_cuda()

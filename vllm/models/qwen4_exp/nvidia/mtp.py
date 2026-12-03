@@ -994,7 +994,7 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         self.share_target_io_weights = bool(
             speculative is not None
             and speculative.method == "mtp"
-            and get_pp_group().world_size == 1
+            and get_pp_group().is_last_rank
         )
         self._hc_prefill_sequence_qualified = _hc_mtp_prefill_sequence_qualified(
             vllm_config, config

@@ -239,6 +239,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 # report alone. Some hosts report peer access whose direct
                 # peer stores never land, which would wedge these kernels.
                 verify_p2p=not use_custom_allreduce,
+                # Do not publish the SM70 TP2/TP4 direct-push mailbox when
+                # hidden-state custom all-reduce is disabled; otherwise QPN2
+                # producers push to the mailbox while RowParallelLinear falls
+                # back to NCCL and never clears pushed_active (#1683).
+                enable_direct_push=use_custom_allreduce,
             )
 
             if current_platform.is_rocm():

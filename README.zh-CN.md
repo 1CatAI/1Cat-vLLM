@@ -1184,7 +1184,7 @@ wheel 的 SHA256 为 `0558021651c41ab111609d121cef029c09224de4b6e6f8fd362754dfdd
 
 ## Docker 与 1Cat Studio
 
-Docker 需要支持 CUDA 的宿主机驱动和 NVIDIA Container Toolkit。构建时会访问 Ubuntu、PyPI、PyTorch 和 NVIDIA 软件仓库。按下文命令使用的目录名，将模型目录挂载到 `/models` 下。Docker 预设要求为所选模型提供两个目录，`MODEL=27b` 对应的草稿目录为 `Qwen3.8-27B-DFlash2`，`MODEL=flashnext` 对应 `Qwen3.8-Flash-Next-mtp`。构建包内的 `README-docker.en.md` 记录了镜像源和环境选项。
+Docker 需要支持 CUDA 的宿主机驱动和 NVIDIA Container Toolkit。构建时会访问 Ubuntu、PyPI、PyTorch 和 NVIDIA 软件仓库。按下文命令使用的目录名，将模型目录挂载到 `/models` 下。`MODEL=27b` 需要 `Qwen3.8-27B-NVFP4` 与 `Qwen3.8-27B-DFlash2`；`MODEL=flashnext` 默认直接使用 `Qwen3.8-Flash-Next-NVFP4` 内置的 MTP 权重（外部 `Qwen3.8-Flash-Next-mtp` 目录为可选）。启动脚本除 `EXTRA_ARGS` 外也会透传命令行参数（`"$@"`）。构建包内的 `README-docker.en.md` 记录了镜像源和环境选项。
 
 ```bash
 archive=1cat-vllm-1.5.3-docker.tar.gz

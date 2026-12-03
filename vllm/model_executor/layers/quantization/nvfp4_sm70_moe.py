@@ -139,9 +139,35 @@ def _raw_scales_match_prepared(
         workspace, codes, globals_, interleaved, True
     )
     scaled_prepared = prepared * 16384.0
-    return bool(torch.isfinite(workspace).all()) and torch.equal(
-        workspace, scaled_prepared
-    )
+    if not bool(torch.isfinite(workspace).all()) or not bool(
+        torch.isfinite(scaled_prepared).all()
+    ):
+        return False
+    if torch.equal(workspace, scaled_prepared):
+        return True
+    # Fine-tuned NVFP4 checkpoints with tighter global scales can have tiny
+    # FP16-subnormal entries (|raw * global| < 2^-14, including values that
+    # round up onto the 2^-14 normal boundary) where `prepared` suffered
+    # subnormal truncation before *16384 (error <= 0.5 * 2^-24, i.e. <= 2^-11
+    # after *2^14), whereas `workspace` computes the exact higher-precision
+    # normal FP16 product `e4m3 * (global * 2^14)` (error <= 2^-12).
+    # Require bitwise equality on every strictly normal entry (|prepared| > 2^-14)
+    # and enforce the exact IEEE-754 combined rounding bound (<= 0.75 * 2^-10)
+    # on subnormal-zone entries (#1676).
+    strict_normal_mask = prepared.abs() > (2.0**-14)
+    if bool(strict_normal_mask.any()) and not bool(
+        torch.equal(workspace[strict_normal_mask], scaled_prepared[strict_normal_mask])
+    ):
+        return False
+    sub_mask = ~strict_normal_mask
+    if bool(sub_mask.any()):
+        max_sub_diff = (
+            (workspace[sub_mask].float() - scaled_prepared[sub_mask].float())
+            .abs()
+            .max()
+        )
+        return bool(max_sub_diff.item() <= 0.75 * (2.0**-10))
+    return True
 
 
 def _nvfp4_policy(layer) -> Sm70NvFp4MoEConfig:
@@ -1118,29 +1144,20 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             raw_fast_qpn = bool(w13_exact and w2_exact)
             strict_exact = raw_fast_qpn
             if not strict_exact and grouped_raw_capable and not raw_scale_explicit:
-                self.native_ops.nvfp4_expand_raw_scales_sm70_out(
-                    w13_workspace,
-                    raw_w13_codes,
-                    raw_w13_globals,
-                    fused_swiglu_prefill,
-                    False,
+                # If fast_decode_rounding still failed (e.g. |prepared| >= 4.0
+                # FP16 overflow on a fine-tuned layer), do NOT keep raw_scale=True
+                # with raw_fast_qpn=False under auto mode: that disables the
+                # grouped native-NVFP4 decode path and forces a full 512-expert
+                # scale expansion kernel on every decode call (~5 ms/round, #1676).
+                # Retain persistent FP16 scales for just this layer instead.
+                logger.warning(
+                    "SM70 Qwen3.8 raw E4M3 fast-decode scale check failed for "
+                    "layer %s (w13_exact=%s, w2_exact=%s); retaining persistent "
+                    "FP16 scales for this layer to avoid per-step scale expansion.",
+                    getattr(layer, "prefix", "<unknown>"),
+                    w13_exact,
+                    w2_exact,
                 )
-                w13_strict = bool(
-                    torch.isfinite(w13_workspace).all()
-                    and torch.equal(w13_workspace, prepared_w13_scales)
-                )
-                self.native_ops.nvfp4_expand_raw_scales_sm70_out(
-                    w2_workspace,
-                    raw_w2_codes,
-                    raw_w2_globals,
-                    False,
-                    False,
-                )
-                w2_strict = bool(
-                    torch.isfinite(w2_workspace).all()
-                    and torch.equal(w2_workspace, prepared_w2_scales)
-                )
-                strict_exact = bool(w13_strict and w2_strict)
             if not strict_exact:
                 if raw_scale_explicit:
                     raise RuntimeError(
