@@ -35,8 +35,11 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 NATIVE_LEN=262144
 # Recurrent-state pool: 8 blocks per request (4 GDN groups x running state
 # and aligned checkpoint; speculative states are committed by replay), plus
-# 4 shared blocks for each of up to two requests entering a new block.
-STATE_BLOCKS=$((1 + 8 * MAX_NUM_SEQS + 4 * (MAX_NUM_SEQS < 2 ? MAX_NUM_SEQS : 2)))
+# 4 shared blocks for each of up to two requests entering a new block, plus
+# STATE_BLOCKS_EXTRA spare blocks (4 blocks per prefix checkpoint; default 8 =
+# 2 cached prefix checkpoints, see #1680).
+STATE_BLOCKS_EXTRA=${STATE_BLOCKS_EXTRA:-8}
+STATE_BLOCKS=$((1 + 8 * MAX_NUM_SEQS + 4 * (MAX_NUM_SEQS < 2 ? MAX_NUM_SEQS : 2) + STATE_BLOCKS_EXTRA))
 # Windows past the native length hold a 4x larger indexer history on the GPU:
 # halve the prefill chunk (activation peak) and trim the hot cache to fit 16 GB.
 PREFILL_CHUNK=8192 HOT_TOKENS=32768 STAGE_TOKENS=525504 EXPERT_FRACTION=0.8

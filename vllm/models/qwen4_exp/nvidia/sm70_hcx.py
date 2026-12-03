@@ -406,14 +406,23 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
 
     # Fallback (M=1, M>8, or non-qualified shapes): return single-plane [M, HD].
     if 2 <= m <= HCX_BATCH_M:
+        packed_shared_ok = shared_expert is not None and isinstance(
+            getattr(
+                getattr(shared_expert, "gate_up_proj", None),
+                "_sm70_mtp_shared_packed",
+                None,
+            ),
+            torch.Tensor,
+        )
         logger.warning_once(
             "SM70 Wave-5 fallback for m=%d (grouped_batch=%s, codec=%s, "
-            "rows=%s, shared=%s).",
+            "rows=%s, shared=%s, packed_shared=%s).",
             m,
             getattr(layer, "sm70_nvfp4_grouped_batch", False),
             getattr(layer, "sm70_fp4_codec", None) is not None,
             getattr(layer, "_nvfp4_grouped_rows", None) is not None,
             shared_expert is not None,
+            packed_shared_ok,
         )
     runner = moe_block.experts.runner
     if moe_block.experts.is_internal_router:

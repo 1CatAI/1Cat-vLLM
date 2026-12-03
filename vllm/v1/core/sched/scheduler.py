@@ -392,8 +392,11 @@ class Scheduler(SchedulerInterface):
             self.cache_config.prefix_cache_retention_interval
             if self.need_mamba_block_aligned_split
             and all(spec.mamba_cache_mode == "align" for spec in mamba_specs)
-            and getattr(coordinator, "lcm_block_size", self.mamba_state_block_size)
-            == self.mamba_state_block_size
+            and (
+                getattr(coordinator, "lcm_block_size", self.mamba_state_block_size)
+                % self.mamba_state_block_size
+                == 0
+            )
             else None
         )
         # Full-chunk recurrent states need dense boundaries under contention

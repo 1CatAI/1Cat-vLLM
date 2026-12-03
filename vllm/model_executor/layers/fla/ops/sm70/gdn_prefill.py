@@ -398,12 +398,9 @@ def flashqla_sm70_chunk_gated_delta_rule(
                         final_state[:, v0:v1, :, :].copy_(fin_g)
 
                 if inplace_final_state:
-                    if safe_idx is not None and valid_slots is not None:
-                        orig = state_arg.index_select(0, safe_idx)
-                        merged = torch.where(
-                            valid_slots[:, None, None, None], active_state, orig
-                        )
-                        state_arg.index_copy_(0, safe_idx, merged)
+                    if active_idx is not None and valid_slots is not None:
+                        valid_idx = active_idx[valid_slots].long()
+                        state_arg.index_copy_(0, valid_idx, active_state[valid_slots])
                     else:
                         state_arg[:real_batch].copy_(active_state)
             log_runtime_route_once(

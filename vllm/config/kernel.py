@@ -1101,7 +1101,10 @@ class KernelConfig:
     """Bound the recurrent-state ID range with authoritative host KV.
 
     Zero retains the shared capacity. A nonzero pool retains active states and
-    bounded prefix checkpoints while history IDs use a separate range.
+    bounded prefix checkpoints while history IDs use a separate range. Blocks
+    above the active minimum hold prefix checkpoints (4 blocks per checkpoint
+    on Flash-Next); size with extra headroom (e.g. +8 blocks) when prefix
+    caching is enabled.
     """
     qsa_host_kv_history_blocks: int = Field(default=0, ge=0)
     """Target history-block capacity when qsa_host_kv_state_blocks is nonzero.

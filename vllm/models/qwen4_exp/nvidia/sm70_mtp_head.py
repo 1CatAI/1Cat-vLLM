@@ -22,6 +22,17 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 
+def _load_hot_ranking_any(ranking_path: str) -> torch.Tensor | None:
+    if ranking_path.endswith(".pt"):
+        payload = torch.load(ranking_path, map_location="cpu", weights_only=False)
+        if isinstance(payload, dict) and "global_ranking" in payload:
+            return payload["global_ranking"].to(torch.int64)
+        if isinstance(payload, torch.Tensor):
+            return payload.to(torch.int64)
+        return None
+    return _load_hot_ranking(ranking_path)
+
+
 class MTPQPN8Head(nn.Module):
     def __init__(self, head):
         super().__init__()
@@ -70,16 +81,7 @@ class MTPQPN8Head(nn.Module):
             if default_asset.is_file():
                 ranking_path = str(default_asset)
         if ranking_path:
-            if ranking_path.endswith(".pt"):
-                payload = torch.load(
-                    ranking_path, map_location="cpu", weights_only=False
-                )
-                if isinstance(payload, dict) and "global_ranking" in payload:
-                    ranking = payload["global_ranking"].to(torch.int64)
-                elif isinstance(payload, torch.Tensor):
-                    ranking = payload.to(torch.int64)
-            else:
-                ranking = _load_hot_ranking(ranking_path)
+            ranking = _load_hot_ranking_any(ranking_path)
             if ranking is not None:
                 ranking = ranking[(ranking >= 0) & (ranking < 248320)]
         if ranking is not None and ranking.numel() > 0:
@@ -378,16 +380,18 @@ def prepare_mtp_gguf_hot_head(head, hot: int, ranking_path: str = ""):
         logger.info_once("SM70 GGUF draft hot vocabulary skipped: padded shards.")
         return None
     if ranking_path:
-        ranking = _load_hot_ranking(ranking_path)
-        ranking = ranking[(ranking >= 0) & (ranking < 248320)]
-        return MTPGGUFHotHead(
-            head,
-            min(hot, ranking.numel()),
-            group.world_size,
-            group.rank_in_group,
-            group,
-            ranking,
-        )
+        ranking = _load_hot_ranking_any(ranking_path)
+        if ranking is not None and ranking.numel() > 0:
+            ranking = ranking[(ranking >= 0) & (ranking < 248320)]
+            if ranking.numel() > 0:
+                return MTPGGUFHotHead(
+                    head,
+                    min(hot, ranking.numel()),
+                    group.world_size,
+                    group.rank_in_group,
+                    group,
+                    ranking,
+                )
     # Hot ids must lie in rank 0's contiguous shard.
     count = min(hot, rows)
     return MTPGGUFHotHead(head, count, group.world_size, group.rank_in_group, group)

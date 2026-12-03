@@ -572,6 +572,8 @@ class Qwen3CoderToolParser(ToolParser):
         self.skipped_tool_blocks = 0
         self.content_search_start = 0
         self.content_emitted_end = 0
+        self.xml_block_scan_pos = 0
+        self.xml_block_emitted_any = False
 
     def _reset_xml_call_state(self) -> None:
         self.header_sent = False
@@ -1444,25 +1446,67 @@ class Qwen3CoderToolParser(ToolParser):
                 blk.start : blk.end if blk.end is not None else len(current_text)
             ]
             # Drain all incremental steps available in this XML block (handles
-            # speculative bursts delivering header + args + </function> at once).
+            # speculative bursts and multiple sibling <function=...> calls).
             while True:
+                sub_text = tool_text[self.xml_block_scan_pos :]
                 msg = self._stream_xml_tool_block(
-                    tool_text, block_closed=(blk.end is not None)
+                    sub_text, block_closed=(blk.end is not None)
                 )
                 if msg is not None:
                     if msg.content:
                         content_parts.append(msg.content)
                     for tc in msg.tool_calls or []:
                         self._append_delta_tool_call(tool_calls, tc)
-                if self.json_closed or msg is None:
+                if self.json_closed:
+                    fn_pos = sub_text.find(self.tool_call_prefix)
+                    fn_hdr = (
+                        sub_text.find(">", fn_pos + len(self.tool_call_prefix))
+                        if fn_pos != -1
+                        else -1
+                    )
+                    nested = (
+                        _find_nested_tool_ranges(
+                            sub_text,
+                            fn_hdr + 1,
+                            tool_call_start_token=self.tool_call_start_token,
+                            tool_call_end_token=self.tool_call_end_token,
+                            tool_call_prefix=self.tool_call_prefix,
+                            function_end_token=self.function_end_token,
+                            is_complete=(blk.end is not None),
+                        )
+                        if fn_hdr != -1
+                        else []
+                    )
+                    fn_end = (
+                        self._find_outer_function_end(
+                            sub_text,
+                            fn_hdr + 1,
+                            nested,
+                            is_complete=(blk.end is not None),
+                        )
+                        if fn_hdr != -1
+                        else -1
+                    )
+                    self.current_tool_index += 1
+                    self.xml_block_emitted_any = True
+                    self._reset_xml_call_state()
+                    if fn_end != -1:
+                        self.xml_block_scan_pos += fn_end + len(self.function_end_token)
+                        continue
+                    self.xml_block_scan_pos = len(tool_text)
+                    break
+                if msg is None:
                     break
 
             if blk.end is not None:
                 if self.header_sent:
                     self.current_tool_index += 1
-                else:
+                    self.xml_block_emitted_any = True
+                if not self.xml_block_emitted_any:
                     self.skipped_tool_blocks += 1
                 self._reset_xml_call_state()
+                self.xml_block_scan_pos = 0
+                self.xml_block_emitted_any = False
                 self.block_cursor += 1
                 self.content_emitted_end = blk.end
                 self.content_search_start = blk.end
@@ -1587,6 +1631,10 @@ class Qwen3CoderToolParser(ToolParser):
             )
 
             if not self.json_started:
+                if func_header_end == -1 or (
+                    not tool_text[func_header_end + 1 :].strip() and not block_closed
+                ):
+                    return None
                 self.json_started = True
                 complete_arguments = self._complete_unstreamed_arguments(
                     tool_text, nested_ranges, is_complete=block_closed

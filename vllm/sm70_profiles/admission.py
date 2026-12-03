@@ -363,7 +363,10 @@ def run_sm70_preflight_admission(
 
     # 4. Per-GPU free VRAM vs estimated demand.
     min_target_free_gib = (
-        min((g.free_mib / 1024.0) for g in target_gpus if g.total_mib > 0)
+        min(
+            ((g.free_mib / 1024.0) for g in target_gpus if g.total_mib > 0),
+            default=hw.min_gpu_free_vram_gib,
+        )
         if target_gpus
         else hw.min_gpu_free_vram_gib
     )

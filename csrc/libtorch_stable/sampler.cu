@@ -151,6 +151,20 @@ __device__ void vectorized_process(size_t thread_rank, size_t num_threads,
   }
 }
 
+__device__ __forceinline__ uint32_t floatToOrderedU32(float f) {
+  uint32_t u = __float_as_uint(f);
+  if (u == 0x80000000u) {
+    u = 0u;  // Normalize -0.0f to +0.0f so equal zeros tie-break by index.
+  }
+  uint32_t mask = -static_cast<int32_t>(u >> 31) | 0x80000000u;
+  return u ^ mask;
+}
+
+__device__ __forceinline__ float orderedU32ToFloat(uint32_t o) {
+  uint32_t mask = ((o >> 31) - 1u) | 0x80000000u;
+  return __uint_as_float(o ^ mask);
+}
+
 template <int step, int kNumThreadsPerBlock, int kNumBins, int kNumFinalItems,
           bool multipleBlocksPerRow, bool mergeBlocks, typename SmemFinalType,
           typename SmemOutputType>
@@ -289,22 +303,9 @@ __device__ bool processHistogramStep(
             smemFinal.items.indices[dstIdx] = idx;
           }
         }
-      } else {
-        if (binIdx == thresholdBinIdx) {
-          // The elements in the threshold bin share the same 32 bits at step 3
-          int dstIdx = atomicAdd(&smemFinal.histo.data[binIdx], 1);
-          if (dstIdx < topK) {
-            if constexpr (mergeBlocks) {
-              smemOutput[dstIdx] = indices[idx];
-            } else if constexpr (multipleBlocksPerRow) {
-              smemOutput[dstIdx] = idx + rowStart;
-              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
-            } else {
-              smemOutput[dstIdx] = idx;
-            }
-          }
-        }
       }
+      // At step == 3, elements in thresholdBinIdx are collected
+      // deterministically by smallest index after this loop (#1331).
     }
   };
 
@@ -322,6 +323,133 @@ __device__ bool processHistogramStep(
   // Make sure the elements are in shared memory.
   __syncthreads();
 
+  if constexpr (step == 3) {
+    int base = smemFoundTopKValues[0];
+    if (base < topK) {
+      using Scan = cub::BlockScan<int, kNumThreadsPerBlock>;
+      const int rowLen = rowEnd - rowStart;
+      if constexpr (!mergeBlocks) {
+        // Scan row positions in ascending order so tied entries at
+        // thresholdBinIdx are deterministically selected by smallest index.
+        for (int chunkStart = 0; chunkStart < rowLen && base < topK;
+             chunkStart += kNumThreadsPerBlock) {
+          int relIdx = chunkStart + threadIdx.x;
+          bool inBounds = relIdx < rowLen;
+          float logit = 0.0f;
+          bool isMatch = false;
+          if (inBounds) {
+            logit = (stride1 == 1) ? logits[rowStart + relIdx]
+                                   : logits[(rowStart + relIdx) * stride1];
+            isMatch = isPartialMatch<patternShift>(logit, logitPattern) &&
+                      extractBinIdx<3>(logit) == thresholdBinIdx;
+          }
+          int prefix = 0;
+          int chunkTotal = 0;
+          Scan(smemFinal.histo.scan)
+              .ExclusiveSum(isMatch ? 1 : 0, prefix, chunkTotal);
+          __syncthreads();
+          if (isMatch && base + prefix < topK) {
+            int dstIdx = base + prefix;
+            if constexpr (multipleBlocksPerRow) {
+              smemOutput[dstIdx] = relIdx + rowStart;
+              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
+            } else {
+              smemOutput[dstIdx] =
+                  (stride1 == 1) ? relIdx : (rowStart + relIdx);
+            }
+          }
+          base += chunkTotal;
+        }
+        if (threadIdx.x == 0) {
+          smemFoundTopKValues[0] = base < topK ? base : topK;
+        }
+        __syncthreads();
+      } else {
+        // mergeBlocks: indices[] are unordered across partial blocks. Use a
+        // 3-pass radix select (11-11-10 bits) on uint32_t(indices[]) to pick
+        // the exact (topK - base) smallest indices deterministically.
+        uint32_t idxPattern = 0u;
+        for (int pass = 0; pass < 3 && smemFoundTopKValues[0] < topK; ++pass) {
+          const int shift = (pass == 0) ? 21 : (pass == 1 ? 10 : 0);
+          const int mask = (pass == 2) ? 0x3ff : 0x7ff;
+          const uint32_t prefixMask =
+              (pass == 0) ? 0u : (pass == 1 ? 0xFFE00000u : 0xFFFFFC00u);
+          for (int b = threadIdx.x; b < kNumBins; b += kNumThreadsPerBlock) {
+            smemFinal.histo.data[b] = 0;
+          }
+          __syncthreads();
+          for (int relIdx = threadIdx.x; relIdx < rowLen;
+               relIdx += kNumThreadsPerBlock) {
+            int gIdx = rowStart + relIdx;
+            float logit = logits[gIdx];
+            if (isPartialMatch<patternShift>(logit, logitPattern) &&
+                extractBinIdx<3>(logit) == thresholdBinIdx) {
+              uint32_t uIdx = static_cast<uint32_t>(indices[gIdx]);
+              if ((uIdx & prefixMask) == idxPattern) {
+                atomicAdd(&smemFinal.histo.data[(uIdx >> shift) & mask], 1);
+              }
+            }
+          }
+          __syncthreads();
+          int lastVal = smemFoundTopKValues[0];
+          if (threadIdx.x == 0) {
+            smemThresholdBinIdx[0] = mask;
+          }
+          __syncthreads();
+          for (int round = 0; round < kNumBins / kNumThreadsPerBlock; ++round) {
+            int bIdx = threadIdx.x + kNumThreadsPerBlock * round;
+            int binCount = smemFinal.histo.data[bIdx];
+            __syncthreads();
+            int prefixSum = 0;
+            int totalSum = 0;
+            Scan(smemFinal.histo.scan)
+                .ExclusiveSum(binCount, prefixSum, totalSum);
+            prefixSum += lastVal;
+            totalSum += lastVal;
+            smemFinal.histo.data[bIdx] = prefixSum;
+            __syncthreads();
+            bool found = false;
+            if (prefixSum < topK) {
+              int nextPrefix = (threadIdx.x == kNumThreadsPerBlock - 1)
+                                   ? totalSum
+                                   : smemFinal.histo.data[bIdx + 1];
+              if (nextPrefix >= topK) {
+                smemThresholdBinIdx[0] = bIdx;
+                found = true;
+              }
+            }
+            if (__syncthreads_or(found)) {
+              break;
+            }
+            lastVal = totalSum;
+          }
+          __syncthreads();
+          int passThresh = smemThresholdBinIdx[0];
+          for (int relIdx = threadIdx.x; relIdx < rowLen;
+               relIdx += kNumThreadsPerBlock) {
+            int gIdx = rowStart + relIdx;
+            float logit = logits[gIdx];
+            if (isPartialMatch<patternShift>(logit, logitPattern) &&
+                extractBinIdx<3>(logit) == thresholdBinIdx) {
+              uint32_t uIdx = static_cast<uint32_t>(indices[gIdx]);
+              if ((uIdx & prefixMask) == idxPattern) {
+                int b = static_cast<int>((uIdx >> shift) & mask);
+                if (b < passThresh || (pass == 2 && b == passThresh)) {
+                  int dstIdx = atomicAdd(&smemFoundTopKValues[0], 1);
+                  if (dstIdx < topK) {
+                    smemOutput[dstIdx] = indices[gIdx];
+                  }
+                }
+              }
+            }
+          }
+          __syncthreads();
+          idxPattern |= static_cast<uint32_t>(passThresh & mask) << shift;
+        }
+      }
+    }
+  }
+
   // Check if we should continue to next step
   return smemFinalBinSize[0] > kNumFinalItems;
 }
@@ -338,8 +466,10 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
   static constexpr int kNumFinalItemsPerThread =
       kNumFinalItems / kNumThreadsPerBlock;
   // The class to sort the elements during the final pass.
-  using FinalSort = cub::BlockRadixSort<float, kNumThreadsPerBlock,
-                                        kNumFinalItemsPerThread, int>;
+  // Pack (ordered_logit, ~orig_index) into uint64_t so descending sort breaks
+  // exact logit ties deterministically by smallest original index (#1331).
+  using FinalSort = cub::BlockRadixSort<uint64_t, kNumThreadsPerBlock,
+                                        kNumFinalItemsPerThread>;
   using FinalSortTempStorage =
       std::conditional_t<useRadixSort, typename FinalSort::TempStorage, int>;
   // The class to compute the inclusive prefix-sum over the histogram.
@@ -456,14 +586,13 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
     // sort the final items The logits of the elements to be sorted in the final
     // pass.
     if constexpr (useRadixSort) {
-      // Sorting with radix sort
-      float finalLogits[kNumFinalItemsPerThread];
-      // The indices of the elements to be sorted in the final pass.
-      int finalIndices[kNumFinalItemsPerThread];
+      // Sorting with radix sort using (ordered_logit << 32 | ~orig_index)
+      // so equal logits deterministically tie-break by smallest index (#1331).
+      uint64_t finalKeys[kNumFinalItemsPerThread];
 
 #pragma unroll
       for (int ii = 0; ii < kNumFinalItemsPerThread; ++ii) {
-        finalLogits[ii] = -FLT_MAX;
+        finalKeys[ii] = 0ULL;
       }
 
       // Read the elements from SMEM.
@@ -471,16 +600,17 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
       for (int ii = 0; ii < kNumFinalItemsPerThread; ++ii) {
         int srcIdx = ii * kNumThreadsPerBlock + threadIdx.x;
         if (srcIdx < smemFinalDstIdx[0]) {
-          finalLogits[ii] = smemFinal.items.logits[srcIdx];
-          finalIndices[ii] = smemFinal.items.indices[srcIdx];
+          uint32_t ordLogit = floatToOrderedU32(smemFinal.items.logits[srcIdx]);
+          uint32_t invIdx =
+              ~static_cast<uint32_t>(smemFinal.items.indices[srcIdx]);
+          finalKeys[ii] = (static_cast<uint64_t>(ordLogit) << 32) | invIdx;
         }
       }
       // Make sure the shared memory has been read.
       __syncthreads();
 
       // Sort the elements.
-      FinalSort(smemFinal.finalSort)
-          .SortDescendingBlockedToStriped(finalLogits, finalIndices);
+      FinalSort(smemFinal.finalSort).SortDescendingBlockedToStriped(finalKeys);
 
       // Copy the data back to the shared memory storage.
       int baseIdx = smemFoundTopKValues[0];
@@ -491,10 +621,11 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
         int dstIdx = baseIdx + srcIdx;
 
         if (dstIdx < topK) {
-          smemOutput[dstIdx] = finalIndices[ii];
+          uint64_t key = finalKeys[ii];
+          smemOutput[dstIdx] = static_cast<int>(~static_cast<uint32_t>(key));
           if constexpr (multipleBlocksPerRow) {
             reinterpret_cast<float*>(smemOutput + topK)[dstIdx] =
-                finalLogits[ii];
+                orderedU32ToFloat(static_cast<uint32_t>(key >> 32));
           }
         }
       }
@@ -505,15 +636,17 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
            i += kNumThreadsPerBlock) {
         int outIndex = 0;
         auto logit = smemFinal.items.logits[i];
+        int origIdx = smemFinal.items.indices[i];
         for (int j = 0; j < smemFinalDstIdx[0]; j++) {
           auto otherLogit = smemFinal.items.logits[j];
-          if (logit < otherLogit || (logit == otherLogit && i < j)) {
+          if (logit < otherLogit ||
+              (logit == otherLogit && origIdx > smemFinal.items.indices[j])) {
             outIndex++;
           }
         }
         // Store if outIndex is in bounds
         if (outIndex + baseIdx < topK) {
-          smemOutput[outIndex + baseIdx] = smemFinal.items.indices[i];
+          smemOutput[outIndex + baseIdx] = origIdx;
           if constexpr (multipleBlocksPerRow) {
             reinterpret_cast<float*>(smemOutput + topK)[outIndex + baseIdx] =
                 smemFinal.items.logits[i];

@@ -276,6 +276,11 @@ class QSAIndexer(nn.Module):
                     ),
                     dim=-1,
                 )
+            elif folded8_pair is not None:
+                raise RuntimeError(
+                    "QSAIndexer received a folded-8 prefill stub without an active "
+                    "TP4 fused pre-indexer contract."
+                )
             else:
                 projected_q, raw_keys = hidden_states.split(
                     (

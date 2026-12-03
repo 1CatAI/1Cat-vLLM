@@ -13,7 +13,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["sqrsum_stride_s"])
 def _sm70_mhc_sqrsum_staging_kernel(
     x_ptr,
     sqrsum_ptr,
@@ -34,7 +34,7 @@ def _sm70_mhc_sqrsum_staging_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["out_stride_s", "sqrsum_stride_s"])
 def _sm70_mhc_prenorm_staging_kernel(
     x_ptr,
     fn_ptr,
@@ -73,7 +73,7 @@ def _sm70_mhc_prenorm_staging_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["out_stride_s", "sqrsum_stride_s"])
 def _mhc_prenorm_staging_rows_kernel(
     x_ptr,
     fn_ptr,
@@ -322,7 +322,7 @@ def sm70_mhc_post(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["gemm_mul_stride_s", "gemm_sq_stride_s"])
 def _sm70_mhc_pre_norm_kernel(
     gemm_out_mul_ptr,
     gemm_out_sqrsum_ptr,

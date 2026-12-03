@@ -15,6 +15,7 @@ from vllm.config.diagnostic_sampling import legacy_rejection_profile
 from vllm.config.speculative_sampling import resolve_sampling_policy
 from vllm.diagnostics import bind_diagnostics, write_payload
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 from vllm.v1.sample.logits_processor.builtin import (
@@ -261,6 +262,8 @@ class RejectionSampler(nn.Module):
         self._trace = self._diagnostics.sampling
         self.sampler = sampler
         self._topk_runtime = bind_topk_topp_runtime()
+        if current_platform.is_cuda():
+            self._topk_runtime.no_host_sync = True
         self._sampling_policy = resolve_sampling_policy(spec_config)
         logprobs_mode = self.sampler.logprobs_mode
         self.is_processed_logprobs_mode = logprobs_mode.startswith("processed")

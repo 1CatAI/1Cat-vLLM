@@ -276,8 +276,9 @@ class StreamingXMLToolCallParser:
                     )
                     and self.current_call_id is None
                 ) and self.text_content_buffer:
-                    text_delta = DeltaMessage(content=self.text_content_buffer)
-                    self._emit_delta(text_delta)
+                    if self.text_content_buffer.strip():
+                        text_delta = DeltaMessage(content=self.text_content_buffer)
+                        self._emit_delta(text_delta)
                     # Clear buffer for potential subsequent text content
                     self.text_content_buffer = ""
 
@@ -570,7 +571,7 @@ class StreamingXMLToolCallParser:
             else:
                 # Evaluate if deferred parsing is needed once we have the first
                 # non-whitespace content block after entering <parameter>, so a
-                # leading newline ("\n") never bypasses object/boolean/numeric deferring.
+                # leading newline ("\n") never bypasses typed-value deferring.
                 if self._pre_param_buffer.strip() == "":
                     # Get current parameter type
                     param_type = (

@@ -1610,7 +1610,11 @@ class MambaManager(SingleTypeKVCacheManager):
         assert isinstance(kv_cache_spec, MambaSpec)
         block_size = kv_cache_spec.block_size
         # Preserve the previous dense fallback for unproven mixed alignments.
-        if kv_cache_spec.mamba_cache_mode != "align" or alignment_tokens != block_size:
+        if (
+            kv_cache_spec.mamba_cache_mode != "align"
+            or alignment_tokens <= 0
+            or alignment_tokens % block_size != 0
+        ):
             return None
         mask = [False] * (end_block - start_block)
         if retention_interval:

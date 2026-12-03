@@ -751,7 +751,10 @@ class SpecDecodeBaseProposer:
         if not self._enable_probabilistic_draft_probs or sampling_metadata.all_greedy:
             if logits is not None:
                 token_ids = logits.argmax(dim=-1)
-                if self._static_draft_vocab is not None:
+                if self._static_draft_vocab is not None and not (
+                    isinstance(self._static_draft_vocab, DynamicDraftVocabRuntime)
+                    and self._static_draft_vocab.full_head_active
+                ):
                     token_ids = self._static_draft_vocab.token_id_map[token_ids]
                 return token_ids, None
             return self._greedy_sample(hidden_states, spec_step_idx), None

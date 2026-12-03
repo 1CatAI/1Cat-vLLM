@@ -633,10 +633,15 @@ class SharedExpertRank:
         )
         self.swap_done = torch.zeros(2, dtype=torch.int32, device=self.device)
         self.swap_side = torch.cuda.Stream(device=self.device)
-        # Copy-engine writeback lane (default): SM zero-copy stores throttle
-        # every concurrent kernel's memory traffic.
+        # Optional copy-engine writeback lane (off by default; requires
+        # VLLM_V41_SWAP_FREE=0 so swap_scratch is non-empty, #1582).
         self.swap_dma = None
         if envs.VLLM_V41_SWAP_DMA == "1":
+            if self.swap_scratch.numel() == 0:
+                raise ValueError(
+                    "VLLM_V41_SWAP_DMA=1 requires a non-empty swap_scratch "
+                    "buffer; set VLLM_V41_SWAP_FREE=0."
+                )
             _thread_local_graph_capture()
             start, words = self.meta["RANK_START"], self.meta["RANK_WORDS"]
             self.swap_dma = self.native.SharedExpertDmaLane(

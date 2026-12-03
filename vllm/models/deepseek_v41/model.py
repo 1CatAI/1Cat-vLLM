@@ -408,7 +408,24 @@ class V41Engram(nn.Module):
 
     def forward(self, x, io, valid_tokens):
         embedding = io.runtime.lookup(self.channel, x.shape[0])
-        projected = tensor_model_parallel_all_gather(self.wkv(embedding), dim=-1)
+        local = self.wkv(embedding)
+        # Chunk large prefills to keep transient all-gather VRAM bounded (#1342).
+        if x.shape[0] > 1024 and not torch.cuda.is_current_stream_capturing():
+            for start in range(0, x.shape[0], 1024):
+                end = min(start + 1024, x.shape[0])
+                projected = tensor_model_parallel_all_gather(
+                    local[start:end].contiguous(), dim=-1
+                )
+                apply_engram_gate(
+                    x[start:end],
+                    projected,
+                    self.q_weight,
+                    self.k_weight,
+                    valid_tokens[start:end] if valid_tokens is not None else None,
+                    inplace=True,
+                )
+            return x
+        projected = tensor_model_parallel_all_gather(local, dim=-1)
         return apply_engram_gate(
             x, projected, self.q_weight, self.k_weight, valid_tokens, inplace=True
         )
@@ -2386,7 +2403,7 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP, SupportsMult
             or (s.async_scheduling and envs.VLLM_V41_ASYNC != "1")
             or s.max_num_batched_tokens > 16384
             or vllm_config.model_config.max_model_len
-            > (524288 if _PACKED_KV else 1048576 if _NATIVE and _BATCH else 16384)
+            > (1048576 if (_PACKED_KV or (_NATIVE and _BATCH)) else 16384)
             or (
                 vllm_config.cache_config.enable_prefix_caching
                 and envs.VLLM_V41_SESSION_PREFIX != "1"
@@ -2395,7 +2412,7 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP, SupportsMult
             raise ValueError(
                 "V4.1 requires SM70 FP16 TP4 (PP 1 or 2; native weights also "
                 "PP4), one request unless VLLM_V41_BATCH, <=16K (native batch "
-                "<=1M, packed KV <=512K), chunks <=16384, synchronous "
+                "or packed KV <=1M), chunks <=16384, synchronous "
                 "scheduling, no prefix caching"
             )
         if (

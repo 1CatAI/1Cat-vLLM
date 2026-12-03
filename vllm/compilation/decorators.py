@@ -715,6 +715,7 @@ def _support_torch_compile(
                 "unable to save AOT compiled function to %s: %s",
                 self._aot_compilation_path,
                 e,
+                exc_info=True,
             )
 
     cls.__call__ = __call__

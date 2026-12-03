@@ -226,8 +226,13 @@ def resolve_sm70_auto_profile(
             report.applied_defaults[f"kernel_config.{kc_field}"] = new_val
 
     # 1. Global SM70 baseline (zero env vars required).
-    if getattr(engine_args, "attention_backend", None) is None and (
-        "attention_backend" not in explicit_flags
+    attn_cfg_backend = getattr(
+        getattr(engine_args, "attention_config", None), "backend", None
+    )
+    if (
+        getattr(engine_args, "attention_backend", None) is None
+        and attn_cfg_backend is None
+        and "attention_backend" not in explicit_flags
     ):
         _apply("attention_backend", "FLASH_ATTN_V100")
 
@@ -314,6 +319,7 @@ def resolve_sm70_auto_profile(
         and family == "inkling2"
         and is_server
         and not mtp_opt_out
+        and not has_spec_cli
         and "speculative_config" not in explicit_flags
     ):
         text_cfg = getattr(model_config, "hf_text_config", None)
@@ -425,7 +431,9 @@ def resolve_sm70_auto_profile(
             engine_args._auto_hybrid_mamba_block_size = True
 
         target_batched = 2048 if vram_tier == "16gb" else 4096
-        if _can_set(
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),
             None,
@@ -440,8 +448,14 @@ def resolve_sm70_auto_profile(
             )
             _apply("max_num_seqs", target_seqs)
 
-        if is_server and _can_set(
-            "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+        if (
+            is_server
+            and not getattr(
+                getattr(engine_args, "reasoning_config", None), "reasoning_parser", ""
+            )
+            and _can_set(
+                "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+            )
         ):
             _apply("reasoning_parser", "qwen3")
 
@@ -513,7 +527,9 @@ def resolve_sm70_auto_profile(
             _apply("decode_context_parallel_size", 2)
 
         target_batched = 2048 if vram_tier == "16gb" else 8192
-        if _can_set(
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),
             None,
@@ -528,8 +544,14 @@ def resolve_sm70_auto_profile(
             )
             _apply("max_num_seqs", target_seqs)
 
-        if is_server and _can_set(
-            "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+        if (
+            is_server
+            and not getattr(
+                getattr(engine_args, "reasoning_config", None), "reasoning_parser", ""
+            )
+            and _can_set(
+                "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+            )
         ):
             _apply("reasoning_parser", "qwen3")
 
@@ -627,7 +649,9 @@ def resolve_sm70_auto_profile(
             _apply("enable_prefix_caching", True)
 
         target_batched = 1024 if vram_tier == "16gb" else 2048
-        if _can_set(
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),
             None,
@@ -638,8 +662,14 @@ def resolve_sm70_auto_profile(
         if _can_set("max_num_seqs", getattr(engine_args, "max_num_seqs", None), None):
             _apply("max_num_seqs", target_seqs)
 
-        if is_server and _can_set(
-            "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+        if (
+            is_server
+            and not getattr(
+                getattr(engine_args, "reasoning_config", None), "reasoning_parser", ""
+            )
+            and _can_set(
+                "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+            )
         ):
             _apply("reasoning_parser", "inkling")
 
@@ -653,7 +683,9 @@ def resolve_sm70_auto_profile(
         # Generic SM70 / other hybrid models: safe conservative tuning.
         target_batched = 2048 if vram_tier == "16gb" else 4096
         target_seqs = 16 if vram_tier == "16gb" else 64
-        if _can_set(
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),
             None,

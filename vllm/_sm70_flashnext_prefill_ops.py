@@ -306,7 +306,7 @@ def _fn_qsa_input_prefill(
 
             policy = sparse_policy()
             smallest_part = m >> 2
-            min_rows = min(256, int(policy.value("qsa_cublas_min_rows")))
+            min_rows = int(policy.value("qsa_cublas_min_rows"))
             min_score_elems = int(policy.value("qsa_cublas_min_score_elements"))
             resources = current_runtime_resources()
             owner = resources.get("hc_prefill_peer") if resources is not None else None
@@ -317,6 +317,7 @@ def _fn_qsa_input_prefill(
             if (
                 owner is not None
                 and getattr(owner, "p2p_enabled", False)
+                and int(getattr(owner, "world_size", 0)) == 4
                 and policy.value("qsa_indexer_cublas")
                 and policy.value("qsa_prefill_tp_rows")
                 and smallest_part >= min_rows

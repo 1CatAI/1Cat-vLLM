@@ -375,11 +375,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
         from vllm.model_executor.kernels.linear import sm70_dense as dense_provider
 
+        exec_policy = getattr(layer, "_layer_execution_policy", None) or layer_policy()
+        exec_trace = getattr(layer, "_layer_trace", None) or capture_runtime_trace()
         state = dense_provider.DenseLinearState(
             layer.weight,
             prefix=getattr(layer, "prefix", ""),
-            policy=layer._layer_execution_policy,
-            trace=layer._layer_trace,
+            policy=exec_policy,
+            trace=exec_trace,
             forbidden=getattr(layer, "_sm70_f16_forbidden", False),
             max_m=getattr(layer, "_sm70_f16_max_m", None),
             glm_cublaslt=getattr(layer, "_sm70_glm53_tp8_cublaslt", False),
@@ -391,7 +393,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             input_parallel=getattr(layer, "input_is_parallel", True),
             suffix_allowed=is_layer_sm70_f16_dense(
                 getattr(layer, "prefix", ""),
-                policy=layer._layer_execution_policy,
+                policy=exec_policy,
             ),
         )
 
@@ -453,11 +455,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return sm70_out
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
-        if layer._layer_trace.unquant_debug and x.dim() >= 2:
+        layer_trace = getattr(layer, "_layer_trace", None)
+        if layer_trace is not None and layer_trace.unquant_debug and x.dim() >= 2:
             x_2d = x.reshape(-1, x.shape[-1])
+            exec_policy = (
+                getattr(layer, "_layer_execution_policy", None) or layer_policy()
+            )
             log_fn = (
                 logger.info
-                if x_2d.size(0) <= layer._layer_execution_policy.dense_max_m
+                if x_2d.size(0) <= exec_policy.dense_max_m
                 else logger.info_once
             )
             log_fn(

@@ -973,6 +973,10 @@ void validate_f16_weight(const torch::Tensor& weight, const char* op_name) {
   TORCH_CHECK(weight.scalar_type() == torch::kFloat16, op_name,
               ": weight must be float16.");
   TORCH_CHECK(weight.dim() == 2, op_name, ": weight must be 2D.");
+  TORCH_CHECK(weight.size(0) % 32 == 0, op_name,
+              ": N must be divisible by 32 for SM70 HMMA-884 B packing.");
+  TORCH_CHECK(weight.size(1) % 16 == 0, op_name,
+              ": K must be divisible by 16 for SM70 dense GEMM.");
 }
 
 void validate_f16_input(const torch::Tensor& in_feats,
@@ -4896,6 +4900,11 @@ void sm70_f16_gemm_out(torch::Tensor out, torch::Tensor in_feats,
   const int64_t n = tm_weight.size(0);
 
   TORCH_CHECK(tm_weight.size(1) == k, "sm70_f16_gemm: weight shape mismatch.");
+  TORCH_CHECK(
+      n % 32 == 0,
+      "sm70_f16_gemm: N must be divisible by 32 for SM70 HMMA-884 B packing.");
+  TORCH_CHECK(k % 16 == 0,
+              "sm70_f16_gemm: K must be divisible by 16 for SM70 dense GEMM.");
   TORCH_CHECK(out.size(0) == m,
               "sm70_f16_gemm: output rows must match input rows.");
   TORCH_CHECK(out.stride(1) == 1,

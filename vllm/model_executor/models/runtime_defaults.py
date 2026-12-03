@@ -358,10 +358,17 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
             )
             if compile_graph is not False:
                 defaults.setdefault("VLLM_SM70_GEMMA_RMS_NORM_COMPILE_NATIVE", "1")
-        if is_sm70 and _is_sm70_mtp_verifier_contract(*args):
+        if is_sm70 and (
+            _is_sm70_mtp_verifier_contract(*args)
+            or (
+                cfg.speculative_config is not None
+                and cfg.speculative_config.method == "mtp"
+                and cfg.parallel_config.pipeline_parallel_size == 1
+            )
+        ):
             # Keep M=1..B draft graphs independent of verifier query width so
             # single-request draft steps run at exact M=1 instead of M=q and
-            # concurrent draft steps capture up to max_num_seqs.
+            # concurrent draft steps capture up to max_num_seqs (#1323).
             defaults.setdefault("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")
         _configure_sm70_glm5_dflash_tp4_push_allreduce(
             *args, is_sm70=is_sm70, defaults=defaults
@@ -384,7 +391,7 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
             and cfg.parallel_config.decode_context_parallel_size in (1, 2)
             and cfg.parallel_config.prefill_context_parallel_size == 1
             and getattr(cfg.model_config, "quantization", None)
-            in ("gguf", "modelopt", "modelopt_fp4")
+            in ("gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
         ):
             layers = cfg.kernel_config.layer_execution
             if layers.sources.get("hc_prefill_sequence_parallel") != "typed":
