@@ -1788,7 +1788,11 @@ def qsa_select_paged_tokens(
     contiguous_keys: torch.Tensor | None = None
     key_valid: torch.Tensor | None = None
     all_visible: torch.Tensor | None = None
-    if _use_sm70_qsa_indexer_cublas(
+    # A query folded by the fused prefill projection (single request, TP4,
+    # chunks over 2048 tokens) holds only this rank's two row eighths, so it
+    # must take the cuBLAS TP4 folded partition below. Declining here leaves a
+    # quarter-height q against full-height rows and crashes top-k (#1652).
+    if q_already_folded8 or _use_sm70_qsa_indexer_cublas(
         q, k_cache, page_table, bounded_columns, total_rows=rows
     ):
         all_visible = _qsa_visible_blocks(
@@ -1810,7 +1814,9 @@ def qsa_select_paged_tokens(
         cublas_columns = min(
             capacity_columns, triton.cdiv(max(block_topk, live_blocks), 4) * 4
         )
-        if _qsa_indexer_cublas_work_supported(rows, cublas_columns):
+        if q_already_folded8 or _qsa_indexer_cublas_work_supported(
+            rows, cublas_columns
+        ):
             score_columns = cublas_columns
             logger.info_once(
                 "Using SM70 QSA indexer prefill cuBLAS path "
