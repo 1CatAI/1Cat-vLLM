@@ -462,7 +462,7 @@ struct PeerPtrs {
 // ---------------------------------------------------------------- fused
 // down+up Stage 1: pure split-K MMA write into `part` across all 80 SMs (3 x S
 // x groups_m CTAs x 8 warps), 0 fences / 0 atomics / 8 KB smem.
-template <int HD_T, int S, int WARPS>
+template <int HD_T, int S, int WARPS, int Groups = 1>
 __global__ void __launch_bounds__(32 * WARPS, 4)
     down3_part_only(const half* __restrict__ x, const half* __restrict__ wd,
                     float* __restrict__ part, int total_m) {
@@ -472,15 +472,13 @@ __global__ void __launch_bounds__(32 * WARPS, 4)
   static_assert(WARPS == 8, "down3_part_only expects 8 warps");
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int tile = blockIdx.x, s = blockIdx.y, grp = blockIdx.z;
-  const int first_row = grp * 8;
-  const int gm = min(8, total_m - first_row);
+  const int base_row = grp * (Groups * 8);
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int quad = (lane >> 2) & 3;
   const int col = quad * 8 + r;
   const int kbase = s * KC + warp * KW;
   const half* w = wd + static_cast<size_t>(tile) * KD_T * 32;
-  const half* xg = x + first_row * KD_T;
-  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc[Groups][8] = {};
 #pragma unroll
   for (int g = 0; g < G; ++g) {
     const int kg = (kbase + g * 16) >> 4;
@@ -489,28 +487,39 @@ __global__ void __launch_bounds__(32 * WARPS, 4)
     const uint4 whi = ordered_weight_load(
         reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8));
     const int k = kbase + g * 16;
-    uint4 a = make_uint4(0, 0, 0, 0), b = a;
-    if (r < gm) {
-      a = __ldg(reinterpret_cast<const uint4*>(xg + r * KD_T + k));
-      b = __ldg(reinterpret_cast<const uint4*>(xg + r * KD_T + k + 8));
+#pragma unroll
+    for (int p = 0; p < Groups; ++p) {
+      const int row = base_row + p * 8 + r;
+      uint4 a = make_uint4(0, 0, 0, 0), b = a;
+      if (row < total_m) {
+        a = __ldg(reinterpret_cast<const uint4*>(
+            x + static_cast<size_t>(row) * KD_T + k));
+        b = __ldg(reinterpret_cast<const uint4*>(
+            x + static_cast<size_t>(row) * KD_T + k + 8));
+      }
+      mma(acc[p], a.x, a.y, wlo.x, wlo.y);
+      mma(acc[p], a.z, a.w, wlo.z, wlo.w);
+      mma(acc[p], b.x, b.y, whi.x, whi.y);
+      mma(acc[p], b.z, b.w, whi.z, whi.w);
     }
-    mma(acc, a.x, a.y, wlo.x, wlo.y);
-    mma(acc, a.z, a.w, wlo.z, wlo.w);
-    mma(acc, b.x, b.y, whi.x, whi.y);
-    mma(acc, b.z, b.w, whi.z, whi.w);
   }
   __shared__ float red[WARPS][8][32];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
-  __syncthreads();
-  // Warp `warp` reduces element `i = warp` in exact q = 0..7 order.
-  float v = red[0][warp][lane];
-#pragma unroll
-  for (int q = 1; q < WARPS; ++q) v += red[q][warp][lane];
-  const int row = (warp & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
   const int n = tile * 32 + quad * 8 +
                 ((warp & 1) | (((lane >> 1) & 1) << 1) | ((warp >> 2) << 2));
-  if (row < gm) part[(s * kPageRows + first_row + row) * NP + n] = v;
+  const int row_in_g = (warp & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+#pragma unroll
+  for (int p = 0; p < Groups; ++p) {
+    if (p > 0) __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[p][i];
+    __syncthreads();
+    // Warp `warp` reduces element `i = warp` in exact q = 0..7 order.
+    float v = red[0][warp][lane];
+#pragma unroll
+    for (int q = 1; q < WARPS; ++q) v += red[q][warp][lane];
+    const int row = base_row + p * 8 + row_in_g;
+    if (row < total_m) part[(s * kPageRows + row) * NP + n] = v;
+  }
 }
 
 // Fast unchunked multi-group Stage 2 for M <= 40 (Groups = 1..5):
@@ -1266,8 +1275,9 @@ __global__ void __launch_bounds__(32 * ((LORA_T == 320) ? 5 : 4))
   }
 
   constexpr int kChunkRows = 32;
+  constexpr int kChunkGroups = 4;
   __shared__ __align__(16) half ls[kChunkRows][LORA_T + 8];
-  __shared__ __align__(16) half tout[8][8];
+  __shared__ __align__(16) half tout[kChunkRows][8];
   __shared__ float red[WARPS][8][32];
 
   const uint32_t* ll_lora = d_self;
@@ -1300,13 +1310,39 @@ __global__ void __launch_bounds__(32 * ((LORA_T == 320) ? 5 : 4))
       }
     }
 
-    const int chunk_groups = (chunk_m + 7) / 8;
-    for (int grp = 0; grp < chunk_groups; ++grp) {
+    // Compute all 4 groups (32 rows) of this chunk in registers without inner
+    // barriers, matching up3_fused_groups, then push all chunk_m*2 uint4
+    // NVLink packets in parallel across all UP_THREADS threads.
+    float acc[kChunkGroups][8] = {};
+#pragma unroll
+    for (int gg = 0; gg < GW; ++gg) {
+      const int g = warp * GW + gg;
+#pragma unroll
+      for (int grp = 0; grp < kChunkGroups; ++grp) {
+        const int local_row = grp * 8 + r;
+        uint4 a = make_uint4(0, 0, 0, 0), b = a;
+        if (local_row < chunk_m) {
+          a = *reinterpret_cast<const uint4*>(&ls[local_row][g * 16]);
+          b = *reinterpret_cast<const uint4*>(&ls[local_row][g * 16 + 8]);
+        }
+        mma(acc[grp], a.x, a.y, wlo[gg].x, wlo[gg].y);
+        mma(acc[grp], a.z, a.w, wlo[gg].z, wlo[gg].w);
+        mma(acc[grp], b.x, b.y, whi[gg].x, whi[gg].y);
+        mma(acc[grp], b.z, b.w, whi[gg].z, whi[gg].w);
+      }
+    }
+
+#pragma unroll
+    for (int grp = 0; grp < kChunkGroups; ++grp) {
       const int local_first = grp * 8;
-      const int first_row = chunk_base + local_first;
-      const int gm = min(8, total_m - first_row);
-      half xv[2];
+      if (local_first >= chunk_m) break;
+      if (grp > 0) __syncthreads();
+#pragma unroll
+      for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[grp][i];
+      __syncthreads();
       if (warp < 4) {
+        const int first_row = chunk_base + local_first;
+        const int gm = min(8, total_m - first_row);
         const half* xg =
             x + first_row * KD_T + branch * HD_T + rk * SW + tile * 8;
 #pragma unroll
@@ -1314,64 +1350,41 @@ __global__ void __launch_bounds__(32 * ((LORA_T == 320) ? 5 : 4))
           const int i = warp * 2 + sub;
           const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
           const int hh = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-          xv[sub] =
+          const half xv =
               row < gm ? __ldg(xg + row * KD_T + hh) : __float2half_rn(0.f);
-        }
-      }
-      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (int gg = 0; gg < GW; ++gg) {
-        const int g = warp * GW + gg;
-        uint4 a = make_uint4(0, 0, 0, 0), b = a;
-        if (r < gm) {
-          a = *reinterpret_cast<const uint4*>(&ls[local_first + r][g * 16]);
-          b = *reinterpret_cast<const uint4*>(&ls[local_first + r][g * 16 + 8]);
-        }
-        mma(acc, a.x, a.y, wlo[gg].x, wlo[gg].y);
-        mma(acc, a.z, a.w, wlo[gg].z, wlo[gg].w);
-        mma(acc, b.x, b.y, whi[gg].x, whi[gg].y);
-        mma(acc, b.z, b.w, whi[gg].z, whi[gg].w);
-      }
-#pragma unroll
-      for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
-      __syncthreads();
-      if (warp < 4) {
-#pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-          const int i = warp * 2 + sub;
           float v_acc = red[0][i][lane];
 #pragma unroll
           for (int q = 1; q < WARPS; ++q) v_acc += red[q][i][lane];
-          const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-          const int hh = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
           const float sg = sigm(__half2float(__float2half_rn(v_acc)));
-          const float v = __half2float(xv[sub]);
+          const float vf = __half2float(xv);
           float mixed = 0.f;
 #pragma unroll
           for (int b = 0; b < 4; ++b) {
             const int src = (lane & ~12) | (b << 2);
             mixed = fmaf(__shfl_sync(0xffffffff, sg, src),
-                         __shfl_sync(0xffffffff, v, src), mixed);
+                         __shfl_sync(0xffffffff, vf, src), mixed);
           }
           if (branch == 0 && row < gm)
-            tout[row][hh] = __float2half_rn(div_full(mixed, 4.0f));
+            tout[local_first + row][hh] =
+                __float2half_rn(div_full(mixed, 4.0f));
         }
       }
-      __syncthreads();
-      if (warp == 0 && lane < 2 * gm) {
-        const int row = lane >> 1, h4 = (lane & 1) * 4;
-        uint4 wv;
-        wv.x = pk(tout[row][h4 + 0], utag);
-        wv.y = pk(tout[row][h4 + 1], utag);
-        wv.z = pk(tout[row][h4 + 2], utag);
-        wv.w = pk(tout[row][h4 + 3], utag);
-        const int o = (first_row + row) * HD_T + rk * SW + tile * 8 + h4;
-        st_vol4(u_p1 + o, wv);
-        st_vol4(u_p2 + o, wv);
-        if (full_mesh) st_vol4(u_p3 + o, wv);
-        *reinterpret_cast<uint2*>(out + o) =
-            *reinterpret_cast<const uint2*>(&tout[row][h4]);
-      }
+    }
+    __syncthreads();
+
+    for (int idx = threadIdx.x; idx < chunk_m * 2; idx += UP_THREADS) {
+      const int r_loc = idx >> 1, h4 = (idx & 1) * 4;
+      uint4 wv;
+      wv.x = pk(tout[r_loc][h4 + 0], utag);
+      wv.y = pk(tout[r_loc][h4 + 1], utag);
+      wv.z = pk(tout[r_loc][h4 + 2], utag);
+      wv.w = pk(tout[r_loc][h4 + 3], utag);
+      const int o = (chunk_base + r_loc) * HD_T + rk * SW + tile * 8 + h4;
+      st_vol4(u_p1 + o, wv);
+      st_vol4(u_p2 + o, wv);
+      if (full_mesh) st_vol4(u_p3 + o, wv);
+      *reinterpret_cast<uint2*>(out + o) =
+          *reinterpret_cast<const uint2*>(&tout[r_loc][h4]);
     }
   }
 
@@ -1918,10 +1931,20 @@ void sm70_hc_ll_fused_down_up_out(
     constexpr int S_V = decltype(s_tag)::value;
     constexpr int UP_T = (HD_V / 4) / 8;
     constexpr int UP_TH = 32 * ((LORA_V == 320) ? 5 : 4);
-    down3_part_only<HD_V, S_V, 8><<<dim3(3, S_V, groups_m), 256, 0, st>>>(
-        reinterpret_cast<const half*>(x.data_ptr()),
-        reinterpret_cast<const half*>(wd.data_ptr()), part.data_ptr<float>(),
-        M);
+    if (M <= 8) {
+      down3_part_only<HD_V, S_V, 8, 1><<<dim3(3, S_V, 1), 256, 0, st>>>(
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const half*>(wd.data_ptr()), part.data_ptr<float>(),
+          M);
+    } else {
+      // Groups=2 (16 rows/CTA) halves wd traffic while keeping 96..192 CTAs
+      // across all 80 V100 SMs at M=32..64 without Groups=4 register pressure.
+      down3_part_only<HD_V, S_V, 8, 2>
+          <<<dim3(3, S_V, (M + 15) / 16), 256, 0, st>>>(
+              reinterpret_cast<const half*>(x.data_ptr()),
+              reinterpret_cast<const half*>(wd.data_ptr()),
+              part.data_ptr<float>(), M);
+    }
     auto launch_up_groups = [&](auto g_tag) {
       constexpr int G = decltype(g_tag)::value;
       up3_fused_groups<HD_V, LORA_V, S_V, G><<<UP_T, UP_TH, 0, st>>>(
@@ -1948,6 +1971,10 @@ void sm70_hc_ll_fused_down_up_out(
       launch_up_groups(std::integral_constant<int, 4>{});
     } else if (M <= 40) {
       launch_up_groups(std::integral_constant<int, 5>{});
+    } else if (HD_V == 2048 && M <= 48) {
+      if constexpr (HD_V == 2048) {
+        launch_up_groups(std::integral_constant<int, 6>{});
+      }
     } else {
       up3_fused<HD_V, LORA_V, S_V><<<UP_T, UP_TH, 0, st>>>(
           part.data_ptr<float>(), reinterpret_cast<const half*>(wu.data_ptr()),

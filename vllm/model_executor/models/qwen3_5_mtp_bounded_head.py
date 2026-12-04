@@ -511,8 +511,12 @@ def _proposal(
             and vocab < 65536
             and chunk_rows <= (8 if x.size(1) in (2048, 2560) else 16)
         )
-        split_k = 8 if (x.size(1) in (2048, 2560) and chunk_rows <= 16) else 16
-        nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
+        if x.size(1) == 2048:
+            split_k = 8 if chunk_rows <= 8 else 16
+            nacc = 1 if chunk_rows <= 8 else 2
+        else:
+            split_k = 8 if (x.size(1) == 2560 and chunk_rows <= 16) else 16
+            nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
         call_native(
             sm70_ops.fp8_qpn8_gemm_sm70_out,
             native_policy,
@@ -890,8 +894,9 @@ class MTPBoundedTargetHead(nn.Module):
         num_pad = int(getattr(self.shard_indices, "num_org_vocab_padding", 0))
         valid_vocab = vocab - num_pad
         k_req = min(int(top_k), valid_vocab)
+        max_rows = 16 if width == 2048 else _MAX_BOUNDED_ROWS
         if (
-            not 1 <= rows <= _MAX_BOUNDED_ROWS
+            not 1 <= rows <= max_rows
             or not 1 <= k_req <= 64
             or valid_vocab < _CANDIDATE_TOPK_KEEP
         ):
@@ -924,17 +929,93 @@ class MTPBoundedTargetHead(nn.Module):
             self.native_ops.arguments,
         )
 
+    def maybe_get_sm70_dflash2_draft_topk(
+        self,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Fast draft-only exact FP32 top-k rerank reusing the shared QPN8 pack.
+
+        Skips target-only Cauchy-Schwarz certification & masked fallback kernels
+        on the draft model while preserving exact FP32 logits for top-k candidates.
+        """
+        width = int(self.weight.shape[1])
+        if (
+            bias is not None
+            or hidden_states.ndim < 2
+            or width != 2048
+            or hidden_states.shape[-1] != width
+            or hidden_states.dtype != torch.float16
+            or hidden_states.device != self.weight.device
+        ):
+            return None
+        num_pad = int(getattr(self.shard_indices, "num_org_vocab_padding", 0))
+        if num_pad != 0:
+            return None
+        x_2d = hidden_states.reshape(-1, width).contiguous()
+        rows = int(x_2d.shape[0])
+        vocab = int(self.weight.shape[0])
+        k_req = min(int(top_k), vocab)
+        if not 1 <= rows <= 32 or not 1 <= k_req <= 24:
+            return None
+        from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
+        from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
+
+        if rows <= 16:
+            coarse = torch.empty((rows, vocab), device=x_2d.device, dtype=torch.float16)
+            split_k = 8 if rows <= 8 else 16
+            nacc = 1 if rows <= 8 else 2
+            self.native_ops.invoke(
+                call_native,
+                sm70_ops.fp8_qpn8_gemm_sm70_out,
+                self.native_ops.arguments,
+                coarse,
+                x_2d,
+                self.codes,
+                self.scales,
+                split_k,
+                nacc,
+                True,
+                False,
+            )
+        else:
+            coarse = torch.mm(x_2d, self.weight.t())
+        selected = compact_half_topk(coarse)
+        if selected is None:
+            return None
+        _, cand_ids = selected
+        cand_ids = cand_ids.contiguous()
+        cand_fp32 = torch.empty(
+            (rows, cand_ids.shape[1]), device=x_2d.device, dtype=torch.float32
+        )
+        indexed_fp32_logits(x_2d, self.weight, cand_ids, cand_fp32)
+        vals, pos = torch.topk(cand_fp32, k=k_req, dim=-1)
+        ids = cand_ids.gather(-1, pos) + self.start
+        out_shape = (*hidden_states.shape[:-1], k_req)
+        return vals.reshape(out_shape), ids.reshape(out_shape)
+
     def maybe_get_sm70_lm_head_top1_pair(self, hidden_states, bias=None):
+        width = int(self.weight.shape[1])
         if (
             bias is not None
             or hidden_states.ndim != 2
             or hidden_states.shape[1] not in (2048, 2560, 5120)
-            or hidden_states.shape[1] != self.weight.shape[1]
+            or hidden_states.shape[1] != width
             or not 1 <= hidden_states.shape[0] <= _MAX_BOUNDED_ROWS
             or hidden_states.dtype != torch.float16
             or hidden_states.device != self.weight.device
         ):
             return None
+        if width == 2048 and hidden_states.shape[0] > 16:
+            # At M > 16 for H=2048, dense FP16 cuBLAS Tensor Cores beat bounded
+            # QPN8 certification while preserving the exact FP16 argmax oracle.
+            logits = torch.mm(hidden_states, self.weight.t())
+            num_pad = int(getattr(self.shard_indices, "num_org_vocab_padding", 0))
+            if num_pad > 0:
+                logits[..., -num_pad:] = -float("inf")
+            vals, ids = logits.max(dim=-1)
+            return torch.stack([vals.float(), (ids + self.start).float()], dim=-1)
         return self._run_bounded_target_head(hidden_states)
 
 

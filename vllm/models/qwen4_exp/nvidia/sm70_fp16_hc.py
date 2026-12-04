@@ -39,7 +39,7 @@ def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
     speculative = config.speculative_config
     return bool(
         speculative is not None
-        and getattr(speculative, "method", None) == "mtp"
+        and getattr(speculative, "method", None) in ("mtp", "dflash")
         # M=5/10 arithmetic is checked at dispatch, independently of draft width.
         and not getattr(config.parallel_config, "use_ubatching", False)
     )

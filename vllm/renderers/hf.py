@@ -603,11 +603,15 @@ def _resolve_chat_template_content_format(
         else load_chat_template(chat_template, is_literal=True)
     )
 
-    detected_format = (
-        "string"
-        if jinja_text is None
-        else _detect_content_format(jinja_text, default="string")
-    )
+    if jinja_text is None:
+        detected_format: ChatTemplateContentFormat = (
+            "openai"
+            if model_config.is_multimodal_model
+            and _has_custom_apply_chat_template(tokenizer)
+            else "string"
+        )
+    else:
+        detected_format = _detect_content_format(jinja_text, default="string")
 
     return detected_format
 

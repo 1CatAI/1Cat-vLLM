@@ -147,7 +147,7 @@ def has_packed_qsa_4224(device_idx: int, qkv_ptr: int, idx_ptr: int) -> bool:
 def prepack_shared_expert_weights(model: torch.nn.Module) -> None:
     if not has_sm70_flashnext_prefill_ops():
         return
-    # 1) Zero-extra-VRAM standalone [2*inter_s + 8, H] = [shared_gu; shared_eg(1); pad(7)]
+    # 1) Zero-extra-VRAM standalone [2*inter_s + 8, H] = [gu; eg(1); pad(7)]
     # Supports both H=2560 (328x2560) and H=2048 (TP1:1032, TP2:520, TP4:264).
     for mod in model.modules():
         gu_proj = getattr(mod, "gate_up_proj", None)
@@ -598,7 +598,19 @@ def _fn_shared_expert_prefill(
                 gate_logits = torch.nn.functional.linear(x_c, gate_weight)
         down_out = torch.nn.functional.linear(act_out, down_weight)
         del act_out
-        if defer_gate_allowed and m >= 64 and h_dim in (2048, 2560):
+        import vllm.envs as envs
+
+        # Deferring shared-expert sigmoid gating into skinny_moe_qpn_prefill_sm70
+        # is only valid when shared_experts executes BEFORE routed MoE
+        # (NO_OVERLAP, i.e. m > VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD).
+        # In MULTI_STREAM_OVERLAPPED (m <= threshold), shared_experts runs
+        # AFTER routed MoE, so deferring would leave down_out ungated.
+        if (
+            defer_gate_allowed
+            and m >= 64
+            and m > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and h_dim in (2048, 2560)
+        ):
             _PENDING_SHARED_GATE_LOGITS[(dev_idx, int(down_weight.data_ptr()))] = (
                 gate_logits
             )

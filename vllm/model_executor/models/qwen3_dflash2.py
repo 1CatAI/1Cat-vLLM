@@ -237,7 +237,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             )
         self.self_attn._sm70_dflash2_qk_rope = bool(
             self.use_sm70_bf16_emulation
-            and config.hidden_size == 5120
+            and config.hidden_size in (2048, 5120)
             and vllm_config.speculative_config is not None
             and get_dflash_num_query_tokens(vllm_config.speculative_config) == 8
             and vllm_config.model_config.dtype == torch.float16
@@ -246,7 +246,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
                 70, device_id=torch.accelerator.current_device_index()
             )
             and (self.self_attn.q_size, self.self_attn.kv_size)
-            in {(1024, 256), (2048, 512)}
+            in {(512, 128), (1024, 128), (1024, 256), (2048, 512)}
             and self.self_attn.head_dim == 128
             and self.self_attn.is_neox_style
             and self.self_attn.rotary_emb.rotary_dim == 128
@@ -482,6 +482,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             in {
                 (25600, 5120),
                 (20480, 4096),
+                (10240, 2048),
             }
         )
         if not use_sharded_fc:
@@ -620,10 +621,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             )
 
         selector = self.model.candidate_selector
+        draft_topk_fn = getattr(
+            self.lm_head,
+            "maybe_get_sm70_dflash2_draft_topk",
+            self.lm_head.maybe_get_sm70_dflash2_top20,
+        )
         local_candidates = (
-            self.lm_head.maybe_get_sm70_dflash2_top20(hidden_states, selector.top_k)
-            if unquantized_head
-            else None
+            draft_topk_fn(hidden_states, selector.top_k) if unquantized_head else None
         )
         if local_candidates is None:
             logits = self.lm_head.quant_method.apply(

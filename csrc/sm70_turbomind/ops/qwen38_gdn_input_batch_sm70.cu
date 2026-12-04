@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // Checkpoint-FP16 Qwen3.8 TP4 GDN/QSA/MoE batch projections for SM70.
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/mm.h>
 #include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_fp16.h>
@@ -1087,10 +1088,11 @@ __global__ __launch_bounds__(128, 4) void shared_down_gated_m1_kernel(
 
 // Specialized 4-warp (128-thread) shared down+gate kernel for H=2048,
 // K_DOWN=128, tiled over 8-row blocks via blockIdx.y: (64, ceil(m/8)) CTAs.
+template <bool AddZeroF32 = false>
 __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
     const half* __restrict__ hidden_x, const half* __restrict__ act_out,
     const half* __restrict__ down_w, const half* __restrict__ gate_w,
-    half* __restrict__ out, int m) {
+    half* __restrict__ out, float* __restrict__ routed_f32, int m) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int col_base = blockIdx.x * 32;
@@ -1139,8 +1141,8 @@ __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
 #pragma unroll
   for (int s = 0; s < 2; ++s) {
     const int g = warp * 2 + s;
-    const uint4 lo = __ldcs(reinterpret_cast<const uint4*>(wrow + g * 16));
-    const uint4 hi = __ldcs(reinterpret_cast<const uint4*>(wrow + g * 16 + 8));
+    const uint4 lo = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16));
+    const uint4 hi = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16 + 8));
     uint4 a = make_uint4(0, 0, 0, 0), b = a;
     if (r < gm) {
       a = *reinterpret_cast<const uint4*>(&act_s[r][g * 16]);
@@ -1166,8 +1168,16 @@ __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
         float sum = acc[i];
 #pragma unroll
         for (int w = 0; w < 3; ++w) sum = __fadd_rn(sum, red[w][i][lane]);
-        out[static_cast<size_t>(row_base + rr) * 2048 + col_base + cc] =
-            __hmul(__float2half_rn(sum), gate_s[rr]);
+        const size_t oidx =
+            static_cast<size_t>(row_base + rr) * 2048 + col_base + cc;
+        const half shared_val = __hmul(__float2half_rn(sum), gate_s[rr]);
+        if constexpr (AddZeroF32) {
+          const float routed = routed_f32[oidx];
+          routed_f32[oidx] = 0.0f;
+          out[oidx] = __hadd(shared_val, __float2half_rn(routed));
+        } else {
+          out[oidx] = shared_val;
+        }
       }
     }
   }
@@ -2733,8 +2743,9 @@ void shared_down_gated(torch::Tensor out, torch::Tensor hidden_x,
       } else {
         // Weight [2048, 128] is 512 KiB (100% L2-resident): tile 8-row blocks
         // across blockIdx.y with 4 warps/CTA instead of serializing 2 warps.
-        shared_down_gated_k128_m8_kernel<<<dim3(64, (m + 7) / 8), 128, 0,
-                                           stream>>>(hx, ao, dw, gw, op, m);
+        shared_down_gated_k128_m8_kernel<false>
+            <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(hx, ao, dw, gw, op,
+                                                        nullptr, m);
       }
     } else {
       auto launch = [&](auto k_tag) {
@@ -3088,6 +3099,319 @@ void router_shared_up_batch_fp32(torch::Tensor router_out,
   router_shared_up_batch_impl(router_out, shared_out, x, rw, sw, true);
 }
 
+void shared_down_gated_add_f32(torch::Tensor out, torch::Tensor hidden_x,
+                               torch::Tensor act_out, torch::Tensor down_w,
+                               torch::Tensor gate_w, torch::Tensor routed_f32) {
+  TORCH_CHECK(hidden_x.is_cuda() && hidden_x.dim() == 2 &&
+                  hidden_x.size(1) == 2048 && hidden_x.size(0) >= 1 &&
+                  hidden_x.size(0) <= 64,
+              "Qwen4 shared_down_gated_add_f32 requires CUDA [1..64, 2048]");
+  const c10::cuda::CUDAGuard guard(hidden_x.device());
+  const int m = static_cast<int>(hidden_x.size(0));
+  TORCH_CHECK(act_out.sizes() == at::IntArrayRef({m, 128}) &&
+              down_w.sizes() == at::IntArrayRef({2048, 128}) &&
+              gate_w.sizes() == at::IntArrayRef({1, 2048}) &&
+              out.sizes() == at::IntArrayRef({m, 2048}) &&
+              routed_f32.sizes() == at::IntArrayRef({m, 2048}));
+  TORCH_CHECK(routed_f32.is_cuda() && routed_f32.is_contiguous() &&
+              routed_f32.scalar_type() == at::kFloat);
+  for (const auto& t : {out, hidden_x, act_out, down_w, gate_w}) {
+    TORCH_CHECK(t.is_cuda() && t.device() == hidden_x.device() &&
+                t.is_contiguous() && t.scalar_type() == at::kHalf &&
+                reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0);
+  }
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  shared_down_gated_k128_m8_kernel<true>
+      <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(
+          reinterpret_cast<const half*>(hidden_x.data_ptr()),
+          reinterpret_cast<const half*>(act_out.data_ptr()),
+          reinterpret_cast<const half*>(down_w.data_ptr()),
+          reinterpret_cast<const half*>(gate_w.data_ptr()),
+          reinterpret_cast<half*>(out.data_ptr()), routed_f32.data_ptr<float>(),
+          m);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ============================================================================
+// Pure SM70 CUDA single-warp (ZERO __syncthreads, ZERO smem) GDN delta-rule
+// kernel for K=128, V=128. 1 warp (32 lanes x float4 = 128 K) owns BV V-rows,
+// amortizing q/k L2-norm + gating across BV rows, using __stcs streaming
+// 128-bit state stores to avoid L2 write-allocate traffic.
+// ============================================================================
+__device__ __forceinline__ float gdn_warp_sum_xor(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, off);
+  }
+  return v;
+}
+
+template <int BV, bool PrecomputedGating, bool UseL2Norm, bool QuantizeBeta,
+          bool ABIsHalf>
+__global__ __launch_bounds__(32) void sm70_gdn_delta_rule_k128_v128_kernel(
+    half* __restrict__ out, float* __restrict__ state,
+    const half* __restrict__ mixed_qkv, const void* __restrict__ a_ptr,
+    const void* __restrict__ b_ptr, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, const int* __restrict__ cu_seqlens,
+    const int* __restrict__ ssm_state_indices,
+    const int* __restrict__ num_accepted_tokens, int H, int HV, int qkv_stride,
+    int64_t stride_state_tok, int64_t stride_idx_seq, float scale, float beta,
+    float threshold) {
+  const int i_nh = blockIdx.y;
+  const int i_n = i_nh / HV;
+  const int i_hv = i_nh - i_n * HV;
+  const int i_h = i_hv / (HV / H);
+
+  const int bos = cu_seqlens[i_n];
+  const int eos = cu_seqlens[i_n + 1];
+  const int seq_T = eos - bos;
+  if (seq_T <= 0) return;
+
+  const int init_t =
+      (num_accepted_tokens != nullptr) ? (num_accepted_tokens[i_n] - 1) : 0;
+  const int64_t init_state_idx =
+      ssm_state_indices[static_cast<int64_t>(i_n) * stride_idx_seq + init_t];
+  if (init_state_idx < 0) return;
+
+  const int lane = threadIdx.x;
+  const int v_base = blockIdx.x * BV;
+
+  const int64_t hv_base_off =
+      (static_cast<int64_t>(i_hv) * 128 + v_base) * 128 + lane * 4;
+  float4 h[BV];
+  const float* init_ptr =
+      state + init_state_idx * stride_state_tok + hv_base_off;
+#pragma unroll
+  for (int vi = 0; vi < BV; ++vi) {
+    h[vi] = __ldg(reinterpret_cast<const float4*>(init_ptr + vi * 128));
+  }
+
+  const int q_off = i_h * 128;
+  const int k_off = (H + i_h) * 128;
+  const int v_off = (2 * H) * 128 + i_hv * 128 + v_base;
+  const float neg_exp_a_log =
+      PrecomputedGating ? 0.0f : -expf(__ldg(A_log + i_hv));
+  const float dt_b = PrecomputedGating ? 0.0f : __ldg(dt_bias + i_hv);
+
+  for (int i_t = 0; i_t < seq_T; ++i_t) {
+    const int tok = bos + i_t;
+    const half* row_qkv = mixed_qkv + static_cast<size_t>(tok) * qkv_stride;
+
+    const uint2 qraw =
+        __ldg(reinterpret_cast<const uint2*>(row_qkv + q_off + lane * 4));
+    const uint2 kraw =
+        __ldg(reinterpret_cast<const uint2*>(row_qkv + k_off + lane * 4));
+    const half* qh = reinterpret_cast<const half*>(&qraw);
+    const half* kh = reinterpret_cast<const half*>(&kraw);
+    float q0 = __half2float(qh[0]), q1 = __half2float(qh[1]);
+    float q2 = __half2float(qh[2]), q3 = __half2float(qh[3]);
+    float k0 = __half2float(kh[0]), k1 = __half2float(kh[1]);
+    float k2 = __half2float(kh[2]), k3 = __half2float(kh[3]);
+
+    if constexpr (UseL2Norm) {
+      const float q_sq =
+          gdn_warp_sum_xor(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+      const float k_sq =
+          gdn_warp_sum_xor(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+      const float q_inv = scale / sqrtf(q_sq + 1e-6f);
+      const float k_inv = 1.0f / sqrtf(k_sq + 1e-6f);
+      q0 *= q_inv;
+      q1 *= q_inv;
+      q2 *= q_inv;
+      q3 *= q_inv;
+      k0 *= k_inv;
+      k1 *= k_inv;
+      k2 *= k_inv;
+      k3 *= k_inv;
+    } else {
+      q0 *= scale;
+      q1 *= scale;
+      q2 *= scale;
+      q3 *= scale;
+    }
+
+    float eg = 0.0f, bt = 0.0f;
+    if (lane == 0) {
+      const size_t gidx = static_cast<size_t>(tok) * HV + i_hv;
+      float av, bv;
+      if constexpr (ABIsHalf) {
+        av = __half2float(__ldg(reinterpret_cast<const half*>(a_ptr) + gidx));
+        bv = __half2float(__ldg(reinterpret_cast<const half*>(b_ptr) + gidx));
+      } else {
+        av = __ldg(reinterpret_cast<const float*>(a_ptr) + gidx);
+        bv = __ldg(reinterpret_cast<const float*>(b_ptr) + gidx);
+      }
+      if constexpr (PrecomputedGating) {
+        eg = expf(av);
+        bt = bv;
+      } else {
+        const float x = av + dt_b;
+        const float bx = beta * x;
+        const float sp =
+            (bx <= threshold) ? ((1.0f / beta) * logf(1.0f + expf(bx))) : x;
+        eg = expf(neg_exp_a_log * sp);
+        bt = 1.0f / (1.0f + expf(-bv));
+        if constexpr (QuantizeBeta) {
+          bt = __half2float(__float2half_rn(bt));
+        }
+      }
+    }
+    eg = __shfl_sync(0xffffffffu, eg, 0);
+    bt = __shfl_sync(0xffffffffu, bt, 0);
+
+    // Load BV v-values cooperatively (first BV lanes) and broadcast via
+    // shuffle.
+    float v_lane =
+        (lane < BV) ? __half2float(__ldg(row_qkv + v_off + lane)) : 0.0f;
+
+    const int64_t final_idx =
+        ssm_state_indices[static_cast<int64_t>(i_n) * stride_idx_seq + i_t];
+    float* dst_ptr = (final_idx >= 0)
+                         ? (state + final_idx * stride_state_tok + hv_base_off)
+                         : nullptr;
+    half* out_row = out + (static_cast<size_t>(tok) * HV + i_hv) * 128 + v_base;
+
+#pragma unroll
+    for (int vi = 0; vi < BV; ++vi) {
+      h[vi].x *= eg;
+      h[vi].y *= eg;
+      h[vi].z *= eg;
+      h[vi].w *= eg;
+      float kv =
+          fmaf(h[vi].w, k3, fmaf(h[vi].z, k2, fmaf(h[vi].y, k1, h[vi].x * k0)));
+      kv = gdn_warp_sum_xor(kv);
+      const float v_val = __shfl_sync(0xffffffffu, v_lane, vi);
+      const float delta = (v_val - kv) * bt;
+      h[vi].x = fmaf(delta, k0, h[vi].x);
+      h[vi].y = fmaf(delta, k1, h[vi].y);
+      h[vi].z = fmaf(delta, k2, h[vi].z);
+      h[vi].w = fmaf(delta, k3, h[vi].w);
+      if (dst_ptr != nullptr) {
+        __stcs(reinterpret_cast<float4*>(dst_ptr + vi * 128), h[vi]);
+      }
+      float ov =
+          fmaf(h[vi].w, q3, fmaf(h[vi].z, q2, fmaf(h[vi].y, q1, h[vi].x * q0)));
+      ov = gdn_warp_sum_xor(ov);
+      if (lane == 0) {
+        out_row[vi] = __float2half_rn(ov);
+      }
+    }
+  }
+}
+
+void sm70_gdn_delta_rule_mixed_qkv_out(
+    torch::Tensor out, torch::Tensor state, torch::Tensor mixed_qkv,
+    torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor cu_seqlens,
+    torch::Tensor ssm_state_indices,
+    c10::optional<torch::Tensor> num_accepted_tokens, int64_t H, int64_t HV,
+    double scale, double beta, double threshold, bool use_qk_l2norm,
+    bool precomputed_gating, bool quantize_beta) {
+  TORCH_CHECK(out.is_cuda() && state.is_cuda() && mixed_qkv.is_cuda());
+  const c10::cuda::CUDAGuard guard(out.device());
+  const int64_t N = cu_seqlens.numel() - 1;
+  if (N <= 0 || HV <= 0) return;
+  TORCH_CHECK(H > 0 && HV % H == 0);
+  TORCH_CHECK(out.scalar_type() == at::kHalf && out.is_contiguous());
+  TORCH_CHECK(state.scalar_type() == at::kFloat &&
+              reinterpret_cast<uintptr_t>(state.data_ptr()) % 16 == 0);
+  TORCH_CHECK(mixed_qkv.scalar_type() == at::kHalf &&
+              mixed_qkv.stride(1) == 1 && mixed_qkv.stride(0) % 4 == 0 &&
+              reinterpret_cast<uintptr_t>(mixed_qkv.data_ptr()) % 8 == 0);
+  TORCH_CHECK(cu_seqlens.scalar_type() == at::kInt &&
+              cu_seqlens.is_contiguous());
+  TORCH_CHECK(ssm_state_indices.scalar_type() == at::kInt);
+  const int64_t stride_idx_seq = ssm_state_indices.stride(0);
+  const int* acc_ptr = nullptr;
+  if (num_accepted_tokens.has_value() && num_accepted_tokens->defined()) {
+    TORCH_CHECK(num_accepted_tokens->scalar_type() == at::kInt &&
+                num_accepted_tokens->is_contiguous());
+    acc_ptr = num_accepted_tokens->data_ptr<int>();
+  }
+  const bool ab_half = (a.scalar_type() == at::kHalf);
+  TORCH_CHECK(a.scalar_type() == b.scalar_type() &&
+              (ab_half || a.scalar_type() == at::kFloat));
+  TORCH_CHECK(a.is_contiguous() && b.is_contiguous());
+  const float* a_log_p = nullptr;
+  const float* dtb_p = nullptr;
+  torch::Tensor a_log_f32, dtb_f32;
+  if (!precomputed_gating) {
+    a_log_f32 = (A_log.scalar_type() == at::kFloat && A_log.is_contiguous())
+                    ? A_log
+                    : A_log.to(torch::kFloat).contiguous();
+    dtb_f32 = (dt_bias.scalar_type() == at::kFloat && dt_bias.is_contiguous())
+                  ? dt_bias
+                  : dt_bias.to(torch::kFloat).contiguous();
+    a_log_p = a_log_f32.data_ptr<float>();
+    dtb_p = dtb_f32.data_ptr<float>();
+  }
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  // Select BV to saturate 80 V100 SMs while amortizing q/k L2 norm:
+  // N=1 (8 heads): BV=2 -> 512 warps; N=2..4: BV=4 -> 512..1024 warps;
+  // N>=5: BV=8 -> >=640 warps with 8x q/k amortization.
+  const int bv = (N * HV <= 8) ? 2 : (N * HV <= 32 ? 4 : 8);
+#define LAUNCH_GDN_BV(BVv, PG, L2, QB, ABH)                                  \
+  sm70_gdn_delta_rule_k128_v128_kernel<BVv, PG, L2, QB, ABH>                 \
+      <<<dim3(128 / BVv, static_cast<unsigned>(N * HV)), 32, 0, stream>>>(   \
+          reinterpret_cast<half*>(out.data_ptr()), state.data_ptr<float>(),  \
+          reinterpret_cast<const half*>(mixed_qkv.data_ptr()), a.data_ptr(), \
+          b.data_ptr(), a_log_p, dtb_p, cu_seqlens.data_ptr<int>(),          \
+          ssm_state_indices.data_ptr<int>(), acc_ptr, (int)H, (int)HV,       \
+          (int)mixed_qkv.stride(0), state.stride(0), stride_idx_seq,         \
+          (float)scale, (float)beta, (float)threshold)
+#define LAUNCH_GDN(PG, L2, QB, ABH)      \
+  do {                                   \
+    if (bv == 2)                         \
+      LAUNCH_GDN_BV(2, PG, L2, QB, ABH); \
+    else if (bv == 4)                    \
+      LAUNCH_GDN_BV(4, PG, L2, QB, ABH); \
+    else                                 \
+      LAUNCH_GDN_BV(8, PG, L2, QB, ABH); \
+  } while (0)
+  if (precomputed_gating) {
+    if (use_qk_l2norm) {
+      if (ab_half)
+        LAUNCH_GDN(true, true, false, true);
+      else
+        LAUNCH_GDN(true, true, false, false);
+    } else {
+      if (ab_half)
+        LAUNCH_GDN(true, false, false, true);
+      else
+        LAUNCH_GDN(true, false, false, false);
+    }
+  } else {
+    if (use_qk_l2norm) {
+      if (quantize_beta) {
+        if (ab_half)
+          LAUNCH_GDN(false, true, true, true);
+        else
+          LAUNCH_GDN(false, true, true, false);
+      } else {
+        if (ab_half)
+          LAUNCH_GDN(false, true, false, true);
+        else
+          LAUNCH_GDN(false, true, false, false);
+      }
+    } else {
+      if (quantize_beta) {
+        if (ab_half)
+          LAUNCH_GDN(false, false, true, true);
+        else
+          LAUNCH_GDN(false, false, true, false);
+      } else {
+        if (ab_half)
+          LAUNCH_GDN(false, false, false, true);
+        else
+          LAUNCH_GDN(false, false, false, false);
+      }
+    }
+  }
+#undef LAUNCH_GDN
+#undef LAUNCH_GDN_BV
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(_C, m) {
@@ -3113,6 +3437,17 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "qwen38_shared_down_gated_sm70_out(Tensor(a!) out, Tensor hidden_x, "
       "Tensor act_out, Tensor down_w, Tensor gate_w) -> ()");
+  m.def(
+      "qwen38_shared_down_gated_add_f32_sm70_out(Tensor(a!) out, Tensor "
+      "hidden_x, Tensor act_out, Tensor down_w, Tensor gate_w, "
+      "Tensor(b!) routed_f32) -> ()");
+  m.def(
+      "sm70_gdn_delta_rule_mixed_qkv_out(Tensor(a!) out, Tensor(b!) state, "
+      "Tensor mixed_qkv, Tensor a, Tensor b, Tensor A_log, Tensor dt_bias, "
+      "Tensor cu_seqlens, Tensor ssm_state_indices, "
+      "Tensor? num_accepted_tokens, int H, int HV, float scale, float beta, "
+      "float threshold, bool use_qk_l2norm, bool precomputed_gating, "
+      "bool quantize_beta) -> ()");
   m.def(
       "qwen38_router_batch_sm70_out(Tensor(a!) out, Tensor x, Tensor packed) "
       "-> ()");
@@ -3141,6 +3476,10 @@ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("qwen38_shared_gate_mul_sm70_out", &shared_gate_mul);
   m.impl("qwen38_shared_gate_dot_mul_sm70_out", &shared_gate_dot_mul);
   m.impl("qwen38_shared_down_gated_sm70_out", &shared_down_gated);
+  m.impl("qwen38_shared_down_gated_add_f32_sm70_out",
+         &shared_down_gated_add_f32);
+  m.impl("sm70_gdn_delta_rule_mixed_qkv_out",
+         &sm70_gdn_delta_rule_mixed_qkv_out);
   m.impl("qwen38_router_batch_sm70_out", &router_batch);
   m.impl("qwen38_dense_batch_sm70_out", &dense_batch);
   m.impl("qwen38_gdn_input_batch_sm70_out", &gdn_input_batch);

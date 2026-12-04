@@ -60,7 +60,7 @@ def _sm70_prepare_smallq_decode_metadata_kernel(
     seq_len = tl.load(seq_lens_ptr + req_idx)
     effective_seq_len = tl.maximum(seq_len, query_len)
     decode_seq_len = effective_seq_len - query_len + token_idx - query_start + 1
-    is_padding = token_idx >= real_num_query_tokens
+    is_padding = (token_idx >= real_num_query_tokens) | (seq_len <= 0)
     tl.store(
         out_seq_lens_ptr + token_idx,
         tl.where(is_padding, 0, decode_seq_len),
@@ -191,7 +191,7 @@ def _sm70_prepare_grouped_smallq_decode_metadata_kernel(
     seq_len = tl.load(seq_lens_ptr + req_idx)
     effective_seq_len = tl.maximum(seq_len, query_len)
     decode_seq_len = effective_seq_len - query_len + token_idx - query_start + 1
-    is_padding = token_idx >= real_num_query_tokens
+    is_padding = (token_idx >= real_num_query_tokens) | (seq_len <= 0)
     tl.store(
         out_seq_lens + token_idx,
         tl.where(is_padding, 0, decode_seq_len),

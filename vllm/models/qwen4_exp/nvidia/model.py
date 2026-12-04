@@ -3,6 +3,7 @@
 """Inference-only Qwen4Exp model."""
 
 import copy
+import os
 from collections.abc import Iterable
 from itertools import islice
 from typing import Any
@@ -17,7 +18,7 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import DynamicShapesType
 from vllm.config.execution_policy import communication_policy, graph_policy
 from vllm.config.sm70_sparse import sparse_policy
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
@@ -45,6 +46,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
@@ -490,6 +492,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
         hc_sequence_parallel: bool = False,
+        aux_out: list[torch.Tensor] | None = None,
+        aux_tap_mode: str | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor | None],
@@ -550,6 +554,31 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
         if hc_sequence_parallel:
             block_input = block_input[: positions.shape[-1]]
+        if aux_out is not None and aux_tap_mode != "mlp_input":
+            if aux_tap_mode == "block_input":
+                aux_out.append(block_input)
+            else:
+                if aux_tap_mode == "hc_sum":
+                    tapped = hidden_states.view(
+                        -1, self.config.hc_count, self.config.hidden_size
+                    ).sum(dim=1)
+                elif aux_tap_mode == "stream0":
+                    tapped = hidden_states[:, : self.config.hidden_size]
+                elif aux_tap_mode == "hc_norm_mean":
+                    tapped = (
+                        attn_hc.hc_norm(hidden_states)
+                        .view(-1, self.config.hc_count, self.config.hidden_size)
+                        .mean(dim=1)
+                    )
+                else:
+                    tapped = hidden_states.view(
+                        -1, self.config.hc_count, self.config.hidden_size
+                    ).mean(dim=1)
+                if hc_sequence_parallel:
+                    tapped = tensor_model_parallel_all_gather(tapped, dim=0)[
+                        : positions.shape[-1]
+                    ]
+                aux_out.append(tapped)
         if self.layer_type == "linear_attention":
             use_direct_attention_output = (
                 (hc_sequence_parallel or communication_policy().long_prefill_norm)
@@ -595,6 +624,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         )
         if hc_sequence_parallel:
             block_input = block_input[: positions.shape[-1]]
+        if aux_out is not None and aux_tap_mode == "mlp_input":
+            aux_out.append(block_input)
         mlp_out = (
             self.mlp.forward_partials(block_input)
             if (
@@ -1209,6 +1240,14 @@ class Qwen4ExpModel(nn.Module):
             )
         else:
             self._mtp_hidden_buffer = None
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self._aux_tap_mode: str = (
+            os.environ.get("VLLM_QWEN4_DFLASH_TAP_MODE", "block_input").strip().lower()
+            or "block_input"
+        )
+        self._aux_layer_offset: int = int(
+            os.environ.get("VLLM_QWEN4_DFLASH_LAYER_OFFSET", "0").strip() or "0"
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1242,10 +1281,27 @@ class Qwen4ExpModel(nn.Module):
         block_output = None
         injection = None
         last_layer = None
+        aux_hidden_states: list[torch.Tensor] = []
+        aux_layers = self.aux_hidden_state_layers
+        tap_mode = self._aux_tap_mode
+        layer_offset = self._aux_layer_offset
+        effective_aux_layers = (
+            tuple(idx + layer_offset for idx in aux_layers)
+            if aux_layers and layer_offset
+            else aux_layers
+        )
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
             last_layer = layer
+            want_aux = bool(
+                effective_aux_layers
+                and (
+                    (layer_idx + 1 in effective_aux_layers)
+                    if tap_mode == "mlp_input"
+                    else (layer_idx in effective_aux_layers)
+                )
+            )
             hidden_states, block_output, injection = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
@@ -1255,6 +1311,8 @@ class Qwen4ExpModel(nn.Module):
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
                 hc_sequence_parallel=hc_sequence_parallel,
+                aux_out=aux_hidden_states if want_aux else None,
+                aux_tap_mode=tap_mode if want_aux else None,
             )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -1315,6 +1373,37 @@ class Qwen4ExpModel(nn.Module):
                 # the drafter; decode keeps its original copy and graph.
                 num_tokens = multi_hidden.shape[0]
                 self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if (
+            effective_aux_layers
+            and self.end_layer in effective_aux_layers
+            and tap_mode != "mlp_input"
+        ):
+            if tap_mode == "block_input":
+                aux_hidden_states.append(sample_hidden_states)
+            else:
+                if tap_mode == "hc_sum":
+                    tapped = multi_hidden.view(
+                        -1, self.config.hc_count, self.config.hidden_size
+                    ).sum(dim=1)
+                elif tap_mode == "stream0":
+                    tapped = multi_hidden[:, : self.config.hidden_size]
+                elif tap_mode == "hc_norm_mean":
+                    tapped = (
+                        final_mixer.hc_norm(multi_hidden)
+                        .view(-1, self.config.hc_count, self.config.hidden_size)
+                        .mean(dim=1)
+                    )
+                else:
+                    tapped = multi_hidden.view(
+                        -1, self.config.hc_count, self.config.hidden_size
+                    ).mean(dim=1)
+                if hc_sequence_parallel:
+                    tapped = tensor_model_parallel_all_gather(tapped, dim=0)[
+                        : positions.shape[-1]
+                    ]
+                aux_hidden_states.append(tapped)
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1463,6 +1552,7 @@ def _make_qwen38_decode_compile_config(vllm_config: VllmConfig) -> VllmConfig:
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
@@ -1727,6 +1817,13 @@ class Qwen4ExpForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.aux_hidden_state_layers = layers
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
+
     @classmethod
     def get_ple_mamba_state_dtype_from_config(
         cls,
@@ -1953,6 +2050,7 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
 )
 class Qwen4ExpForConditionalGeneration(
     Qwen3_5ForConditionalGeneration,
+    SupportsEagle3,
     HasInnerState,
     Qwen4ExpMixtureOfExperts,
 ):
@@ -2097,6 +2195,12 @@ class Qwen4ExpForConditionalGeneration(
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.language_model.get_mtp_target_hidden_states()
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.language_model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.language_model.get_eagle3_aux_hidden_state_layers()
 
     def prepare_loaded_linear_weights(self) -> None:
         self.language_model.prepare_loaded_linear_weights()

@@ -2205,7 +2205,9 @@ def _get_kv_cache_config_csa_linear(
             sum(layout.owner_page_size(i) for i in range(len(layout.main_kv_owners)))
             * state_blocks
         )
-        history_page = layout.device_compressed_page_bytes
+        history_page = (
+            layout.device_compressed_page_bytes + layout.device_auxiliary_page_bytes
+        )
         # Reserve device VRAM that HostQSAKV allocates at bind_kv_cache() and
         # on first prefill (_STAGES) so history_blocks never over-commits into
         # post-KV VRAM and triggers OOM.
@@ -2345,6 +2347,15 @@ def _get_kv_cache_config_csa_linear(
         )
         for index, compressed_name in enumerate(layout.compressed_names)
     )
+    for aux_group in layout.auxiliary_groups:
+        aux_page = aux_group.kv_cache_spec.page_size_bytes
+        for aux_layer in aux_group.layer_names:
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=aux_page * num_blocks,
+                    shared_by=[aux_layer],
+                )
+            )
     return num_blocks, kv_cache_tensors
 
 
@@ -2656,6 +2667,7 @@ class _CSALinearTensorLayout:
     host_main_kv_names: tuple[str, ...] = ()
     host_compressed_names: tuple[str, ...] = ()
     device_owner_page_sizes: list[int] | None = None
+    auxiliary_groups: tuple[KVCacheGroupSpec, ...] = ()
 
     @property
     def device_compressed_page_bytes(self) -> int:
@@ -2666,11 +2678,19 @@ class _CSALinearTensorLayout:
         )
 
     @property
+    def device_auxiliary_page_bytes(self) -> int:
+        return sum(
+            len(group.layer_names) * group.kv_cache_spec.page_size_bytes
+            for group in self.auxiliary_groups
+        )
+
+    @property
     def bytes_per_block(self) -> int:
         pages = self.device_owner_page_sizes
         return (
             sum(pages if pages is not None else self.main_kv_page_sizes)
             + self.device_compressed_page_bytes
+            + self.device_auxiliary_page_bytes
         )
 
     def owner_page_size(self, owner: int) -> int:
@@ -2724,6 +2744,7 @@ class _CSALinearRoles(NamedTuple):
     compressed: dict[str, MLAAttentionSpec]
     compressor_state: dict[str, CircularBufferSpec]
     mamba: dict[str, MambaSpec]
+    auxiliary: dict[str, KVCacheSpec]
 
 
 def _classify_csa_linear_specs(
@@ -2732,7 +2753,9 @@ def _classify_csa_linear_specs(
     if not any(type(spec) is CircularBufferSpec for spec in kv_cache_spec.values()):
         return None
 
-    roles = _CSALinearRoles(main_kv={}, compressed={}, compressor_state={}, mamba={})
+    roles = _CSALinearRoles(
+        main_kv={}, compressed={}, compressor_state={}, mamba={}, auxiliary={}
+    )
     unsupported: list[str] = []
     for name, spec in kv_cache_spec.items():
         if type(spec) is FullAttentionSpec:
@@ -2743,6 +2766,8 @@ def _classify_csa_linear_specs(
             roles.compressor_state[name] = spec
         elif type(spec) is MambaSpec:
             roles.mamba[name] = spec
+        elif type(spec) is SlidingWindowSpec:
+            roles.auxiliary[name] = spec
         else:
             unsupported.append(name)
     if unsupported:
@@ -2972,6 +2997,8 @@ def _get_kv_cache_groups_csa_linear(
                 assert uniform is not None
                 padded = uniform
             groups.append(KVCacheGroupSpec(group_names, padded))
+    if roles.auxiliary:
+        groups.extend(_get_kv_cache_groups_uniform_spec(roles.auxiliary))
     return groups
 
 
@@ -2981,12 +3008,16 @@ def _get_csa_linear_tensor_layout(
     compressed_sparse: Mapping[str, KVCacheSpec] | None = None
     compressor_state: Mapping[str, KVCacheSpec] | None = None
     mamba_groups: list[KVCacheGroupSpec] = []
+    auxiliary_groups: list[KVCacheGroupSpec] = []
     for group in kv_cache_groups:
         if not group.layer_names:
             continue
         spec = group.kv_cache_spec
         if isinstance(spec, MambaSpec):
             mamba_groups.append(group)
+            continue
+        if isinstance(spec, SlidingWindowSpec):
+            auxiliary_groups.append(group)
             continue
         if not isinstance(spec, UniformTypeKVCacheSpecs):
             return None
@@ -3051,6 +3082,7 @@ def _get_csa_linear_tensor_layout(
             if cast(MLAAttentionSpec, compressed_sparse[name]).host_backed
         ),
         device_owner_page_sizes=device_pages,
+        auxiliary_groups=tuple(auxiliary_groups),
         main_kv_owners=[[i] for i in range(len(main_kv_names))]
         if host_owners
         else _pack_csa_linear_main_kv(
