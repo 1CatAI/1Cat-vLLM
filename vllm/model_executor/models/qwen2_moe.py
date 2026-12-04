@@ -35,7 +35,10 @@ from torch import nn
 from transformers import Qwen2MoeConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+from vllm.compilation.sm70_decode_graph import (
+    is_sm70_decode_graph_compiling,
+    use_sm70_decode_graph_semantics,
+)
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.execution_policy import layer_policy
 from vllm.config.sm70_runtime import capture_runtime_trace
@@ -224,8 +227,15 @@ class Qwen2MoeMLP(nn.Module):
         out = fused_act(x) if fused_act is not None else None
         if (
             out is None
-            and not use_sm70_decode_graph_semantics()
-            and self._sm70_exact_shared_expert_gate
+            and not is_sm70_decode_graph_compiling()
+            and self.expert_gate is not None
+            and (
+                self._sm70_exact_shared_expert_gate
+                or (
+                    not getattr(self.down_proj, "reduce_results", False)
+                    or get_tensor_model_parallel_world_size() == 1
+                )
+            )
             and type(getattr(self.down_proj, "quant_method", None))
             is UnquantizedLinearMethod
             and getattr(self.gate_up_proj, "bias", None) is None
@@ -234,24 +244,24 @@ class Qwen2MoeMLP(nn.Module):
             and not torch.backends.cuda.matmul.allow_fp16_accumulation
             and not capture_runtime_trace().qwen_mlp_internals
             and x.ndim == 2
-            and x.shape[1] == 2560
+            and x.shape[0] > 64
+            and x.shape[1] in (2048, 2560)
             and x.is_cuda
             and x.dtype == torch.float16
         ):
             gu_w = getattr(self.gate_up_proj, "weight", None)
             dn_w = getattr(self.down_proj, "weight", None)
-            gt_w = (
-                getattr(self.expert_gate, "weight", None)
-                if self.expert_gate is not None
-                else None
-            )
+            gt_w = getattr(self.expert_gate, "weight", None)
+            h_dim = int(x.shape[1])
             if (
                 isinstance(gu_w, torch.Tensor)
                 and isinstance(dn_w, torch.Tensor)
                 and isinstance(gt_w, torch.Tensor)
-                and gu_w.shape == (320, 2560)
-                and dn_w.shape == (2560, 160)
-                and gt_w.shape == (1, 2560)
+                and gu_w.ndim == dn_w.ndim == gt_w.ndim == 2
+                and gu_w.shape[1] == h_dim
+                and (gu_w.shape[0] & 1) == 0
+                and dn_w.shape == (h_dim, gu_w.shape[0] // 2)
+                and gt_w.shape == (1, h_dim)
                 and gu_w.dtype == dn_w.dtype == gt_w.dtype == torch.float16
             ):
                 from vllm._sm70_flashnext_prefill_ops import (

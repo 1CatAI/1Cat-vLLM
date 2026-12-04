@@ -359,6 +359,12 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 hidden_states, self.gate, self.shared_expert
             )
             if router_logits is None:
+                if not torch.compiler.is_compiling():
+                    from vllm._sm70_flashnext_prefill_ops import (
+                        wait_hc_ag_peers_if_needed,
+                    )
+
+                    wait_hc_ag_peers_if_needed(hidden_states)
                 router_logits = self.gate(hidden_states)[0]
         return self.experts.forward_partials(hidden_states, router_logits)
 
@@ -546,8 +552,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
             block_input = block_input[: positions.shape[-1]]
         if self.layer_type == "linear_attention":
             use_direct_attention_output = (
-                hc_sequence_parallel or communication_policy().long_prefill_norm
-            ) and torch.compiler.is_compiling()
+                (hc_sequence_parallel or communication_policy().long_prefill_norm)
+                and torch.compiler.is_compiling()
+            ) or (
+                hc_sequence_parallel
+                and getattr(self.linear_attn, "output_projection_override", None)
+                is not None
+            )
             attn_buffer = (
                 None if use_direct_attention_output else torch.empty_like(block_input)
             )
@@ -588,7 +599,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
             self.mlp.forward_partials(block_input)
             if (
                 isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
-                and getattr(self.mlp_hyper_connection, "_partial_inputs", False)
+                and (
+                    getattr(self.mlp_hyper_connection, "_partial_inputs", False)
+                    or (
+                        hc_sequence_parallel
+                        and getattr(
+                            self.mlp_hyper_connection, "_prefill_seq_partial", False
+                        )
+                    )
+                )
                 and not getattr(
                     getattr(self.mlp.experts, "runner", None),
                     "_fused_output_is_reduced",
@@ -819,6 +838,7 @@ def enable_sm70_ll_partial_hc(model: nn.Module) -> bool:
             runner = layer.mlp.experts.runner
             runner.output_transform = partial(partial_moe_output, prefix)
             layer.mlp.sm70_hcx_packed_outputs = True
+            layer.mlp.experts._hc_prefill_peer_consumer = True
             register_moe_runner(prefix, runner)
             register_fused_moe_block(prefix, layer.mlp)
             layer.mlp._sm70_hcx_fused_moe_name = prefix
@@ -835,6 +855,77 @@ def enable_sm70_ll_partial_hc(model: nn.Module) -> bool:
     logger.info_once(
         "SM70 TP4 LL fused allreduce+combine+norm enabled for %d HC4 H=2048 modules.",
         prepared,
+    )
+    return True
+
+
+def _enable_qwen4_prefill_sequence_partials(model: nn.Module) -> bool:
+    """Defer TP all-reduce into ReduceScatter during HC sequence-parallel prefill.
+
+    Unlike ``enable_sm70_hcx``, decode paths (``hc_sequence_parallel=False``)
+    retain their unmodified all-reduce and MoE execution paths.
+    """
+    from functools import partial
+
+    from .sm70_hcx import (
+        partial_projection,
+        partial_projection_out,
+        register_output_projection,
+    )
+
+    layers = [
+        layer for layer in model.layers if isinstance(layer, Qwen4ExpDecoderLayer)
+    ]
+    if not layers:
+        return False
+    is_h2048 = int(getattr(layers[0].config, "hidden_size", 0) or 0) == 2048
+    previous_moe = False
+    for layer in layers:
+        already_partial = getattr(layer.mlp_hyper_connection, "_partial_inputs", False)
+        if not already_partial:
+            attention = (
+                layer.linear_attn.out_proj
+                if layer.layer_type == "linear_attention"
+                else layer.self_attn.o_proj
+            )
+            attention.reduce_results = False
+            prefix = f"qwen4_sp_layer{layer.layer_idx}"
+            register_output_projection(
+                prefix, attention, defer=False, prefill_only=True
+            )
+            attention_module = (
+                layer.linear_attn
+                if layer.layer_type == "linear_attention"
+                else layer.self_attn
+            )
+            attention_module.output_projection_override = partial(
+                partial_projection, prefix
+            )
+            attention_module.output_projection_out_override = partial(
+                partial_projection_out, prefix
+            )
+            attention_module.sm70_hcx_projection_name = prefix
+            layer.mlp_hyper_connection._prefill_seq_partial = True
+            if previous_moe:
+                layer.attn_hyper_connection._prefill_seq_partial = True
+        if is_h2048 and layer.layer_type in ("linear_attention", "full_attention"):
+            layer.attn_hyper_connection._defer_ag_peers_min_m = 2048
+        if isinstance(layer.mlp, Qwen4ExpSparseMoeBlock):
+            layer.mlp.experts._hc_prefill_peer_consumer = True
+            if is_h2048:
+                layer.mlp_hyper_connection._defer_ag_peers_min_m = 2048
+            previous_moe = True
+        else:
+            previous_moe = False
+    if (
+        previous_moe
+        and model.hyper_connection_mixer is not None
+        and not getattr(model.hyper_connection_mixer, "_partial_inputs", False)
+    ):
+        model.hyper_connection_mixer._prefill_seq_partial = True
+    logger.info_once(
+        "SM70 Qwen4-35B prefill sequence-parallel partials enabled (%d layers).",
+        len(layers),
     )
     return True
 
@@ -884,22 +975,28 @@ def _maybe_enable_sm70_peer_paths(vllm_config: VllmConfig, model: nn.Module) -> 
     kernel_config = vllm_config.kernel_config
     if not kernel_config.sm70_hcx and kernel_config.hc_ll_shard:
         enable_sm70_ll_partial_hc(model)
-    if not (kernel_config.sm70_hcx or kernel_config.sm70_top1x):
-        return
-    device = next(model.parameters()).device
-    from .sm70_hcx import get_hcx_runtime
+    if kernel_config.sm70_hcx or kernel_config.sm70_top1x:
+        device = next(model.parameters()).device
+        from .sm70_hcx import get_hcx_runtime
 
-    runtime = get_hcx_runtime(device)
-    runtime.top1_enabled = bool(kernel_config.sm70_top1x and runtime.enabled)
-    if kernel_config.sm70_hcx:
-        enable_sm70_hcx(
-            model,
-            device,
-            fuse_output_projection=kernel_config.sm70_hcx_output_projection,
-            diagnostic=kernel_config.sm70_hcx_diagnostics,
-            local_schedule=bool(kernel_config.sm70_hcx_local_schedule),
-        )
-        kernel_config.collective_kernel_selections["hcx:target"] = model.sm70_hcx_status
+        runtime = get_hcx_runtime(device)
+        runtime.top1_enabled = bool(kernel_config.sm70_top1x and runtime.enabled)
+        if kernel_config.sm70_hcx:
+            enable_sm70_hcx(
+                model,
+                device,
+                fuse_output_projection=kernel_config.sm70_hcx_output_projection,
+                diagnostic=kernel_config.sm70_hcx_diagnostics,
+                local_schedule=bool(kernel_config.sm70_hcx_local_schedule),
+            )
+            kernel_config.collective_kernel_selections["hcx:target"] = (
+                model.sm70_hcx_status
+            )
+    if kernel_config.layer_execution.hc_prefill_sequence_parallel:
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        if get_tensor_model_parallel_world_size() in (2, 4):
+            _enable_qwen4_prefill_sequence_partials(model)
 
 
 class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
@@ -1428,25 +1525,33 @@ class Qwen4ExpForCausalLM(
         object.__setattr__(self, "_sm70_decode_graph_model", None)
         object.__setattr__(self, "_hc_prefill_sequence_model", None)
         object.__setattr__(self, "_sm70_target_head", None)
-        self._hc_prefill_sequence_qualified = bool(
+        _hc_sp_common = bool(
             self.vllm_config.kernel_config.layer_execution.hc_prefill_sequence_parallel
             and not is_offload_process()
             and current_platform.is_device_capability(70)
             and self.model_config.dtype == torch.float16
             and self.model_config.quantization
             in ("gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
-            and (config.hc_count, config.hidden_size, config.hc_lowrank)
-            == (4, 2560, 320)
-            and self.vllm_config.kernel_config.hc_weight_storage == "sharded"
-            and self.vllm_config.kernel_config.sm70_hcx
             and not self.vllm_config.kernel_config.sm70_hcx_diagnostics
             and self.vllm_config.lora_config is None
             and self.vllm_config.compilation_config.dynamic_shapes_config.type
             == DynamicShapesType.BACKED
-            and self.vllm_config.parallel_config.tensor_parallel_size == 4
             and self.vllm_config.parallel_config.pipeline_parallel_size == 1
             and self.vllm_config.parallel_config.decode_context_parallel_size in (1, 2)
             and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
+        _hc_sp_qwen38 = bool(
+            (config.hc_count, config.hidden_size, config.hc_lowrank) == (4, 2560, 320)
+            and self.vllm_config.kernel_config.hc_weight_storage == "sharded"
+            and self.vllm_config.kernel_config.sm70_hcx
+            and self.vllm_config.parallel_config.tensor_parallel_size == 4
+        )
+        _hc_sp_qwen4_35b = bool(
+            (config.hc_count, config.hidden_size, config.hc_lowrank) == (4, 2048, 256)
+            and self.vllm_config.parallel_config.tensor_parallel_size in (2, 4)
+        )
+        self._hc_prefill_sequence_qualified = bool(
+            _hc_sp_common and (_hc_sp_qwen38 or _hc_sp_qwen4_35b)
         )
 
     def prepare_loaded_linear_weights(self) -> None:
@@ -1493,6 +1598,8 @@ class Qwen4ExpForCausalLM(
             # and draft construction. This is a loading boundary only.
             torch.accelerator.empty_cache()
         if self._hc_prefill_sequence_qualified:
+            if self.config.hidden_size == 2048:
+                _enable_qwen4_prefill_sequence_partials(self.model)
             from .sm70_hc_prefill_peer import prepare_hc_prefill_peer_runtime
 
             hc_device = self.model.layers[

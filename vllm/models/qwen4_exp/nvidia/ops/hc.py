@@ -603,6 +603,35 @@ def _hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
+    if (
+        N >= 32
+        and hc_count == 4
+        and hc_dim in (2048, 2560)
+        and residual.dtype == torch.float16
+        and block_output.dtype == torch.float16
+        and injection_logits.dtype == torch.float16
+        and norm_weight.dtype == torch.float16
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and injection_logits.is_contiguous()
+        and current_platform.is_device_capability(70)
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+        if has_sm70_flashnext_prefill_ops() and hasattr(
+            torch.ops.vllm_sm70_fn_prefill, "hc_combine_norm_h2048"
+        ):
+            torch.ops.vllm_sm70_fn_prefill.hc_combine_norm_h2048(
+                out,
+                y,
+                residual,
+                block_output,
+                injection_logits,
+                norm_weight,
+                float(eps),
+            )
+            return out, y
     # The M=1 SM70 path is register-bound with the generic 512-wide tile.
     # A 1024-wide tile keeps identical reduction/rounding results and is
     # measurably faster on V100; retain the generic tile for larger batches.

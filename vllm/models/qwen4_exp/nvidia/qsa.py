@@ -556,6 +556,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
         dense_short_context: bool = False,
+        dense_short_prefill: bool = False,
     ) -> torch.Tensor:
         del key, value
         if output_scale is not None or output_block_scale is not None:
@@ -566,9 +567,10 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise NotImplementedError("QSA does not support sliding-window attention")
 
         num_tokens = attn_metadata.num_actual_tokens
-        if num_tokens and getattr(layer, "host_kv_enabled", False):
-            # Direct host QSA writes every active row, including empty
-            # selections. Only graph padding requires explicit initialization.
+        if num_tokens and (
+            getattr(layer, "host_kv_enabled", False) or dense_short_prefill
+        ):
+            # Direct host QSA and dense Flash-V100 prefill write every active row.
             output[num_tokens:].zero_()
         else:
             output.zero_()
@@ -621,7 +623,45 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         elif key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
             raise RuntimeError("Qwen4Exp QSA FP16/BF16 cache must match query dtype")
 
-        from .ops.qsa import qsa_sparse_paged_attention
+        from .ops.qsa import _qsa_output_gate, qsa_sparse_paged_attention
+
+        if dense_short_prefill:
+            from flash_attn_v100 import flash_attn_prefill_paged
+
+            q_starts = attn_metadata.query_start_loc.tolist()
+            num_reqs = len(q_starts) - 1
+            for req_i in range(num_reqs):
+                st = int(q_starts[req_i])
+                ed = int(q_starts[req_i + 1])
+                if ed <= st:
+                    continue
+                q_seq = query[st:ed].unsqueeze(0)
+                out_seq = output[st:ed].unsqueeze(0)
+                res = flash_attn_prefill_paged(
+                    q_seq,
+                    key_cache,
+                    value_cache,
+                    attn_metadata.block_table[req_i : req_i + 1],
+                    attn_metadata.seq_lens[req_i : req_i + 1],
+                    softmax_scale=self.scale,
+                    out=out_seq,
+                    kv_cache_dtype="auto",
+                    causal=True,
+                )
+                if res is not out_seq:
+                    out_seq.copy_(res)
+            if output_gate is not None:
+                _qsa_output_gate(
+                    output[:num_tokens],
+                    output_gate[:num_tokens].view_as(output[:num_tokens]),
+                )
+            logger.info_once(
+                "Using SM70 dense causal Flash-V100 QSA prefill "
+                "(tokens=%d, max_seq_len=%d).",
+                num_tokens,
+                attn_metadata.max_seq_len,
+            )
+            return output
 
         if dense_short_context:
             from .ops.qsa_dense import qsa_dense_decode
@@ -2258,6 +2298,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         return supported
 
+    def _use_dense_short_prefill(
+        self,
+        num_tokens: int,
+        main_metadata: FlashAttentionMetadata,
+    ) -> bool:
+        """Dense causal Flash-V100 prefill when every sequence fits within topk."""
+        return bool(
+            current_platform.is_device_capability(70)
+            and not self.indexer.skip_topk
+            and not self.host_kv_enabled
+            and not getattr(self, "qsa_dcp_sharded", False)
+            and not torch.cuda.is_current_stream_capturing()
+            and num_tokens >= 64
+            and main_metadata.max_seq_len > 0
+            and main_metadata.max_seq_len <= self.indexer.token_topk
+            and self.kv_cache_dtype in ("auto", "float16")
+            and self.kv_cache.dtype == torch.float16
+            and self.head_dim == 256
+        )
+
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -2299,7 +2359,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 key[:num_tokens],
                 value[:num_tokens],
             )
-        dense = self._use_dense_short_context(num_tokens, side_metadata)
+        dense_decode = self._use_dense_short_context(num_tokens, side_metadata)
+        dense_prefill = (not dense_decode) and self._use_dense_short_prefill(
+            num_tokens, main_metadata
+        )
+        dense = dense_decode or dense_prefill
         selected = self.indexer(
             hidden_states,
             positions,
@@ -2479,7 +2543,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             output_gate=output_gate,
             query_positions=side_metadata.logical_positions,
             sequence_lengths=side_metadata.seq_lens,
-            dense_short_context=dense,
+            dense_short_context=dense_decode,
+            dense_short_prefill=dense_prefill,
         )
         if getattr(self, "_host_kv_write_deferred", False):
             self._host_kv_write_deferred = False
@@ -2512,6 +2577,24 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # The opaque op fuses both projections for small batches; a
             # Python bound here would be frozen for the whole compiled range.
             qkv, indexer_input = side(hidden_states)
+        elif (
+            getattr(self.qkv_proj, "_fn_packed_4224", False)
+            and getattr(self.qkv_proj, "bias", None) is None
+            and getattr(self.indexer.index_qk_proj, "bias", None) is None
+            and not torch.compiler.is_compiling()
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] > 64
+        ):
+            from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+            if has_sm70_flashnext_prefill_ops() and self.qkv_proj.weight.is_cuda:
+                qkv, indexer_input = torch.ops.vllm.qwen38_fn_qsa_input_prefill(
+                    hidden_states,
+                    self.qkv_proj.weight,
+                    self.indexer.index_qk_proj.weight,
+                )
+            else:
+                qkv, _ = self.qkv_proj(hidden_states)
         else:
             if not torch.compiler.is_compiling():
                 from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed

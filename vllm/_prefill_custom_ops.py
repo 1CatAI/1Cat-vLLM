@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from vllm._sm70_flashnext_prefill_ops import (
+    _linear2_with_ag_overlap,
     has_sm70_flashnext_prefill_ops,
     wait_hc_ag_peers_if_needed,
 )
@@ -155,13 +156,20 @@ def maybe_gdn_rmsnorm_gated(
     )
     if fast_out is not None:
         return fast_out
+    local_v_heads = attn.num_v_heads // attn.tp_size
     if not (
         num_tokens >= 256
         and not torch.compiler.is_compiling()
         and has_sm70_flashnext_prefill_ops()
         and core_attn_out.ndim == 3
-        and core_attn_out.shape == (num_tokens, attn.num_v_heads // attn.tp_size, 128)
-        and core_attn_out.shape[1] == 12
+        and core_attn_out.shape == (num_tokens, local_v_heads, 128)
+        and (
+            local_v_heads == 12
+            or (
+                local_v_heads > 0
+                and hasattr(torch.ops.vllm_sm70_fn_prefill, "gdn_rmsnorm_gated_d128")
+            )
+        )
         and core_attn_out.dtype == torch.float16
         and core_attn_out.is_contiguous()
         and z.shape == core_attn_out.shape
@@ -174,23 +182,44 @@ def maybe_gdn_rmsnorm_gated(
         and attn.norm.weight.is_contiguous()
         and attn.norm.group_size is None
         and attn.norm.norm_before_gate
-        and attn.norm.activation in ("silu", "swish")
+        and attn.norm.activation in ("silu", "swish", "sigmoid")
+        and (
+            attn.norm.activation != "sigmoid"
+            or hasattr(torch.ops.vllm_sm70_fn_prefill, "gdn_rmsnorm_gated_d128_sigmoid")
+        )
         and not dump_requested
     ):
         return None
     profile_start = attn._gdn_profiler.start()
     norm_2d = torch.empty(
-        (num_tokens, 1536),
+        (num_tokens, local_v_heads * 128),
         dtype=torch.float16,
         device=core_attn_out.device,
     )
-    torch.ops.vllm_sm70_fn_prefill.gdn_rmsnorm_gated_h12d128(
-        norm_2d,
-        core_attn_out,
-        z,
-        attn.norm.weight,
-        float(attn.norm.eps),
-    )
+    if attn.norm.activation == "sigmoid":
+        torch.ops.vllm_sm70_fn_prefill.gdn_rmsnorm_gated_d128_sigmoid(
+            norm_2d,
+            core_attn_out,
+            z,
+            attn.norm.weight,
+            float(attn.norm.eps),
+        )
+    elif local_v_heads == 12:
+        torch.ops.vllm_sm70_fn_prefill.gdn_rmsnorm_gated_h12d128(
+            norm_2d,
+            core_attn_out,
+            z,
+            attn.norm.weight,
+            float(attn.norm.eps),
+        )
+    else:
+        torch.ops.vllm_sm70_fn_prefill.gdn_rmsnorm_gated_d128(
+            norm_2d,
+            core_attn_out,
+            z,
+            attn.norm.weight,
+            float(attn.norm.eps),
+        )
     attn._gdn_profiler.end(
         layer_name,
         "projection_norm",
@@ -209,7 +238,6 @@ def maybe_gdn_input_prefill(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     if not (
         side is None
-        and getattr(attn, "sm70_qwen38_fp16_fused_input", False)
         and isinstance(attn.in_proj_qkvz, LinearBase)
         and isinstance(attn.in_proj_ba, LinearBase)
         and getattr(attn.in_proj_qkvz, "bias", None) is None
@@ -226,20 +254,54 @@ def maybe_gdn_input_prefill(
         has_sm70_flashnext_prefill_ops()
         and qkvz_w.is_cuda
         and qkvz_w.dtype == ba_w.dtype == torch.float16
-        and qkvz_w.shape == (4096, 2560)
-        and ba_w.shape == (24, 2560)
     ):
         return None
     allow_strided_outputs = bool(
-        attn.gdn_policy.projection.output_projection and not attn.gdn_preparation.legacy
+        (
+            attn.gdn_policy.projection.output_projection
+            or not torch.compiler.is_compiling()
+        )
+        and not attn.gdn_preparation.legacy
     )
-    mixed_qkv, z_flat, b, a = torch.ops.vllm.qwen38_fn_gdn_input_prefill(
-        hidden_states, qkvz_w, ba_w, allow_strided_outputs
-    )
-    z = z_flat.view(num_tokens, attn.num_v_heads // attn.tp_size, attn.head_v_dim)
-    if num_tokens < 256 and attn.gdn_policy.projection.mixed_qkv_contiguous:
-        mixed_qkv = mixed_qkv.contiguous()
-    return mixed_qkv, z, b, a
+    if (
+        getattr(attn, "sm70_qwen38_fp16_fused_input", False)
+        and qkvz_w.shape == (4096, 2560)
+        and ba_w.shape == (24, 2560)
+    ):
+        mixed_qkv, z_flat, b, a = torch.ops.vllm.qwen38_fn_gdn_input_prefill(
+            hidden_states, qkvz_w, ba_w, allow_strided_outputs
+        )
+        z = z_flat.view(num_tokens, attn.num_v_heads // attn.tp_size, attn.head_v_dim)
+        if num_tokens < 256 and attn.gdn_policy.projection.mixed_qkv_contiguous:
+            mixed_qkv = mixed_qkv.contiguous()
+        return mixed_qkv, z, b, a
+
+    # Generic SM70 strided prefill path (covers Qwen4-35B TP1/TP2/TP4 and any
+    # non-interleaved FP16 GDN layer): overlaps HC AG with in_proj_qkvz and
+    # avoids copying mixed_qkv / z / b / a for M >= 256.
+    local_k_heads = attn.num_k_heads // attn.tp_size
+    local_v_heads = attn.num_v_heads // attn.tp_size
+    qkv_dim = (2 * local_k_heads + local_v_heads) * 128
+    z_dim = local_v_heads * 128
+    if not (
+        allow_strided_outputs
+        and num_tokens >= 256
+        and hidden_states.ndim == 2
+        and hidden_states.dtype == torch.float16
+        and qkvz_w.shape == (qkv_dim + z_dim, hidden_states.shape[1])
+        and ba_w.shape == (2 * local_v_heads, hidden_states.shape[1])
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    if hidden_states.is_contiguous():
+        x_c = hidden_states
+    else:
+        wait_hc_ag_peers_if_needed(hidden_states)
+        x_c = hidden_states.contiguous()
+    qkvz, ba = _linear2_with_ag_overlap(x_c, qkvz_w, ba_w)
+    z = qkvz[:, qkv_dim:].view(num_tokens, local_v_heads, 128)
+    return qkvz[:, :qkv_dim], z, ba[:, :local_v_heads], ba[:, local_v_heads:]
 
 
 def ple_prefill_slice_range(
@@ -247,13 +309,7 @@ def ple_prefill_slice_range(
 ) -> tuple[int, int]:
     copy_start = 0
     copy_rows = num_tokens
-    local_rows = (num_tokens + 3) // 4
-    if (
-        num_tokens >= 320
-        and hidden_states.ndim == 2
-        and hidden_states.shape[0] == local_rows
-        and local_rows < num_tokens
-    ):
+    if num_tokens >= 320 and hidden_states.ndim == 2:
         try:
             from vllm.distributed import get_tp_group
             from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
@@ -261,7 +317,14 @@ def ple_prefill_slice_range(
             )
 
             tp_group = get_tp_group()
-            if hc_prefill_sequence_parallel_active() and tp_group.world_size == 4:
+            w = tp_group.world_size
+            local_rows = (num_tokens + w - 1) // w
+            if (
+                hc_prefill_sequence_parallel_active()
+                and w in (2, 4)
+                and hidden_states.shape[0] == local_rows
+                and local_rows < num_tokens
+            ):
                 rk = tp_group.rank_in_group
                 copy_start = min(num_tokens, rk * local_rows)
                 copy_end = min(num_tokens, (rk + 1) * local_rows)

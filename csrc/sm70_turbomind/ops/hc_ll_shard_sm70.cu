@@ -71,7 +71,7 @@ __device__ __forceinline__ uint32_t poll1(const uint32_t* p, uint32_t tag) {
   const long long t0 = clock64();
   do {
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
-    if (clock64() - t0 > 4000000000LL) __trap();
+    if (clock64() - t0 > 45000000000LL) __trap();
   } while ((v >> 16) != tag);
   return v;
 }
@@ -82,7 +82,7 @@ __device__ __forceinline__ uint4 poll4(const uint32_t* p, uint32_t tag) {
     asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
-    if (clock64() - t0 > 4000000000LL) __trap();
+    if (clock64() - t0 > 45000000000LL) __trap();
   } while ((v.x >> 16) != tag || (v.y >> 16) != tag || (v.z >> 16) != tag ||
            (v.w >> 16) != tag);
   return v;
@@ -997,7 +997,7 @@ __global__ void __launch_bounds__(32 * ((LORA_T == 320) ? 5 : 4),
   if (threadIdx.x == 0) {
     const long long t0 = clock64();
     while (ld_vol(&g_up3_tiled_grp_done[dpage][grp]) < 4u) {
-      if (clock64() - t0 > 4000000000LL) __trap();
+      if (clock64() - t0 > 45000000000LL) __trap();
     }
     __threadfence();
   }
@@ -1760,7 +1760,7 @@ __global__ void __launch_bounds__(HD_T / 4) allreduce_combine_norm_kernel(
       ok3 = ((r3.x >> 16) == tag && (r3.y >> 16) == tag &&
              (r3.z >> 16) == tag && (r3.w >> 16) == tag);
     }
-    if (clock64() - t0 > 4000000000LL) __trap();
+    if (clock64() - t0 > 45000000000LL) __trap();
   } while (!(ok1 && ok2 && ok3));
 
   const float B0 = ar_rank_sum(v0, r1.x, r2.x, r3.x, rk);

@@ -857,6 +857,13 @@ class MoERunner(MoERunnerInterface):
         shared, routed, hidden_dim = self._forward_outputs(
             hidden_states, router_logits, input_ids
         )
+        if torch.compiler.is_compiling():
+            self._sm70_compiled_graph_keeps_shared_add = True
+        elif shared is not None and getattr(
+            self, "_sm70_shared_fused_in_routed_ptr", 0
+        ) == int(routed.data_ptr()):
+            self._sm70_shared_fused_in_routed_ptr = 0
+            shared = None
         return routed[..., :hidden_dim], (
             None if shared is None else shared[..., :hidden_dim]
         )
@@ -870,6 +877,13 @@ class MoERunner(MoERunnerInterface):
         shared_output, fused_output, og_hidden_dim = self._forward_outputs(
             hidden_states, router_logits, input_ids
         )
+        if torch.compiler.is_compiling():
+            self._sm70_compiled_graph_keeps_shared_add = True
+        elif shared_output is not None and getattr(
+            self, "_sm70_shared_fused_in_routed_ptr", 0
+        ) == int(fused_output.data_ptr()):
+            self._sm70_shared_fused_in_routed_ptr = 0
+            shared_output = None
         output_transform = getattr(self, "output_transform", None)
         if output_transform is not None:
             result = output_transform(shared_output, fused_output, og_hidden_dim)

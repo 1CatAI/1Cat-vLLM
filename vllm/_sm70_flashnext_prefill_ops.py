@@ -38,6 +38,7 @@ def has_sm70_flashnext_prefill_ops() -> bool:
 _DYNAMO_OPS_REGISTERED = False
 _PACKED_SHARED_GATE_UP: dict[tuple[int, int, int], torch.Tensor] = {}
 _PACKED_ROUTER_SHARED_840: dict[tuple[int, int], torch.Tensor] = {}
+_PACKED_ROUTER_SHARED_GEN: dict[tuple[int, int], tuple[torch.Tensor, int, int]] = {}
 _PACKED_QSA_4224: dict[tuple[int, int, int], torch.Tensor] = {}
 _PENDING_SHARED_ACT: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _PENDING_SHARED_GATE_LOGITS: dict[tuple[int, int], torch.Tensor] = {}
@@ -146,22 +147,41 @@ def has_packed_qsa_4224(device_idx: int, qkv_ptr: int, idx_ptr: int) -> bool:
 def prepack_shared_expert_weights(model: torch.nn.Module) -> None:
     if not has_sm70_flashnext_prefill_ops():
         return
-    # 1) Zero-extra-VRAM standalone [328, 2560] = [shared_gu(320); shared_eg(1); pad(7)]
+    # 1) Zero-extra-VRAM standalone [2*inter_s + 8, H] = [shared_gu; shared_eg(1); pad(7)]
+    # Supports both H=2560 (328x2560) and H=2048 (TP1:1032, TP2:520, TP4:264).
     for mod in model.modules():
-        if not getattr(mod, "_sm70_exact_shared_expert_gate", False):
-            continue
         gu_proj = getattr(mod, "gate_up_proj", None)
         eg_proj = getattr(mod, "expert_gate", None)
+        dn_proj = getattr(mod, "down_proj", None)
+        if gu_proj is None or eg_proj is None or dn_proj is None:
+            continue
         gu_w = getattr(gu_proj, "weight", None)
         gt_w = getattr(eg_proj, "weight", None)
+        dn_w = getattr(dn_proj, "weight", None)
         if not (
             isinstance(gu_w, torch.Tensor)
             and isinstance(gt_w, torch.Tensor)
+            and isinstance(dn_w, torch.Tensor)
             and gu_w.is_cuda
             and gt_w.is_cuda
-            and gu_w.dtype == gt_w.dtype == torch.float16
-            and gu_w.shape == (320, 2560)
-            and gt_w.shape == (1, 2560)
+            and gu_w.dtype == gt_w.dtype == dn_w.dtype == torch.float16
+            and gu_w.ndim == gt_w.ndim == dn_w.ndim == 2
+            and (
+                (
+                    getattr(mod, "_sm70_exact_shared_expert_gate", False)
+                    and gu_w.shape == (320, 2560)
+                    and gt_w.shape == (1, 2560)
+                )
+                or (
+                    gu_w.shape[1] == 2048
+                    and gt_w.shape == (1, 2048)
+                    and (gu_w.shape[0] & 15) == 0
+                    and dn_w.shape == (2048, gu_w.shape[0] // 2)
+                )
+            )
+            and getattr(gu_proj, "bias", None) is None
+            and getattr(eg_proj, "bias", None) is None
+            and getattr(dn_proj, "bias", None) is None
         ):
             continue
         dev_idx = gu_w.device.index or 0
@@ -171,14 +191,19 @@ def prepack_shared_expert_weights(model: torch.nn.Module) -> None:
             int(gt_w.data_ptr()),
         ) in _PACKED_SHARED_GATE_UP:
             continue
-        packed_w = torch.zeros((328, 2560), dtype=torch.float16, device=gu_w.device)
-        packed_w[:320].copy_(gu_w)
-        packed_w[320:321].copy_(gt_w)
-        gu_w.data = packed_w[:320]
+        n_gu = int(gu_w.shape[0])
+        h_dim = int(gu_w.shape[1])
+        packed_w = torch.zeros(
+            (n_gu + 8, h_dim), dtype=torch.float16, device=gu_w.device
+        )
+        packed_w[:n_gu].copy_(gu_w)
+        packed_w[n_gu : n_gu + 1].copy_(gt_w)
+        gu_w.data = packed_w[:n_gu]
+        gt_w.data = packed_w[n_gu : n_gu + 1]
         w_key = (dev_idx, int(gu_w.data_ptr()), int(gt_w.data_ptr()))
         _PACKED_SHARED_GATE_UP[w_key] = packed_w
 
-    # 2) Zero-extra-VRAM QSA [4224, 2560] = [qkv(3584); idx_qk(640)]
+    # 2) Zero-extra-VRAM QSA [qkv + idx_qk, H] (H=2560 or H=2048 across TP1/TP2/TP4)
     for mod in model.modules():
         qkv = getattr(mod, "qkv_proj", None)
         indexer = getattr(mod, "indexer", None)
@@ -193,8 +218,13 @@ def prepack_shared_expert_weights(model: torch.nn.Module) -> None:
             and qkv_w.is_cuda
             and idx_w.is_cuda
             and qkv_w.dtype == idx_w.dtype == torch.float16
-            and qkv_w.shape == (3584, 2560)
-            and idx_w.shape == (640, 2560)
+            and qkv_w.ndim == idx_w.ndim == 2
+            and qkv_w.shape[1] == idx_w.shape[1]
+            and idx_w.shape[0] == 640
+            and (
+                (qkv_w.shape == (3584, 2560) and idx_w.shape == (640, 2560))
+                or (qkv_w.shape[1] == 2048 and (qkv_w.shape[0] & 7) == 0)
+            )
             and getattr(qkv, "bias", None) is None
             and getattr(idx_proj, "bias", None) is None
         ):
@@ -203,15 +233,17 @@ def prepack_shared_expert_weights(model: torch.nn.Module) -> None:
         if (dev_idx, int(qkv_w.data_ptr()), int(idx_w.data_ptr())) in _PACKED_QSA_4224:
             qkv._fn_packed_4224 = True  # type: ignore[attr-defined]
             continue
-        packed_4224 = torch.empty(
-            (4224, 2560), dtype=torch.float16, device=qkv_w.device
+        qkv_rows = int(qkv_w.shape[0])
+        h_dim = int(qkv_w.shape[1])
+        packed_qsa = torch.empty(
+            (qkv_rows + 640, h_dim), dtype=torch.float16, device=qkv_w.device
         )
-        packed_4224[:3584].copy_(qkv_w)
-        packed_4224[3584:].copy_(idx_w)
-        qkv_w.data = packed_4224[:3584]
-        idx_w.data = packed_4224[3584:]
+        packed_qsa[:qkv_rows].copy_(qkv_w)
+        packed_qsa[qkv_rows:].copy_(idx_w)
+        qkv_w.data = packed_qsa[:qkv_rows]
+        idx_w.data = packed_qsa[qkv_rows:]
         _PACKED_QSA_4224[(dev_idx, int(qkv_w.data_ptr()), int(idx_w.data_ptr()))] = (
-            packed_4224
+            packed_qsa
         )
         qkv._fn_packed_4224 = True  # type: ignore[attr-defined]
 
@@ -223,29 +255,59 @@ def _fn_router_shared_prefill(
 ) -> torch.Tensor:
     m = x.shape[0]
     dev_idx = x.device.index or 0
-    packed_840 = _PACKED_ROUTER_SHARED_840.get((dev_idx, int(router_weight.data_ptr())))
     if (
-        packed_840 is not None
-        and m > 64
+        m > 64
         and x.ndim == 2
-        and x.shape[1] == 2560
         and x.dtype == torch.float16
         and not torch.cuda.is_current_stream_capturing()
     ):
-        x_c = x if x.is_contiguous() else x.contiguous()
-        raw = _linear_with_ag_overlap(x_c, packed_840)
-        router_logits = torch.empty((m, 512), dtype=torch.float16, device=x_c.device)
-        act_out = torch.empty((m, 160), dtype=torch.float16, device=x_c.device)
-        gate_logits = torch.empty((m, 1), dtype=torch.float16, device=x_c.device)
-        torch.ops.vllm_sm70_fn_prefill.split_router_silu_mul_gate(
-            router_logits, act_out, gate_logits, raw
+        packed_840 = _PACKED_ROUTER_SHARED_840.get(
+            (dev_idx, int(router_weight.data_ptr()))
         )
-        del raw
-        _PENDING_SHARED_ACT[(dev_idx, int(gate_up_weight.data_ptr()))] = (
-            act_out,
-            gate_logits,
+        if packed_840 is not None and x.shape[1] == 2560:
+            x_c = x if x.is_contiguous() else x.contiguous()
+            raw = _linear_with_ag_overlap(x_c, packed_840)
+            router_logits = torch.empty(
+                (m, 512), dtype=torch.float16, device=x_c.device
+            )
+            act_out = torch.empty((m, 160), dtype=torch.float16, device=x_c.device)
+            gate_logits = torch.empty((m, 1), dtype=torch.float16, device=x_c.device)
+            torch.ops.vllm_sm70_fn_prefill.split_router_silu_mul_gate(
+                router_logits, act_out, gate_logits, raw
+            )
+            del raw
+            _PENDING_SHARED_ACT[(dev_idx, int(gate_up_weight.data_ptr()))] = (
+                act_out,
+                gate_logits,
+            )
+            return router_logits
+        packed_gen = _PACKED_ROUTER_SHARED_GEN.get(
+            (dev_idx, int(router_weight.data_ptr()))
         )
-        return router_logits
+        if (
+            packed_gen is not None
+            and x.shape[1] == packed_gen[0].shape[1]
+            and hasattr(
+                torch.ops.vllm_sm70_fn_prefill, "split_router_silu_mul_gate_gen"
+            )
+        ):
+            packed_w, n_router, inter_s = packed_gen
+            x_c = x if x.is_contiguous() else x.contiguous()
+            raw = _linear_with_ag_overlap(x_c, packed_w)
+            router_logits = torch.empty(
+                (m, n_router), dtype=torch.float16, device=x_c.device
+            )
+            act_out = torch.empty((m, inter_s), dtype=torch.float16, device=x_c.device)
+            gate_logits = torch.empty((m, 1), dtype=torch.float16, device=x_c.device)
+            torch.ops.vllm_sm70_fn_prefill.split_router_silu_mul_gate_gen(
+                router_logits, act_out, gate_logits, raw
+            )
+            del raw
+            _PENDING_SHARED_ACT[(dev_idx, int(gate_up_weight.data_ptr()))] = (
+                act_out,
+                gate_logits,
+            )
+            return router_logits
     wait_hc_ag_peers_if_needed(x)
     return torch.nn.functional.linear(x, router_weight)
 
@@ -255,8 +317,8 @@ def _fn_router_shared_prefill_fake(
     router_weight: torch.Tensor,
     gate_up_weight: torch.Tensor,
 ) -> torch.Tensor:
-    del router_weight, gate_up_weight
-    return x.new_empty((*x.shape[:-1], 512))
+    del gate_up_weight
+    return x.new_empty((*x.shape[:-1], router_weight.shape[0]))
 
 
 def maybe_fused_moe_router_shared_prefill(
@@ -270,7 +332,10 @@ def maybe_fused_moe_router_shared_prefill(
     gu_proj = getattr(shared_expert, "gate_up_proj", None)
     gu_w = getattr(gu_proj, "weight", None)
     if not (
-        getattr(gate_proj, "_fn_packed_840", False)
+        (
+            getattr(gate_proj, "_fn_packed_840", False)
+            or getattr(gate_proj, "_fn_packed_gen", False)
+        )
         and isinstance(router_w, torch.Tensor)
         and isinstance(gu_w, torch.Tensor)
         and router_w.is_cuda
@@ -286,6 +351,7 @@ def _fn_qsa_input_prefill(
     idx_weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m = x.shape[0]
+    qkv_dim = int(qkv_weight.shape[0])
     if m <= 2048:
         dev_idx = x.device.index or 0
         packed = _PACKED_QSA_4224.get(
@@ -297,9 +363,14 @@ def _fn_qsa_input_prefill(
                 if x.ndim == 2 and not torch.cuda.is_current_stream_capturing()
                 else torch.nn.functional.linear(x, packed)
             )
-            return both[..., :3584].contiguous(), both[..., 3584:].contiguous()
+            return both[..., :qkv_dim].contiguous(), both[..., qkv_dim:].contiguous()
     if x.ndim == 2 and not torch.cuda.is_current_stream_capturing():
-        if (m & 7) == 0 and 2048 < m <= 16384 and idx_weight.shape == (640, 2560):
+        if (
+            (m & 7) == 0
+            and 2048 < m <= 16384
+            and idx_weight.shape[0] == 640
+            and idx_weight.shape[1] in (2048, 2560)
+        ):
             from vllm.config.sm70_sparse import sparse_policy
             from vllm.forward_context import get_forward_context
             from vllm.runtime_resources import current_runtime_resources
@@ -368,10 +439,9 @@ def _fn_qsa_input_prefill_fake(
     qkv_weight: torch.Tensor,
     idx_weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del qkv_weight, idx_weight
     return (
-        x.new_empty((*x.shape[:-1], 3584)),
-        x.new_empty((*x.shape[:-1], 640)),
+        x.new_empty((*x.shape[:-1], qkv_weight.shape[0])),
+        x.new_empty((*x.shape[:-1], idx_weight.shape[0])),
     )
 
 
@@ -437,13 +507,16 @@ def _fn_shared_expert_prefill(
     defer_gate_allowed: bool = False,
 ) -> torch.Tensor:
     m = x.shape[0]
+    h_dim = int(x.shape[1]) if x.ndim == 2 else 0
+    inter_s = int(down_weight.shape[1]) if down_weight.ndim == 2 else 0
     if (
         m > 64
         and x.ndim == 2
-        and x.shape[1] == 2560
-        and gate_up_weight.shape == (320, 2560)
-        and down_weight.shape == (2560, 160)
-        and gate_weight.shape == (1, 2560)
+        and h_dim in (2048, 2560)
+        and inter_s > 0
+        and gate_up_weight.shape == (2 * inter_s, h_dim)
+        and down_weight.shape == (h_dim, inter_s)
+        and gate_weight.shape == (1, h_dim)
         and x.dtype
         == gate_up_weight.dtype
         == down_weight.dtype
@@ -458,7 +531,7 @@ def _fn_shared_expert_prefill(
         if precomputed is not None and precomputed[0].shape[0] == m:
             wait_hc_ag_peers_if_needed(x)
             act_out, gate_logits = precomputed
-        else:
+        elif h_dim == 2560 and inter_s == 160:
             wait_hc_ag_peers_if_needed(x)
             x_c = x if x.is_contiguous() else x.contiguous()
             w_key = (
@@ -481,9 +554,51 @@ def _fn_shared_expert_prefill(
                 act_out, gate_logits, raw
             )
             del raw
+        else:
+            x_c = x if x.is_contiguous() else x.contiguous()
+            w_key = (
+                dev_idx,
+                int(gate_up_weight.data_ptr()),
+                int(gate_weight.data_ptr()),
+            )
+            packed_w = _PACKED_SHARED_GATE_UP.get(w_key)
+            if (
+                packed_w is None
+                and (inter_s & 7) == 0
+                and hasattr(torch.ops.vllm_sm70_fn_prefill, "silu_mul_split_gate_gen")
+            ):
+                packed_w = torch.zeros(
+                    (2 * inter_s + 8, h_dim), dtype=torch.float16, device=x_c.device
+                )
+                packed_w[: 2 * inter_s].copy_(gate_up_weight)
+                packed_w[2 * inter_s : 2 * inter_s + 1].copy_(gate_weight)
+                _PACKED_SHARED_GATE_UP[w_key] = packed_w
+            if packed_w is not None and hasattr(
+                torch.ops.vllm_sm70_fn_prefill, "silu_mul_split_gate_gen"
+            ):
+                raw = _linear_with_ag_overlap(x_c, packed_w)
+                act_out = torch.empty(
+                    (m, inter_s), dtype=torch.float16, device=x_c.device
+                )
+                gate_logits = torch.empty(
+                    (m, 1), dtype=torch.float16, device=x_c.device
+                )
+                torch.ops.vllm_sm70_fn_prefill.silu_mul_split_gate_gen(
+                    act_out, gate_logits, raw
+                )
+                del raw
+            else:
+                wait_hc_ag_peers_if_needed(x)
+                gate_up = torch.nn.functional.linear(x_c, gate_up_weight)
+                act_out = torch.empty(
+                    (m, inter_s), dtype=torch.float16, device=x_c.device
+                )
+                torch.ops._C.silu_and_mul(act_out, gate_up)
+                del gate_up
+                gate_logits = torch.nn.functional.linear(x_c, gate_weight)
         down_out = torch.nn.functional.linear(act_out, down_weight)
         del act_out
-        if defer_gate_allowed and m >= 320:
+        if defer_gate_allowed and m >= 64 and h_dim in (2048, 2560):
             _PENDING_SHARED_GATE_LOGITS[(dev_idx, int(down_weight.data_ptr()))] = (
                 gate_logits
             )
@@ -510,15 +625,15 @@ def _fn_shared_expert_prefill_fake(
     batch_allowed: bool = True,
     defer_gate_allowed: bool = False,
 ) -> torch.Tensor:
-    del gate_up_weight, down_weight, gate_weight, batch_allowed, defer_gate_allowed
-    return x.new_empty((*x.shape[:-1], 2560))
+    del gate_up_weight, gate_weight, batch_allowed, defer_gate_allowed
+    return x.new_empty((*x.shape[:-1], down_weight.shape[0]))
 
 
 def _fn_shared_gate_mul(out: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
     if (
         out.ndim == 2
         and out.shape[0] > 1
-        and out.shape[1] == 2560
+        and out.shape[1] in (2048, 2560)
         and out.dtype == torch.float16
         and out.is_contiguous()
         and gate_logits.shape == (out.shape[0], 1)

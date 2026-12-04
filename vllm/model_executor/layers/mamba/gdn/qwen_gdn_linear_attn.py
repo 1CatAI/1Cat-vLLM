@@ -3258,7 +3258,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             not (
                 used_fn_gdn_prefill
                 and num_tokens >= 256
-                and self.gdn_policy.projection.output_projection
+                and (
+                    self.gdn_policy.projection.output_projection
+                    or not torch.compiler.is_compiling()
+                )
                 and not self.gdn_preparation.legacy
             )
             and self.gdn_policy.projection.z_contiguous
