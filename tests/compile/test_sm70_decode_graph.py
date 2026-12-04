@@ -456,3 +456,110 @@ def test_shared_capture_context_reaches_target_and_draft(
     assert phases == [False, False] + [True] * (3 if extra_warmup else 2)
     assert queried_devices == ([1] if compile_graph else [])
     assert not is_sm70_decode_graph_compiling()
+
+
+def test_v2_capture_compilation_time_includes_specialized_models(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm.compilation import monitor
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.models.qwen4_exp.nvidia import model as target_module
+    from vllm.models.qwen4_exp.nvidia import mtp as draft_module
+    from vllm.v1.executor.abstract import Executor
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
+    set_lazy_env(monkeypatch, "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH", "0")
+    config = VllmConfig()
+    compilation = config.compilation_config
+    compilation.mode = CompilationMode.VLLM_COMPILE
+    compilation.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    compilation.cudagraph_capture_sizes = [6, 48]
+    compilation.compile_sizes = []
+    compilation.compilation_time = 10.0
+    compilation.encoder_compilation_time = 7.0
+    config.scheduler_config.max_num_batched_tokens = 8192
+    config.scheduler_config.max_num_seqs = 8
+
+    def make_view(*, target_model, vllm_config):
+        return SimpleNamespace(vllm_config=vllm_config)
+
+    monkeypatch.setattr(target_module, "_Qwen4ExpDecodeGraphModel", make_view)
+    monkeypatch.setattr(draft_module, "_Qwen4ExpMTPDecodeGraphModel", make_view)
+    monkeypatch.setattr(
+        target_module, "set_current_vllm_config", lambda c: nullcontext()
+    )
+    monkeypatch.setattr(
+        draft_module, "set_current_vllm_config", lambda c: nullcontext()
+    )
+    target = target_module.Qwen4ExpForCausalLM.__new__(
+        target_module.Qwen4ExpForCausalLM
+    )
+    torch.nn.Module.__init__(target)
+    target.vllm_config = config
+    target.scheduler_config = config.scheduler_config
+    target.model = torch.nn.Identity()
+    target._sm70_decode_graph_model = None
+    draft = draft_module.Qwen4ExpMTP.__new__(draft_module.Qwen4ExpMTP)
+    torch.nn.Module.__init__(draft)
+    draft.vllm_config = config
+    draft.model = torch.nn.Identity()
+    draft._sm70_decode_graph_model = None
+    draft.prepare_sm70_draft_head = lambda: None
+    # Exercise the multimodal wrapper's delegation, too.
+    wrapped = target_module.Qwen4ExpForConditionalGeneration.__new__(
+        target_module.Qwen4ExpForConditionalGeneration
+    )
+    torch.nn.Module.__init__(wrapped)
+    wrapped.language_model = target
+
+    starts = []
+
+    def compile_view(view, seconds):
+        starts.append(view.vllm_config.compilation_config.compilation_time)
+        with monkeypatch.context() as m:
+            clock = iter((0.0, seconds))
+            m.setattr(monitor.time, "perf_counter", lambda: next(clock))
+            with monitor.monitor_torch_compile(view.vllm_config):
+                pass
+
+    def capture_one(owner, seconds):
+        # Graph capture builds the specialized decode model and compiles it
+        # lazily; here the compile is driven directly through the monitor.
+        assert owner.prepare_sm70_decode_graph_model()
+        compile_view(owner._sm70_decode_graph_model, seconds)
+
+    capture_one(target, 2.0)
+    capture_one(draft, 3.0)
+    worker = SimpleNamespace(
+        compilation_config=compilation,
+        model_runner=SimpleNamespace(
+            model=wrapped, speculator=SimpleNamespace(model=draft)
+        ),
+        use_v2_model_runner=True,
+    )
+    result = CompilationTimes(
+        language_model=gpu_worker.Worker._language_model_compilation_time(worker),
+        encoder=compilation.encoder_compilation_time,
+    )
+    assert result.language_model == 15.0
+    assert result.encoder == 7.0
+    assert starts == [0.0, 0.0]
+    for owner in (target, draft):
+        view_config = owner._sm70_decode_graph_model.vllm_config.compilation_config
+        ranges = view_config.get_compile_ranges()
+        assert [(r.start, r.end) for r in ranges] == [(1, 48)]
+
+    executor = SimpleNamespace(vllm_config=VllmConfig())
+    executor.collective_rpc = lambda method, **kwargs: (
+        [result, CompilationTimes(language_model=12.0, encoder=9.0)]
+        if method == "compile_or_warm_up_model"
+        else None
+    )
+    Executor.initialize_from_config(executor, [])
+    assert (
+        executor.vllm_config.compilation_config.compilation_time
+        == result.language_model
+    )
+    assert executor.vllm_config.compilation_config.encoder_compilation_time == 9.0

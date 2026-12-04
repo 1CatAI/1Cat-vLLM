@@ -1347,9 +1347,29 @@ class Worker(WorkerBase):
         self._release_compile_artifact_records()
 
         return CompilationTimes(
-            language_model=self.compilation_config.compilation_time,
+            language_model=self._language_model_compilation_time(),
             encoder=self.compilation_config.encoder_compilation_time,
         )
+
+    def _language_model_compilation_time(self) -> float:
+        """Main compile time plus the specialized decode models' own time.
+
+        The SM70 decode-graph models compile with a copied compilation config,
+        so their time is not in the main config's counter.
+        """
+        total = self.compilation_config.compilation_time
+        if self.use_v2_model_runner:
+            models = [self.model_runner.model]
+            speculator = self.model_runner.speculator  # type: ignore[attr-defined]
+            if speculator is not None:
+                models.append(speculator.model)
+            for model in models:
+                get_specialized_time = getattr(
+                    model, "get_specialized_compilation_time", None
+                )
+                if get_specialized_time is not None:
+                    total += get_specialized_time()
+        return total
 
     def _warmup_multimodal_triton_kernels(self) -> None:
         """Pre-compile multimodal encoder Triton kernels before JIT monitoring."""

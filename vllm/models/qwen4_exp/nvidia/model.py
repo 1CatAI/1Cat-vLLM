@@ -1251,6 +1251,7 @@ def _make_qwen38_decode_compile_config(vllm_config: VllmConfig) -> VllmConfig:
     decode_config.compilation_config = copy.copy(vllm_config.compilation_config)
 
     compilation_config = decode_config.compilation_config
+    compilation_config.compilation_time = 0.0
     capture_sizes = compilation_config.cudagraph_capture_sizes or [1]
     max_decode_tokens = max(capture_sizes)
     decode_config.scheduler_config.max_num_batched_tokens = max_decode_tokens
@@ -1420,6 +1421,12 @@ class Qwen4ExpForCausalLM(
                 decode_config.scheduler_config.max_num_batched_tokens,
             )
         return True
+
+    def get_specialized_compilation_time(self) -> float:
+        model = self._sm70_decode_graph_model
+        if model is None:
+            return 0.0
+        return model.vllm_config.compilation_config.compilation_time
 
     @staticmethod
     def get_model_state_cls():
@@ -1908,6 +1915,9 @@ class Qwen4ExpForConditionalGeneration(
     def prepare_sm70_decode_graph_model(self) -> bool:
         """Forward decode compiler setup to the wrapped language model."""
         return self.language_model.prepare_sm70_decode_graph_model()
+
+    def get_specialized_compilation_time(self) -> float:
+        return self.language_model.get_specialized_compilation_time()
 
     def forward(
         self,
