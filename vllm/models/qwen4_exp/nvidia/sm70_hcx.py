@@ -188,6 +188,22 @@ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> Non
         and isinstance(getattr(layer, "quant_method", None), Qwen38SM70FP16LinearMethod)
         and use_sm70_decode_graph_semantics()
     ):
+        out_qpn8_codes = getattr(layer, "_sm70_qwen4_out_qpn8_codes", None)
+        out_qpn8_scales = getattr(layer, "_sm70_qwen4_out_qpn8_scales", None)
+        if (
+            isinstance(out_qpn8_codes, torch.Tensor)
+            and isinstance(out_qpn8_scales, torch.Tensor)
+            and 1 <= rows <= 40
+            and x.shape[1] == 1024
+            and out.shape[1] == 2048
+            and x.dtype == out.dtype == torch.float16
+            and x.is_contiguous()
+            and out.is_contiguous()
+        ):
+            torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+                out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
+            )
+            return
         _qwen38_sm70_fp16_gemv_into(
             out,
             x,

@@ -3057,13 +3057,8 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
             <<<dim3(48, rb), 256, 0, stream>>>(xp, rwp, swp, rop, sop, m);
       };
       auto dispatch_g = [&](auto rm_tag, auto part_tag) {
-        if (m <= 16)
-          launch_b(rm_tag, part_tag, std::integral_constant<int, 2>{}, 1);
-        else if (m <= 32)
-          launch_b(rm_tag, part_tag, std::integral_constant<int, 2>{}, 2);
-        else
-          launch_b(rm_tag, part_tag, std::integral_constant<int, 1>{},
-                   (m + 7) / 8);
+        launch_b(rm_tag, part_tag, std::integral_constant<int, 1>{},
+                 (m + 7) / 8);
       };
       if (fp32_partials) {
         if (row_major)

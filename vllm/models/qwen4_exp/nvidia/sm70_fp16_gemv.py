@@ -1609,6 +1609,7 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
 
     gdn_count = 0
     qsa_count = 0
+    out_count = 0
     for child in module.modules():
         if getattr(child, "sm70_qwen38_fp16_fused_input", False):
             qkvz = getattr(child, "in_proj_qkvz", None)
@@ -1653,14 +1654,41 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
                     "_sm70_qwen38_qsa_packed", scales, persistent=False
                 )
                 qsa_count += 1
-    if gdn_count or qsa_count:
+        prefix = getattr(child, "prefix", "")
+        if (
+            isinstance(child, LinearBase)
+            and isinstance(
+                getattr(child, "quant_method", None), Qwen38SM70FP16LinearMethod
+            )
+            and isinstance(prefix, str)
+            and prefix.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX))
+        ):
+            out_w = getattr(child, "weight", None)
+            if (
+                isinstance(out_w, torch.Tensor)
+                and out_w.is_cuda
+                and out_w.dtype == torch.float16
+                and tuple(out_w.shape) == (2048, 1024)
+                and getattr(child, "bias", None) is None
+                and hasattr(torch.ops._C, "fp8_qpn8_dispatch_sm70_out")
+            ):
+                codes, scales = prepare_row_group_int8_qpn8_weight(out_w)
+                child.register_buffer(
+                    "_sm70_qwen4_out_qpn8_codes", codes, persistent=False
+                )
+                child.register_buffer(
+                    "_sm70_qwen4_out_qpn8_scales", scales, persistent=False
+                )
+                out_count += 1
+    if gdn_count or qsa_count or out_count:
         logger.info_once(
             "Prepared SM70 Qwen4 H=2048 K=128 signed-INT8 QPN8 decode buffers "
-            "(%d GDN + %d QSA; FP16 prefill & GDN b/a preserved).",
+            "(%d GDN + %d QSA + %d out_proj; FP16 prefill & GDN b/a preserved).",
             gdn_count,
             qsa_count,
+            out_count,
         )
-    return gdn_count + qsa_count
+    return gdn_count + qsa_count + out_count
 
 
 __all__ = [
