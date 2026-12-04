@@ -174,6 +174,8 @@ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> Non
     rows = x.shape[0]
     if not prefill_only and 0 < rows <= HCX_BATCH_M and defer:
         out[:, : x.shape[1]].copy_(x)
+        if x.shape[1] < layer.output_size:
+            out[:, x.shape[1] :].zero_()
         return
     needs_allreduce = not hc_prefill_sequence_parallel_active() and (
         prefill_only or (rows > HCX_BATCH_M and not can_defer_ll_allreduce(rows))
@@ -251,6 +253,17 @@ def _moe_output(
 
 def _moe_output_fake(shared, fused, name, trunc_size):
     return fused.new_empty((2 * fused.shape[0], trunc_size))
+
+
+_ROUTED_F32_SCRATCH: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_routed_f32_scratch(device: torch.device) -> torch.Tensor:
+    buf = _ROUTED_F32_SCRATCH.get(device)
+    if buf is None:
+        buf = torch.zeros((64, 2048), dtype=torch.float32, device=device)
+        _ROUTED_F32_SCRATCH[device] = buf
+    return buf
 
 
 def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
@@ -343,7 +356,19 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     router_logits, shared_act, x, router_w, packed_shared
                 )
             else:
-                torch.ops._C.qwen38_router_batch_sm70_out(router_logits, x, router_w)
+                raw_router_w = getattr(moe_block.gate, "weight", None)
+                if (
+                    m > 16
+                    and isinstance(raw_router_w, torch.Tensor)
+                    and raw_router_w.shape == (256, 2048)
+                    and raw_router_w.dtype == torch.float16
+                    and raw_router_w.is_contiguous()
+                ):
+                    torch.mm(x, raw_router_w.t(), out=router_logits)
+                else:
+                    torch.ops._C.qwen38_router_batch_sm70_out(
+                        router_logits, x, router_w
+                    )
                 torch.ops._C.qwen38_shared_up_batch_fp32_sm70_out(
                     shared_act,
                     torch.empty(0, dtype=torch.float32, device=x.device),
@@ -399,6 +424,35 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     gate_w,
                     fused_experts._scale_mode,
                 )
+                logger.info_once(
+                    "SM70 Tier-7 fused H=2048 MoE decode enabled "
+                    "(4-launch M<=40, 3-in-1 w2+shared+reduce)."
+                )
+            elif hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_f32_sm70") and hasattr(
+                torch.ops._C, "qwen38_shared_down_gated_add_f32_sm70_out"
+            ):
+                routed_f32 = _get_routed_f32_scratch(x.device)[:m]
+                torch.ops._C.skinny_moe_qpn_w2_reduce_f32_sm70(
+                    inter,
+                    w2,
+                    scales.w2_scales_u8,
+                    scales.g2_t,
+                    perm,
+                    gids,
+                    goff,
+                    topk_weights,
+                    8,
+                    routed_f32,
+                    m,
+                    fused_experts._scale_mode,
+                )
+                torch.ops._C.qwen38_shared_down_gated_add_f32_sm70_out(
+                    out, x, shared_act, down_w, gate_w, routed_f32
+                )
+                logger.info_once(
+                    "SM70 Tier-4 fused H=2048 MoE decode enabled "
+                    "(5-launch M<=8 / 6-launch M<=64, zero-y2 FP32 reduce+shared_down)."
+                )
             else:
                 y2 = x.new_empty((num_slots, 2048))
                 w2_splitk = skinny_w2_splitk(m, 128)
@@ -424,10 +478,10 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 torch.ops.vllm_sm70_router.skinny_weighted_reduce_add(
                     out, y2.view(m, 8, 2048), topk_weights
                 )
-            logger.info_once(
-                "SM70 Tier-7 fused H=2048 MoE decode enabled "
-                "(4-launch M<=8 / 6-launch M<=40, 3-in-1 w2+shared+reduce)."
-            )
+                logger.info_once(
+                    "SM70 Tier-4 fused H=2048 MoE decode enabled "
+                    "(6-launch M<=8 / 8-launch M<=64, zero-cat single-plane LL)."
+                )
             return out
     if (
         2 <= m <= HCX_BATCH_M

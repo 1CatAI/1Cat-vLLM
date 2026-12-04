@@ -664,6 +664,24 @@ class VocabParallelEmbedding(PluggableLayer):
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         return _maybe_sm70_lm_head_top1(self, hidden_states, bias)
 
+    def maybe_get_sm70_dflash2_draft_topk(
+        self,
+        hidden_states: torch.Tensor,
+        selector_k: int,
+        bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        bounded_ref = getattr(self, "_sm70_bounded_head_ref", None)
+        bounded = bounded_ref() if bounded_ref is not None else None
+        if bounded is not None and hasattr(
+            bounded, "maybe_get_sm70_dflash2_draft_topk"
+        ):
+            result = bounded.maybe_get_sm70_dflash2_draft_topk(
+                hidden_states, selector_k, bias
+            )
+            if result is not None:
+                return result
+        return self.maybe_get_sm70_dflash2_top20(hidden_states, selector_k, bias)
+
     def maybe_get_sm70_dflash2_top20(
         self,
         hidden_states: torch.Tensor,

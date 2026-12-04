@@ -12,6 +12,7 @@ codes, MXFP4 one E8M0 scale per 32; the codes, their packing and the fragment
 order are the same, so both formats share the kernels.
 """
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -343,12 +344,27 @@ class _ScaleCaches:
 
 
 def skinny_w1_splitk(num_tokens: int, hidden_dim: int) -> int:
-    if hidden_dim == 2048 and 6 <= num_tokens <= 12:
-        return 8
+    override = os.environ.get("VLLM_SM70_SKINNY_W1_SPLITK")
+    if override:
+        return int(override)
+    if hidden_dim == 2048:
+        # Empirically tuned on SM70 (V100) for Qwen4-35B-A3B (E=256, K=2048,
+        # N_half=128, topk=8) across DFlash2-7 decode widths M=8,16,24,32,48,64.
+        if 6 <= num_tokens <= 12:
+            return 8
+        if 20 <= num_tokens <= 28:
+            return 4
+        if 29 <= num_tokens <= 52:
+            return 8
+        if num_tokens >= 53:
+            return 4
     return grouped_splitk(hidden_dim, 16)
 
 
 def skinny_w2_splitk(num_tokens: int, inter_dim: int) -> int:
+    override = os.environ.get("VLLM_SM70_SKINNY_W2_SPLITK")
+    if override:
+        return int(override)
     if inter_dim == 128:
         return 1
     return grouped_splitk(inter_dim, 8)

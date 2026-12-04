@@ -309,7 +309,7 @@ def _mtp_active() -> bool:
             return True
     cfg = get_current_vllm_config_or_none()
     spec = getattr(cfg, "speculative_config", None) if cfg is not None else None
-    return bool(spec is not None and getattr(spec, "method", None) == "mtp")
+    return bool(spec is not None and getattr(spec, "method", None) in ("mtp", "dflash"))
 
 
 def _is_packed_row_major(tensor: torch.Tensor) -> bool:
@@ -526,7 +526,7 @@ def _qwen38_sm70_shared_down_gated(
     m = x.shape[0]
     h = x.shape[1]
     reduced = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-    # For H=2048 (Qwen4-35B), fused shared_down+gate beats cuBLAS+dot+sigmoid+mul
+    # For H=2048 (Qwen4-35B), fused shared_down+gate beats unfused cuBLAS+dot
     # across the entire decode verification range M=1..64.
     max_m = 64 if h == 2048 else (8 if _mtp_active() else (1 if reduced else 64))
     valid_pair = (h == 2560 and act_out.shape[1] in (160, 320, 640)) or (

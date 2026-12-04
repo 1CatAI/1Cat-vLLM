@@ -53,6 +53,26 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         self._tool_call_end_tag = "</tool_call>"
         self._tool_call_end_token_id = self.vocab.get(self._tool_call_end_tag)
 
+        special_ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
+        self._boundary_is_special = bool(
+            (self.end_token_id is not None and self.end_token_id in special_ids)
+            or (
+                self._tool_call_token_id is not None
+                and self._tool_call_token_id in special_ids
+            )
+        )
+
+    def adjust_request(
+        self, request: "ChatCompletionRequest | ResponsesRequest"
+    ) -> "ChatCompletionRequest | ResponsesRequest":
+        """Preserve </think>/<tool_call> when marked special (e.g. Qwen4)."""
+        if self._boundary_is_special:
+            if hasattr(request, "skip_special_tokens"):
+                request.skip_special_tokens = False
+            if hasattr(request, "spaces_between_special_tokens"):
+                request.spaces_between_special_tokens = False
+        return request
+
     @property
     def start_token(self) -> str:
         """The token that starts reasoning content."""
