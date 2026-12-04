@@ -1095,6 +1095,46 @@ class KVBlockZeroer:
             idx,
             BLOCK_SIZE=blk_size,
         )
+        # Defensive invalidation of host-KV GPU page caches and hot caches for
+        # zeroed logical blocks so recycled pages never serve stale entries (#1522).
+        if self._host_kv_owners:
+            for host_kv, _group_mask, host_ratio in self._host_kv_owners:
+                phys_blocks: list[int] = []
+                for blk in block_ids:
+                    if blk >= 0:
+                        base = int(blk) * host_ratio
+                        for r in range(host_ratio):
+                            phys_blocks.append(base + r)
+                if phys_blocks:
+                    if hasattr(host_kv, "sync_pending_d2h"):
+                        host_kv.sync_pending_d2h()
+                    if hasattr(host_kv, "invalidate_gpu_page_cache"):
+                        host_kv.invalidate_gpu_page_cache(phys_blocks)
+        if self._hot_inv_meta is not None:
+            (
+                ps_ptrs,
+                tag_ptrs,
+                stamp_ptrs,
+                pages_per_blk,
+                hot_nblocks,
+                hot_masks,
+                hot_chunks,
+                page_chunk,
+                n_owners,
+            ) = self._hot_inv_meta
+            z_grp = torch.zeros(n_blocks, dtype=torch.int64, device=self.device)
+            _invalidate_hot_kv_blocks_kernel[(n_blocks, n_owners, hot_chunks)](
+                ps_ptrs,
+                tag_ptrs,
+                stamp_ptrs,
+                pages_per_blk,
+                hot_nblocks,
+                hot_masks,
+                idx,
+                z_grp,
+                HAS_PAIR_GROUPS=False,
+                PAGE_CHUNK=page_chunk,
+            )
 
     def warmup_kernel(self) -> bool:
         """JIT the zero/copy/invalidation kernels before the first real step."""

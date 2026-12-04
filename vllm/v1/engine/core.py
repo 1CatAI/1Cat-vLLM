@@ -234,7 +234,10 @@ class EngineCore:
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
-            if vllm_config.scheduler_config.sm70_queue_depth() > 0:
+            if (
+                vllm_config.scheduler_config.sm70_queue_depth() > 0
+                and vllm_config.parallel_config.pipeline_parallel_size <= 1
+            ):
                 logger.info(
                     "SM70 async scheduling queue depth override active: %d",
                     self.batch_queue_size,
@@ -777,17 +780,24 @@ class EngineCore:
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if (
-                (_V41_SKIP_EMPTY or v41_live.get("skip_empty", self._v41_skip))
+                (
+                    _V41_SKIP_EMPTY
+                    or v41_live.get("skip_empty", self._v41_skip)
+                    or self.vllm_config.parallel_config.pipeline_parallel_size > 1
+                )
                 and batch_queue
                 and scheduler_output.total_num_scheduled_tokens == 0
                 and not scheduler_output.finished_req_ids
+                and not getattr(scheduler_output, "preempted_req_ids", None)
                 and not scheduler_output.scheduled_new_reqs
                 and not scheduler_output.kv_block_copies
                 and not scheduler_output.decode_ckpt_mounts
+                and not getattr(scheduler_output, "free_encoder_mm_hashes", None)
+                and getattr(scheduler_output, "kv_connector_metadata", None) is None
             ):
-                # VLLM_V41_PP_MICRO: every schedulable request is in flight.
-                # An empty step would still run on every stage (and drop the
-                # requests from each persistent batch); wait for a result.
+                # Every schedulable request is already in flight in batch_queue.
+                # Skip broadcasting a redundant empty execute_model RPC across
+                # PP stages and drain the pending batch result directly (#852).
                 scheduler_output = None
         if scheduler_output is not None:
             if v41_trace.ENABLED:
@@ -1746,7 +1756,7 @@ class EngineCoreProc(EngineCore):
     def run_busy_loop(self):
         """Core busy loop of the EngineCore."""
         pin = envs.VLLM_V41_PIN_ENGINE
-        if pin:
+        if pin and hasattr(os, "sched_setaffinity"):
             # VLLM_V41_PIN_ENGINE="c,..." keeps the engine's polling thread off
             # the cores of the workers (see VLLM_V41_PIN_CORES).
             os.sched_setaffinity(0, {int(x) for x in pin.split(",")})
@@ -1818,10 +1828,12 @@ class EngineCoreProc(EngineCore):
         # Post-step hook.
         self.post_step(model_executed)
 
-        # If no model execution happened but there is still scheduler work
-        # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
-        # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        # If no model execution happened AND no outputs were produced by a
+        # popped in-flight batch (e.g. WAITING_FOR_REMOTE_KVS or delayed KV
+        # connector frees), yield the GIL briefly for background transfer
+        # threads. Skip the 1ms sleep when a popped PP batch just produced
+        # outputs (#852).
+        if not model_executed and not outputs and self.scheduler.has_requests():
             time.sleep(0.001)
 
         return model_executed

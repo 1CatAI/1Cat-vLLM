@@ -730,11 +730,15 @@ class Worker(WorkerBase):
         # headroom (e.g. V1 decode-only graphs or small scaled_peak ratios).
         min_graph_floor = (384 if spec is not None else 256) << 20
         max_capture = max(compilation.cudagraph_capture_sizes or [0])
-        if max_capture <= decode_width:
+        if (
+            not compilation.cudagraph_mode.has_piecewise_cudagraphs()
+            or max_capture <= decode_width
+        ):
             logger.info(
                 "Reserving %.2f GiB baseline for decode CUDA graph pools "
-                "(max_capture=%d <= decode_width=%d) before sizing the KV cache.",
+                "(mode=%s, max_capture=%d, decode_width=%d) before sizing KV cache.",
                 min_graph_floor / 2**30,
+                compilation.cudagraph_mode,
                 max_capture,
                 decode_width,
             )
@@ -912,13 +916,10 @@ class Worker(WorkerBase):
                 if self.use_v2_model_runner and current_platform.is_device_capability(
                     70
                 ):
-                    from vllm.v1.worker.gpu.cudagraph_utils import (
-                        get_sm70_cudagraph_memory_reserve,
-                    )
-
-                    cudagraph_memory_estimate = get_sm70_cudagraph_memory_reserve(
-                        self.vllm_config.compilation_config.cudagraph_mode,
-                        language_peak_increase,
+                    # Use size-aware graph reservation instead of double-counting
+                    # 100% of the 8K-token prefill activation peak (#1499).
+                    cudagraph_memory_estimate = self._prefill_graph_reserve(
+                        language_peak_increase
                     )
                     logger.info(
                         "SM70 graph memory reserve before KV allocation: %.2f GiB",

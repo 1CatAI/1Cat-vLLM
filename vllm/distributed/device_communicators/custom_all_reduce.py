@@ -1308,6 +1308,13 @@ class CustomAllreduce:
     ) -> torch.Tensor | None:
         if self.disabled or not self.should_custom_ar(input_a):
             return None
+        if (
+            self.tp8_hierarchical
+            and self.sm70_tp8_hierarchical_push_buffer_ptrs is None
+        ):
+            # Non-fully-connected TP8 without push buffers has no sum2 kernel;
+            # fall back to all_reduce(input_a + input_b) (#1569).
+            return None
         if input_a.shape != input_b.shape or input_a.dtype != input_b.dtype:
             return None
         if not is_weak_contiguous(input_b):

@@ -526,7 +526,7 @@ def apply_runtime_policy_defaults(self):
             )
         elif (
             current_platform.is_cuda()
-            and _any_participating_device_is_capability(self, (7, 0))
+            and _any_participating_device_is_pre_ampere(self)
             and defaults.value("VLLM_SM70_FLASH_ATTN_V100")
         ):
             min_dev_bytes = _min_participating_device_bytes(self)
@@ -730,7 +730,7 @@ def apply_runtime_policy_defaults(self):
             )
         elif (
             current_platform.is_cuda()
-            and _any_participating_device_is_capability(self, (7, 0))
+            and _any_participating_device_is_pre_ampere(self)
             and defaults.value("VLLM_SM70_FLASH_ATTN_V100")
         ):
             capture_size = max(

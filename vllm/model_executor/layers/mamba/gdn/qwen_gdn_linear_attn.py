@@ -3150,12 +3150,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 1: Input Projection
         # ============================================================
-        _sm70_gdn_graph_buffer_copy(
-            "gdn_hidden_states",
-            layer_name,
-            hidden_states,
-            "proj",
-        )
         hidden_states = _sm70_dump_gdn_projection_tensor(
             "gdn_hidden_states",
             layer_name,

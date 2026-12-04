@@ -680,6 +680,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._vmm_kv_state: VmmKVCacheState | None = (
             vmm_state_out[0] if vmm_state_out else None
         )
+        # Only QSA/host-backed KV backends consume _block_tables_cpu; skipping
+        # the per-step CPU gather + full-row zeroing avoids megabytes of wasted
+        # host memset on every decode step for all other models.
+        self._needs_cpu_block_tables = any(
+            t.host_backed for t in self.kv_cache_config.kv_cache_tensors
+        ) or any(
+            "QSA" in str(g.backend.get_name()).upper()
+            for groups in self.attn_groups
+            for g in groups
+        )
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
 
     def max_extensible_kv_cache_extra_blocks(self, reclaimable_bytes: int) -> int:
@@ -1466,10 +1476,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
         )
-        input_batch._block_tables_cpu = self.block_tables.gather_block_tables_cpu(  # type: ignore[attr-defined]
-            input_batch.idx_mapping_np,
-            num_reqs_padded=input_batch.num_reqs_after_padding,
-        )
+        if getattr(self, "_needs_cpu_block_tables", False):
+            input_batch._block_tables_cpu = self.block_tables.gather_block_tables_cpu(  # type: ignore[attr-defined]
+                input_batch.idx_mapping_np,
+                num_reqs_padded=input_batch.num_reqs_after_padding,
+            )
+        else:
+            input_batch._block_tables_cpu = None  # type: ignore[attr-defined]
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
         slot_mappings = self.block_tables.compute_slot_mappings(
@@ -1519,7 +1532,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else:
                 sampler_output = sparse_result
         elif (
-            getattr(self.speculator, "samples_plain_steps", False)
+            self.speculator is not None
+            and getattr(self.speculator, "samples_plain_steps", False)
             and self.lora_config is None
             and self.rejection_sampler is not None
         ):
@@ -2005,11 +2019,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch.is_prefilling_np is not None
                     and not input_batch.is_prefilling_np.all()
                 ):
-                    prefill_mask = torch.as_tensor(
+                    prefill_mask = async_copy_to_gpu(
                         input_batch.is_prefilling_np,
-                        dtype=torch.bool,
                         device=input_batch.idx_mapping.device,
-                    )
+                    ).to(torch.bool)
                     pp_idx_mapping = torch.where(
                         prefill_mask, input_batch.idx_mapping, -1
                     )
@@ -2311,6 +2324,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             del self.model
 
         gc.collect()
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is not None:
+            torch.accelerator.synchronize()
+            for _, buf in vmm_state.buffers:
+                buf.close()
+            self._vmm_kv_state = None
         torch.accelerator.empty_cache()
         logger.debug("Cleaned up model weights, KV caches, and workspace")
 

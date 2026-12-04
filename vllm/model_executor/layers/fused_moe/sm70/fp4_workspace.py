@@ -82,6 +82,9 @@ class NvFp4MoEWorkspace:
                 workspace_size, dtype=torch.int8, device=device
             ),
             "dense_expert_ids": torch.arange(experts, dtype=torch.int32, device=device),
+            "slot_offsets": torch.arange(
+                max_slots + 1, dtype=torch.int32, device=device
+            ),
             "compact_offsets": torch.arange(
                 max_slots + 1, dtype=torch.int32, device=device
             ),
@@ -152,6 +155,7 @@ class NvFp4MoEWorkspace:
             "sorted_row_idx": layer._nvfp4_sm70_sorted_row_idx[:slots],
             "topk_ids_for_sort": layer._nvfp4_sm70_topk_ids_for_sort[:slots],
             "dense_expert_ids": layer._nvfp4_sm70_dense_expert_ids,
+            "slot_offsets": layer._nvfp4_sm70_slot_offsets[: slots + 1],
             "compact_offsets": layer._nvfp4_sm70_compact_offsets[: slots + 1],
             "active_expert_ids": layer._nvfp4_sm70_active_expert_ids[:slots],
         }
@@ -215,6 +219,7 @@ class NvFp4MoEWorkspace:
             "sorted_row_idx": torch.empty(slots, dtype=torch.int32, device=device),
             "topk_ids_for_sort": torch.empty(slots, dtype=torch.int32, device=device),
             "dense_expert_ids": layer._nvfp4_sm70_dense_expert_ids,
+            "slot_offsets": torch.arange(slots + 1, dtype=torch.int32, device=device),
             "compact_offsets": torch.arange(
                 slots + 1, dtype=torch.int32, device=device
             ),

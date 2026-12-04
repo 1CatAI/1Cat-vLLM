@@ -62,10 +62,9 @@ SHM_NOTIFY_POLL_INTERVAL_S = 2.0
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
 
 
-# Memory fence for cross-process shared memory visibility.
-# Required for correct producer-consumer synchronization when using
-# shared memory without locks.
-_memory_fence_lock = threading.Lock()
+# Per-thread lock for full memory barrier semantics without intra-process
+# futex contention between reader and writer threads (#852).
+_memory_fence_tls = threading.local()
 
 
 def memory_fence():
@@ -76,16 +75,17 @@ def memory_fence():
     any subsequent reads. This is critical for lock-free producer-consumer
     patterns using shared memory.
 
-    Implementation acquires and immediately releases a lock. Python's
-    threading.Lock provides sequentially consistent memory barrier semantics
-    across all major platforms (POSIX, Windows). This is a lightweight
-    operation (~20ns) that guarantees:
-    - All stores before the barrier are visible to other threads/processes
-    - All loads after the barrier see the latest values
+    Implementation acquires and immediately releases a thread-local lock.
+    Python's threading.Lock provides sequentially consistent memory barrier
+    semantics across all major platforms (POSIX, Windows) while avoiding
+    cross-thread contention inside the same process (e.g. MainThread vs
+    WorkerAsyncOutputCopy).
     """
-    # Lock acquire/release provides full memory barrier semantics.
-    # Using context manager ensures lock release even on exceptions.
-    with _memory_fence_lock:
+    lock = getattr(_memory_fence_tls, "lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        _memory_fence_tls.lock = lock
+    with lock:
         pass
 
 

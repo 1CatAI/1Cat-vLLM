@@ -481,6 +481,15 @@ def is_extensible_kv_cache_eligible(
     flattened = [group for groups in attn_groups for group in groups]
     has_attn = any(isinstance(g.kv_cache_spec, AttentionSpec) for g in flattened)
     has_mamba = any(isinstance(g.kv_cache_spec, MambaSpec) for g in flattened)
+    if has_mamba:
+        from vllm.config import CUDAGraphMode
+
+        if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+            # Mamba/GDN/causal_conv1d CUDA-graph-captured kernels bake
+            # pre-expansion state.shape[0] (num_slots / num_cache_lines) by
+            # value; expanding VMM blocks post-capture would cause slots >=
+            # initial_num_blocks to be silently skipped or zeroed during replay.
+            return False
     for group in flattened:
         spec = group.kv_cache_spec
         if not isinstance(spec, (AttentionSpec, MambaSpec)):
@@ -746,6 +755,7 @@ def init_kv_cache(
             kv_cache_raw_tensors, vmm_state = _allocate_kv_cache_vmm(
                 kv_cache_config, shared_kv_cache_layers, device
             )
+            assert vmm_state_out is not None
             vmm_state_out.append(vmm_state)
         except Exception as exc:
             logger.warning(
