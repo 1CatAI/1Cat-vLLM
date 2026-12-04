@@ -60,7 +60,7 @@ def _sm70_qwen38_router_topk_kernel(
         # FP16 -> FP32 above is exact. Sort the original 16-bit values plus
         # nine expert-ID bits in one int32, without quantizing any logits.
         # Degenerate rows use -offsets (0..511), also exactly representable.
-        tl.static_assert(E == 512 and BLOCK_E == 512)
+        tl.static_assert((E == 256 or E == 512) and BLOCK_E == E)
         bits = sort_logits.to(tl.float16).to(tl.int16, bitcast=True).to(tl.int32)
         key = tl.where(bits < 0, bits ^ 0x8000, bits ^ 0xFFFF) & 0xFFFF
         # Original int64 sort is signed: flip the key sign bit when moving
@@ -96,7 +96,7 @@ def _sm70_qwen38_router_topk_kernel(
         sorted_logits = sorted_bits.to(tl.float32, bitcast=True)
 
     if SELECT_TOP16:
-        tl.static_assert(PACKED_HALF_KEY and K == 10)
+        tl.static_assert(PACKED_HALF_KEY and (K == 8 or K == 10))
         offsets = tl.arange(0, 16)
     raw_weights = tl.math.exp2((sorted_logits - max_logit) * 1.4426950408889634)
     raw_weights = tl.where(invalid_row, 0.0, raw_weights)
@@ -120,29 +120,47 @@ def _sm70_qwen38_router_topk(
     token_expert_indices: torch.Tensor,
     gating_output: torch.Tensor,
 ) -> None:
-    if ops.try_native_router_top10(
-        topk_weights, topk_ids, token_expert_indices, gating_output
+    num_tokens, num_experts = gating_output.shape
+    topk = topk_ids.shape[1]
+    if (
+        num_experts == 512
+        and topk == 10
+        and ops.try_native_router_top10(
+            topk_weights, topk_ids, token_expert_indices, gating_output
+        )
     ):
         return
-    num_tokens = gating_output.shape[0]
+    if (
+        num_experts == 256
+        and topk == 8
+        and ops.try_native_router_top8_e256(
+            topk_weights, topk_ids, token_expert_indices, gating_output
+        )
+    ):
+        return
+    packed_half = gating_output.dtype == torch.float16 and (
+        1 <= num_tokens <= (40 if num_experts == 256 else 16)
+    )
+    select_top16 = bool(
+        packed_half
+        and moe_routing_policy().value("mtp_top16")
+        and (
+            (num_experts == 512 and topk == 10 and num_tokens in (5, 10))
+            or (num_experts == 256 and topk == 8 and 1 <= num_tokens <= 40)
+        )
+    )
     _sm70_qwen38_router_topk_kernel[(num_tokens,)](
         gating_output,
         topk_weights,
         topk_ids,
         token_expert_indices,
-        E=512,
-        K=10,
+        E=num_experts,
+        K=topk,
         M=num_tokens,
-        BLOCK_E=512,
-        PACKED_HALF_KEY=(
-            gating_output.dtype == torch.float16 and 1 <= num_tokens <= 16
-        ),
-        SELECT_TOP16=(
-            moe_routing_policy().value("mtp_top16")
-            and gating_output.dtype == torch.float16
-            and num_tokens in (5, 10)
-        ),
-        num_warps=8,
+        BLOCK_E=num_experts,
+        PACKED_HALF_KEY=packed_half,
+        SELECT_TOP16=select_top16,
+        num_warps=4 if num_experts == 256 else 8,
     )
 
 
@@ -227,16 +245,18 @@ def fused_topk(
         if (
             moe_routing_policy().value("exact_topk")
             and 1 <= M <= 64
-            and gating_output.shape == (M, 512)
+            and (gating_output.shape[1], topk) in ((512, 10), (256, 8))
             and gating_output.dtype == torch.float16
             and gating_output.is_contiguous()
-            and topk == 10
             and renormalize
             and topk_ids.dtype == torch.int32
             and current_platform.is_device_capability(70)
         ):
             logger.info_once(
-                "SM70 Qwen3.8 E512/K10 router top-k path enabled for M=%d.", M
+                "SM70 Qwen4 E%d/K%d router top-k path enabled for M=%d.",
+                gating_output.shape[1],
+                topk,
+                M,
             )
             _sm70_qwen38_router_topk(
                 topk_weights,

@@ -63,6 +63,146 @@ void top10_batch(torch::Tensor weights, torch::Tensor ids, torch::Tensor source,
                  torch::Tensor logits) {
   launch_top10(weights, ids, source, logits, 64);
 }
+void top8_e256_batch(torch::Tensor weights, torch::Tensor ids,
+                     torch::Tensor source, torch::Tensor logits) {
+  TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kHalf &&
+                  logits.is_contiguous() && logits.dim() == 2 &&
+                  logits.size(0) >= 1 && logits.size(0) <= 64 &&
+                  logits.size(1) == 256,
+              "Expected contiguous CUDA FP16 router logits [M1..64,256]");
+  const c10::cuda::CUDAGuard guard(logits.device());
+  check_sm70();
+  auto check_out8 = [&](const torch::Tensor& tensor, at::ScalarType type) {
+    TORCH_CHECK(tensor.device() == logits.device() &&
+                    tensor.scalar_type() == type && tensor.is_contiguous() &&
+                    tensor.sizes() == at::IntArrayRef({logits.size(0), 8}),
+                "Expected same-device contiguous router output [M,8]");
+  };
+  check_out8(weights, at::kFloat);
+  check_out8(ids, at::kInt);
+  check_out8(source, at::kInt);
+  const int m = static_cast<int>(logits.size(0));
+  if (m >= 1 && m <= 8 &&
+      reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0) {
+    vllm::sm70_router::select_e256_k8_m8_kernel<false>
+        <<<1, m * 64, 0, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<const half*>(logits.data_ptr()),
+            weights.data_ptr<float>(), ids.data_ptr<int>(),
+            source.data_ptr<int>(), nullptr, nullptr, nullptr, m);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+  const int warps = m >= 4 ? 4 : 1;
+  vllm::sm70_router::
+      select_e256_k8_kernel<<<(m + warps - 1) / warps, warps * 32, 0,
+                              at::cuda::getCurrentCUDAStream()>>>(
+          reinterpret_cast<const half*>(logits.data_ptr()),
+          weights.data_ptr<float>(), ids.data_ptr<int>(),
+          source.data_ptr<int>(), m);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void select_and_plan_e256_k8(torch::Tensor weights, torch::Tensor perm,
+                             torch::Tensor gids, torch::Tensor goff,
+                             torch::Tensor logits) {
+  TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kHalf &&
+                  logits.is_contiguous() && logits.dim() == 2 &&
+                  logits.size(0) >= 1 && logits.size(0) <= 8 &&
+                  logits.size(1) == 256 &&
+                  reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0,
+              "Expected 8B-aligned CUDA FP16 router logits [1..8,256]");
+  const c10::cuda::CUDAGuard guard(logits.device());
+  check_sm70();
+  const int m = static_cast<int>(logits.size(0));
+  const int num_slots = m * 8;
+  TORCH_CHECK(
+      weights.device() == logits.device() &&
+          weights.scalar_type() == at::kFloat && weights.is_contiguous() &&
+          weights.sizes() == at::IntArrayRef({m, 8}) &&
+          perm.device() == logits.device() && perm.scalar_type() == at::kInt &&
+          perm.is_contiguous() && perm.numel() == num_slots &&
+          gids.device() == logits.device() && gids.scalar_type() == at::kInt &&
+          gids.is_contiguous() && gids.numel() == num_slots &&
+          goff.device() == logits.device() && goff.scalar_type() == at::kInt &&
+          goff.is_contiguous() && goff.numel() == num_slots + 1,
+      "Expected contiguous CUDA outputs for select_and_plan_e256_k8");
+  const int threads = m * 64 < 256 ? 256 : m * 64;
+  vllm::sm70_router::select_e256_k8_m8_kernel<true>
+      <<<1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+          reinterpret_cast<const half*>(logits.data_ptr()),
+          weights.data_ptr<float>(), nullptr, nullptr, perm.data_ptr<int>(),
+          gids.data_ptr<int>(), goff.data_ptr<int>(), m);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void plan_skinny_routes_e256(torch::Tensor perm, torch::Tensor gids,
+                             torch::Tensor goff, torch::Tensor flat_ids) {
+  TORCH_CHECK(flat_ids.is_cuda() && flat_ids.scalar_type() == at::kInt &&
+                  flat_ids.is_contiguous() && flat_ids.dim() == 1 &&
+                  flat_ids.size(0) >= 1 && flat_ids.size(0) <= 512,
+              "Expected contiguous CUDA int32 flat_ids [1..512]");
+  const c10::cuda::CUDAGuard guard(flat_ids.device());
+  const int num_slots = static_cast<int>(flat_ids.size(0));
+  TORCH_CHECK(
+      perm.device() == flat_ids.device() && perm.scalar_type() == at::kInt &&
+          perm.is_contiguous() && perm.numel() == num_slots &&
+          gids.device() == flat_ids.device() &&
+          gids.scalar_type() == at::kInt && gids.is_contiguous() &&
+          gids.numel() == num_slots && goff.device() == flat_ids.device() &&
+          goff.scalar_type() == at::kInt && goff.is_contiguous() &&
+          goff.numel() == num_slots + 1,
+      "Expected contiguous int32 route plan buffers");
+  vllm::sm70_router::plan_skinny_routes_e256_kernel<<<
+      1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      flat_ids.data_ptr<int>(), perm.data_ptr<int>(), gids.data_ptr<int>(),
+      goff.data_ptr<int>(), num_slots);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void launch_skinny_weighted_reduce(torch::Tensor out, torch::Tensor y2,
+                                   torch::Tensor weights, bool add_to_out) {
+  TORCH_CHECK(y2.is_cuda() && y2.scalar_type() == at::kHalf &&
+                  y2.is_contiguous() && y2.dim() == 3,
+              "Expected contiguous CUDA FP16 y2 [M,K,H]");
+  const c10::cuda::CUDAGuard guard(y2.device());
+  const int m = static_cast<int>(y2.size(0));
+  const int top_k = static_cast<int>(y2.size(1));
+  const int hidden = static_cast<int>(y2.size(2));
+  TORCH_CHECK(top_k >= 1 && top_k <= 16 && hidden > 0 && hidden % 8 == 0,
+              "Expected 1<=top_k<=16 and hidden%8==0");
+  TORCH_CHECK(out.device() == y2.device() && out.scalar_type() == at::kHalf &&
+                  out.is_contiguous() &&
+                  out.sizes() == at::IntArrayRef({m, hidden}) &&
+                  reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(y2.data_ptr()) % 16 == 0,
+              "Expected 16B-aligned contiguous FP16 out [M,H]");
+  TORCH_CHECK(weights.device() == y2.device() &&
+                  weights.scalar_type() == at::kFloat &&
+                  weights.is_contiguous() &&
+                  weights.sizes() == at::IntArrayRef({m, top_k}),
+              "Expected contiguous FP32 weights [M,K]");
+  if (m == 0) return;
+  const dim3 grid(m, (hidden + 2047) / 2048);
+  if (add_to_out) {
+    vllm::sm70_router::skinny_weighted_reduce_kernel<true>
+        <<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<half*>(out.data_ptr()),
+            reinterpret_cast<const half*>(y2.data_ptr()),
+            weights.data_ptr<float>(), hidden, top_k);
+  } else {
+    vllm::sm70_router::skinny_weighted_reduce_kernel<false>
+        <<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<half*>(out.data_ptr()),
+            reinterpret_cast<const half*>(y2.data_ptr()),
+            weights.data_ptr<float>(), hidden, top_k);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void skinny_weighted_reduce(torch::Tensor out, torch::Tensor y2,
+                            torch::Tensor weights) {
+  launch_skinny_weighted_reduce(out, y2, weights, false);
+}
+void skinny_weighted_reduce_add(torch::Tensor out, torch::Tensor y2,
+                                torch::Tensor weights) {
+  launch_skinny_weighted_reduce(out, y2, weights, true);
+}
 void select_quantize(torch::Tensor weights, torch::Tensor ids,
                      torch::Tensor source, torch::Tensor q8,
                      torch::Tensor logits, torch::Tensor x) {
@@ -97,10 +237,31 @@ TORCH_LIBRARY(vllm_sm70_router, m) {
       "top10_batch(Tensor(a!) weights, Tensor(b!) ids, Tensor(c!) source, "
       "Tensor logits) -> ()");
   m.def(
+      "top8_e256_batch(Tensor(a!) weights, Tensor(b!) ids, Tensor(c!) source, "
+      "Tensor logits) -> ()");
+  m.def(
+      "select_and_plan_e256_k8(Tensor(a!) weights, Tensor(b!) perm, "
+      "Tensor(c!) gids, Tensor(d!) goff, Tensor logits) -> ()");
+  m.def(
+      "plan_skinny_routes_e256(Tensor(a!) perm, Tensor(b!) gids, "
+      "Tensor(c!) goff, Tensor flat_ids) -> ()");
+  m.def(
+      "skinny_weighted_reduce(Tensor(a!) out, Tensor y2, Tensor weights) -> "
+      "()");
+  m.def(
+      "skinny_weighted_reduce_add(Tensor(a!) out, Tensor y2, Tensor weights) "
+      "-> ()");
+  m.def(
       "select_quantize(Tensor(a!) weights, Tensor(b!) ids, Tensor(c!) source, "
       "Tensor(d!) q8, Tensor logits, Tensor x) -> ()");
   m.impl("top10", torch::kCUDA, &top10);
   m.impl("top10_batch", torch::kCUDA, &top10_batch);
+  m.impl("top8_e256_batch", torch::kCUDA, &top8_e256_batch);
+  m.impl("select_and_plan_e256_k8", torch::kCUDA, &select_and_plan_e256_k8);
+  m.impl("plan_skinny_routes_e256", torch::kCUDA, &plan_skinny_routes_e256);
+  m.impl("skinny_weighted_reduce", torch::kCUDA, &skinny_weighted_reduce);
+  m.impl("skinny_weighted_reduce_add", torch::kCUDA,
+         &skinny_weighted_reduce_add);
   m.impl("select_quantize", torch::kCUDA, &select_quantize);
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

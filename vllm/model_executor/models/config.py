@@ -163,6 +163,8 @@ def sm70_dflash2_nvfp4_qualified(vllm_config: "VllmConfig") -> bool:
             "Qwen3_5ForConditionalGeneration",
             "Qwen4ExpForCausalLM",
             "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
         }
         and str(getattr(model, "dtype", "")) in ("torch.float16", "float16")
     )
@@ -920,6 +922,9 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpMTPConfig,
+    "Qwen4MoeForCausalLM": Qwen4ExpForCausalLMConfig,
+    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Qwen4MoeMTP": Qwen4ExpMTPConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
 }
@@ -1002,9 +1007,15 @@ def sm70_mtp_verifier_qualified(
         and getattr(hf_text_config, "head_dim", None) == 256
     )
     is_qwen4_exp_mtp = bool(
-        architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
-        and getattr(hf_text_config, "hidden_size", None) == 2560
-        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        architectures
+        & {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+        and getattr(hf_text_config, "hidden_size", None) in (2048, 2560)
+        and getattr(hf_text_config, "num_attention_heads", None) in (16, 24)
         and getattr(hf_text_config, "num_key_value_heads", None) in (1, 2)
         and getattr(hf_text_config, "head_dim", None) == 256
         and getattr(hf_text_config, "linear_key_head_dim", None) == 128

@@ -105,7 +105,25 @@ def cuda_platform_plugin() -> str | None:
         if cuda_is_jetson():
             logger.debug("Confirmed CUDA platform is available on Jetson.")
             is_cuda = True
-        else:
+        elif not vllm_version_matches_substr("cpu"):
+            # NVML can fail on Linux hosts when user-space libnvidia-ml is
+            # upgraded before a reboot (NVMLError_LibRmVersionMismatch) while
+            # the CUDA runtime still works. Fall back to cudaGetDeviceCount so
+            # NonNvmlCudaPlatform can still activate.
+            try:
+                import torch
+
+                if torch.cuda.device_count() > 0:
+                    logger.warning(
+                        "NVML initialization failed (%s), but CUDA runtime "
+                        "reports %d GPU(s); activating NonNvmlCudaPlatform.",
+                        e,
+                        torch.cuda.device_count(),
+                    )
+                    is_cuda = True
+            except Exception as cuda_exc:
+                logger.debug("CUDA runtime fallback check failed: %s", str(cuda_exc))
+        if not is_cuda:
             logger.debug("CUDA platform is not available because: %s", str(e))
 
     return "vllm.platforms.cuda.CudaPlatform" if is_cuda else None

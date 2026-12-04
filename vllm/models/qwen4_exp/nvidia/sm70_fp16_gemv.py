@@ -54,13 +54,21 @@ _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
 # independently auditable.
 _ROLE_PLANS: tuple[tuple[str, tuple[int, int], _GemvPlan], ...] = (
     (_HC_DOWN_SUFFIX, (336, 10240), _GemvPlan(512, 4, 1)),
+    (_HC_DOWN_SUFFIX, (272, 8192), _GemvPlan(512, 4, 1)),
     (_GDN_QKVZ_SUFFIX, (4096, 2560), _GemvPlan(512, 2, 0)),
+    (_GDN_QKVZ_SUFFIX, (3072, 2048), _GemvPlan(512, 2, 0)),
     (_GDN_BA_SUFFIX, (24, 2560), _GemvPlan(512, 4, 0)),
+    (_GDN_BA_SUFFIX, (16, 2048), _GemvPlan(512, 4, 0)),
     (_GDN_OUT_SUFFIX, (2560, 1536), _GemvPlan(512, 4, 1)),
+    (_GDN_OUT_SUFFIX, (2048, 1024), _GemvPlan(512, 4, 1)),
     (_QSA_QKV_SUFFIX, (3584, 2560), _GemvPlan(512, 2, 0)),
+    (_QSA_QKV_SUFFIX, (2560, 2048), _GemvPlan(512, 2, 0)),
     (_QSA_OUT_SUFFIX, (2560, 1536), _GemvPlan(512, 4, 0)),
+    (_QSA_OUT_SUFFIX, (2048, 1024), _GemvPlan(512, 4, 0)),
     (_QSA_INDEX_SUFFIX, (640, 2560), _GemvPlan(512, 2, 0)),
+    (_QSA_INDEX_SUFFIX, (640, 2048), _GemvPlan(512, 2, 0)),
     (_ROUTER_SUFFIX, (512, 2560), _GemvPlan(1024, 8, 0)),
+    (_ROUTER_SUFFIX, (256, 2048), _GemvPlan(1024, 8, 0)),
 )
 
 # Retain the legacy two-argument custom-op behavior for external callers.
@@ -160,8 +168,9 @@ def _can_fuse_gdn_projection_split(qkvz: torch.Tensor, ba: torch.Tensor) -> bool
         and qkvz.shape[0] > 1
         and ba.shape[0] == qkvz.shape[0]
         and 0 < ba.shape[1] <= 256
-        and ba.shape[1] % 6 == 0
-        and qkvz.shape[1] * 3 == ba.shape[1] * 512
+        and ba.shape[1] % 2 == 0
+        and qkvz.shape[1] > (ba.shape[1] // 2) * 128
+        and qkvz.shape[1] % 128 == 0
         and qkvz.dtype == ba.dtype == torch.float16
         and qkvz.is_cuda
         and ba.is_cuda
@@ -224,11 +233,14 @@ def _qwen38_fp16_gdn_input_kernel(
     a_out_ptr,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    QKVZ_N: tl.constexpr = 4096,
+    QKV_N: tl.constexpr = 2560,
+    B_N: tl.constexpr = 12,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
-    if row < 4096:
+    if row < QKVZ_N:
         for block_start in tl.static_range(0, K, BLOCK_K):
             indices = block_start + offsets
             mask = indices < K
@@ -236,12 +248,12 @@ def _qwen38_fp16_gdn_input_kernel(
             w = tl.load(qkvz_weight_ptr + row * K + indices, mask=mask, other=0.0)
             acc += x.to(tl.float32) * w.to(tl.float32)
         value = tl.sum(acc, axis=0)
-        if row < 2560:
+        if row < QKV_N:
             tl.store(qkv_out_ptr + row, value)
         else:
-            tl.store(z_out_ptr + row - 2560, value)
+            tl.store(z_out_ptr + row - QKV_N, value)
     else:
-        ba_row = row - 4096
+        ba_row = row - QKVZ_N
         for block_start in tl.static_range(0, K, BLOCK_K):
             indices = block_start + offsets
             mask = indices < K
@@ -249,10 +261,10 @@ def _qwen38_fp16_gdn_input_kernel(
             w = tl.load(ba_weight_ptr + ba_row * K + indices, mask=mask, other=0.0)
             acc += x.to(tl.float32) * w.to(tl.float32)
         value = tl.sum(acc, axis=0)
-        if ba_row < 12:
+        if ba_row < B_N:
             tl.store(b_out_ptr + ba_row, value)
         else:
-            tl.store(a_out_ptr + ba_row - 12, value)
+            tl.store(a_out_ptr + ba_row - B_N, value)
 
 
 @triton.jit
@@ -264,11 +276,12 @@ def _qwen38_fp16_qsa_input_kernel(
     idx_out_ptr,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    QKV_N: tl.constexpr = 3584,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
-    if row < 3584:
+    if row < QKV_N:
         for block_start in tl.static_range(0, K, BLOCK_K):
             indices = block_start + offsets
             mask = indices < K
@@ -277,7 +290,7 @@ def _qwen38_fp16_qsa_input_kernel(
             acc += x.to(tl.float32) * w.to(tl.float32)
         tl.store(qkv_out_ptr + row, tl.sum(acc, axis=0))
     else:
-        idx_row = row - 3584
+        idx_row = row - QKV_N
         for block_start in tl.static_range(0, K, BLOCK_K):
             indices = block_start + offsets
             mask = indices < K
@@ -320,12 +333,16 @@ def _runtime_ok(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 def _pack_router_batch_weight(weight: torch.Tensor) -> torch.Tensor:
-    """Keep four K640 partitions contiguous for each N8 output tile."""
-    if weight.dtype != torch.float16 or weight.shape != (512, 2560):
-        raise ValueError("Batch router packing requires FP16 [512, 2560]")
+    """Keep four K/4 partitions contiguous for each N8 output tile."""
+    if weight.dtype != torch.float16 or weight.shape not in ((512, 2560), (256, 2048)):
+        raise ValueError(
+            "Batch router packing requires FP16 [512, 2560] or [256, 2048]"
+        )
+    tiles = weight.shape[0] // 8
+    k_quad_groups = weight.shape[1] // 64
     return (
         weight.detach()
-        .reshape(64, 8, 4, 40, 2, 8)
+        .reshape(tiles, 8, 4, k_quad_groups, 2, 8)
         .permute(0, 3, 4, 2, 1, 5)
         .contiguous()
     )
@@ -333,8 +350,10 @@ def _pack_router_batch_weight(weight: torch.Tensor) -> torch.Tensor:
 
 def _router_batch_storage(weight: torch.Tensor, storage: str) -> torch.Tensor:
     if storage == "row_major":
-        if weight.shape != (512, 2560) or not weight.is_contiguous():
-            raise ValueError("Router storage requires contiguous [512,2560] weights")
+        if weight.shape not in ((512, 2560), (256, 2048)) or not weight.is_contiguous():
+            raise ValueError(
+                "Router storage requires contiguous [512,2560] or [256,2048] weights"
+            )
         return weight.detach()
     if storage != "dual":
         raise ValueError(f"Unknown router weight storage: {storage}")
@@ -362,7 +381,7 @@ def _shared_batch_runtime_ok(x: torch.Tensor) -> bool:
         and not envs.VLLM_BATCH_INVARIANT
         and x.ndim == 2
         and _batch_rows_ok(x.shape[0])
-        and x.shape[1] == 2560
+        and x.shape[1] in (2048, 2560)
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
@@ -402,6 +421,7 @@ def _batch_piecewise(x: torch.Tensor) -> bool:
 def _qwen38_sm70_shared_up(
     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None
 ) -> torch.Tensor:
+    inter = weight.shape[0] // 2
     mtp_shared_ok = bool(
         _mtp_active()
         and packed is not None
@@ -410,7 +430,10 @@ def _qwen38_sm70_shared_up(
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and x.ndim == 2
         and 2 <= x.shape[0] <= 64
-        and x.shape[1] == 2560
+        and (
+            (x.shape[1] == 2560 and inter == 160)
+            or (x.shape[1] == 2048 and inter == 128)
+        )
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
@@ -423,10 +446,10 @@ def _qwen38_sm70_shared_up(
         and (x.shape[0] > 40)
     ):
         return _in_pieces(
-            x, 160, lambda piece: _qwen38_sm70_shared_up(piece, weight, packed)
+            x, inter, lambda piece: _qwen38_sm70_shared_up(piece, weight, packed)
         )
     if (mtp_shared_ok or _shared_batch_runtime_ok(x)) and packed is not None:
-        out = x.new_empty((x.shape[0], 160))
+        out = x.new_empty((x.shape[0], inter))
         reduced = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         use_fp16_partials = bool(
             reduced and (not mtp_shared_ok or _verify_rows(x.shape[0]))
@@ -450,7 +473,7 @@ def _qwen38_sm70_shared_up(
         )
         return out
     gate_up = torch.nn.functional.linear(x, weight)
-    out = gate_up.new_empty((*gate_up.shape[:-1], 160))
+    out = gate_up.new_empty((*gate_up.shape[:-1], inter))
     torch.ops._C.silu_and_mul(out, gate_up)
     return out
 
@@ -458,7 +481,7 @@ def _qwen38_sm70_shared_up(
 def _qwen38_sm70_shared_up_fake(
     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None
 ) -> torch.Tensor:
-    return x.new_empty((*x.shape[:-1], 160))
+    return x.new_empty((*x.shape[:-1], weight.shape[0] // 2))
 
 
 direct_register_custom_op(
@@ -501,18 +524,23 @@ def _qwen38_sm70_shared_down_gated(
     from vllm import _sm70_ops as sm70_ops
 
     m = x.shape[0]
+    h = x.shape[1]
     reduced = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-    max_m = 8 if _mtp_active() else (1 if reduced else 64)
+    # For H=2048 (Qwen4-35B), fused shared_down+gate beats cuBLAS+dot+sigmoid+mul
+    # across the entire decode verification range M=1..64.
+    max_m = 64 if h == 2048 else (8 if _mtp_active() else (1 if reduced else 64))
+    valid_pair = (h == 2560 and act_out.shape[1] in (160, 320, 640)) or (
+        h == 2048 and act_out.shape[1] in (128, 256, 512)
+    )
     aligned_ok = (
         not envs.VLLM_BATCH_INVARIANT
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and x.ndim == 2
         and act_out.ndim == 2
         and act_out.shape[0] == m
-        and x.shape[1] == 2560
-        and act_out.shape[1] in (160, 320, 640)
-        and down_weight.shape == (2560, act_out.shape[1])
-        and gate_weight.shape == (1, 2560)
+        and valid_pair
+        and down_weight.shape == (h, act_out.shape[1])
+        and gate_weight.shape == (1, h)
         and all(
             t.is_cuda
             and t.device == x.device
@@ -528,7 +556,7 @@ def _qwen38_sm70_shared_down_gated(
         and aligned_ok
         and (m == 1 or (batch_allowed and 2 <= m <= max_m))
     ):
-        down_out = x.new_empty((m, 2560))
+        down_out = x.new_empty((m, h))
         sm70_ops.qwen38_shared_down_gated_sm70_out(
             down_out, x, act_out, down_weight, gate_weight
         )
@@ -547,6 +575,7 @@ def _qwen38_sm70_shared_down_gated(
         return down_out
     if (
         aligned_ok
+        and h == 2560
         and m > 64
         and down_out.is_contiguous()
         and down_out.data_ptr() % 16 == 0
@@ -573,7 +602,7 @@ def _qwen38_sm70_shared_down_gated_fake(
     batch_allowed: bool = True,
 ) -> torch.Tensor:
     del act_out, down_weight, gate_weight, batch_allowed
-    return x.new_empty((*x.shape[:-1], 2560))
+    return x.new_empty((*x.shape[:-1], x.shape[-1]))
 
 
 direct_register_custom_op(
@@ -592,19 +621,34 @@ def _forward_shared_batch_silu(layer, x):
 
 
 def _router_batch_runtime_ok(x, packed) -> bool:
-    rows_ok = 2 <= x.shape[0] <= 16 if _mtp_active() else _batch_rows_ok(x.shape[0])
+    rows_ok = (
+        2 <= x.shape[0] <= 64
+        if (_mtp_active() and x.shape[1] == 2048)
+        else (2 <= x.shape[0] <= 16 if _mtp_active() else _batch_rows_ok(x.shape[0]))
+    )
+    valid_packed = (
+        (
+            x.shape[1] == 2560
+            and tuple(packed.shape) in ((64, 40, 2, 4, 8, 8), (512, 2560))
+        )
+        or (
+            x.shape[1] == 2048
+            and tuple(packed.shape) in ((32, 32, 2, 4, 8, 8), (256, 2048))
+        )
+        if packed is not None
+        else False
+    )
     return bool(
         mtp_batch_enabled("router_batch")
         and not envs.VLLM_BATCH_INVARIANT
         and x.ndim == 2
         and rows_ok
-        and x.shape[1] == 2560
+        and x.shape[1] in (2048, 2560)
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
-        and packed is not None
-        and tuple(packed.shape) in ((64, 40, 2, 4, 8, 8), (512, 2560))
+        and valid_packed
         and packed.device == x.device
         and packed.dtype == x.dtype
         and packed.is_contiguous()
@@ -630,7 +674,7 @@ def _qwen38_sm70_fp16_gemv(
     # Above 40 rows the router falls through to cuBLAS (15 us at 80 rows),
     # which beats 40-row pieces of the batch kernel (27 us).
     if role.endswith(_ROUTER_SUFFIX) and _router_batch_runtime_ok(x, packed_router):
-        out = x.new_empty((x.shape[0], 512))
+        out = x.new_empty((x.shape[0], weight.shape[0]))
         torch.ops._C.qwen38_router_batch_sm70_out(out, x, packed_router)
         logger.info_once("SM70 MTP4 batch router with ordered FP32 splits enabled.")
         return out
@@ -642,7 +686,7 @@ def _qwen38_sm70_fp16_gemv(
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and x.ndim == 2
         and 2 <= x.shape[0] <= (64 if _mtp_active() else 32)
-        and x.shape[1] == 2560
+        and x.shape[1] in (2048, 2560)
         and 0 < weight.shape[0] <= 32
         and _is_packed_row_major(x)
         and _is_packed_row_major(weight)
@@ -730,21 +774,34 @@ def _qwen38_sm70_fp16_gemv_into(
 def _dense_batch_limit(role: str, shape: tuple[int, ...]) -> int:
     # Reject measured regressions: router M8/M16 and output M16. The C1
     # reduction is a different tree and must keep its existing route.
-    if role.endswith(_ROUTER_SUFFIX) and shape == (512, 2560):
+    if role.endswith(_ROUTER_SUFFIX) and shape in ((512, 2560), (256, 2048)):
         return 4
-    if role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)) and shape == (2560, 1536):
+    if role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)) and shape in (
+        (2560, 1536),
+        (2048, 1024),
+    ):
         return 8
     return 0
 
 
 def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bool:
     wshape = tuple(weight.shape)
-    mtp_out = bool(
+    mtp_out_2560 = bool(
         _mtp_active()
         and role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX))
         and wshape == (2560, 1536)
     )
-    limit = 16 if mtp_out else _dense_batch_limit(role, wshape)
+    mtp_out_2048 = bool(
+        _mtp_active()
+        and role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX))
+        and wshape == (2048, 1024)
+    )
+    mtp_out = mtp_out_2560 or mtp_out_2048
+    limit = (
+        64
+        if mtp_out_2048
+        else (16 if mtp_out_2560 else _dense_batch_limit(role, wshape))
+    )
     return bool(
         layer_policy().batch_fastpath
         and not envs.VLLM_BATCH_INVARIANT
@@ -756,7 +813,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
             mtp_out
             or not (
                 torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-                and wshape == (2560, 1536)
+                and wshape in ((2560, 1536), (2048, 1024))
                 and x.shape[0] < 8
             )
         )
@@ -776,25 +833,53 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
 
 def _pack_gdn_input_weight(weight: torch.Tensor) -> torch.Tensor:
     """Copy FP16 bits into N32/K16 tiles; keep originals for M1/prefill."""
-    if weight.dtype != torch.float16 or weight.shape not in ((4096, 2560), (24, 2560)):
+    if weight.dtype != torch.float16 or weight.shape not in (
+        (4096, 2560),
+        (24, 2560),
+        (3072, 2048),
+        (16, 2048),
+    ):
         raise ValueError("Unsupported packed GDN input weight")
     weight = weight.detach()
-    if weight.shape[0] == 24:
-        weight = torch.cat((weight, weight.new_zeros((8, 2560))))
-    return weight.reshape(-1, 32, 160, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+    k = weight.shape[1]
+    k_groups = k // 16
+    if weight.shape[0] in (16, 24):
+        pad_rows = 32 - weight.shape[0]
+        weight = torch.cat((weight, weight.new_zeros((pad_rows, k))))
+    return weight.reshape(-1, 32, k_groups, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
 
 
 def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
     """Copy QSA qkv/index_qk FP16 bits into N32/K16 tiles."""
-    if weight.dtype != torch.float16 or weight.shape not in ((3584, 2560), (640, 2560)):
+    if weight.dtype != torch.float16 or weight.shape not in (
+        (3584, 2560),
+        (640, 2560),
+        (2560, 2048),
+        (640, 2048),
+    ):
         raise ValueError("Unsupported packed QSA input weight")
+    k_groups = weight.shape[1] // 16
     return (
-        weight.detach().reshape(-1, 32, 160, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+        weight.detach()
+        .reshape(-1, 32, k_groups, 2, 8)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
     )
 
 
 def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
     max_rows = 64 if _mtp_active() else _GDN_BATCH_ROWS
+    if packed_qkvz is None or packed_ba is None:
+        return False
+    valid_shapes = (
+        x.shape[1] == 2560
+        and packed_qkvz.shape == (128, 160, 2, 32, 8)
+        and packed_ba.shape == (1, 160, 2, 32, 8)
+    ) or (
+        x.shape[1] == 2048
+        and packed_qkvz.shape == (96, 128, 2, 32, 8)
+        and packed_ba.shape == (1, 128, 2, 32, 8)
+    )
     return bool(
         projection_policy().value("input_batch")
         and layer_policy().batch_fastpath
@@ -804,15 +889,11 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and x.ndim == 2
         and 2 <= x.shape[0] <= max_rows
-        and x.shape[1] == 2560
+        and valid_shapes
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
-        and packed_qkvz is not None
-        and packed_ba is not None
-        and packed_qkvz.shape == (128, 160, 2, 32, 8)
-        and packed_ba.shape == (1, 160, 2, 32, 8)
         and all(
             w.device == x.device
             and w.dtype == x.dtype
@@ -826,6 +907,17 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
 
 def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
     max_rows = 64 if _mtp_active() else _GDN_BATCH_ROWS
+    if packed_qkv is None or packed_idx is None:
+        return False
+    valid_shapes = (
+        x.shape[1] == 2560
+        and packed_qkv.shape == (112, 160, 2, 32, 8)
+        and packed_idx.shape == (20, 160, 2, 32, 8)
+    ) or (
+        x.shape[1] == 2048
+        and packed_qkv.shape == (80, 128, 2, 32, 8)
+        and packed_idx.shape == (20, 128, 2, 32, 8)
+    )
     return bool(
         layer_policy().batch_fastpath
         and not envs.VLLM_BATCH_INVARIANT
@@ -833,15 +925,11 @@ def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
         and hasattr(torch.ops._C, "qwen38_qsa_input_batch_sm70_out")
         and x.ndim == 2
         and 2 <= x.shape[0] <= max_rows
-        and x.shape[1] == 2560
+        and valid_shapes
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
-        and packed_qkv is not None
-        and packed_idx is not None
-        and packed_qkv.shape == (112, 160, 2, 32, 8)
-        and packed_idx.shape == (20, 160, 2, 32, 8)
         and all(
             w.device == x.device
             and w.dtype == x.dtype
@@ -860,8 +948,13 @@ def _qwen38_sm70_fp16_gdn_input(
     packed_qkvz: torch.Tensor | None = None,
     packed_ba: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    heads = ba_weight.shape[0] // 2
+    z_width = heads * 128
+    qkv_width = qkvz_weight.shape[0] - z_width
     if _can_use_packed_gdn_input(x, packed_qkvz, packed_ba):
-        qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in (2560, 1536, 12, 12))
+        qkv, z, b, a = (
+            x.new_empty((x.shape[0], n)) for n in (qkv_width, z_width, heads, heads)
+        )
         if _mtp_active() and hasattr(
             torch.ops._C, "qwen38_gdn_input_mtp_batch_sm70_out"
         ):
@@ -874,29 +967,27 @@ def _qwen38_sm70_fp16_gdn_input(
             )
         logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched GDN input enabled.")
         return qkv, z, b, a
-    if not (
-        qkvz_weight.shape == (4096, 2560)
-        and ba_weight.shape == (24, 2560)
-        and _runtime_ok(x, qkvz_weight)
-        and _runtime_ok(x, ba_weight)
-    ):
+    m1_pair_ok = (
+        qkvz_weight.shape == (4096, 2560) and ba_weight.shape == (24, 2560)
+    ) or (qkvz_weight.shape == (3072, 2048) and ba_weight.shape == (16, 2048))
+    if not (m1_pair_ok and _runtime_ok(x, qkvz_weight) and _runtime_ok(x, ba_weight)):
         qkvz = torch.nn.functional.linear(x, qkvz_weight)
         ba = torch.nn.functional.linear(x, ba_weight)
         if _can_fuse_gdn_projection_split(qkvz, ba):
             logger.info_once("SM70 GDN batched projection split-copy fusion enabled.")
             return _split_gdn_projection_outputs(qkvz, ba)
         return (
-            qkvz[..., :2560].contiguous(),
-            qkvz[..., 2560:].contiguous(),
-            ba[..., :12].contiguous(),
-            ba[..., 12:].contiguous(),
+            qkvz[..., :qkv_width].contiguous(),
+            qkvz[..., qkv_width:].contiguous(),
+            ba[..., :heads].contiguous(),
+            ba[..., heads:].contiguous(),
         )
 
-    qkv = x.new_empty((1, 2560))
-    z = x.new_empty((1, 1536))
-    b = x.new_empty((1, 12))
-    a = x.new_empty((1, 12))
-    _qwen38_fp16_gdn_input_kernel[(4096 + 24,)](
+    qkv = x.new_empty((1, qkv_width))
+    z = x.new_empty((1, z_width))
+    b = x.new_empty((1, heads))
+    a = x.new_empty((1, heads))
+    _qwen38_fp16_gdn_input_kernel[(qkvz_weight.shape[0] + ba_weight.shape[0],)](
         x,
         qkvz_weight,
         ba_weight,
@@ -904,8 +995,11 @@ def _qwen38_sm70_fp16_gdn_input(
         z,
         b,
         a,
-        K=2560,
+        K=qkvz_weight.shape[1],
         BLOCK_K=512,
+        QKVZ_N=qkvz_weight.shape[0],
+        QKV_N=qkv_width,
+        B_N=heads,
         num_warps=2,
     )
     logger.info_once("SM70 Qwen3.8 checkpoint-FP16 fused GDN input route enabled.")
@@ -919,13 +1013,16 @@ def _qwen38_sm70_fp16_gdn_input_fake(
     packed_qkvz: torch.Tensor | None = None,
     packed_ba: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del qkvz_weight, ba_weight, packed_qkvz, packed_ba
+    del packed_qkvz, packed_ba
     batch_shape = x.shape[:-1]
+    heads = ba_weight.shape[0] // 2
+    z_width = heads * 128
+    qkv_width = qkvz_weight.shape[0] - z_width
     return (
-        x.new_empty((*batch_shape, 2560)),
-        x.new_empty((*batch_shape, 1536)),
-        x.new_empty((*batch_shape, 12)),
-        x.new_empty((*batch_shape, 12)),
+        x.new_empty((*batch_shape, qkv_width)),
+        x.new_empty((*batch_shape, z_width)),
+        x.new_empty((*batch_shape, heads)),
+        x.new_empty((*batch_shape, heads)),
     )
 
 
@@ -944,10 +1041,12 @@ def _qwen38_sm70_fp16_qsa_input(
     packed_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch_shape = x.shape[:-1]
+    qkv_width = qkv_weight.shape[0]
+    idx_width = idx_weight.shape[0]
     x2 = x.reshape(-1, x.shape[-1]) if x.ndim != 2 else x
     if x2.is_contiguous() and _can_use_packed_qsa_input(x2, packed_qkv, packed_idx):
-        qkv = x2.new_empty((x2.shape[0], 3584))
-        idx_qk = x2.new_empty((x2.shape[0], 640))
+        qkv = x2.new_empty((x2.shape[0], qkv_width))
+        idx_qk = x2.new_empty((x2.shape[0], idx_width))
         if _mtp_active() and hasattr(
             torch.ops._C, "qwen38_qsa_input_mtp_batch_sm70_out"
         ):
@@ -959,27 +1058,30 @@ def _qwen38_sm70_fp16_qsa_input(
                 qkv, idx_qk, x2, packed_qkv, packed_idx
             )
         logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched QSA input enabled.")
-        return qkv.reshape(*batch_shape, 3584), idx_qk.reshape(*batch_shape, 640)
-    if (
-        qkv_weight.shape == (3584, 2560)
-        and idx_weight.shape == (640, 2560)
-        and _runtime_ok(x2, qkv_weight)
-        and _runtime_ok(x2, idx_weight)
-    ):
-        qkv = x2.new_empty((1, 3584))
-        idx_qk = x2.new_empty((1, 640))
-        _qwen38_fp16_qsa_input_kernel[(3584 + 640,)](
+        return qkv.reshape(*batch_shape, qkv_width), idx_qk.reshape(
+            *batch_shape, idx_width
+        )
+    m1_pair_ok = (
+        qkv_weight.shape == (3584, 2560) and idx_weight.shape == (640, 2560)
+    ) or (qkv_weight.shape == (2560, 2048) and idx_weight.shape == (640, 2048))
+    if m1_pair_ok and _runtime_ok(x2, qkv_weight) and _runtime_ok(x2, idx_weight):
+        qkv = x2.new_empty((1, qkv_width))
+        idx_qk = x2.new_empty((1, idx_width))
+        _qwen38_fp16_qsa_input_kernel[(qkv_width + idx_width,)](
             x2,
             qkv_weight,
             idx_weight,
             qkv,
             idx_qk,
-            K=2560,
+            K=qkv_weight.shape[1],
             BLOCK_K=512,
+            QKV_N=qkv_width,
             num_warps=2,
         )
         logger.info_once("SM70 Qwen3.8 checkpoint-FP16 fused QSA input route enabled.")
-        return qkv.reshape(*batch_shape, 3584), idx_qk.reshape(*batch_shape, 640)
+        return qkv.reshape(*batch_shape, qkv_width), idx_qk.reshape(
+            *batch_shape, idx_width
+        )
     return (
         torch.nn.functional.linear(x, qkv_weight),
         torch.nn.functional.linear(x, idx_weight),
@@ -993,11 +1095,11 @@ def _qwen38_sm70_fp16_qsa_input_fake(
     packed_qkv: torch.Tensor | None = None,
     packed_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del qkv_weight, idx_weight, packed_qkv, packed_idx
+    del packed_qkv, packed_idx
     batch_shape = x.shape[:-1]
     return (
-        x.new_empty((*batch_shape, 3584)),
-        x.new_empty((*batch_shape, 640)),
+        x.new_empty((*batch_shape, qkv_weight.shape[0])),
+        x.new_empty((*batch_shape, idx_weight.shape[0])),
     )
 
 
@@ -1093,10 +1195,12 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
                     )
                 ):
                     raise RuntimeError("Rebuild the SM70 extension for shared expert")
+                tiles = weight.shape[0] // 32
+                k_groups = weight.shape[1] // 16
                 layer.register_buffer(
                     "_sm70_mtp_shared_packed",
                     weight.detach()
-                    .reshape(10, 32, 160, 2, 8)
+                    .reshape(tiles, 32, k_groups, 2, 8)
                     .permute(0, 2, 3, 1, 4)
                     .contiguous(),
                     persistent=False,
@@ -1257,7 +1361,7 @@ def enable_qwen38_sm70_fp16_gemv(
 
             shared_batch = (
                 prefix.endswith(_SHARED_UP_SUFFIX)
-                and shape == (320, 2560)
+                and shape in ((320, 2560), (256, 2048))
                 and _mtp_batch_runtime_contract(vllm_config)
             )
         hcx_shared_pack = (
@@ -1279,9 +1383,11 @@ def enable_qwen38_sm70_fp16_gemv(
             child.forward_fused_silu_and_mul = MethodType(
                 _forward_shared_batch_silu, child
             )
-        if mtp_batch_enabled("router_batch") and str(
-            getattr(child, "prefix", "")
-        ).endswith(_ROUTER_SUFFIX):
+        if (
+            mtp_batch_enabled("router_batch")
+            and shape in ((512, 2560), (256, 2048))
+            and str(getattr(child, "prefix", "")).endswith(_ROUTER_SUFFIX)
+        ):
             from .sm70_fp16_hc import _mtp_batch_runtime_contract
 
             if _mtp_batch_runtime_contract(vllm_config):
@@ -1295,11 +1401,22 @@ def enable_qwen38_sm70_fp16_gemv(
             ba = getattr(child, "in_proj_ba", None)
             qkvz_weight = getattr(qkvz, "weight", None)
             ba_weight = getattr(ba, "weight", None)
-            if not (
+            gdn_shapes_ok = (
                 isinstance(qkvz_weight, torch.Tensor)
-                and qkvz_weight.shape == (4096, 2560)
                 and isinstance(ba_weight, torch.Tensor)
-                and ba_weight.shape == (24, 2560)
+                and (
+                    (
+                        qkvz_weight.shape == (4096, 2560)
+                        and ba_weight.shape == (24, 2560)
+                    )
+                    or (
+                        qkvz_weight.shape == (3072, 2048)
+                        and ba_weight.shape == (16, 2048)
+                    )
+                )
+            )
+            if not (
+                gdn_shapes_ok
                 and isinstance(
                     getattr(qkvz, "quant_method", None),
                     Qwen38SM70FP16LinearMethod,
@@ -1338,11 +1455,22 @@ def enable_qwen38_sm70_fp16_gemv(
             idx_proj = getattr(indexer, "index_qk_proj", None)
             qkv_weight = getattr(qkv, "weight", None)
             idx_weight = getattr(idx_proj, "weight", None)
-            if not (
+            qsa_shapes_ok = (
                 isinstance(qkv_weight, torch.Tensor)
-                and qkv_weight.shape == (3584, 2560)
                 and isinstance(idx_weight, torch.Tensor)
-                and idx_weight.shape == (640, 2560)
+                and (
+                    (
+                        qkv_weight.shape == (3584, 2560)
+                        and idx_weight.shape == (640, 2560)
+                    )
+                    or (
+                        qkv_weight.shape == (2560, 2048)
+                        and idx_weight.shape == (640, 2048)
+                    )
+                )
+            )
+            if not (
+                qsa_shapes_ok
                 and getattr(qkv, "bias", None) is None
                 and getattr(idx_proj, "bias", None) is None
                 and isinstance(

@@ -54,7 +54,7 @@ def nvfp4_skinny_scale_reason(
     s1: torch.Tensor | None = None,
     s2: torch.Tensor | None = None,
 ) -> str | None:
-    """Check the actual FP16 rebiased global and block factors before weight mutation."""
+    """Check FP16 rebiased global and block factors before weight mutation."""
     if g1.ndim == 2 and g1.shape[1] == 2 and not torch.equal(g1[:, 0], g1[:, 1]):
         return "gate and up global scales require a shared factor"
     for gscales, bscales in ((g1, s1), (g2, s2)):
@@ -298,6 +298,18 @@ class _ScaleCaches:
     # Block scale rasters, viewed as the bytes the kernels decode.
     w1_scales_u8: torch.Tensor
     w2_scales_u8: torch.Tensor
+
+
+def skinny_w1_splitk(num_tokens: int, hidden_dim: int) -> int:
+    if hidden_dim == 2048 and 6 <= num_tokens <= 12:
+        return 8
+    return grouped_splitk(hidden_dim, 16)
+
+
+def skinny_w2_splitk(num_tokens: int, inter_dim: int) -> int:
+    if inter_dim == 128:
+        return 1
+    return grouped_splitk(inter_dim, 8)
 
 
 class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
@@ -634,45 +646,80 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # gids[g] = group's expert, goff[g]..goff[g+1] = its slot range;
         # unused group slots stay empty (goff = S) and the kernel skips
         # them -- the launch never scales with the expert count.
-        flat = topk_ids.reshape(-1).to(torch.int64)
-        num_slots = flat.numel()
-        perm = torch.argsort(flat, stable=True).to(torch.int32)
-        sorted_e = flat[perm.long()]
-        new_group = torch.ones(num_slots, dtype=torch.bool, device=device)
-        new_group[1:] = sorted_e[1:] != sorted_e[:-1]
-        gidx = torch.cumsum(new_group, 0) - 1
-        goff = torch.full((num_slots + 1,), num_slots, dtype=torch.int64, device=device)
-        goff.scatter_reduce_(
-            0,
-            gidx,
-            torch.arange(num_slots, dtype=torch.int64, device=device),
-            reduce="amin",
+        num_slots = topk_ids.numel()
+        from vllm import _custom_ops as ops
+
+        planned = ops.try_native_plan_skinny_routes_e256(topk_ids, w1.size(0))
+        if planned is not None:
+            perm, gids32, goff32 = planned
+        else:
+            flat = topk_ids.reshape(-1).to(torch.int64)
+            perm = torch.argsort(flat, stable=True).to(torch.int32)
+            sorted_e = flat[perm.long()]
+            new_group = torch.ones(num_slots, dtype=torch.bool, device=device)
+            new_group[1:] = sorted_e[1:] != sorted_e[:-1]
+            gidx = torch.cumsum(new_group, 0) - 1
+            goff = torch.full(
+                (num_slots + 1,), num_slots, dtype=torch.int64, device=device
+            )
+            goff.scatter_reduce_(
+                0,
+                gidx,
+                torch.arange(num_slots, dtype=torch.int64, device=device),
+                reduce="amin",
+            )
+            gids = torch.zeros(num_slots, dtype=torch.int64, device=device)
+            gids.scatter_(0, gidx, sorted_e)
+            gids32, goff32 = gids.to(torch.int32), goff.to(torch.int32)
+        inter = torch.empty(
+            (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
-        gids = torch.zeros(num_slots, dtype=torch.int64, device=device)
-        gids.scatter_(0, gidx, sorted_e)
-        gids32, goff32 = gids.to(torch.int32), goff.to(torch.int32)
-        y13 = torch.empty(
-            (num_slots, w1.size(1)), dtype=hidden_states.dtype, device=device
-        )
-        torch.ops._C.skinny_moe_qpn_sm70(
-            hidden_states,
-            w1,
-            scales.w1_scales_u8,
-            scales.g1_t,
-            perm,
-            gids32,
-            goff32,
-            top_k,
-            y13,
-            False,
-            num_tokens,
-            grouped_splitk(hidden_states.size(1), 16),
-            1,
-            self._scale_mode,
-        )
-        inter = torch.empty((num_slots, inter_dim), dtype=y13.dtype, device=device)
-        self.activation(activation, inter, y13)
-        y2 = torch.empty((num_slots, w2.size(1)), dtype=y13.dtype, device=device)
+        w1_splitk = skinny_w1_splitk(num_tokens, hidden_states.size(1))
+        if (
+            activation == MoEActivation.SILU
+            and num_tokens <= 64
+            and inter_dim % 32 == 0
+            and w1.size(1) == inter_dim * 2
+            and w1_splitk in (8, 10, 16)
+            and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
+        ):
+            torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
+                hidden_states,
+                w1,
+                scales.w1_scales_u8,
+                scales.g1_t,
+                perm,
+                gids32,
+                goff32,
+                top_k,
+                inter,
+                num_tokens,
+                w1_splitk,
+                self._scale_mode,
+            )
+        else:
+            y13 = torch.empty(
+                (num_slots, w1.size(1)), dtype=hidden_states.dtype, device=device
+            )
+            torch.ops._C.skinny_moe_qpn_sm70(
+                hidden_states,
+                w1,
+                scales.w1_scales_u8,
+                scales.g1_t,
+                perm,
+                gids32,
+                goff32,
+                top_k,
+                y13,
+                False,
+                num_tokens,
+                w1_splitk,
+                1,
+                self._scale_mode,
+            )
+            self.activation(activation, inter, y13)
+        y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
+        w2_splitk = skinny_w2_splitk(num_tokens, inter_dim)
         torch.ops._C.skinny_moe_qpn_sm70(
             inter,
             w2,
@@ -685,17 +732,19 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             y2,
             True,
             num_tokens,
-            grouped_splitk(inter_dim, 8),
+            w2_splitk,
             1,
             self._scale_mode,
         )
-        output.copy_(
-            weighted_reduce_rows(
-                y2.view(num_tokens, top_k, -1),
-                topk_weights,
-                output.dtype,
+        y2_3d = y2.view(num_tokens, top_k, -1)
+        if not ops.try_native_skinny_weighted_reduce(output, y2_3d, topk_weights):
+            output.copy_(
+                weighted_reduce_rows(
+                    y2_3d,
+                    topk_weights,
+                    output.dtype,
+                )
             )
-        )
 
 
 class Mxfp4SkinnySm70Experts(Nvfp4SkinnySm70Experts):

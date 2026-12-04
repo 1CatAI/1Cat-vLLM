@@ -384,22 +384,258 @@ __global__ void __launch_bounds__(32 * SPLITK)
       for (int a = 1; a < NACC; a++)
 #pragma unroll
         for (int i = 0; i < 8; i++) c[bl][0][i] += c[bl][a][i];
-      if (bl > 0) __syncthreads();  // previous block done reading cs
+      if constexpr (SPLITK == 1) {
 #pragma unroll
-      for (int i = 0; i < 8; i++) {
-        const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-        const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-        cs[warp][row * 32 + qp * 8 + col] = c[bl][0][i];
+        for (int i = 0; i < 8; i++) {
+          const int row =
+              bl * MMAX + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+          const int col =
+              qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+          if (row < rows)
+            y_slots[(size_t)slots[row] * N + (size_t)tile * 32 + col] =
+                __float2half(c[bl][0][i]);
+        }
+      } else {
+        if (bl > 0) __syncthreads();  // previous block done reading cs
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+          const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+          cs[warp][row * 32 + qp * 8 + col] = c[bl][0][i];
+        }
+        __syncthreads();
+        for (int t = threadIdx.x; t < 256; t += blockDim.x) {
+          float v = 0.f;
+#pragma unroll
+          for (int w = 0; w < SPLITK; w++) v += cs[w][t];
+          const int row = bl * MMAX + (t >> 5), col = t & 31;
+          if (row < rows)
+            y_slots[(size_t)slots[row] * N + (size_t)tile * 32 + col] =
+                __float2half(v);
+        }
       }
-      __syncthreads();
-      for (int t = threadIdx.x; t < 256; t += blockDim.x) {
-        float v = 0.f;
+    }
+  }
+}
+
+// 4-N-tile (128-col) SPLITK=1 grouped MoE QPN kernel for K=128 (e.g. Qwen4 w2).
+// Cuts grid by 4x, boosts occupancy to 64 warps/SM, cooperatively stages
+// inter[8][128] once into smem, software-pipelines weights, and writes
+// coalesced 16B uint4 outputs with zero epilogue __syncthreads().
+template <int SCALE_MODE = SCALE_NVFP4_FP8_16>
+__global__ void __launch_bounds__(128, 8) skinny_nvfp4_moe_qpn_w2_nt4(
+    const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
+    const float* __restrict__ gscales, const half* __restrict__ x,
+    half* __restrict__ y_slots, const int* __restrict__ perm,
+    const int* __restrict__ gids, const int* __restrict__ goff, int N) {
+  __shared__ int slots[8];
+  __shared__ __align__(16) half xs[8][136];
+  __shared__ __align__(16) half ys[4][8][32];
+
+  const int grp = blockIdx.y;
+  const int beg = goff[grp];
+  const int cnt = goff[grp + 1] - beg;
+  if (cnt <= 0) return;
+  const int e = gids[grp];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int tile = blockIdx.x * 4 + warp;
+  const int ntiles = N >> 5;
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  constexpr int G = 8;
+  const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
+                    ((size_t)e * ntiles + tile) * G * 32 + lane;
+  const int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? 4 : 8;
+  const uint8_t* sb = qscales + ((size_t)e * ntiles + tile) * SG * 32 + lane;
+  const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
+
+  for (int base = 0; base < cnt; base += 8) {
+    const int rows = min(8, cnt - base);
+    if (base > 0) __syncthreads();
+    if (tid < 8) slots[tid] = tid < rows ? perm[beg + base + tid] : 0;
+    __syncthreads();
+
+    const int sr = tid >> 4;
+    const int sc = (tid & 15) * 8;
+    *reinterpret_cast<uint4*>(&xs[sr][sc]) =
+        sr < rows ? __ldg(reinterpret_cast<const uint4*>(
+                        x + (size_t)slots[sr] * 128 + sc))
+                  : make_uint4(0, 0, 0, 0);
+    __syncthreads();
+
+    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    uint2 q_next = __ldcs(cb);
+    uint8_t s_next = group_scale_byte<SCALE_MODE>(sb, 0);
 #pragma unroll
-        for (int w = 0; w < SPLITK; w++) v += cs[w][t];
-        const int row = bl * MMAX + (t >> 5), col = t & 31;
-        if (row < rows)
-          y_slots[(size_t)slots[row] * N + (size_t)tile * 32 + col] =
-              __float2half(v);
+    for (int g = 0; g < 8; g++) {
+      const uint2 q2 = q_next;
+      const uint8_t sb_val = s_next;
+      if (g + 1 < 8) {
+        q_next = __ldcs(cb + (size_t)(g + 1) * 32);
+        s_next = group_scale_byte<SCALE_MODE>(sb, g + 1);
+      }
+      const half2 sc2 = __hmul2(decode_scale<SCALE_MODE>(sb_val), gm2);
+      half2 bq[8];
+      dequant8_tm(q2.x, sc2, bq + 0);
+      dequant8_tm(q2.y, sc2, bq + 4);
+      const unsigned* B = reinterpret_cast<const unsigned*>(bq);
+      const uint4 a01 = *reinterpret_cast<const uint4*>(&xs[r][g * 16]);
+      const uint4 a23 = *reinterpret_cast<const uint4*>(&xs[r][g * 16 + 8]);
+      const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
+      const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
+      SKINNY_MMA_8N8K4(c, A0[0], A0[1], B[0], B[1]);
+      SKINNY_MMA_8N8K4(c, A0[2], A0[3], B[2], B[3]);
+      SKINNY_MMA_8N8K4(c, A1[0], A1[1], B[4], B[5]);
+      SKINNY_MMA_8N8K4(c, A1[2], A1[3], B[6], B[7]);
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+      const int col =
+          qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      ys[warp][row][col] = __float2half(c[i]);
+    }
+    __syncwarp();
+    const int wr = lane >> 2;
+    const int wc = (lane & 3) * 8;
+    if (wr < rows) {
+      *reinterpret_cast<uint4*>(y_slots + (size_t)slots[wr] * N +
+                                (size_t)tile * 32 + wc) =
+          *reinterpret_cast<const uint4*>(&ys[warp][wr][wc]);
+    }
+  }
+}
+
+// Fused W13 (gate+up) + SiLU*mul grouped MoE QPN kernel for decode (RB=1).
+// Each CTA computes BOTH gate tile `tile` and up tile `tile + N_half/32`,
+// loading activation rows `x` ONCE instead of twice, reusing a single 16 KB
+// `cs[SPLITK][256]` smem reduction buffer (first for gate, then for up),
+// and writing SiLU(half(gate)) * half(up) directly to `inter_slots[S, N_half]`.
+template <int SPLITK, int SCALE_MODE = SCALE_NVFP4_FP8_16>
+__global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
+    const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
+    const float* __restrict__ gscales, const half* __restrict__ x,
+    half* __restrict__ inter_slots, const int* __restrict__ perm,
+    const int* __restrict__ gids, const int* __restrict__ goff, int N_half,
+    int K, int topk) {
+  constexpr int MMAX = 8;
+  __shared__ const half* xrows[MMAX];
+  __shared__ int slots[MMAX];
+  __shared__ __align__(16) float cs[SPLITK][256];
+
+  const int grp = blockIdx.y;
+  const int beg = goff[grp];
+  const int cnt = goff[grp + 1] - beg;
+  if (cnt <= 0) return;
+  const int e = gids[grp];
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int tile = blockIdx.x;
+  const int half_tiles = N_half >> 5;
+  const int total_tiles = half_tiles * 2;
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int G = K >> 4, Gq = G / SPLITK;
+  const int g0 = warp * Gq;
+  const uint2* cb_g = reinterpret_cast<const uint2*>(qcodes) +
+                      ((size_t)e * total_tiles + tile) * G * 32 + lane;
+  const uint2* cb_u = reinterpret_cast<const uint2*>(qcodes) +
+                      ((size_t)e * total_tiles + tile + half_tiles) * G * 32 +
+                      lane;
+  const int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? (G >> 1) : G;
+  const uint8_t* sb_g =
+      qscales + ((size_t)e * total_tiles + tile) * SG * 32 + lane;
+  const uint8_t* sb_u =
+      qscales + ((size_t)e * total_tiles + tile + half_tiles) * SG * 32 + lane;
+  const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
+
+  for (int base = 0; base < cnt; base += MMAX) {
+    const int rows = min(MMAX, cnt - base);
+    __syncthreads();
+    if (threadIdx.x < MMAX) {
+      const int m = threadIdx.x;
+      const int slot = m < rows ? perm[beg + base + m] : 0;
+      slots[m] = slot;
+      xrows[m] = x + (size_t)(slot / topk) * K;
+    }
+    __syncthreads();
+
+    float cg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float cu[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const half* xr = r < rows ? xrows[r] : nullptr;
+#pragma unroll 4
+    for (int g = g0; g < g0 + Gq; g++) {
+      uint4 a01 = make_uint4(0, 0, 0, 0), a23 = make_uint4(0, 0, 0, 0);
+      if (xr) {
+        a01 = __ldg(reinterpret_cast<const uint4*>(xr + g * 16));
+        a23 = __ldg(reinterpret_cast<const uint4*>(xr + g * 16 + 8));
+      }
+      const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
+      const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
+
+      const uint2 qg = __ldcs(cb_g + (size_t)g * 32);
+      const half2 scg = __hmul2(group_scale<SCALE_MODE>(sb_g, g), gm2);
+      half2 bg[8];
+      dequant8_tm(qg.x, scg, bg + 0);
+      dequant8_tm(qg.y, scg, bg + 4);
+      const unsigned* Bg = reinterpret_cast<const unsigned*>(bg);
+      SKINNY_MMA_8N8K4(cg, A0[0], A0[1], Bg[0], Bg[1]);
+      SKINNY_MMA_8N8K4(cg, A0[2], A0[3], Bg[2], Bg[3]);
+      SKINNY_MMA_8N8K4(cg, A1[0], A1[1], Bg[4], Bg[5]);
+      SKINNY_MMA_8N8K4(cg, A1[2], A1[3], Bg[6], Bg[7]);
+
+      const uint2 qu = __ldcs(cb_u + (size_t)g * 32);
+      const half2 scu = __hmul2(group_scale<SCALE_MODE>(sb_u, g), gm2);
+      half2 bu[8];
+      dequant8_tm(qu.x, scu, bu + 0);
+      dequant8_tm(qu.y, scu, bu + 4);
+      const unsigned* Bu = reinterpret_cast<const unsigned*>(bu);
+      SKINNY_MMA_8N8K4(cu, A0[0], A0[1], Bu[0], Bu[1]);
+      SKINNY_MMA_8N8K4(cu, A0[2], A0[3], Bu[2], Bu[3]);
+      SKINNY_MMA_8N8K4(cu, A1[0], A1[1], Bu[4], Bu[5]);
+      SKINNY_MMA_8N8K4(cu, A1[2], A1[3], Bu[6], Bu[7]);
+    }
+
+    // Pass 1: reduce gate across SPLITK warps into thread-local register.
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+      const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+      cs[warp][row * 32 + qp * 8 + col] = cg[i];
+    }
+    __syncthreads();
+    float vg_saved = 0.f;
+    if (threadIdx.x < 256) {
+      float vg = 0.f;
+#pragma unroll
+      for (int w = 0; w < SPLITK; w++) vg += cs[w][threadIdx.x];
+      vg_saved = vg;
+    }
+    __syncthreads();
+
+    // Pass 2: reduce up across SPLITK warps and apply exact
+    // SiLU(half(g))*half(u).
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+      const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+      cs[warp][row * 32 + qp * 8 + col] = cu[i];
+    }
+    __syncthreads();
+    if (threadIdx.x < 256) {
+      const int row = threadIdx.x >> 5, col = threadIdx.x & 31;
+      if (row < rows) {
+        float vu = 0.f;
+#pragma unroll
+        for (int w = 0; w < SPLITK; w++) vu += cs[w][threadIdx.x];
+        const float gf = __half2float(__float2half_rn(vg_saved));
+        const float uf = __half2float(__float2half_rn(vu));
+        const float act = (gf / (1.0f + expf(-gf))) * uf;
+        inter_slots[(size_t)slots[row] * N_half + (size_t)tile * 32 + col] =
+            __float2half_rn(act);
       }
     }
   }
@@ -463,7 +699,8 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
   TORCH_CHECK(num_tokens > 0 && topk > 0 && topk <= 65535,
               "positive token count and supported routing width are required");
   TORCH_CHECK(num_tokens <= 65535 / topk, "routing slots exceed CUDA grid-y");
-  TORCH_CHECK(splitk == 8 || splitk == 10 || splitk == 16,
+  TORCH_CHECK(splitk == 1 || splitk == 2 || splitk == 4 || splitk == 8 ||
+                  splitk == 10 || splitk == 16,
               "unsupported split-K specialization");
   TORCH_CHECK(nacc == 1 || (nacc == 2 && splitk != 10),
               "unsupported accumulator specialization");
@@ -539,6 +776,40 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
 
   const int key = (int)(splitk * 10 + nacc);
   switch (key) {
+    case 11:
+      if (rb == 1 && K == 128 && N % 128 == 0 && x_slot_major &&
+          reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(y_slots.data_ptr()) % 16 == 0) {
+        const dim3 grid_nt4((unsigned)(N / 128), (unsigned)S);
+        if (scale_mode == SCALE_MXFP4_E8M0_32) {
+          skinny_nvfp4_moe_qpn_w2_nt4<SCALE_MXFP4_E8M0_32>
+              <<<grid_nt4, dim3(128), 0, stream>>>(
+                  qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),
+                  gscales.data_ptr<float>(),
+                  reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+                  reinterpret_cast<half*>(y_slots.data_ptr<at::Half>()),
+                  perm.data_ptr<int>(), gids.data_ptr<int>(),
+                  goff.data_ptr<int>(), (int)N);
+        } else {
+          skinny_nvfp4_moe_qpn_w2_nt4<SCALE_NVFP4_FP8_16>
+              <<<grid_nt4, dim3(128), 0, stream>>>(
+                  qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),
+                  gscales.data_ptr<float>(),
+                  reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+                  reinterpret_cast<half*>(y_slots.data_ptr<at::Half>()),
+                  perm.data_ptr<int>(), gids.data_ptr<int>(),
+                  goff.data_ptr<int>(), (int)N);
+        }
+      } else {
+        LAUNCH_MOE_QPN(1, 1);
+      }
+      break;
+    case 21:
+      LAUNCH_MOE_QPN(2, 1);
+      break;
+    case 41:
+      LAUNCH_MOE_QPN(4, 1);
+      break;
     case 81:
       LAUNCH_MOE_QPN(8, 1);
       break;
@@ -562,10 +833,76 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
     default:
       TORCH_CHECK(
           false,
-          "moe_qpn (splitk, nacc) in {(8,1), (8,2), (10,1), (16,1), (16,2)}");
+          "moe_qpn (splitk, nacc) in {(4,1), (8,1), (8,2), (10,1), (16,1), "
+          "(16,2)}");
   }
 #undef LAUNCH_MOE_QPN
 #undef LAUNCH_MOE_QPN_S
 #undef LAUNCH_MOE_QPN_R
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void skinny_moe_qpn_w13_silu_sm70(torch::Tensor x, torch::Tensor qcodes,
+                                  torch::Tensor qscales, torch::Tensor gscales,
+                                  torch::Tensor perm, torch::Tensor gids,
+                                  torch::Tensor goff, int64_t topk,
+                                  torch::Tensor inter_slots, int64_t num_tokens,
+                                  int64_t splitk, int64_t scale_mode) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.is_contiguous());
+  const c10::cuda::CUDAGuard device_guard(x.device());
+  TORCH_CHECK(x.dim() == 2 && inter_slots.dim() == 2);
+  TORCH_CHECK(splitk == 8 || splitk == 10 || splitk == 16,
+              "w13_silu requires splitk in {8, 10, 16}");
+  const int64_t T = num_tokens, K = x.size(1);
+  const int64_t E = gscales.size(0), N_half = inter_slots.size(1);
+  const int64_t N = N_half * 2;
+  const int64_t S = T * topk;
+  TORCH_CHECK(x.size(0) == T && inter_slots.size(0) == S &&
+              inter_slots.is_cuda() && inter_slots.dtype() == torch::kHalf &&
+              inter_slots.is_contiguous());
+  TORCH_CHECK(qcodes.numel() == E * N * (K >> 1) && N_half % 32 == 0 &&
+              K % 64 == 0 && (K / 16) % splitk == 0);
+  TORCH_CHECK(gids.size(0) == S && goff.size(0) == S + 1 && perm.size(0) == S);
+  const dim3 grid((unsigned)(N_half / 32), (unsigned)S);
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+#define LAUNCH_W13_SILU_S(SPv, SMv)                                         \
+  skinny_nvfp4_moe_qpn_w13_silu<SPv, SMv>                                   \
+      <<<grid, dim3(32 * SPv), 0, stream>>>(                                \
+          qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),          \
+          gscales.data_ptr<float>(),                                        \
+          reinterpret_cast<const half*>(x.data_ptr<at::Half>()),            \
+          reinterpret_cast<half*>(inter_slots.data_ptr<at::Half>()),        \
+          perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(), \
+          (int)N_half, (int)K, (int)topk)
+
+#define LAUNCH_W13_SILU(SPv)                       \
+  do {                                             \
+    if (scale_mode == SCALE_MXFP4_E8M0_32)         \
+      LAUNCH_W13_SILU_S(SPv, SCALE_MXFP4_E8M0_32); \
+    else                                           \
+      LAUNCH_W13_SILU_S(SPv, SCALE_NVFP4_FP8_16);  \
+  } while (0)
+
+  if (splitk == 8) {
+    LAUNCH_W13_SILU(8);
+  } else if (splitk == 10) {
+    LAUNCH_W13_SILU(10);
+  } else {
+    LAUNCH_W13_SILU(16);
+  }
+#undef LAUNCH_W13_SILU
+#undef LAUNCH_W13_SILU_S
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+TORCH_LIBRARY_FRAGMENT(_C, m) {
+  m.def(
+      "skinny_moe_qpn_w13_silu_sm70(Tensor x, Tensor qcodes, Tensor qscales, "
+      "Tensor gscales, Tensor perm, Tensor gids, Tensor goff, int topk, "
+      "Tensor(a!) inter_slots, int num_tokens, int splitk, int scale_mode) "
+      "-> ()");
+}
+TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+  m.impl("skinny_moe_qpn_w13_silu_sm70", &skinny_moe_qpn_w13_silu_sm70);
 }

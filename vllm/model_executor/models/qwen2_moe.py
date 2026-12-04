@@ -121,8 +121,8 @@ def _sm70_fused_shared_expert_gate_shape_supported(
         and out.ndim == 2
         and 0 < x.shape[0] <= max_tokens
         and out.shape[0] == x.shape[0]
-        and x.shape[1] == 2560
-        and out.shape[1] == 2560
+        and x.shape[1] in (2048, 2560)
+        and out.shape[1] == x.shape[1]
         and x.is_contiguous()
         and out.is_contiguous()
         and x.dtype == torch.float16
@@ -136,12 +136,16 @@ def _sm70_fused_shared_expert_gate_module_supported(
 ) -> bool:
     """Match the local TP projection shape used by the native gate kernel."""
     k_down = int(getattr(down_proj, "input_size_per_partition", 0))
+    hidden_in = int(getattr(gate_up_proj, "input_size_per_partition", 0))
+    hidden_out = int(getattr(down_proj, "output_size_per_partition", 0))
+    valid_pair = (hidden_in == 2560 and k_down in (160, 320, 640)) or (
+        hidden_in == 2048 and k_down in (128, 256, 512)
+    )
     return bool(
-        int(getattr(gate_up_proj, "input_size_per_partition", 0)) == 2560
-        and k_down in (160, 320, 640)
+        valid_pair
+        and hidden_out == hidden_in
         and tuple(getattr(gate_up_proj, "output_partition_sizes", ()))
         == (k_down, k_down)
-        and int(getattr(down_proj, "output_size_per_partition", 0)) == 2560
     )
 
 
@@ -286,10 +290,12 @@ class Qwen2MoeMLP(nn.Module):
             and not capture_runtime_trace().qwen_mlp_internals
             and x.ndim == 2
             and out.ndim == 2
-            and x.shape[1] == 2560
-            and out.shape[1] in (160, 320, 640)
-            and down_weight.shape == (2560, out.shape[1])
-            and gate_weight.shape == (1, 2560)
+            and (
+                (x.shape[1] == 2560 and out.shape[1] in (160, 320, 640))
+                or (x.shape[1] == 2048 and out.shape[1] in (128, 256, 512))
+            )
+            and down_weight.shape == (x.shape[1], out.shape[1])
+            and gate_weight.shape == (1, x.shape[1])
             and x.is_cuda
             and out.is_cuda
             and down_weight.is_cuda
@@ -337,9 +343,21 @@ class Qwen2MoeMLP(nn.Module):
         ):
             from vllm import _sm70_ops as sm70_ops
 
-            if sm70_ops.has_qwen38_shared_gate_exact():
-                assert self.expert_gate is not None
-                gate_weight = self.expert_gate.weight
+            assert self.expert_gate is not None
+            gate_weight = self.expert_gate.weight
+            if (
+                x.shape[1] == 2048
+                and x.shape[0] <= 64
+                and gate_weight.dtype == torch.float16
+                and gate_weight.is_contiguous()
+                and x.data_ptr() % 16 == 0
+                and out.data_ptr() % 16 == 0
+                and gate_weight.data_ptr() % 16 == 0
+                and hasattr(torch.ops._C, "qwen38_shared_gate_dot_mul_sm70_out")
+            ):
+                torch.ops._C.qwen38_shared_gate_dot_mul_sm70_out(out, x, gate_weight)
+                used_exact_gate = True
+            elif x.shape[1] == 2560 and sm70_ops.has_qwen38_shared_gate_exact():
                 if (
                     gate_weight.dtype != torch.float16
                     or not gate_weight.is_contiguous()

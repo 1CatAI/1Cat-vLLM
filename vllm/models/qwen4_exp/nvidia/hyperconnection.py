@@ -449,7 +449,7 @@ def _hcx_combine_and_mix(
             secondary=secondary,
             **diagnostic,
         )
-    if can_defer_ll_allreduce(rows):
+    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             combined = comm.allreduce_combine_norm(
@@ -583,7 +583,7 @@ def _hcx_combine_and_mix_pair(
             secondary=second,
             **diagnostic,
         )
-    if can_defer_ll_allreduce(rows):
+    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             combined = comm.allreduce_combine_norm(

@@ -753,6 +753,14 @@ def resolve_chat_template_kwargs(
     return resolved
 
 
+def _has_custom_apply_chat_template(tokenizer: HfTokenizer) -> bool:
+    """Return True if tokenizer overrides apply_chat_template without Jinja."""
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    fn = getattr(type(tokenizer), "apply_chat_template", None)
+    return fn is not None and fn is not PreTrainedTokenizerBase.apply_chat_template
+
+
 @overload
 def safe_apply_chat_template(
     model_config: ModelConfig,
@@ -792,6 +800,36 @@ def safe_apply_chat_template(
         model_config=model_config,
     )
     if chat_template is None:
+        if _has_custom_apply_chat_template(tokenizer):
+            import inspect
+
+            sig = inspect.signature(tokenizer.apply_chat_template)
+            accepted = {
+                k
+                for k, p in sig.parameters.items()
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+            filtered = {
+                k: v for k, v in kwargs.items() if k in accepted and v is not None
+            }
+            if tokenize and "return_dict" in accepted and "return_dict" not in filtered:
+                filtered["return_dict"] = False
+            try:
+                return tokenizer.apply_chat_template(
+                    conversation=conversation,  # type: ignore[arg-type]
+                    tools=tools,  # type: ignore[arg-type]
+                    tokenize=tokenize,
+                    **filtered,
+                )
+            except Exception as e:
+                logger.exception(
+                    "An error occurred in custom tokenizer `apply_chat_template`"
+                )
+                raise ValueError(str(e)) from e
         raise ChatTemplateResolutionError(
             "As of transformers v4.44, default chat template is no longer "
             "allowed, so you must provide a chat template if the tokenizer "

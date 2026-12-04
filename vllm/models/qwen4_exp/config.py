@@ -255,8 +255,57 @@ class Qwen4ExpConfig(PretrainedConfig):
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
 
 
+class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
+    model_type = "qwen4_moe_vision"
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    model_type = "qwen4_moe_text"
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    model_type = "qwen4_moe"
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
+        "vision_config": Qwen4MoeVisionConfig,
+        "text_config": Qwen4MoeTextConfig,
+    }
+
+    def __init__(
+        self,
+        text_config: Qwen4ExpTextConfig | dict[str, Any] | None = None,
+        vision_config: Qwen4ExpVisionConfig | dict[str, Any] | None = None,
+        image_token_id: int = 248056,
+        video_token_id: int = 248057,
+        vision_start_token_id: int = 248053,
+        vision_end_token_id: int = 248054,
+        tie_word_embeddings: bool = False,
+        rope_parameters: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            text_config=text_config,
+            vision_config=vision_config,
+            image_token_id=image_token_id,
+            video_token_id=video_token_id,
+            vision_start_token_id=vision_start_token_id,
+            vision_end_token_id=vision_end_token_id,
+            tie_word_embeddings=tie_word_embeddings,
+            rope_parameters=rope_parameters,
+            **kwargs,
+        )
+
+
 __all__ = [
     "Qwen4ExpConfig",
     "Qwen4ExpTextConfig",
     "Qwen4ExpVisionConfig",
+    "Qwen4MoeConfig",
+    "Qwen4MoeTextConfig",
+    "Qwen4MoeVisionConfig",
 ]

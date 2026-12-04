@@ -79,6 +79,8 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 # Compatibility exports: ownership lives with model and platform adapters.
@@ -709,7 +711,8 @@ class VllmConfig:
             else []
         )
         is_qwen4_exp = any(
-            architecture.startswith("Qwen4ExpFor") for architecture in architectures
+            architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
+            for architecture in architectures
         )
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
@@ -809,7 +812,9 @@ class VllmConfig:
         # Qwen4Exp is a hybrid MoE model whose QSA ring cache and PLE raw-token
         # inputs are implemented by Model Runner V2. Its quantized checkpoint
         # is therefore an explicit V2 route rather than a generic fallback.
-        if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+        if any(
+            arch.startswith(("Qwen4ExpFor", "Qwen4MoeFor")) for arch in architectures
+        ):
             return True
 
         return not model_config.is_moe and not model_config.is_quantized

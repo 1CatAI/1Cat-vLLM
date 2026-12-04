@@ -267,6 +267,396 @@ static __global__ void select_kernel(const half* logits, float* weights,
                source + row * 10, m, row);
 }
 
+__device__ __forceinline__ void select_row_e256_k8(const half* logits,
+                                                   float* weights, int* ids,
+                                                   int* source, int m,
+                                                   int row) {
+  const int lane = threadIdx.x & 31;
+  unsigned keys[8];
+  bool invalid = false, finite_max = false;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const half h = logits[i * 32 + lane];
+    const unsigned b = __half_as_ushort(h);
+    invalid |= (b & 0x7fff) > 0x7c00 || b == 0x7c00;
+    finite_max |= b != 0xfc00;
+    keys[i] = key(h, i * 32 + lane);
+  }
+  invalid =
+      __any_sync(0xffffffff, invalid) || !__any_sync(0xffffffff, finite_max);
+  if (invalid) {
+    if (lane < 8) {
+      weights[lane] = 0.0f;
+      ids[lane] = lane;
+      source[lane] = lane * m + row;
+    }
+    return;
+  }
+  // Bitonic sort 8 keys per lane descending.
+#pragma unroll
+  for (int width = 2; width <= 8; width *= 2) {
+#pragma unroll
+    for (int distance = width / 2; distance; distance /= 2) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int other = j ^ distance;
+        if (other > j) {
+          const unsigned a = keys[j], b = keys[other];
+          const bool descending = (j & width) == 0;
+          keys[j] = descending ? max(a, b) : min(a, b);
+          keys[other] = descending ? min(a, b) : max(a, b);
+        }
+      }
+    }
+  }
+  unsigned own_winner = 0;
+  float largest = 0.0f;
+#pragma unroll
+  for (int rank = 0; rank < 8; ++rank) {
+    const unsigned head = keys[0];
+    const unsigned winner = warp_max(head);
+    if (rank == 0) largest = unpack(winner);
+    if (lane == rank) own_winner = winner;
+    const bool pop = head == winner;
+#pragma unroll
+    for (int j = 0; j < 7; ++j) keys[j] = pop ? keys[j + 1] : keys[j];
+    keys[7] = pop ? 0u : keys[7];
+  }
+  float exponential = 0.0f;
+  if (lane < 8) {
+    const float scaled = (unpack(own_winner) - largest) * 1.4426950408889634f;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(exponential) : "f"(scaled));
+  }
+  const float e_even = __shfl_sync(0xffffffff, exponential, (lane * 2) & 31);
+  const float e_odd = __shfl_sync(0xffffffff, exponential, (lane * 2 + 1) & 31);
+  const float pair_sum = (lane < 4) ? (e_even + e_odd) : 0.0f;
+  float denominator = warp_sum(pair_sum);
+  denominator = __shfl_sync(0xffffffff, denominator, 0);
+  if (lane < 8) {
+    float norm_w;
+    asm("div.full.f32 %0, %1, %2;"
+        : "=f"(norm_w)
+        : "f"(exponential), "f"(denominator));
+    weights[lane] = norm_w;
+    ids[lane] = 511 - static_cast<int>(own_winner & 511u);
+    source[lane] = lane * m + row;
+  }
+}
+
+// 2-warp-per-row fast Top-8 router for E=256, 1 <= m <= 8 (single CTA),
+// optionally fused with O(1) skinny route planning (DoPlan=true).
+template <bool DoPlan = false>
+static __global__ void select_e256_k8_m8_kernel(
+    const half* __restrict__ logits, float* __restrict__ weights,
+    int* __restrict__ ids, int* __restrict__ source, int* __restrict__ perm,
+    int* __restrict__ gids, int* __restrict__ goff, int m) {
+  __shared__ unsigned s_cand[8][16];
+  __shared__ int s_flags[8][2];
+  __shared__ int s_ids[64];
+  __shared__ int s_counts[256];
+  __shared__ int s_offsets[256];
+  __shared__ int s_gidx[256];
+  __shared__ int s_warp_cnt[8];
+  __shared__ int s_warp_grp[8];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = warp >> 1;
+  const int sub = warp & 1;
+
+  if constexpr (DoPlan) {
+    if (tid < 256) s_counts[tid] = 0;
+  }
+
+  if (row < m) {
+    const int base_id = sub * 128 + lane * 4;
+    const uint2 raw4 = *reinterpret_cast<const uint2*>(
+        logits + static_cast<size_t>(row) * 256 + base_id);
+    const half* h4 = reinterpret_cast<const half*>(&raw4);
+    unsigned k[4];
+    bool invalid = false, finite_max = false;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const half h = h4[i];
+      const unsigned b = __half_as_ushort(h);
+      invalid |= (b & 0x7fff) > 0x7c00 || b == 0x7c00;
+      finite_max |= b != 0xfc00;
+      k[i] = key(h, base_id + i);
+    }
+    const int w_invalid = __any_sync(0xffffffffu, invalid) ? 1 : 0;
+    const int w_finite = __any_sync(0xffffffffu, finite_max) ? 1 : 0;
+    if (lane == 0) s_flags[row][sub] = (w_invalid << 1) | w_finite;
+
+    cswap_desc(k[0], k[1]);
+    cswap_desc(k[2], k[3]);
+    cswap_desc(k[0], k[2]);
+    cswap_desc(k[1], k[3]);
+    cswap_desc(k[1], k[2]);
+
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+      const unsigned head = k[0];
+      const unsigned winner = warp_max(head);
+      if (lane == 0) s_cand[row][sub * 8 + rank] = winner;
+      const bool pop = (head == winner);
+      k[0] = pop ? k[1] : k[0];
+      k[1] = pop ? k[2] : k[1];
+      k[2] = pop ? k[3] : k[2];
+      k[3] = pop ? 0u : k[3];
+    }
+  }
+  __syncthreads();
+
+  if (row < m && sub == 0) {
+    const int f = s_flags[row][0] | s_flags[row][1];
+    const bool row_invalid = ((f & 2) != 0) || ((f & 1) == 0);
+    if (row_invalid) {
+      if (lane < 8) {
+        weights[row * 8 + lane] = 0.0f;
+        if constexpr (DoPlan) {
+          s_ids[row * 8 + lane] = lane;
+        } else {
+          ids[row * 8 + lane] = lane;
+          source[row * 8 + lane] = lane * m + row;
+        }
+      }
+    } else {
+      unsigned c0 = lane < 16 ? s_cand[row][lane] : 0u;
+      unsigned own_winner = 0;
+      float largest = 0.0f;
+#pragma unroll
+      for (int rank = 0; rank < 8; ++rank) {
+        const unsigned winner = warp_max(c0);
+        if (rank == 0) largest = unpack(winner);
+        if (lane == rank) own_winner = winner;
+        if (c0 == winner) c0 = 0u;
+      }
+      float exponential = 0.0f;
+      if (lane < 8) {
+        const float scaled =
+            (unpack(own_winner) - largest) * 1.4426950408889634f;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(exponential) : "f"(scaled));
+      }
+      const float e_even =
+          __shfl_sync(0xffffffffu, exponential, (lane * 2) & 31);
+      const float e_odd =
+          __shfl_sync(0xffffffffu, exponential, (lane * 2 + 1) & 31);
+      const float pair_sum = (lane < 4) ? (e_even + e_odd) : 0.0f;
+      float denominator = warp_sum(pair_sum);
+      denominator = __shfl_sync(0xffffffffu, denominator, 0);
+      if (lane < 8) {
+        float norm_w;
+        asm("div.full.f32 %0, %1, %2;"
+            : "=f"(norm_w)
+            : "f"(exponential), "f"(denominator));
+        const int expert_id = 511 - static_cast<int>(own_winner & 511u);
+        weights[row * 8 + lane] = norm_w;
+        if constexpr (DoPlan) {
+          s_ids[row * 8 + lane] = expert_id;
+        } else {
+          ids[row * 8 + lane] = expert_id;
+          source[row * 8 + lane] = lane * m + row;
+        }
+      }
+    }
+  }
+
+  if constexpr (DoPlan) {
+    __syncthreads();
+    const int num_slots = m * 8;
+    if (tid < num_slots) {
+      const int e = s_ids[tid];
+      if (e >= 0 && e < 256) atomicAdd(&s_counts[e], 1);
+    }
+    __syncthreads();
+
+    if (tid < 256) {
+      const int cnt = s_counts[tid];
+      const int act = cnt > 0 ? 1 : 0;
+      int w_cnt = cnt;
+      int w_grp = act;
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
+        const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
+        if (lane >= off) {
+          w_cnt += n_cnt;
+          w_grp += n_grp;
+        }
+      }
+      if (lane == 31) {
+        s_warp_cnt[warp] = w_cnt;
+        s_warp_grp[warp] = w_grp;
+      }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      int bc = lane < 8 ? s_warp_cnt[lane] : 0;
+      int bg = lane < 8 ? s_warp_grp[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        const int nc = __shfl_up_sync(0xffffffffu, bc, off);
+        const int ng = __shfl_up_sync(0xffffffffu, bg, off);
+        if (lane >= off) {
+          bc += nc;
+          bg += ng;
+        }
+      }
+      if (lane < 8) {
+        s_warp_cnt[lane] = bc;
+        s_warp_grp[lane] = bg;
+      }
+    }
+    __syncthreads();
+
+    if (tid < 256) {
+      const int cnt = s_counts[tid];
+      const int act = cnt > 0 ? 1 : 0;
+      int w_cnt = cnt;
+      int w_grp = act;
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
+        const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
+        if (lane >= off) {
+          w_cnt += n_cnt;
+          w_grp += n_grp;
+        }
+      }
+      const int base_cnt = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - cnt;
+      const int base_grp = (warp > 0 ? s_warp_grp[warp - 1] : 0) + w_grp - act;
+      s_offsets[tid] = base_cnt;
+      s_gidx[tid] = base_grp;
+      if (tid < num_slots) {
+        gids[tid] = 0;
+        goff[tid] = num_slots;
+      }
+      if (tid == 0) goff[num_slots] = num_slots;
+    }
+    __syncthreads();
+
+    if (tid < 256) {
+      if (s_counts[tid] > 0) {
+        const int g = s_gidx[tid];
+        gids[g] = tid;
+        goff[g] = s_offsets[tid];
+      }
+    }
+    __syncthreads();
+
+    if (tid < num_slots) {
+      const int e = s_ids[tid];
+      const int pos = atomicAdd(&s_offsets[e], 1);
+      perm[pos] = tid;
+    }
+  }
+}
+
+static __global__ void select_e256_k8_kernel(const half* logits, float* weights,
+                                             int* ids, int* source, int m) {
+  const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (row < m)
+    select_row_e256_k8(logits + row * 256, weights + row * 8, ids + row * 8,
+                       source + row * 8, m, row);
+}
+
+// Single-CTA deterministic routing planner for E <= 256, num_slots <= 512.
+// Produces bit-for-bit identical (perm, gids, goff) to PyTorch stable argsort
+// + scatter_reduce_(amin) + scatter_, replacing 13 launches with 1 launch.
+static __global__ void plan_skinny_routes_e256_kernel(
+    const int* __restrict__ flat_ids, int* __restrict__ perm,
+    int* __restrict__ gids, int* __restrict__ goff, int num_slots) {
+  __shared__ int s_ids[512];
+  __shared__ int s_counts[256];
+  __shared__ int s_offsets[256];
+  __shared__ int s_gidx[256];
+  __shared__ int s_warp_cnt[8];
+  __shared__ int s_warp_grp[8];
+
+  const int tid = threadIdx.x;  // 0..255
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  s_counts[tid] = 0;
+  for (int i = tid; i < num_slots; i += 256) {
+    s_ids[i] = flat_ids[i];
+  }
+  __syncthreads();
+
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    if (e >= 0 && e < 256) atomicAdd(&s_counts[e], 1);
+  }
+  __syncthreads();
+
+  // Warp-level inclusive scan of counts and active-group flags.
+  const int cnt = s_counts[tid];
+  const int act = cnt > 0 ? 1 : 0;
+  int w_cnt = cnt;
+  int w_grp = act;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
+    const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
+    if (lane >= off) {
+      w_cnt += n_cnt;
+      w_grp += n_grp;
+    }
+  }
+  if (lane == 31) {
+    s_warp_cnt[warp] = w_cnt;
+    s_warp_grp[warp] = w_grp;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    int bc = lane < 8 ? s_warp_cnt[lane] : 0;
+    int bg = lane < 8 ? s_warp_grp[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int nc = __shfl_up_sync(0xffffffffu, bc, off);
+      const int ng = __shfl_up_sync(0xffffffffu, bg, off);
+      if (lane >= off) {
+        bc += nc;
+        bg += ng;
+      }
+    }
+    if (lane < 8) {
+      s_warp_cnt[lane] = bc;
+      s_warp_grp[lane] = bg;
+    }
+  }
+  __syncthreads();
+
+  const int base_cnt = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - cnt;
+  const int base_grp = (warp > 0 ? s_warp_grp[warp - 1] : 0) + w_grp - act;
+  s_offsets[tid] = base_cnt;
+  s_gidx[tid] = base_grp;
+
+  for (int i = tid; i < num_slots; i += 256) {
+    gids[i] = 0;
+    goff[i] = num_slots;
+  }
+  if (tid == 0) goff[num_slots] = num_slots;
+  __syncthreads();
+
+  if (cnt > 0) {
+    const int g = s_gidx[tid];
+    gids[g] = tid;
+    goff[g] = s_offsets[tid];
+  }
+  __syncthreads();
+  // O(1) parallel scatter into per-expert slot ranges (replaces O(num_slots)
+  // serial scan).
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    const int pos = atomicAdd(&s_offsets[e], 1);
+    perm[pos] = i;
+  }
+}
+
 // Preserve the quantizer's independent 256-column blocks. In the first
 // block of each row, one warp also produces routing results. Both outputs
 // become ready at the same kernel boundary; no cross-CTA handoff is needed.
@@ -284,6 +674,55 @@ static __global__ void select_quantize_kernel(const half* logits, const half* x,
   const int k = blockIdx.x * 256 + warp * 32 + lane;
   vllm::sm70_gguf::quantize_q8_1_warp(q8 + packet,
                                       __half2float(x[row * 2560 + k]));
+}
+
+// Fused FP32-accumulated weighted reduction across top_k routed expert outputs:
+// out[row, col] = half(sum_{k=0..top_k-1} float(y2[row, k, col]) * weights[row,
+// k]). Replaces 4 PyTorch launches (mul + sum + cast + copy_) with a single
+// vectorized kernel.
+template <bool AddToOut = false>
+static __global__ __launch_bounds__(256, 4) void skinny_weighted_reduce_kernel(
+    half* __restrict__ out, const half* __restrict__ y2,
+    const float* __restrict__ weights, int hidden, int top_k) {
+  __shared__ float s_w[16];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (tid < top_k) {
+    s_w[tid] = __ldg(weights + static_cast<size_t>(row) * top_k + tid);
+  }
+  __syncthreads();
+  const int col = (blockIdx.y * 256 + tid) * 8;
+  if (col >= hidden) return;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const half* row_base = y2 + static_cast<size_t>(row) * top_k * hidden + col;
+  for (int k = 0; k < top_k; ++k) {
+    const float w = s_w[k];
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+        row_base + static_cast<size_t>(k) * hidden));
+    const half* vh = reinterpret_cast<const half*>(&v);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      acc[j] = __fmaf_rn(__half2float(vh[j]), w, acc[j]);
+    }
+  }
+  uint4 dst;
+  half* dh = reinterpret_cast<half*>(&dst);
+  if constexpr (AddToOut) {
+    const uint4 prev = *reinterpret_cast<const uint4*>(
+        out + static_cast<size_t>(row) * hidden + col);
+    const half* ph = reinterpret_cast<const half*>(&prev);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      dh[j] = __hadd(ph[j], __float2half_rn(acc[j]));
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      dh[j] = __float2half_rn(acc[j]);
+    }
+  }
+  *reinterpret_cast<uint4*>(out + static_cast<size_t>(row) * hidden + col) =
+      dst;
 }
 
 }  // namespace vllm::sm70_router

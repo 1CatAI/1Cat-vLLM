@@ -735,7 +735,12 @@ class SpeculativeConfig:
                 {"n_predict": n_predict, "architectures": ["Qwen3NextMTP"]}
             )
 
-        if hf_config.model_type in {"qwen4_exp", "qwen4_exp_text"}:
+        if hf_config.model_type in {
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "qwen4_moe",
+            "qwen4_moe_text",
+        }:
             hf_config.model_type = "qwen4_exp_mtp"
         if hf_config.model_type == "qwen4_exp_mtp":
             text_config = get_hf_text_config(hf_config)

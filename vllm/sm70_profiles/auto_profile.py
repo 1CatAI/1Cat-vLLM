@@ -109,9 +109,12 @@ def detect_sm70_model_family(model_config: Any) -> str:
     model_type = str(getattr(text, "model_type", "") or "").lower()
     model_name = str(getattr(model_config, "model", "") or "").lower()
 
-    if architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"} or (
-        "qwen4_exp" in model_type
-    ):
+    if architectures & {
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+    } or ("qwen4_exp" in model_type or "qwen4_moe" in model_type):
         return "qwen38_flash_next"
 
     layer_types = getattr(text, "layer_types", None) or []
@@ -536,10 +539,29 @@ def resolve_sm70_auto_profile(
             _apply("mamba_block_size", _DEFAULT_BLOCK_SIZE)
             engine_args._auto_hybrid_mamba_block_size = True
 
-        if tp == 4 and _can_set(
-            "decode_context_parallel_size",
-            getattr(engine_args, "decode_context_parallel_size", 1),
-            1,
+        text = getattr(model_config, "hf_text_config", None)
+        hidden_size = int(getattr(text, "hidden_size", 0) or 0)
+        hc_count = int(getattr(text, "hc_count", 0) or 0)
+        hc_lowrank = int(getattr(text, "hc_lowrank", 0) or 0)
+        is_sharded_hc_shape = (hc_count, hidden_size, hc_lowrank) in (
+            (4, 2560, 320),
+            (4, 2048, 256),
+        )
+        # Qwen4-35B-A3B (hidden_size <= 2048) has ~20 GiB total GPU weights
+        # (~5-10 GiB/rank on TP4/TP2), so 32 GiB V100 cards have abundant HBM2
+        # VRAM for device QSA KV without host-KV PCIe overhead or DCP2
+        # allgather latency; host RAM stays dedicated to the FP8 PLE n-gram
+        # table.
+        is_compact_qwen4_32gb = vram_tier == "32gb" and 0 < hidden_size <= 2048
+
+        if (
+            tp == 4
+            and not is_compact_qwen4_32gb
+            and _can_set(
+                "decode_context_parallel_size",
+                getattr(engine_args, "decode_context_parallel_size", 1),
+                1,
+            )
         ):
             _apply("decode_context_parallel_size", 2)
 
@@ -573,17 +595,29 @@ def resolve_sm70_auto_profile(
             _apply("reasoning_parser", "qwen3")
 
         # Tiered QSA Host KV budgets based on real physical RAM (never swap) + VRAM.
-        _apply_kc("qsa_host_kv", True, False)
-        _apply_kc("qsa_host_kv_dtype", "int8_per_token_head", "fp8_e4m3")
-        _apply_kc("qsa_host_kv_draft_dtype", "int8_per_token_head", "float16")
-        _apply_kc("qsa_host_kv_hot_dtype", "int8_per_token_head", "auto")
-        _apply_kc("qsa_host_kv_trim_warmup_cache", True, None)
+        if not is_compact_qwen4_32gb and tp >= 2:
+            _apply_kc("qsa_host_kv", True, False)
+            _apply_kc("qsa_host_kv_dtype", "int8_per_token_head", "fp8_e4m3")
+            _apply_kc("qsa_host_kv_draft_dtype", "int8_per_token_head", "float16")
+            _apply_kc("qsa_host_kv_hot_dtype", "int8_per_token_head", "auto")
+            _apply_kc("qsa_host_kv_trim_warmup_cache", True, None)
+        is_qwen4_moe = bool(
+            set(getattr(model_config, "architectures", ()) or ())
+            & {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}
+            or "qwen4_moe" in str(getattr(text, "model_type", "") or "").lower()
+        )
         if vram_tier == "32gb" and tp in (2, 4):
             # Lossless on target verification (full 248K FP16 head); trims
-            # draft-only lm_head GEMM by ~3.5x (~700 us/rd on Dynamic MTP5).
-            _apply_kc("sm70_draft_hot_vocab", 65536, 0)
+            # draft-only QPN8 lm_head GEMM. For Qwen4 tiktoken.model, Chinese
+            # BPE IDs span up to ~144K, so keep 147456 (36864 rows/rank @ TP4:
+            # 100% EN+ZH+Code coverage, 40.6% smaller draft head, zero acc_len drop).
+            if is_qwen4_moe:
+                _apply_kc("sm70_draft_hot_vocab", 147456, 0)
+                _apply_kc("sm70_draft_hot_vocab_ids", "qwen4_bpe_special", "")
+            else:
+                _apply_kc("sm70_draft_hot_vocab", 65536, 0)
 
-        if tp == 4 and hw.interconnect == "nvlink":
+        if tp == 4 and hw.interconnect == "nvlink" and is_sharded_hc_shape:
             if hw.tp4_nvlink_hc_qualified is False:
                 _apply_kc("hc_weight_storage", "replicated", None)
                 if "kernel_config.hc_weight_storage" in report.applied_defaults:
@@ -598,56 +632,61 @@ def resolve_sm70_auto_profile(
                     and "kernel_config.hc_weight_storage" in report.applied_defaults
                 ):
                     kc.hc_weight_storage_auto = True
-        elif hw.interconnect in ("pcie_p2p", "pcie_no_p2p"):
+        elif hw.interconnect in ("pcie_p2p", "pcie_no_p2p") or not is_sharded_hc_shape:
             _apply_kc("hc_weight_storage", "replicated", None)
 
         # Unknown host RAM conservatively maps to medium rather than high to avoid
         # unexpectedly allocating ~2 GiB GPU hot cache + giant pinned host pools.
-        if vram_tier == "32gb" and host_ram_tier == "high":
-            # 262K hot tokens covers c=8 @ 64K (8 * 32K = 256K local under DCP=2)
-            # without PCIe miss thrashing, and 64K draft hot tokens (+48 MiB)
-            # eliminates 4-way set-associative conflicts at c=8 (8 * 2048 top-k).
-            _apply_kc("qsa_host_kv_hot_tokens", 262144, 8192)
-            _apply_kc("qsa_host_kv_draft_hot_tokens", 65536, None)
-            _apply_kc("qsa_host_kv_prefill_stage_tokens", 262144, 0)
-            _apply_kc("qsa_host_kv_state_blocks", 176, 0)
-            _apply_kc("qsa_host_kv_history_blocks", 768, 0)
-        elif vram_tier == "32gb" and host_ram_tier in ("medium", "unknown"):
-            _apply_kc("qsa_host_kv_hot_tokens", 65536, 8192)
-            _apply_kc("qsa_host_kv_draft_hot_tokens", 16384, None)
-            _apply_kc("qsa_host_kv_prefill_stage_tokens", 131072, 0)
-            _apply_kc("qsa_host_kv_state_blocks", 88, 0)
-            _apply_kc("qsa_host_kv_history_blocks", 384, 0)
-            report.degradations.append(
-                f"host_ram_{host_ram_tier} ({hw.host_memory.usable_gib:.0f} GiB "
-                "usable): scaled QSA host KV pool to medium tier"
-            )
-        else:
-            # 16 GB VRAM or compact physical host RAM (<44 GiB usable): stay safe.
-            _apply_kc(
-                "qsa_host_kv_hot_tokens", 16384 if vram_tier == "32gb" else 8192, 8192
-            )
-            _apply_kc(
-                "qsa_host_kv_draft_hot_tokens",
-                8192 if vram_tier == "32gb" else 4096,
-                None,
-            )
-            _apply_kc(
-                "qsa_host_kv_prefill_stage_tokens",
-                32768 if vram_tier == "32gb" else 16384,
-                0,
-            )
-            _apply_kc("qsa_host_kv_state_blocks", 44 if vram_tier == "32gb" else 29, 0)
-            _apply_kc(
-                "qsa_host_kv_history_blocks", 192 if vram_tier == "32gb" else 128, 0
-            )
-            if vram_tier == "16gb":
-                _apply_kc("qsa_host_indexer_history", True, False)
-            report.degradations.append(
-                f"compact_tier (vram={vram_tier}, "
-                f"host_ram={hw.host_memory.usable_gib:.0f} GiB): "
-                "applied conservative QSA host KV pool"
-            )
+        if not is_compact_qwen4_32gb and tp >= 2:
+            if vram_tier == "32gb" and host_ram_tier == "high":
+                # 262K hot tokens covers c=8 @ 64K (8 * 32K = 256K local under DCP=2)
+                # without PCIe miss thrashing, and 64K draft hot tokens (+48 MiB)
+                # eliminates 4-way set-associative conflicts at c=8 (8 * 2048 top-k).
+                _apply_kc("qsa_host_kv_hot_tokens", 262144, 8192)
+                _apply_kc("qsa_host_kv_draft_hot_tokens", 65536, None)
+                _apply_kc("qsa_host_kv_prefill_stage_tokens", 262144, 0)
+                _apply_kc("qsa_host_kv_state_blocks", 176, 0)
+                _apply_kc("qsa_host_kv_history_blocks", 768, 0)
+            elif vram_tier == "32gb" and host_ram_tier in ("medium", "unknown"):
+                _apply_kc("qsa_host_kv_hot_tokens", 65536, 8192)
+                _apply_kc("qsa_host_kv_draft_hot_tokens", 16384, None)
+                _apply_kc("qsa_host_kv_prefill_stage_tokens", 131072, 0)
+                _apply_kc("qsa_host_kv_state_blocks", 88, 0)
+                _apply_kc("qsa_host_kv_history_blocks", 384, 0)
+                report.degradations.append(
+                    f"host_ram_{host_ram_tier} ({hw.host_memory.usable_gib:.0f} GiB "
+                    "usable): scaled QSA host KV pool to medium tier"
+                )
+            else:
+                # 16 GB VRAM or compact physical host RAM (<44 GiB usable): stay safe.
+                _apply_kc(
+                    "qsa_host_kv_hot_tokens",
+                    16384 if vram_tier == "32gb" else 8192,
+                    8192,
+                )
+                _apply_kc(
+                    "qsa_host_kv_draft_hot_tokens",
+                    8192 if vram_tier == "32gb" else 4096,
+                    None,
+                )
+                _apply_kc(
+                    "qsa_host_kv_prefill_stage_tokens",
+                    32768 if vram_tier == "32gb" else 16384,
+                    0,
+                )
+                _apply_kc(
+                    "qsa_host_kv_state_blocks", 44 if vram_tier == "32gb" else 29, 0
+                )
+                _apply_kc(
+                    "qsa_host_kv_history_blocks", 192 if vram_tier == "32gb" else 128, 0
+                )
+                if vram_tier == "16gb":
+                    _apply_kc("qsa_host_indexer_history", True, False)
+                report.degradations.append(
+                    f"compact_tier (vram={vram_tier}, "
+                    f"host_ram={hw.host_memory.usable_gib:.0f} GiB): "
+                    "applied conservative QSA host KV pool"
+                )
 
     elif family == "inkling2":
         # Inkling 2 Mini (Loop architecture + DSpark7): uses custom rel_attention

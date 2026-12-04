@@ -2964,6 +2964,118 @@ def qsa_e4m3_capability_reason(dtype: torch.dtype) -> str | None:
 _SM70_QSA_GPU_INT8_OP = None
 _SM70_QSA_GPU_INT8_PROBED = False
 _SM70_QSA_GPU_INT8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_SM70_QSA_GPU_FP16_OP = None
+_SM70_QSA_GPU_FP16_PROBED = False
+_SM70_QSA_GPU_FP16_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_sm70_qsa_gpu_kv_fp16_op():
+    global _SM70_QSA_GPU_FP16_OP, _SM70_QSA_GPU_FP16_PROBED
+    if _SM70_QSA_GPU_FP16_PROBED:
+        return _SM70_QSA_GPU_FP16_OP
+    _SM70_QSA_GPU_FP16_PROBED = True
+    if not current_platform.is_device_capability(70):
+        return None
+    try:
+        import importlib
+
+        importlib.import_module("vllm._sm70_qsa_device_C")
+        ns = getattr(torch.ops, "vllm_sm70_qsa_device", None)
+        _SM70_QSA_GPU_FP16_OP = getattr(ns, "run_gpu_kv_fp16", None)
+    except Exception:
+        _SM70_QSA_GPU_FP16_OP = None
+    return _SM70_QSA_GPU_FP16_OP
+
+
+def _try_sm70_qsa_gpu_kv_fp16(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor | None,
+    sequence_lengths: torch.Tensor | None,
+    out: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    lse: torch.Tensor | None,
+) -> bool:
+    op = _get_sm70_qsa_gpu_kv_fp16_op()
+    if op is None:
+        return False
+    m_rows = q.shape[0]
+    if (
+        not (1 <= m_rows <= 64)
+        or q.dtype != torch.float16
+        or q.shape[2] != 256
+        or q.shape[1] % 4 != 0
+        or k_cache.shape[2] != 1
+        or k_cache.dtype != torch.float16
+        or v_cache.dtype != torch.float16
+        or q.data_ptr() % 16 != 0
+        or q.stride(0) % 8 != 0
+        or q.stride(1) % 8 != 0
+        or k_cache.data_ptr() % 16 != 0
+        or v_cache.data_ptr() % 16 != 0
+        or k_cache.stride(0) % 8 != 0
+        or k_cache.stride(1) % 8 != 0
+        or v_cache.stride(0) % 8 != 0
+        or v_cache.stride(1) % 8 != 0
+    ):
+        return False
+    pos = None
+    if query_positions is not None:
+        pos = (
+            query_positions
+            if query_positions.dtype == torch.int64 and query_positions.is_contiguous()
+            else query_positions.to(torch.int64).contiguous()
+        )
+    lens = None
+    if sequence_lengths is not None:
+        lens = (
+            sequence_lengths
+            if sequence_lengths.dtype == torch.int32
+            and sequence_lengths.is_contiguous()
+            else sequence_lengths.to(torch.int32).contiguous()
+        )
+    req = token_to_req if token_to_req.is_contiguous() else token_to_req.contiguous()
+    width = logical_indices.shape[1]
+    total_tiles = (width + 63) // 64
+    max_splits = 64 if m_rows <= 16 else 16
+    splits = min(total_tiles, max_splits)
+    max_m_ws = 16 if m_rows <= 16 else 64
+    stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
+    ws_key = (q.device, max_m_ws, splits, stream_id)
+    cache = workspace_cache("qsa_gpu_fp16", _SM70_QSA_GPU_FP16_WORKSPACES)
+    ws = cache.get(ws_key)
+    if ws is None:
+        ws = (
+            torch.empty(
+                max_m_ws * 4 * splits * 256, dtype=torch.float32, device=q.device
+            ),
+            torch.empty(
+                max_m_ws * 4 * splits * 2, dtype=torch.float32, device=q.device
+            ),
+        )
+        cache[ws_key] = ws
+    retain_for_capture(cache, ws, q)
+    partial_buf, state_buf = ws
+    op(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        req,
+        pos,
+        lens,
+        out,
+        output_gate,
+        lse,
+        partial_buf,
+        state_buf,
+    )
+    return True
 
 
 def _get_sm70_qsa_gpu_kv_int8_op():
@@ -3193,6 +3305,25 @@ def qsa_sparse_paged_attention(
     ):
         return out
 
+    if (
+        not kv_e4m3
+        and not kv_int8_pth
+        and _try_sm70_qsa_gpu_kv_fp16(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            out,
+            output_gate_view,
+            lse,
+        )
+    ):
+        return out
+
     if lse is None and _use_sm70_qsa_xqa_page4(
         q,
         k_cache,
@@ -3403,7 +3534,7 @@ def _use_sm70_qsa_two_warp_partial(
     """Gate the bitwise small-batch SM70 sparse-QSA launch policy."""
     return bool(
         0 < num_query_tokens <= 16
-        and group_size == 6
+        and group_size in (4, 6)
         and head_dim == 256
         and current_platform.is_device_capability(70)
     )

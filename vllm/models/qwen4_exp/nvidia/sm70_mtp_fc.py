@@ -16,7 +16,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 
 def _fc_add_all_gather(el: torch.Tensor, hl: torch.Tensor) -> torch.Tensor:
-    if el.is_cuda and 1 <= el.shape[0] <= 64 and el.shape[1] == 640:
+    if el.is_cuda and 1 <= el.shape[0] <= 64 and el.shape[1] in (512, 640):
         try:
             group = get_tp_group()
             comm = getattr(group.device_communicator, "hc_ll_comm", None)
@@ -33,7 +33,7 @@ def _fc_add_all_gather(el: torch.Tensor, hl: torch.Tensor) -> torch.Tensor:
 
 
 def _fc_add_all_gather_fake(el: torch.Tensor, hl: torch.Tensor) -> torch.Tensor:
-    return el.new_empty((el.shape[0], 10240))
+    return el.new_empty((el.shape[0], hl.shape[1] * hl.shape[2] * 4))
 
 
 direct_register_custom_op(
@@ -43,7 +43,7 @@ direct_register_custom_op(
 )
 
 
-def _fc_shard_ready(layer) -> bool:
+def _fc_shard_ready(layer, hidden_size: int) -> bool:
     if (
         type(layer) is not ColumnParallelLinear
         or type(layer.quant_method) is not UnquantizedLinearMethod
@@ -51,22 +51,24 @@ def _fc_shard_ready(layer) -> bool:
         or not layer.gather_output
         or layer.return_bias
         or layer.bias is not None
+        or hidden_size % layer.tp_size != 0
     ):
         return False
-    expected = (2560 // layer.tp_size, 2560)
+    expected = (hidden_size // layer.tp_size, hidden_size)
     if getattr(layer, "_sm70_mtp_draft_qpn8_ready", False):
         return getattr(layer, "_sm70_mtp_draft_qpn8_shape", None) == expected
     return layer.weight.dtype == torch.float16 and layer.weight.shape == expected
 
 
 def _can_combine_fc(model, embedding, hidden, *, allow_eager: bool = False):
+    hidden_size = embedding.shape[-1] if embedding.ndim == 2 else 0
     if (
         envs.VLLM_BATCH_INVARIANT
         or (not allow_eager and not is_sm70_decode_graph_compiling())
         or embedding.ndim != 2
         or hidden.ndim != 2
-        or embedding.shape[-1] != 2560
-        or hidden.shape[-1] != 10240
+        or hidden_size not in (2048, 2560)
+        or hidden.shape[-1] != 4 * hidden_size
         or embedding.dtype != torch.float16
         or hidden.dtype != torch.float16
         or not embedding.is_cuda
@@ -75,14 +77,15 @@ def _can_combine_fc(model, embedding, hidden, *, allow_eager: bool = False):
     ):
         return False
     return all(
-        _fc_shard_ready(layer) for layer in (model.fc_embedding, model.fc_hidden)
+        _fc_shard_ready(layer, hidden_size)
+        for layer in (model.fc_embedding, model.fc_hidden)
     )
 
 
 def maybe_combine_fc(model, embedding, hidden, *, allow_eager: bool = False):
     if not _can_combine_fc(model, embedding, hidden, allow_eager=allow_eager):
         return None
-    rows = embedding.shape[0]
+    rows, hidden_size = embedding.shape
     from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
 
     e, h_flat = fused_pre_fc_norms_split(
@@ -93,14 +96,14 @@ def maybe_combine_fc(model, embedding, hidden, *, allow_eager: bool = False):
         model.pre_fc_norm_embedding.variance_epsilon,
         model.pre_fc_norm_hidden.variance_epsilon,
     )
-    h = h_flat.view(rows, 4, 2560)
+    h = h_flat.view(rows, 4, hidden_size)
     el = model.fc_embedding.quant_method.apply(model.fc_embedding, e)
     hl = model.fc_hidden.quant_method.apply(model.fc_hidden, h)
     # Addition commutes with the feature gather, with exactly the same FP16
     # rounding per element. Norms/projections and TP ownership are unchanged.
     if (
         el.is_cuda
-        and el.shape[-1] == 640
+        and el.shape[-1] in (512, 640)
         and tensor_model_parallel_all_gather.__module__.startswith("vllm.")
     ):
         return torch.ops.vllm.qwen38_sm70_fc_add_all_gather(el, hl)
