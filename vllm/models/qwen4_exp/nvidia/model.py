@@ -1622,7 +1622,13 @@ class Qwen4ExpForCausalLM(
             and current_platform.is_device_capability(70)
             and self.model_config.dtype == torch.float16
             and self.model_config.quantization
-            in ("gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
+            in (
+                "gguf",
+                "modelopt",
+                "modelopt_fp4",
+                "modelopt_mixed",
+                "compressed-tensors",
+            )
             and not self.vllm_config.kernel_config.sm70_hcx_diagnostics
             and self.vllm_config.lora_config is None
             and self.vllm_config.compilation_config.dynamic_shapes_config.type
@@ -1640,6 +1646,7 @@ class Qwen4ExpForCausalLM(
         _hc_sp_qwen4_35b = bool(
             (config.hc_count, config.hidden_size, config.hc_lowrank) == (4, 2048, 256)
             and self.vllm_config.parallel_config.tensor_parallel_size in (2, 4)
+            and self.model_config.quantization != "compressed-tensors"
         )
         self._hc_prefill_sequence_qualified = bool(
             _hc_sp_common and (_hc_sp_qwen38 or _hc_sp_qwen4_35b)
