@@ -19,6 +19,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from copy import deepcopy
 from typing import Any, NamedTuple
@@ -160,7 +161,13 @@ def _detach_model_runtime_state(model: nn.Module) -> None:
             module.cleanup()
 
 
+# VLLM_SM70_PACE_OUTPUT_COPY=0 lets the host run ahead of the device again.
+_PACE_OUTPUT_COPY = os.environ.get("VLLM_SM70_PACE_OUTPUT_COPY", "1") != "0"
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
+    _prev_output_copy_event: torch.cuda.Event | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -2191,6 +2198,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._step_profiler.finish_context(
                 mtp_profile_ctx, "draft_total", mtp_draft_start
             )
+            if _PACE_OUTPUT_COPY:
+                # Keep the host one round behind the device: wait for the copy
+                # of the round before this one, which is the last thing that
+                # round put on the device. Without it the host queues rounds
+                # ahead and sampled decode is slower and unsteady (#1708). The
+                # event is already done whenever the host is not ahead.
+                prev_copy_event = self._prev_output_copy_event
+                if prev_copy_event is not None:
+                    prev_copy_event.synchronize()
+                self._prev_output_copy_event = async_output.copy_event
             num_draft_tokens = None
             if hasattr(self.speculator, "next_num_draft_tokens"):
                 num_draft_tokens = self.speculator.next_num_draft_tokens()
