@@ -2137,10 +2137,11 @@ void fp8_qpn8_gemm_ba_split_sm70_out(torch::Tensor qkv_out, torch::Tensor z_out,
   const int64_t z_n = n - qkv_n;
   const int64_t ba_n = ba_weight.size(0);
   TORCH_CHECK(n > 0 && n % 32 == 0 && qkv_n > 0 && z_n > 0 &&
-              qkv_n + z_n == n && ba_n > 0 && ba_n % 2 == 0);
+              qkv_n + z_n == n && ba_n >= 0 && ba_n % 2 == 0);
   TORCH_CHECK(
-      input.dim() == 2 && input.size(0) == 1 && (k == 2560 || k == 5120),
-      "fp8_qpn8_gemm_ba_split_sm70_out: expected K=2560 or 5120");
+      input.dim() == 2 && input.size(0) == 1 &&
+          (k == 2048 || k == 2560 || k == 5120),
+      "fp8_qpn8_gemm_ba_split_sm70_out: expected K=2048, 2560, or 5120");
   TORCH_CHECK(qkv_out.numel() == qkv_n && z_out.numel() == z_n &&
                   b_out.numel() == ba_n / 2 && a_out.numel() == ba_n / 2,
               "fp8_qpn8_gemm_ba_split_sm70_out: output shape mismatch");
@@ -2194,10 +2195,11 @@ static void fp8_qpn8_dispatch_ba_split_sm70_impl(
   const int64_t z_n = n - qkv_n;
   const int64_t ba_n = ba_weight.size(0);
   TORCH_CHECK(n > 0 && n % 64 == 0 && qkv_n > 0 && z_n > 0 &&
-              qkv_n + z_n == n && ba_n > 0 && ba_n % 2 == 0);
+              qkv_n + z_n == n && ba_n >= 0 && ba_n % 2 == 0);
   const int64_t m = input.size(0);
-  TORCH_CHECK(input.dim() == 2 && (k == 2560 || k == 5120) && m >= 1,
-              "fp8_qpn8_dispatch_ba_split_sm70_out: bad input shape");
+  TORCH_CHECK(
+      input.dim() == 2 && (k == 2048 || k == 2560 || k == 5120) && m >= 1,
+      "fp8_qpn8_dispatch_ba_split_sm70_out: bad input shape");
   TORCH_CHECK(qkv_out.is_cuda() && z_out.is_cuda() && b_out.is_cuda() &&
                   a_out.is_cuda() && qkvz_staging.is_cuda() &&
                   ba_staging.is_cuda() && input.is_cuda() && codes.is_cuda() &&
@@ -2224,7 +2226,8 @@ static void fp8_qpn8_dispatch_ba_split_sm70_impl(
   TORCH_CHECK(
       qkv_out.numel() == m * qkv_n && z_out.numel() == m * z_n &&
           b_out.numel() == m * ba_n / 2 && a_out.numel() == m * ba_n / 2 &&
-          qkvz_staging.numel() == m * n && ba_staging.numel() == m * ba_n,
+          (qkvz_staging.numel() == 0 || qkvz_staging.numel() == m * n) &&
+          (ba_staging.numel() == 0 || ba_staging.numel() == m * ba_n),
       "fp8_qpn8_dispatch_ba_split_sm70_out: output shape mismatch");
   TORCH_CHECK(
       qkv_out.get_device() == z_out.get_device() &&
@@ -2250,7 +2253,8 @@ static void fp8_qpn8_dispatch_ba_split_sm70_impl(
   TORCH_CHECK(ba_weight.dim() == 2 && ba_weight.size(0) == ba_n &&
                   ba_weight.size(1) == k,
               "fp8_qpn8_dispatch_ba_split_sm70_out: b/a weight mismatch");
-  const bool fused_batch = m > 8 && m <= 32 && k == 5120;
+  const bool fused_batch =
+      (m > 8 && m <= 32 && k == 5120) || (m > 8 && m <= 40 && k == 2048);
   TORCH_CHECK(m <= 8 || fused_batch || dense_weight_ptr != 0,
               "fp8_qpn8_dispatch_ba_split_sm70_out: large-M requires the "
               "dense QPN8 workspace");
@@ -2267,7 +2271,9 @@ static void fp8_qpn8_dispatch_ba_split_sm70_impl(
     return;
   }
 
-  if ((m == 8 || (masked_rows && m >= 2 && m < 8)) && k == 5120) {
+  if ((m == 8 || (masked_rows && m >= 2 && m < 8) ||
+       (k == 2048 && m >= 2 && m <= 8)) &&
+      (k == 2048 || k == 5120)) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
     // Preserve the M8 QPN8 accumulation order with masked inactive rows.
     // Appended CTAs cover only the live b/a rows, avoiding padding and copies.
@@ -2334,16 +2340,28 @@ static void fp8_qpn8_dispatch_ba_split_sm70_impl(
     auto* packed_ptr =
         vllm::sm70::k16_packed_input(input, packed_input, stream);
     auto kernel =
-        row_group_int8
-            ? (m == 32
-                   ? fp8_qpn8_m32_twophase_sm70_kernel<16, true, false, true,
-                                                       true, true, 4, 0, true>
-                   : fp8_qpn8_m32_twophase_sm70_kernel<16, true, false, false,
-                                                       true, true, 4, 0, true>)
-            : (m == 32 ? fp8_qpn8_m32_twophase_sm70_kernel<16, true, false,
-                                                           true, true>
-                       : fp8_qpn8_m32_twophase_sm70_kernel<16, true, false,
-                                                           false, true>);
+        m > 32
+            ? (row_group_int8
+                   ? (m == 40
+                          ? fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, true, true, true, 5, 0, true>
+                          : fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, false, true, true, 5, 0, true>)
+                   : (m == 40 ? fp8_qpn8_m32_twophase_sm70_kernel<
+                                    16, true, false, true, true, false, 5>
+                              : fp8_qpn8_m32_twophase_sm70_kernel<
+                                    16, true, false, false, true, false, 5>))
+            : (row_group_int8
+                   ? (m == 32
+                          ? fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, true, true, true, 4, 0, true>
+                          : fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, false, true, true, 4, 0, true>)
+                   : (m == 32
+                          ? fp8_qpn8_m32_twophase_sm70_kernel<16, true, false,
+                                                              true, true>
+                          : fp8_qpn8_m32_twophase_sm70_kernel<16, true, false,
+                                                              false, true>));
     const int ba_tiles = ((m + 7) / 8) * ((ba_n + 31) / 32);
     C10_CUDA_CHECK(cudaFuncSetAttribute(
         kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));

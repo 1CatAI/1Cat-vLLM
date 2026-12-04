@@ -951,6 +951,41 @@ def _qwen38_sm70_fp16_gdn_input(
     heads = ba_weight.shape[0] // 2
     z_width = heads * 128
     qkv_width = qkvz_weight.shape[0] - z_width
+    if (
+        packed_qkvz is not None
+        and packed_ba is not None
+        and packed_qkvz.dtype == torch.uint8
+        and packed_ba.dtype == torch.float16
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= 40
+        and x.shape[1] == 2048
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out")
+    ):
+        qkv, z, b, a = (
+            x.new_empty((x.shape[0], n)) for n in (qkv_width, z_width, heads, heads)
+        )
+        empty = x.new_empty((0,))
+        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+            qkv,
+            z,
+            b,
+            a,
+            empty,
+            empty,
+            0,
+            x,
+            packed_qkvz,
+            packed_ba,
+            ba_weight,
+        )
+        logger.info_once(
+            "SM70 Qwen4 H=2048 GDN K=128 signed-INT8 QPN8 + exact FP16 b/a "
+            "fused decode enabled."
+        )
+        return qkv, z, b, a
     if _can_use_packed_gdn_input(x, packed_qkvz, packed_ba):
         qkv, z, b, a = (
             x.new_empty((x.shape[0], n)) for n in (qkv_width, z_width, heads, heads)
@@ -1044,6 +1079,42 @@ def _qwen38_sm70_fp16_qsa_input(
     qkv_width = qkv_weight.shape[0]
     idx_width = idx_weight.shape[0]
     x2 = x.reshape(-1, x.shape[-1]) if x.ndim != 2 else x
+    if (
+        packed_qkv is not None
+        and packed_idx is not None
+        and packed_qkv.dtype == torch.uint8
+        and packed_idx.dtype == torch.float16
+        and 1 <= x2.shape[0] <= 40
+        and x2.shape[1] == 2048
+        and x2.is_cuda
+        and x2.dtype == torch.float16
+        and x2.is_contiguous()
+        and hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out")
+    ):
+        qkv = x2.new_empty((x2.shape[0], qkv_width))
+        idx_qk = x2.new_empty((x2.shape[0], idx_width))
+        empty_ba = x2.new_empty((x2.shape[0], 0))
+        empty_ba_w = x2.new_empty((0, 2048))
+        empty = x2.new_empty((0,))
+        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+            qkv,
+            idx_qk,
+            empty_ba,
+            empty_ba,
+            empty,
+            empty,
+            0,
+            x2,
+            packed_qkv,
+            packed_idx,
+            empty_ba_w,
+        )
+        logger.info_once(
+            "SM70 Qwen4 H=2048 QSA K=128 signed-INT8 QPN8 fused decode enabled."
+        )
+        return qkv.reshape(*batch_shape, qkv_width), idx_qk.reshape(
+            *batch_shape, idx_width
+        )
     if x2.is_contiguous() and _can_use_packed_qsa_input(x2, packed_qkv, packed_idx):
         qkv = x2.new_empty((x2.shape[0], qkv_width))
         idx_qk = x2.new_empty((x2.shape[0], idx_width))
@@ -1517,8 +1588,84 @@ def enable_qwen38_sm70_fp16_gemv(
         )
 
 
+def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+    """Prepare per-row K=128 signed-INT8 QPN8 decode buffers for H=2048 GDN/QSA.
+
+    Replaces the 16-bit packed decode buffers with 1-byte K=128 signed-INT8
+    QPN8 buffers (47 dB SQNR, cos > 0.99997 vs FP16), keeping original FP16
+    weights intact for prefill and exact FP16 for GDN b/a projections.
+    """
+    if (
+        not current_platform.is_device_capability(70)
+        or envs.VLLM_BATCH_INVARIANT
+        or getattr(vllm_config.kernel_config.sm70_fp8, "qpn8", None) is False
+        or not hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70")
+        or not hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out")
+    ):
+        return 0
+    from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
+        prepare_row_group_int8_qpn8_weight,
+    )
+
+    gdn_count = 0
+    qsa_count = 0
+    for child in module.modules():
+        if getattr(child, "sm70_qwen38_fp16_fused_input", False):
+            qkvz = getattr(child, "in_proj_qkvz", None)
+            ba = getattr(child, "in_proj_ba", None)
+            qkvz_w = getattr(qkvz, "weight", None)
+            ba_w = getattr(ba, "weight", None)
+            if (
+                qkvz is not None
+                and ba is not None
+                and isinstance(qkvz_w, torch.Tensor)
+                and isinstance(ba_w, torch.Tensor)
+                and qkvz_w.is_cuda
+                and qkvz_w.dtype == torch.float16
+                and tuple(qkvz_w.shape) == (3072, 2048)
+                and tuple(ba_w.shape) == (16, 2048)
+            ):
+                codes, scales = prepare_row_group_int8_qpn8_weight(qkvz_w)
+                qkvz.register_buffer("_sm70_qwen38_gdn_packed", codes, persistent=False)
+                ba.register_buffer("_sm70_qwen38_gdn_packed", scales, persistent=False)
+                gdn_count += 1
+        if getattr(child, "sm70_side_projection", None) is not None:
+            qkv = getattr(child, "qkv_proj", None)
+            idx_proj = getattr(getattr(child, "indexer", None), "index_qk_proj", None)
+            qkv_w = getattr(qkv, "weight", None)
+            idx_w = getattr(idx_proj, "weight", None)
+            if (
+                qkv is not None
+                and idx_proj is not None
+                and isinstance(qkv_w, torch.Tensor)
+                and isinstance(idx_w, torch.Tensor)
+                and qkv_w.is_cuda
+                and idx_w.is_cuda
+                and qkv_w.dtype == idx_w.dtype == torch.float16
+                and tuple(qkv_w.shape) == (2560, 2048)
+                and tuple(idx_w.shape) == (640, 2048)
+            ):
+                merged = torch.cat((qkv_w, idx_w), dim=0).contiguous()
+                codes, scales = prepare_row_group_int8_qpn8_weight(merged)
+                del merged
+                qkv.register_buffer("_sm70_qwen38_qsa_packed", codes, persistent=False)
+                idx_proj.register_buffer(
+                    "_sm70_qwen38_qsa_packed", scales, persistent=False
+                )
+                qsa_count += 1
+    if gdn_count or qsa_count:
+        logger.info_once(
+            "Prepared SM70 Qwen4 H=2048 K=128 signed-INT8 QPN8 decode buffers "
+            "(%d GDN + %d QSA; FP16 prefill & GDN b/a preserved).",
+            gdn_count,
+            qsa_count,
+        )
+    return gdn_count + qsa_count
+
+
 __all__ = [
     "Qwen38SM70FP16LinearMethod",
     "_qwen38_fp16_gdn_input_kernel",
     "enable_qwen38_sm70_fp16_gemv",
+    "prepare_qwen4_sm70_qpn8_inputs",
 ]

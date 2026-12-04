@@ -320,7 +320,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             perm = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             gids = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             goff = torch.empty(num_slots + 1, dtype=torch.int32, device=x.device)
-            if m <= 8:
+            if m <= 48:
                 torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
                     router_logits, shared_act, x, router_w, packed_shared
                 )

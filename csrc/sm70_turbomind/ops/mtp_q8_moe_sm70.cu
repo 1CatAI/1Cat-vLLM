@@ -127,6 +127,183 @@ __launch_bounds__(Warps * 32, MinBlocks) void mtp_q8_0_w13_swiglu_q8_1_kernel(
   }
 }
 
+__device__ int32_t g_mtp_q8_off[257];
+__device__ int32_t g_mtp_q8_perm[1024];
+
+__global__ __launch_bounds__(256) void mtp_q8_plan_experts_kernel(
+    Q8_1* __restrict__ inter_out, const int32_t* __restrict__ topk_ids,
+    int routes, int num_experts, int inter_groups) {
+  __shared__ int32_t cnt[256];
+  __shared__ int32_t pos[256];
+  __shared__ int32_t w_sum[8];
+  const int t = threadIdx.x;
+  const int warp = t >> 5;
+  const int lane = t & 31;
+
+  cnt[t] = 0;
+  __syncthreads();
+
+  for (int r = t; r < routes; r += 256) {
+    const int e = topk_ids[r];
+    if (e >= 0 && e < num_experts) {
+      atomicAdd(&cnt[e], 1);
+    } else {
+      uint32_t* dst = reinterpret_cast<uint32_t*>(
+          inter_out + static_cast<size_t>(r) * inter_groups);
+      for (int i = 0; i < inter_groups * 9; ++i) dst[i] = 0;
+    }
+  }
+  __syncthreads();
+
+  int val = cnt[t];
+  int incl = val;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, incl, off);
+    if (lane >= off) incl += n;
+  }
+  if (lane == 31) w_sum[warp] = incl;
+  __syncthreads();
+
+  if (warp == 0) {
+    int ws = lane < 8 ? w_sum[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, ws, off);
+      if (lane >= off) ws += n;
+    }
+    if (lane < 8) w_sum[lane] = ws - w_sum[lane];
+  }
+  __syncthreads();
+
+  const int excl = w_sum[warp] + (incl - val);
+  pos[t] = excl;
+  g_mtp_q8_off[t] = excl;
+  if (t == 255) g_mtp_q8_off[256] = excl + val;
+  __syncthreads();
+
+  for (int r = t; r < routes; r += 256) {
+    const int e = topk_ids[r];
+    if (e >= 0 && e < num_experts) {
+      const int slot = atomicAdd(&pos[e], 1);
+      g_mtp_q8_perm[slot] = r;
+    }
+  }
+}
+
+// Grouped-expert W13+SwiGLU+Q8_1 kernel for large MTP verification batches
+// (e.g. step-0 M=30..40, routes=240..320): 1 warp per output row (32 lanes
+// read 4 contiguous Q8_0 blocks = 136B in parallel) and loads each active
+// expert's Q8_0 weights ONCE across up to 4 routed tokens per tile.
+__global__
+__launch_bounds__(256, 4) void mtp_q8_0_w13_grouped_swiglu_q8_1_kernel(
+    Q8_1* __restrict__ inter_out, const Q8_1* __restrict__ x_q8,
+    const uint8_t* __restrict__ w13, int inter, int hidden_groups, int top_k) {
+  constexpr int kMaxTile = 4;
+  const int expert = blockIdx.y;
+  const int start = g_mtp_q8_off[expert];
+  const int end = g_mtp_q8_off[expert + 1];
+  const int count = end - start;
+  if (count <= 0) return;
+
+  __shared__ Q8_1 smem_x[kMaxTile][64];
+  __shared__ int32_t smem_route[kMaxTile];
+  __shared__ half smem_act[kMaxTile][32];
+
+  const int inter_groups = inter / kBlockSize;
+  const int warp = threadIdx.x >> 5;  // 0..7
+  const int lane = threadIdx.x & 31;
+  const int g_off = lane >> 3;  // 0..3 (4 Q8_0 blocks per step)
+  const int sub = lane & 7;     // 0..7
+
+  const size_t row_bytes = static_cast<size_t>(hidden_groups) * kQ80Bytes;
+  const uint8_t* expert_base =
+      w13 + static_cast<size_t>(expert) * (2 * inter) * row_bytes;
+
+  for (int base = 0; base < count; base += kMaxTile) {
+    const int bt = min(kMaxTile, count - base);
+    if (threadIdx.x < bt) {
+      smem_route[threadIdx.x] = g_mtp_q8_perm[start + base + threadIdx.x];
+    }
+    __syncthreads();
+
+    const int words_per_tok = hidden_groups * 9;
+    const int total_words = bt * words_per_tok;
+    for (int i = threadIdx.x; i < total_words; i += 256) {
+      const int b = i / words_per_tok;
+      const int wi = i - b * words_per_tok;
+      const int token = smem_route[b] / top_k;
+      const uint32_t* src_x = reinterpret_cast<const uint32_t*>(
+          x_q8 + static_cast<size_t>(token) * hidden_groups);
+      reinterpret_cast<uint32_t*>(smem_x[b])[wi] = __ldg(src_x + wi);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int r_iter = 0; r_iter < 4; ++r_iter) {
+      const int local_row = r_iter * 8 + warp;
+      const int row = blockIdx.x * 32 + local_row;
+      const uint8_t* g_row = expert_base + static_cast<size_t>(row) * row_bytes;
+      const uint8_t* u_row =
+          expert_base + static_cast<size_t>(inter + row) * row_bytes;
+      float acc_g[kMaxTile] = {};
+      float acc_u[kMaxTile] = {};
+#pragma unroll 4
+      for (int group = g_off; group < hidden_groups; group += 4) {
+        const uint8_t* bg = g_row + group * kQ80Bytes;
+        const uint8_t* bu = u_row + group * kQ80Bytes;
+        const float dg = __half2float(__ldg(reinterpret_cast<const half*>(bg)));
+        const float du = __half2float(__ldg(reinterpret_cast<const half*>(bu)));
+        const uint16_t glo =
+            __ldg(reinterpret_cast<const uint16_t*>(bg + 2 + sub * 4));
+        const uint16_t ghi =
+            __ldg(reinterpret_cast<const uint16_t*>(bg + 4 + sub * 4));
+        const int wg = static_cast<int>(uint32_t(glo) | (uint32_t(ghi) << 16));
+        const uint16_t ulo =
+            __ldg(reinterpret_cast<const uint16_t*>(bu + 2 + sub * 4));
+        const uint16_t uhi =
+            __ldg(reinterpret_cast<const uint16_t*>(bu + 4 + sub * 4));
+        const int wu = static_cast<int>(uint32_t(ulo) | (uint32_t(uhi) << 16));
+#pragma unroll
+        for (int b = 0; b < kMaxTile; ++b) {
+          if (b < bt) {
+            const Q8_1& xq = smem_x[b][group];
+            const float dx = __low2float(xq.ds);
+            const int xw = reinterpret_cast<const int*>(xq.qs)[sub];
+            acc_g[b] += (dg * dx) * static_cast<float>(__dp4a(wg, xw, 0));
+            acc_u[b] += (du * dx) * static_cast<float>(__dp4a(wu, xw, 0));
+          }
+        }
+      }
+#pragma unroll
+      for (int b = 0; b < kMaxTile; ++b) {
+        if (b < bt) {
+#pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) {
+            acc_g[b] += __shfl_down_sync(0xffffffffu, acc_g[b], offset);
+            acc_u[b] += __shfl_down_sync(0xffffffffu, acc_u[b], offset);
+          }
+          if (lane == 0) {
+            const float silu_f = acc_g[b] / (1.0f + expf(-acc_g[b]));
+            const float act_f =
+                fminf(fmaxf(silu_f * acc_u[b], -65504.0f), 65504.0f);
+            smem_act[b][local_row] = __float2half_rn(act_f);
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    if (warp < bt) {
+      vllm::sm70_gguf::quantize_q8_1_warp(
+          inter_out + static_cast<size_t>(smem_route[warp]) * inter_groups +
+              blockIdx.x,
+          __half2float(smem_act[warp][lane]));
+    }
+    if (base + kMaxTile < count) __syncthreads();
+  }
+}
+
 // Coalesced 1-warp-per-row W2 reduce kernel specialized for inter_groups == 4
 // (inter == 128, e.g. Qwen4-35B TP4 MTP) and top_k == 8:
 //   - 8 warps = 1 warp per routed slot; each warp streams 32 contiguous output
@@ -368,7 +545,14 @@ void sm70_mtp_q8_0_moe_out(torch::Tensor out, torch::Tensor workspace,
                              stream>>>(
       x_q8, reinterpret_cast<const half*>(x.data_ptr()), hidden_groups);
 
-  if (routes <= 40) {
+  if (routes > 160 && num_experts <= 256 && hidden_groups <= 64) {
+    mtp_q8_plan_experts_kernel<<<1, 256, 0, stream>>>(
+        inter_q8, topk_ids.data_ptr<int32_t>(), static_cast<int>(routes),
+        num_experts, inter_groups);
+    mtp_q8_0_w13_grouped_swiglu_q8_1_kernel<<<dim3(inter_groups, num_experts),
+                                              256, 0, stream>>>(
+        inter_q8, x_q8, w13.data_ptr<uint8_t>(), inter, hidden_groups, top_k);
+  } else if (routes <= 40) {
     mtp_q8_0_w13_swiglu_q8_1_kernel<16, 0>
         <<<dim3(inter_groups, routes), 512, w13_smem, stream>>>(
             inter_q8, x_q8, w13.data_ptr<uint8_t>(),

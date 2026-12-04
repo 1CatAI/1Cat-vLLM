@@ -1472,9 +1472,11 @@ class Qwen4ExpForCausalLM(
         shared_banks = sum(share_prepared_banks(module) for module in self.modules())
         logger.info("Shared resident GGUF planes in %d fused projections", shared_banks)
         from .ple_layer import prepare_sm70_ple_storage
+        from .sm70_fp16_gemv import prepare_qwen4_sm70_qpn8_inputs
         from .sm70_fp16_hc import prepare_sharded_hc_storage
 
         prepare_sharded_hc_storage(self, self.vllm_config)
+        prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
         prepare_sm70_ple_storage(self, self.vllm_config)
         if self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             from vllm.model_executor.models.qwen3_5_mtp_bounded_head import (

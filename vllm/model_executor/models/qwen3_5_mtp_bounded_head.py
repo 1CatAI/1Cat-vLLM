@@ -509,9 +509,9 @@ def _proposal(
         prefetch = (
             not is_row_group_int8
             and vocab < 65536
-            and chunk_rows <= (8 if x.size(1) == 2560 else 16)
+            and chunk_rows <= (8 if x.size(1) in (2048, 2560) else 16)
         )
-        split_k = 8 if (x.size(1) == 2560 and chunk_rows <= 16) else 16
+        split_k = 8 if (x.size(1) in (2048, 2560) and chunk_rows <= 16) else 16
         nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
         call_native(
             sm70_ops.fp8_qpn8_gemm_sm70_out,
@@ -873,15 +873,16 @@ class MTPBoundedTargetHead(nn.Module):
         if (
             bias is not None
             or hidden_states.ndim < 2
-            or width not in (2560, 5120)
+            or width not in (2048, 2560, 5120)
             or hidden_states.shape[-1] != width
             or hidden_states.dtype != torch.float16
             or hidden_states.device != self.weight.device
         ):
             return None
-        if width == 2560:
+        if width in (2048, 2560):
             revision = getattr(torch.ops._C, "sm70_fp16_head_vocab_revision", None)
-            if revision is None or int(revision()) < 2:
+            min_rev = 3 if width == 2048 else 2
+            if revision is None or int(revision()) < min_rev:
                 return None
         x_2d = hidden_states.reshape(-1, width)
         rows = int(x_2d.shape[0])
@@ -927,7 +928,7 @@ class MTPBoundedTargetHead(nn.Module):
         if (
             bias is not None
             or hidden_states.ndim != 2
-            or hidden_states.shape[1] not in (2560, 5120)
+            or hidden_states.shape[1] not in (2048, 2560, 5120)
             or hidden_states.shape[1] != self.weight.shape[1]
             or not 1 <= hidden_states.shape[0] <= _MAX_BOUNDED_ROWS
             or hidden_states.dtype != torch.float16
@@ -948,7 +949,7 @@ def prepare_mtp_bounded_target_head(
         or not weight.is_cuda
         or weight.dtype != torch.float16
         or weight.ndim != 2
-        or weight.shape[1] not in (2560, 5120)
+        or weight.shape[1] not in (2048, 2560, 5120)
         or not weight.is_contiguous()
         or shard is None
         or not isinstance(
@@ -963,13 +964,16 @@ def prepare_mtp_bounded_target_head(
             speculative.method == "mtp"
             and speculative.draft_sample_method == "probabilistic"
         )
-        or _mtp_head_shard_rows(head, embedding_dims=(2560, 5120)) != weight.shape[0]
+        or _mtp_head_shard_rows(head, embedding_dims=(2048, 2560, 5120))
+        != weight.shape[0]
     ):
         return None
     # Old extensions only accept the original shard width. Keep their dense
     # fallback instead of admitting a wider shard to an incompatible binary.
     revision = getattr(torch.ops._C, "sm70_fp16_head_vocab_revision", None)
     rev = 0 if revision is None else int(revision())
+    if weight.shape[1] == 2048 and rev < 3:
+        return None
     if weight.shape[1] == 2560 and rev < 2:
         return None
     if weight.shape[0] != 62080 and rev < 1:
