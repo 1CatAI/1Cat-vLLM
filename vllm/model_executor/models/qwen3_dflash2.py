@@ -15,7 +15,9 @@ from vllm.config.sm70_dflash2 import (
     capture_sm70_dflash2_config,
     sm70_dflash2_enabled,
 )
-from vllm.config.speculative import get_dflash_model_draft_tokens
+from vllm.config.speculative import (
+    get_dflash_num_query_tokens,
+)
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -237,7 +239,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             self.use_sm70_bf16_emulation
             and config.hidden_size == 5120
             and vllm_config.speculative_config is not None
-            and get_dflash_model_draft_tokens(vllm_config.speculative_config) == 7
+            and get_dflash_num_query_tokens(vllm_config.speculative_config) == 8
             and vllm_config.model_config.dtype == torch.float16
             and get_tensor_model_parallel_world_size() in (2, 4)
             and current_platform.is_device_capability(
@@ -262,13 +264,15 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         draft_config = config.dflash_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
+        conv_block_size = get_dflash_num_query_tokens(speculative_config)
         conv_args = dict(
             hidden_size=config.hidden_size,
             taps=int(draft_config["conv_kernel_size"]),
             group_size=int(draft_config["conv_group_size"]),
-            # Keep the convolution boundary at the checkpoint-trained block
-            # even when lookup augments the target verification block.
-            block_size=1 + get_dflash_model_draft_tokens(speculative_config),
+            # Keep the convolution boundary at the checkpoint-trained query block
+            # (`1 + K` for fill-in, `K` for anchor-first) even when lookup
+            # augments the target verification block.
+            block_size=conv_block_size,
             params_dtype=vllm_config.model_config.dtype,
         )
         self.attention_conv = DFlashGroupedConv(
@@ -295,9 +299,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             ):
                 if isinstance(projection.quant_method, UnquantizedLinearMethod):
                     projection._sm70_dflash2_fp16_m8 = True
-                    projection._sm70_dflash2_fp8_m8 = (
-                        get_dflash_model_draft_tokens(speculative_config) == 7
-                    )
+                    projection._sm70_dflash2_fp8_m8 = conv_block_size == 8
 
     def forward(
         self,

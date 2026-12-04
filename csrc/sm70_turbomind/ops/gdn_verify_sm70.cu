@@ -19,7 +19,7 @@
 #include <unordered_map>
 
 namespace {
-constexpr int KD = 128, TMAX = 8;
+constexpr int KD = 128, TMAX = 16, REPLAY_TMAX = 8;
 
 __device__ __forceinline__ float tof(float v) { return v; }
 __device__ __forceinline__ float tof(half v) { return __half2float(v); }
@@ -140,7 +140,7 @@ __device__ __forceinline__ void gdn_verify_run_fused_norm(const P& p, int bos,
 }
 
 __device__ __forceinline__ long long seq_floats(int H, int HV) {
-  return (long long)TMAX * (H * KD + HV * KD + HV * 2);
+  return (long long)REPLAY_TMAX * (H * KD + HV * KD + HV * 2);
 }
 
 // Replay mode: the last CTA to finish advances the round counter (selects the
@@ -161,11 +161,11 @@ template <int TT, int CTA_ROWS, bool REPLAY>
 struct GdnVerifySmem {
   alignas(16) float q[TT][KD];
   alignas(16) float k[TT][KD];
-  alignas(16) float rk[REPLAY ? TMAX : 1][KD];
+  alignas(16) float rk[REPLAY ? REPLAY_TMAX : 1][KD];
   alignas(16) float v[TT][CTA_ROWS];
-  alignas(16) float rv[REPLAY ? TMAX : 1][CTA_ROWS];
+  alignas(16) float rv[REPLAY ? REPLAY_TMAX : 1][CTA_ROWS];
   float2 gb[TT];
-  float2 rgb[REPLAY ? TMAX : 1];
+  float2 rgb[REPLAY ? REPLAY_TMAX : 1];
 };
 
 template <typename TA, typename TD, int WARPS, int ROWS, bool REPLAY, int TT,
@@ -178,7 +178,7 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
             h = hv / (p.HV / p.H);
   const int bos = p.cu[n], T = p.cu[n + 1] - bos;
   // Replay mode commits the previous round even without current tokens.
-  const int R0 = REPLAY ? min(p.rn[n], TMAX) : 0;
+  const int R0 = REPLAY ? min(p.rn[n], REPLAY_TMAX) : 0;
   if (T <= 0 && R0 <= 0) {
     if (REPLAY && !p.rmap) round_done(p);
     return;
@@ -244,13 +244,13 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
           reinterpret_cast<const float4*>(prv + (t * p.H + h) * KD) + lane);
       *reinterpret_cast<float4*>(&smem.rk[t][lane * 4]) = rk4;
       if (lane < CTA_ROWS) {
-        smem.rv[t][lane] = __ldg(prv + TMAX * p.H * KD + (t * p.HV + hv) * KD +
-                                 cta_row0 + lane);
+        smem.rv[t][lane] = __ldg(prv + REPLAY_TMAX * p.H * KD +
+                                 (t * p.HV + hv) * KD + cta_row0 + lane);
       }
       if (lane == 0) {
-        smem.rgb[t] = __ldg(
-            reinterpret_cast<const float2*>(prv + TMAX * (p.H + p.HV) * KD) +
-            t * p.HV + hv);
+        smem.rgb[t] = __ldg(reinterpret_cast<const float2*>(
+                                prv + REPLAY_TMAX * (p.H + p.HV) * KD) +
+                            t * p.HV + hv);
       }
     }
   }
@@ -267,7 +267,8 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
         const float vf = __half2float(__ldg(row + cta_vo + lane));
         smem.v[t][lane] = vf;
         if constexpr (REPLAY) {
-          __stcg(cur + TMAX * p.H * KD + (t * p.HV + hv) * KD + cta_row0 + lane,
+          __stcg(cur + REPLAY_TMAX * p.H * KD + (t * p.HV + hv) * KD +
+                     cta_row0 + lane,
                  vf);
         }
       }
@@ -312,9 +313,10 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
                  make_float4(k[0], k[1], k[2], k[3]));
         }
         if (blockIdx.x == 0 && lane == 0) {
-          __stcg(reinterpret_cast<float2*>(cur + TMAX * (p.H + p.HV) * KD) +
-                     t * p.HV + hv,
-                 make_float2(decay, beta));
+          __stcg(
+              reinterpret_cast<float2*>(cur + REPLAY_TMAX * (p.H + p.HV) * KD) +
+                  t * p.HV + hv,
+              make_float2(decay, beta));
         }
       }
     }
@@ -465,7 +467,9 @@ static void sm70_gdn_verify_impl(
     std::optional<torch::Tensor> norm_w = std::nullopt,
     double norm_eps = 1e-6) {
   const c10::cuda::CUDAGuard guard(qkv.device());
-  TORCH_CHECK(tmax >= 1 && tmax <= TMAX);
+  const bool replay = rbuf.has_value();
+  const int max_t = replay ? REPLAY_TMAX : TMAX;
+  TORCH_CHECK(tmax >= 1 && tmax <= max_t);
   TORCH_CHECK(state.dtype() == torch::kFloat32 && state.size(-1) == KD &&
               state.size(-2) == KD);
   TORCH_CHECK(qkv.stride(1) == 1 && qkv.dtype() == torch::kHalf &&
@@ -473,7 +477,7 @@ static void sm70_gdn_verify_impl(
                   reinterpret_cast<uintptr_t>(qkv.data_ptr()) % 8 == 0,
               "qkv must be fp16 with 8-byte aligned rows");
   const int N = cu.size(0) - 1;
-  TORCH_CHECK(qkv.size(0) <= N * TMAX);
+  TORCH_CHECK(qkv.size(0) <= N * max_t);
   P p{};
   p.qkv = reinterpret_cast<const half*>(qkv.data_ptr());
   p.a = reinterpret_cast<const half*>(a.data_ptr());
@@ -513,13 +517,12 @@ static void sm70_gdn_verify_impl(
     TORCH_CHECK(N * HV <= kMaxFusedNormHeads,
                 "Fused GDN verify norm exceeds static head counter capacity");
   }
-  const bool replay = rbuf.has_value();
   if (replay) {
     TORCH_CHECK(rn && (ctr || rmap) && rbuf->dtype() == torch::kFloat32);
     p.rbuf = rbuf->data_ptr<float>();
     p.rn = rn->data_ptr<int>();
     p.ctr = ctr ? reinterpret_cast<unsigned*>(ctr->data_ptr<int>()) : nullptr;
-    const long long seq = (long long)TMAX * (H * KD + HV * KD + HV * 2);
+    const long long seq = (long long)REPLAY_TMAX * (H * KD + HV * KD + HV * 2);
     p.nmax = static_cast<int>(rbuf->numel() / (2 * seq));
     TORCH_CHECK(rmap || p.nmax >= N, "replay buffer too small");
     if (rmap) {
@@ -561,10 +564,19 @@ static void sm70_gdn_verify_impl(
       TORCH_CHECK(false, "A_log/dt_bias dtypes");
   };
   auto go2 = [&](auto wr, auto rp) {
-    if (tmax <= 5)
-      go3(wr, rp, std::integral_constant<int, 5>{});
-    else
-      go3(wr, rp, std::integral_constant<int, 8>{});
+    if constexpr (decltype(rp)::value) {
+      if (tmax <= 5)
+        go3(wr, rp, std::integral_constant<int, 5>{});
+      else
+        go3(wr, rp, std::integral_constant<int, 8>{});
+    } else {
+      if (tmax <= 5)
+        go3(wr, rp, std::integral_constant<int, 5>{});
+      else if (tmax <= 8)
+        go3(wr, rp, std::integral_constant<int, 8>{});
+      else
+        go3(wr, rp, std::integral_constant<int, 16>{});
+    }
   };
   auto go = [&](auto wr) {
     if (replay)
@@ -733,7 +745,7 @@ __launch_bounds__(BlockThreads, BlockThreads == 32 ? 32 : 16) void sm70_gdn_caus
   const int bos = cu[seq];
   const int eos = cu[seq + 1];
   const int seqlen = eos - bos;
-  if (bos < 0 || eos > rows || seqlen <= 0 || seqlen > 8 ||
+  if (bos < 0 || eos > rows || seqlen <= 0 || seqlen > TMAX ||
       (2 + seqlen) > state_len)
     return;
   const int acc_off = accepted[seq] - 1;
@@ -791,7 +803,7 @@ void sm70_gdn_causal_conv1d_spec_out(torch::Tensor qkv, torch::Tensor weight,
   const int batch = static_cast<int>(state_indices.numel());
   TORCH_CHECK(batch > 0 && rows % batch == 0);
   const int max_tokens = rows / batch;
-  TORCH_CHECK(1 <= max_tokens && max_tokens <= 8 && qkv.stride(1) == 1);
+  TORCH_CHECK(1 <= max_tokens && max_tokens <= TMAX && qkv.stride(1) == 1);
   TORCH_CHECK(qkv.dtype() == torch::kHalf && weight.dtype() == torch::kHalf &&
               conv_state.dtype() == torch::kHalf &&
               core_out.dtype() == torch::kHalf);

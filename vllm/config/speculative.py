@@ -125,6 +125,39 @@ def get_dflash_model_draft_tokens(speculative_config: Any) -> int:
     return verify_tokens
 
 
+def get_dflash_sample_from_anchor(speculative_config: Any) -> bool:
+    """Return whether a DFlash/DFlash2 checkpoint uses the anchor-first layout.
+
+    False (the default) is the fill-in layout (`1 + K` queries per request).
+    True is the anchor-first layout (`K` queries per request, where the anchor
+    query predicts the first draft token). Reads `dflash_config` first and falls
+    back to the top-level HF config, rejecting conflicting explicit values.
+    """
+    draft_model_config = getattr(speculative_config, "draft_model_config", None)
+    if draft_model_config is None:
+        return False
+    hf_config = getattr(draft_model_config, "hf_config", None)
+    if hf_config is None:
+        return False
+    dflash_config = getattr(hf_config, "dflash_config", None) or {}
+    nested = dflash_config.get("sample_from_anchor")
+    top_level = getattr(hf_config, "sample_from_anchor", None)
+    if nested is not None and top_level is not None and bool(nested) != bool(top_level):
+        raise ValueError(
+            f"Conflicting sample_from_anchor: dflash_config has {nested!r} "
+            f"but the top-level config has {top_level!r}."
+        )
+    return bool(nested if nested is not None else top_level)
+
+
+def get_dflash_num_query_tokens(speculative_config: Any) -> int:
+    """Return the query token count per request for a DFlash/DFlash2 checkpoint."""
+    draft_tokens = get_dflash_model_draft_tokens(speculative_config)
+    return draft_tokens + (
+        0 if get_dflash_sample_from_anchor(speculative_config) else 1
+    )
+
+
 def uses_adaptive_dflash_lookup(speculative_config: Any) -> bool:
     """Whether DFlash2 can switch between model and augmented widths."""
     verify_tokens = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
@@ -1372,10 +1405,13 @@ class SpeculativeConfig:
         )
 
     def _validate_suffix_decoding(self):
-        if not has_arctic_inference():
+        import vllm.envs as envs
+
+        if envs.VLLM_USE_V2_MODEL_RUNNER is False and not has_arctic_inference():
             raise ImportError(
-                "Arctic Inference is required for suffix decoding. "
-                "Install via `pip install arctic-inference==0.2.0`."
+                "Arctic Inference is required for suffix decoding with the legacy "
+                "V1 model runner. Either enable Model Runner V2 (built-in GPU "
+                "suffix decoding) or install via `pip install arctic-inference==0.2.0`."
             )
         if self.num_speculative_tokens is None:
             # Suffix decoding decides the actual number of speculative tokens

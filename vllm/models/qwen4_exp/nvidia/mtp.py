@@ -585,20 +585,45 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if combined is not None:
             hidden_states = combined
         else:
-            # Embedding branch: pre-norm -> fc_embedding -> [T, H].
-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
-            inputs_embeds = self.fc_embedding(inputs_embeds)
-
-            # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
-            # the main model truly emits the pre-final-mixer multi stream
-            # on the first step; subsequent steps reuse the prior draft
-            # step's multi stream).
             num_tokens = hidden_states.shape[0]
-            hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-            hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
-                num_tokens, hc_count, hidden_size
-            )
-            hidden_states = self.fc_hidden(hidden_states)
+            if (
+                inputs_embeds.is_cuda
+                and hidden_states.is_cuda
+                and inputs_embeds.dim() == 2
+                and hidden_states.dim() == 2
+                and isinstance(self.pre_fc_norm_embedding, GemmaRMSNorm)
+                and isinstance(self.pre_fc_norm_hidden, GemmaRMSNorm)
+            ):
+                from vllm.kernels.triton.fused_pre_fc_norms import (
+                    fused_pre_fc_norms_split,
+                )
+
+                inputs_embeds, hidden_flat = fused_pre_fc_norms_split(
+                    inputs_embeds,
+                    hidden_states,
+                    self.pre_fc_norm_embedding.weight,
+                    self.pre_fc_norm_hidden.weight,
+                    self.pre_fc_norm_embedding.variance_epsilon,
+                    self.pre_fc_norm_hidden.variance_epsilon,
+                )
+                inputs_embeds = self.fc_embedding(inputs_embeds)
+                hidden_states = self.fc_hidden(
+                    hidden_flat.view(num_tokens, hc_count, hidden_size)
+                )
+            else:
+                # Embedding branch: pre-norm -> fc_embedding -> [T, H].
+                inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+                inputs_embeds = self.fc_embedding(inputs_embeds)
+
+                # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
+                # the main model truly emits the pre-final-mixer multi stream
+                # on the first step; subsequent steps reuse the prior draft
+                # step's multi stream).
+                hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
+                hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
+                    num_tokens, hc_count, hidden_size
+                )
+                hidden_states = self.fc_hidden(hidden_states)
             # Add the embedding residual to every branch, then fold back
             # to [T, hc_count*H] (HC outer, HS inner) for the HC decoder.
             hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states
@@ -642,7 +667,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     def _combine_fc_eager(
         self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        from .ops.hc import grouped_gemma_rmsnorm
         from .sm70_mtp_fc import maybe_combine_fc
 
         combined = maybe_combine_fc(
@@ -652,24 +676,29 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             return combined
         num_tokens = hidden_states.shape[0]
         if (
-            num_tokens >= 64
-            and inputs_embeds.is_cuda
-            and inputs_embeds.dtype == hidden_states.dtype == torch.float16
+            inputs_embeds.is_cuda
+            and hidden_states.is_cuda
+            and inputs_embeds.dim() == 2
+            and hidden_states.dim() == 2
+            and isinstance(self.pre_fc_norm_embedding, GemmaRMSNorm)
+            and isinstance(self.pre_fc_norm_hidden, GemmaRMSNorm)
         ):
-            inputs_embeds = grouped_gemma_rmsnorm(
-                inputs_embeds.contiguous(),
+            from vllm.kernels.triton.fused_pre_fc_norms import (
+                fused_pre_fc_norms_split,
+            )
+
+            inputs_embeds, hidden_flat = fused_pre_fc_norms_split(
+                inputs_embeds,
+                hidden_states,
                 self.pre_fc_norm_embedding.weight,
+                self.pre_fc_norm_hidden.weight,
                 self.pre_fc_norm_embedding.variance_epsilon,
-                1,
+                self.pre_fc_norm_hidden.variance_epsilon,
             )
             inputs_embeds = self.fc_embedding(inputs_embeds)
-            hidden_states = grouped_gemma_rmsnorm(
-                hidden_states.contiguous(),
-                self.pre_fc_norm_hidden.weight,
-                self.pre_fc_norm_hidden.variance_epsilon,
-                1,
-            ).view(num_tokens, self.hc_count, self.hidden_size)
-            hidden_states = self.fc_hidden(hidden_states)
+            hidden_states = self.fc_hidden(
+                hidden_flat.view(num_tokens, self.hc_count, self.hidden_size)
+            )
             hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states
             return hidden_states.flatten(-2)
         inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)

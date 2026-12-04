@@ -66,9 +66,21 @@ class EAGLEConfig(PretrainedConfig):
             assert self.model is not None, (
                 "model should not be None when method is dflash"
             )
+            from vllm.model_executor.models.dspine_config import (
+                DSPINE_ARCHITECTURE,
+                is_dspine_config,
+                normalize_dspine_config,
+            )
+
+            if is_dspine_config(self.model):
+                # Translate checkpoint settings before the speculation engine
+                # is chosen from this config.
+                normalize_dspine_config(self.model)
             kwargs["architectures"] = [
                 arch
-                if arch.startswith("DFlash") or arch.endswith("DFlash")
+                if arch.startswith("DFlash")
+                or arch.endswith("DFlash")
+                or arch == DSPINE_ARCHITECTURE
                 else f"DFlash{arch}"
                 for arch in self.model.architectures
             ]

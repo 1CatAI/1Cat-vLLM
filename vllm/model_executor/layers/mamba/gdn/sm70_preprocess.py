@@ -142,7 +142,7 @@ def conv_gate_zero(
         channel_tile = 128 if batch * channels >= 16384 else 64
     if num_warps is None:
         num_warps = 4
-    assert 1 <= tokens <= 8 and channels > 0 and qkv.stride(1) == 1
+    assert 1 <= tokens <= 16 and channels > 0 and qkv.stride(1) == 1
     assert qkv.dtype == state.dtype == weight.dtype == torch.float16
     assert weight.shape == (channels, 4)
     assert core_out.shape == (rows, heads, 128) and core_out.is_contiguous()

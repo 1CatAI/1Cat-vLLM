@@ -346,6 +346,16 @@ class EngineCore:
         # Initialize kv cache and warmup the execution
         self.model_executor.initialize_from_config(kv_cache_configs)
 
+        # Post-warmup CUDA VMM KV cache expansion (vllm#56492): reclaim unused
+        # post-capture VRAM into extra KV blocks before Scheduler / BlockPool
+        # are constructed, keeping every tensor base VA unchanged (zero
+        # CUDA graph recapture).
+        kv_cache_configs, scheduler_kv_cache_config = (
+            self._maybe_expand_extensible_kv_caches(
+                vllm_config, kv_cache_configs, scheduler_kv_cache_config
+            )
+        )
+
         elapsed = time.time() - start
         compile_time = vllm_config.compilation_config.compilation_time
         encoder_compile_time = vllm_config.compilation_config.encoder_compilation_time
@@ -372,6 +382,64 @@ class EngineCore:
                 elapsed,
             )
         return scheduler_kv_cache_config
+
+    def _maybe_expand_extensible_kv_caches(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_configs: list[KVCacheConfig],
+        scheduler_kv_cache_config: KVCacheConfig,
+    ) -> tuple[list[KVCacheConfig], KVCacheConfig]:
+        if envs.VLLM_EXTENSIBLE_KV_CACHE is False:
+            return kv_cache_configs, scheduler_kv_cache_config
+        try:
+            extra_per_worker: list[int] = self.collective_rpc(
+                "measure_extensible_kv_cache_extra_blocks"
+            )
+        except Exception as exc:
+            logger.debug("Skipping extensible KV cache probe: %s", exc)
+            return kv_cache_configs, scheduler_kv_cache_config
+        if not extra_per_worker:
+            return kv_cache_configs, scheduler_kv_cache_config
+        extra_blocks = int(min(extra_per_worker))
+        if extra_blocks <= 0:
+            return kv_cache_configs, scheduler_kv_cache_config
+
+        applied: list[bool] = self.collective_rpc(
+            "expand_extensible_kv_cache", args=(extra_blocks,)
+        )
+        if not applied or not all(applied):
+            logger.warning(
+                "Extensible KV cache expansion failed on one or more workers; "
+                "rolling back to initial %d blocks.",
+                scheduler_kv_cache_config.num_blocks,
+            )
+            self.collective_rpc("rollback_extensible_kv_cache")
+            return kv_cache_configs, scheduler_kv_cache_config
+
+        old_blocks = scheduler_kv_cache_config.num_blocks
+        reclaimed_bytes_per_worker = 0
+        for cfg in kv_cache_configs:
+            if cfg.num_blocks > 0:
+                delta_bytes = 0
+                for tensor_cfg in cfg.kv_cache_tensors:
+                    bpb = tensor_cfg.size // cfg.num_blocks
+                    tensor_cfg.size += extra_blocks * bpb
+                    delta_bytes += extra_blocks * bpb
+                cfg.num_blocks += extra_blocks
+                reclaimed_bytes_per_worker = max(
+                    reclaimed_bytes_per_worker, delta_bytes
+                )
+        scheduler_kv_cache_config.num_blocks += extra_blocks
+        vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
+        logger.info(
+            "VMM extensible KV cache expanded post-warmup: %d -> %d blocks "
+            "(+%d blocks, +%.2f GiB/GPU, zero CUDA graph recapture).",
+            old_blocks,
+            scheduler_kv_cache_config.num_blocks,
+            extra_blocks,
+            reclaimed_bytes_per_worker / (1 << 30),
+        )
+        return kv_cache_configs, scheduler_kv_cache_config
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_executor.supported_tasks

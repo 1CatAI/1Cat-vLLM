@@ -3041,7 +3041,8 @@ def _try_sm70_qsa_gpu_kv_int8(
     if m_rows <= 32 and splits <= 64:
         stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
         ws_key = (q.device, splits, stream_id)
-        ws = _SM70_QSA_GPU_INT8_WORKSPACES.get(ws_key)
+        cache = workspace_cache("qsa_gpu_int8", _SM70_QSA_GPU_INT8_WORKSPACES)
+        ws = cache.get(ws_key)
         if ws is None:
             ws = (
                 torch.empty(
@@ -3049,8 +3050,8 @@ def _try_sm70_qsa_gpu_kv_int8(
                 ),
                 torch.empty(32 * 6 * splits * 2, dtype=torch.float32, device=q.device),
             )
-            if not torch.cuda.is_current_stream_capturing():
-                _SM70_QSA_GPU_INT8_WORKSPACES[ws_key] = ws
+            cache[ws_key] = ws
+        retain_for_capture(cache, ws, q)
         partial_buf, state_buf = ws
     op(
         q,

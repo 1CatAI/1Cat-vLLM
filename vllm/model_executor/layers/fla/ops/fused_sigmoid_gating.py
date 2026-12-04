@@ -751,7 +751,7 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
         BV = 2
     if (
         N == 1
-        and 1 <= T <= 8
+        and 1 <= T <= 16
         and (H, HV, K, V) == (4, 12, 128, 128)
         and (BV, num_warps) == (8, 1)
         and match_recurrent_schedule
@@ -774,7 +774,7 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
     if (
         2 <= N <= 32
         and T % N == 0
-        and 1 <= T // N <= 8
+        and 1 <= T // N <= 16
         and (H, HV, K, V) == (4, 12, 128, 128)
         and (BV, num_warps) == ((16, 1) if N < 4 else (32, 1))
         and match_recurrent_schedule

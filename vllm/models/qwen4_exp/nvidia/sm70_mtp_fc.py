@@ -83,24 +83,17 @@ def maybe_combine_fc(model, embedding, hidden, *, allow_eager: bool = False):
     if not _can_combine_fc(model, embedding, hidden, allow_eager=allow_eager):
         return None
     rows = embedding.shape[0]
-    if allow_eager and not is_sm70_decode_graph_compiling() and rows >= 64:
-        from .ops.hc import grouped_gemma_rmsnorm
+    from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
 
-        e = grouped_gemma_rmsnorm(
-            embedding.contiguous(),
-            model.pre_fc_norm_embedding.weight,
-            model.pre_fc_norm_embedding.variance_epsilon,
-            1,
-        )
-        h = grouped_gemma_rmsnorm(
-            hidden.contiguous(),
-            model.pre_fc_norm_hidden.weight,
-            model.pre_fc_norm_hidden.variance_epsilon,
-            1,
-        ).view(rows, 4, 2560)
-    else:
-        e = model.pre_fc_norm_embedding(embedding)
-        h = model.pre_fc_norm_hidden(hidden).view(rows, 4, 2560)
+    e, h_flat = fused_pre_fc_norms_split(
+        embedding,
+        hidden,
+        model.pre_fc_norm_embedding.weight,
+        model.pre_fc_norm_hidden.weight,
+        model.pre_fc_norm_embedding.variance_epsilon,
+        model.pre_fc_norm_hidden.variance_epsilon,
+    )
+    h = h_flat.view(rows, 4, 2560)
     el = model.fc_embedding.quant_method.apply(model.fc_embedding, e)
     hl = model.fc_hidden.quant_method.apply(model.fc_hidden, h)
     # Addition commutes with the feature gather, with exactly the same FP16

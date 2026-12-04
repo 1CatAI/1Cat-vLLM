@@ -195,6 +195,18 @@ class WorkerBase:
         """Clean up resources held by the worker."""
         return
 
+    def measure_extensible_kv_cache_extra_blocks(self) -> int:
+        """Return extra KV blocks reclaimable via CUDA VMM post-warmup."""
+        return 0
+
+    def expand_extensible_kv_cache(self, extra_blocks: int) -> bool:
+        """Expand VMM-backed KV caches in place by ``extra_blocks``."""
+        return False
+
+    def rollback_extensible_kv_cache(self) -> None:
+        """Roll back the last VMM KV cache expansion."""
+        return
+
 
 class WorkerWrapperBase:
     """

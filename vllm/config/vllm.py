@@ -719,6 +719,14 @@ class VllmConfig:
             and self.speculative_config.draft_token_map is not None
         )
         is_mrv2_inkling2_dspark = self._is_inkling2_dspark()
+        is_mrv2_suffix = False
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.method == "suffix"
+        ):
+            from vllm.utils.import_utils import has_arctic_inference
+
+            is_mrv2_suffix = not has_arctic_inference()
         if use_v2_model_runner is not None:
             if is_mrv2_inkling2_dspark and not use_v2_model_runner:
                 raise ValueError(
@@ -742,7 +750,12 @@ class VllmConfig:
         # The old V1 flat-DFlash route is intentionally removed. Force every
         # method='dflash' checkpoint through the MRV2 speculator and fail in
         # _validate_v2_model_runner if another configured feature is unsupported.
-        if is_mrv2_dflash or has_draft_vocab or is_mrv2_inkling2_dspark:
+        if (
+            is_mrv2_dflash
+            or has_draft_vocab
+            or is_mrv2_inkling2_dspark
+            or is_mrv2_suffix
+        ):
             return True
 
         # The model adapter qualifies its speculative metadata, graphs and
@@ -2497,6 +2510,7 @@ class VllmConfig:
                     "eagle3",
                     "mtp",
                     "dflash",
+                    "suffix",
                 )
                 and not self._is_inkling2_dspark()
             ):

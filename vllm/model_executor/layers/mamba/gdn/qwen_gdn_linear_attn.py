@@ -3778,7 +3778,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and metadata.num_prefills == metadata.num_decodes == 0
             and requests > 0
             and tokens % requests == 0
-            and 1 <= tokens // requests <= 8
+            and 1
+            <= tokens // requests
+            <= (8 if getattr(self, "_spec_replay", False) else 16)
             and metadata.spec_sequence_masks is not None
             and metadata.ddtree_parent_ids is None
             and metadata.spec_query_start_loc is not None
@@ -4434,7 +4436,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and mixed_qkv_spec.stride(0) % 2 == 0
                     and 1
                     <= mixed_qkv_spec.shape[0]
-                    <= attn_metadata.num_spec_decodes * 8
+                    <= attn_metadata.num_spec_decodes * (8 if spec_replay else 16)
                 )
                 or (
                     local_k_heads == 4

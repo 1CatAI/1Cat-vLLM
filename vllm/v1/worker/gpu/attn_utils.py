@@ -7,8 +7,10 @@ from typing import Any, cast
 import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
@@ -37,6 +39,7 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
 )
 
+logger = init_logger(__name__)
 compute_common_gdn_attn_metadata = _compute_gdn_metadata
 
 
@@ -408,6 +411,321 @@ def _update_hybrid_attention_layout(
                 )
 
 
+@dataclass
+class VmmKVCacheState:
+    """Tracks VMM-backed KV tensors for zero-recapture post-warmup expansion."""
+
+    kv_cache_config: KVCacheConfig
+    buffers: list[tuple[int, Any]]  # (kv_cache_tensor_idx, VmmExtensibleBuffer)
+    bytes_per_block: list[int]
+    shared_kv_cache_layers: dict[str, str]
+    packed_members: dict[str, tuple[int, int]]
+    prev_snapshots: list[tuple[int, int, int]] | None = None
+    prev_num_blocks: int | None = None
+    prev_sizes: list[int] | None = None
+
+
+_VMM_EXCLUDED_BACKENDS = frozenset(
+    {
+        "GLM5_NEXT_SM70_SPARSE",
+        "DEEPSEEK_V4_SPARSE",
+        "QSA",
+        "QWEN4_EXP_QSA",
+    }
+)
+
+
+def is_extensible_kv_cache_eligible(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    attn_groups: list[list[AttentionGroup]],
+    device: torch.device,
+) -> bool:
+    """Return True if this worker's KV cache can safely use CUDA VMM."""
+    import vllm.envs as envs
+    from vllm.distributed.kv_transfer import has_kv_transfer_group
+    from vllm.utils.vmm_kv import is_vmm_available
+
+    flag = envs.VLLM_EXTENSIBLE_KV_CACHE
+    if flag is False:
+        return False
+    if device.type != "cuda":
+        return False
+    if flag is None and not current_platform.is_device_capability(
+        70, device_id=device.index
+    ):
+        return False
+    if not is_vmm_available(device):
+        return False
+    if vllm_config.model_config.enable_sleep_mode:
+        return False
+    cache_cfg = vllm_config.cache_config
+    if (
+        cache_cfg.kv_cache_memory_bytes is not None
+        or cache_cfg.num_gpu_blocks_override is not None
+    ):
+        return False
+    if has_kv_transfer_group():
+        return False
+    if kv_cache_config.num_blocks <= 0 or not kv_cache_config.kv_cache_tensors:
+        return False
+
+    for kv_tensor in kv_cache_config.kv_cache_tensors:
+        if kv_tensor.host_backed:
+            return False
+        if getattr(kv_tensor, "physical_num_blocks", None) is not None:
+            return False
+        if kv_tensor.size <= 0 or kv_tensor.size % kv_cache_config.num_blocks != 0:
+            return False
+
+    flattened = [group for groups in attn_groups for group in groups]
+    has_attn = any(isinstance(g.kv_cache_spec, AttentionSpec) for g in flattened)
+    has_mamba = any(isinstance(g.kv_cache_spec, MambaSpec) for g in flattened)
+    for group in flattened:
+        spec = group.kv_cache_spec
+        if not isinstance(spec, (AttentionSpec, MambaSpec)):
+            return False
+        if isinstance(spec, AttentionSpec):
+            backend_name = str(group.backend.get_name()).upper()
+            if backend_name in _VMM_EXCLUDED_BACKENDS or "SPARSE" in backend_name:
+                return False
+            # Verify physical dim 0 is num_blocks (or hybrid layout interleaves
+            # K/V per block so physical dim 0 is still num_blocks).
+            try:
+                stride_order = group.backend.get_kv_cache_stride_order()
+            except (AttributeError, NotImplementedError):
+                stride_order = None
+            sample_shape = group.backend.get_kv_cache_shape(
+                7,
+                spec.block_size,
+                spec.num_kv_heads,
+                spec.head_size,
+                cache_dtype_str=spec.layout_cache_dtype(cache_cfg.cache_dtype),
+            )
+            if stride_order is not None and len(stride_order) == len(sample_shape):
+                phys_shape = tuple(sample_shape[i] for i in stride_order)
+            else:
+                phys_shape = sample_shape
+            if phys_shape[0] != 7 and not (
+                has_attn and has_mamba and len(phys_shape) >= 2 and phys_shape[1] == 7
+            ):
+                return False
+    return True
+
+
+def _allocate_kv_cache_vmm(
+    kv_cache_config: KVCacheConfig,
+    shared_layers: dict[str, str],
+    device: torch.device,
+) -> tuple[dict[str, torch.Tensor], VmmKVCacheState]:
+    from vllm.utils.vmm_kv import VmmExtensibleBuffer
+
+    total_device_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+    total_initial_bytes = sum(t.size for t in kv_cache_config.kv_cache_tensors)
+    bytes_per_block = [
+        t.size // kv_cache_config.num_blocks for t in kv_cache_config.kv_cache_tensors
+    ]
+    total_bpb = max(1, sum(bytes_per_block))
+    max_extra_total = max(0, total_device_bytes - total_initial_bytes)
+
+    kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+    buffers: list[tuple[int, VmmExtensibleBuffer]] = []
+    try:
+        for idx, (kv_cache_tensor, bpb) in enumerate(
+            zip(kv_cache_config.kv_cache_tensors, bytes_per_block)
+        ):
+            max_extra = (max_extra_total * bpb + total_bpb - 1) // total_bpb
+            reserve_bytes = kv_cache_tensor.size + max_extra
+            buf = VmmExtensibleBuffer(
+                device=device,
+                initial_bytes=kv_cache_tensor.size,
+                reserve_bytes=reserve_bytes,
+            )
+            buffers.append((idx, buf))
+            tensor = buf.as_tensor()
+            for layer_name in kv_cache_tensor.shared_by:
+                kv_cache_raw_tensors[layer_name] = tensor
+    except Exception:
+        for _, buf in buffers:
+            buf.close()
+        raise
+
+    layer_names = {
+        layer_name
+        for group in kv_cache_config.kv_cache_groups
+        for layer_name in group.layer_names
+    }
+    assert layer_names == (kv_cache_raw_tensors.keys() | shared_layers.keys()), (
+        "Some layers are not correctly initialized"
+    )
+    state = VmmKVCacheState(
+        kv_cache_config=kv_cache_config,
+        buffers=buffers,
+        bytes_per_block=bytes_per_block,
+        shared_kv_cache_layers=shared_layers,
+        packed_members=_packed_attention_members(kv_cache_config),
+    )
+    return kv_cache_raw_tensors, state
+
+
+def _flatten_tensors(val: Any) -> list[torch.Tensor]:
+    if isinstance(val, torch.Tensor):
+        return [val] if val.numel() > 0 else []
+    if isinstance(val, (list, tuple)):
+        res: list[torch.Tensor] = []
+        for item in val:
+            res.extend(_flatten_tensors(item))
+        return res
+    return []
+
+
+def _collect_tensor_ptrs_and_strides(
+    kv_caches: dict[str, Any],
+) -> dict[str, list[tuple[int, tuple[int, ...]]]]:
+    out: dict[str, list[tuple[int, tuple[int, ...]]]] = {}
+    for name, val in kv_caches.items():
+        tensors = _flatten_tensors(val)
+        if tensors:
+            out[name] = [(int(t.data_ptr()), tuple(t.stride())) for t in tensors]
+    return out
+
+
+def _refresh_expanded_scale_caches(
+    forward_context: dict[str, Any], kv_caches: dict[str, Any]
+) -> None:
+    """Re-initialize inline FP32 scales (1.0) on expanded int8_per_token_head caches."""
+    for layer_name, kv_cache in kv_caches.items():
+        if not isinstance(kv_cache, torch.Tensor):
+            continue
+        layer = forward_context.get(layer_name)
+        impl = getattr(layer, "impl", None) if layer is not None else None
+        if (
+            impl is not None
+            and hasattr(impl, "_ensure_scale_caches")
+            and getattr(impl, "_pth_cache_key", None) is not None
+        ):
+            impl._ensure_scale_caches(kv_cache)
+
+
+def expand_kv_cache_vmm(
+    vmm_state: VmmKVCacheState,
+    extra_blocks: int,
+    runner_kv_caches: list[torch.Tensor | list[torch.Tensor]],
+    forward_context: dict[str, Any],
+    attn_groups: list[list[AttentionGroup]],
+    cache_dtype: str,
+    kernel_block_sizes: list[int],
+) -> dict[str, Any]:
+    """Expand VMM-backed KV tensors in place without changing base addresses."""
+    kv_cache_config = vmm_state.kv_cache_config
+    old_meta = _collect_tensor_ptrs_and_strides(
+        {
+            layer_name: getattr(forward_context.get(layer_name), "kv_cache", None)
+            for group in kv_cache_config.kv_cache_groups
+            for layer_name in group.layer_names
+            if layer_name in forward_context
+        }
+    )
+
+    vmm_state.prev_snapshots = [buf.snapshot() for _, buf in vmm_state.buffers]
+    vmm_state.prev_num_blocks = kv_cache_config.num_blocks
+    vmm_state.prev_sizes = [t.size for t in kv_cache_config.kv_cache_tensors]
+
+    kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+    try:
+        for (idx, buf), bpb in zip(vmm_state.buffers, vmm_state.bytes_per_block):
+            kv_tensor_cfg = kv_cache_config.kv_cache_tensors[idx]
+            new_size = kv_tensor_cfg.size + extra_blocks * bpb
+            tensor = buf.extend(new_size)
+            for layer_name in kv_tensor_cfg.shared_by:
+                kv_cache_raw_tensors[layer_name] = tensor
+    except Exception:
+        for (_, buf), snap in zip(vmm_state.buffers, vmm_state.prev_snapshots):
+            buf.rollback_to(snap)
+        vmm_state.prev_snapshots = None
+        vmm_state.prev_num_blocks = None
+        vmm_state.prev_sizes = None
+        raise
+
+    flattened_attn_groups = [group for groups in attn_groups for group in groups]
+    kv_caches = _reshape_kv_cache(
+        attn_groups=flattened_attn_groups,
+        kv_cache_raw_tensors=kv_cache_raw_tensors,
+        kernel_block_sizes=kernel_block_sizes,
+        cache_dtype=cache_dtype,
+        shared_kv_cache_layers=vmm_state.shared_kv_cache_layers,
+        packed_members=vmm_state.packed_members,
+    )
+
+    # Hard invariant: every tensor's data_ptr and stride MUST stay bit-identical
+    # so previously captured CUDA graphs stay valid without recapture.
+    new_meta = _collect_tensor_ptrs_and_strides(kv_caches)
+    for name, prev_entries in old_meta.items():
+        if not prev_entries or name not in new_meta:
+            continue
+        if new_meta[name] != prev_entries:
+            for (_, buf), snap in zip(vmm_state.buffers, vmm_state.prev_snapshots):
+                buf.rollback_to(snap)
+            vmm_state.prev_snapshots = None
+            vmm_state.prev_num_blocks = None
+            vmm_state.prev_sizes = None
+            raise RuntimeError(
+                f"VMM KV expansion broke address/stride invariance for {name}: "
+                f"before={prev_entries} after={new_meta[name]}"
+            )
+
+    for (idx, _), bpb in zip(vmm_state.buffers, vmm_state.bytes_per_block):
+        kv_cache_config.kv_cache_tensors[idx].size += extra_blocks * bpb
+    kv_cache_config.num_blocks += extra_blocks
+
+    runner_kv_caches.clear()
+    bind_kv_cache(kv_caches, forward_context, runner_kv_caches)
+    _refresh_expanded_scale_caches(forward_context, kv_caches)
+    return kv_caches
+
+
+def rollback_kv_cache_vmm(
+    vmm_state: VmmKVCacheState,
+    runner_kv_caches: list[torch.Tensor | list[torch.Tensor]],
+    forward_context: dict[str, Any],
+    attn_groups: list[list[AttentionGroup]],
+    cache_dtype: str,
+    kernel_block_sizes: list[int],
+) -> None:
+    """Undo the last VMM expansion cleanly across all tensors."""
+    if vmm_state.prev_snapshots is None or vmm_state.prev_num_blocks is None:
+        return
+    kv_cache_config = vmm_state.kv_cache_config
+    kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+    for (idx, buf), snap in zip(vmm_state.buffers, vmm_state.prev_snapshots):
+        buf.rollback_to(snap)
+        tensor = buf.as_tensor()
+        for layer_name in kv_cache_config.kv_cache_tensors[idx].shared_by:
+            kv_cache_raw_tensors[layer_name] = tensor
+    if vmm_state.prev_sizes is not None:
+        for kv_tensor_cfg, old_size in zip(
+            kv_cache_config.kv_cache_tensors, vmm_state.prev_sizes
+        ):
+            kv_tensor_cfg.size = old_size
+    kv_cache_config.num_blocks = vmm_state.prev_num_blocks
+    vmm_state.prev_snapshots = None
+    vmm_state.prev_num_blocks = None
+    vmm_state.prev_sizes = None
+
+    flattened_attn_groups = [group for groups in attn_groups for group in groups]
+    kv_caches = _reshape_kv_cache(
+        attn_groups=flattened_attn_groups,
+        kv_cache_raw_tensors=kv_cache_raw_tensors,
+        kernel_block_sizes=kernel_block_sizes,
+        cache_dtype=cache_dtype,
+        shared_kv_cache_layers=vmm_state.shared_kv_cache_layers,
+        packed_members=vmm_state.packed_members,
+    )
+    runner_kv_caches.clear()
+    bind_kv_cache(kv_caches, forward_context, runner_kv_caches)
+    _refresh_expanded_scale_caches(forward_context, kv_caches)
+
+
 def init_kv_cache(
     runner_kv_caches: list[torch.Tensor | list[torch.Tensor]],
     forward_context: dict[str, Any],
@@ -417,11 +735,31 @@ def init_kv_cache(
     cache_dtype: str,
     kernel_block_sizes: list[int],
     vllm_config: VllmConfig,
+    vmm_state_out: list[VmmKVCacheState] | None = None,
 ) -> dict[str, Any]:
     shared_kv_cache_layers = get_shared_kv_cache_layers(vllm_config)
-    kv_cache_raw_tensors = _allocate_kv_cache(
-        kv_cache_config, shared_kv_cache_layers, device
+    use_vmm = vmm_state_out is not None and is_extensible_kv_cache_eligible(
+        vllm_config, kv_cache_config, attn_groups, device
     )
+    if use_vmm:
+        try:
+            kv_cache_raw_tensors, vmm_state = _allocate_kv_cache_vmm(
+                kv_cache_config, shared_kv_cache_layers, device
+            )
+            vmm_state_out.append(vmm_state)
+        except Exception as exc:
+            logger.warning(
+                "Falling back to standard KV cache allocation because CUDA VMM "
+                "initialization failed: %s",
+                exc,
+            )
+            kv_cache_raw_tensors = _allocate_kv_cache(
+                kv_cache_config, shared_kv_cache_layers, device
+            )
+    else:
+        kv_cache_raw_tensors = _allocate_kv_cache(
+            kv_cache_config, shared_kv_cache_layers, device
+        )
     flattened_attn_groups = list(group for groups in attn_groups for group in groups)
     kv_caches = _reshape_kv_cache(
         attn_groups=flattened_attn_groups,

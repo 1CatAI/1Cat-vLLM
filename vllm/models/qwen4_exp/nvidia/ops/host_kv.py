@@ -714,6 +714,11 @@ class HostQSAKV:
                 torch.full((meta,), width, dtype=torch.int32, device=device),
                 torch.empty((meta, width), dtype=torch.int32, device=device),
                 torch.empty((meta, width), dtype=torch.int32, device=device),
+                torch.zeros(
+                    meta * triton.cdiv(width, 16) + 2,
+                    dtype=torch.int32,
+                    device=device,
+                ),
             )
         (
             self.staging,
@@ -723,6 +728,7 @@ class HostQSAKV:
             self.lengths,
             self.initial,
             self.resolved,
+            self._miss_queue,
         ) = _WORKSPACES[workspace_key]
         self.table = self.requests.view(-1, 1)
 
@@ -736,11 +742,6 @@ class HostQSAKV:
         self.device_history_reason: str | None = None
         self.device_history_hot = False
         initialize_device_history_attention(self, direct_device)
-        self._miss_queue = torch.zeros(
-            self.resolve_rows * triton.cdiv(width, 16) + 2,
-            dtype=torch.int32,
-            device=device,
-        )
         qsa_ns = (
             getattr(torch.ops, "vllm_sm70_qsa_device", None)
             if self._stage_host_run is not None

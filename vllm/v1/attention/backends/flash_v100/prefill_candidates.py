@@ -708,7 +708,7 @@ class NoncausalBatch(BatchCandidate):
     def admit(self, request: PrefillBatchRequest) -> bool:
         return (
             self.executor.config.policy.use_flash_v100_prefill_paged
-            and (not request.causal)
+            and ((not request.causal) or request.num_seqs > 1)
             and self.executor.ops.is_draft_layer(request.layer)
             and (request.anchor_lens is None)
             and (
