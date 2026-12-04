@@ -1111,6 +1111,12 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
             )
         return True
 
+    def get_specialized_compilation_time(self) -> float:
+        model = self._sm70_decode_graph_model
+        if model is None:
+            return 0.0
+        return model.vllm_config.compilation_config.compilation_time
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
