@@ -67,6 +67,8 @@ def _suffix_ingest_kernel(
     ingested_len_ptr,
     corpus_ptr,
     corpus_pos_ptr,
+    last_req_ptr,
+    last_span_len_ptr,
     hash4_pos_ptr,
     hash2_pos_ptr,
     num_reqs,
@@ -77,6 +79,8 @@ def _suffix_ingest_kernel(
 ):
     """Single-CTA deterministic corpus update: zero host sync, TP-identical."""
     write_pos = tl.load(corpus_pos_ptr)
+    last_req = tl.load(last_req_ptr)
+    span_len = tl.load(last_span_len_ptr)
     for r in range(num_reqs):
         req_state = tl.load(idx_mapping_ptr + r)
         if req_state >= 0:
@@ -88,11 +92,13 @@ def _suffix_ingest_kernel(
             if total_len > ingested:
                 start = tl.maximum(ingested, total_len - MAX_INGEST)
                 base = all_token_ids_ptr + req_state.to(tl.int64) * all_token_ids_stride
-                # Insert a sentinel (-1) boundary between disjoint spans so
-                # cross-request matches never bleed across request boundaries.
-                if start == 0 or start > ingested:
+                # Insert a sentinel (-1) boundary whenever the span starts fresh,
+                # skipped tokens (prompt > MAX_INGEST), or switched request slot
+                # during concurrent decode so cross-request tokens never stitch.
+                if start == 0 or start > ingested or req_state != last_req:
                     tl.store(corpus_ptr + (write_pos & CORPUS_MASK), -1)
                     write_pos += 1
+                    span_len = 0
                 n_new = total_len - start
                 for off in range(n_new):
                     pos_in_req = start + off
@@ -100,20 +106,14 @@ def _suffix_ingest_kernel(
                     c_idx = write_pos & CORPUS_MASK
                     tl.store(corpus_ptr + c_idx, tok)
                     # Register 2-gram and 4-gram ending at `write_pos - 1` ONLY
-                    # once its continuation token `tok` at `write_pos` exists.
-                    # This guarantees every indexed position has a valid
-                    # continuation and prevents a request's own tail from
-                    # clobbering earlier occurrences before proposing.
-                    if (
-                        off > 0 or (start == ingested and ingested > 0)
-                    ) and pos_in_req >= 2:
+                    # when `span_len >= 2/4` guarantees those preceding tokens
+                    # actually live contiguously in this same corpus span.
+                    if span_len >= 2 and pos_in_req >= 2:
                         prev2 = tl.load(base + pos_in_req - 2)
                         prev1 = tl.load(base + pos_in_req - 1)
                         h2 = (_hash2(prev2, prev1) & HASH2_MASK).to(tl.int32)
-                        tl.store(hash2_pos_ptr + h2, (write_pos - 1).to(tl.int32))
-                    if (
-                        off > 0 or (start == ingested and ingested > 0)
-                    ) and pos_in_req >= 4:
+                        tl.store(hash2_pos_ptr + h2, write_pos - 1)
+                    if span_len >= 4 and pos_in_req >= 4:
                         prev4 = tl.load(base + pos_in_req - 4)
                         prev3 = tl.load(base + pos_in_req - 3)
                         prev2 = tl.load(base + pos_in_req - 2)
@@ -121,10 +121,14 @@ def _suffix_ingest_kernel(
                         h4 = (_hash4(prev4, prev3, prev2, prev1) & HASH4_MASK).to(
                             tl.int32
                         )
-                        tl.store(hash4_pos_ptr + h4, (write_pos - 1).to(tl.int32))
+                        tl.store(hash4_pos_ptr + h4, write_pos - 1)
                     write_pos += 1
+                    span_len += 1
+                last_req = req_state
                 tl.store(ingested_len_ptr + req_state, total_len)
     tl.store(corpus_pos_ptr, write_pos)
+    tl.store(last_req_ptr, last_req)
+    tl.store(last_span_len_ptr, span_len)
 
 
 @triton.jit
@@ -260,7 +264,7 @@ def _suffix_propose_kernel(
         if (
             cand_pos >= 0
             and cand_pos + 1 < write_pos
-            and (write_pos - cand_pos) < CORPUS_SIZE - K
+            and (write_pos - cand_pos) < CORPUS_SIZE
         ):
             # Verify continuation does not immediately hit a request sentinel.
             next_tok = tl.load(corpus_ptr + ((cand_pos + 1) & CORPUS_MASK))
@@ -272,6 +276,7 @@ def _suffix_propose_kernel(
                         still_ok
                         & ((suffix_end - offset) >= 0)
                         & ((cand_pos - offset) >= 0)
+                        & ((write_pos - (cand_pos - offset)) <= CORPUS_SIZE)
                     )
                     s_tok = tl.load(base + suffix_end - offset, mask=can_cmp, other=-2)
                     c_tok = tl.load(
@@ -349,16 +354,20 @@ class SuffixDecodingSpeculator(BaseSpeculator):
         self.draft_logits = None
         self._req_states: Any = None
 
-        # Pre-allocated HBM2 suffix corpus + hash tables (~10 MiB total).
+        # Pre-allocated HBM2 suffix corpus + int64 hash tables (~16 MiB total).
         self._corpus_tokens = torch.full(
             (_CORPUS_SIZE,), -1, dtype=torch.int32, device=device
         )
         self._corpus_write_pos = torch.zeros((1,), dtype=torch.int64, device=device)
+        self._last_ingested_req_state = torch.full(
+            (1,), -1, dtype=torch.int32, device=device
+        )
+        self._last_span_len = torch.zeros((1,), dtype=torch.int32, device=device)
         self._hash4_pos = torch.full(
-            (_HASH4_SIZE,), -1, dtype=torch.int32, device=device
+            (_HASH4_SIZE,), -1, dtype=torch.int64, device=device
         )
         self._hash2_pos = torch.full(
-            (_HASH2_SIZE,), -1, dtype=torch.int32, device=device
+            (_HASH2_SIZE,), -1, dtype=torch.int64, device=device
         )
         self._ingested_len = torch.zeros(
             (self.max_num_reqs,), dtype=torch.int32, device=device
@@ -442,6 +451,8 @@ class SuffixDecodingSpeculator(BaseSpeculator):
             self._ingested_len,
             self._corpus_tokens,
             self._corpus_write_pos,
+            self._last_ingested_req_state,
+            self._last_span_len,
             self._hash4_pos,
             self._hash2_pos,
             num_reqs,

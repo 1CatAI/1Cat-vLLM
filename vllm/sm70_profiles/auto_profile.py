@@ -26,6 +26,19 @@ _GIB = 1024**3
 _DEFAULT_BLOCK_SIZE = 2048
 
 
+def _cpu_supports_mwaitx() -> bool:
+    """Return True only on AMD CPUs with hardware mwaitx support (#852).
+
+    On Intel CPUs without mwaitx, csrc/spinloop.cpp falls back to a tight
+    Python-callback loop that thrashes the GIL against WorkerAsyncOutputCopy.
+    """
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "AuthenticAMD" in cpuinfo and "mwaitx" in cpuinfo
+
+
 @dataclass
 class SM70AutoProfileReport:
     enabled: bool = False
@@ -236,7 +249,11 @@ def resolve_sm70_auto_profile(
     ):
         _apply("attention_backend", "FLASH_ATTN_V100")
 
-    if tp > 1:
+    if tp > 1 and _cpu_supports_mwaitx():
+        # Only auto-enable VLLM_USE_SPINLOOP_EXT on AMD CPUs with mwaitx.
+        # On Intel CPUs without mwaitx, the spinloop extension falls back to a
+        # tight Python-callback loop that thrashes the GIL against
+        # WorkerAsyncOutputCopy under async_scheduling (#852).
         _set_env_default("VLLM_USE_SPINLOOP_EXT", "1", report)
 
     # Align with 1Cat Studio V100 idle-power saving: on driver >= 580, heuristic

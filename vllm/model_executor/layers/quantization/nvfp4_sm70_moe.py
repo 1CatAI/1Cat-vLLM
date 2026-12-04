@@ -1910,7 +1910,10 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 buffers["permuted_input"],
                 buffers["active_expert_ids"],
             )
-            stage_offsets = buffers["compact_offsets"]
+            # Use immutable identity slot_offsets instead of mutable
+            # compact_offsets, which M=2..10 grouped-row permute overwrites in
+            # place across shared persistent scratch (#1569).
+            stage_offsets = buffers["slot_offsets"]
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = top_k
         elif qwen38_dense_permute:

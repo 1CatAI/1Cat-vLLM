@@ -101,6 +101,7 @@ class PleOffloadConnector:
     ) -> None:
         self._request_shutdown = threading.Event()
         self._early_result_release: _EarlyResultRelease | None = None
+        self._local_forward_without_offload = False
         self.device = device
         self.dp_rank = get_dp_group().rank_in_group
         self.tp_rank = get_tp_group().rank_in_group
@@ -712,10 +713,14 @@ class PleOffloadConnector:
         """
         finish_early_result_release(getattr(self, "_early_result_release", None))
         self._early_result_release = None
+        self._local_forward_without_offload = False
         if dummy_run:
             self.signal_dummy_outputs(num_tokens)
             return
         if use_local_model and (self._ple_policy.hybrid or self._all_pinned_decode):
+            # Local pinned/device decode reads local shards without waiting on
+            # or resetting the CPU offload semaphores (#1687).
+            self._local_forward_without_offload = True
             return
         self._early_result_release = begin_early_result_release(
             self.early_prefill and eager_forward and bool(self._host_result_regions),
@@ -730,6 +735,7 @@ class PleOffloadConnector:
 
     def signal_dummy_outputs(self, num_tokens: int) -> None:
         """Locally satisfy PLE waits for dummy and capture forwards."""
+        self._local_forward_without_offload = False
         # Dummy and capture forwards do not send CPU requests, but every PLE
         # placeholder still waits for a completed output semaphore.
         stream = torch.cuda.current_stream(self.device)
@@ -741,6 +747,12 @@ class PleOffloadConnector:
 
     def release_outputs(self) -> None:
         """Mark GPU output buffers reusable after the model consumes them."""
+        if getattr(self, "_local_forward_without_offload", False):
+            # Previous step ran locally without touching the CPU offload
+            # semaphore; issuing RESET=0 here can overwrite the next early
+            # prefill request's DONE=1 and hang the engine (#1687).
+            self._local_forward_without_offload = False
+            return
         # Reset only after the consumer forward so the CPU worker cannot
         # overwrite an output that a GPU PLE placeholder may still read. Mapped
         # results released early by the wait op (eager prefill) are skipped:
@@ -762,6 +774,7 @@ class PleOffloadConnector:
         """Stop request transport and release host registrations."""
         finish_early_result_release(getattr(self, "_early_result_release", None))
         self._early_result_release = None
+        self._local_forward_without_offload = False
         if (shutdown := getattr(self, "_request_shutdown", None)) is not None:
             shutdown.set()
         if (cond := getattr(self, "_early_fast_lane_cond", None)) is not None:

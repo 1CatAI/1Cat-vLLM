@@ -95,7 +95,11 @@ class NixlConnectorWorker:
     ) -> np.ndarray:
         """Compute NIXL descriptor IDs for given block IDs."""
         num_fa_regions = self.num_regions
-        num_ssm_regions = len(self.block_len_per_layer) * 4 if self._has_mamba else 0
+        num_ssm_regions = (
+            len(self.block_len_per_layer) * self._num_mamba_regions_per_layer
+            if self._has_mamba
+            else 0
+        )
 
         num_blocks = dst_num_blocks
         if block_size_ratio is not None:
@@ -247,26 +251,38 @@ class NixlConnectorWorker:
             isinstance(g.kv_cache_spec, MambaSpec)
             for g in kv_cache_config.kv_cache_groups
         )
+        self._num_mamba_regions_per_layer = 4
         if self._has_mamba:
             assert self._is_hma_required
             from vllm.model_executor.layers.mamba.mamba_utils import (
                 is_conv_state_dim_first,
             )
 
-            assert is_conv_state_dim_first(), (
-                "3-read Mamba conv transfer requires DS conv state layout. "
-                "Set VLLM_SSM_CONV_STATE_LAYOUT=DS"
-            )
             mamba_spec = next(
                 spec
                 for spec in self._layer_specs.values()
                 if isinstance(spec, MambaSpec)
             )
-            self._conv_decomp = derive_mamba_conv_split(
-                mamba_spec,
-                vllm_config.parallel_config.tensor_parallel_size,
-            )
-            mamba_ssm_size = self._conv_decomp.ssm_sizes
+            if is_conv_state_dim_first():
+                self._conv_decomp = derive_mamba_conv_split(
+                    mamba_spec,
+                    vllm_config.parallel_config.tensor_parallel_size,
+                )
+                mamba_ssm_size = self._conv_decomp.ssm_sizes
+            else:
+                # SD conv layout supports full-blob transfer for homogeneous TP
+                # (P_TP == D_TP, #555); hetero-TP is validated at handshake.
+                import math
+
+                conv_bytes = (
+                    math.prod(mamba_spec.shapes[0]) * mamba_spec.dtypes[0].itemsize
+                )
+                ssm_bytes = (
+                    math.prod(mamba_spec.shapes[1]) * mamba_spec.dtypes[1].itemsize
+                )
+                self._conv_decomp = None
+                self._num_mamba_regions_per_layer = 2
+                mamba_ssm_size = (conv_bytes, ssm_bytes)
         self._mamba_ssm_size = mamba_ssm_size
 
         # Agent.
@@ -1022,9 +1038,12 @@ class NixlConnectorWorker:
             "Mamba 3-read transfer with block_size_ratio != 1 is not tested. "
             f"Got block_size_ratio={block_size_ratio}."
         )
-        assert self._conv_decomp is not None
-        conv_offsets = self._conv_decomp.local_conv_offsets
         conv_size, ssm_size = self._mamba_ssm_size
+        conv_offsets = (
+            self._conv_decomp.local_conv_offsets
+            if self._conv_decomp is not None
+            else [(0, conv_size)]
+        )
         num_blocks = self._logical_num_blocks * block_size_ratio
         physical_per_logical = self._physical_blocks_per_logical_kv_block
 
@@ -1060,14 +1079,16 @@ class NixlConnectorWorker:
         """Build 4 remote desc regions (proj0, proj1, proj2, ssm) per layer
         for the 3-read transfer.  For hetero-TP, each D rank reads only its
         sub-projection slice from the P rank."""
-        assert self._conv_decomp is not None
         effective_ratio = max(tp_ratio, 1)
         # Mamba conv state is always TP-sharded, even when attention KV
         # is replicated (num_kv_heads < tp_size).
         local_offset = self.tp_rank % effective_ratio
         conv_size_remote = nixl_agent_meta.ssm_sizes[0]
 
-        conv_offsets = self._conv_decomp.remote_conv_offsets(local_offset, tp_ratio)
+        if self._conv_decomp is not None:
+            conv_offsets = self._conv_decomp.remote_conv_offsets(local_offset, tp_ratio)
+        else:
+            conv_offsets = [(0, conv_size_remote)]
         if tp_ratio >= 1:
             ssm_read_size = self._mamba_ssm_size[1]
         else:
@@ -1496,6 +1517,13 @@ class NixlConnectorWorker:
                 "hint heterogeneous attn post process"
             )
             self.enable_heterogeneous_attn_post_process = True
+
+        if self._has_mamba and self._conv_decomp is None and abs(tp_ratio) != 1:
+            raise RuntimeError(
+                "Heterogeneous TP Mamba transfer requires DS conv state layout. "
+                "Set VLLM_SSM_CONV_STATE_LAYOUT=DS or match P/D tensor_parallel_size "
+                "(#555)."
+            )
 
         # Heterogeneous TP requires head-splitting, which only works with
         # HND layout. MLA and replicated-KV cases don't split on heads.

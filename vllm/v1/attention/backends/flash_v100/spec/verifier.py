@@ -18,6 +18,7 @@ from vllm.v1.attention.backends.triton_attn import (
 )
 from vllm.v1.attention.kv_codecs import (
     FP8_E5M2,
+    INT8_PER_TOKEN_HEAD,
     KVCodec,
     resolve_kv_codec,
 )
@@ -682,6 +683,31 @@ class VerificationExecutor:
             )
             _routing.record_route(
                 _routing.ROUTE_SPECS["prefill_smallq_decode_xqa"].name
+            )
+            return
+
+        if resolve_kv_codec(
+            self.config.kv_cache_dtype
+        ) is INT8_PER_TOKEN_HEAD and not getattr(
+            self.ops.decode, "_handles_int8_pth", False
+        ):
+            from vllm.v1.attention.ops.sm70_e4m3_decode import (
+                triton_int8_pth_decode_fallback,
+            )
+
+            triton_int8_pth_decode_fallback(
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                seq_lens,
+                softmax_scale=self.config.scale,
+                out=out,
+                window_size=window_size,
+                max_seq_len_hint=max_seq_len_hint,
+            )
+            _routing.record_route(
+                _routing.ROUTE_SPECS["prefill_smallq_decode_scalar"].name
             )
             return
 

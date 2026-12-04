@@ -536,7 +536,6 @@ class Gemma4ToolParser(ToolParser):
         """
         start_count = current_text.count(self.tool_call_start_token)
         end_count = current_text.count(self.tool_call_end_token)
-        prev_start_count = previous_text.count(self.tool_call_start_token)
         prev_end_count = previous_text.count(self.tool_call_end_token)
 
         # Case 1: Not inside any tool call — emit as content
@@ -549,26 +548,78 @@ class Gemma4ToolParser(ToolParser):
                 return DeltaMessage(content=delta_text)
             return None
 
-        # Case 2: Starting a new tool call
-        if start_count > prev_start_count and start_count > end_count:
-            self.current_tool_id += 1
-            self.current_tool_name_sent = False
-            self.streamed_args_for_tool.append("")
-            self.prev_tool_call_arr.append({})
-            logger.debug("Starting new tool call %d", self.current_tool_id)
-            # Don't return yet — fall through to try parsing if there's
-            # content after <|tool_call> in this same delta
-            # (but usually it's just the token itself, so return None)
-            if len(delta_text) <= len(self.tool_call_start_token):
-                return None
+        emitted_calls: list[DeltaToolCall] = []
 
-        # Case 3: Tool call just ended
+        # Case 2: One or more tool calls completed in this delta (including
+        # single-delta complete calls or close+open boundaries under spec decode).
         if end_count > prev_end_count:
-            return self._handle_tool_call_end(current_text)
+            all_matches = self.tool_call_regex.findall(current_text)
+            for idx in range(prev_end_count, end_count):
+                while len(self.prev_tool_call_arr) <= idx:
+                    self.prev_tool_call_arr.append({})
+                    self.streamed_args_for_tool.append("")
+                if idx > self.current_tool_id:
+                    self.current_tool_id = idx
+                    self.current_tool_name_sent = False
+                if idx >= len(all_matches):
+                    continue
+                func_name, args_str = all_matches[idx]
+                func_name = func_name.strip()
+                final_args = _parse_gemma4_args(args_str)
+                final_args_json = json.dumps(final_args, ensure_ascii=False)
+                prev_streamed = self.streamed_args_for_tool[idx]
+                need_header = not self.current_tool_name_sent or (
+                    not self.prev_tool_call_arr[idx].get("name")
+                )
+                self.prev_tool_call_arr[idx] = {
+                    "name": func_name,
+                    "arguments": final_args,
+                }
+                self.streamed_args_for_tool[idx] = final_args_json
+                self.current_tool_name_sent = True
+                if need_header:
+                    emitted_calls.append(
+                        DeltaToolCall(
+                            index=idx,
+                            type="function",
+                            id=make_tool_call_id(),
+                            function=DeltaFunctionCall(
+                                name=func_name,
+                                arguments=final_args_json,
+                            ).model_dump(exclude_none=True),
+                        )
+                    )
+                elif len(final_args_json) > len(prev_streamed):
+                    emitted_calls.append(
+                        DeltaToolCall(
+                            index=idx,
+                            function=DeltaFunctionCall(
+                                arguments=final_args_json[len(prev_streamed) :]
+                            ).model_dump(exclude_none=True),
+                        )
+                    )
 
-        # Case 4: In the middle of a tool call — parse partial content
+        # Case 3: Trailing new tool call started and still open
         if start_count > end_count:
-            return self._handle_tool_call_middle(current_text)
+            if self.current_tool_id < start_count - 1:
+                self.current_tool_id = start_count - 1
+                self.current_tool_name_sent = False
+                while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                    self.streamed_args_for_tool.append("")
+                    self.prev_tool_call_arr.append({})
+                logger.debug("Starting new tool call %d", self.current_tool_id)
+                if not emitted_calls and len(delta_text) <= len(
+                    self.tool_call_start_token
+                ):
+                    return None
+            mid = self._handle_tool_call_middle(current_text)
+            if mid is not None and mid.tool_calls:
+                emitted_calls.extend(mid.tool_calls)
+
+        if emitted_calls:
+            return DeltaMessage(tool_calls=emitted_calls)
+        if end_count > prev_end_count or start_count > end_count:
+            return None
 
         # Default: generate text outside tool calls
         if delta_text:

@@ -287,6 +287,51 @@ def prepare_fp4_layer_for_marlin(
     return
 
 
+def _pad_moe_fp4_intermediate_for_marlin(
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    n: int,
+    group_size: int,
+    is_act_and_mul: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Zero-pad MoE local intermediate dim ``n`` to a multiple of 64 for Marlin.
+
+    NVFP4/MXFP4 code 0 and FP8 scale 0 both represent +0.0, so padded gate/up
+    channels evaluate to silu(0)*0 = 0 and contribute 0 to w2 outputs (#642).
+    """
+    if n % 64 == 0 or n % group_size != 0:
+        return w13, w13_scale, w2, w2_scale, n
+    n_pad = ((n + 63) // 64) * 64
+    pad = n_pad - n
+
+    def _pad_w13_dim1(t: torch.Tensor) -> torch.Tensor:
+        if is_act_and_mul:
+            gate, up = t.split(n, dim=1)
+            zeros = t.new_zeros((t.shape[0], pad, *t.shape[2:]))
+            return torch.cat([gate, zeros, up, zeros], dim=1).contiguous()
+        zeros = t.new_zeros((t.shape[0], pad, *t.shape[2:]))
+        return torch.cat([t, zeros], dim=1).contiguous()
+
+    w13_padded = _pad_w13_dim1(w13)
+    w13_scale_padded = _pad_w13_dim1(w13_scale)
+    w2_padded = torch.cat(
+        [w2, w2.new_zeros((w2.shape[0], w2.shape[1], pad // 2))], dim=2
+    ).contiguous()
+    w2_scale_padded = torch.cat(
+        [
+            w2_scale,
+            w2_scale.new_zeros(
+                (w2_scale.shape[0], w2_scale.shape[1], pad // group_size)
+            ),
+        ],
+        dim=2,
+    ).contiguous()
+    return w13_padded, w13_scale_padded, w2_padded, w2_scale_padded, n_pad
+
+
 def prepare_nvfp4_moe_layer_for_marlin(
     layer: torch.nn.Module,
     w13: torch.Tensor,
@@ -314,6 +359,22 @@ def prepare_nvfp4_moe_layer_for_marlin(
     E = layer.num_experts
     K = layer.hidden_size
     N = layer.intermediate_size_per_partition
+
+    if N % 64 != 0:
+        if getattr(getattr(layer, "moe_config", None), "is_lora_enabled", False):
+            raise RuntimeError(
+                f"NVFP4 Marlin MoE with intermediate_size_per_partition={N} "
+                "(not divisible by 64) does not support LoRA padding."
+            )
+        w13, w13_scale, w2, w2_scale, N = _pad_moe_fp4_intermediate_for_marlin(
+            w13,
+            w13_scale,
+            w2,
+            w2_scale,
+            n=N,
+            group_size=GROUP_SIZE,
+            is_act_and_mul=is_act_and_mul,
+        )
 
     device = w13.device
     param_dtype = layer.params_dtype
@@ -411,6 +472,26 @@ def prepare_moe_fp4_layer_for_marlin(
     e = layer.moe_config.num_experts
     k = layer.moe_config.hidden_dim
     n = layer.moe_config.intermediate_size_per_partition
+
+    if n % 64 != 0:
+        if getattr(layer.moe_config, "is_lora_enabled", False):
+            raise RuntimeError(
+                f"FP4 Marlin MoE with intermediate_size_per_partition={n} "
+                "(not divisible by 64) does not support LoRA padding."
+            )
+        w13_p, w13_s_p, w2_p, w2_s_p, n = _pad_moe_fp4_intermediate_for_marlin(
+            layer.w13_weight.data,
+            layer.w13_weight_scale.data,
+            layer.w2_weight.data,
+            layer.w2_weight_scale.data,
+            n=n,
+            group_size=group_size,
+            is_act_and_mul=True,
+        )
+        layer.w13_weight = torch.nn.Parameter(w13_p, requires_grad=False)
+        layer.w13_weight_scale = torch.nn.Parameter(w13_s_p, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_p, requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_s_p, requires_grad=False)
 
     # WORKSPACE
     device = layer.w13_weight.device

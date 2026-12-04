@@ -116,7 +116,7 @@ _LIVE_LOCK = threading.Lock()
 _LIVE_DLTENSORS: dict[int, tuple[Any, ...]] = {}
 
 
-def _dl_deleter_cb(ptr: ctypes.POINTER(_DLManagedTensor)) -> None:
+def _dl_deleter_cb(ptr: Any) -> None:
     if not ptr:
         return
     addr = ctypes.addressof(ptr.contents)
@@ -482,6 +482,10 @@ class VmmExtensibleBuffer:
         old_logical, old_mapped, old_num_chunks = snap
         if self._closed:
             return
+        if len(self._chunks) > old_num_chunks:
+            # Synchronize before unmapping so any queued async .zero_() kernel
+            # on the newly mapped tail finishes cleanly without faulting.
+            torch.accelerator.synchronize(self.device)
         while len(self._chunks) > old_num_chunks:
             va_offset, chunk_bytes, handle = self._chunks.pop()
             try:
@@ -495,6 +499,9 @@ class VmmExtensibleBuffer:
         if self._closed:
             return
         self._closed = True
+        if self._chunks:
+            with contextlib.suppress(Exception):
+                torch.accelerator.synchronize(self.device)
         while self._chunks:
             va_offset, chunk_bytes, handle = self._chunks.pop()
             with contextlib.suppress(Exception):
