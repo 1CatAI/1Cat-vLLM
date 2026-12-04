@@ -65,6 +65,8 @@ class V41ProposeGraph:
         )
         entry = self.entries.get(key)
         if entry is None:
+            if key[0] > 32 or len(self.entries) >= 24:
+                return fn(inputs)
             entry = self.entries[key] = {"seen": 0, "graph": None, "failed": False}
         if entry["failed"] or entry["seen"] < _WARMUP:
             entry["seen"] += 1

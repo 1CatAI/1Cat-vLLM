@@ -38,6 +38,25 @@ class AsyncScheduler(Scheduler):
         )
         # req_id -> [ema_successes, ema_trials, cur_k]
         self._adaptive_mtp_state: dict[str, list[float]] = {}
+        # DeepSeek-V4.1 (V1 runner) PP4 dynamic DSpark width controller.
+        self._v41_dspark = None
+        if (
+            not self.use_v2_model_runner
+            and speculative_config is not None
+            and speculative_config.method == "dspark"
+            and self.num_spec_tokens > 0
+        ):
+            from vllm.v1.core.sched.v41_dspark_widths import V41DSparkController
+
+            self._v41_dspark = V41DSparkController(self.num_spec_tokens)
+            logger.info(
+                "V4.1 DSpark dynamic width controller initialized "
+                "(max_k=%d, widths=%r, adapt=%s).",
+                self.num_spec_tokens,
+                self._v41_dspark._env_widths_spec,
+                self._v41_dspark._env_adapt,
+            )
+
         # Inkling2 DSpark: draft width (verified tokens) by decode batch size.
         self._dspark_widths = None
         if (
@@ -74,6 +93,9 @@ class AsyncScheduler(Scheduler):
         num_draft_tokens: int,
         num_accepted_tokens: int,
     ) -> None:
+        if self._v41_dspark is not None:
+            self._v41_dspark.feedback(req_id, num_draft_tokens, num_accepted_tokens)
+            return
         if self._dspark_widths is not None:
             self._dspark_adaptive.feedback(
                 req_id, num_draft_tokens, num_accepted_tokens
@@ -131,7 +153,57 @@ class AsyncScheduler(Scheduler):
         state[1] = n
         state[2] = float(new_k)
 
+    def _v41_prepare_dspark_widths(
+        self,
+        ahead_allowed: set[str] | None,
+        prefill_remaining: dict[str, int],
+        phase,
+    ) -> None:
+        ctrl = self._v41_dspark
+        if ctrl is None or not ctrl.is_active:
+            return
+        if ahead_allowed is not None:
+            elig = [
+                r
+                for r in self.running
+                if r.request_id in ahead_allowed
+                and not r.use_structured_output
+                and prefill_remaining.get(r.request_id, 0) == 0
+            ]
+        else:
+            elig = [
+                r
+                for r in self.running
+                if not r.use_structured_output
+                and prefill_remaining.get(r.request_id, 0) == 0
+                and r.num_output_tokens > 0
+                and not r.is_prefill_chunk
+            ]
+        if not elig:
+            return
+        target_k = ctrl.select_k([r.request_id for r in elig], len(elig))
+        # Uniform width across the micro-batch so target always replays a
+        # pre-captured FULL CUDA graph (size = B_micro * (1 + uniform_k)).
+        uniform_k = min(target_k, min(len(r.spec_token_ids) for r in elig))
+        for r in elig:
+            if len(r.spec_token_ids) > uniform_k:
+                r.spec_token_ids = r.spec_token_ids[:uniform_k]
+
     def _select_adaptive_batch_k(self, decode_req_ids: list[str]) -> int:
+        if self._v41_dspark is not None and decode_req_ids:
+            if not self._v41_dspark.is_active:
+                return self.num_spec_tokens
+            # Estimate upcoming micro-batch size for these requests' next step.
+            b_est = len(decode_req_ids)
+            if self.v41_micro:
+                decoders = sum(
+                    1
+                    for r in self.running
+                    if r.num_computed_tokens >= r.num_prompt_tokens
+                )
+                if decoders >= 2:
+                    b_est = max(1, -(-decoders // self.pp_size))
+            return self._v41_dspark.select_k(decode_req_ids, b_est)
         if self._dspark_widths is not None and decode_req_ids:
             width = self._dspark_widths.width(len(decode_req_ids))
             if len(decode_req_ids) == 1 and width > 0:
@@ -191,10 +263,16 @@ class AsyncScheduler(Scheduler):
             for req_id in scheduler_output.num_scheduled_tokens
             if not self.requests[req_id].is_prefill_chunk
         ]
+        if self._v41_dspark is not None:
+            self._v41_dspark.forget(self.requests)
         if self._dspark_widths is not None:
             self._dspark_adaptive.forget(self.requests)
         next_k = self._select_adaptive_batch_k(decode_req_ids)
-        if (self._adaptive_mtp or self._dspark_widths is not None) and decode_req_ids:
+        if (
+            self._adaptive_mtp
+            or self._dspark_widths is not None
+            or (self._v41_dspark is not None and self._v41_dspark.is_active)
+        ) and decode_req_ids:
             scheduler_output.next_spec_steps = next_k
         placeholders = (
             self._spec_token_placeholders

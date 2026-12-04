@@ -2413,7 +2413,12 @@ def attend_paged_latents_batch(
         from vllm.models.deepseek_v41.native import load_v41sk
 
         load_v41sk()
-        torch.ops.v41sk.attn_paged_tok(
+        _attn_tok_op = (
+            torch.ops.v41sk.attn_paged_tok_v2
+            if envs.VLLM_V41_ATTN_PF_V2 == "1"
+            else torch.ops.v41sk.attn_paged_tok
+        )
+        _attn_tok_op(
             result,
             q.contiguous(),
             window_cache,

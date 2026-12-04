@@ -106,6 +106,7 @@ _PP_RECV_SIDE = _PP_RANK0 and envs.VLLM_V41_PP_RECV_SIDE == "1"
 # Overlap a stage's PP send with its next forward (wait two steps later, the
 # send reads a copy). Requires VLLM_V41_PP_RANK0. Default off.
 _PP_SEND_DEFER = _PP_RANK0 and envs.VLLM_V41_PP_SEND_DEFER == "1"
+_PP_PF_FP16 = _PP_RANK0 and envs.VLLM_V41_PP_PF_FP16 == "1"
 # VLLM_V41_INLINE_DRAFTS=1 (default off): the last PP stage returns its drafts
 # with the sampled output (engine/core.py uses them instead of an RPC). Exact
 # for one request under synchronous scheduling; #1371 is the general form.
@@ -1721,6 +1722,30 @@ class Worker(WorkerBase):
         tp = get_tp_group()
         views = {key: value[:num_tokens] for key, value in buffers.tensors.items()}
         max_cg = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        use_pf_fp16 = (
+            _PP_PF_FP16
+            and num_tokens > max(256, max_cg)
+            and "hidden" in views
+            and views["hidden"].dtype == torch.float32
+            and views["hidden"].dim() == 3
+            and views["hidden"].shape[2] == 5120
+        )
+        fp32_hidden_dst = views["hidden"] if use_pf_fp16 else None
+        if use_pf_fp16:
+            h_shape = fp32_hidden_dst.shape
+            h_dev = fp32_hidden_dst.device
+            wire_views: dict[str, torch.Tensor] = {}
+            for key, value in views.items():
+                if key == "hidden":
+                    wire_views["hidden_q16"] = torch.empty(
+                        h_shape, dtype=torch.float16, device=h_dev
+                    )
+                    wire_views["hidden_sc"] = torch.empty(
+                        (h_shape[0], h_shape[1], 1), dtype=torch.float32, device=h_dev
+                    )
+                else:
+                    wire_views[key] = value
+            views = wire_views
         early_side: torch.cuda.Stream | None = None
         if _PP_RECV_SIDE and num_tokens <= 256:
             # Slot j is reused 4 receiving steps later. The side stream first
@@ -1769,6 +1794,8 @@ class Worker(WorkerBase):
                     views = {
                         key: torch.empty_like(value) for key, value in views.items()
                     }
+                    for v in views.values():
+                        v.record_stream(side)
                     handles = get_pp_group().irecv_tensor_dict_static(views)
             else:
                 views = {key: torch.zeros_like(value) for key, value in views.items()}
@@ -1809,7 +1836,17 @@ class Worker(WorkerBase):
                     value.copy_(tp.all_reduce(vf).to(torch.int32))
                 else:
                     tp.broadcast(value, src=0)
+            if use_pf_fp16 and fp32_hidden_dst is not None:
+                from vllm.models.deepseek_v41.native import load_v41sk
 
+                load_v41sk()
+                hq = tensor_dict.pop("hidden_q16")
+                hs = tensor_dict.pop("hidden_sc")
+                torch.ops.v41sk.pp_unpack_hidden_fp16(hq, hs, fp32_hidden_dst)
+                tensor_dict["hidden"] = fp32_hidden_dst
+
+        if use_pf_fp16 and fp32_hidden_dst is not None:
+            tensor_dict["hidden"] = fp32_hidden_dst
         return tensor_dict, handles, [_broadcast]
 
     @staticmethod
@@ -1987,23 +2024,40 @@ class Worker(WorkerBase):
         # the next stage's persistent graph-input buffer without CPU metadata.
         if _PP_RANK0:
             # Replicated across TP: only TP rank 0 sends, without metadata.
-            self._pp_send_work = (
-                get_pp_group().isend_tensor_dict_static(
-                    {
-                        # A private copy under VLLM_V41_PP_SEND_DEFER: the
-                        # hidden state lives in this stage's receive buffer,
-                        # which the next step's receive overwrites.
-                        key: (
-                            value[:num_scheduled_tokens].clone()
-                            if _PP_SEND_DEFER
-                            else value[:num_scheduled_tokens]
-                        )
-                        for key, value in output.tensors.items()
-                    }
+            if get_tp_group().rank_in_group == 0:
+                max_cg = (
+                    self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
                 )
-                if get_tp_group().rank_in_group == 0
-                else []
-            )
+                use_pf_fp16 = (
+                    _PP_PF_FP16
+                    and num_scheduled_tokens > max(256, max_cg)
+                    and "hidden" in output.tensors
+                    and output.tensors["hidden"].dtype == torch.float32
+                    and output.tensors["hidden"].dim() == 3
+                    and output.tensors["hidden"].shape[2] == 5120
+                )
+                send_dict: dict[str, torch.Tensor] = {}
+                if use_pf_fp16:
+                    from vllm.models.deepseek_v41.native import load_v41sk
+
+                    load_v41sk()
+                for key, value in output.tensors.items():
+                    v = value[:num_scheduled_tokens]
+                    if use_pf_fp16 and key == "hidden":
+                        h16 = torch.empty(v.shape, dtype=torch.float16, device=v.device)
+                        hsc = torch.empty(
+                            (v.shape[0], v.shape[1], 1),
+                            dtype=torch.float32,
+                            device=v.device,
+                        )
+                        torch.ops.v41sk.pp_pack_hidden_fp16(v.contiguous(), h16, hsc)
+                        send_dict["hidden_q16"] = h16
+                        send_dict["hidden_sc"] = hsc
+                    else:
+                        send_dict[key] = v.clone() if _PP_SEND_DEFER else v
+                self._pp_send_work = get_pp_group().isend_tensor_dict_static(send_dict)
+            else:
+                self._pp_send_work = []
             if v41_trace.ENABLED:
                 v41_trace.mark("sent")
         elif static_transfer:

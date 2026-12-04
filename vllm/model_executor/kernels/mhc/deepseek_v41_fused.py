@@ -878,14 +878,14 @@ def _hc_transition_side(
     load_v41sk()
     hc_join()  # post / comb / collapse_pre may come from the previous side mix
     tokens, device = residual.shape[0], residual.device
-    use_gemm_side = tokens >= 30
+    use_gemm_side = tokens >= 16 and fn.dtype == torch.float32
     if use_gemm_side:
         res_sq = torch.empty(tokens, dtype=torch.float32, device=device)
         out = torch.empty(tokens, H, dtype=torch.float16, device=device)
         torch.ops.v41sk.hc_expand_norm(
             out,
             residual,
-            y,
+            y.contiguous(),
             post.contiguous(),
             comb.contiguous(),
             collapse_pre.contiguous(),

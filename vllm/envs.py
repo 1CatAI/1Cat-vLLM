@@ -646,7 +646,12 @@ if TYPE_CHECKING:
     VLLM_V41_INLINE_DRAFTS: str = "0"
     VLLM_V41_LATE_GATHER: str = "0"
     VLLM_V41_LAZY_OUTPUT_IDS: str = "0"
+    VLLM_V41_ATTN_PF_V2: str = "1"
+    VLLM_V41_DSPARK_ADAPT: str = "0"
+    VLLM_V41_DSPARK_WIDTHS: str = ""
     VLLM_V41_LIVE_FILE: str | None = None
+    VLLM_V41_MOE_PF_V4: str = "1"
+    VLLM_V41_PP_PF_FP16: str = "1"
     VLLM_V41_LIVE_TABLE: str = "0"
     VLLM_V41_LL_AR: str = "0"
     VLLM_V41_MEMSNAP_DIR: str | None = None
@@ -9613,6 +9618,66 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="experimental",
         declared_default="'0'",
         effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_PF_V2": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_PF_V2", "1"),
+        description=(
+            "DS-V4.1 SM70: enable register-resident KC=16 attn_paged_tok_v2 "
+            "prefill kernel."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DSPARK_ADAPT": env_var(
+        lambda: os.getenv("VLLM_V41_DSPARK_ADAPT", "0"),
+        description="DS-V4.1 PP: enable online Hazard adaptive DSpark width.",
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DSPARK_WIDTHS": env_var(
+        lambda: os.getenv("VLLM_V41_DSPARK_WIDTHS", ""),
+        description=(
+            "DS-V4.1 PP: micro-batch DSpark draft widths (e.g. 1:5,4:4,8:3,16:2)."
+        ),
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MOE_PF_V4": env_var(
+        lambda: os.getenv("VLLM_V41_MOE_PF_V4", "1"),
+        description=(
+            "DS-V4.1 SM70: enable fused BM=64 prefill MoE w13_swiglu + w2 kernels."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_PF_FP16": env_var(
+        lambda: os.getenv("VLLM_V41_PP_PF_FP16", "1"),
+        description=(
+            "DS-V4.1 PP: enable row-scaled FP16 hidden-state wire compression "
+            "for prefill."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=False,
@@ -23274,7 +23339,12 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_V41_INLINE_DRAFTS",
         "VLLM_V41_LATE_GATHER",
         "VLLM_V41_LAZY_OUTPUT_IDS",
+        "VLLM_V41_ATTN_PF_V2",
+        "VLLM_V41_DSPARK_ADAPT",
+        "VLLM_V41_DSPARK_WIDTHS",
         "VLLM_V41_LIVE_FILE",
+        "VLLM_V41_MOE_PF_V4",
+        "VLLM_V41_PP_PF_FP16",
         "VLLM_V41_LIVE_TABLE",
         "VLLM_V41_LL_AR",
         "VLLM_V41_MEMSNAP_DIR",

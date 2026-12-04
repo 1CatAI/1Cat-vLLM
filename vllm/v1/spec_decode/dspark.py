@@ -194,26 +194,48 @@ class DSparkProposer(DFlashProposer):
         ):
             c_keys = c_pos = c_temps = None
             coupled = self._coupled_inputs(sampling_metadata, batch_size)
+            k_full = self.num_speculative_tokens
+            _act = getattr(self, "_v41_active_steps", None)
+            active_steps = k_full if _act is None else max(1, min(k_full, int(_act)))
             if batch_size == 1:
                 if coupled is not None:
                     t_c, k_c, p_c = coupled
                     c_keys = k_c[:1].contiguous()
                     c_pos = p_c[:1, 0].contiguous()
                     c_temps = t_c[:1].contiguous()
-                tokens = greedy_graph(
-                    hidden_states, self.input_ids[:1], c_keys, c_pos, c_temps
+                h_in = (
+                    hidden_states
+                    if active_steps == k_full
+                    else hidden_states[:active_steps].contiguous()
                 )
+                tokens = greedy_graph(
+                    h_in, self.input_ids[:1], c_keys, c_pos, c_temps, steps=active_steps
+                )
+                if tokens is not None and active_steps < k_full:
+                    full_tok = tokens.new_zeros(k_full)
+                    full_tok[:active_steps].copy_(tokens)
+                    tokens = full_tok
             else:
                 # Pad to a power-of-two request count: a few captured graphs
                 # instead of one per count (each capture stalls serving).
                 padded = 1 << (batch_size - 1).bit_length()
                 anchors = self.input_ids[self._anchor_indices[:padded]]
-                rows = padded * self.num_speculative_tokens
-                if rows != num_rows:
-                    hidden = hidden_states.new_zeros(rows, hidden_states.shape[1])
-                    hidden[:num_rows].copy_(hidden_states)
+                rows = padded * active_steps
+                if active_steps == k_full:
+                    if rows != num_rows:
+                        hidden = hidden_states.new_zeros(rows, hidden_states.shape[1])
+                        hidden[:num_rows].copy_(hidden_states)
+                    else:
+                        hidden = hidden_states
                 else:
-                    hidden = hidden_states
+                    h_view = hidden_states.view(
+                        batch_size, k_full, hidden_states.shape[1]
+                    )
+                    hidden = hidden_states.new_zeros(
+                        padded, active_steps, hidden_states.shape[1]
+                    )
+                    hidden[:batch_size].copy_(h_view[:, :active_steps, :])
+                    hidden = hidden.reshape(rows, hidden_states.shape[1])
                 if coupled is not None:
                     t_c, k_c, p_c = coupled
                     if padded != batch_size:
@@ -227,9 +249,20 @@ class DSparkProposer(DFlashProposer):
                         c_keys = k_c.contiguous()
                         c_pos = p_c[:, 0].contiguous()
                         c_temps = t_c.contiguous()
-                tokens = greedy_graph(hidden, anchors, c_keys, c_pos, c_temps)
+                tokens = greedy_graph(
+                    hidden, anchors, c_keys, c_pos, c_temps, steps=active_steps
+                )
                 if tokens is not None:
-                    tokens = tokens[:num_rows]
+                    if active_steps == k_full:
+                        tokens = tokens[:num_rows]
+                    else:
+                        full_tok = tokens.new_zeros(batch_size, k_full)
+                        full_tok[:, :active_steps].copy_(
+                            tokens[: batch_size * active_steps].view(
+                                batch_size, active_steps
+                            )
+                        )
+                        tokens = full_tok.reshape(num_rows)
             if tokens is not None:
                 self._last_confidence_logits = None
                 self._last_verification_lengths = (

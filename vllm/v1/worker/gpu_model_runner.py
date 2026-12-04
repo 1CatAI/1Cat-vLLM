@@ -1871,6 +1871,9 @@ class GPUModelRunner(
             )
 
         self.uniform_decode_query_len = self.max_spec_state_slots
+        self._v41_multi_qlen_graphs = (
+            envs.VLLM_V41_NATIVE == "1" and self.uniform_decode_query_len > 1
+        )
 
         # Cudagraph dispatcher for runtime cudagraph dispatching.
         self.cudagraph_dispatcher = CudagraphDispatcher(self.vllm_config)
@@ -1945,6 +1948,21 @@ class GPUModelRunner(
         self.draft_token_ids_copy_stream: torch.cuda.Stream | None = None
         self.valid_sampled_token_count_cpu: torch.Tensor | None = None
         self.draft_token_ids_cpu: torch.Tensor | None = None
+        # Under async scheduling with PP micro-batches or phase separation,
+        # keep per-request CPU draft proposals across interleaved steps so
+        # non-structured or other-subset batches do not wipe them before
+        # take_draft_token_ids() is called.
+        self._async_pending_draft_copies: list[
+            tuple[
+                list[str],
+                torch.Tensor | None,
+                torch.Tensor | list[list[int]],
+                torch.Tensor | None,
+                torch.Tensor | None,
+            ]
+        ] = []
+        self._async_latest_drafts: dict[str, list[int]] = {}
+        self._async_removed_draft_req_ids: set[str] = set()
         self.num_accepted_tokens_event: torch.Event | None = None
         # Row ownership for the runner-owned accepted-token D2H snapshots.
         # Keep the request object as well as its ID so abort-and-resubmit with
@@ -2429,6 +2447,8 @@ class GPUModelRunner(
         # and handling the second as a new request.
         for req_id in scheduler_output.finished_req_ids:
             self.input_batch.remove_request(req_id)
+        if scheduler_output.finished_req_ids:
+            self._retire_async_draft_req_ids(scheduler_output.finished_req_ids)
         release = getattr(getattr(self, "model", None), "v41_release", None)
         if release is not None and scheduler_output.finished_req_ids:
             done = None
@@ -8204,7 +8224,11 @@ class GPUModelRunner(
 
         # Update spec_token_ids with real draft tokens from pre step only when
         # output_token_ids is needed (penalties or bad_words are in use).
-        if self.use_async_scheduling and self._draft_token_req_ids is not None:
+        if (
+            self.use_async_scheduling
+            and self.input_batch.sampling_metadata.spec_token_ids is not None
+            and self._has_async_draft_token_ids()
+        ):
             draft_token_ids_cpu, draft_token_req_ids = self._get_draft_token_ids_cpu()
             self.input_batch.update_async_spec_token_ids(
                 draft_token_ids_cpu,
@@ -8691,19 +8715,20 @@ class GPUModelRunner(
         num_tokens: int,
         num_reqs: int,
         force_uniform_decode: bool | None = None,
+        allow_sub_qlen: bool = False,
     ) -> bool:
         """
         Checks if it's a decode batch with same amount scheduled tokens
         across all requests.
         """
-        return (
-            (
-                (max_num_scheduled_tokens == uniform_decode_query_len)
-                and (num_tokens == max_num_scheduled_tokens * num_reqs)
-            )
-            if force_uniform_decode is None
-            else force_uniform_decode
+        if force_uniform_decode is not None:
+            return force_uniform_decode
+        qlen_ok = (
+            (1 <= max_num_scheduled_tokens <= uniform_decode_query_len)
+            if allow_sub_qlen
+            else (max_num_scheduled_tokens == uniform_decode_query_len)
         )
+        return qlen_ok and (num_tokens == max_num_scheduled_tokens * num_reqs)
 
     def _compute_force_uniform_decode(
         self,
@@ -8721,7 +8746,7 @@ class GPUModelRunner(
         ``None`` preserves the normal shape heuristic. ``False`` is only
         returned when a hybrid batch contains an unfinished prompt.
         """
-        if not self.model_config.is_hybrid:
+        if not self.model_config.is_hybrid and not self._v41_multi_qlen_graphs:
             return None
 
         for new_req in scheduler_output.scheduled_new_reqs:
@@ -8772,6 +8797,7 @@ class GPUModelRunner(
             num_tokens=num_tokens,
             num_reqs=num_reqs,
             force_uniform_decode=force_uniform_decode,
+            allow_sub_qlen=self._v41_multi_qlen_graphs,
         )
         # Encoder-decoder models only support CG for decoder_step > 0 (no enc_output
         # is present). Also, chunked-prefill is disabled, so batch are uniform.
@@ -8830,6 +8856,7 @@ class GPUModelRunner(
                 attention_context_len=attention_context_len,
                 valid_modes={CUDAGraphMode.NONE} if force_eager else valid_modes,
                 invalid_modes={CUDAGraphMode.FULL} if disable_full else None,
+                num_reqs=num_reqs,
             )
 
         def validate_attention_context_bucket(
@@ -10612,8 +10639,82 @@ class GPUModelRunner(
             self.input_batch.num_tokens_no_spec[i] = pos + 1
         self.input_batch.prev_req_id_to_index = prev_req_id_to_index
 
+    def _ensure_async_draft_cache(self) -> None:
+        if not hasattr(self, "_async_pending_draft_copies"):
+            self._async_pending_draft_copies = []
+        if not hasattr(self, "_async_latest_drafts"):
+            self._async_latest_drafts = {}
+        if not hasattr(self, "_async_removed_draft_req_ids"):
+            self._async_removed_draft_req_ids = set()
+
+    def _retire_async_draft_req_ids(self, req_ids) -> None:
+        self._ensure_async_draft_cache()
+        for req_id in req_ids:
+            self._async_latest_drafts.pop(req_id, None)
+            if self._async_pending_draft_copies:
+                self._async_removed_draft_req_ids.add(req_id)
+
+    def _has_async_draft_token_ids(self) -> bool:
+        self._ensure_async_draft_cache()
+        return bool(self._async_pending_draft_copies or self._async_latest_drafts)
+
+    def _flush_async_draft_copies(self) -> None:
+        self._ensure_async_draft_cache()
+        if not self._async_pending_draft_copies:
+            return
+        has_gpu_copy = any(
+            dev_ref is not None
+            for _, dev_ref, _, _, _ in self._async_pending_draft_copies
+        )
+        if has_gpu_copy:
+            assert self.draft_token_ids_event is not None
+            self._event_tracer.synchronize(
+                self.draft_token_ids_event,
+                "GPUModelRunner.draft_token_ids_event.synchronize",
+            )
+        for (
+            req_ids,
+            _dev_ref,
+            cpu_data,
+            _len_dev_ref,
+            lengths_cpu,
+        ) in self._async_pending_draft_copies:
+            rows = cpu_data.tolist() if isinstance(cpu_data, torch.Tensor) else cpu_data
+            if lengths_cpu is not None:
+                lengths = lengths_cpu.tolist()
+                rows = [
+                    token_ids[: max(0, min(int(length), len(token_ids)))]
+                    for token_ids, length in zip(rows, lengths, strict=True)
+                ]
+            for req_id, row in zip(req_ids, rows, strict=True):
+                if req_id not in self._async_removed_draft_req_ids:
+                    self._async_latest_drafts[req_id] = row
+        self._async_pending_draft_copies.clear()
+        self._async_removed_draft_req_ids.clear()
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
-        if not self.num_spec_tokens or not self._draft_token_req_ids:
+        if not self.num_spec_tokens:
+            return None
+        if self.use_async_scheduling:
+            if not self._has_async_draft_token_ids():
+                _dflash_ddtree_debug_log(
+                    "take draft none (async) num_spec=%s payloads=%s",
+                    self.num_spec_tokens,
+                    self._dflash_ddtree_payloads is not None,
+                )
+                return None
+            draft_token_ids, req_ids = self._get_draft_token_ids_cpu()
+            if not req_ids:
+                return None
+            ddtree_payloads = None
+            if self._dflash_ddtree_payloads is not None:
+                payloads = list(self._dflash_ddtree_payloads)
+                ddtree_payloads = [
+                    payloads[idx] if idx < len(payloads) else None
+                    for idx in range(len(req_ids))
+                ]
+            return DraftTokenIds(req_ids, draft_token_ids, ddtree_payloads)
+        if not self._draft_token_req_ids:
             _dflash_ddtree_debug_log(
                 "take draft none num_spec=%s req_ids=%s payloads=%s",
                 self.num_spec_tokens,
@@ -10652,13 +10753,96 @@ class GPUModelRunner(
     def _copy_draft_token_ids_to_cpu(
         self, scheduler_output: "SchedulerOutput", zeros_only: bool = False
     ) -> None:
-        # Check if we need to copy draft tokens to CPU. In async scheduling,
-        # we only copy when needed for structured output, penalties or bad_words.
-        if self.use_async_scheduling and not (
-            scheduler_output.has_structured_output_requests
-            or self.input_batch.sampling_metadata.output_token_ids
-        ):
+        if self.use_async_scheduling:
+            self._ensure_async_draft_cache()
+            batch_req_ids = self.input_batch.req_ids.copy()
+            # In async scheduling, only copy when needed for structured output,
+            # penalties, or bad_words. Interleaved non-structured batches must
+            # not wipe cached drafts of structured-output requests from earlier
+            # PP micro-batches or phase-separated steps.
+            if not (
+                scheduler_output.has_structured_output_requests
+                or self.input_batch.sampling_metadata.output_token_ids
+            ):
+                self._retire_async_draft_req_ids(batch_req_ids)
+                return
+            self._draft_token_req_ids = batch_req_ids
+            # Periodically drain already-completed copies (non-blocking) or
+            # bound pending queue depth.
+            if self._async_pending_draft_copies and (
+                len(self._async_pending_draft_copies) >= 16
+                or (
+                    self.draft_token_ids_event is not None
+                    and self.draft_token_ids_event.query()
+                )
+            ):
+                self._flush_async_draft_copies()
+            for req_id in batch_req_ids:
+                self._async_removed_draft_req_ids.discard(req_id)
+
+            draft_token_ids = self._draft_token_ids
+            if isinstance(draft_token_ids, list):
+                num_reqs = min(len(batch_req_ids), len(draft_token_ids))
+                self._async_pending_draft_copies.append(
+                    (
+                        batch_req_ids[:num_reqs],
+                        None,
+                        [list(row) for row in draft_token_ids[:num_reqs]],
+                        None,
+                        None,
+                    )
+                )
+                return
+            if not torch.is_tensor(draft_token_ids):
+                return
+            num_reqs = min(len(batch_req_ids), draft_token_ids.shape[0])
+            req_ids_slice = batch_req_ids[:num_reqs]
+            if zeros_only:
+                zeros_rows = [[0] * self.num_spec_tokens for _ in range(num_reqs)]
+                self._async_pending_draft_copies.append(
+                    (req_ids_slice, None, zeros_rows, None, None)
+                )
+                return
+            assert self.draft_token_ids_event is not None
+            assert self.draft_token_ids_copy_stream is not None
+            # Clone on the default stream so a subsequent VLLM_V41_PROPOSE_GRAPH
+            # replay cannot overwrite the static output tensor before the D2H
+            # copy finishes on draft_token_ids_copy_stream.
+            src = draft_token_ids[:num_reqs].clone()
+            lengths_src: torch.Tensor | None = None
+            lengths_cpu: torch.Tensor | None = None
+            if self.dspark_confidence_scheduling:
+                lengths = self._dspark_verification_lengths
+                if lengths is None:
+                    raise RuntimeError(
+                        "DSpark confidence scheduling is enabled but the "
+                        "proposer did not return verification lengths."
+                    )
+                lengths_src = lengths[:num_reqs].clone()
+                lengths_cpu = torch.empty(
+                    num_reqs,
+                    dtype=lengths_src.dtype,
+                    device="cpu",
+                    pin_memory=self.pin_memory,
+                )
+            cpu_buf = torch.empty(
+                (num_reqs, src.shape[1]),
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=self.pin_memory,
+            )
+            default_stream = torch.cuda.current_stream()
+            with torch.cuda.stream(self.draft_token_ids_copy_stream):
+                self.draft_token_ids_copy_stream.wait_stream(default_stream)
+                cpu_buf.copy_(src, non_blocking=True)
+                if lengths_src is not None and lengths_cpu is not None:
+                    lengths_cpu.copy_(lengths_src, non_blocking=True)
+                self.draft_token_ids_event.record()
+            self._async_pending_draft_copies.append(
+                (req_ids_slice, src, cpu_buf, lengths_src, lengths_cpu)
+            )
             return
+
         # We must also set the corresponding request ids.
         self._draft_token_req_ids = self.input_batch.req_ids.copy()
 
@@ -10692,6 +10876,13 @@ class GPUModelRunner(
             self.draft_token_ids_event.record()
 
     def _get_draft_token_ids_cpu(self) -> tuple[list[list[int]], list[str]]:
+        if self.use_async_scheduling:
+            self._flush_async_draft_copies()
+            if not self._async_latest_drafts:
+                return [], []
+            req_ids = list(self._async_latest_drafts.keys())
+            draft_token_ids = [list(row) for row in self._async_latest_drafts.values()]
+            return draft_token_ids, req_ids
         if isinstance(self._draft_token_ids, list):
             req_ids = self._draft_token_req_ids
             if req_ids is None:
@@ -10794,6 +10985,7 @@ class GPUModelRunner(
         aux_hidden_states,
         sampling_metadata,
         slot_mappings,
+        active_steps: int | None = None,
     ) -> torch.Tensor:
         """VLLM_V41_PROPOSE_GRAPH: the padded drafter round (input preparation
         through the greedy draft) as one CUDA graph per request count and
@@ -10880,8 +11072,18 @@ class GPUModelRunner(
             # and a graph keeps chunk-sized static copies (~1.5 GB each at
             # 4K tokens) alive, so such steps run eagerly.
             return round_fn(inputs)
-        key = (cad.num_reqs, cad.num_actual_tokens, cad.max_query_len)
-        return self._v41_propose_graph(key, round_fn, inputs)
+        eff_steps = (
+            self.num_spec_tokens
+            if active_steps is None
+            else max(0, min(self.num_spec_tokens, int(active_steps)))
+        )
+        key = (cad.num_reqs, cad.num_actual_tokens, cad.max_query_len, eff_steps)
+        prev_steps = getattr(drafter, "_v41_active_steps", None)
+        drafter._v41_active_steps = eff_steps
+        try:
+            return self._v41_propose_graph(key, round_fn, inputs)
+        finally:
+            drafter._v41_active_steps = prev_steps
 
     def propose_draft_token_ids(
         self,
@@ -11129,6 +11331,7 @@ class GPUModelRunner(
                         aux_hidden_states,
                         sampling_metadata,
                         slot_mappings,
+                        active_steps=getattr(scheduler_output, "next_spec_steps", None),
                     )
                 else:
                     (
@@ -11211,18 +11414,27 @@ class GPUModelRunner(
             else:
                 mm_embed_inputs = None
 
-            draft_token_ids = self.drafter.propose(
-                target_token_ids=target_token_ids,
-                target_positions=target_positions,
-                target_hidden_states=target_hidden_states,
-                next_token_ids=next_token_ids,
-                token_indices_to_sample=token_indices_to_sample,
-                sampling_metadata=sampling_metadata,
-                common_attn_metadata=common_attn_metadata,
-                mm_embed_inputs=mm_embed_inputs,
-                num_rejected_tokens_gpu=num_rejected_tokens_gpu,
-                slot_mappings=slot_mappings,
-            )
+            _v41_prev_steps = getattr(self.drafter, "_v41_active_steps", None)
+            _v41_next_steps = getattr(scheduler_output, "next_spec_steps", None)
+            if _v41_next_steps is not None:
+                self.drafter._v41_active_steps = max(
+                    0, min(self.num_spec_tokens, int(_v41_next_steps))
+                )
+            try:
+                draft_token_ids = self.drafter.propose(
+                    target_token_ids=target_token_ids,
+                    target_positions=target_positions,
+                    target_hidden_states=target_hidden_states,
+                    next_token_ids=next_token_ids,
+                    token_indices_to_sample=token_indices_to_sample,
+                    sampling_metadata=sampling_metadata,
+                    common_attn_metadata=common_attn_metadata,
+                    mm_embed_inputs=mm_embed_inputs,
+                    num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+                    slot_mappings=slot_mappings,
+                )
+            finally:
+                self.drafter._v41_active_steps = _v41_prev_steps
             if (
                 self._diagnostics.channels["mtp_step"].policy.directory
                 and spec_config.method == "mtp"
@@ -11907,7 +12119,18 @@ class GPUModelRunner(
         # When setting max_query_len = 1, we switch to and capture the optimized
         # routine of FA2 for pure decode, i.e., Flashdecode + an optimization
         # for GQA/MQA.
-        max_query_len = self.uniform_decode_query_len if uniform_decode else num_tokens
+        if (
+            uniform_decode
+            and batch_descriptor_override is not None
+            and batch_descriptor_override.uniform
+            and batch_descriptor_override.num_reqs
+            and num_tokens % batch_descriptor_override.num_reqs == 0
+        ):
+            max_query_len = num_tokens // batch_descriptor_override.num_reqs
+        else:
+            max_query_len = (
+                self.uniform_decode_query_len if uniform_decode else num_tokens
+            )
 
         # Set num_scheduled_tokens based on num_tokens and max_num_seqs
         # for dummy run with LoRA so that the num_reqs collectively
