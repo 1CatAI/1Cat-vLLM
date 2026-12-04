@@ -1104,7 +1104,7 @@ class Qwen4ExpModel(nn.Module):
         multi_hidden, sample_hidden_states, _ = final_mix(
             hidden_states, block_output, injection
         )
-        if hc_sequence_parallel:
+        if hc_sequence_parallel and sample_hidden_states is not None:
             sample_hidden_states = sample_hidden_states[: positions.shape[-1]]
         if self._mtp_hidden_buffer is not None:
             if hc_sequence_parallel:
