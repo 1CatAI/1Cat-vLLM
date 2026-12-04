@@ -2593,7 +2593,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         if (
             getattr(self, "_prefill_short_conv", False)
             and current_platform.is_device_capability(70)
-            and hidden_size == 10240
+            and hidden_size in (8192, 10240)
             and state_len == 9
             and self.short_conv_dilation == 3
             and conv_weights.shape == (hidden_size, 4)
@@ -3238,11 +3238,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         input_ids = snapshot_ple_diagnostic(
             input_ids, self.prefix + ":02_input_ids", diagnostic
         )
-        expected_rows = (
-            (input_ids.shape[0] + 3) // 4
-            if hc_sequence_parallel
-            else input_ids.shape[0]
-        )
+        if hc_sequence_parallel:
+            from vllm.distributed import get_tp_group
+
+            tp_size = get_tp_group().world_size
+            expected_rows = (input_ids.shape[0] + tp_size - 1) // tp_size
+        else:
+            tp_size = 1
+            expected_rows = input_ids.shape[0]
         if expected_rows != hidden_states.shape[0]:
             raise ValueError(
                 f"PLE expects {expected_rows} hidden rows for "
@@ -3268,7 +3271,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
 
                 normalized = hc_sequence_allgather_rows(normalized, input_ids.shape[0])
                 conv_output = torch.ops.vllm.qwen4_exp_ple_short_conv_rows(
-                    normalized, self.prefix, get_tp_group().rank_in_group, 4
+                    normalized, self.prefix, get_tp_group().rank_in_group, tp_size
                 )
                 return gated_value + conv_output
             torch.ops.vllm.qwen4_exp_ple_short_conv_add_inplace(
@@ -3344,7 +3347,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             # Each TP owner emits only its residual rows. The existing family
             # still reads the full causal input and commits every base state.
             conv_output = torch.ops.vllm.qwen4_exp_ple_short_conv_rows(
-                normalized, self.prefix, get_tp_group().rank_in_group, 4
+                normalized, self.prefix, get_tp_group().rank_in_group, tp_size
             )
         else:
             conv_output = torch.zeros_like(normalized)

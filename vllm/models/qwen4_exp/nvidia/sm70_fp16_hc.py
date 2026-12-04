@@ -1058,6 +1058,61 @@ def _sharded_hc_project_sequence_rows(
         return peer_owner.project_sequence_rows(
             x, down, up, order, defer_pull=defer_pull
         )
+    if (
+        peer_owner is not None
+        and peer_owner.group is group
+        and getattr(peer_owner, "p2p_enabled", False)
+        and getattr(peer_owner, "hidden_size", 0) == 2048
+        and x.ndim == 2
+        and x.shape[0] > 0
+        and x.shape[1] == 8192
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and not torch.cuda.is_current_stream_capturing()
+        and hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_split_silu_h256")
+    ):
+        w_key = (int(down.data_ptr()), int(up.data_ptr()))
+        cache = getattr(peer_owner, "_h2048_sharded_cache", None)
+        cached = cache.get(w_key) if cache is not None else None
+        if cached is not None:
+            full_down_ord, full_up_ord = cached
+        else:
+            local_down, local_up = _unpack_hc_storage(down, up)
+            width = int(local_down.shape[0])
+            full_down_raw = group.all_gather(local_down, dim=0)
+            del local_down
+            full_up_raw = group.all_gather(local_up, dim=0)
+            del local_up
+            full_down_ord = torch.zeros(
+                (272, 8192), dtype=torch.float16, device=x.device
+            )
+            d_ranks = full_down_raw.view(4, width, 8192)
+            full_down_ord[:256].copy_(d_ranks[list(order), :64, :].reshape(256, 8192))
+            if width >= 68:
+                full_down_ord[256:260].copy_(d_ranks[order[3], 64:68, :])
+            del full_down_raw
+            full_up_ord = (
+                full_up_raw.view(4, 4, 512, 256)[list(order)]
+                .transpose(0, 1)
+                .contiguous()
+                .view(8192, 256)
+            )
+            del full_up_raw
+            if cache is not None and getattr(
+                peer_owner, "_can_cache_h2048_sharded", False
+            ):
+                cache[w_key] = (full_down_ord, full_up_ord)
+        m = x.shape[0]
+        down_out = torch.mm(x, full_down_ord.T)
+        lora = torch.empty((m, 256), dtype=torch.float16, device=x.device)
+        injection = torch.empty((m, 4), dtype=torch.float16, device=x.device)
+        torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(lora, injection, down_out)
+        del down_out
+        if peer_owner.can_up_gate_mix_h2048(x, lora, full_up_ord):
+            block = peer_owner.up_gate_mix_h2048_allgather(
+                x, lora, full_up_ord, defer_pull=defer_pull
+            )
+            return block, injection
     local_down, local_up = _unpack_hc_storage(down, up)
     lora_width = local_up.shape[1] // 4
     full_down = group.all_gather(local_down, dim=0)

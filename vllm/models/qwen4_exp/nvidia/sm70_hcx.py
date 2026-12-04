@@ -83,8 +83,8 @@ _LANE_R = [(L & 3) + (4 if L & 16 else 0) for L in range(32)]
 _LANE_Q = [(L >> 2) & 3 for L in range(32)]
 
 
-def register_output_projection(name, layer, defer):
-    _OUTPUT_PROJECTIONS[name] = (layer, defer)
+def register_output_projection(name, layer, defer, *, prefill_only: bool = False):
+    _OUTPUT_PROJECTIONS[name] = (layer, defer, prefill_only)
 
 
 def register_moe_runner(name, runner):
@@ -98,14 +98,16 @@ def register_fused_moe_block(name, moe_block):
 def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
     # Resolve actual M inside the opaque op, rather than freezing a decode
     # choice while compiling a range that also includes C4 and prefill.
-    layer, defer = _OUTPUT_PROJECTIONS[name]
-    if 0 < x.shape[0] <= HCX_BATCH_M and defer:
+    entry = _OUTPUT_PROJECTIONS[name]
+    layer, defer = entry[0], entry[1]
+    prefill_only = entry[2] if len(entry) > 2 else False
+    if not prefill_only and 0 < x.shape[0] <= HCX_BATCH_M and defer:
         return torch.nn.functional.pad(x, (0, layer.output_size - x.shape[1]))
     if (
         hc_prefill_sequence_parallel_active()
         and x.ndim == 2
         and x.shape[0] >= 320
-        and layer.output_size == 2560
+        and layer.output_size in (2048, 2560)
         and getattr(layer, "bias", None) is None
         and not getattr(layer, "reduce_results", False)
         and not torch.cuda.is_current_stream_capturing()
@@ -121,13 +123,14 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
         if (
             owner is not None
             and getattr(owner, "p2p_enabled", False)
+            and layer.output_size == getattr(owner, "hidden_size", 2560)
             and isinstance(
                 getattr(layer, "quant_method", None),
                 (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod),
             )
             and isinstance(w, torch.Tensor)
             and w.ndim == 2
-            and w.shape == (2560, x.shape[1])
+            and w.shape == (layer.output_size, x.shape[1])
             and w.dtype == x.dtype == torch.float16
             and w.device == x.device
             and x.is_contiguous()
@@ -149,10 +152,9 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
                 )
                 return out_slice
     projected, _ = layer(x)
-    if (
-        x.shape[0] > HCX_BATCH_M
-        and not hc_prefill_sequence_parallel_active()
-        and not can_defer_ll_allreduce(x.shape[0])
+    if not hc_prefill_sequence_parallel_active() and (
+        prefill_only
+        or (x.shape[0] > HCX_BATCH_M and not can_defer_ll_allreduce(x.shape[0]))
     ):
         from vllm.distributed import tensor_model_parallel_all_reduce
 
@@ -161,20 +163,20 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
 
 
 def _output_projection_fake(x: torch.Tensor, name: str) -> torch.Tensor:
-    layer, _ = _OUTPUT_PROJECTIONS[name]
+    layer = _OUTPUT_PROJECTIONS[name][0]
     return x.new_empty((x.shape[0], layer.output_size))
 
 
 def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> None:
-    layer, defer = _OUTPUT_PROJECTIONS[name]
+    entry = _OUTPUT_PROJECTIONS[name]
+    layer, defer = entry[0], entry[1]
+    prefill_only = entry[2] if len(entry) > 2 else False
     rows = x.shape[0]
-    if 0 < rows <= HCX_BATCH_M and defer:
+    if not prefill_only and 0 < rows <= HCX_BATCH_M and defer:
         out[:, : x.shape[1]].copy_(x)
         return
-    needs_allreduce = (
-        rows > HCX_BATCH_M
-        and not hc_prefill_sequence_parallel_active()
-        and not can_defer_ll_allreduce(rows)
+    needs_allreduce = not hc_prefill_sequence_parallel_active() and (
+        prefill_only or (rows > HCX_BATCH_M and not can_defer_ll_allreduce(rows))
     )
     from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 

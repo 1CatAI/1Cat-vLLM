@@ -343,6 +343,20 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
                          int64_t num_tokens, int64_t splitk, int64_t nacc,
                          int64_t scale_mode);
 
+void skinny_moe_qpn_prefill_sm70(
+    torch::Tensor output, torch::Tensor x, torch::Tensor topk_ids,
+    torch::Tensor topk_weights, torch::Tensor w1_codes, torch::Tensor w1_scales,
+    torch::Tensor g1, torch::Tensor w2_codes, torch::Tensor w2_scales,
+    torch::Tensor g2, torch::Tensor ws_counts, torch::Tensor ws_offsets,
+    torch::Tensor ws_cursors, torch::Tensor ws_sorted_tok,
+    torch::Tensor ws_sorted_wt, torch::Tensor ws_tile_exp,
+    torch::Tensor ws_tile_start, torch::Tensor ws_tile_count,
+    torch::Tensor ws_num_tiles, torch::Tensor ws_act,
+    torch::Tensor ws_accum_f32, int64_t scale_mode,
+    std::optional<torch::Tensor> shared_out = std::nullopt,
+    std::optional<torch::Tensor> shared_gate_logits = std::nullopt,
+    bool scale_0125 = false);
+
 void nvfp4_qpn2_gated_sm70_out(torch::Tensor out, torch::Tensor input,
                                torch::Tensor codes, torch::Tensor scales,
                                double global_scale, int64_t split_k,

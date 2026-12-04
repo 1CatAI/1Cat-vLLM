@@ -69,7 +69,7 @@ def select_original_prefill_threads(
         and v.shape[3] == 128
         and q.shape[2] >= 4
         and q.shape[2] % 4 == 0
-        and v.shape[2] == 3 * q.shape[2]
+        and v.shape[2] in (2 * q.shape[2], 3 * q.shape[2])
         and current_platform.is_device_capability(70)
         else 128
     )
@@ -198,7 +198,6 @@ def flashqla_sm70_chunk_gated_delta_rule(
             os.getenv("FN_DISABLE_CUSTOM_GDN", "0") != "1"
             and has_sm70_flashnext_prefill_ops()
             and current_platform.is_device_capability(70)
-            and chunk_offsets is None
             and (not inplace_final_state or state_contiguous)
             and q_arg.shape[0] == 1
             and q_arg.shape[1] >= 256
@@ -206,9 +205,9 @@ def flashqla_sm70_chunk_gated_delta_rule(
             and v_arg.ndim == 4
             and q_arg.shape[3] == 128
             and v_arg.shape[3] == 128
-            and h_k >= 4
-            and h_k % 4 == 0
-            and h_v == 3 * h_k
+            and h_k >= 1
+            and h_v >= h_k
+            and h_v % h_k == 0
             and k_arg.shape == q_arg.shape
             and v_arg.shape == (1, q_arg.shape[1], h_v, 128)
             and q_arg.dtype == k_arg.dtype == v_arg.dtype == torch.float16
@@ -226,26 +225,28 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 else chunk_indices.to(cu_arg.dtype).contiguous()
             )
             t_len = int(q_arg.shape[1])
-            n_groups = h_k // 4
             ws_cache = getattr(flashqla_sm70_chunk_gated_delta_rule, "_fn_ws", None)
             if ws_cache is None:
                 ws_cache = {}
                 flashqla_sm70_chunk_gated_delta_rule._fn_ws = ws_cache  # type: ignore[attr-defined]
             dev_idx = q_arg.device.index or 0
-            ent = ws_cache.get(dev_idx)
+            ws_key = (dev_idx, h_v)
+            ent = ws_cache.get(ws_key)
             if ent is None or ent[0] < t_len:
                 cap = max(t_len, 4096)
                 ent = (
                     cap,
                     torch.empty(
-                        (1, cap, 12, 64), dtype=torch.float16, device=q_arg.device
+                        (1, cap, h_v, 64), dtype=torch.float16, device=q_arg.device
                     ),
                     torch.empty(
-                        (1, cap, 12, 64), dtype=torch.float16, device=q_arg.device
+                        (1, cap, h_v, 64), dtype=torch.float16, device=q_arg.device
                     ),
-                    torch.empty((1, cap, 12), dtype=torch.float32, device=q_arg.device),
+                    torch.empty(
+                        (1, cap, h_v), dtype=torch.float32, device=q_arg.device
+                    ),
                 )
-                ws_cache[dev_idx] = ent
+                ws_cache[ws_key] = ent
             a_bar_buf = ent[1][:, :t_len]
             p_buf = ent[2][:, :t_len]
             g_cs_buf = ent[3][:, :t_len]
@@ -272,143 +273,67 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 else None
             )
 
-            def _run_group(
-                q_g: torch.Tensor,
-                k_g: torch.Tensor,
-                v_g: torch.Tensor,
-                g_g: torch.Tensor,
-                b_g: torch.Tensor,
-                st_g: torch.Tensor,
-                st_idx_g: torch.Tensor | None,
-                out_g: torch.Tensor,
-                fin_g: torch.Tensor | None,
-            ) -> None:
-                if os.getenv("FN_DISABLE_FUSED_KKT", "0") == "1":
-                    from flash_qla.ops.gated_delta_rule.chunk import (
-                        _load_hopper_backend,
-                    )
+            if os.getenv("FN_DISABLE_FUSED_KKT", "0") == "1":
+                from flash_qla.ops.gated_delta_rule.chunk import (
+                    _load_hopper_backend,
+                )
 
-                    chunk_local_cumsum, _, _, _, _, kkt_solve, _ = (
-                        _load_hopper_backend()
-                    )
-                    g_cs_local = chunk_local_cumsum(
-                        g_g, chunk_size=64, cu_seqlens=cu_arg, chunk_indices=ci_arg
-                    )
-                    a_bar_local = kkt_solve(
-                        k=k_g, b=b_g, cu_seqlens=cu_arg, chunk_indices=ci_arg
-                    )
-                    torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_sm70(
-                        q_g,
-                        k_g,
-                        v_g,
-                        a_bar_local,
-                        p_buf,
-                        g_cs_local,
-                        b_g,
-                        st_g,
-                        cu_arg,
-                        ci_arg,
-                        st_idx_g,
-                        has_init_arg,
-                        out_g,
-                        fin_g,
-                        float(q.shape[-1] ** -0.5),
-                        True,
-                        True,
-                        bool(inplace_final_state),
-                        need_store,
-                    )
-                else:
-                    torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_fused_sm70(
-                        q_g,
-                        k_g,
-                        v_g,
-                        a_bar_buf,
-                        p_buf,
-                        g_cs_buf,
-                        g_g,
-                        b_g,
-                        st_g,
-                        cu_arg,
-                        ci_arg,
-                        st_idx_g,
-                        has_init_arg,
-                        out_g,
-                        fin_g,
-                        float(q.shape[-1] ** -0.5),
-                        True,
-                        True,
-                        bool(inplace_final_state),
-                        need_store,
-                    )
-
-            if n_groups == 1:
-                _run_group(
+                chunk_local_cumsum, _, _, _, _, kkt_solve, _ = _load_hopper_backend()
+                g_cs_local = chunk_local_cumsum(
+                    g_arg, chunk_size=64, cu_seqlens=cu_arg, chunk_indices=ci_arg
+                )
+                a_bar_local = kkt_solve(
+                    k=k_arg, b=beta_arg, cu_seqlens=cu_arg, chunk_indices=ci_arg
+                )
+                torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_sm70(
                     q_arg,
                     k_arg,
                     v_arg,
+                    a_bar_local,
+                    p_buf,
+                    g_cs_local,
+                    beta_arg,
+                    state_arg,
+                    cu_arg,
+                    ci_arg,
+                    st_idx_arg,
+                    has_init_arg,
+                    out,
+                    final_state,
+                    float(q.shape[-1] ** -0.5),
+                    True,
+                    True,
+                    bool(inplace_final_state),
+                    need_store,
+                )
+            else:
+                torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_fused_sm70(
+                    q_arg,
+                    k_arg,
+                    v_arg,
+                    a_bar_buf,
+                    p_buf,
+                    g_cs_buf,
                     g_arg,
                     beta_arg,
                     state_arg,
+                    cu_arg,
+                    ci_arg,
                     st_idx_arg,
+                    has_init_arg,
                     out,
                     final_state,
+                    float(q.shape[-1] ** -0.5),
+                    True,
+                    True,
+                    bool(inplace_final_state),
+                    need_store,
                 )
-            else:
-                # TP2 (H_k=8, H_v=24) / TP1 (H_k=16, H_v=48): run independent
-                # (4, 12)-head groups through the native 80-CTA HMMA kernel.
-                # Gather only active batch slots to avoid copying the full pool.
-                if st_idx_arg is not None:
-                    active_idx = st_idx_arg[:real_batch]
-                    valid_slots = active_idx >= 0
-                    safe_idx = active_idx.clamp(min=0)
-                    active_state = state_arg.index_select(0, safe_idx)
-                else:
-                    active_idx = None
-                    valid_slots = None
-                    safe_idx = None
-                    active_state = state_arg[:real_batch]
-
-                for grp in range(n_groups):
-                    k0, k1 = grp * 4, (grp + 1) * 4
-                    v0, v1 = grp * 12, (grp + 1) * 12
-                    q_g = q_arg[:, :, k0:k1, :].contiguous()
-                    k_g = k_arg[:, :, k0:k1, :].contiguous()
-                    v_g = v_arg[:, :, v0:v1, :].contiguous()
-                    g_g = g_arg[:, :, v0:v1].contiguous()
-                    b_g = beta_arg[:, :, v0:v1].contiguous()
-                    st_g = active_state[:, v0:v1, :, :].contiguous()
-                    out_g = torch.empty(
-                        (1, t_len, 12, 128), dtype=out.dtype, device=out.device
-                    )
-                    fin_g = (
-                        torch.empty(
-                            (real_batch, 12, 128, 128),
-                            dtype=torch.float32,
-                            device=q_arg.device,
-                        )
-                        if final_state is not None
-                        else None
-                    )
-                    _run_group(q_g, k_g, v_g, g_g, b_g, st_g, None, out_g, fin_g)
-                    out[:, :, v0:v1, :].copy_(out_g)
-                    if inplace_final_state:
-                        active_state[:, v0:v1, :, :].copy_(st_g)
-                    if final_state is not None and fin_g is not None:
-                        final_state[:, v0:v1, :, :].copy_(fin_g)
-
-                if inplace_final_state:
-                    if active_idx is not None and valid_slots is not None:
-                        valid_idx = active_idx[valid_slots].long()
-                        state_arg.index_copy_(0, valid_idx, active_state[valid_slots])
-                    else:
-                        state_arg[:real_batch].copy_(active_state)
             log_runtime_route_once(
-                "Using native SM70 80-CTA HMMA GDN chunk prefill path "
-                "(H_k=%d, H_v=%d, groups=%d).",
+                "Using native SM70 HMMA GDN chunk prefill path "
+                "(H_k=%d, H_v=%d, single-pass).",
                 h_k,
                 h_v,
-                n_groups,
             )
         else:
             _, _, out, _, final_state = chunk_gated_delta_rule_fwd_sm70_tilelang(

@@ -58,6 +58,93 @@ from .sm70_fp16_hc import (
 from .sm70_hcx import HCX_BATCH_M, can_defer_ll_allreduce, get_ll_allreduce_comm
 
 
+def _qwen4_hc_project_h2048_fused(
+    xn: torch.Tensor,
+    down_w: torch.Tensor,
+    up_w: torch.Tensor,
+    use_combine: bool,
+    p2p_allgather: bool,
+    defer_min_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m = xn.shape[0]
+    xn_c = xn if xn.is_contiguous() else xn.contiguous()
+    down_out = torch.nn.functional.linear(xn_c, down_w)
+    if m >= 32 and not torch.cuda.is_current_stream_capturing():
+        lora = torch.empty((m, 256), dtype=torch.float16, device=xn_c.device)
+        if use_combine:
+            injection = torch.empty((m, 4), dtype=torch.float16, device=xn_c.device)
+            torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(lora, injection, down_out)
+        else:
+            injection = xn_c.new_empty((0, 4))
+            torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(lora, None, down_out)
+        if p2p_allgather:
+            from vllm.runtime_resources import current_runtime_resources
+
+            resources = current_runtime_resources()
+            owner = resources.get("hc_prefill_peer") if resources is not None else None
+            if owner is not None and owner.can_up_gate_mix_h2048(xn_c, lora, up_w):
+                defer_pull = bool(defer_min_m > 0 and (4 * m) >= defer_min_m)
+                block = owner.up_gate_mix_h2048_allgather(
+                    xn_c, lora, up_w, defer_pull=defer_pull
+                )
+                return block, injection
+        block = torch.empty((m, 2048), dtype=torch.float16, device=xn_c.device)
+        torch.ops.vllm_sm70_fn_prefill.hc_up_gate_mix_h2048(block, xn_c, lora, up_w)
+        if p2p_allgather:
+            from vllm.distributed import get_tp_group
+
+            from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
+
+            block = hc_sequence_allgather_rows(
+                block, block.shape[0] * get_tp_group().world_size
+            )
+        return block, injection
+
+    if use_combine:
+        lora = down_out[:, :256].contiguous()
+        injection = down_out[:, 256:260].contiguous()
+    else:
+        lora = down_out
+        injection = xn_c.new_empty((0, 4))
+    lora = hc_silu(lora, 4)
+    gate = torch.nn.functional.linear(lora, up_w)
+    block = hc_gate_mix(xn_c, gate, 4)
+    if p2p_allgather:
+        from vllm.distributed import get_tp_group
+
+        from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
+
+        block = hc_sequence_allgather_rows(
+            block, block.shape[0] * get_tp_group().world_size
+        )
+    return block, injection
+
+
+def _qwen4_hc_project_h2048_fused_fake(
+    xn: torch.Tensor,
+    down_w: torch.Tensor,
+    up_w: torch.Tensor,
+    use_combine: bool,
+    p2p_allgather: bool,
+    defer_min_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del down_w, up_w, defer_min_m
+    from vllm.distributed import get_tensor_model_parallel_world_size
+
+    m = xn.shape[0]
+    out_m = m * get_tensor_model_parallel_world_size() if p2p_allgather else m
+    block = xn.new_empty((out_m, 2048))
+    injection = xn.new_empty((m, 4)) if use_combine else xn.new_empty((0, 4))
+    return block, injection
+
+
+direct_register_custom_op(
+    op_name="qwen4_hc_project_h2048_fused",
+    op_func=_qwen4_hc_project_h2048_fused,
+    fake_impl=_qwen4_hc_project_h2048_fused_fake,
+)
+
+
 # ---------------------------------------------------------------------------
 # Gated-residual variant
 # ---------------------------------------------------------------------------
@@ -157,12 +244,73 @@ class GatedResidual(nn.Module):
                 layer.weight._vllm_keep_on_cpu = True
                 layer._hc_cpu_staging = True
 
+    def _project_h2048_fused(
+        self, xn: torch.Tensor, *, p2p_allgather: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
+
+        if is_sm70_decode_graph_compiling():
+            return None
+        if not (
+            self.hidden_size == 2048
+            and self.hc_count == 4
+            and self.lora_rank == 256
+            and xn.ndim == 2
+            and xn.shape[1] == 8192
+            and xn.is_cuda
+            and xn.dtype == torch.float16
+        ):
+            return None
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+        if not (
+            has_sm70_flashnext_prefill_ops()
+            and hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_split_silu_h256")
+            and hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_up_gate_mix_h2048")
+        ):
+            return None
+        down_mod = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        down_w = getattr(down_mod, "weight", None)
+        up_w = getattr(self.input_mix_weight_up, "weight", None)
+        if not (
+            isinstance(down_w, torch.Tensor)
+            and isinstance(up_w, torch.Tensor)
+            and getattr(down_mod, "bias", None) is None
+            and getattr(self.input_mix_weight_up, "bias", None) is None
+            and down_w.ndim == 2
+            and down_w.shape[1] == 8192
+            and down_w.dtype == torch.float16
+            and down_w.is_cuda
+            and up_w.shape == (8192, 256)
+            and up_w.dtype == torch.float16
+            and up_w.is_cuda
+            and up_w.is_contiguous()
+        ):
+            return None
+        min_m = int(getattr(self, "_defer_ag_peers_min_m", 0))
+        block, injection = torch.ops.vllm.qwen4_hc_project_h2048_fused(
+            xn,
+            down_w,
+            up_w,
+            bool(self.use_combine),
+            bool(p2p_allgather),
+            min_m,
+        )
+        return block, (injection if self.use_combine else None)
+
     def _project(self, xn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         if hasattr(self, "hc_shard_down"):
             block, injection = sharded_hc_project(
                 xn, self.hc_shard_down, self.hc_shard_up
             )
             return block, injection if self.use_combine else None
+        fused_h2048 = self._project_h2048_fused(xn, p2p_allgather=False)
+        if fused_h2048 is not None:
+            return fused_h2048
         if self.use_combine:
             fused_fp16 = maybe_apply_qwen38_sm70_fp16_fused_hc(
                 self.input_mix_weight_down_block_inject,
@@ -234,16 +382,30 @@ class GatedResidual(nn.Module):
                 self._hcx_up = pack_up(up.data, runtime.logical_rank).to(device)
 
     def _sequence_parallel_project(self, normalized):
-        from .sm70_fp16_hc import sharded_hc_project_sequence_rows
+        if hasattr(self, "hc_shard_down"):
+            from .sm70_fp16_hc import sharded_hc_project_sequence_rows
 
-        if not hasattr(self, "hc_shard_down"):
-            raise ValueError("HC sequence rows require prepared sharded weights")
-        min_m = int(getattr(self, "_defer_ag_peers_min_m", 0))
-        block, injection = sharded_hc_project_sequence_rows(
-            normalized,
-            self.hc_shard_down,
-            self.hc_shard_up,
-            min_m,
+            min_m = int(getattr(self, "_defer_ag_peers_min_m", 0))
+            block, injection = sharded_hc_project_sequence_rows(
+                normalized,
+                self.hc_shard_down,
+                self.hc_shard_up,
+                min_m,
+            )
+            return block, injection if self.use_combine else None
+        # Replicated-weight sequence-parallel HC (e.g. Qwen4-35B TP2/TP4):
+        # run local [M/TP, 8192] projection + fused up/gate-mix, then AllGather
+        # [M/TP, H] -> [M, H] across TP ranks.
+        fused = self._project_h2048_fused(normalized, p2p_allgather=True)
+        if fused is not None:
+            return fused
+        from vllm.distributed import get_tp_group
+
+        from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
+
+        local_block, injection = self._project(normalized)
+        block = hc_sequence_allgather_rows(
+            local_block, local_block.shape[0] * get_tp_group().world_size
         )
         return block, injection if self.use_combine else None
 
@@ -259,18 +421,24 @@ class GatedResidual(nn.Module):
 
         group = get_tp_group()
         first, second = self._partial_pair(block_output)
-        if getattr(self, "_partial_inputs", False):
+        if getattr(self, "_partial_inputs", False) or getattr(
+            self, "_prefill_seq_partial", False
+        ):
             if second is not None:
                 source = first.float() + second.float()
                 return group.reduce_scatter(source, dim=0).to(first.dtype)
             return group.reduce_scatter(first, dim=0)
-        return first.reshape(4, -1, first.shape[-1])[group.rank_in_group]
+        return first.reshape(group.world_size, -1, first.shape[-1])[group.rank_in_group]
 
     def sequence_parallel_combine(self, hidden_states, block_output, injection):
         from .sm70_hc_prefill_peer import hc_sequence_combine_norm
 
         separate = isinstance(block_output, tuple)
         first, second = block_output if separate else (block_output, None)
+        is_partial = bool(
+            getattr(self, "_partial_inputs", False)
+            or getattr(self, "_prefill_seq_partial", False)
+        )
         hidden, _ = hc_sequence_combine_norm(
             hidden_states,
             first,
@@ -278,7 +446,7 @@ class GatedResidual(nn.Module):
             self.hc_norm.weight,
             self.config.rms_norm_eps,
             getattr(self, "_hcx_moe_payload", False) and not separate,
-            getattr(self, "_partial_inputs", False),
+            is_partial,
             False,
             second,
         )
@@ -289,6 +457,10 @@ class GatedResidual(nn.Module):
 
         separate = isinstance(block_output, tuple)
         first, second = block_output if separate else (block_output, None)
+        is_partial = bool(
+            getattr(self, "_partial_inputs", False)
+            or getattr(self, "_prefill_seq_partial", False)
+        )
         hidden, normalized = hc_sequence_combine_norm(
             hidden_states,
             first,
@@ -296,7 +468,7 @@ class GatedResidual(nn.Module):
             self.hc_norm.weight,
             self.config.rms_norm_eps,
             getattr(self, "_hcx_moe_payload", False) and not separate,
-            getattr(self, "_partial_inputs", False),
+            is_partial,
             True,
             second,
         )

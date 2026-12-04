@@ -134,7 +134,7 @@ class QSAIndexer(nn.Module):
         parallel = vllm_config.parallel_config
         if (
             vllm_config.kernel_config.sm70_sparse.qsa_prefill_tp_rows
-            and parallel.tensor_parallel_size == 4
+            and parallel.tensor_parallel_size in (2, 4)
             and parallel.decode_context_parallel_size in (1, 2)
             and parallel.prefill_context_parallel_size == 1
         ):
