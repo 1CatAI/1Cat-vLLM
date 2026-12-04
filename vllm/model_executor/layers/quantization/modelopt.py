@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any
 
@@ -125,6 +126,60 @@ QUANT_ALGOS = [
     "MIXED_PRECISION",
 ]
 KV_CACHE_QUANT_ALGOS = ["FP8", "NVFP4"]
+
+
+_SM70_PREFILL_TWIN_MIN_TOKENS = int(
+    os.environ.get("VLLM_SM70_SKINNY_PREFILL_TWIN_MIN_TOKENS", "256")
+)
+
+
+def _sm70_prefill_twin(method, layer):
+    """TurboMind expert banks beside the skinny ones, for long prefill chunks.
+
+    The skinny kernels are built for decode-sized batches (M <= 64 rows); a
+    prefill chunk of thousands of tokens runs them hundreds of times over. The
+    TurboMind grouped GEMM (``nvfp4_moe_dense_stage_sm70_out``) is admitted for
+    the E256 / H2048 / I128-512 shards (Qwen3.6-35B-A3B, Qwen4-35B-A3B) and is
+    a tensor-core kernel. It needs its own weight layout, so the experts are
+    prepared once more on a shadow of the layer (about the size of the routed
+    experts again). VLLM_SM70_SKINNY_PREFILL_TWIN=0 turns it off.
+    """
+    if os.environ.get("VLLM_SM70_SKINNY_PREFILL_TWIN", "1") == "0":
+        return None
+    if not sm70_tm.is_exact_sm70_cuda_platform():
+        return None
+    moe = method.moe
+    if not (
+        int(moe.num_experts) == 256
+        and int(moe.hidden_dim) == 2048
+        and int(moe.intermediate_size_per_partition) in (128, 256, 512)
+        and int(moe.experts_per_token) == 8
+    ):
+        return None
+    from vllm.model_executor.layers.quantization.nvfp4_sm70_moe import (
+        ModelOptNvFp4SM70MoEMethod,
+    )
+
+    shadow = object.__new__(type(layer))
+    shadow.__dict__ = dict(layer.__dict__)
+    shadow._parameters = {
+        name: (
+            None
+            if param is None
+            else torch.nn.Parameter(param.data.clone(), requires_grad=False)
+        )
+        for name, param in layer._parameters.items()
+    }
+    shadow._buffers = dict(layer._buffers)
+    shadow._modules = dict(layer._modules)
+    legacy = ModelOptNvFp4SM70MoEMethod(method.quant_config, moe)
+    legacy.process_weights_after_loading(shadow)
+    logger.info_once(
+        "SM70 skinny NVFP4 MoE: chunks of %d+ tokens use the TurboMind grouped "
+        "prefill GEMM (twin expert banks).",
+        _SM70_PREFILL_TWIN_MIN_TOKENS,
+    )
+    return legacy, shadow
 
 
 def _sm70_moe_backend_requested_explicitly(layer) -> bool:
@@ -1805,6 +1860,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                 layer._replace_quant_method(fallback)
                 layer.base_quant_method = fallback
                 return
+            self._sm70_prefill_twin = _sm70_prefill_twin(self, layer)
 
         # Use a single gscale for w13.
         if self.moe.is_act_and_mul and not torch.allclose(
@@ -1910,6 +1966,23 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        twin = getattr(self, "_sm70_prefill_twin", None)
+        if (
+            twin is not None
+            and x.shape[0] >= _SM70_PREFILL_TWIN_MIN_TOKENS
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            legacy, shadow = twin
+            out = legacy.apply(shadow, x, topk_weights, topk_ids, None, None)
+            if shared_experts is not None:
+                from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+                    SharedExpertsOrder,
+                )
+
+                shared_experts.apply(
+                    shared_experts_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+                )
+            return out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,

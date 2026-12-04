@@ -763,6 +763,9 @@ if TYPE_CHECKING:
     VLLM_SM70_UNQUANTIZED_MOE_0DOT3_FUNCTIONAL: bool = False
     VLLM_SM70_UNQUANT_DEBUG: bool = False
     VLLM_SM70_SHARED_GATE_MAX_M: int = 64
+    VLLM_SM70_SKINNY_PREFILL_TWIN: str | None = None
+    VLLM_SM70_SKINNY_PREFILL_TWIN_MIN_TOKENS: str | None = None
+    VLLM_SM70_QSA_FP16_PREFILL_ROWS: str | None = None
     VLLM_SM70_FP8_DEQUANT_FALLBACK: bool = True
     VLLM_SM70_FP8_TURBOMIND: bool = True
     VLLM_SM70_FP8_DENSE_GATED_SILU: bool = True
@@ -11160,6 +11163,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="False",
         automatic_conditions=(),
         acceleration_paths=("SM70 runtime/kernel policy",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_SKINNY_PREFILL_TWIN": env_var(
+        lambda: os.getenv("VLLM_SM70_SKINNY_PREFILL_TWIN", "1"),
+        description=(
+            "Prepare TurboMind expert banks beside the skinny NVFP4 MoE banks "
+            "(E256/H2048 shards) and run long prefill chunks through the grouped "
+            "TurboMind GEMM. Set 0 to keep every chunk on the skinny kernels."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_SM70_SKINNY_PREFILL_TWIN_MIN_TOKENS": env_var(
+        lambda: os.getenv("VLLM_SM70_SKINNY_PREFILL_TWIN_MIN_TOKENS", "256"),
+        description=(
+            "Smallest MoE batch (tokens) sent to the TurboMind prefill twin; "
+            "smaller batches stay on the skinny kernels."
+        ),
+        category="tuning",
+        declared_default="'256'",
+        effective_default="'256'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_SM70_QSA_FP16_PREFILL_ROWS": env_var(
+        lambda: os.getenv("VLLM_SM70_QSA_FP16_PREFILL_ROWS", "512"),
+        description=(
+            "Rows per launch when prefill uses the native SM70 FP16 device-KV QSA "
+            "reader (run_gpu_kv_fp16). 0 keeps prefill on the Triton reader."
+        ),
+        category="tuning",
+        declared_default="'512'",
+        effective_default="'512'",
+        automatic_conditions=(),
+        acceleration_paths=(),
         user_visible=False,
     ),
     "VLLM_SM70_SHARED_GATE_MAX_M": env_var(

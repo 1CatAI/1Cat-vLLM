@@ -2967,6 +2967,8 @@ _SM70_QSA_GPU_INT8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = 
 _SM70_QSA_GPU_FP16_OP = None
 _SM70_QSA_GPU_FP16_PROBED = False
 _SM70_QSA_GPU_FP16_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+# Rows per native-reader launch in prefill (0 keeps prefill on the Triton reader).
+_QSA_FP16_PREFILL_ROWS = int(os.environ.get("VLLM_SM70_QSA_FP16_PREFILL_ROWS", "512"))
 
 
 def _get_sm70_qsa_gpu_kv_fp16_op():
@@ -3005,7 +3007,7 @@ def _try_sm70_qsa_gpu_kv_fp16(
         return False
     m_rows = q.shape[0]
     if (
-        not (1 <= m_rows <= 64)
+        not (1 <= m_rows <= 64 or (m_rows > 64 and _QSA_FP16_PREFILL_ROWS > 0))
         or q.dtype != torch.float16
         or q.shape[2] != 256
         or q.shape[1] % 4 != 0
@@ -3041,6 +3043,47 @@ def _try_sm70_qsa_gpu_kv_fp16(
     req = token_to_req if token_to_req.is_contiguous() else token_to_req.contiguous()
     width = logical_indices.shape[1]
     total_tiles = (width + 63) // 64
+    if m_rows > 64:
+        # Prefill: rows are independent, so run the native reader over slices of
+        # _QSA_FP16_PREFILL_ROWS rows with one workspace of that size. Unsliced,
+        # its split workspace grows with M (about 0.5 GiB at M8192), which is why
+        # prefill otherwise falls back to the Triton split-K reader.
+        step = _QSA_FP16_PREFILL_ROWS
+        splits = min(total_tiles, 16)
+        stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
+        ws_key = (q.device, step, splits, stream_id)
+        cache = workspace_cache("qsa_gpu_fp16", _SM70_QSA_GPU_FP16_WORKSPACES)
+        ws = cache.get(ws_key)
+        if ws is None:
+            ws = (
+                torch.empty(
+                    step * 4 * splits * 256, dtype=torch.float32, device=q.device
+                ),
+                torch.empty(
+                    step * 4 * splits * 2, dtype=torch.float32, device=q.device
+                ),
+            )
+            cache[ws_key] = ws
+        retain_for_capture(cache, ws, q)
+        partial_buf, state_buf = ws
+        for start in range(0, m_rows, step):
+            stop = min(start + step, m_rows)
+            op(
+                q[start:stop],
+                k_cache,
+                v_cache,
+                logical_indices[start:stop],
+                block_table,
+                req[start:stop],
+                None if pos is None else pos[start:stop],
+                lens,
+                out[start:stop],
+                None if output_gate is None else output_gate[start:stop],
+                None if lse is None else lse[start:stop],
+                partial_buf,
+                state_buf,
+            )
+        return True
     max_splits = 64 if m_rows <= 16 else 16
     splits = min(total_tiles, max_splits)
     max_m_ws = 16 if m_rows <= 16 else 64
