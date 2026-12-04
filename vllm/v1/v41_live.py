@@ -11,12 +11,12 @@ import time
 import vllm.envs as envs
 
 _PATH = envs.VLLM_V41_LIVE_FILE
-_STATE: dict = {"checked": 0.0, "mtime": None, "values": {}}
+_STATE: dict = {"checked": 0.0, "mtime": None, "values": {}, "strs": {}}
 
 
-def get(key: str, default: int) -> int:
+def _refresh() -> None:
     if not _PATH:
-        return default
+        return
     now = time.monotonic()
     if now - _STATE["checked"] > 0.5:
         _STATE["checked"] = now
@@ -26,11 +26,31 @@ def get(key: str, default: int) -> int:
             mtime = 0
         if mtime != _STATE["mtime"]:
             values = {}
+            strs = {}
             if mtime:
                 with open(_PATH) as f:
                     for line in f:
-                        parts = line.split()
-                        if len(parts) == 2 and parts[1].lstrip("-").isdigit():
-                            values[parts[0]] = int(parts[1])
-            _STATE.update(mtime=mtime, values=values)
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        parts = line.split(None, 1)
+                        if len(parts) == 2:
+                            k, raw_v = parts[0], parts[1].strip()
+                            strs[k] = raw_v
+                            if raw_v.lstrip("-").isdigit():
+                                values[k] = int(raw_v)
+            _STATE.update(mtime=mtime, values=values, strs=strs)
+
+
+def get(key: str, default: int) -> int:
+    if not _PATH:
+        return default
+    _refresh()
     return _STATE["values"].get(key, default)
+
+
+def get_str(key: str, default: str = "") -> str:
+    if not _PATH:
+        return default
+    _refresh()
+    return _STATE["strs"].get(key, default)

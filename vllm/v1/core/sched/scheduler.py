@@ -1066,12 +1066,11 @@ class Scheduler(SchedulerInterface):
         # full pipeline only waits for its round: 8 x 1K 41 vs 34 ms/round).
         # VLLM_V41_LIVE_FILE "dec_ahead" (diagnostic): 2 always two, 0 one.
         dec_mode = v41_live.get("dec_ahead", 1) if self.v41_ahead else 2
+        dec_ahead_max = v41_live.get(
+            "dec_ahead_max", 2 * self.parallel_config.pipeline_parallel_size
+        )
         decoder_limit = 2
-        if dec_mode == 0 or (
-            dec_mode == 1
-            and micro_cap
-            and decoders >= self.parallel_config.pipeline_parallel_size
-        ):
+        if dec_mode == 0 or (dec_mode == 1 and micro_cap and decoders > dec_ahead_max):
             decoder_limit = 1
         active_decoders = sum(
             1 for r in self.running if prefill_remaining[r.request_id] == 0
@@ -1124,6 +1123,8 @@ class Scheduler(SchedulerInterface):
                 and self._v41_inflight.get(r.request_id, 0) < decoder_limit
             )
             ahead_allowed = {rid for _, rid in waiting[:micro_cap]}
+
+        self._v41_prepare_dspark_widths(ahead_allowed, prefill_remaining, phase)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -3562,6 +3563,15 @@ class Scheduler(SchedulerInterface):
             num_draft_tokens=num_draft_tokens, num_accepted_tokens=num_accepted_tokens
         )
         return spec_decoding_stats
+
+    def _v41_prepare_dspark_widths(
+        self,
+        ahead_allowed: set[str] | None,
+        prefill_remaining: dict[str, int],
+        phase,
+    ) -> None:
+        """Hook for AsyncScheduler V4.1 dynamic DSpark width trimming."""
+        return None
 
     def _on_spec_decode_feedback(
         self,

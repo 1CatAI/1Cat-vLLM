@@ -429,6 +429,33 @@ class CudagraphDispatcher:
                 self.add_cudagraph_key(CUDAGraphMode.FULL, batch_descriptor)
                 self._add_context_bucket_keys(batch_descriptor)
 
+            # V4.1 Dynamic DSpark: also capture FULL decode graphs for
+            # sub-widths qlen = 1..uniform_decode_query_len - 1 (k = 0..K-1)
+            # so dynamic width switches always replay FULL CUDA graphs.
+            import vllm.envs as _v41_envs
+
+            if _v41_envs.VLLM_V41_NATIVE == "1" and uniform_decode_query_len > 1:
+                max_cap = self.compilation_config.max_cudagraph_capture_size or 0
+                max_seqs = self.vllm_config.scheduler_config.max_num_seqs
+                sub_b_dense = (1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32)
+                sub_b_sparse = (1, 2, 4, 8, 16, 24, 32)
+                for qlen in range(1, uniform_decode_query_len):
+                    b_list = sub_b_dense if qlen in (2, 3, 4) else sub_b_sparse
+                    for b in b_list:
+                        nt = b * qlen
+                        if b > max_seqs or nt > max_cap:
+                            continue
+                        for num_active_loras in lora_cases:
+                            sub_desc = BatchDescriptor(
+                                num_tokens=nt,
+                                num_reqs=b,
+                                uniform=True,
+                                has_lora=num_active_loras > 0,
+                                num_active_loras=num_active_loras,
+                            )
+                            self.add_cudagraph_key(CUDAGraphMode.FULL, sub_desc)
+                            self._add_context_bucket_keys(sub_desc)
+
         self.keys_initialized = True
 
     def dispatch(
@@ -440,6 +467,7 @@ class CudagraphDispatcher:
         attention_context_len: int | None = None,
         valid_modes: AbstractSet[CUDAGraphMode] | None = None,
         invalid_modes: AbstractSet[CUDAGraphMode] | None = None,
+        num_reqs: int | None = None,
     ) -> tuple[CUDAGraphMode, BatchDescriptor]:
         """
         Given conditions(e.g.,batch descriptor and if using piecewise only),
@@ -502,6 +530,56 @@ class CudagraphDispatcher:
                 effective_num_active_loras = self.vllm_config.lora_config.max_loras + 1
 
         normalized_uniform = uniform_decode and self.cudagraph_mode.separate_routine()
+        if (
+            normalized_uniform
+            and num_reqs is not None
+            and num_reqs > 0
+            and num_tokens % num_reqs == 0
+            and 1 <= (num_tokens // num_reqs) < self.uniform_decode_query_len
+        ):
+            if CUDAGraphMode.FULL in allowed_modes:
+                qlen = num_tokens // num_reqs
+                cand = BatchDescriptor(
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    uniform=True,
+                    has_lora=has_lora,
+                    num_active_loras=effective_num_active_loras,
+                )
+                cand_checked = self._get_context_bucket_descriptor(
+                    cand, attention_context_len
+                )
+                if cand_checked in self.cudagraph_keys[CUDAGraphMode.FULL]:
+                    return CUDAGraphMode.FULL, cand_checked
+                if cand in self.cudagraph_keys[CUDAGraphMode.FULL]:
+                    return CUDAGraphMode.FULL, cand
+                b_cands = sorted(
+                    d.num_reqs
+                    for d in self.cudagraph_keys[CUDAGraphMode.FULL]
+                    if d.uniform
+                    and d.num_reqs is not None
+                    and d.num_reqs >= num_reqs
+                    and d.num_tokens == d.num_reqs * qlen
+                    and d.has_lora == has_lora
+                    and d.num_active_loras == effective_num_active_loras
+                )
+                if b_cands:
+                    b_pad = b_cands[0]
+                    pad_desc = BatchDescriptor(
+                        num_tokens=b_pad * qlen,
+                        num_reqs=b_pad,
+                        uniform=True,
+                        has_lora=has_lora,
+                        num_active_loras=effective_num_active_loras,
+                    )
+                    pad_checked = self._get_context_bucket_descriptor(
+                        pad_desc, attention_context_len
+                    )
+                    if pad_checked in self.cudagraph_keys[CUDAGraphMode.FULL]:
+                        return CUDAGraphMode.FULL, pad_checked
+                    if pad_desc in self.cudagraph_keys[CUDAGraphMode.FULL]:
+                        return CUDAGraphMode.FULL, pad_desc
+            return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
         batch_desc = self._create_padded_batch_descriptor(
             num_tokens, normalized_uniform, has_lora, effective_num_active_loras
         )

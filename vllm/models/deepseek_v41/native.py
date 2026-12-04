@@ -60,6 +60,7 @@ _ROUTE_MATCH = envs.VLLM_V41_ROUTE_MATCH == "1"
 _MOE_DEC = envs.VLLM_V41_MOE_DEC == "1"
 # Decode gate/up projection with clipped SwiGLU in the same CUDA launch.
 _W13_SWIGLU = envs.VLLM_V41_W13_SWIGLU == "1"
+_MOE_PF_V4 = envs.VLLM_V41_MOE_PF_V4 == "1"
 # FP16-weight HMMA GEMV (v41sk.h16_gemv) for the vocabulary heads, and the
 # router gate fused with top-k + slot plan (v41sk.gate_route). Default off.
 _H16 = envs.VLLM_V41_H16 == "1"
@@ -94,8 +95,9 @@ class H16Head:
         small = 1 <= x.shape[0] <= 32 and x.dtype == torch.float16
         if bias is None and x.is_cuda and small:
             out = torch.empty(x.shape[0], self.n, dtype=torch.float16, device=x.device)
+            warps = 8 if x.shape[0] <= 8 else 4
             torch.ops.v41sk.h16_gemv(
-                out, x.contiguous(), self.packed, self.tickets, 8, 1
+                out, x.contiguous(), self.packed, self.tickets, warps, 1
             )
             return out
         return self.base.apply(layer, x, bias)
@@ -853,6 +855,57 @@ class V41NativeMoEMethod(Mxfp4SM70MoEMethod):
         inter = w2.shape[2] * 2
         activated = torch.empty((slots, inter), dtype=x.dtype, device=x.device)
         probabilities = topk_weights.reshape(-1).float().contiguous()
+        if (
+            _MOE_PF_V4
+            and tokens >= 512
+            and x.shape[1] % 32 == 0
+            and inter % 32 == 0
+            and w2.shape[1] % 32 == 0
+        ):
+            torch.ops.v41sk.moe_qpn_prefill_w13_swiglu(
+                x,
+                w13,
+                layer.w13_weight_scale,
+                layer.v41_g13,
+                probabilities,
+                perm,
+                experts,
+                offsets,
+                top_k,
+                activated,
+            )
+            down = torch.empty((slots, w2.shape[1]), dtype=x.dtype, device=x.device)
+            torch.ops.v41sk.moe_qpn_prefill_w2(
+                activated,
+                w2,
+                layer.w2_weight_scale,
+                layer.v41_g2,
+                perm,
+                experts,
+                offsets,
+                top_k,
+                down,
+            )
+            hidden = w2.shape[1]
+            routed = torch.empty((tokens, hidden), dtype=torch.float32, device=x.device)
+            join = getattr(layer, "v41_shared_join", None)
+            if join is not None:
+                shared, event = join
+                layer.v41_shared_join = None
+                torch.cuda.current_stream().wait_event(event)
+            _route_sum_kernel[(tokens, triton.cdiv(hidden, 1024))](
+                down,
+                routed,
+                shared if join is not None else routed,
+                TOPK=top_k,
+                H=hidden,
+                BLOCK=1024,
+                SHARED=join is not None,
+                num_warps=4,
+            )
+            if join is not None:
+                layer.v41_shared_folded = True
+            return routed
         if (
             _W13_SWIGLU
             and 1 <= tokens <= 768

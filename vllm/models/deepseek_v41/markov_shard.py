@@ -295,8 +295,10 @@ class MarkovShardGreedy:
         c_pos=None,
         c_temps=None,
         draft_scale: float = 0.5,
+        steps: int | None = None,
     ):
         r = anchors.numel()
+        st = self.steps if steps is None else int(steps)
         ptrs, rank, cap = self._ll_mk
         lg16 = (
             local_logits.half().contiguous()
@@ -304,7 +306,7 @@ class MarkovShardGreedy:
             else local_logits.contiguous()
         )
         anc = anchors.reshape(-1).to(torch.int64).contiguous()
-        out = torch.empty(r * self.steps, dtype=torch.int64, device=local_logits.device)
+        out = torch.empty(r * st, dtype=torch.int64, device=local_logits.device)
         torch.ops.v41sk.markov_shard_5step(
             out,
             self._mk_w,
@@ -320,7 +322,7 @@ class MarkovShardGreedy:
             rank,
             cap,
             self.start,
-            self.steps,
+            st,
             c_keys,
             c_pos,
             c_temps,
@@ -336,18 +338,26 @@ class MarkovShardGreedy:
         c_pos=None,
         c_temps=None,
         draft_scale: float = 0.5,
+        steps: int | None = None,
     ):
         """local_logits: this rank's [steps, n] logits; anchor: [1] token id."""
+        st = self.steps if steps is None else int(steps)
         if self._cuda_ready:
             return self._run_cuda_5step(
-                local_logits, anchor.reshape(1), c_keys, c_pos, c_temps, draft_scale
+                local_logits,
+                anchor.reshape(1),
+                c_keys,
+                c_pos,
+                c_temps,
+                draft_scale,
+                steps=st,
             )
-        tokens = torch.empty(self.steps, dtype=torch.int64, device=local_logits.device)
+        tokens = torch.empty(st, dtype=torch.int64, device=local_logits.device)
         logits = local_logits.float().contiguous()
         # Non-sampling steps may carry an unfilled anchor; clamp as upstream.
         first = anchor.reshape(-1)[:1].long().clamp(0, self.vocab - 1)
         self.row.copy_(torch.index_select(self.embed, 0, first).reshape(-1))
-        for step in range(self.steps):
+        for step in range(st):
             self._score(logits[step], self.slots[step])
             self._pick(self.exchange(self.slots[step]), tokens[step : step + 1])
         return tokens
@@ -360,20 +370,46 @@ class MarkovShardGreedy:
         c_pos=None,
         c_temps=None,
         draft_scale: float = 0.5,
+        steps: int | None = None,
     ):
         """VLLM_V41_BATCH: R requests at once. local_logits: [R * steps, n]
         (request-major), anchors: [R]. Same tokens as R single calls (each
         request's scores, exchange and pick are independent); returns
         [R * steps] request-major."""
         r = anchors.numel()
-        if self._cuda_ready and 1 <= r <= 64:
-            return self._run_cuda_5step(
-                local_logits, anchors, c_keys, c_pos, c_temps, draft_scale
-            )
+        st = self.steps if steps is None else int(steps)
+        if self._cuda_ready and r >= 1:
+            if r <= 64:
+                return self._run_cuda_5step(
+                    local_logits,
+                    anchors,
+                    c_keys,
+                    c_pos,
+                    c_temps,
+                    draft_scale,
+                    steps=st,
+                )
+            # Chunk batches > 64 (e.g. prefill-to-decode at max-num-seqs=128)
+            # into 64-req CUDA fast-path calls instead of slow Triton JIT.
+            chunks = []
+            for s0 in range(0, r, 64):
+                s1 = min(s0 + 64, r)
+                chunks.append(
+                    self._run_cuda_5step(
+                        local_logits[s0 * st : s1 * st],
+                        anchors[s0:s1],
+                        None if c_keys is None else c_keys[s0:s1],
+                        None if c_pos is None else c_pos[s0:s1],
+                        None if c_temps is None else c_temps[s0:s1],
+                        draft_scale,
+                        steps=st,
+                    )
+                )
+            return torch.cat(chunks, dim=0)
         if r == 1:
-            return self(local_logits, anchors)
+            return self(local_logits, anchors, steps=st)
         device = local_logits.device
-        n, steps, k = self.n, self.steps, self.rank
+        n, steps, k = self.n, st, self.rank
         batch: dict[int, Any] = self.__dict__.setdefault("_batch", {})
         state = batch.get(r)
         if state is None:
@@ -381,7 +417,9 @@ class MarkovShardGreedy:
                 torch.empty(r * self.blocks, dtype=torch.float32, device=device),
                 torch.empty(r * self.blocks, dtype=torch.int32, device=device),
                 torch.empty((r, k), dtype=self.embed.dtype, device=device),
-                torch.empty((steps, r, self.tp, 2), dtype=torch.float32, device=device),
+                torch.empty(
+                    (self.steps, r, self.tp, 2), dtype=torch.float32, device=device
+                ),
             )
         best_val, best_idx, rows, slots = state
         tokens = torch.empty((r, steps), dtype=torch.int64, device=device)

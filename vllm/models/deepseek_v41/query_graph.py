@@ -110,32 +110,35 @@ class V41GreedyDraftGraph:
 
     def __init__(self, forward):
         self.forward = forward
-        self.entries: dict[tuple[int, bool], tuple] = {}
+        self.entries: dict[tuple[int, bool, int], tuple] = {}
         self.captures = self.replays = 0
 
-    def __call__(self, hidden, anchor, c_keys=None, c_pos=None, c_temps=None):
+    def __call__(self, hidden, anchor, c_keys=None, c_pos=None, c_temps=None, steps=5):
         if torch.cuda.is_current_stream_capturing():
-            return self.forward(hidden, anchor, c_keys, c_pos, c_temps)
+            return self.forward(hidden, anchor, c_keys, c_pos, c_temps, steps=steps)
         reqs = anchor.numel()
         if (
             hidden.ndim != 2
-            or hidden.shape[0] != 5 * reqs
+            or hidden.shape[0] != steps * reqs
             or not hidden.is_cuda
             or anchor.ndim != 1
             or (reqs != 1 and not BATCH)
             or anchor.device != hidden.device
             or anchor.dtype not in (torch.int32, torch.int64)
         ):
-            raise ValueError("V4.1 greedy draft graph requires M5 per anchor")
+            raise ValueError(
+                f"V4.1 greedy draft graph requires M={steps} per anchor, "
+                f"got {hidden.shape[0]} for reqs={reqs}"
+            )
         coupled = c_keys is not None and c_pos is not None and c_temps is not None
-        gkey = (reqs, coupled)
+        gkey = (reqs, coupled, steps)
         entry = self.entries.get(gkey)
         if entry is None:
             owned_hidden, owned_anchor = hidden.clone(), anchor.clone()
             ok = c_keys.clone() if coupled else None
             op = c_pos.clone() if coupled else None
             ot = c_temps.clone() if coupled else None
-            self.forward(owned_hidden, owned_anchor, ok, op, ot)
+            self.forward(owned_hidden, owned_anchor, ok, op, ot, steps=steps)
             torch.accelerator.synchronize(hidden.device)
             graph = torch.cuda.CUDAGraph()
             with (
@@ -146,7 +149,9 @@ class V41GreedyDraftGraph:
                     stream=context.stream,
                 ),
             ):
-                output = self.forward(owned_hidden, owned_anchor, ok, op, ot)
+                output = self.forward(
+                    owned_hidden, owned_anchor, ok, op, ot, steps=steps
+                )
             entry = self.entries[gkey] = (
                 graph,
                 owned_hidden,

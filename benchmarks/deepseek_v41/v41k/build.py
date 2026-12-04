@@ -24,7 +24,7 @@ def generate_v41q8():
     body = "\n".join(lines[: end + 1])
     # Every scale-group index (16-value groups, 8 per 128-K scale) becomes a
     # 32-K scale index. Exact counts: a changed kernel must be re-reviewed.
-    if body.count("group >> 3") != 4 or body.count("group_begin >> 3") != 1:
+    if body.count("group >> 3") != 6 or body.count("group_begin >> 3") != 1:
         raise RuntimeError("QPN8 source changed: expected five scale indices")
     body = body.replace("group >> 3", "group >> 1")
     body = body.replace("group_begin >> 3", "group_begin >> 1")

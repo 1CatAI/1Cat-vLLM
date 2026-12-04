@@ -1787,9 +1787,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             _EMPTY_CACHE_TOKENS
             and tokens >= _EMPTY_CACHE_TOKENS
             and not torch.cuda.is_current_stream_capturing()
+            and torch.cuda.mem_get_info()[0] < (1 << 30)
         ):
-            # Long prefill passes fragment the caching allocator; return the
-            # previous pass's free segments so driver-free VRAM stays >= 1 GB.
+            # Flush the caching allocator only when driver-free VRAM is low
+            # (<1 GiB); unconditional empty_cache() forces a GPU barrier on
+            # every prefill chunk.
             torch.accelerator.empty_cache()
         # This stage's first layer anchors the per-step metadata.
         anchor = self.layers[self.start_layer].attn

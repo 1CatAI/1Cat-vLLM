@@ -512,7 +512,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         return self.lm_head.quant_method.apply(self.lm_head, x, bias=None)
 
     def _greedy_draft(
-        self, hidden_states, anchor, c_keys=None, c_pos=None, c_temps=None
+        self, hidden_states, anchor, c_keys=None, c_pos=None, c_temps=None, steps=5
     ):
         if self._markov_shard is not None:
             from vllm.v1.spec_decode.coupled_draw import DRAFT_TEMP_SCALE
@@ -525,6 +525,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
                     c_pos,
                     c_temps,
                     DRAFT_TEMP_SCALE,
+                    steps=steps,
                 )
             return self._markov_shard(
                 self.local_logits(hidden_states),
@@ -533,13 +534,14 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
                 c_pos,
                 c_temps,
                 DRAFT_TEMP_SCALE,
+                steps=steps,
             )
         logits = self.compute_logits(hidden_states)
-        if self._markov is not None:
+        if self._markov is not None and steps == self._markov.steps:
             return self._markov(logits, anchor)
         previous = anchor.to(torch.long)
         tokens = []
-        for step in range(5):
+        for step in range(steps):
             embedding = self.markov_embed(previous)
             previous = (logits[step : step + 1] + self.markov_bias(embedding)).argmax(
                 -1
@@ -548,7 +550,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         return torch.stack(tokens, dim=1).reshape(-1)
 
     def greedy_draft_tokens(
-        self, hidden_states, anchor, c_keys=None, c_pos=None, c_temps=None
+        self, hidden_states, anchor, c_keys=None, c_pos=None, c_temps=None, steps=5
     ):
         if self.greedy_graph is None:
             return None
@@ -559,7 +561,9 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         ):
             return None
         return self._valid_drafts(
-            self.greedy_graph(hidden_states, anchor, c_keys, c_pos, c_temps)
+            self.greedy_graph(
+                hidden_states, anchor, c_keys, c_pos, c_temps, steps=steps
+            )
         )
 
     def _valid_drafts(self, ids):

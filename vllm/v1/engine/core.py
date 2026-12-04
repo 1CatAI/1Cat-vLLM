@@ -239,6 +239,11 @@ class EngineCore:
                     "SM70 async scheduling queue depth override active: %d",
                     self.batch_queue_size,
                 )
+        # Under PP (> 1), a deferred structured-output batch may have its prior
+        # step behind unrelated steps in batch_queue. Hold the deferred batch
+        # across step_with_batch_queue calls until all earlier steps for its
+        # structured-output requests have been drained and applied.
+        self._deferred_batch: tuple[SchedulerOutput, Future[Any]] | None = None
         self._sm70_async_cpu_trace_step = 0
 
         self.is_ec_consumer = (
@@ -762,8 +767,13 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
+        exec_future: Future[Any] | None = None
         scheduler_output = None
-        if self.scheduler.has_requests() and len(batch_queue) < depth:
+        pending_deferred = getattr(self, "_deferred_batch", None)
+        if pending_deferred is not None:
+            deferred_scheduler_output, exec_future = pending_deferred
+            self._deferred_batch = None
+        elif self.scheduler.has_requests() and len(batch_queue) < depth:
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if (
@@ -931,31 +941,53 @@ class EngineCore:
         # in a field and do it immediately once step_with_batch_queue is
         # re-called. The latter slightly favors TTFT over TPOT/throughput.
         if deferred_scheduler_output:
-            # If we are doing speculative decoding with structured output,
-            # we need to get the draft token ids from the prior step before
-            # we can compute the grammar bitmask for the deferred request.
-            if self.use_spec_decode:
-                if self.async_scheduling or self._v41_micro:
-                    draft_token_ids = self.model_executor.take_draft_token_ids()
-                else:
-                    draft_token_ids = model_output.draft_token_ids
-                if draft_token_ids is None:
-                    raise RuntimeError(
-                        "PP speculative decoding: missing deferred drafts"
-                    )
-                # Update the draft token ids in the scheduler output to
-                # filter out the invalid spec tokens, which will be padded
-                # with -1 and skipped by the grammar bitmask computation.
-                self.scheduler.update_draft_token_ids_in_output(
-                    draft_token_ids, deferred_scheduler_output
+            if self._deferred_structured_still_in_queue(
+                deferred_scheduler_output, batch_queue
+            ):
+                # An earlier step for a structured-output request in this
+                # deferred batch is still queued ahead in batch_queue. Drain it
+                # on the next step before computing grammar bitmasks or sampling.
+                assert exec_future is not None
+                self._deferred_batch = (deferred_scheduler_output, exec_future)
+            else:
+                # If we are doing speculative decoding with structured output,
+                # we need to get the draft token ids from the prior step before
+                # we can compute the grammar bitmask for the deferred request.
+                if self.use_spec_decode:
+                    if self.async_scheduling or self._v41_micro:
+                        draft_token_ids = self.model_executor.take_draft_token_ids()
+                    else:
+                        draft_token_ids = model_output.draft_token_ids
+                    if draft_token_ids is None:
+                        if not self.async_scheduling and not self._v41_micro:
+                            raise RuntimeError(
+                                "PP speculative decoding: missing deferred drafts"
+                            )
+                        if self._has_unresolved_structured_spec(
+                            deferred_scheduler_output
+                        ):
+                            logger.warning(
+                                "PP speculative decoding: missing deferred drafts "
+                                "under async scheduling; continuing without draft "
+                                "token resolution for deferred batch."
+                            )
+                    else:
+                        # Update the draft token ids in the scheduler output to
+                        # filter out the invalid spec tokens, which will be padded
+                        # with -1 and skipped by the grammar bitmask computation.
+                        self.scheduler.update_draft_token_ids_in_output(
+                            draft_token_ids, deferred_scheduler_output
+                        )
+                # We now have the tokens needed to compute the bitmask for the
+                # deferred request. Get the bitmask and call sample tokens.
+                grammar_output = self.scheduler.get_grammar_bitmask(
+                    deferred_scheduler_output
                 )
-            # We now have the tokens needed to compute the bitmask for the
-            # deferred request. Get the bitmask and call sample tokens.
-            grammar_output = self.scheduler.get_grammar_bitmask(
-                deferred_scheduler_output
-            )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+                future = self.model_executor.sample_tokens(
+                    grammar_output, non_block=True
+                )
+                assert exec_future is not None
+                batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         if trace_log:
             logger.info(
@@ -978,6 +1010,52 @@ class EngineCore:
             )
 
         return engine_core_outputs, model_executed
+
+    def _deferred_structured_still_in_queue(
+        self,
+        deferred_output: SchedulerOutput,
+        batch_queue: deque[
+            tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]
+        ],
+    ) -> bool:
+        if not batch_queue:
+            return False
+        requests = getattr(self.scheduler, "requests", None)
+        if requests is None:
+            return False
+        deferred_structured_reqs = {
+            req_id
+            for req_id in deferred_output.num_scheduled_tokens
+            if (req := requests.get(req_id)) is not None and req.use_structured_output
+        }
+        if not deferred_structured_reqs:
+            return False
+        return any(
+            not deferred_structured_reqs.isdisjoint(queued_out.num_scheduled_tokens)
+            for _, queued_out, _ in batch_queue
+        )
+
+    def _has_unresolved_structured_spec(
+        self, scheduler_output: SchedulerOutput
+    ) -> bool:
+        if not (
+            scheduler_output.has_structured_output_requests
+            and scheduler_output.scheduled_spec_decode_tokens
+        ):
+            return False
+        requests = getattr(self.scheduler, "requests", None)
+        if requests is None:
+            return True
+        for req_id, spec in scheduler_output.scheduled_spec_decode_tokens.items():
+            request = requests.get(req_id)
+            if (
+                request is not None
+                and request.use_structured_output
+                and not request.is_finished()
+                and any(token == -1 for token in spec)
+            ):
+                return True
+        return False
 
     def _fill_structured_output_drafts(self, scheduler_output: SchedulerOutput) -> None:
         """Replace draft placeholders with the worker's drafts before the
@@ -1645,6 +1723,7 @@ class EngineCoreProc(EngineCore):
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
+            or getattr(self, "_deferred_batch", None) is not None
         )
 
     def is_running(self) -> bool:
