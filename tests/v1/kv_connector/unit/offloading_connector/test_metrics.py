@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+
+import msgspec
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
+    OffloadPromMetrics,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
@@ -128,6 +134,53 @@ def test_reduce():
     assert reduced["CPU_to_GPU_total_time"] == 2.6
     assert reduced["GPU_to_CPU_total_time"] == 2.3
     assert reduced["GPU_to_CPU_total_bytes"] == 19
+
+
+def test_record_transfer_for_in_process_and_serialized_metrics():
+    stats = OffloadingConnectorStats()
+    stats.record_transfer(16, 0.5, ("GPU", "CPU"))
+    stats.record_transfer(8, 0.25, ("GPU", "CPU"))
+    stats.record_transfer(4, 0.125, ("CPU", "GPU"))
+
+    for data in (
+        stats.data,
+        msgspec.msgpack.decode(msgspec.msgpack.encode(stats.data)),
+    ):
+        registry = CollectorRegistry()
+        metric_types = {
+            cls: lambda *args, _cls=cls, _registry=registry, **kwargs: _cls(
+                *args, registry=_registry, **kwargs
+            )
+            for cls in (Counter, Gauge, Histogram)
+        }
+        metrics = OffloadPromMetrics(
+            SimpleNamespace(kv_transfer_config=None), metric_types, [], {0: []}
+        )
+        metrics.observe(data)
+        assert OffloadingConnectorStats(data=data).reduce() == {
+            "GPU_to_CPU_total_bytes": 24,
+            "GPU_to_CPU_total_time": 0.75,
+            "CPU_to_GPU_total_bytes": 4,
+            "CPU_to_GPU_total_time": 0.125,
+        }
+        assert (
+            registry.get_sample_value(
+                "vllm:kv_offload_total_bytes_total", {"transfer_type": "GPU_to_CPU"}
+            )
+            == 24
+        )
+        assert (
+            registry.get_sample_value(
+                "vllm:kv_offload_total_time_total", {"transfer_type": "CPU_to_GPU"}
+            )
+            == 0.125
+        )
+        assert (
+            registry.get_sample_value(
+                "vllm:kv_offload_size_count", {"transfer_type": "GPU_to_CPU"}
+            )
+            == 2
+        )
 
 
 def test_reset():

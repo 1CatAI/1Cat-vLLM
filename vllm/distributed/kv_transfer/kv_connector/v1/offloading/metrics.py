@@ -17,12 +17,6 @@ logger = init_logger(__name__)
 
 
 @dataclass
-class OffloadingOperationMetrics:
-    op_size: int
-    op_time: float
-
-
-@dataclass
 class OffloadingConnectorStats(KVConnectorStats):
     def __post_init__(self):
         if not self.data:
@@ -30,7 +24,7 @@ class OffloadingConnectorStats(KVConnectorStats):
             self.reset()
 
     def reset(self):
-        self.data: dict[str, list[OffloadingOperationMetrics]] = {}
+        self.data: dict[str, list[dict[str, Any]]] = {}
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
@@ -69,7 +63,7 @@ class OffloadingConnectorStats(KVConnectorStats):
     def record_transfer(self, num_bytes: int, time: float, transfer_type: TransferType):
         src, dst = transfer_type
         transfer_type_key = src + "_to_" + dst
-        op = OffloadingOperationMetrics(num_bytes, time)
+        op = {"op_size": num_bytes, "op_time": time}
         if transfer_type_key in self.data:
             self.data[transfer_type_key].append(op)
         else:
@@ -126,7 +120,7 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
         Observe transfer statistics from the new data structure.
         transfer_stats_data is expected to be a dict where:
         - keys are transfer type strings (e.g., "cpu_to_gpu", "gpu_to_cpu")
-        - values are lists of OffloadingOperationMetrics objects
+        - values are lists of transfer size/time dictionaries
         """
 
         for transfer_type, ops in transfer_stats_data.items():
@@ -150,7 +144,7 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
 
             # Process ops:
             assert isinstance(ops, list)
-            for op in ops:  # ops is a list of serialized OffloadingOperationMetrics
+            for op in ops:
                 assert isinstance(op, dict)
                 # Observe size histogram
                 self.histogram_transfer_size[(engine_idx, transfer_type)].observe(
