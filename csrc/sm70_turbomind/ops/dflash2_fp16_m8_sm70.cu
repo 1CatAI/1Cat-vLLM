@@ -195,8 +195,9 @@ void sm70_fp16_candidate_scores_out(torch::Tensor scores, torch::Tensor input,
   TORCH_CHECK(input.dim() == 2 && weight.dim() == 2 && ids.dim() == 2 &&
               scores.dim() == 2);
   const int64_t width = input.size(1);
-  TORCH_CHECK((width == 2560 || width == 5120) && weight.size(1) == width &&
-              weight.size(0) > 0 && weight.size(0) <= INT_MAX);
+  TORCH_CHECK((width == 2048 || width == 2560 || width == 5120) &&
+              weight.size(1) == width && weight.size(0) > 0 &&
+              weight.size(0) <= INT_MAX);
   TORCH_CHECK(input.size(0) >= 1 && ids.size(0) == input.size(0) &&
               scores.sizes() == ids.sizes() && ids.size(1) >= 1 &&
               ids.size(1) <= 256);
@@ -224,11 +225,16 @@ void sm70_fp16_candidate_scores_out(torch::Tensor scores, torch::Tensor input,
   const dim3 grid(input.size(0), (ids.size(1) + kWarps - 1) / kWarps);
   auto stream = at::cuda::getCurrentCUDAStream();
   auto kernel =
-      width == 2560
-          ? (two_part ? fp16_candidate_scores_sm70_kernel<2560, 2, kWarps>
-                      : fp16_candidate_scores_sm70_kernel<2560, 1, kWarps>)
-          : (two_part ? fp16_candidate_scores_sm70_kernel<5120, 2, kWarps>
-                      : fp16_candidate_scores_sm70_kernel<5120, 1, kWarps>);
+      width == 2048
+          ? (two_part ? fp16_candidate_scores_sm70_kernel<2048, 2, kWarps>
+                      : fp16_candidate_scores_sm70_kernel<2048, 1, kWarps>)
+          : (width == 2560
+                 ? (two_part
+                        ? fp16_candidate_scores_sm70_kernel<2560, 2, kWarps>
+                        : fp16_candidate_scores_sm70_kernel<2560, 1, kWarps>)
+                 : (two_part
+                        ? fp16_candidate_scores_sm70_kernel<5120, 2, kWarps>
+                        : fp16_candidate_scores_sm70_kernel<5120, 1, kWarps>));
   kernel<<<grid, kWarps * 32, 0, stream>>>(
       reinterpret_cast<half*>(scores.data_ptr()),
       reinterpret_cast<const half*>(input.data_ptr()),
@@ -424,7 +430,7 @@ void sm70_fp16_masked_head_out(torch::Tensor scores, torch::Tensor input,
               certified.is_cuda());
   const int64_t width = input.size(1);
   TORCH_CHECK(input.dim() == 2 && input.size(0) >= 1 &&
-              (width == 2560 || width == 5120));
+              (width == 2048 || width == 2560 || width == 5120));
   TORCH_CHECK(weight.dim() == 2 && weight.size(1) == width &&
               weight.size(0) > 0 && weight.size(0) % 32 == 0);
   const int64_t vocab = weight.size(0);
@@ -450,8 +456,11 @@ void sm70_fp16_masked_head_out(torch::Tensor scores, torch::Tensor input,
   const int64_t row_tiles = (input.size(0) + 7) / 8;
   TORCH_CHECK(row_tiles <= properties->maxGridSize[0]);
   TORCH_CHECK(vocab / 32 <= properties->maxGridSize[1]);
-  auto kernel = width == 2560 ? fp16_masked_head_coalesced_sm70_kernel<2560>
-                              : fp16_masked_head_coalesced_sm70_kernel<5120>;
+  auto kernel =
+      width == 2048
+          ? fp16_masked_head_coalesced_sm70_kernel<2048>
+          : (width == 2560 ? fp16_masked_head_coalesced_sm70_kernel<2560>
+                           : fp16_masked_head_coalesced_sm70_kernel<5120>);
   kernel<<<dim3(row_tiles, vocab / 32), 128, 0,
            at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<half*>(scores.data_ptr()),

@@ -274,13 +274,26 @@ __device__ __forceinline__ void select_row_e256_k8(const half* logits,
   const int lane = threadIdx.x & 31;
   unsigned keys[8];
   bool invalid = false, finite_max = false;
+  // Each row is 256 FP16 elements (512B, >= 8B aligned); load 8 halves per lane
+  // via two coalesced 8B uint2 loads instead of 8 scalar 2B loads.
+  const int base_id = lane * 8;
+  const uint2 v0 = *reinterpret_cast<const uint2*>(logits + base_id);
+  const uint2 v1 = *reinterpret_cast<const uint2*>(logits + base_id + 4);
+  const half* h0 = reinterpret_cast<const half*>(&v0);
+  const half* h1 = reinterpret_cast<const half*>(&v1);
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const half h = logits[i * 32 + lane];
-    const unsigned b = __half_as_ushort(h);
-    invalid |= (b & 0x7fff) > 0x7c00 || b == 0x7c00;
-    finite_max |= b != 0xfc00;
-    keys[i] = key(h, i * 32 + lane);
+  for (int i = 0; i < 4; ++i) {
+    const half ha = h0[i];
+    const unsigned ba = __half_as_ushort(ha);
+    invalid |= (ba & 0x7fff) > 0x7c00 || ba == 0x7c00;
+    finite_max |= ba != 0xfc00;
+    keys[i] = key(ha, base_id + i);
+
+    const half hb = h1[i];
+    const unsigned bb = __half_as_ushort(hb);
+    invalid |= (bb & 0x7fff) > 0x7c00 || bb == 0x7c00;
+    finite_max |= bb != 0xfc00;
+    keys[i + 4] = key(hb, base_id + 4 + i);
   }
   invalid =
       __any_sync(0xffffffff, invalid) || !__any_sync(0xffffffff, finite_max);
@@ -554,8 +567,9 @@ static __global__ void select_e256_k8_kernel(const half* logits, float* weights,
 }
 
 // Single-CTA fused Top-8 selection + O(1) skinny route planning for E=256,
-// 1 <= m <= 64 (num_slots <= 512). Replaces select + plan (2 launches + HBM
-// topk_ids roundtrip) with 1 launch for C=2/4/8 decode.
+// 1 <= m <= 64 (num_slots <= 512). Supports up to 32 warps (1024 threads) so
+// C=2/4/8 decode runs all/most rows in parallel waves before the 256-expert
+// counting-sort plan.
 static __global__ void select_and_plan_e256_k8_batch_kernel(
     const half* __restrict__ logits, float* __restrict__ weights,
     int* __restrict__ perm, int* __restrict__ gids, int* __restrict__ goff,
@@ -567,40 +581,47 @@ static __global__ void select_and_plan_e256_k8_batch_kernel(
   __shared__ int s_warp_cnt[8];
   __shared__ int s_warp_grp[8];
 
-  const int tid = threadIdx.x;  // 0..255
+  const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  s_counts[tid] = 0;
+  const int num_warps = blockDim.x >> 5;
+  if (tid < 256) s_counts[tid] = 0;
 
-  for (int row = warp; row < m; row += 8) {
+  for (int row = warp; row < m; row += num_warps) {
     select_row_e256_k8(logits + row * 256, weights + row * 8, s_ids + row * 8,
                        nullptr, m, row);
   }
   __syncthreads();
 
   const int num_slots = m * 8;
-  for (int i = tid; i < num_slots; i += 256) {
+  for (int i = tid; i < num_slots; i += blockDim.x) {
     const int e = s_ids[i];
     if (e >= 0 && e < 256) atomicAdd(&s_counts[e], 1);
   }
   __syncthreads();
 
-  const int cnt = s_counts[tid];
-  const int act = cnt > 0 ? 1 : 0;
-  int w_cnt = cnt;
-  int w_grp = act;
+  int cnt = 0;
+  int act = 0;
+  int w_cnt = 0;
+  int w_grp = 0;
+  if (tid < 256) {
+    cnt = s_counts[tid];
+    act = cnt > 0 ? 1 : 0;
+    w_cnt = cnt;
+    w_grp = act;
 #pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
-    const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
-    if (lane >= off) {
-      w_cnt += n_cnt;
-      w_grp += n_grp;
+    for (int off = 1; off < 32; off <<= 1) {
+      const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
+      const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
+      if (lane >= off) {
+        w_cnt += n_cnt;
+        w_grp += n_grp;
+      }
     }
-  }
-  if (lane == 31) {
-    s_warp_cnt[warp] = w_cnt;
-    s_warp_grp[warp] = w_grp;
+    if (lane == 31) {
+      s_warp_cnt[warp] = w_cnt;
+      s_warp_grp[warp] = w_grp;
+    }
   }
   __syncthreads();
 
@@ -623,26 +644,28 @@ static __global__ void select_and_plan_e256_k8_batch_kernel(
   }
   __syncthreads();
 
-  const int base_cnt = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - cnt;
-  const int base_grp = (warp > 0 ? s_warp_grp[warp - 1] : 0) + w_grp - act;
-  s_offsets[tid] = base_cnt;
-  s_gidx[tid] = base_grp;
+  if (tid < 256) {
+    const int base_cnt = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - cnt;
+    const int base_grp = (warp > 0 ? s_warp_grp[warp - 1] : 0) + w_grp - act;
+    s_offsets[tid] = base_cnt;
+    s_gidx[tid] = base_grp;
+  }
 
-  for (int i = tid; i < num_slots; i += 256) {
+  for (int i = tid; i < num_slots; i += blockDim.x) {
     gids[i] = 0;
     goff[i] = num_slots;
   }
   if (tid == 0) goff[num_slots] = num_slots;
   __syncthreads();
 
-  if (cnt > 0) {
+  if (tid < 256 && cnt > 0) {
     const int g = s_gidx[tid];
     gids[g] = tid;
     goff[g] = s_offsets[tid];
   }
   __syncthreads();
 
-  for (int i = tid; i < num_slots; i += 256) {
+  for (int i = tid; i < num_slots; i += blockDim.x) {
     const int e = s_ids[i];
     const int pos = atomicAdd(&s_offsets[e], 1);
     perm[pos] = i;

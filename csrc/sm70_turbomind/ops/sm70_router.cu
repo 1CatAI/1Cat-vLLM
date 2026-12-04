@@ -133,8 +133,9 @@ void select_and_plan_e256_k8(torch::Tensor weights, torch::Tensor perm,
             weights.data_ptr<float>(), nullptr, nullptr, perm.data_ptr<int>(),
             gids.data_ptr<int>(), goff.data_ptr<int>(), m);
   } else {
+    const int threads = m <= 16 ? 512 : 1024;
     vllm::sm70_router::select_and_plan_e256_k8_batch_kernel<<<
-        1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const half*>(logits.data_ptr()),
         weights.data_ptr<float>(), perm.data_ptr<int>(), gids.data_ptr<int>(),
         goff.data_ptr<int>(), m);
