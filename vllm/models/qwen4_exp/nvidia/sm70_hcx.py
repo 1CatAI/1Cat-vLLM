@@ -87,12 +87,26 @@ def register_output_projection(name, layer, defer, *, prefill_only: bool = False
     _OUTPUT_PROJECTIONS[name] = (layer, defer, prefill_only)
 
 
+def is_output_projection_deferred(name: str | None) -> bool:
+    if not name:
+        return False
+    entry = _OUTPUT_PROJECTIONS.get(name)
+    if entry is None:
+        return False
+    prefill_only = entry[2] if len(entry) > 2 else False
+    return bool(entry[1] and not prefill_only)
+
+
 def register_moe_runner(name, runner):
     _MOE_RUNNERS[name] = runner
 
 
 def register_fused_moe_block(name, moe_block):
     _FUSED_MOE_BLOCKS[name] = moe_block
+    gate = getattr(moe_block, "gate", None)
+    w = getattr(gate, "weight", None)
+    if isinstance(w, torch.Tensor) and w.is_cuda:
+        _get_router_plan_counter(w.device)
 
 
 def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
@@ -102,7 +116,9 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
     layer, defer = entry[0], entry[1]
     prefill_only = entry[2] if len(entry) > 2 else False
     if not prefill_only and 0 < x.shape[0] <= HCX_BATCH_M and defer:
-        return torch.nn.functional.pad(x, (0, layer.output_size - x.shape[1]))
+        out = x.new_empty((x.shape[0], layer.output_size))
+        out.reshape(-1)[: x.numel()].copy_(x.reshape(-1))
+        return out
     if (
         hc_prefill_sequence_parallel_active()
         and x.ndim == 2
@@ -151,11 +167,53 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
                     int(ipc_view.data_ptr()),
                 )
                 return out_slice
-    projected, _ = layer(x)
-    if not hc_prefill_sequence_parallel_active() and (
+    needs_allreduce = not hc_prefill_sequence_parallel_active() and (
         prefill_only
         or (x.shape[0] > HCX_BATCH_M and not can_defer_ll_allreduce(x.shape[0]))
+    )
+    if (
+        not needs_allreduce
+        and x.ndim == 2
+        and getattr(layer, "bias", None) is None
+        and not getattr(layer, "reduce_results", False)
     ):
+        from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+
+        out_qpn8_codes = getattr(layer, "_sm70_qwen4_out_qpn8_codes", None)
+        out_qpn8_scales = getattr(layer, "_sm70_qwen4_out_qpn8_scales", None)
+        rows = x.shape[0]
+        if (
+            use_sm70_decode_graph_semantics()
+            and isinstance(out_qpn8_codes, torch.Tensor)
+            and isinstance(out_qpn8_scales, torch.Tensor)
+            and 1 <= rows <= 64
+            and x.shape[1] == 1024
+            and layer.output_size == 2048
+            and x.dtype == torch.float16
+            and x.is_contiguous()
+        ):
+            out = x.new_empty((rows, 2048))
+            if rows <= 40:
+                torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+                    out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
+                )
+            else:
+                for start in range(0, rows, 32):
+                    end = min(start + 32, rows)
+                    torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+                        out[start:end],
+                        0,
+                        x[start:end],
+                        out_qpn8_codes,
+                        out_qpn8_scales,
+                        16,
+                        2,
+                        False,
+                        False,
+                    )
+            return out
+    projected, _ = layer(x)
+    if needs_allreduce:
         from vllm.distributed import tensor_model_parallel_all_reduce
 
         projected = tensor_model_parallel_all_reduce(projected)
@@ -173,9 +231,8 @@ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> Non
     prefill_only = entry[2] if len(entry) > 2 else False
     rows = x.shape[0]
     if not prefill_only and 0 < rows <= HCX_BATCH_M and defer:
-        out[:, : x.shape[1]].copy_(x)
-        if x.shape[1] < layer.output_size:
-            out[:, x.shape[1] :].zero_()
+        if out.data_ptr() != x.data_ptr() or not x.is_contiguous():
+            out.reshape(-1)[: x.numel()].copy_(x.reshape(-1))
         return
     needs_allreduce = not hc_prefill_sequence_parallel_active() and (
         prefill_only or (rows > HCX_BATCH_M and not can_defer_ll_allreduce(rows))
@@ -197,16 +254,31 @@ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> Non
         if (
             isinstance(out_qpn8_codes, torch.Tensor)
             and isinstance(out_qpn8_scales, torch.Tensor)
-            and 1 <= rows <= 40
+            and 1 <= rows <= 64
             and x.shape[1] == 1024
             and out.shape[1] == 2048
             and x.dtype == out.dtype == torch.float16
             and x.is_contiguous()
             and out.is_contiguous()
         ):
-            torch.ops._C.fp8_qpn8_dispatch_sm70_out(
-                out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
-            )
+            if rows <= 40:
+                torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+                    out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
+                )
+            else:
+                for start in range(0, rows, 32):
+                    end = min(start + 32, rows)
+                    torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+                        out[start:end],
+                        0,
+                        x[start:end],
+                        out_qpn8_codes,
+                        out_qpn8_scales,
+                        16,
+                        2,
+                        False,
+                        False,
+                    )
             return
         _qwen38_sm70_fp16_gemv_into(
             out,
@@ -256,6 +328,15 @@ def _moe_output_fake(shared, fused, name, trunc_size):
 
 
 _ROUTED_F32_SCRATCH: dict[torch.device, torch.Tensor] = {}
+_ROUTER_PLAN_COUNTERS: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_router_plan_counter(device: torch.device) -> torch.Tensor:
+    counter = _ROUTER_PLAN_COUNTERS.get(device)
+    if counter is None:
+        counter = torch.zeros(1, dtype=torch.int32, device=device)
+        _ROUTER_PLAN_COUNTERS[device] = counter
+    return counter
 
 
 def _get_routed_f32_scratch(device: torch.device) -> torch.Tensor:
@@ -297,8 +378,18 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
         qm = getattr(layer, "quant_method", None)
         fused_experts = getattr(getattr(qm, "moe_kernel", None), "fused_experts", None)
         router = getattr(getattr(layer, "runner", None), "router", None)
-        w1 = getattr(layer, "w13_weight", None)
-        w2 = getattr(layer, "w2_weight", None)
+        is_nvfp4_skinny = isinstance(fused_experts, Nvfp4SkinnySm70Experts)
+        is_fp8_skinny = bool(getattr(layer, "_sm70_fp8_skinny_ready", False))
+        w1 = (
+            getattr(layer, "w13_qpn8_codes", None)
+            if is_fp8_skinny
+            else getattr(layer, "w13_weight", None)
+        )
+        w2 = (
+            getattr(layer, "w2_qpn8_codes", None)
+            if is_fp8_skinny
+            else getattr(layer, "w2_weight", None)
+        )
         packed_shared = getattr(
             shared_expert.gate_up_proj, "_sm70_mtp_shared_packed", None
         )
@@ -311,21 +402,32 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             if getattr(shared_expert, "expert_gate", None) is not None
             else None
         )
+        valid_nvfp4_weights = (
+            is_nvfp4_skinny
+            and isinstance(w1, torch.Tensor)
+            and isinstance(w2, torch.Tensor)
+            and tuple(w1.shape) == (256, 256, 1024)
+            and tuple(w2.shape) == (256, 2048, 64)
+            and w1.dtype == w2.dtype == torch.uint8
+        )
+        valid_fp8_weights = (
+            is_fp8_skinny
+            and isinstance(w1, torch.Tensor)
+            and isinstance(w2, torch.Tensor)
+            and tuple(w1.shape) == (256, 8, 128, 32, 16)
+            and tuple(w2.shape) == (256, 64, 8, 32, 16)
+            and w1.dtype == w2.dtype == torch.uint8
+        )
         if (
             not envs.VLLM_BATCH_INVARIANT
             and not capture_runtime_trace().qwen_mlp_internals
-            and isinstance(fused_experts, Nvfp4SkinnySm70Experts)
+            and (valid_nvfp4_weights or valid_fp8_weights)
             and router is not None
             and int(getattr(router, "top_k", 0)) == 8
             and bool(getattr(router, "renormalize", False))
             and getattr(router, "scoring_func", None) == "softmax"
             and getattr(router, "e_score_correction_bias", None) is None
             and float(getattr(router, "routed_scaling_factor", 1.0) or 1.0) == 1.0
-            and isinstance(w1, torch.Tensor)
-            and isinstance(w2, torch.Tensor)
-            and tuple(w1.shape) == (256, 256, 1024)
-            and tuple(w2.shape) == (256, 2048, 64)
-            and w1.dtype == w2.dtype == torch.uint8
             and isinstance(packed_shared, torch.Tensor)
             and isinstance(router_w, torch.Tensor)
             and isinstance(down_w, torch.Tensor)
@@ -343,7 +445,20 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             and hasattr(torch.ops.vllm_sm70_router, "select_and_plan_e256_k8")
             and hasattr(torch.ops.vllm_sm70_router, "skinny_weighted_reduce_add")
         ):
-            scales = fused_experts._get_scale_caches()
+            if valid_fp8_weights:
+                w1_scales = layer.w13_qpn8_scales_h
+                w2_scales = layer.w2_qpn8_scales_h
+                g1_t = layer.w13_qpn8_dummy_g
+                g2_t = layer.w2_qpn8_dummy_g
+                scale_mode = 2
+            else:
+                assert fused_experts is not None
+                scales = fused_experts._get_scale_caches()
+                w1_scales = scales.w1_scales_u8
+                w2_scales = scales.w2_scales_u8
+                g1_t = scales.g1_t
+                g2_t = scales.g2_t
+                scale_mode = fused_experts._scale_mode
             num_slots = m * 8
             router_logits = x.new_empty((m, 256))
             shared_act = x.new_empty((m, 128))
@@ -351,9 +466,27 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             perm = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             gids = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             goff = torch.empty(num_slots + 1, dtype=torch.int32, device=x.device)
-            if m <= 48:
+            if m <= 16 and hasattr(
+                torch.ops._C, "qwen38_router_shared_up_plan_e256_sm70_out"
+            ):
+                torch.ops._C.qwen38_router_shared_up_plan_e256_sm70_out(
+                    router_logits,
+                    shared_act,
+                    topk_weights,
+                    perm,
+                    gids,
+                    goff,
+                    _get_router_plan_counter(x.device),
+                    x,
+                    router_w,
+                    packed_shared,
+                )
+            elif m <= 64:
                 torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
                     router_logits, shared_act, x, router_w, packed_shared
+                )
+                torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
+                    topk_weights, perm, gids, goff, router_logits
                 )
             else:
                 raw_router_w = getattr(moe_block.gate, "weight", None)
@@ -375,11 +508,6 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     x,
                     packed_shared,
                 )
-            if m <= 48:
-                torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
-                    topk_weights, perm, gids, goff, router_logits
-                )
-            else:
                 topk_ids = torch.empty((m, 8), dtype=torch.int32, device=x.device)
                 source = torch.empty((m, 8), dtype=torch.int32, device=x.device)
                 torch.ops.vllm_sm70_router.top8_e256_batch(
@@ -389,12 +517,12 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     perm, gids, goff, topk_ids.view(-1)
                 )
             inter = x.new_empty((num_slots, 128))
-            w1_splitk = skinny_w1_splitk(m, 2048)
+            w1_splitk = skinny_w1_splitk(m, 2048, scale_mode)
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
                 x,
                 w1,
-                scales.w1_scales_u8,
-                scales.g1_t,
+                w1_scales,
+                g1_t,
                 perm,
                 gids,
                 goff,
@@ -402,18 +530,18 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 inter,
                 m,
                 w1_splitk,
-                fused_experts._scale_mode,
+                scale_mode,
             )
             out = x.new_empty((m, 2048))
-            if m <= 40 and hasattr(
+            if m <= 64 and hasattr(
                 torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_sm70"
             ):
                 torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
                     out,
                     inter,
                     w2,
-                    scales.w2_scales_u8,
-                    scales.g2_t,
+                    w2_scales,
+                    g2_t,
                     topk_weights,
                     perm,
                     gids,
@@ -422,21 +550,24 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     shared_act,
                     down_w,
                     gate_w,
-                    fused_experts._scale_mode,
+                    scale_mode,
                 )
                 logger.info_once(
                     "SM70 Tier-7 fused H=2048 MoE decode enabled "
-                    "(4-launch M<=40, 3-in-1 w2+shared+reduce)."
+                    "(4-launch M<=64, 3-in-1 w2+shared+reduce, mode=%d).",
+                    scale_mode,
                 )
-            elif hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_f32_sm70") and hasattr(
-                torch.ops._C, "qwen38_shared_down_gated_add_f32_sm70_out"
+            elif (
+                not valid_fp8_weights
+                and hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_f32_sm70")
+                and hasattr(torch.ops._C, "qwen38_shared_down_gated_add_f32_sm70_out")
             ):
                 routed_f32 = _get_routed_f32_scratch(x.device)[:m]
                 torch.ops._C.skinny_moe_qpn_w2_reduce_f32_sm70(
                     inter,
                     w2,
-                    scales.w2_scales_u8,
-                    scales.g2_t,
+                    w2_scales,
+                    g2_t,
                     perm,
                     gids,
                     goff,
@@ -444,7 +575,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     8,
                     routed_f32,
                     m,
-                    fused_experts._scale_mode,
+                    scale_mode,
                 )
                 torch.ops._C.qwen38_shared_down_gated_add_f32_sm70_out(
                     out, x, shared_act, down_w, gate_w, routed_f32
@@ -459,8 +590,8 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 torch.ops._C.skinny_moe_qpn_sm70(
                     inter,
                     w2,
-                    scales.w2_scales_u8,
-                    scales.g2_t,
+                    w2_scales,
+                    g2_t,
                     perm,
                     gids,
                     goff,
@@ -470,7 +601,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     m,
                     w2_splitk,
                     1,
-                    fused_experts._scale_mode,
+                    scale_mode,
                 )
                 torch.ops._C.qwen38_shared_down_gated_sm70_out(
                     out, x, shared_act, down_w, gate_w
@@ -768,8 +899,60 @@ def pack_up(w: torch.Tensor, rank: int) -> torch.Tensor:
 _OPROJ_TYPES = {8: 4, 12: 0, 13: 1, 14: 2}  # Q8_0, Q4_K, Q5_K, Q6_K -> dmv13
 
 
-def pack_output_projection(layer) -> tuple | None:
-    """dmv13 planes of a row-parallel GGUF o-proj shard ([2560, K] raw rows)."""
+def pack_output_projection(layer, *, allow_h2048_qpn8: bool = False) -> tuple | None:
+    """Pack eligible row-parallel output projections for fused HCX Stage 0."""
+    if (
+        allow_h2048_qpn8
+        and getattr(layer, "bias", None) is None
+        and getattr(layer, "output_size", None) == 2048
+        and getattr(layer, "input_size_per_partition", None) == 1024
+    ):
+        # 1. Qwen4 H=2048 signed-INT8 row-group QPN8 (NVFP4 checkpoint FP16 attn)
+        rg_codes = getattr(layer, "_sm70_qwen4_out_qpn8_codes", None)
+        rg_scales = getattr(layer, "_sm70_qwen4_out_qpn8_scales", None)
+        if (
+            isinstance(rg_codes, torch.Tensor)
+            and isinstance(rg_scales, torch.Tensor)
+            and rg_codes.is_cuda
+            and rg_codes.dtype == torch.uint8
+            and rg_codes.numel() == 2048 * 1024
+            and rg_scales.is_cuda
+            and rg_scales.dtype == torch.float16
+            and tuple(rg_scales.shape) == (8, 2048)
+        ):
+            empty_high = torch.empty(0, dtype=torch.uint8, device=rg_codes.device)
+            return (
+                1024,
+                rg_codes.contiguous(),
+                empty_high,
+                rg_scales.contiguous(),
+                100,
+            )
+        # 2. Qwen4 H=2048 Block-128x128 FP8 QPN8 (FP8 checkpoint attn)
+        fp8_codes = getattr(layer, "_sm70_block_fp8_qpn8_packed_codes", None)
+        fp8_scales = getattr(layer, "_sm70_block_fp8_qpn8_packed_scales", None)
+        if fp8_codes is None and getattr(layer, "sm70_fp8_qpn8", False):
+            fp8_codes = getattr(layer, "weight", None)
+            fp8_scales = getattr(layer, "weight_scale_inv", None)
+        if (
+            isinstance(fp8_codes, torch.Tensor)
+            and isinstance(fp8_scales, torch.Tensor)
+            and fp8_codes.is_cuda
+            and fp8_codes.dtype == torch.uint8
+            and fp8_codes.numel() == 2048 * 1024
+            and fp8_scales.is_cuda
+            and fp8_scales.dtype == torch.float16
+            and tuple(fp8_scales.shape) == (8, 64)
+        ):
+            empty_high = torch.empty(0, dtype=torch.uint8, device=fp8_codes.device)
+            return (
+                1024,
+                fp8_codes.contiguous(),
+                empty_high,
+                fp8_scales.contiguous(),
+                101,
+            )
+
     import numpy as np
 
     from vllm.model_executor.layers.quantization import gguf_dmv13_dense as dense
@@ -906,9 +1089,9 @@ class Sm70HcxRuntime:
             self.dpart = torch.zeros(
                 HCX_GROUPS * 80 * 8 * 96 * 4, device=device, dtype=torch.float32
             )
-            # Legacy arrival/reset counters and separate local-schedule
-            # cumulative counter/base permit alternating graph policies.
-            self.bar = torch.zeros(4, device=device, dtype=torch.int32)
+            # Legacy arrival/reset counters, local-schedule cumulative
+            # counter/base, and H=2048 M=8 CTA-0 lora-ready release word.
+            self.bar = torch.zeros(5, device=device, dtype=torch.int32)
             self.seq = torch.zeros(1, device=device, dtype=torch.int32)
             torch.accelerator.synchronize()
         dist.barrier(group=group)
@@ -956,7 +1139,7 @@ class Sm70HcxRuntime:
         if oproj is not None:
             k, ocodes, ohigh, oscale, ofmt = oproj
             # hcxo computes the producer GEMV itself and never reads p0.
-            ox = partial[:, :k]
+            ox = partial.reshape(-1)[: m * k].view(m, k)
         if outputs is None:
             hidden_out = torch.empty_like(hidden)
             block = partial.new_empty((m, partial.shape[1]))

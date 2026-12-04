@@ -2278,7 +2278,7 @@ static void fp8_qpn8_dispatch_ba_split_sm70_impl(
     // Preserve the M8 QPN8 accumulation order with masked inactive rows.
     // Appended CTAs cover only the live b/a rows, avoiding padding and copies.
     if (row_group_int8) {
-      fp8_qpn8_sm70_kernel<16, 2, true, false, false, true, true, 1, true>
+      fp8_qpn8_sm70_kernel<16, 2, true, true, false, true, true, 1, true>
           <<<(n / 32 + m * ba_n / 2), 512, 0,
              at::cuda::getCurrentCUDAStream()>>>(
               codes.data_ptr<uint8_t>(),
@@ -2692,22 +2692,39 @@ void fp8_qpn8_dispatch_sm70_out(torch::Tensor out, int64_t dense_weight_ptr,
       group_scales.size(0) == k / 128 && group_scales.size(1) == packed_n / 32;
   const bool native_block_split =
       gated_silu ? split_k == 8 : (split_k == 12 || split_k == 16);
-  if (m > 16 && m <= 40 && block_scales && aligned_shape &&
-      native_block_split && accumulator_chains == 2 && !prefetch_codes &&
-      input.is_cuda() && input.scalar_type() == torch::kFloat16 &&
-      input.is_contiguous() && codes.is_contiguous() &&
-      group_scales.is_contiguous() &&
-      vllm::sm70::policy_exact_one(PolicyField::fp8_qpn8_m32_native, false)) {
-    // Share the activation packing used by channel-FP8 M32. The block-scaled
-    // two-phase kernel then reads the weight once for all live rows.
+  if (m > 8 && m <= 64 && block_scales && aligned_shape && native_block_split &&
+      accumulator_chains == 2 && !prefetch_codes && input.is_cuda() &&
+      input.scalar_type() == torch::kFloat16 && input.is_contiguous() &&
+      codes.is_contiguous() && group_scales.is_contiguous() &&
+      qpn8_m32_native_enabled) {
+    // Share the activation packing used by channel-FP8 M32. For M=9..40 run
+    // natively in a single pass; for M=41..64 run in 32-row native chunks so
+    // block-FP8 never falls back to full FP16 weight reconstruction + cuBLAS.
     const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
-    torch::Tensor packed_holder;
-    auto* packed_ptr = vllm::sm70::k16_packed_input(
-        input, packed_holder, at::cuda::getCurrentCUDAStream());
-    auto packed_input =
-        torch::from_blob(packed_ptr, {k / 16, m, 16}, input.options());
-    fp8_qpn8_block_native_sm70_out(out, packed_input, codes, group_scales,
-                                   split_k, 1, true, gated_silu);
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    if (m <= 40) {
+      torch::Tensor packed_holder;
+      auto* packed_ptr =
+          vllm::sm70::k16_packed_input(input, packed_holder, stream);
+      auto packed_input =
+          torch::from_blob(packed_ptr, {k / 16, m, 16}, input.options());
+      fp8_qpn8_block_native_sm70_out(out, packed_input, codes, group_scales,
+                                     split_k, 1, true, gated_silu);
+    } else {
+      for (int64_t row = 0; row < m; row += 32) {
+        const int64_t rows = std::min<int64_t>(32, m - row);
+        auto in_chunk = input.narrow(0, row, rows);
+        auto out_chunk = out.narrow(0, row, rows);
+        torch::Tensor packed_holder;
+        auto* packed_ptr =
+            vllm::sm70::k16_packed_input(in_chunk, packed_holder, stream);
+        auto packed_input =
+            torch::from_blob(packed_ptr, {k / 16, rows, 16}, input.options());
+        fp8_qpn8_block_native_sm70_out(out_chunk, packed_input, codes,
+                                       group_scales, split_k, 1, true,
+                                       gated_silu);
+      }
+    }
     return;
   }
   const bool small_split =
@@ -2718,8 +2735,7 @@ void fp8_qpn8_dispatch_sm70_out(torch::Tensor out, int64_t dense_weight_ptr,
   const bool exact_split =
       split_k != 12 || (accumulator_chains == 2 && !prefetch_codes);
   if (m > 8 && m <= 32 && block_scales && aligned_shape && small_split &&
-      small_chains && exact_split &&
-      vllm::sm70::policy_exact_one(PolicyField::fp8_qpn8_m32_chunked, false)) {
+      small_chains && exact_split && qpn8_m32_chunked_enabled) {
     static std::once_flag block_chunked_log_once;
     std::call_once(block_chunked_log_once, []() {
       std::fprintf(stderr,

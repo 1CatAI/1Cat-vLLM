@@ -643,9 +643,10 @@ def _hcx_combine_and_mix(
     from vllm.distributed import tensor_model_parallel_all_reduce
 
     if oproj is not None and block_output.shape[0] <= HCX_BATCH_M:
-        # Deferred projection: the block output carries the o-proj input.
+        # Deferred projection: the block output carries the contiguous o-proj input.
         layer, k = oproj[0], oproj[1]
-        block_output, _ = layer(block_output[:, :k].contiguous())
+        ox = block_output.reshape(-1)[: block_output.shape[0] * k].view(-1, k)
+        block_output, _ = layer(ox.contiguous())
     reduced = block_output
     if block_output.shape[0] <= HCX_BATCH_M or can_defer_ll_allreduce(
         block_output.shape[0]

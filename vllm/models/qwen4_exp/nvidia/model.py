@@ -494,6 +494,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hc_sequence_parallel: bool = False,
         aux_out: list[torch.Tensor] | None = None,
         aux_tap_mode: str | None = None,
+        ple_prefetch_token: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor | None],
@@ -532,6 +533,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 query_start_loc,
                 ngram_context,
                 **({"hc_sequence_parallel": True} if hc_sequence_parallel else {}),
+                **(
+                    {"prefetch_token": ple_prefetch_token}
+                    if ple_prefetch_token is not None
+                    else {}
+                ),
             )
             hidden_states = hidden_states + ple_output
             hidden_states = snapshot_ple_diagnostic(
@@ -730,7 +736,14 @@ def enable_sm70_hcx(
             else layer.self_attn.o_proj
         )
         attention.reduce_results = False
-        planes = pack_output_projection(attention) if fuse_output_projection else None
+        planes = (
+            pack_output_projection(
+                attention,
+                allow_h2048_qpn8=bool(runtime.full and runtime.local_schedule),
+            )
+            if fuse_output_projection
+            else None
+        )
         width = getattr(attention, "input_size_per_partition", None)
         if planes is not None and planes[0] != width:
             logger.info_once(
@@ -798,6 +811,62 @@ def enable_sm70_hcx(
     status.update(enabled=True, reason=None)
     logger.info_once("SM70 HCX loaded operator capability: %s.", str(status))
     return True
+
+
+def attach_sm70_hcx_qpn8_oproj(model: nn.Module) -> int:
+    """Attach H=2048 QPN8 output projections to HCX after weight prep completes.
+
+    ``enable_sm70_hcx`` runs during ``load_weights``, before
+    ``process_weights_after_loading`` (block-FP8 QPN8) and
+    ``prepare_qwen4_sm70_qpn8_inputs`` (row-group INT8 QPN8) populate the packed
+    output-projection buffers. Re-scan eligible layers once those buffers exist.
+    """
+    status = getattr(model, "sm70_hcx_status", None)
+    if (
+        not isinstance(status, dict)
+        or not status.get("enabled")
+        or status.get("output_projection_policy") != "fused"
+    ):
+        return 0
+    from .sm70_hcx import (
+        current_hcx_runtime,
+        pack_output_projection,
+        register_output_projection,
+    )
+
+    runtime = current_hcx_runtime()
+    if runtime is None or not (
+        runtime.enabled and runtime.full and runtime.local_schedule
+    ):
+        return 0
+    attached = 0
+    for layer in model.layers:
+        if not isinstance(layer, Qwen4ExpDecoderLayer):
+            continue
+        if getattr(layer.mlp_hyper_connection, "_hcx_oproj", None) is not None:
+            continue
+        attention = (
+            layer.linear_attn.out_proj
+            if layer.layer_type == "linear_attention"
+            else layer.self_attn.o_proj
+        )
+        planes = pack_output_projection(attention, allow_h2048_qpn8=True)
+        width = getattr(attention, "input_size_per_partition", None)
+        if planes is None or planes[0] != width or planes[0] > attention.output_size:
+            continue
+        prefix = f"layer{layer.layer_idx}"
+        register_output_projection(prefix, attention, defer=True)
+        layer.mlp_hyper_connection._hcx_oproj = (attention, *planes)
+        status["deferred_projections"] = int(status.get("deferred_projections", 0)) + 1
+        attached += 1
+    if attached:
+        logger.info_once(
+            "SM70 HCX attached %d deferred H=2048 QPN8 output projections "
+            "(total deferred=%d).",
+            attached,
+            status["deferred_projections"],
+        )
+    return attached
 
 
 def enable_sm70_ll_partial_hc(model: nn.Module) -> bool:
@@ -1290,6 +1359,34 @@ class Qwen4ExpModel(nn.Module):
             if aux_layers and layer_offset
             else aux_layers
         )
+        from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+
+        ple_prefetch_token: torch.Tensor | None = None
+        ple_prefetch_layer_idx = -1
+        if (
+            not hc_sequence_parallel
+            and use_sm70_decode_graph_semantics()
+            and self.start_layer == 0
+            and self.end_layer >= 2
+            and input_ids is not None
+            and query_start_loc is not None
+            and ngram_context is not None
+            and not is_offload_process()
+            and current_platform.is_device_capability((7, 0))
+        ):
+            layer1_ple = getattr(self.layers[1], "ple", None)
+            if (
+                layer1_ple is not None
+                and getattr(self.layers[0], "ple", None) is None
+                and not layer1_ple._sm70_hcx_diagnostics
+            ):
+                ple_prefetch_token = torch.ops.vllm.qwen4_exp_ple_prefetch_start(
+                    input_ids,
+                    query_start_loc,
+                    ngram_context,
+                    layer1_ple.prefix,
+                )
+                ple_prefetch_layer_idx = 1
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -1313,6 +1410,9 @@ class Qwen4ExpModel(nn.Module):
                 hc_sequence_parallel=hc_sequence_parallel,
                 aux_out=aux_hidden_states if want_aux else None,
                 aux_tap_mode=tap_mode if want_aux else None,
+                ple_prefetch_token=(
+                    ple_prefetch_token if layer_idx == ple_prefetch_layer_idx else None
+                ),
             )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -1622,7 +1722,7 @@ class Qwen4ExpForCausalLM(
             and current_platform.is_device_capability(70)
             and self.model_config.dtype == torch.float16
             and self.model_config.quantization
-            in ("gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
+            in ("fp8", "gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
             and not self.vllm_config.kernel_config.sm70_hcx_diagnostics
             and self.vllm_config.lora_config is None
             and self.vllm_config.compilation_config.dynamic_shapes_config.type
@@ -1673,6 +1773,7 @@ class Qwen4ExpForCausalLM(
 
         prepare_sharded_hc_storage(self, self.vllm_config)
         prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
+        attach_sm70_hcx_qpn8_oproj(self.model)
         prepare_sm70_ple_storage(self, self.vllm_config)
         if self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             from vllm.model_executor.models.qwen3_5_mtp_bounded_head import (

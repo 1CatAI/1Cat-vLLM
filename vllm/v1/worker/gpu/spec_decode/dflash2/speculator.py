@@ -532,8 +532,10 @@ class DFlash2Speculator(DFlashSpeculator):
         self._context_store_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._context_projected_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._context_target_positions: torch.Tensor | None = None
+        self._context_aux_buf: torch.Tensor | None = None
         self._prepared_context_batch: InputBatch | None = None
         self._draft_metadata_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self._last_active_parts: dict[int, int] = {}
         self._debug_token_dump_count = 0
         draft_config = self.draft_model_config.hf_config.dflash_config
         self.selector_top_k = int(draft_config["selector_top_k"])
@@ -1027,9 +1029,23 @@ class DFlash2Speculator(DFlashSpeculator):
         self._context_slot_mappings.fill_(PAD_SLOT_ID)
         pipeline = sm70_dflash2_enabled("context_pipeline", self._sm70_dflash2_policy)
         if pipeline:
+            max_graph_tokens = max(tokens for _, tokens in shapes)
             self._context_target_positions = torch.zeros_like(
-                self.context_positions[: max(tokens for _, tokens in shapes)]
+                self.context_positions[:max_graph_tokens]
             )
+            if getattr(self.model.model, "use_aux_hidden_state", False):
+                proj_dtype = (
+                    self.model.get_aux_hidden_state_dtype() or self.hidden_states.dtype
+                )
+                self._context_aux_buf = torch.zeros(
+                    (max_graph_tokens, self.model.model.fc.input_size),
+                    dtype=proj_dtype,
+                    device=self.device,
+                )
+                # Warm up fc + all_gather outside CUDA graph capture.
+                _ = self.model.combine_hidden_states(
+                    self._context_aux_buf[:max_graph_tokens]
+                )
         # Share one private CUDA graph pool across all context/metadata graphs
         # (which execute serially on the model stream and never overlap with
         # query graphs) and capture largest-first so smaller shapes reuse the
@@ -1059,6 +1075,11 @@ class DFlash2Speculator(DFlashSpeculator):
             assert self._context_target_positions is not None
             compute = torch.cuda.CUDAGraph()
             with torch.cuda.graph(compute, pool=context_pool):
+                if self._context_aux_buf is not None:
+                    combined = self.model.combine_hidden_states(
+                        self._context_aux_buf[:num_tokens]
+                    )
+                    self.hidden_states[:num_tokens].copy_(combined)
                 all_k, all_v = self.model.model.compute_context_kv(
                     self.hidden_states[:num_tokens],
                     self._context_target_positions[:num_tokens],
@@ -1093,7 +1114,9 @@ class DFlash2Speculator(DFlashSpeculator):
             if isinstance(self._group_causal, dict)
             else self._group_causal
         )
-        if self.block_tables.cp_size != 1:
+        if self.block_tables.cp_size != 1 and any(
+            self.block_tables._dcp_sharded[gid] for gid in self.draft_kv_cache_group_ids
+        ):
             return
         if any(
             not isinstance(a.impl, FlashAttnV100Impl)
@@ -1164,7 +1187,11 @@ class DFlash2Speculator(DFlashSpeculator):
                 ps = _routing.decode_partition_size_for_metadata(
                     hint, policy=builder._graph_policy
                 )
-                active_parts.fill_(max(1, (hint + ps - 1) // ps))
+                parts = max(1, (hint + ps - 1) // ps)
+                key = id(active_parts)
+                if self._last_active_parts.get(key) != parts:
+                    active_parts.fill_(parts)
+                    self._last_active_parts[key] = parts
         # prepare_dflash_inputs refreshes real rows and zeroes padded seq_lens.
         # Copy the entire captured batch so shrinking batches cannot retain
         # another request's metadata from a previous replay.
@@ -1189,9 +1216,18 @@ class DFlash2Speculator(DFlashSpeculator):
             or np.any(input_batch.num_scheduled_tokens != self.num_query_per_req)
         ):
             return
-        if aux_hidden_states:
-            hidden_states = self._combine_aux_hidden_states(aux_hidden_states)
-        self.hidden_states[:num_tokens].copy_(hidden_states[:num_tokens])
+        if self._context_aux_buf is not None:
+            if not aux_hidden_states:
+                return
+            torch.cat(
+                [h[:num_tokens] for h in aux_hidden_states],
+                dim=-1,
+                out=self._context_aux_buf[:num_tokens],
+            )
+        else:
+            if aux_hidden_states:
+                hidden_states = self._combine_aux_hidden_states(aux_hidden_states)
+            self.hidden_states[:num_tokens].copy_(hidden_states[:num_tokens])
         assert self._context_target_positions is not None
         self._context_target_positions[:num_tokens].copy_(
             input_batch.positions[:num_tokens]

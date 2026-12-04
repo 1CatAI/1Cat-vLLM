@@ -2887,14 +2887,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             and self.conv_state_len == 9
             and self.short_conv_dilation == 3
             and 1 <= x_spec.shape[0] <= 64
-            and x_spec.shape[1] == 10240
+            and x_spec.shape[1] in (8192, 10240)
             and x_spec.is_cuda
             and x_spec.dtype == torch.float16
             and x_spec.is_contiguous()
-            and conv_weights.shape == (10240, 4)
+            and conv_weights.shape == (x_spec.shape[1], 4)
             and conv_weights.dtype == torch.float16
             and conv_weights.is_contiguous()
-            and conv_state.shape[1:] == (10240, 8 + cap_qlen)
+            and conv_state.shape[1:] == (x_spec.shape[1], 8 + cap_qlen)
             and conv_state.dtype in (torch.float16, torch.float32)
             and all(
                 t.dtype == torch.int32 and t.is_cuda and t.is_contiguous()
@@ -3232,6 +3232,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ngram_context: torch.Tensor,
         *,
         hc_sequence_parallel: bool = False,
+        prefetch_token: torch.Tensor | None = None,
     ) -> torch.Tensor:
         diagnostic = self._sm70_hcx_diagnostics
         input_ids = input_ids.reshape(-1)
@@ -3251,12 +3252,23 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 f"PLE expects {expected_rows} hidden rows for "
                 f"{input_ids.shape[0]} query tokens, got {hidden_states.shape[0]}"
             )
-        embeddings = self.ple_embedding(
-            hidden_states,
-            input_ids,
-            query_start_loc,
-            ngram_context,
-        )
+        if prefetch_token is not None and not diagnostic and not hc_sequence_parallel:
+            embeddings = torch.ops.vllm.qwen4_exp_ple_prefetch_finish(
+                prefetch_token,
+                hidden_states,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                self.prefix,
+                self.ple_embedding.embedding_dim,
+            )
+        else:
+            embeddings = self.ple_embedding(
+                hidden_states,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+            )
         if not diagnostic:
             gated_value, normalized = torch.ops.vllm.qwen4_exp_ple_kv_gate_norm(
                 embeddings,
@@ -3466,19 +3478,22 @@ def _ple_gate_norm_or_eager(
     sm70_ok: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m = hidden_states.shape[0]
+    total_hd = int(hidden_states.shape[1]) if hidden_states.ndim == 2 else 0
+    hd = total_hd // 4
     if (
         sm70_ok
-        and 1 <= m <= 32768
-        and key.shape == (m, 10240)
-        and value.shape == (m, 2560)
+        and total_hd in (8192, 10240)
+        and 1 <= m <= 64
+        and key.shape == (m, total_hd)
+        and value.shape == (m, hd)
         and key.dtype == value.dtype == torch.float16
         and key.is_contiguous()
         and value.is_contiguous()
         and key.data_ptr() % 16 == 0
         and value.data_ptr() % 16 == 0
     ):
-        gated_value = hidden_states.new_empty((m, 10240))
-        normalized = hidden_states.new_empty((m, 10240))
+        gated_value = hidden_states.new_empty((m, total_hd))
+        normalized = hidden_states.new_empty((m, total_hd))
         torch.ops._C.qwen38_ple_gate_norm_sm70_out(
             gated_value,
             normalized,
@@ -3504,16 +3519,18 @@ def qwen4_exp_ple_kv_gate_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     layer = get_forward_context().no_compile_layers[layer_name]
     m = hidden_states.shape[0]
+    total_hd = int(hidden_states.shape[1]) if hidden_states.ndim == 2 else 0
+    hd = total_hd // 4
     sm70_ok = bool(
         not envs.VLLM_BATCH_INVARIANT
         and current_platform.is_device_capability((7, 0))
         and hidden_states.is_cuda
         and hidden_states.dtype == torch.float16
         and hidden_states.ndim == 2
-        and hidden_states.shape == (m, 10240)
+        and total_hd in (8192, 10240)
         and hidden_states.is_contiguous()
         and hidden_states.data_ptr() % 16 == 0
-        and layer.norm_key.weight.shape == (10240,)
+        and layer.norm_key.weight.shape == (total_hd,)
         and layer.norm_key.weight.dtype == torch.float16
         and layer.norm_key.weight.is_contiguous()
         and layer.norm_query.weight.is_contiguous()
@@ -3529,6 +3546,7 @@ def qwen4_exp_ple_kv_gate_norm(
         if (
             not hc_sequence_parallel
             and sm70_ok
+            and total_hd == 10240
             and 1 <= m <= 64
             and not torch.backends.cuda.matmul.allow_fp16_accumulation
             and embeddings.ndim == 2
@@ -3604,6 +3622,7 @@ def qwen4_exp_ple_kv_gate_norm(
 
     kw = getattr(layer.key_proj, "weight", None)
     vw = getattr(layer.value_proj, "weight", None)
+    emb_dim = int(embeddings.shape[1]) if embeddings.ndim == 2 else 0
     if (
         not hc_sequence_parallel
         and sm70_ok
@@ -3611,15 +3630,18 @@ def qwen4_exp_ple_kv_gate_norm(
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and hasattr(torch.ops._C, "qwen38_ple_kv_proj_local_sm70_out")
         and embeddings.ndim == 2
-        and embeddings.shape == (m, 1024)
+        and (
+            (total_hd == 10240 and emb_dim == 1024)
+            or (total_hd == 8192 and emb_dim == 1024)
+        )
         and embeddings.is_cuda
         and embeddings.is_contiguous()
         and embeddings.dtype in (torch.uint8, torch.float16)
         and embeddings.data_ptr() % (8 if embeddings.dtype == torch.uint8 else 16) == 0
         and isinstance(kw, torch.Tensor)
         and isinstance(vw, torch.Tensor)
-        and kw.shape == (10240, 1024)
-        and vw.shape == (2560, 1024)
+        and kw.shape == (total_hd, emb_dim)
+        and vw.shape == (hd, emb_dim)
         and kw.dtype == vw.dtype == torch.float16
         and kw.is_contiguous()
         and vw.is_contiguous()
@@ -3642,13 +3664,17 @@ def qwen4_exp_ple_kv_gate_norm(
             and scale.numel() == 1
             and scale.dtype in (torch.float16, torch.float32)
         ):
-            key = hidden_states.new_empty((m, 10240))
-            value = hidden_states.new_empty((m, 2560))
+            key = hidden_states.new_empty((m, total_hd))
+            value = hidden_states.new_empty((m, hd))
             assert scale is not None
             torch.ops._C.qwen38_ple_kv_proj_local_sm70_out(
                 key, value, embeddings, scale, kw, vw
             )
-            logger.info_once("SM70 Qwen3.8 local PLE KV+gate+norm fusion enabled.")
+            logger.info_once(
+                "SM70 Qwen4 local PLE KV+gate+norm fusion enabled (hd=%d, emb=%d).",
+                hd,
+                emb_dim,
+            )
             return _ple_gate_norm_or_eager(layer, hidden_states, key, value, sm70_ok)
 
     if hc_sequence_parallel:
@@ -3724,17 +3750,17 @@ def qwen4_exp_ple_short_conv_add_inplace(
             and layer.conv_state_len == 9
             and layer.short_conv_dilation == 3
             and 1 <= inputs.shape[0] <= 64
-            and inputs.shape[1] == 10240
+            and inputs.shape[1] in (8192, 10240)
             and inputs.is_cuda
             and inputs.dtype == torch.float16
             and inputs.is_contiguous()
             and residual_inout.shape == inputs.shape
             and residual_inout.dtype == torch.float16
             and residual_inout.is_contiguous()
-            and conv_weights.shape == (10240, 4)
+            and conv_weights.shape == (inputs.shape[1], 4)
             and conv_weights.dtype == torch.float16
             and conv_weights.is_contiguous()
-            and conv_state.shape[1:] == (10240, 8 + cap_qlen)
+            and conv_state.shape[1:] == (inputs.shape[1], 8 + cap_qlen)
             and conv_state.dtype in (torch.float16, torch.float32)
             and all(
                 t.dtype == torch.int32 and t.is_cuda and t.is_contiguous()
@@ -3978,6 +4004,197 @@ direct_register_custom_op(
     op_func=qwen4_exp_ple_fp8_bytes_dequant,
     mutates_args=["output"],
     fake_impl=qwen4_exp_ple_fp8_bytes_dequant_fake,
+)
+
+
+_PLE_PREFETCH_MAX_TOKENS = 64
+
+
+def _ensure_ple_prefetch_state(
+    layer: Qwen4ExpPLELayer, device: torch.device, emb_dim: int, dtype: torch.dtype
+):
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is None or state["device"] != device:
+        state = {
+            "device": device,
+            "stream": torch.cuda.Stream(device=device),
+            "ev_start": torch.cuda.Event(),
+            "ev_done": torch.cuda.Event(),
+            "buf": torch.empty(
+                (_PLE_PREFETCH_MAX_TOKENS, emb_dim), dtype=dtype, device=device
+            ),
+            "active": False,
+        }
+        layer._sm70_ple_prefetch_state = state
+    return state
+
+
+def qwen4_exp_ple_prefetch_start(
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    """Overlap pinned-host PLE PCIe gather on an aux CUDA stream with Layer 0."""
+    token = input_ids.new_empty((1,), dtype=torch.uint8)
+    layer = get_forward_context().no_compile_layers[layer_name]
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is not None:
+        state["active"] = False
+    ids_1d = input_ids.reshape(-1)
+    m = int(ids_1d.shape[0])
+    if (
+        not (1 <= m <= _PLE_PREFETCH_MAX_TOKENS)
+        or not ids_1d.is_cuda
+        or is_offload_process()
+        or layer._sm70_hcx_diagnostics
+        or not current_platform.is_device_capability((7, 0))
+    ):
+        return token
+    ple_emb = layer.ple_embedding
+    table = getattr(ple_emb, "ngram_embedding", None)
+    if (
+        not isinstance(table, Qwen4ExpPinnedHostEmbedding)
+        or table._disk_rows != 0
+        or table._host_rows == 0
+        or table._device_rows != 0
+        or table._output_dtype != torch.float16
+    ):
+        return token
+    # Skip if offload worker owns this forward (non-decode-graph prefill or cascade).
+    if getattr(ple_emb, "_is_cpu_offloaded", False):
+        from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+
+        if not (
+            (ple_policy().hybrid or getattr(ple_emb, "_pinned_decode", False))
+            and use_sm70_decode_graph_semantics()
+            and not getattr(ple_emb, "_cascade", False)
+        ):
+            return token
+    device = ids_1d.device
+    device_index = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    host_ptr = table._accelerator_weight_ptrs.get(device_index)
+    if host_ptr is None:
+        table.get_accelerator_weight(device)
+        host_ptr = table._accelerator_weight_ptrs.get(device_index)
+    if host_ptr is None:
+        return token
+
+    state = _ensure_ple_prefetch_state(
+        layer, device, ple_emb.embedding_dim, table._output_dtype
+    )
+    cur_stream = torch.cuda.current_stream(device)
+    aux_stream = state["stream"]
+    state["ev_start"].record(cur_stream)
+    out_slice = state["buf"][:m]
+    with torch.cuda.stream(aux_stream):
+        aux_stream.wait_event(state["ev_start"])
+        ngram_ids = ple_emb.compute_ngram_ids(ids_1d, query_start_loc, ngram_context)
+        input_mask = None
+        masked_input = ngram_ids
+        if table.tp_size > 1:
+            masked_input, input_mask = get_masked_input_and_mask(
+                ngram_ids,
+                table.shard_indices.org_vocab_start_index,
+                table.shard_indices.org_vocab_end_index,
+                table.shard_indices.num_org_vocab_padding,
+                table.shard_indices.added_vocab_start_index,
+                table.shard_indices.added_vocab_end_index,
+            )
+        flat_ids = masked_input.long().reshape(-1)
+        out_flat = out_slice.view(-1, table.embedding_dim)
+        block_d = triton.next_power_of_2(table.embedding_dim)
+        _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
+            host_ptr,
+            flat_ids,
+            table.weight_scale,
+            out_flat,
+            embedding_dim=table.embedding_dim,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        if input_mask is not None:
+            out_slice.view(m, ple_emb.ngram_heads, table.embedding_dim).masked_fill_(
+                input_mask.unsqueeze(-1), 0
+            )
+        state["ev_done"].record(aux_stream)
+    state["active"] = True
+    logger.info_once(
+        "SM70 Layer-0/Layer-1 async PLE pinned-host gather overlap enabled."
+    )
+    return token
+
+
+def qwen4_exp_ple_prefetch_start_fake(
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    del query_start_loc, ngram_context, layer_name
+    return input_ids.new_empty((1,), dtype=torch.uint8)
+
+
+def qwen4_exp_ple_prefetch_finish(
+    prefetch_token: torch.Tensor,
+    hidden_states: torch.Tensor,
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+    embedding_dim: int,
+) -> torch.Tensor:
+    del prefetch_token, embedding_dim
+    layer = get_forward_context().no_compile_layers[layer_name]
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is not None and state.get("active", False):
+        state["active"] = False
+        m = int(input_ids.reshape(-1).shape[0])
+        torch.cuda.current_stream(hidden_states.device).wait_event(state["ev_done"])
+        out_slice = state["buf"][:m]
+        table = layer.ple_embedding.ngram_embedding
+        if table.tp_size > 1:
+            return tensor_model_parallel_all_reduce(out_slice)
+        return out_slice.clone()
+    return layer.ple_embedding(
+        hidden_states,
+        input_ids,
+        query_start_loc,
+        ngram_context,
+    )
+
+
+def qwen4_exp_ple_prefetch_finish_fake(
+    prefetch_token: torch.Tensor,
+    hidden_states: torch.Tensor,
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+    embedding_dim: int,
+) -> torch.Tensor:
+    del prefetch_token, query_start_loc, ngram_context, layer_name
+    return hidden_states.new_empty(
+        (input_ids.reshape(-1).shape[0], embedding_dim),
+        dtype=hidden_states.dtype,
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ple_prefetch_start",
+    op_func=qwen4_exp_ple_prefetch_start,
+    fake_impl=qwen4_exp_ple_prefetch_start_fake,
+)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ple_prefetch_finish",
+    op_func=qwen4_exp_ple_prefetch_finish,
+    fake_impl=qwen4_exp_ple_prefetch_finish_fake,
 )
 
 

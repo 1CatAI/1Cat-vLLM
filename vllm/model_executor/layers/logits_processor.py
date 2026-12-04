@@ -634,11 +634,17 @@ class LogitsProcessor(PluggableLayer):
                 )
 
                 selected = compact_half_topk(logits)
-                if selected is not None and local_k < 64:
-                    selected = (
-                        selected[0][..., :local_k],
-                        selected[1][..., :local_k],
-                    )
+                if selected is not None:
+                    if local_k < 64:
+                        selected = (
+                            selected[0][..., :local_k].float().contiguous(),
+                            selected[1][..., :local_k].contiguous(),
+                        )
+                    else:
+                        selected = (
+                            selected[0].float().contiguous(),
+                            selected[1].contiguous(),
+                        )
             if selected is None:
                 local_vals, local_indices = torch.topk(
                     logits.float() if logits_float is None else logits_float,

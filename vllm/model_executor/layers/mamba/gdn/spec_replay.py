@@ -47,7 +47,7 @@ def spec_replay_enabled(vllm_config) -> bool:
         kernel is not None
         and getattr(kernel, "gdn_spec_replay", False)
         and spec is not None
-        and spec.method == "mtp"
+        and spec.method in ("mtp", "dflash")
         and 0 < spec.num_speculative_state_tokens() < TMAX
     )
 

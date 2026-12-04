@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM70 FP8 MoE method backed by TurboMind batched GEMM kernels."""
 
+import os
 from dataclasses import replace
 
 import torch
 from torch.nn import Parameter
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config.sm70_moe import Sm70MoEFormatConfig, capture_sm70_moe_config
 from vllm.logger import init_logger
@@ -233,6 +235,68 @@ class Fp8SM70MoEMethod(Sm70MoEMethodBase):
             )
 
         num_experts = int(w13.shape[0])
+        w13_n = int(w13.shape[1])
+        w13_k = int(w13.shape[2])
+        w2_n = int(w2.shape[1])
+        w2_k = int(w2.shape[2])
+        if (
+            self.block_quant
+            and os.environ.get("VLLM_SM70_FP8_SKINNY_MOE", "1") != "0"
+            and not envs.VLLM_BATCH_INVARIANT
+            and getattr(layer, "expert_map", None) is None
+            and not getattr(layer, "apply_router_weight_on_input", False)
+            and w13_n == 2 * w2_k
+            and w2_n == w13_k
+            and w2_k % 128 == 0
+            and w13_k % 128 == 0
+            and tuple(w13_scale.shape) == (num_experts, w13_n // 128, w13_k // 128)
+            and tuple(w2_scale.shape) == (num_experts, w2_n // 128, w2_k // 128)
+            and hasattr(torch.ops._C, "fp8_moe_qpn8_prepack_sm70")
+            and hasattr(torch.ops._C, "skinny_moe_qpn_prefill_sm70")
+            and bool(torch.isfinite(w13_scale).all())
+            and bool(torch.isfinite(w2_scale).all())
+            and float(w13_scale.abs().max().item()) * 256.0 < 65504.0
+            and float(w2_scale.abs().max().item()) * 256.0 < 65504.0
+        ):
+            w13_qpn8 = torch.ops._C.fp8_moe_qpn8_prepack_sm70(
+                w13.contiguous().view(torch.uint8)
+            )
+            w2_qpn8 = torch.ops._C.fp8_moe_qpn8_prepack_sm70(
+                w2.contiguous().view(torch.uint8)
+            )
+            layer.w13_qpn8_codes = Parameter(w13_qpn8, requires_grad=False)
+            layer.w2_qpn8_codes = Parameter(w2_qpn8, requires_grad=False)
+            layer.w13_qpn8_scales_h = Parameter(
+                (w13_scale * 256.0).clamp(-65504.0, 65504.0).half().contiguous(),
+                requires_grad=False,
+            )
+            layer.w2_qpn8_scales_h = Parameter(
+                (w2_scale * 256.0).clamp(-65504.0, 65504.0).half().contiguous(),
+                requires_grad=False,
+            )
+            layer.w13_qpn8_dummy_g = Parameter(
+                torch.ones((num_experts,), dtype=torch.float32, device=w13.device),
+                requires_grad=False,
+            )
+            layer.w2_qpn8_dummy_g = Parameter(
+                torch.ones((num_experts,), dtype=torch.float32, device=w2.device),
+                requires_grad=False,
+            )
+            layer.sm70_num_experts = num_experts
+            layer.sm70_hidden_logical_size = w2_n
+            layer.sm70_intermediate_size = w2_k
+            layer._sm70_fp8_skinny_ready = True
+            del layer.w13_weight, layer.w2_weight
+            del layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+            logger.info_once(
+                "SM70 FP8 Skinny QPN8 MoE path enabled "
+                "(%d experts, inter=%d, hidden=%d).",
+                num_experts,
+                w2_k,
+                w2_n,
+            )
+            return
+
         (
             (w13_tm_weights, w13_tm_scales, w13_meta),
             (w2_tm_weights, w2_tm_scales, w2_meta),
@@ -518,6 +582,68 @@ class Fp8SM70MoEMethod(Sm70MoEMethodBase):
             )
         return output
 
+    def _apply_fp8_skinny(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+            _SKINNY_PREFILL_MAX_CHUNK,
+            _get_skinny_prefill_ws,
+        )
+
+        num_tokens = int(x.shape[0])
+        hidden_dim = int(x.shape[1])
+        output = x.new_empty((num_tokens, hidden_dim))
+        if num_tokens == 0:
+            return output
+
+        x_c = x.contiguous()
+        tw_c = topk_weights.float().contiguous()
+        ti_c = topk_ids.contiguous()
+        top_k = int(ti_c.shape[1])
+        num_experts = int(layer.sm70_num_experts)
+        inter_dim = int(layer.sm70_intermediate_size)
+        chunk_max = _SKINNY_PREFILL_MAX_CHUNK
+
+        for start in range(0, num_tokens, chunk_max):
+            end = min(start + chunk_max, num_tokens)
+            m = end - start
+            s = m * top_k
+            ws = _get_skinny_prefill_ws(
+                x_c.device, m, s, num_experts, inter_dim, hidden_dim
+            )
+            torch.ops._C.skinny_moe_qpn_prefill_sm70(
+                output[start:end],
+                x_c[start:end],
+                ti_c[start:end],
+                tw_c[start:end],
+                layer.w13_qpn8_codes,
+                layer.w13_qpn8_scales_h,
+                layer.w13_qpn8_dummy_g,
+                layer.w2_qpn8_codes,
+                layer.w2_qpn8_scales_h,
+                layer.w2_qpn8_dummy_g,
+                ws["counts"],
+                ws["offsets"],
+                ws["cursors"],
+                ws["sorted_tok"],
+                ws["sorted_wt"],
+                ws["tile_exp"],
+                ws["tile_start"],
+                ws["tile_count"],
+                ws["num_tiles"],
+                ws["act_flat"][: s * inter_dim].view(s, inter_dim),
+                ws["accum_f32"],
+                2,
+                None,
+                None,
+                False,
+            )
+        return output
+
     def apply(
         self,
         layer: RoutedExperts,
@@ -532,6 +658,9 @@ class Fp8SM70MoEMethod(Sm70MoEMethodBase):
             raise NotImplementedError(
                 "SM70 FP8 MoE does not support apply_router_weight_on_input yet."
             )
+
+        if getattr(layer, "_sm70_fp8_skinny_ready", False):
+            return self._apply_fp8_skinny(layer, x, topk_weights, topk_ids)
 
         num_tokens = x.shape[0]
         top_k = topk_ids.shape[1]

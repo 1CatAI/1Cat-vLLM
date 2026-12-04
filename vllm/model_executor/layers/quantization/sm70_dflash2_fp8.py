@@ -43,7 +43,7 @@ _SHAPES = {
 
 
 def _fp8_rows(rows: int) -> bool:
-    return 0 < rows <= 32 and rows % 8 == 0
+    return 0 < rows <= 64 and rows % 8 == 0
 
 
 def _dispatch(
@@ -53,12 +53,24 @@ def _dispatch(
     scales: torch.Tensor,
     split: int,
 ) -> torch.Tensor:
-    output = x.new_empty((x.shape[0], weight.shape[0]))
-    if _fp8_rows(x.shape[0]):
-        # The M=17..32 kernels take split 12 or 16.
-        if x.shape[0] > 16 and split < 12:
-            split = 16
-        ops.fp8_qpn8_gemm_sm70_out(output, x, codes, scales, split, 2, True, False)
+    rows = x.shape[0]
+    output = x.new_empty((rows, weight.shape[0]))
+    if _fp8_rows(rows):
+        # The M=17..32 kernels take split 12 or 16; chunk M=40..64 into <=32 rows.
+        for start in range(0, rows, 32):
+            end = min(start + 32, rows)
+            chunk_rows = end - start
+            chunk_split = 16 if (chunk_rows > 16 and split < 12) else split
+            ops.fp8_qpn8_gemm_sm70_out(
+                output[start:end],
+                x[start:end],
+                codes,
+                scales,
+                chunk_split,
+                2,
+                True,
+                False,
+            )
     else:
         # This is the same mm_out used by the old FP16 M8 dispatch fallback.
         torch.mm(x, weight.t(), out=output)

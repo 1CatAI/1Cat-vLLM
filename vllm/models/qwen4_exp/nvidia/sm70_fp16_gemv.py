@@ -957,33 +957,51 @@ def _qwen38_sm70_fp16_gdn_input(
         and packed_qkvz.dtype == torch.uint8
         and packed_ba.dtype == torch.float16
         and x.ndim == 2
-        and 1 <= x.shape[0] <= 40
+        and 1 <= x.shape[0] <= 64
         and x.shape[1] == 2048
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
         and hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out")
     ):
+        rows = x.shape[0]
         qkv, z, b, a = (
-            x.new_empty((x.shape[0], n)) for n in (qkv_width, z_width, heads, heads)
+            x.new_empty((rows, n)) for n in (qkv_width, z_width, heads, heads)
         )
         empty = x.new_empty((0,))
-        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-            qkv,
-            z,
-            b,
-            a,
-            empty,
-            empty,
-            0,
-            x,
-            packed_qkvz,
-            packed_ba,
-            ba_weight,
-        )
+        if rows <= 40:
+            torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+                qkv,
+                z,
+                b,
+                a,
+                empty,
+                empty,
+                0,
+                x,
+                packed_qkvz,
+                packed_ba,
+                ba_weight,
+            )
+        else:
+            for start in range(0, rows, 32):
+                end = min(start + 32, rows)
+                torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+                    qkv[start:end],
+                    z[start:end],
+                    b[start:end],
+                    a[start:end],
+                    empty,
+                    empty,
+                    0,
+                    x[start:end],
+                    packed_qkvz,
+                    packed_ba,
+                    ba_weight,
+                )
         logger.info_once(
             "SM70 Qwen4 H=2048 GDN K=128 signed-INT8 QPN8 + exact FP16 b/a "
-            "fused decode enabled."
+            "fused decode enabled (M<=64)."
         )
         return qkv, z, b, a
     if _can_use_packed_gdn_input(x, packed_qkvz, packed_ba):
@@ -1084,33 +1102,51 @@ def _qwen38_sm70_fp16_qsa_input(
         and packed_idx is not None
         and packed_qkv.dtype == torch.uint8
         and packed_idx.dtype == torch.float16
-        and 1 <= x2.shape[0] <= 40
+        and 1 <= x2.shape[0] <= 64
         and x2.shape[1] == 2048
         and x2.is_cuda
         and x2.dtype == torch.float16
         and x2.is_contiguous()
         and hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out")
     ):
-        qkv = x2.new_empty((x2.shape[0], qkv_width))
-        idx_qk = x2.new_empty((x2.shape[0], idx_width))
-        empty_ba = x2.new_empty((x2.shape[0], 0))
+        rows = x2.shape[0]
+        qkv = x2.new_empty((rows, qkv_width))
+        idx_qk = x2.new_empty((rows, idx_width))
+        empty_ba = x2.new_empty((rows, 0))
         empty_ba_w = x2.new_empty((0, 2048))
         empty = x2.new_empty((0,))
-        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-            qkv,
-            idx_qk,
-            empty_ba,
-            empty_ba,
-            empty,
-            empty,
-            0,
-            x2,
-            packed_qkv,
-            packed_idx,
-            empty_ba_w,
-        )
+        if rows <= 40:
+            torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+                qkv,
+                idx_qk,
+                empty_ba,
+                empty_ba,
+                empty,
+                empty,
+                0,
+                x2,
+                packed_qkv,
+                packed_idx,
+                empty_ba_w,
+            )
+        else:
+            for start in range(0, rows, 32):
+                end = min(start + 32, rows)
+                torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+                    qkv[start:end],
+                    idx_qk[start:end],
+                    empty_ba[start:end],
+                    empty_ba[start:end],
+                    empty,
+                    empty,
+                    0,
+                    x2[start:end],
+                    packed_qkv,
+                    packed_idx,
+                    empty_ba_w,
+                )
         logger.info_once(
-            "SM70 Qwen4 H=2048 QSA K=128 signed-INT8 QPN8 fused decode enabled."
+            "SM70 Qwen4 H=2048 QSA K=128 signed-INT8 QPN8 fused decode enabled (M<=64)."
         )
         return qkv.reshape(*batch_shape, qkv_width), idx_qk.reshape(
             *batch_shape, idx_width

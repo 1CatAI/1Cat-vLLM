@@ -780,7 +780,8 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
 //   - CTAs 0..31: router [M, 256] reading rw ONCE across Groups*8 rows
 //   - CTAs 32..47: shared_up [M, 128] reading sw ONCE across Groups*8 rows
 template <bool RowMajor, typename Partial, int Groups>
-__global__ __launch_bounds__(256, 4) void router_shared_up_batch_h2048_kernel(
+__global__
+__launch_bounds__(256, Groups >= 4 ? 2 : 4) void router_shared_up_batch_h2048_kernel(
     const half* __restrict__ x, const half* __restrict__ rw,
     const half* __restrict__ sw, half* __restrict__ router_out,
     half* __restrict__ shared_out, int m) {
@@ -940,6 +941,402 @@ __global__ __launch_bounds__(256, 4) void router_shared_up_batch_h2048_kernel(
           for (int s = 1; s < 8; ++s) {
             gate = __fadd_rn(gate, smem_g[s][rr_t][cc_t]);
             up = __fadd_rn(up, smem_u[s][rr_t][cc_t]);
+          }
+          const half gate_h = __float2half_rn(gate);
+          const half up_h = __float2half_rn(up);
+          const float value = __half2float(gate_h);
+          const half activated =
+              __float2half_rn(value / __fadd_rn(1.f, expf(-value)));
+          shared_out[static_cast<size_t>(row_base + p * 8 + rr_t) * kInter +
+                     tile * 32 + target_quad * 8 + cc_t] =
+              __hmul(activated, up_h);
+        }
+      }
+      if (p + 1 < Groups) __syncthreads();
+    }
+  }
+}
+
+__device__ __forceinline__ unsigned rsp_key(half h, int id) {
+  unsigned b = __half_as_ushort(h);
+  if ((b & 0x7fff) == 0) b = 0;
+  unsigned ordered = (b & 0x8000) ? (~b & 0xffff) : (b ^ 0x8000);
+  return (ordered << 9) | (511 - id);
+}
+__device__ __forceinline__ unsigned rsp_warp_max(unsigned value) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1)
+    value = max(value, __shfl_xor_sync(0xffffffffu, value, d));
+  return value;
+}
+__device__ __forceinline__ float rsp_warp_sum(float value) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) value += __shfl_xor_sync(0xffffffffu, value, d);
+  return value;
+}
+__device__ __forceinline__ float rsp_unpack(unsigned packed) {
+  const unsigned ordered = packed >> 9;
+  return __half2float(__ushort_as_half(
+      (ordered & 0x8000) ? (ordered ^ 0x8000) : (~ordered & 0xffff)));
+}
+__device__ __forceinline__ void rsp_cswap_desc(unsigned& a, unsigned& b) {
+  const unsigned hi = max(a, b);
+  const unsigned lo = min(a, b);
+  a = hi;
+  b = lo;
+}
+__device__ __forceinline__ uint4 rsp_ldcg_u4(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+// Single-launch fused router [M, 256] + shared_up [M, 128] + E=256 K=8
+// Top-8 softmax & O(1) skinny route planning for H=2048, 1 <= M <= 64.
+// CTAs 0..31 (x rb) compute router logits in parallel with CTAs 32..47 (x rb)
+// computing shared_up; the last router CTA immediately executes select+plan
+// from L2-hot router_out overlapped with shared_up, eliminating the standalone
+// select_and_plan launch and grid-drain latency across all 40 MoE layers.
+template <bool RowMajor, int Groups>
+__global__
+__launch_bounds__(256, Groups >= 4 ? 2 : 4) void router_shared_up_plan_e256_h2048_kernel(
+    const half* __restrict__ x, const half* __restrict__ rw,
+    const half* __restrict__ sw, half* __restrict__ router_out,
+    half* __restrict__ shared_out, float* __restrict__ weights,
+    int* __restrict__ perm, int* __restrict__ gids, int* __restrict__ goff,
+    int* __restrict__ done_counter, int m) {
+  constexpr int K = 2048;
+  constexpr int HALF_TILES = 4;
+  constexpr int kInter = HALF_TILES * 32;  // 128
+  constexpr int ROUTER_N = 256;
+  constexpr int kGroups = K / 16;                 // 128
+  constexpr int kSplitGroups = kGroups / 8;       // 16
+  constexpr int kQuadGroups = kSplitGroups / 4;   // 4
+  constexpr int kQuadK = K / 4;                   // 512
+  constexpr int kRQuadGroups = kQuadK / 16;       // 32
+  constexpr int kRWarpGroups = kRQuadGroups / 8;  // 4
+
+  __shared__ union {
+    struct {
+      float g[8][8][8];
+      float u[8][8][8];
+    } gemm;
+    struct {
+      int ids[512];
+      int counts[256];
+      int offsets[256];
+    } plan;
+  } sm;
+  __shared__ int s_warp_cnt[8];
+  __shared__ int s_warp_grp[8];
+  __shared__ int s_is_last;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int q_split = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int row_base = blockIdx.y * (Groups * 8);
+  const int base = lane & ~12;
+
+  if (blockIdx.x < 32) {
+    const int col_tile = blockIdx.x;
+    float acc[Groups][8] = {};
+    const int g_begin = warp * kRWarpGroups;
+#pragma unroll
+    for (int kg = 0; kg < kRWarpGroups; ++kg) {
+      const int g = g_begin + kg;
+      const half* rweights;
+      if constexpr (RowMajor)
+        rweights = rw + (col_tile * 8 + r) * K + q_split * kQuadK + g * 16;
+      else
+        rweights =
+            rw + (col_tile * kRQuadGroups * 64 + g * 64 + q_split * 8 + r) * 8;
+      const uint4 lo = __ldcs(reinterpret_cast<const uint4*>(rweights));
+      const uint4 hi = __ldcs(
+          reinterpret_cast<const uint4*>(rweights + (RowMajor ? 8 : 32 * 8)));
+#pragma unroll
+      for (int p = 0; p < Groups; ++p) {
+        const int row = row_base + p * 8 + r;
+        uint4 a = {}, b = {};
+        if (row < m) {
+          const half* input =
+              x + static_cast<size_t>(row) * K + q_split * kQuadK + g * 16;
+          a = __ldg(reinterpret_cast<const uint4*>(input));
+          b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+        }
+        GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
+        GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
+        GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
+        GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < Groups; ++p) {
+      const int gm = min(8, m - (row_base + p * 8));
+      if (gm <= 0) break;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+        float value = __shfl_sync(0xffffffffu, acc[p][i], base);
+#pragma unroll
+        for (int s = 1; s < 4; ++s) {
+          value = __fadd_rn(
+              value, __shfl_sync(0xffffffffu, acc[p][i], base | (s << 2)));
+        }
+        if (q_split == 0) sm.gemm.g[warp][rr][cc] = value;
+      }
+      __syncthreads();
+      if (tid < 64) {
+        const int rr = tid >> 3, cc = tid & 7;
+        if (rr < gm) {
+          float sum = sm.gemm.g[0][rr][cc];
+#pragma unroll
+          for (int k = 1; k < 8; ++k)
+            sum = __fadd_rn(sum, sm.gemm.g[k][rr][cc]);
+          router_out[static_cast<size_t>(row_base + p * 8 + rr) * ROUTER_N +
+                     col_tile * 8 + cc] = __float2half_rn(sum);
+        }
+      }
+      if (p + 1 < Groups) __syncthreads();
+    }
+
+    __syncthreads();
+    __threadfence();
+    if (tid == 0) {
+      const int total_router_ctas = 32 * gridDim.y;
+      const int done = atomicAdd(done_counter, 1);
+      const int last = (done == total_router_ctas - 1) ? 1 : 0;
+      if (last) *done_counter = 0;
+      s_is_last = last;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    // Last router CTA: execute bit-exact E=256 K=8 selection + O(1) plan from
+    // L2-coherent router_out (ld.global.cg bypasses Volta non-coherent L1).
+    sm.plan.counts[tid] = 0;
+    __syncthreads();
+
+    for (int row = warp; row < m; row += 8) {
+      const int base_id = lane * 8;
+      const uint4 raw8 = rsp_ldcg_u4(
+          router_out + static_cast<size_t>(row) * ROUTER_N + base_id);
+      const half* h8 = reinterpret_cast<const half*>(&raw8);
+      unsigned ka[4], kb[4];
+      bool invalid = false, finite_max = false;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const half ha = h8[i];
+        const unsigned ba = __half_as_ushort(ha);
+        invalid |= (ba & 0x7fff) > 0x7c00 || ba == 0x7c00;
+        finite_max |= ba != 0xfc00;
+        ka[i] = rsp_key(ha, base_id + i);
+        const half hb = h8[i + 4];
+        const unsigned bb = __half_as_ushort(hb);
+        invalid |= (bb & 0x7fff) > 0x7c00 || bb == 0x7c00;
+        finite_max |= bb != 0xfc00;
+        kb[i] = rsp_key(hb, base_id + i + 4);
+      }
+      const bool row_invalid = __any_sync(0xffffffffu, invalid) ||
+                               !__any_sync(0xffffffffu, finite_max);
+      if (row_invalid) {
+        if (lane < 8) {
+          weights[row * 8 + lane] = 0.0f;
+          sm.plan.ids[row * 8 + lane] = lane;
+          atomicAdd(&sm.plan.counts[lane], 1);
+        }
+      } else {
+        rsp_cswap_desc(ka[0], ka[1]);
+        rsp_cswap_desc(ka[2], ka[3]);
+        rsp_cswap_desc(ka[0], ka[2]);
+        rsp_cswap_desc(ka[1], ka[3]);
+        rsp_cswap_desc(ka[1], ka[2]);
+        rsp_cswap_desc(kb[0], kb[1]);
+        rsp_cswap_desc(kb[2], kb[3]);
+        rsp_cswap_desc(kb[0], kb[2]);
+        rsp_cswap_desc(kb[1], kb[3]);
+        rsp_cswap_desc(kb[1], kb[2]);
+
+        unsigned own_winner = 0u;
+        float largest = 0.0f;
+#pragma unroll
+        for (int rank = 0; rank < 8; ++rank) {
+          const unsigned head = (ka[0] >= kb[0]) ? ka[0] : kb[0];
+          const unsigned winner = rsp_warp_max(head);
+          if (rank == 0) largest = rsp_unpack(winner);
+          if (lane == rank) own_winner = winner;
+          if (ka[0] == winner) {
+            ka[0] = ka[1];
+            ka[1] = ka[2];
+            ka[2] = ka[3];
+            ka[3] = 0u;
+          } else if (kb[0] == winner) {
+            kb[0] = kb[1];
+            kb[1] = kb[2];
+            kb[2] = kb[3];
+            kb[3] = 0u;
+          }
+        }
+        float exponential = 0.0f;
+        if (lane < 8) {
+          const float scaled =
+              (rsp_unpack(own_winner) - largest) * 1.4426950408889634f;
+          asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(exponential) : "f"(scaled));
+        }
+        const float e_even =
+            __shfl_sync(0xffffffffu, exponential, (lane * 2) & 31);
+        const float e_odd =
+            __shfl_sync(0xffffffffu, exponential, (lane * 2 + 1) & 31);
+        const float pair_sum = (lane < 4) ? (e_even + e_odd) : 0.0f;
+        float denominator = rsp_warp_sum(pair_sum);
+        denominator = __shfl_sync(0xffffffffu, denominator, 0);
+        if (lane < 8) {
+          float norm_w;
+          asm("div.full.f32 %0, %1, %2;"
+              : "=f"(norm_w)
+              : "f"(exponential), "f"(denominator));
+          const int expert_id = 511 - static_cast<int>(own_winner & 511u);
+          weights[row * 8 + lane] = norm_w;
+          sm.plan.ids[row * 8 + lane] = expert_id;
+          if (expert_id >= 0 && expert_id < 256)
+            atomicAdd(&sm.plan.counts[expert_id], 1);
+        }
+      }
+    }
+
+    __syncthreads();
+    const int num_slots = m * 8;
+    const int cnt = sm.plan.counts[tid];
+    const int act = cnt > 0 ? 1 : 0;
+    int w_cnt = cnt;
+    int w_grp = act;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
+      const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
+      if (lane >= off) {
+        w_cnt += n_cnt;
+        w_grp += n_grp;
+      }
+    }
+    if (lane == 31) {
+      s_warp_cnt[warp] = w_cnt;
+      s_warp_grp[warp] = w_grp;
+    }
+    for (int s = tid; s < num_slots; s += 256) {
+      gids[s] = 0;
+      goff[s] = num_slots;
+    }
+    if (tid == 0) goff[num_slots] = num_slots;
+    __syncthreads();
+
+    if (warp == 0) {
+      int bc = lane < 8 ? s_warp_cnt[lane] : 0;
+      int bg = lane < 8 ? s_warp_grp[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        const int nc = __shfl_up_sync(0xffffffffu, bc, off);
+        const int ng = __shfl_up_sync(0xffffffffu, bg, off);
+        if (lane >= off) {
+          bc += nc;
+          bg += ng;
+        }
+      }
+      if (lane < 8) {
+        s_warp_cnt[lane] = bc;
+        s_warp_grp[lane] = bg;
+      }
+    }
+    __syncthreads();
+
+    const int base_cnt = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - cnt;
+    const int base_grp = (warp > 0 ? s_warp_grp[warp - 1] : 0) + w_grp - act;
+    sm.plan.offsets[tid] = base_cnt;
+    if (cnt > 0) {
+      gids[base_grp] = tid;
+      goff[base_grp] = base_cnt;
+    }
+    __syncthreads();
+
+    for (int s = tid; s < num_slots; s += 256) {
+      const int e = sm.plan.ids[s];
+      const int pos = atomicAdd(&sm.plan.offsets[e], 1);
+      perm[pos] = s;
+    }
+  } else {
+    const int su_idx = blockIdx.x - 32;
+    const int tile = su_idx >> 2;
+    const int target_quad = su_idx & 3;
+    const int col = target_quad * 8 + r;
+    float acc_g[Groups][8] = {};
+    float acc_u[Groups][8] = {};
+    const int g_begin = warp * kSplitGroups + q_split * kQuadGroups;
+#pragma unroll
+    for (int kg = 0; kg < kQuadGroups; ++kg) {
+      const int g = g_begin + kg;
+      const int off_g = (tile * kGroups + g) * 512 + col * 8;
+      const int off_u = ((tile + HALF_TILES) * kGroups + g) * 512 + col * 8;
+      const uint4 lo_g = __ldcs(reinterpret_cast<const uint4*>(sw + off_g));
+      const uint4 hi_g =
+          __ldcs(reinterpret_cast<const uint4*>(sw + off_g + 256));
+      const uint4 lo_u = __ldcs(reinterpret_cast<const uint4*>(sw + off_u));
+      const uint4 hi_u =
+          __ldcs(reinterpret_cast<const uint4*>(sw + off_u + 256));
+#pragma unroll
+      for (int p = 0; p < Groups; ++p) {
+        const int row = row_base + p * 8 + r;
+        uint4 a = {}, b = {};
+        if (row < m) {
+          const half* input = x + static_cast<size_t>(row) * K + g * 16;
+          a = __ldg(reinterpret_cast<const uint4*>(input));
+          b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+        }
+        GDN_MMA(acc_g[p], a.x, a.y, lo_g.x, lo_g.y);
+        GDN_MMA(acc_g[p], a.z, a.w, lo_g.z, lo_g.w);
+        GDN_MMA(acc_g[p], b.x, b.y, hi_g.x, hi_g.y);
+        GDN_MMA(acc_g[p], b.z, b.w, hi_g.z, hi_g.w);
+        GDN_MMA(acc_u[p], a.x, a.y, lo_u.x, lo_u.y);
+        GDN_MMA(acc_u[p], a.z, a.w, lo_u.z, lo_u.w);
+        GDN_MMA(acc_u[p], b.x, b.y, hi_u.x, hi_u.y);
+        GDN_MMA(acc_u[p], b.z, b.w, hi_u.z, hi_u.w);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < Groups; ++p) {
+      const int gm = min(8, m - (row_base + p * 8));
+      if (gm <= 0) break;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+        float vg = __shfl_sync(0xffffffffu, acc_g[p][i], base);
+        float vu = __shfl_sync(0xffffffffu, acc_u[p][i], base);
+#pragma unroll
+        for (int s = 1; s < 4; ++s) {
+          vg = __fadd_rn(
+              vg, __shfl_sync(0xffffffffu, acc_g[p][i], base | (s << 2)));
+          vu = __fadd_rn(
+              vu, __shfl_sync(0xffffffffu, acc_u[p][i], base | (s << 2)));
+        }
+        if (q_split == 0) {
+          sm.gemm.g[warp][rr][cc] = vg;
+          sm.gemm.u[warp][rr][cc] = vu;
+        }
+      }
+      __syncthreads();
+      if (tid < 64) {
+        const int rr_t = tid >> 3, cc_t = tid & 7;
+        if (rr_t < gm) {
+          float gate = sm.gemm.g[0][rr_t][cc_t];
+          float up = sm.gemm.u[0][rr_t][cc_t];
+#pragma unroll
+          for (int s = 1; s < 8; ++s) {
+            gate = __fadd_rn(gate, sm.gemm.g[s][rr_t][cc_t]);
+            up = __fadd_rn(up, sm.gemm.u[s][rr_t][cc_t]);
           }
           const half gate_h = __float2half_rn(gate);
           const half up_h = __float2half_rn(up);
@@ -2989,8 +3386,8 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
   const int k = static_cast<int>(x.size(1));
   TORCH_CHECK(
       x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
-          x.size(0) >= 1 && x.size(0) <= (k == 2048 ? 48 : 8),
-      "Qwen3.8/4 fused router+shared_up requires CUDA [1..8|48, 2048|2560]");
+          x.size(0) >= 1 && x.size(0) <= (k == 2048 ? 64 : 8),
+      "Qwen3.8/4 fused router+shared_up requires CUDA [1..8|64, 2048|2560]");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -3044,20 +3441,22 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
                     shared_out.sizes() == at::IntArrayRef({m, 128}),
                 "Invalid Qwen4 fused router+shared_up output geometry");
     if (m <= 8) {
+      // Zero-atomic 48-CTA single-wave kernel (256 threads/CTA) avoids the
+      // 96-CTA wave tail and global split-K atomic fence of 144cta_m8.
       if (fp32_partials) {
         if (row_major)
-          router_shared_up_144cta_m8_kernel<true, float, 2048, 4, 256>
-              <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+          router_shared_up_batch_h2048_kernel<true, float, 1>
+              <<<dim3(48, 1), 256, 0, stream>>>(xp, rwp, swp, rop, sop, m);
         else
-          router_shared_up_144cta_m8_kernel<false, float, 2048, 4, 256>
-              <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+          router_shared_up_batch_h2048_kernel<false, float, 1>
+              <<<dim3(48, 1), 256, 0, stream>>>(xp, rwp, swp, rop, sop, m);
       } else {
         if (row_major)
-          router_shared_up_144cta_m8_kernel<true, half, 2048, 4, 256>
-              <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+          router_shared_up_batch_h2048_kernel<true, half, 1>
+              <<<dim3(48, 1), 256, 0, stream>>>(xp, rwp, swp, rop, sop, m);
         else
-          router_shared_up_144cta_m8_kernel<false, half, 2048, 4, 256>
-              <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+          router_shared_up_batch_h2048_kernel<false, half, 1>
+              <<<dim3(48, 1), 256, 0, stream>>>(xp, rwp, swp, rop, sop, m);
       }
     } else {
       auto launch_b = [&](auto rm_tag, auto part_tag, auto g_tag, int rb) {
@@ -3068,8 +3467,16 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
             <<<dim3(48, rb), 256, 0, stream>>>(xp, rwp, swp, rop, sop, m);
       };
       auto dispatch_g = [&](auto rm_tag, auto part_tag) {
-        launch_b(rm_tag, part_tag, std::integral_constant<int, 1>{},
-                 (m + 7) / 8);
+        // Reuse rw/sw across 16 or 32 rows per CTA instead of 8 rows (4x less
+        // HBM traffic at M=64 and 1x single-pass reads at M=16..32).
+        if (m <= 16) {
+          launch_b(rm_tag, part_tag, std::integral_constant<int, 2>{}, 1);
+        } else if (m <= 32) {
+          launch_b(rm_tag, part_tag, std::integral_constant<int, 4>{}, 1);
+        } else {
+          launch_b(rm_tag, part_tag, std::integral_constant<int, 4>{},
+                   (m + 31) / 32);
+        }
       };
       if (fp32_partials) {
         if (row_major)
@@ -3097,6 +3504,85 @@ void router_shared_up_batch_fp32(torch::Tensor router_out,
                                  torch::Tensor shared_out, torch::Tensor x,
                                  torch::Tensor rw, torch::Tensor sw) {
   router_shared_up_batch_impl(router_out, shared_out, x, rw, sw, true);
+}
+
+void router_shared_up_plan_e256(torch::Tensor router_out,
+                                torch::Tensor shared_out, torch::Tensor weights,
+                                torch::Tensor perm, torch::Tensor gids,
+                                torch::Tensor goff, torch::Tensor counter,
+                                torch::Tensor x, torch::Tensor rw,
+                                torch::Tensor sw) {
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2048 &&
+                  x.size(0) >= 1 && x.size(0) <= 64,
+              "Qwen4 fused router+shared_up+plan requires CUDA [1..64, 2048]");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(properties->major == 7 && properties->minor == 0,
+              "SM70 required");
+  for (const auto& t : {router_out, shared_out, x, rw, sw}) {
+    TORCH_CHECK(t.is_cuda() && t.device() == x.device() && t.is_contiguous() &&
+                    t.scalar_type() == at::kHalf &&
+                    reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
+                "Expected 16B-aligned contiguous CUDA FP16 tensors");
+  }
+  const int m = static_cast<int>(x.size(0));
+  const int num_slots = m * 8;
+  const bool row_major = rw.sizes() == at::IntArrayRef({256, 2048});
+  TORCH_CHECK(row_major || rw.sizes() == at::IntArrayRef({32, 32, 2, 4, 8, 8}),
+              "Invalid Qwen4 router weight geometry");
+  TORCH_CHECK(sw.sizes() == at::IntArrayRef({8, 128, 2, 32, 8}),
+              "Invalid Qwen4 packed shared-up weight geometry");
+  TORCH_CHECK(router_out.sizes() == at::IntArrayRef({m, 256}) &&
+                  shared_out.sizes() == at::IntArrayRef({m, 128}),
+              "Invalid Qwen4 fused router+shared_up output geometry");
+  TORCH_CHECK(weights.is_cuda() && weights.is_contiguous() &&
+                  weights.scalar_type() == at::kFloat &&
+                  weights.sizes() == at::IntArrayRef({m, 8}),
+              "weights must be contiguous CUDA float32 [m, 8]");
+  TORCH_CHECK(perm.is_cuda() && perm.is_contiguous() &&
+                  perm.scalar_type() == at::kInt && perm.numel() >= num_slots &&
+                  gids.is_cuda() && gids.is_contiguous() &&
+                  gids.scalar_type() == at::kInt && gids.numel() >= num_slots &&
+                  goff.is_cuda() && goff.is_contiguous() &&
+                  goff.scalar_type() == at::kInt &&
+                  goff.numel() >= num_slots + 1 && counter.is_cuda() &&
+                  counter.is_contiguous() &&
+                  counter.scalar_type() == at::kInt && counter.numel() >= 1,
+              "Invalid plan/counter tensors for router+shared_up+plan");
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* xp = reinterpret_cast<const half*>(x.data_ptr());
+  const auto* rwp = reinterpret_cast<const half*>(rw.data_ptr());
+  const auto* swp = reinterpret_cast<const half*>(sw.data_ptr());
+  auto* rop = reinterpret_cast<half*>(router_out.data_ptr());
+  auto* sop = reinterpret_cast<half*>(shared_out.data_ptr());
+  auto* wp = weights.data_ptr<float>();
+  auto* pp = perm.data_ptr<int>();
+  auto* gp = gids.data_ptr<int>();
+  auto* op = goff.data_ptr<int>();
+  auto* cp = counter.data_ptr<int>();
+  auto launch = [&](auto rm_tag, auto g_tag, int rb) {
+    constexpr bool RM = decltype(rm_tag)::value;
+    constexpr int G = decltype(g_tag)::value;
+    router_shared_up_plan_e256_h2048_kernel<RM, G>
+        <<<dim3(48, rb), 256, 0, stream>>>(xp, rwp, swp, rop, sop, wp, pp, gp,
+                                           op, cp, m);
+  };
+  auto dispatch = [&](auto rm_tag) {
+    if (m <= 8) {
+      launch(rm_tag, std::integral_constant<int, 1>{}, 1);
+    } else if (m <= 16) {
+      launch(rm_tag, std::integral_constant<int, 2>{}, 1);
+    } else if (m <= 32) {
+      launch(rm_tag, std::integral_constant<int, 4>{}, 1);
+    } else {
+      launch(rm_tag, std::integral_constant<int, 4>{}, (m + 31) / 32);
+    }
+  };
+  if (row_major)
+    dispatch(std::true_type{});
+  else
+    dispatch(std::false_type{});
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void shared_down_gated_add_f32(torch::Tensor out, torch::Tensor hidden_x,
@@ -3422,6 +3908,11 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "qwen38_router_shared_up_batch_fp32_sm70_out(Tensor(a!) router_out, "
       "Tensor(b!) shared_out, Tensor x, Tensor rw, Tensor sw) -> ()");
   m.def(
+      "qwen38_router_shared_up_plan_e256_sm70_out(Tensor(a!) router_out, "
+      "Tensor(b!) shared_out, Tensor(c!) weights, Tensor(d!) perm, "
+      "Tensor(e!) gids, Tensor(f!) goff, Tensor(g!) counter, "
+      "Tensor x, Tensor rw, Tensor sw) -> ()");
+  m.def(
       "qwen38_shared_up_batch_sm70_out(Tensor(a!) out, Tensor(b!) partial, "
       "Tensor x, Tensor packed) -> ()");
   m.def(
@@ -3471,6 +3962,8 @@ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("qwen38_router_shared_up_batch_sm70_out", &router_shared_up_batch);
   m.impl("qwen38_router_shared_up_batch_fp32_sm70_out",
          &router_shared_up_batch_fp32);
+  m.impl("qwen38_router_shared_up_plan_e256_sm70_out",
+         &router_shared_up_plan_e256);
   m.impl("qwen38_shared_up_batch_sm70_out", &shared_up_batch);
   m.impl("qwen38_shared_up_batch_fp32_sm70_out", &shared_up_batch_fp32);
   m.impl("qwen38_shared_gate_mul_sm70_out", &shared_gate_mul);

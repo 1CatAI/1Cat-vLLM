@@ -499,7 +499,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         if not self.draft_attn_layer_names:
             return None
         assert num_query_per_req is None  # Omitted for DFlash, read from self instead
-        if dcp_local_seq_lens is None and self.block_tables.cp_size > 1:
+        draft_dcp_sharded = any(
+            self.block_tables._dcp_sharded[gid] for gid in self.draft_kv_cache_group_ids
+        )
+        if (
+            dcp_local_seq_lens is None
+            and self.block_tables.cp_size > 1
+            and draft_dcp_sharded
+        ):
             prepare_dcp_local_seq_lens(
                 self.input_buffers.dcp_local_seq_lens,
                 self.input_buffers.seq_lens,
@@ -645,10 +652,11 @@ class DFlashSpeculator(DraftModelSpeculator):
                 hidden_states = self._combine_aux_hidden_states(aux_hidden_states)
         else:
             hidden_states = last_hidden_states
-        with record_function_or_nullcontext("dflash: stage target hidden"):
-            self.hidden_states[:num_target_tokens].copy_(
-                hidden_states[:num_target_tokens]
-            )
+        if hidden_states.data_ptr() != self.hidden_states.data_ptr():
+            with record_function_or_nullcontext("dflash: stage target hidden"):
+                self.hidden_states[:num_target_tokens].copy_(
+                    hidden_states[:num_target_tokens]
+                )
         if (
             getattr(self, "_debug_proposal_stages", False)
             and getattr(self, "_debug_real_proposal", False)
@@ -694,6 +702,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Support multiple draft KV cache groups by preparing inputs once for each
         with record_function_or_nullcontext("dflash: prepare inputs"):
             for i, gid in enumerate(self.draft_kv_cache_group_ids):
+                group_dcp = self.block_tables._dcp_sharded[gid]
+                group_cp_size = self.block_tables.cp_size if group_dcp else 1
+                group_cp_rank = self.block_tables.cp_rank if group_dcp else 0
                 prepare_dflash_inputs(
                     self.input_buffers,
                     query_slot_mappings[gid],
@@ -713,8 +724,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                     seeds,
                     self.block_tables.input_block_tables[gid],
                     self.block_tables.kernel_block_sizes[gid],
-                    self.block_tables.cp_rank,
-                    self.block_tables.cp_size,
+                    group_cp_rank,
+                    group_cp_size,
                     self.block_tables.cp_interleave,
                     self.parallel_drafting_token_id,
                     self.num_query_per_req,

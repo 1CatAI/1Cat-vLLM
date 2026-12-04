@@ -65,10 +65,19 @@ struct P {
   const void* norm_w;
   bool norm_w_f32;
   float norm_eps;
+  // Optional fused 4-tap causal conv1d + SiLU + conv_state update (eliminates
+  // separate conv1d launch and mixed_qkv HBM write/read roundtrip).
+  half* conv_state;
+  const half* conv_w;
+  const int* conv_acc;
+  int conv_state_len;
+  int conv_w_rs, conv_w_cs;
+  long long conv_st_seq_s, conv_st_dim_s, conv_st_tok_s;
 };
 
 constexpr int kMaxFusedNormHeads = 4096;
 __device__ unsigned g_gdn_verify_norm_done[kMaxFusedNormHeads];
+__device__ unsigned g_gdn_verify_conv_done[kMaxFusedNormHeads];
 
 __device__ __forceinline__ void gdn_verify_run_fused_norm(const P& p, int bos,
                                                           int Tc, int hv,
@@ -169,7 +178,7 @@ struct GdnVerifySmem {
 };
 
 template <typename TA, typename TD, int WARPS, int ROWS, bool REPLAY, int TT,
-          bool FusedNorm = false>
+          bool FusedNorm = false, bool FusedConv = false>
 __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
     P p, const TA* __restrict__ A_log, const TD* __restrict__ dt_bias) {
   constexpr int CTA_ROWS = WARPS * ROWS;
@@ -256,67 +265,227 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
   }
 
   const int Tc = min(T, TT);
+  half* qk_st_base = nullptr;
+  half qk_col1 = __float2half(0.0f), qk_col2 = __float2half(0.0f);
+  half qk_raw[FusedConv ? TT : 1];
+  bool conv_ok = false;
+
   if (Tc > 0) {
     const float negA = -expf(tof(A_log[hv]));
     const float dtb = tof(dt_bias[hv]);
-    for (int t = warp; t < Tc; t += WARPS) {
-      const half* row = p.qkv + (long long)(bos + t) * p.qkv_stride;
-      const uint2 qr = *reinterpret_cast<const uint2*>(row + qo);
-      const uint2 kr = *reinterpret_cast<const uint2*>(row + ko);
-      if (lane < CTA_ROWS) {
-        const float vf = __half2float(__ldg(row + cta_vo + lane));
-        smem.v[t][lane] = vf;
+    if constexpr (FusedConv) {
+      static_assert(WARPS == 8, "FusedConv requires WARPS == 8 (256 threads)");
+      const int tid = threadIdx.x;
+      const int acc_off = p.conv_acc[n] - 1;
+      conv_ok = (acc_off >= 0 && (acc_off + 2) < p.conv_state_len &&
+                 (2 + Tc) <= p.conv_state_len);
+      // 1. All 256 threads compute 4-tap conv1d + SiLU for Q (tid<128) and K
+      // (tid>=128) in registers while st[ROWS] loads from HBM. conv_state is
+      // read-only here; the last CTA per (n, h) commits Q/K conv_state at exit.
+      const bool is_k = tid >= KD;
+      const int c_local = tid & (KD - 1);
+      const int qk_ch = (is_k ? p.H * KD : 0) + h * KD + c_local;
+      if (conv_ok) {
+        qk_st_base = p.conv_state +
+                     static_cast<long long>(slot0) * p.conv_st_seq_s +
+                     static_cast<long long>(qk_ch) * p.conv_st_dim_s;
+        half c0 = qk_st_base[(acc_off + 0) * p.conv_st_tok_s];
+        half c1 = qk_st_base[(acc_off + 1) * p.conv_st_tok_s];
+        half c2 = qk_st_base[(acc_off + 2) * p.conv_st_tok_s];
+        qk_col1 = c1;
+        qk_col2 = c2;
+        const half* wb = p.conv_w + static_cast<long long>(qk_ch) * p.conv_w_rs;
+        const half w0 = __ldg(wb + 0 * p.conv_w_cs);
+        const half w1 = __ldg(wb + 1 * p.conv_w_cs);
+        const half w2 = __ldg(wb + 2 * p.conv_w_cs);
+        const half w3 = __ldg(wb + 3 * p.conv_w_cs);
+        for (int t = 0; t < Tc; ++t) {
+          const half xt = __ldg(
+              p.qkv + static_cast<long long>(bos + t) * p.qkv_stride + qk_ch);
+          qk_raw[t] = xt;
+          float acc = 0.0f;
+          acc = __fadd_rn(acc, __half2float(__hmul(c0, w0)));
+          acc = __fadd_rn(acc, __half2float(__hmul(c1, w1)));
+          acc = __fadd_rn(acc, __half2float(__hmul(c2, w2)));
+          acc = __fadd_rn(acc, __half2float(__hmul(xt, w3)));
+          c0 = c1;
+          c1 = c2;
+          c2 = xt;
+          acc = __fdividef(acc, __fadd_rn(1.0f, __expf(-acc)));
+          const float vf = __half2float(__float2half_rn(acc));
+          if (is_k)
+            smem.k[t][c_local] = vf;
+          else
+            smem.q[t][c_local] = vf;
+        }
+      } else {
+        for (int t = 0; t < Tc; ++t) {
+          const float vf = __half2float(__ldg(
+              p.qkv + static_cast<long long>(bos + t) * p.qkv_stride + qk_ch));
+          if (is_k)
+            smem.k[t][c_local] = vf;
+          else
+            smem.q[t][c_local] = vf;
+        }
+      }
+      // 2. Disjoint V slice [cta_row0 .. +CTA_ROWS): conv1d + immediate
+      // conv_state update (unique owner per (n, hv, blockIdx.x), zero race).
+      if (warp == 0 && lane < CTA_ROWS) {
+        const int v_ch = cta_vo + lane;
+        if (conv_ok) {
+          half* vst = p.conv_state +
+                      static_cast<long long>(slot0) * p.conv_st_seq_s +
+                      static_cast<long long>(v_ch) * p.conv_st_dim_s;
+          half c0 = vst[(acc_off + 0) * p.conv_st_tok_s];
+          half c1 = vst[(acc_off + 1) * p.conv_st_tok_s];
+          half c2 = vst[(acc_off + 2) * p.conv_st_tok_s];
+          vst[0 * p.conv_st_tok_s] = c1;
+          vst[1 * p.conv_st_tok_s] = c2;
+          const half* wb =
+              p.conv_w + static_cast<long long>(v_ch) * p.conv_w_rs;
+          const half w0 = __ldg(wb + 0 * p.conv_w_cs);
+          const half w1 = __ldg(wb + 1 * p.conv_w_cs);
+          const half w2 = __ldg(wb + 2 * p.conv_w_cs);
+          const half w3 = __ldg(wb + 3 * p.conv_w_cs);
+          for (int t = 0; t < Tc; ++t) {
+            const half xt = __ldg(
+                p.qkv + static_cast<long long>(bos + t) * p.qkv_stride + v_ch);
+            vst[(2 + t) * p.conv_st_tok_s] = xt;
+            float acc = 0.0f;
+            acc = __fadd_rn(acc, __half2float(__hmul(c0, w0)));
+            acc = __fadd_rn(acc, __half2float(__hmul(c1, w1)));
+            acc = __fadd_rn(acc, __half2float(__hmul(c2, w2)));
+            acc = __fadd_rn(acc, __half2float(__hmul(xt, w3)));
+            c0 = c1;
+            c1 = c2;
+            c2 = xt;
+            acc = __fdividef(acc, __fadd_rn(1.0f, __expf(-acc)));
+            const float vf = __half2float(__float2half_rn(acc));
+            smem.v[t][lane] = vf;
+            if constexpr (REPLAY) {
+              __stcg(cur + REPLAY_TMAX * p.H * KD + (t * p.HV + hv) * KD +
+                         cta_row0 + lane,
+                     vf);
+            }
+          }
+        } else {
+          for (int t = 0; t < Tc; ++t) {
+            const float vf = __half2float(__ldg(
+                p.qkv + static_cast<long long>(bos + t) * p.qkv_stride + v_ch));
+            smem.v[t][lane] = vf;
+            if constexpr (REPLAY) {
+              __stcg(cur + REPLAY_TMAX * p.H * KD + (t * p.HV + hv) * KD +
+                         cta_row0 + lane,
+                     vf);
+            }
+          }
+        }
+      }
+      __syncthreads();
+      // 3. L2-normalize smem.q/k and compute gating scalars across warps.
+      for (int t = warp; t < Tc; t += WARPS) {
+        const float4 q4 =
+            *reinterpret_cast<const float4*>(&smem.q[t][lane * 4]);
+        const float4 k4 =
+            *reinterpret_cast<const float4*>(&smem.k[t][lane * 4]);
+        float q[4] = {q4.x, q4.y, q4.z, q4.w};
+        float k[4] = {k4.x, k4.y, k4.z, k4.w};
+        float sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        float sk = k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3];
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+          sq += __shfl_xor_sync(0xffffffff, sq, s);
+          sk += __shfl_xor_sync(0xffffffff, sk, s);
+        }
+        const float rq = rsqrtf(sq + 1e-6f) * p.scale, rk = rsqrtf(sk + 1e-6f);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) q[e] *= rq, k[e] *= rk;
+        *reinterpret_cast<float4*>(&smem.q[t][lane * 4]) =
+            make_float4(q[0], q[1], q[2], q[3]);
+        *reinterpret_cast<float4*>(&smem.k[t][lane * 4]) =
+            make_float4(k[0], k[1], k[2], k[3]);
+        const float ar = __half2float(p.a[(bos + t) * p.lda + hv]);
+        const float br = __half2float(p.b[(bos + t) * p.ldb + hv]);
+        const float x = ar + dtb;
+        const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
+        const float decay = expf(negA * sp);
+        const float beta = 1.f / (1.f + expf(-br));
+        if (lane == 0) {
+          smem.gb[t] = make_float2(decay, beta);
+        }
         if constexpr (REPLAY) {
-          __stcg(cur + REPLAY_TMAX * p.H * KD + (t * p.HV + hv) * KD +
-                     cta_row0 + lane,
-                 vf);
+          if (blockIdx.x == 0 && hv % (p.HV / p.H) == 0) {
+            __stcg(reinterpret_cast<float4*>(cur + (t * p.H + h) * KD) + lane,
+                   make_float4(k[0], k[1], k[2], k[3]));
+          }
+          if (blockIdx.x == 0 && lane == 0) {
+            __stcg(reinterpret_cast<float2*>(cur +
+                                             REPLAY_TMAX * (p.H + p.HV) * KD) +
+                       t * p.HV + hv,
+                   make_float2(decay, beta));
+          }
         }
       }
-      float q[4], k[4];
-      {
-        const half2 q01 = *reinterpret_cast<const half2*>(&qr.x),
-                    q23 = *reinterpret_cast<const half2*>(&qr.y);
-        const half2 k01 = *reinterpret_cast<const half2*>(&kr.x),
-                    k23 = *reinterpret_cast<const half2*>(&kr.y);
-        q[0] = __low2float(q01), q[1] = __high2float(q01),
-        q[2] = __low2float(q23), q[3] = __high2float(q23);
-        k[0] = __low2float(k01), k[1] = __high2float(k01),
-        k[2] = __low2float(k23), k[3] = __high2float(k23);
-      }
-      float sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-      float sk = k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3];
+    } else {
+      for (int t = warp; t < Tc; t += WARPS) {
+        const half* row = p.qkv + (long long)(bos + t) * p.qkv_stride;
+        const uint2 qr = *reinterpret_cast<const uint2*>(row + qo);
+        const uint2 kr = *reinterpret_cast<const uint2*>(row + ko);
+        if (lane < CTA_ROWS) {
+          const float vf = __half2float(__ldg(row + cta_vo + lane));
+          smem.v[t][lane] = vf;
+          if constexpr (REPLAY) {
+            __stcg(cur + REPLAY_TMAX * p.H * KD + (t * p.HV + hv) * KD +
+                       cta_row0 + lane,
+                   vf);
+          }
+        }
+        float q[4], k[4];
+        {
+          const half2 q01 = *reinterpret_cast<const half2*>(&qr.x),
+                      q23 = *reinterpret_cast<const half2*>(&qr.y);
+          const half2 k01 = *reinterpret_cast<const half2*>(&kr.x),
+                      k23 = *reinterpret_cast<const half2*>(&kr.y);
+          q[0] = __low2float(q01), q[1] = __high2float(q01),
+          q[2] = __low2float(q23), q[3] = __high2float(q23);
+          k[0] = __low2float(k01), k[1] = __high2float(k01),
+          k[2] = __low2float(k23), k[3] = __high2float(k23);
+        }
+        float sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        float sk = k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3];
 #pragma unroll
-      for (int s = 16; s > 0; s >>= 1) {
-        sq += __shfl_xor_sync(0xffffffff, sq, s);
-        sk += __shfl_xor_sync(0xffffffff, sk, s);
-      }
-      const float rq = rsqrtf(sq + 1e-6f) * p.scale, rk = rsqrtf(sk + 1e-6f);
+        for (int s = 16; s > 0; s >>= 1) {
+          sq += __shfl_xor_sync(0xffffffff, sq, s);
+          sk += __shfl_xor_sync(0xffffffff, sk, s);
+        }
+        const float rq = rsqrtf(sq + 1e-6f) * p.scale, rk = rsqrtf(sk + 1e-6f);
 #pragma unroll
-      for (int e = 0; e < 4; ++e) q[e] *= rq, k[e] *= rk;
-      *reinterpret_cast<float4*>(&smem.q[t][lane * 4]) =
-          make_float4(q[0], q[1], q[2], q[3]);
-      *reinterpret_cast<float4*>(&smem.k[t][lane * 4]) =
-          make_float4(k[0], k[1], k[2], k[3]);
+        for (int e = 0; e < 4; ++e) q[e] *= rq, k[e] *= rk;
+        *reinterpret_cast<float4*>(&smem.q[t][lane * 4]) =
+            make_float4(q[0], q[1], q[2], q[3]);
+        *reinterpret_cast<float4*>(&smem.k[t][lane * 4]) =
+            make_float4(k[0], k[1], k[2], k[3]);
 
-      const float ar = __half2float(p.a[(bos + t) * p.lda + hv]);
-      const float br = __half2float(p.b[(bos + t) * p.ldb + hv]);
-      const float x = ar + dtb;
-      const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
-      const float decay = expf(negA * sp);
-      const float beta = 1.f / (1.f + expf(-br));
-      if (lane == 0) {
-        smem.gb[t] = make_float2(decay, beta);
-      }
-      if constexpr (REPLAY) {
-        if (blockIdx.x == 0 && hv % (p.HV / p.H) == 0) {
-          __stcg(reinterpret_cast<float4*>(cur + (t * p.H + h) * KD) + lane,
-                 make_float4(k[0], k[1], k[2], k[3]));
+        const float ar = __half2float(p.a[(bos + t) * p.lda + hv]);
+        const float br = __half2float(p.b[(bos + t) * p.ldb + hv]);
+        const float x = ar + dtb;
+        const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
+        const float decay = expf(negA * sp);
+        const float beta = 1.f / (1.f + expf(-br));
+        if (lane == 0) {
+          smem.gb[t] = make_float2(decay, beta);
         }
-        if (blockIdx.x == 0 && lane == 0) {
-          __stcg(
-              reinterpret_cast<float2*>(cur + REPLAY_TMAX * (p.H + p.HV) * KD) +
-                  t * p.HV + hv,
-              make_float2(decay, beta));
+        if constexpr (REPLAY) {
+          if (blockIdx.x == 0 && hv % (p.HV / p.H) == 0) {
+            __stcg(reinterpret_cast<float4*>(cur + (t * p.H + h) * KD) + lane,
+                   make_float4(k[0], k[1], k[2], k[3]));
+          }
+          if (blockIdx.x == 0 && lane == 0) {
+            __stcg(reinterpret_cast<float2*>(cur +
+                                             REPLAY_TMAX * (p.H + p.HV) * KD) +
+                       t * p.HV + hv,
+                   make_float2(decay, beta));
+          }
         }
       }
     }
@@ -449,11 +618,33 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
       }
     }
   }
+  if constexpr (FusedConv) {
+    if (Tc > 0 && conv_ok) {
+      __syncthreads();
+      __shared__ bool is_last_conv;
+      if (threadIdx.x == 0) {
+        const unsigned total_h_ctas =
+            gridDim.x * static_cast<unsigned>(p.HV / p.H);
+        const unsigned key_idx = static_cast<unsigned>(n * p.H + h);
+        const unsigned prev = atomicAdd(&g_gdn_verify_conv_done[key_idx], 1u);
+        is_last_conv = (prev == total_h_ctas - 1u);
+        if (is_last_conv) g_gdn_verify_conv_done[key_idx] = 0u;
+      }
+      __syncthreads();
+      if (is_last_conv) {
+        qk_st_base[0 * p.conv_st_tok_s] = qk_col1;
+        qk_st_base[1 * p.conv_st_tok_s] = qk_col2;
+        for (int t = 0; t < Tc; ++t) {
+          qk_st_base[(2 + t) * p.conv_st_tok_s] = qk_raw[t];
+        }
+      }
+    }
+  }
   if (REPLAY && !p.rmap) round_done(p);
 }
 }  // namespace
 
-template <bool FusedNorm>
+template <bool FusedNorm, bool FusedConv = false>
 static void sm70_gdn_verify_impl(
     torch::Tensor qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
     torch::Tensor dt_bias, torch::Tensor state, torch::Tensor o,
@@ -464,8 +655,10 @@ static void sm70_gdn_verify_impl(
     std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
     std::optional<torch::Tensor> cks,
     std::optional<torch::Tensor> z = std::nullopt,
-    std::optional<torch::Tensor> norm_w = std::nullopt,
-    double norm_eps = 1e-6) {
+    std::optional<torch::Tensor> norm_w = std::nullopt, double norm_eps = 1e-6,
+    std::optional<torch::Tensor> conv_state = std::nullopt,
+    std::optional<torch::Tensor> conv_w = std::nullopt,
+    std::optional<torch::Tensor> conv_acc = std::nullopt) {
   const c10::cuda::CUDAGuard guard(qkv.device());
   const bool replay = rbuf.has_value();
   const int max_t = replay ? REPLAY_TMAX : TMAX;
@@ -517,6 +710,29 @@ static void sm70_gdn_verify_impl(
     TORCH_CHECK(N * HV <= kMaxFusedNormHeads,
                 "Fused GDN verify norm exceeds static head counter capacity");
   }
+  if constexpr (FusedConv) {
+    TORCH_CHECK(replay && conv_state.has_value() && conv_w.has_value() &&
+                conv_acc.has_value());
+    TORCH_CHECK(conv_state->dtype() == torch::kHalf &&
+                conv_w->dtype() == torch::kHalf &&
+                conv_acc->dtype() == torch::kInt32);
+    TORCH_CHECK(conv_state->dim() == 3 &&
+                conv_state->size(1) == (2 * H + HV) * KD &&
+                conv_w->dim() == 2 && conv_w->size(0) == (2 * H + HV) * KD &&
+                conv_w->size(1) == 4 && conv_acc->is_contiguous() &&
+                conv_acc->numel() >= N);
+    TORCH_CHECK(N * H <= kMaxFusedNormHeads,
+                "Fused GDN conv exceeds static key-head counter capacity");
+    p.conv_state = reinterpret_cast<half*>(conv_state->data_ptr());
+    p.conv_w = reinterpret_cast<const half*>(conv_w->data_ptr());
+    p.conv_acc = conv_acc->data_ptr<int>();
+    p.conv_state_len = static_cast<int>(conv_state->size(2));
+    p.conv_w_rs = static_cast<int>(conv_w->stride(0));
+    p.conv_w_cs = static_cast<int>(conv_w->stride(1));
+    p.conv_st_seq_s = conv_state->stride(0);
+    p.conv_st_dim_s = conv_state->stride(1);
+    p.conv_st_tok_s = conv_state->stride(2);
+  }
   if (replay) {
     TORCH_CHECK(rn && (ctr || rmap) && rbuf->dtype() == torch::kFloat32);
     p.rbuf = rbuf->data_ptr<float>();
@@ -546,17 +762,17 @@ static void sm70_gdn_verify_impl(
     constexpr int TTV = decltype(tt)::value;
     const dim3 grid(KD / (W * R), N * HV);
     if (A_log.dtype() == torch::kFloat32 && dt_bias.dtype() == torch::kFloat32)
-      gdn_verify<float, float, W, R, RP, TTV, FusedNorm>
+      gdn_verify<float, float, W, R, RP, TTV, FusedNorm, FusedConv>
           <<<grid, W * 32, 0, stream>>>(p, A_log.data_ptr<float>(),
                                         dt_bias.data_ptr<float>());
     else if (A_log.dtype() == torch::kFloat32 &&
              dt_bias.dtype() == torch::kHalf)
-      gdn_verify<float, half, W, R, RP, TTV, FusedNorm>
+      gdn_verify<float, half, W, R, RP, TTV, FusedNorm, FusedConv>
           <<<grid, W * 32, 0, stream>>>(
               p, A_log.data_ptr<float>(),
               reinterpret_cast<const half*>(dt_bias.data_ptr()));
     else if (A_log.dtype() == torch::kHalf && dt_bias.dtype() == torch::kHalf)
-      gdn_verify<half, half, W, R, RP, TTV, FusedNorm>
+      gdn_verify<half, half, W, R, RP, TTV, FusedNorm, FusedConv>
           <<<grid, W * 32, 0, stream>>>(
               p, reinterpret_cast<const half*>(A_log.data_ptr()),
               reinterpret_cast<const half*>(dt_bias.data_ptr()));
@@ -579,10 +795,13 @@ static void sm70_gdn_verify_impl(
     }
   };
   auto go = [&](auto wr) {
-    if (replay)
+    if constexpr (FusedConv) {
       go2(wr, std::true_type{});
-    else
+    } else if (replay) {
+      go2(wr, std::true_type{});
+    } else {
       go2(wr, std::false_type{});
+    }
   };
   switch (cfg) {
     case 1:
@@ -629,9 +848,26 @@ void sm70_gdn_verify_gated_norm_out(
     std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
     std::optional<torch::Tensor> cks, torch::Tensor z, torch::Tensor norm_w,
     double norm_eps) {
-  sm70_gdn_verify_impl<true>(qkv, a, b, A_log, dt_bias, state, o, cu, idx, nacc,
-                             H, HV, scale, cfg, rbuf, rn, ctr, tmax, rmap, ckt,
-                             cks, z, norm_w, norm_eps);
+  sm70_gdn_verify_impl<true, false>(qkv, a, b, A_log, dt_bias, state, o, cu,
+                                    idx, nacc, H, HV, scale, cfg, rbuf, rn, ctr,
+                                    tmax, rmap, ckt, cks, z, norm_w, norm_eps);
+}
+
+void sm70_gdn_verify_conv_gated_norm_out(
+    torch::Tensor qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor state, torch::Tensor o,
+    torch::Tensor cu, torch::Tensor idx, std::optional<torch::Tensor> nacc,
+    int64_t H, int64_t HV, double scale, int64_t cfg,
+    std::optional<torch::Tensor> rbuf, std::optional<torch::Tensor> rn,
+    std::optional<torch::Tensor> ctr, int64_t tmax,
+    std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
+    std::optional<torch::Tensor> cks, torch::Tensor z, torch::Tensor norm_w,
+    double norm_eps, torch::Tensor conv_state, torch::Tensor conv_w,
+    torch::Tensor conv_acc) {
+  sm70_gdn_verify_impl<true, true>(qkv, a, b, A_log, dt_bias, state, o, cu, idx,
+                                   nacc, H, HV, scale, cfg, rbuf, rn, ctr, tmax,
+                                   rmap, ckt, cks, z, norm_w, norm_eps,
+                                   conv_state, conv_w, conv_acc);
 }
 
 namespace {
@@ -1131,4 +1367,14 @@ TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "float norm_eps) -> ()");
   ops.impl("sm70_gdn_verify_gated_norm_out", torch::kCUDA,
            &sm70_gdn_verify_gated_norm_out);
+  ops.def(
+      "sm70_gdn_verify_conv_gated_norm_out(Tensor qkv, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor(a!) state, Tensor(b!) o, "
+      "Tensor cu, Tensor idx, Tensor? nacc, int H, int HV, float scale, "
+      "int cfg, Tensor? rbuf, Tensor? rn, Tensor? ctr, int tmax, "
+      "Tensor? rmap, Tensor? ckt, Tensor? cks, Tensor z, Tensor norm_w, "
+      "float norm_eps, Tensor(c!) conv_state, Tensor conv_w, "
+      "Tensor conv_acc) -> ()");
+  ops.impl("sm70_gdn_verify_conv_gated_norm_out", torch::kCUDA,
+           &sm70_gdn_verify_conv_gated_norm_out);
 }

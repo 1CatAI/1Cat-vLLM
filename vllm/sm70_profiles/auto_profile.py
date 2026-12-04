@@ -452,6 +452,21 @@ def resolve_sm70_auto_profile(
             _apply("mamba_cache_mode", "align")
 
         if (
+            getattr(engine_args, "enable_prefix_caching", False)
+            and getattr(engine_args, "mamba_cache_mode", None) == "align"
+            and _can_set(
+                "partial_prefix_cache",
+                getattr(
+                    engine_args,
+                    "partial_prefix_cache",
+                    CacheConfig.partial_prefix_cache,
+                ),
+                CacheConfig.partial_prefix_cache,
+            )
+        ):
+            _apply("partial_prefix_cache", True)
+
+        if (
             getattr(engine_args, "block_size", None) is None
             and getattr(engine_args, "mamba_block_size", None) is None
             and "block_size" not in explicit_flags
@@ -470,7 +485,7 @@ def resolve_sm70_auto_profile(
             )
             _target_bs = (
                 1024
-                if (vram_tier == "16gb" and 0 < _hid_bs <= 2048 and _is_df_bs)
+                if (vram_tier in ("16gb", "32gb") and 0 < _hid_bs <= 2048)
                 else _DEFAULT_BLOCK_SIZE
             )
             _apply("block_size", _target_bs)
@@ -556,6 +571,21 @@ def resolve_sm70_auto_profile(
             _apply("mamba_cache_mode", "align")
 
         if (
+            getattr(engine_args, "enable_prefix_caching", False)
+            and getattr(engine_args, "mamba_cache_mode", None) == "align"
+            and _can_set(
+                "partial_prefix_cache",
+                getattr(
+                    engine_args,
+                    "partial_prefix_cache",
+                    CacheConfig.partial_prefix_cache,
+                ),
+                CacheConfig.partial_prefix_cache,
+            )
+        ):
+            _apply("partial_prefix_cache", True)
+
+        if (
             getattr(engine_args, "block_size", None) is None
             and getattr(engine_args, "mamba_block_size", None) is None
             and "block_size" not in explicit_flags
@@ -574,7 +604,7 @@ def resolve_sm70_auto_profile(
             )
             _target_bs = (
                 1024
-                if (vram_tier == "16gb" and 0 < _hid_bs <= 2048 and _is_df_bs)
+                if (vram_tier in ("16gb", "32gb") and 0 < _hid_bs <= 2048)
                 else _DEFAULT_BLOCK_SIZE
             )
             _apply("block_size", _target_bs)
@@ -660,7 +690,7 @@ def resolve_sm70_auto_profile(
             # Verified lossless + VRAM-safe defaults for Qwen4-35B-A3B + DFlash2
             # on 4x16 GiB V100: sharded selector codebook saves ~191 MiB/GPU while
             # qpn8_rerank preserves exact FP32 candidate rerank (+0.45 AL).
-            if vram_tier == "16gb":
+            if vram_tier in ("16gb", "32gb"):
                 raw_util = CacheConfig.gpu_memory_utilization
                 default_util = getattr(raw_util, "default", raw_util)
                 if _can_set(
@@ -680,10 +710,12 @@ def resolve_sm70_auto_profile(
                 dflash2_opts = {}
                 spec_cfg_cur["sm70_dflash2"] = dflash2_opts
             if isinstance(dflash2_opts, dict):
+                _use_sharded_ctx_fc = vram_tier == "32gb"
+                _use_sharded_codebook = vram_tier in ("16gb", "32gb")
                 for k, v in (
                     ("qpn8_rerank", False),
-                    ("sharded_context_fc", False),
-                    ("sharded_selector_codebook", True),
+                    ("sharded_context_fc", _use_sharded_ctx_fc),
+                    ("sharded_selector_codebook", _use_sharded_codebook),
                 ):
                     if k not in dflash2_opts:
                         dflash2_opts[k] = v
