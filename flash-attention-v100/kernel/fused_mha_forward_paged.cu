@@ -170,6 +170,7 @@ struct KernelConfig {
     alignas(32) float o[BLOCK_M * O_STRIDE];
     alignas(16) float row_max[BLOCK_M];
     alignas(16) float row_sum[BLOCK_M];
+    alignas(16) float row_scale[BLOCK_M];
     alignas(16) int page_idx[LOW_SMEM_PAGE_COUNT];
     alignas(16) int page_offset[LOW_SMEM_PAGE_COUNT];
   };
@@ -366,7 +367,10 @@ __global__ void __launch_bounds__(
     KernelConfig<D, LOW_SMEM, LOW_SMEM_SCALAR_QK, LOW_SMEM_BM32,
                  D256_OUTPUT_STRIDE_268, D256_SW_PIPELINE_QK,
                  D256_SW_PIPELINE_PV>::THREADS_PER_BLOCK,
-    2)
+    // D=128: one block already uses ~95 KB of the 96 KB shared memory, so only
+    // one block per SM can be resident; asking for 2 caps registers at
+    // 64/thread and forces spills (#1132).
+    (D == 128) ? 1 : 2)
     flash_attention_forward_kernel_paged(
         const __half* __restrict__ Q, const void* __restrict__ K_cache,
         const void* __restrict__ V_cache, __half* __restrict__ Out,
@@ -491,6 +495,21 @@ __global__ void __launch_bounds__(
   float* sO = smem.o;
   float* sRowMax = smem.row_max;
   float* sRowSum = smem.row_sum;
+  float* sRowScale = smem.row_scale;
+  // Keep P*V running output in WMMA accumulator registers across the key loop
+  // on Volta SM70 when output tiles map 1:1 onto warps (D=128, BLOCK_M=32:
+  // 2x8 tiles for 16 warps), eliminating per-block sO shared-memory round trips
+  // with bitwise-identical arithmetic (#1132).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+  constexpr bool REG_PV_ACC =
+      (D == 128) && !LOW_SMEM && !USE_SW_PIPELINE &&
+      ((BLOCK_M + WMMA_M - 1) / WMMA_M) * ((D + WMMA_N - 1) / WMMA_N) ==
+          WARPS_PER_BLOCK;
+#else
+  constexpr bool REG_PV_ACC = false;
+#endif
+  fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> o_frag;
+  fill_fragment(o_frag, 0.0f);
   int* sPageIdx = smem.page_idx;
   int* sPageOffset = smem.page_offset;
 
@@ -501,6 +520,7 @@ __global__ void __launch_bounds__(
   if (tid < BLOCK_M) {
     sRowMax[tid] = NEG_INF;
     sRowSum[tid] = 0.0f;
+    sRowScale[tid] = 1.0f;
   }
   constexpr int O_UINT4_PER_ROW = D / 4;
   constexpr int O_UINT4_STRIDE = O_STRIDE / 4;
@@ -1657,7 +1677,11 @@ __global__ void __launch_bounds__(
             }
           }
 
-          if (block_n > 0 || sub_start > 0) {
+          if constexpr (REG_PV_ACC) {
+            if (thread_in_row == 0) {
+              sRowScale[row] = (block_n > 0 || sub_start > 0) ? exp_diff : 1.0f;
+            }
+          } else if (block_n > 0 || sub_start > 0) {
             float* sO_row = sO + row * O_STRIDE;
             float4* sO_vec = reinterpret_cast<float4*>(sO_row);
             const int o_vec_count = D / 4;
@@ -1694,6 +1718,30 @@ __global__ void __launch_bounds__(
 
         fragment<matrix_a, WMMA_M, WMMA_N, WMMA_K, half, row_major> a_frag;
         fragment<matrix_b, WMMA_M, WMMA_N, WMMA_K, half, row_major> b_frag;
+
+        if constexpr (REG_PV_ACC) {
+          // Volta SM70 accumulator fragment row mapping (matches QK masking).
+          const unsigned row_base = (lane_id & 0b1) +
+                                    ((lane_id >> 2) & 0b1) * 8 +
+                                    ((lane_id >> 4) & 0b1) * 4;
+#pragma unroll
+          for (int i = 0; i < o_frag.num_elements; ++i) {
+            o_frag.x[i] *= sRowScale[tile_m + row_base + ((i >> 1) & 0b1) * 2];
+          }
+#pragma unroll
+          for (int tile_k = 0; tile_k < num_tiles_k_pv; ++tile_k) {
+            const int k_offset = tile_k * WMMA_K;
+            if (k_offset >= sub_valid_k_rows) break;
+            load_matrix_sync(a_frag, sP + tile_m * p_stride + k_offset,
+                             p_stride);
+            load_matrix_sync(b_frag,
+                             sV + (sub_start + k_offset) * KV_STRIDE + tile_d,
+                             KV_STRIDE);
+            mma_sync(o_frag, a_frag, b_frag, o_frag);
+          }
+          continue;
+        }
+
         fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> acc_frag;
 
         load_matrix_sync(acc_frag, sO + tile_m * O_STRIDE + tile_d, O_STRIDE,
@@ -1743,6 +1791,14 @@ __global__ void __launch_bounds__(
       }
       __syncthreads();
     }
+  }
+
+  if constexpr (REG_PV_ACC) {
+    constexpr int pv_tiles_n = (D + WMMA_N - 1) / WMMA_N;
+    store_matrix_sync(sO + (warp_id / pv_tiles_n) * WMMA_M * O_STRIDE +
+                          (warp_id % pv_tiles_n) * WMMA_N,
+                      o_frag, O_STRIDE, mem_row_major);
+    __syncthreads();
   }
 
   if constexpr (SPLIT_KV) {
