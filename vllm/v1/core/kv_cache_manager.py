@@ -1108,6 +1108,8 @@ class KVCacheManager:
 
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
+            # Windowed groups bound this free-pool demand by recycling; the
+            # per-step check below stays uncapped.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
             num_blocks_to_allocate, full_group_demand = (

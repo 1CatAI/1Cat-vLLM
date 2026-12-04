@@ -6,10 +6,14 @@ import random
 import pytest
 import torch
 
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
+    get_request_block_hasher,
+    init_none_hash,
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -26,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     PrefixAnchoredSWASpec,
     SlidingWindowSpec,
 )
+from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
 
@@ -518,6 +523,106 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
             f"but allocator pulled {len(new_blocks)}"
         )
         total_computed = num_tokens
+
+
+@pytest.mark.parametrize(
+    "block_size,window,prefix,step,tail,expected_peak",
+    [
+        (2, 8, 30, 8, 96, 8),
+        (832, 2880, 24960, 1664, 8 * 1664, 6),
+        (2, 8, 0, 8, 96, 8),
+    ],
+    ids=["shared", "dflash2-shared", "cold"],
+)
+def test_sliding_window_admission_covers_peak(
+    block_size, window, prefix, step, tail, expected_peak
+):
+    end = prefix + tail
+    spec = SlidingWindowSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=window,
+        dcp_sharded=False,
+    )
+    cap = spec.max_admission_blocks_per_request(step, end)
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=block_size)
+    manager = SlidingWindowManager(
+        spec,
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        max_admission_blocks_per_request=cap,
+    )
+    init_none_hash(sha256)
+    consumer = Request(
+        request_id="consumer",
+        prompt_token_ids=list(range(end)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    hits = []
+    if prefix:
+        producer = Request(
+            request_id="producer",
+            prompt_token_ids=list(range(prefix)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(block_size, sha256),
+        )
+        for computed in range(0, prefix, step):
+            manager.remove_skipped_blocks(producer.request_id, computed)
+            target = min(computed + step, prefix)
+            manager.allocate_new_blocks(producer.request_id, target, target)
+        manager.cache_blocks(producer, prefix)
+        manager.remove_skipped_blocks(producer.request_id, prefix)
+        (hits,) = manager.find_longest_cache_hit(
+            consumer.block_hashes, prefix, [0], pool, spec, False, block_size
+        )
+        assert len(hits) * block_size == prefix
+        assert hits[0].is_null and hits[-1].ref_cnt == 1
+
+    request_id = consumer.request_id
+    free_before = pool.get_num_free_blocks()
+    predicted = manager.get_num_blocks_to_allocate(
+        request_id, end, hits, prefix, end, apply_admission_cap=True
+    )
+    if prefix:
+        # Exclusively held producer pages are deducted from the reservation.
+        exclusive = sum(
+            not blk.is_null and blk.ref_cnt == 1
+            for blk in manager.req_to_blocks[producer.request_id]
+        )
+        assert exclusive > 0
+        assert manager.get_num_blocks_to_allocate(
+            producer.request_id, end, [], prefix, end, apply_admission_cap=True
+        ) == max(cap - exclusive, 0)
+        manager.allocate_new_computed_blocks(request_id, hits, prefix, 0)
+        assert hits[-1].ref_cnt == 2
+        # The same shared pages are already in the request table now.
+        assert (
+            manager.get_num_blocks_to_allocate(
+                request_id, end, [], prefix, end, apply_admission_cap=True
+            )
+            == predicted
+        )
+    else:
+        assert predicted == 9  # Pre-fix no-hit admission estimate.
+
+    peak = 0
+    for computed in range(prefix, end, step):
+        manager.remove_skipped_blocks(request_id, computed)
+        target = min(computed + step, end)
+        manager.allocate_new_blocks(request_id, target, target)
+        peak = max(peak, free_before - pool.get_num_free_blocks())
+    assert peak == expected_peak
+    assert predicted >= peak
+    manager.free(request_id)
+    if prefix:
+        manager.free(producer.request_id)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
 def test_prefix_anchored_swa_remove_skipped_blocks_gap_range():

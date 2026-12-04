@@ -153,29 +153,28 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `_max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            apply_admission_cap: Bound additional free-pool demand for
+                recycling-aware specs (SWA, chunked-local).
 
         Returns:
             The number of blocks to allocate.
         """
 
         num_required_blocks = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap and self._max_admission_blocks_per_request is not None:
-            # Recycling-aware specs (SWA, chunked-local) cap the per-request
-            # reservation here so admission matches the startup pool sizer
-            # (`SlidingWindowSpec.max_admission_blocks_per_request` / its
-            # chunked-local counterpart). `remove_skipped_blocks` runs from
-            # `allocate_slots` before each chunk's `get_num_blocks_to_allocate`,
-            # so per-request peak real-held blocks <= this cap, which keeps
-            # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
-            # Drift between the two would re-introduce the deadlock from
-            # issue #39734 or, worse, mid-prefill OOM.
-            num_required_blocks = min(
-                num_required_blocks, self._max_admission_blocks_per_request
-            )
-        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        req_blocks = self.req_to_blocks.get(request_id, ())
+        num_req_blocks = len(req_blocks)
+        cap = self._max_admission_blocks_per_request if apply_admission_cap else None
+        if cap is not None and req_blocks:
+            # The pool sizer bounds the peak live window. Only exclusively
+            # held blocks can replenish the free pool when this request slides
+            # past them; releasing a shared block leaves another owner.
+            recyclable = 0
+            for block in reversed(req_blocks):
+                if block.is_null:
+                    break
+                if block.ref_cnt == 1:
+                    recyclable += 1
+            cap = max(cap - recyclable, 0)
 
         if request_id in self.num_cached_block:
             # Fast-path: a running request won't have any new prefix-cache hits.
@@ -183,7 +182,8 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(num_required_blocks - num_req_blocks, 0)
+            additional = max(num_required_blocks - num_req_blocks, 0)
+            return additional if cap is None else min(additional, cap)
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
@@ -209,7 +209,11 @@ class SingleTypeKVCacheManager(ABC):
         num_evictable_blocks = self._get_num_evictable_blocks(
             new_computed_blocks[num_skipped_new_computed_blocks:]
         )
-        return num_new_blocks + num_evictable_blocks
+        additional = num_new_blocks + num_evictable_blocks
+        # Account for skipped positions and local hits before applying the
+        # physical cap. Otherwise a long prefix can erase the reservation
+        # even though its shared blocks will not return to the free pool.
+        return additional if cap is None else min(additional, cap)
 
     def allocate_new_computed_blocks(
         self,
