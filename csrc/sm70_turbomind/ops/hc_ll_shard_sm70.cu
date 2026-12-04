@@ -460,14 +460,15 @@ struct PeerPtrs {
 };
 
 // ---------------------------------------------------------------- fused
-// down+up Stage 1: pure split-K MMA write into `part` across all 80 SMs (3 x 20
+// down+up Stage 1: pure split-K MMA write into `part` across all 80 SMs (3 x S
 // x groups_m CTAs x 8 warps), 0 fences / 0 atomics / 8 KB smem.
-template <int S, int WARPS>
+template <int HD_T, int S, int WARPS>
 __global__ void __launch_bounds__(32 * WARPS, 4)
     down3_part_only(const half* __restrict__ x, const half* __restrict__ wd,
                     float* __restrict__ part, int total_m) {
-  constexpr int KC = KD / S, KW = KC / WARPS, G = KW / 16, NP = 96;
-  static_assert(KD % S == 0 && KC % WARPS == 0 && KW % 16 == 0, "");
+  constexpr int KD_T = 4 * HD_T, KC = KD_T / S, KW = KC / WARPS, G = KW / 16,
+                NP = 96;
+  static_assert(KD_T % S == 0 && KC % WARPS == 0 && KW % 16 == 0, "");
   static_assert(WARPS == 8, "down3_part_only expects 8 warps");
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int tile = blockIdx.x, s = blockIdx.y, grp = blockIdx.z;
@@ -477,8 +478,8 @@ __global__ void __launch_bounds__(32 * WARPS, 4)
   const int quad = (lane >> 2) & 3;
   const int col = quad * 8 + r;
   const int kbase = s * KC + warp * KW;
-  const half* w = wd + static_cast<size_t>(tile) * KD * 32;
-  const half* xg = x + first_row * KD;
+  const half* w = wd + static_cast<size_t>(tile) * KD_T * 32;
+  const half* xg = x + first_row * KD_T;
   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
   for (int g = 0; g < G; ++g) {
@@ -490,8 +491,8 @@ __global__ void __launch_bounds__(32 * WARPS, 4)
     const int k = kbase + g * 16;
     uint4 a = make_uint4(0, 0, 0, 0), b = a;
     if (r < gm) {
-      a = __ldg(reinterpret_cast<const uint4*>(xg + r * KD + k));
-      b = __ldg(reinterpret_cast<const uint4*>(xg + r * KD + k + 8));
+      a = __ldg(reinterpret_cast<const uint4*>(xg + r * KD_T + k));
+      b = __ldg(reinterpret_cast<const uint4*>(xg + r * KD_T + k + 8));
     }
     mma(acc, a.x, a.y, wlo.x, wlo.y);
     mma(acc, a.z, a.w, wlo.z, wlo.w);
@@ -516,9 +517,9 @@ __global__ void __launch_bounds__(32 * WARPS, 4)
 // - Scalar PeerPtrs keep STACK = 0 (no local-memory spills).
 // - Static shared memory <= 32,000 B (< 32 KB Volta carveout threshold).
 // - Single NVLink poll pass across all `total_m` rows, register-resident
-//   `acc[Groups][8]` MMA loop, and 160-thread parallel NVLink `up` push.
-template <int S, int Groups>
-__global__ void __launch_bounds__(160)
+//   `acc[Groups][8]` MMA loop, and parallel NVLink `up` push.
+template <int HD_T, int LORA_T, int S, int Groups>
+__global__ void __launch_bounds__(32 * ((LORA_T == 320) ? 5 : 4))
     up3_fused_groups(const float* __restrict__ part,
                      const half* __restrict__ wu, const half* __restrict__ x,
                      unsigned* __restrict__ up_cnt,
@@ -527,15 +528,24 @@ __global__ void __launch_bounds__(160)
                      PeerPtrs up_pr, half* __restrict__ out,
                      half* __restrict__ lora_out, half* __restrict__ inj_out,
                      int total_m) {
-  constexpr int WARPS = 5, GW = 20 / WARPS, SW = 640, NP = 96;
+  constexpr int KD_T = 4 * HD_T;
+  constexpr int LW_T = LORA_T + 16;
+  constexpr int LOCAL_LORA = LORA_T / 4;
+  constexpr int LORA_Q4 = LORA_T / 4;
+  constexpr int SW = HD_T / 4;
+  constexpr int UP_TILES = SW / 8;
+  constexpr int WARPS = (LORA_T == 320) ? 5 : 4;
+  constexpr int UP_THREADS = 32 * WARPS;
+  constexpr int GW = (LORA_T / 16) / WARPS;
+  constexpr int NP = 96;
   constexpr int kRows = Groups * 8;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int tile = blockIdx.x;  // 0..79
+  const int tile = blockIdx.x;
 
   const unsigned dseq_next = ld_vol(down_pr.seq) + 1u;
   const unsigned dpage = dseq_next & 1u;
   const uint32_t dtag = tag_of(dseq_next);
-  const size_t dpage_off = static_cast<size_t>(dpage) * kPageRows * LW;
+  const size_t dpage_off = static_cast<size_t>(dpage) * kPageRows * LW_T;
   uint32_t* d_self = down_pr.self + dpage_off;
   uint32_t* d_p1 = down_pr.p1 + dpage_off;
   uint32_t* d_p2 = down_pr.p2 + dpage_off;
@@ -544,7 +554,7 @@ __global__ void __launch_bounds__(160)
   const unsigned useq_next = ld_vol(up_pr.seq) + 1u;
   const unsigned upage = useq_next & 1u;
   const uint32_t utag = tag_of(useq_next);
-  const size_t upage_off = static_cast<size_t>(upage) * kPageRows * HD;
+  const size_t upage_off = static_cast<size_t>(upage) * kPageRows * HD_T;
   uint32_t* u_self = up_pr.self + upage_off;
   uint32_t* u_p1 = up_pr.p1 + upage_off;
   uint32_t* u_p2 = up_pr.p2 + upage_off;
@@ -559,47 +569,49 @@ __global__ void __launch_bounds__(160)
   const int d_prev_m =
       down_dirty_m ? static_cast<int>(ld_vol(down_dirty_m + dpage)) : kMaxRows;
   if (total_m < d_prev_m) {
-    const int clean_words = (d_prev_m - total_m) * LW;
-    for (int i = tile * 160 + threadIdx.x; i < clean_words; i += 80 * 160) {
-      d_self[total_m * LW + i] = 0u;
+    const int clean_words = (d_prev_m - total_m) * LW_T;
+    for (int i = tile * UP_THREADS + threadIdx.x; i < clean_words;
+         i += UP_TILES * UP_THREADS) {
+      d_self[total_m * LW_T + i] = 0u;
     }
   }
   const int u_prev_m =
       up_dirty_m ? static_cast<int>(ld_vol(up_dirty_m + upage)) : kMaxRows;
   if (total_m < u_prev_m) {
     const int clean_rows = u_prev_m - total_m;
-    for (int idx = threadIdx.x; idx < clean_rows * 6; idx += 160) {
+    for (int idx = threadIdx.x; idx < clean_rows * 6; idx += UP_THREADS) {
       const int peer_sel = idx % 3;
       const int src = (peer_sel == 0) ? p1 : ((peer_sel == 1) ? p2 : p3);
       const int rh = idx / 3;
       const int row = total_m + (rh >> 1), h4 = (rh & 1) * 4;
-      *reinterpret_cast<uint4*>(u_self + row * HD + src * SW + tile * 8 + h4) =
-          make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(u_self + row * HD_T + src * SW + tile * 8 +
+                                h4) = make_uint4(0u, 0u, 0u, 0u);
     }
   }
 
   // 1. Coalesced warp-per-(row, down_tile) reduction of `part` from L2 cache.
   const int global_warp = tile * WARPS + warp;
-  for (int task = global_warp; task < 3 * total_m; task += 80 * WARPS) {
+  for (int task = global_warp; task < 3 * total_m; task += UP_TILES * WARPS) {
     const int d_tile = task % 3;
     const int row = task / 3;
     const int n = d_tile * 32 + lane;
-    const bool valid_col = (n < 80) || (rk == 3 && n < 84);
+    const bool valid_col = (n < LOCAL_LORA) || (rk == 3 && n < LOCAL_LORA + 4);
     if (valid_col) {
       float tot = 0.f;
 #pragma unroll
       for (int sp = 0; sp < S; ++sp)
         tot += __ldg(part + (sp * kPageRows + row) * NP + n);
       half v;
-      if (n < 80) {
+      if (n < LOCAL_LORA) {
         const float xx = div_full(tot, 4.0f);
         v = __float2half_rn(fminf(fmaxf(xx * sigm(xx), -65504.f), 65504.f));
       } else {
         v = __float2half_rn(fminf(fmaxf(tot, -65504.f), 65504.f));
       }
       const uint32_t word = pk(v, dtag);
-      const int gcol = (n < 80) ? (rk * 80 + n) : (320 + n - 80);
-      const int o = row * LW + gcol;
+      const int gcol =
+          (n < LOCAL_LORA) ? (rk * LOCAL_LORA + n) : (LORA_T + n - LOCAL_LORA);
+      const int o = row * LW_T + gcol;
       st_vol(d_self + o, word);
       st_vol(d_p1 + o, word);
       st_vol(d_p2 + o, word);
@@ -607,21 +619,23 @@ __global__ void __launch_bounds__(160)
     }
   }
   if (!full_mesh) {
-    for (int task = global_warp; task < 3 * total_m; task += 80 * WARPS) {
+    for (int task = global_warp; task < 3 * total_m; task += UP_TILES * WARPS) {
       const int d_tile = task % 3;
       const int row = task / 3;
       const int n = d_tile * 32 + lane;
-      const bool valid_col = (n < 80) || (p1 == 3 && n < 84);
+      const bool valid_col =
+          (n < LOCAL_LORA) || (p1 == 3 && n < LOCAL_LORA + 4);
       if (valid_col) {
-        const int gcol = (n < 80) ? (p1 * 80 + n) : (320 + n - 80);
-        const int o = row * LW + gcol;
+        const int gcol = (n < LOCAL_LORA) ? (p1 * LOCAL_LORA + n)
+                                          : (LORA_T + n - LOCAL_LORA);
+        const int o = row * LW_T + gcol;
         st_vol(d_p2 + o, poll1(d_self + o, dtag));
       }
     }
   }
 
   // 2. Overlap `wu` HBM loads while `down` NVLink words are in flight.
-  const half* w = wu + static_cast<size_t>(tile) * 320 * 32;
+  const half* w = wu + static_cast<size_t>(tile) * LORA_T * 32;
   uint4 wlo[GW], whi[GW];
 #pragma unroll
   for (int gg = 0; gg < GW; ++gg) {
@@ -631,22 +645,22 @@ __global__ void __launch_bounds__(160)
         __ldg(reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8));
   }
 
-  __shared__ __align__(16) half ls[kRows][328];
+  __shared__ __align__(16) half ls[kRows][LORA_T + 8];
   __shared__ __align__(16) half tout[kRows][8];
   __shared__ float red[WARPS][8][32];
 
   if (tile == 0) {
-    for (int idx = threadIdx.x; idx < total_m * 4; idx += 160) {
+    for (int idx = threadIdx.x; idx < total_m * 4; idx += UP_THREADS) {
       const int row = idx >> 2, c = idx & 3;
-      inj_out[row * 4 + c] =
-          __ushort_as_half(poll1(d_self + row * LW + 320 + c, dtag) & 0xffffu);
+      inj_out[row * 4 + c] = __ushort_as_half(
+          poll1(d_self + row * LW_T + LORA_T + c, dtag) & 0xffffu);
     }
   }
 
   // 3. Poll all `total_m` rows of `ll_lora` in one pass.
-  for (int idx = threadIdx.x; idx < total_m * 80; idx += 160) {
-    const int r_loc = idx / 80, c4 = (idx % 80) * 4;
-    const uint4 v = poll4(d_self + r_loc * LW + c4, dtag);
+  for (int idx = threadIdx.x; idx < total_m * LORA_Q4; idx += UP_THREADS) {
+    const int r_loc = idx / LORA_Q4, c4 = (idx % LORA_Q4) * 4;
+    const uint4 v = poll4(d_self + r_loc * LW_T + c4, dtag);
     const half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
                                      __ushort_as_half(v.y & 0xffffu));
     const half2 h23 = __halves2half2(__ushort_as_half(v.z & 0xffffu),
@@ -657,8 +671,8 @@ __global__ void __launch_bounds__(160)
   }
   __syncthreads();
   if (tile == 0 && lora_out != nullptr) {
-    for (int idx = threadIdx.x; idx < total_m * 320; idx += 160) {
-      lora_out[idx] = ls[idx / 320][idx % 320];
+    for (int idx = threadIdx.x; idx < total_m * LORA_T; idx += UP_THREADS) {
+      lora_out[idx] = ls[idx / LORA_T][idx % LORA_T];
     }
   }
 
@@ -691,14 +705,15 @@ __global__ void __launch_bounds__(160)
     if (warp < 4) {
       const int first_row = grp * 8;
       const int gm = min(8, total_m - first_row);
-      const half* xg = x + first_row * KD + branch * HD + rk * SW + tile * 8;
+      const half* xg =
+          x + first_row * KD_T + branch * HD_T + rk * SW + tile * 8;
 #pragma unroll
       for (int sub = 0; sub < 2; ++sub) {
         const int i = warp * 2 + sub;
         const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
         const int hh = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
         const half xv =
-            row < gm ? __ldg(xg + row * KD + hh) : __float2half_rn(0.f);
+            row < gm ? __ldg(xg + row * KD_T + hh) : __float2half_rn(0.f);
         float v_acc = red[0][i][lane];
 #pragma unroll
         for (int q = 1; q < WARPS; ++q) v_acc += red[q][i][lane];
@@ -718,15 +733,15 @@ __global__ void __launch_bounds__(160)
   }
   __syncthreads();
 
-  // Push all `total_m * 2` uint4 packets over NVLink across all 160 threads!
-  for (int idx = threadIdx.x; idx < total_m * 2; idx += 160) {
+  // Push all `total_m * 2` uint4 packets over NVLink across all threads!
+  for (int idx = threadIdx.x; idx < total_m * 2; idx += UP_THREADS) {
     const int row = idx >> 1, h4 = (idx & 1) * 4;
     uint4 wv;
     wv.x = pk(tout[row][h4 + 0], utag);
     wv.y = pk(tout[row][h4 + 1], utag);
     wv.z = pk(tout[row][h4 + 2], utag);
     wv.w = pk(tout[row][h4 + 3], utag);
-    const int o = row * HD + rk * SW + tile * 8 + h4;
+    const int o = row * HD_T + rk * SW + tile * 8 + h4;
     st_vol4(u_p1 + o, wv);
     st_vol4(u_p2 + o, wv);
     if (full_mesh) st_vol4(u_p3 + o, wv);
@@ -736,12 +751,12 @@ __global__ void __launch_bounds__(160)
 
   // 5. Collect peer `up` shards into `out`.
   if (full_mesh) {
-    for (int idx = threadIdx.x; idx < total_m * 6; idx += 160) {
+    for (int idx = threadIdx.x; idx < total_m * 6; idx += UP_THREADS) {
       const int peer_sel = idx % 3;
       const int src = (peer_sel == 0) ? p1 : ((peer_sel == 1) ? p2 : p3);
       const int rh = idx / 3;
       const int row = rh >> 1, h4 = (rh & 1) * 4;
-      const int o = row * HD + src * SW + tile * 8 + h4;
+      const int o = row * HD_T + src * SW + tile * 8 + h4;
       const uint4 v = poll4(u_self + o, utag);
       half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
                                  __ushort_as_half(v.y & 0xffffu));
@@ -752,9 +767,9 @@ __global__ void __launch_bounds__(160)
                      *reinterpret_cast<uint32_t*>(&h23));
     }
   } else {
-    for (int t = threadIdx.x; t < 2 * total_m; t += 160) {
+    for (int t = threadIdx.x; t < 2 * total_m; t += UP_THREADS) {
       const int row = t >> 1, h4 = (t & 1) * 4;
-      const int o = row * HD + p1 * SW + tile * 8 + h4;
+      const int o = row * HD_T + p1 * SW + tile * 8 + h4;
       const uint4 v = poll4(u_self + o, utag);
       st_vol4(u_p2 + o, v);
       half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
@@ -765,10 +780,10 @@ __global__ void __launch_bounds__(160)
           make_uint2(*reinterpret_cast<uint32_t*>(&h01),
                      *reinterpret_cast<uint32_t*>(&h23));
     }
-    for (int t = threadIdx.x; t < 4 * total_m; t += 160) {
+    for (int t = threadIdx.x; t < 4 * total_m; t += UP_THREADS) {
       const int src = (t & 2) ? p3 : p2;
       const int row = t >> 2, h4 = (t & 1) * 4;
-      const int o = row * HD + src * SW + tile * 8 + h4;
+      const int o = row * HD_T + src * SW + tile * 8 + h4;
       const uint4 v = poll4(u_self + o, utag);
       half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
                                  __ushort_as_half(v.y & 0xffffu));
@@ -795,24 +810,48 @@ __global__ void __launch_bounds__(160)
   }
 }
 
-// Fallback chunked Stage 2 for 41 <= M <= 64.
-template <int S>
-__global__ void __launch_bounds__(160)
-    up3_fused(const float* __restrict__ part, const half* __restrict__ wu,
-              const half* __restrict__ x, unsigned* __restrict__ up_cnt,
-              unsigned* __restrict__ down_dirty_m,
-              unsigned* __restrict__ up_dirty_m, PeerPtrs down_pr,
-              PeerPtrs up_pr, half* __restrict__ out,
-              half* __restrict__ lora_out, half* __restrict__ inj_out,
-              int total_m) {
-  constexpr int WARPS = 5, GW = 20 / WARPS, SW = 640, NP = 96;
+// Per-group cooperative polling state for up3_fused_tiled (H=2048, LORA=256):
+// Only tiles 0..3 poll `d_self` (64x fewer uncached volatile reads), unpack
+// into L2-hot `g_up3_tiled_lora_h` (4 KB/group), then all 64 tiles bulk-load
+// via L2-cached 16B `uint4` loads.
+static __device__ unsigned g_up3_tiled_grp_done[2][8];
+static __device__ __align__(16) half g_up3_tiled_lora_h[2][kPageRows][256];
+
+// Row-block tiled Stage 2 for 9 <= M <= 64: grid = dim3(UP_TILES, groups_m).
+// Each CTA processes one 8-row group (`blockIdx.y`) and one 8-col up tile
+// (`blockIdx.x`), unions `ls` and `red` into 4.4 KB smem (8+ CTAs/SM ->
+// 100% co-resident up to M=64 on 80 SMs), eliminates `acc[Groups][8]` register
+// spills, and cuts per-CTA volatile polling by `groups_m`x.
+template <int HD_T, int LORA_T, int S>
+__global__ void __launch_bounds__(32 * ((LORA_T == 320) ? 5 : 4),
+                                  (LORA_T == 320) ? 6 : 8)
+    up3_fused_tiled(const float* __restrict__ part, const half* __restrict__ wu,
+                    const half* __restrict__ x, unsigned* __restrict__ up_cnt,
+                    unsigned* __restrict__ down_dirty_m,
+                    unsigned* __restrict__ up_dirty_m, PeerPtrs down_pr,
+                    PeerPtrs up_pr, half* __restrict__ out,
+                    half* __restrict__ lora_out, half* __restrict__ inj_out,
+                    int total_m) {
+  constexpr int KD_T = 4 * HD_T;
+  constexpr int LW_T = LORA_T + 16;
+  constexpr int LOCAL_LORA = LORA_T / 4;
+  constexpr int LORA_Q4 = LORA_T / 4;
+  constexpr int SW = HD_T / 4;
+  constexpr int UP_TILES = SW / 8;
+  constexpr int WARPS = (LORA_T == 320) ? 5 : 4;
+  constexpr int UP_THREADS = 32 * WARPS;
+  constexpr int GW = (LORA_T / 16) / WARPS;
+  constexpr int NP = 96;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int tile = blockIdx.x;  // 0..79
+  const int tile = blockIdx.x;
+  const int grp = blockIdx.y;
+  const int first_row = grp * 8;
+  const int gm = min(8, total_m - first_row);
 
   const unsigned dseq_next = ld_vol(down_pr.seq) + 1u;
   const unsigned dpage = dseq_next & 1u;
   const uint32_t dtag = tag_of(dseq_next);
-  const size_t dpage_off = static_cast<size_t>(dpage) * kPageRows * LW;
+  const size_t dpage_off = static_cast<size_t>(dpage) * kPageRows * LW_T;
   uint32_t* d_self = down_pr.self + dpage_off;
   uint32_t* d_p1 = down_pr.p1 + dpage_off;
   uint32_t* d_p2 = down_pr.p2 + dpage_off;
@@ -821,7 +860,323 @@ __global__ void __launch_bounds__(160)
   const unsigned useq_next = ld_vol(up_pr.seq) + 1u;
   const unsigned upage = useq_next & 1u;
   const uint32_t utag = tag_of(useq_next);
-  const size_t upage_off = static_cast<size_t>(upage) * kPageRows * HD;
+  const size_t upage_off = static_cast<size_t>(upage) * kPageRows * HD_T;
+  uint32_t* u_self = up_pr.self + upage_off;
+  uint32_t* u_p1 = up_pr.p1 + upage_off;
+  uint32_t* u_p2 = up_pr.p2 + upage_off;
+  uint32_t* u_p3 = up_pr.p3 ? (up_pr.p3 + upage_off) : nullptr;
+
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int branch = (lane >> 2) & 3;
+  const int col = branch * 8 + r;
+  const int rk = up_pr.rank, p1 = rk ^ 1, p2 = rk ^ 2, p3 = rk ^ 3;
+  const bool full_mesh = (u_p3 != nullptr && d_p3 != nullptr);
+
+  if (grp == 0) {
+    const int d_prev_m = down_dirty_m
+                             ? static_cast<int>(ld_vol(down_dirty_m + dpage))
+                             : kMaxRows;
+    if (total_m < d_prev_m) {
+      const int clean_words = (d_prev_m - total_m) * LW_T;
+      for (int i = tile * UP_THREADS + threadIdx.x; i < clean_words;
+           i += UP_TILES * UP_THREADS) {
+        d_self[total_m * LW_T + i] = 0u;
+      }
+    }
+    const int u_prev_m =
+        up_dirty_m ? static_cast<int>(ld_vol(up_dirty_m + upage)) : kMaxRows;
+    if (total_m < u_prev_m) {
+      const int clean_rows = u_prev_m - total_m;
+      for (int idx = threadIdx.x; idx < clean_rows * 6; idx += UP_THREADS) {
+        const int peer_sel = idx % 3;
+        const int src = (peer_sel == 0) ? p1 : ((peer_sel == 1) ? p2 : p3);
+        const int rh = idx / 3;
+        const int row = total_m + (rh >> 1), h4 = (rh & 1) * 4;
+        *reinterpret_cast<uint4*>(u_self + row * HD_T + src * SW + tile * 8 +
+                                  h4) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+  }
+
+  // 1. Reduce this group's `part` rows and push `down` NVLink words.
+  //    Each group has at most 3*8 = 24 tasks across UP_TILES*WARPS >= 256
+  //    warps, so every task completes in a single parallel wave.
+  const int grp_warp = tile * WARPS + warp;
+  if (grp_warp < 3 * gm) {
+    const int d_tile = grp_warp % 3;
+    const int row = first_row + grp_warp / 3;
+    const int n = d_tile * 32 + lane;
+    const bool valid_col = (n < LOCAL_LORA) || (rk == 3 && n < LOCAL_LORA + 4);
+    if (valid_col) {
+      float tot = 0.f;
+#pragma unroll
+      for (int sp = 0; sp < S; ++sp)
+        tot += __ldg(part + (sp * kPageRows + row) * NP + n);
+      half v;
+      if (n < LOCAL_LORA) {
+        const float xx = div_full(tot, 4.0f);
+        v = __float2half_rn(fminf(fmaxf(xx * sigm(xx), -65504.f), 65504.f));
+      } else {
+        v = __float2half_rn(fminf(fmaxf(tot, -65504.f), 65504.f));
+      }
+      const uint32_t word = pk(v, dtag);
+      const int gcol =
+          (n < LOCAL_LORA) ? (rk * LOCAL_LORA + n) : (LORA_T + n - LOCAL_LORA);
+      const int o = row * LW_T + gcol;
+      st_vol(d_self + o, word);
+      st_vol(d_p1 + o, word);
+      st_vol(d_p2 + o, word);
+      if (full_mesh) st_vol(d_p3 + o, word);
+    }
+    if (!full_mesh) {
+      const bool fwd_valid =
+          (n < LOCAL_LORA) || (p1 == 3 && n < LOCAL_LORA + 4);
+      if (fwd_valid) {
+        const int gcol = (n < LOCAL_LORA) ? (p1 * LOCAL_LORA + n)
+                                          : (LORA_T + n - LOCAL_LORA);
+        const int o = row * LW_T + gcol;
+        st_vol(d_p2 + o, poll1(d_self + o, dtag));
+      }
+    }
+  }
+
+  // 2. Overlap `wu` L2/HBM loads while `down` NVLink words are in flight.
+  const half* w = wu + static_cast<size_t>(tile) * LORA_T * 32;
+  uint4 wlo[GW], whi[GW];
+#pragma unroll
+  for (int gg = 0; gg < GW; ++gg) {
+    const int g = warp * GW + gg;
+    wlo[gg] = __ldg(reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8));
+    whi[gg] =
+        __ldg(reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8));
+  }
+
+  // Union `ls` and `red` (non-overlapping lifetimes) -> ~4.4 KB smem/CTA.
+  __shared__ union {
+    __align__(16) half ls[8][LORA_T + 8];
+    float red[WARPS][8][32];
+  } sm;
+  __shared__ __align__(16) half tout[8][8];
+
+  if (tile == 0) {
+    for (int idx = threadIdx.x; idx < gm * 4; idx += UP_THREADS) {
+      const int r_loc = idx >> 2, c = idx & 3;
+      inj_out[(first_row + r_loc) * 4 + c] = __ushort_as_half(
+          poll1(d_self + (first_row + r_loc) * LW_T + LORA_T + c, dtag) &
+          0xffffu);
+    }
+  }
+
+  // 3. Cooperative 4-CTA poll of `d_self` into L2-hot `g_up3_tiled_lora_h`,
+  //    followed by L2-cached 16B bulk load by all 64 CTAs (64x fewer volatile
+  //    polls).
+  if (tile < 4) {
+    const int idx = tile * UP_THREADS + threadIdx.x;
+    if (idx < gm * LORA_Q4) {
+      const int r_loc = idx / LORA_Q4, c4 = (idx % LORA_Q4) * 4;
+      const uint4 v = poll4(d_self + (first_row + r_loc) * LW_T + c4, dtag);
+      const half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
+                                       __ushort_as_half(v.y & 0xffffu));
+      const half2 h23 = __halves2half2(__ushort_as_half(v.z & 0xffffu),
+                                       __ushort_as_half(v.w & 0xffffu));
+      const uint2 packed = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                      *reinterpret_cast<const uint32_t*>(&h23));
+      *reinterpret_cast<uint2*>(
+          &g_up3_tiled_lora_h[dpage][first_row + r_loc][c4]) = packed;
+      if (lora_out != nullptr) {
+        *reinterpret_cast<uint2*>(lora_out + (first_row + r_loc) * LORA_T +
+                                  c4) = packed;
+      }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      atomicAdd(&g_up3_tiled_grp_done[dpage][grp], 1u);
+    }
+  }
+  if (threadIdx.x == 0) {
+    const long long t0 = clock64();
+    while (ld_vol(&g_up3_tiled_grp_done[dpage][grp]) < 4u) {
+      if (clock64() - t0 > 4000000000LL) __trap();
+    }
+    __threadfence();
+  }
+  __syncthreads();
+
+  constexpr int LORA_Q8 = LORA_T / 8;
+  for (int idx = threadIdx.x; idx < gm * LORA_Q8; idx += UP_THREADS) {
+    const int r_loc = idx / LORA_Q8, c8 = (idx % LORA_Q8) * 8;
+    *reinterpret_cast<uint4*>(&sm.ls[r_loc][c8]) =
+        __ldcg(reinterpret_cast<const uint4*>(
+            &g_up3_tiled_lora_h[dpage][first_row + r_loc][c8]));
+  }
+  __syncthreads();
+
+  // 4. Single-group MMA (8 floats, zero register spills).
+  float acc[8] = {};
+#pragma unroll
+  for (int gg = 0; gg < GW; ++gg) {
+    const int g = warp * GW + gg;
+    uint4 a = make_uint4(0, 0, 0, 0), b = a;
+    if (r < gm) {
+      a = *reinterpret_cast<const uint4*>(&sm.ls[r][g * 16]);
+      b = *reinterpret_cast<const uint4*>(&sm.ls[r][g * 16 + 8]);
+    }
+    mma(acc, a.x, a.y, wlo[gg].x, wlo[gg].y);
+    mma(acc, a.z, a.w, wlo[gg].z, wlo[gg].w);
+    mma(acc, b.x, b.y, whi[gg].x, whi[gg].y);
+    mma(acc, b.z, b.w, whi[gg].z, whi[gg].w);
+  }
+  __syncthreads();  // Finish reading `sm.ls` before reusing union as `sm.red`.
+#pragma unroll
+  for (int i = 0; i < 8; ++i) sm.red[warp][i][lane] = acc[i];
+  __syncthreads();
+  if (warp < 4) {
+    const half* xg = x + first_row * KD_T + branch * HD_T + rk * SW + tile * 8;
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const int i = warp * 2 + sub;
+      const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+      const int hh = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+      const half xv =
+          row < gm ? __ldg(xg + row * KD_T + hh) : __float2half_rn(0.f);
+      float v_acc = sm.red[0][i][lane];
+#pragma unroll
+      for (int q = 1; q < WARPS; ++q) v_acc += sm.red[q][i][lane];
+      const float sg = sigm(__half2float(__float2half_rn(v_acc)));
+      const float vf = __half2float(xv);
+      float mixed = 0.f;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const int src = (lane & ~12) | (b << 2);
+        mixed = fmaf(__shfl_sync(0xffffffff, sg, src),
+                     __shfl_sync(0xffffffff, vf, src), mixed);
+      }
+      if (branch == 0 && row < gm)
+        tout[row][hh] = __float2half_rn(div_full(mixed, 4.0f));
+    }
+  }
+  __syncthreads();
+
+  // 5. Push this group's `gm * 2` uint4 packets over NVLink.
+  if (threadIdx.x < gm * 2) {
+    const int r_loc = threadIdx.x >> 1, h4 = (threadIdx.x & 1) * 4;
+    uint4 wv;
+    wv.x = pk(tout[r_loc][h4 + 0], utag);
+    wv.y = pk(tout[r_loc][h4 + 1], utag);
+    wv.z = pk(tout[r_loc][h4 + 2], utag);
+    wv.w = pk(tout[r_loc][h4 + 3], utag);
+    const int o = (first_row + r_loc) * HD_T + rk * SW + tile * 8 + h4;
+    st_vol4(u_p1 + o, wv);
+    st_vol4(u_p2 + o, wv);
+    if (full_mesh) st_vol4(u_p3 + o, wv);
+    *reinterpret_cast<uint2*>(out + o) =
+        *reinterpret_cast<const uint2*>(&tout[r_loc][h4]);
+  }
+
+  // 6. Collect peer `up` shards for this group into `out`.
+  if (full_mesh) {
+    if (threadIdx.x < gm * 6) {
+      const int idx = threadIdx.x;
+      const int peer_sel = idx % 3;
+      const int src = (peer_sel == 0) ? p1 : ((peer_sel == 1) ? p2 : p3);
+      const int rh = idx / 3;
+      const int row = first_row + (rh >> 1), h4 = (rh & 1) * 4;
+      const int o = row * HD_T + src * SW + tile * 8 + h4;
+      const uint4 v = poll4(u_self + o, utag);
+      half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
+                                 __ushort_as_half(v.y & 0xffffu));
+      half2 h23 = __halves2half2(__ushort_as_half(v.z & 0xffffu),
+                                 __ushort_as_half(v.w & 0xffffu));
+      *reinterpret_cast<uint2*>(out + o) =
+          make_uint2(*reinterpret_cast<uint32_t*>(&h01),
+                     *reinterpret_cast<uint32_t*>(&h23));
+    }
+  } else {
+    if (threadIdx.x < gm * 2) {
+      const int r_loc = threadIdx.x >> 1, h4 = (threadIdx.x & 1) * 4;
+      const int o = (first_row + r_loc) * HD_T + p1 * SW + tile * 8 + h4;
+      const uint4 v = poll4(u_self + o, utag);
+      st_vol4(u_p2 + o, v);
+      half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
+                                 __ushort_as_half(v.y & 0xffffu));
+      half2 h23 = __halves2half2(__ushort_as_half(v.z & 0xffffu),
+                                 __ushort_as_half(v.w & 0xffffu));
+      *reinterpret_cast<uint2*>(out + o) =
+          make_uint2(*reinterpret_cast<uint32_t*>(&h01),
+                     *reinterpret_cast<uint32_t*>(&h23));
+    }
+    if (threadIdx.x < gm * 4) {
+      const int t = threadIdx.x;
+      const int src = (t & 2) ? p3 : p2;
+      const int row = first_row + (t >> 2), h4 = (t & 1) * 4;
+      const int o = row * HD_T + src * SW + tile * 8 + h4;
+      const uint4 v = poll4(u_self + o, utag);
+      half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
+                                 __ushort_as_half(v.y & 0xffffu));
+      half2 h23 = __halves2half2(__ushort_as_half(v.z & 0xffffu),
+                                 __ushort_as_half(v.w & 0xffffu));
+      *reinterpret_cast<uint2*>(out + o) =
+          make_uint2(*reinterpret_cast<uint32_t*>(&h01),
+                     *reinterpret_cast<uint32_t*>(&h23));
+    }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned total_ctas = gridDim.x * gridDim.y;
+    if (atomicAdd(up_cnt, 1u) == total_ctas - 1u) {
+      for (unsigned g = 0; g < gridDim.y; ++g) {
+        g_up3_tiled_grp_done[dpage][g] = 0u;
+      }
+      __threadfence();
+      *up_cnt = 0u;
+      if (down_dirty_m)
+        st_vol(down_dirty_m + dpage, static_cast<unsigned>(total_m));
+      st_vol(down_pr.seq, dseq_next);
+      if (up_dirty_m)
+        st_vol(up_dirty_m + upage, static_cast<unsigned>(total_m));
+      st_vol(up_pr.seq, useq_next);
+    }
+  }
+}
+
+// Fallback chunked Stage 2 for 41 <= M <= 64.
+template <int HD_T, int LORA_T, int S>
+__global__ void __launch_bounds__(32 * ((LORA_T == 320) ? 5 : 4))
+    up3_fused(const float* __restrict__ part, const half* __restrict__ wu,
+              const half* __restrict__ x, unsigned* __restrict__ up_cnt,
+              unsigned* __restrict__ down_dirty_m,
+              unsigned* __restrict__ up_dirty_m, PeerPtrs down_pr,
+              PeerPtrs up_pr, half* __restrict__ out,
+              half* __restrict__ lora_out, half* __restrict__ inj_out,
+              int total_m) {
+  constexpr int KD_T = 4 * HD_T;
+  constexpr int LW_T = LORA_T + 16;
+  constexpr int LOCAL_LORA = LORA_T / 4;
+  constexpr int LORA_Q4 = LORA_T / 4;
+  constexpr int SW = HD_T / 4;
+  constexpr int UP_TILES = SW / 8;
+  constexpr int WARPS = (LORA_T == 320) ? 5 : 4;
+  constexpr int UP_THREADS = 32 * WARPS;
+  constexpr int GW = (LORA_T / 16) / WARPS;
+  constexpr int NP = 96;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int tile = blockIdx.x;
+
+  const unsigned dseq_next = ld_vol(down_pr.seq) + 1u;
+  const unsigned dpage = dseq_next & 1u;
+  const uint32_t dtag = tag_of(dseq_next);
+  const size_t dpage_off = static_cast<size_t>(dpage) * kPageRows * LW_T;
+  uint32_t* d_self = down_pr.self + dpage_off;
+  uint32_t* d_p1 = down_pr.p1 + dpage_off;
+  uint32_t* d_p2 = down_pr.p2 + dpage_off;
+  uint32_t* d_p3 = down_pr.p3 ? (down_pr.p3 + dpage_off) : nullptr;
+
+  const unsigned useq_next = ld_vol(up_pr.seq) + 1u;
+  const unsigned upage = useq_next & 1u;
+  const uint32_t utag = tag_of(useq_next);
+  const size_t upage_off = static_cast<size_t>(upage) * kPageRows * HD_T;
   uint32_t* u_self = up_pr.self + upage_off;
   uint32_t* u_p1 = up_pr.p1 + upage_off;
   uint32_t* u_p2 = up_pr.p2 + upage_off;
@@ -836,46 +1191,48 @@ __global__ void __launch_bounds__(160)
   const int d_prev_m =
       down_dirty_m ? static_cast<int>(ld_vol(down_dirty_m + dpage)) : kMaxRows;
   if (total_m < d_prev_m) {
-    const int clean_words = (d_prev_m - total_m) * LW;
-    for (int i = tile * 160 + threadIdx.x; i < clean_words; i += 80 * 160) {
-      d_self[total_m * LW + i] = 0u;
+    const int clean_words = (d_prev_m - total_m) * LW_T;
+    for (int i = tile * UP_THREADS + threadIdx.x; i < clean_words;
+         i += UP_TILES * UP_THREADS) {
+      d_self[total_m * LW_T + i] = 0u;
     }
   }
   const int u_prev_m =
       up_dirty_m ? static_cast<int>(ld_vol(up_dirty_m + upage)) : kMaxRows;
   if (total_m < u_prev_m) {
     const int clean_rows = u_prev_m - total_m;
-    for (int idx = threadIdx.x; idx < clean_rows * 6; idx += 160) {
+    for (int idx = threadIdx.x; idx < clean_rows * 6; idx += UP_THREADS) {
       const int peer_sel = idx % 3;
       const int src = (peer_sel == 0) ? p1 : ((peer_sel == 1) ? p2 : p3);
       const int rh = idx / 3;
       const int row = total_m + (rh >> 1), h4 = (rh & 1) * 4;
-      *reinterpret_cast<uint4*>(u_self + row * HD + src * SW + tile * 8 + h4) =
-          make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(u_self + row * HD_T + src * SW + tile * 8 +
+                                h4) = make_uint4(0u, 0u, 0u, 0u);
     }
   }
 
   const int global_warp = tile * WARPS + warp;
-  for (int task = global_warp; task < 3 * total_m; task += 80 * WARPS) {
+  for (int task = global_warp; task < 3 * total_m; task += UP_TILES * WARPS) {
     const int d_tile = task % 3;
     const int row = task / 3;
     const int n = d_tile * 32 + lane;
-    const bool valid_col = (n < 80) || (rk == 3 && n < 84);
+    const bool valid_col = (n < LOCAL_LORA) || (rk == 3 && n < LOCAL_LORA + 4);
     if (valid_col) {
       float tot = 0.f;
 #pragma unroll
       for (int sp = 0; sp < S; ++sp)
         tot += __ldg(part + (sp * kPageRows + row) * NP + n);
       half v;
-      if (n < 80) {
+      if (n < LOCAL_LORA) {
         const float xx = div_full(tot, 4.0f);
         v = __float2half_rn(fminf(fmaxf(xx * sigm(xx), -65504.f), 65504.f));
       } else {
         v = __float2half_rn(fminf(fmaxf(tot, -65504.f), 65504.f));
       }
       const uint32_t word = pk(v, dtag);
-      const int gcol = (n < 80) ? (rk * 80 + n) : (320 + n - 80);
-      const int o = row * LW + gcol;
+      const int gcol =
+          (n < LOCAL_LORA) ? (rk * LOCAL_LORA + n) : (LORA_T + n - LOCAL_LORA);
+      const int o = row * LW_T + gcol;
       st_vol(d_self + o, word);
       st_vol(d_p1 + o, word);
       st_vol(d_p2 + o, word);
@@ -883,20 +1240,22 @@ __global__ void __launch_bounds__(160)
     }
   }
   if (!full_mesh) {
-    for (int task = global_warp; task < 3 * total_m; task += 80 * WARPS) {
+    for (int task = global_warp; task < 3 * total_m; task += UP_TILES * WARPS) {
       const int d_tile = task % 3;
       const int row = task / 3;
       const int n = d_tile * 32 + lane;
-      const bool valid_col = (n < 80) || (p1 == 3 && n < 84);
+      const bool valid_col =
+          (n < LOCAL_LORA) || (p1 == 3 && n < LOCAL_LORA + 4);
       if (valid_col) {
-        const int gcol = (n < 80) ? (p1 * 80 + n) : (320 + n - 80);
-        const int o = row * LW + gcol;
+        const int gcol = (n < LOCAL_LORA) ? (p1 * LOCAL_LORA + n)
+                                          : (LORA_T + n - LOCAL_LORA);
+        const int o = row * LW_T + gcol;
         st_vol(d_p2 + o, poll1(d_self + o, dtag));
       }
     }
   }
 
-  const half* w = wu + static_cast<size_t>(tile) * 320 * 32;
+  const half* w = wu + static_cast<size_t>(tile) * LORA_T * 32;
   uint4 wlo[GW], whi[GW];
 #pragma unroll
   for (int gg = 0; gg < GW; ++gg) {
@@ -907,25 +1266,25 @@ __global__ void __launch_bounds__(160)
   }
 
   constexpr int kChunkRows = 32;
-  __shared__ __align__(16) half ls[kChunkRows][328];
+  __shared__ __align__(16) half ls[kChunkRows][LORA_T + 8];
   __shared__ __align__(16) half tout[8][8];
   __shared__ float red[WARPS][8][32];
 
   const uint32_t* ll_lora = d_self;
   if (tile == 0) {
-    for (int idx = threadIdx.x; idx < total_m * 4; idx += 160) {
+    for (int idx = threadIdx.x; idx < total_m * 4; idx += UP_THREADS) {
       const int row = idx >> 2, c = idx & 3;
-      inj_out[row * 4 + c] =
-          __ushort_as_half(poll1(ll_lora + row * LW + 320 + c, dtag) & 0xffffu);
+      inj_out[row * 4 + c] = __ushort_as_half(
+          poll1(ll_lora + row * LW_T + LORA_T + c, dtag) & 0xffffu);
     }
   }
 
   for (int chunk_base = 0; chunk_base < total_m; chunk_base += kChunkRows) {
     const int chunk_m = min(kChunkRows, total_m - chunk_base);
     if (chunk_base > 0) __syncthreads();
-    for (int idx = threadIdx.x; idx < chunk_m * 80; idx += 160) {
-      const int r_loc = idx / 80, c4 = (idx % 80) * 4;
-      const uint4 v = poll4(ll_lora + (chunk_base + r_loc) * LW + c4, dtag);
+    for (int idx = threadIdx.x; idx < chunk_m * LORA_Q4; idx += UP_THREADS) {
+      const int r_loc = idx / LORA_Q4, c4 = (idx % LORA_Q4) * 4;
+      const uint4 v = poll4(ll_lora + (chunk_base + r_loc) * LW_T + c4, dtag);
       const half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
                                        __ushort_as_half(v.y & 0xffffu));
       const half2 h23 = __halves2half2(__ushort_as_half(v.z & 0xffffu),
@@ -936,8 +1295,8 @@ __global__ void __launch_bounds__(160)
     }
     __syncthreads();
     if (tile == 0 && lora_out != nullptr) {
-      for (int idx = threadIdx.x; idx < chunk_m * 320; idx += 160) {
-        lora_out[chunk_base * 320 + idx] = ls[idx / 320][idx % 320];
+      for (int idx = threadIdx.x; idx < chunk_m * LORA_T; idx += UP_THREADS) {
+        lora_out[chunk_base * LORA_T + idx] = ls[idx / LORA_T][idx % LORA_T];
       }
     }
 
@@ -948,13 +1307,15 @@ __global__ void __launch_bounds__(160)
       const int gm = min(8, total_m - first_row);
       half xv[2];
       if (warp < 4) {
-        const half* xg = x + first_row * KD + branch * HD + rk * SW + tile * 8;
+        const half* xg =
+            x + first_row * KD_T + branch * HD_T + rk * SW + tile * 8;
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
           const int i = warp * 2 + sub;
           const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
           const int hh = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-          xv[sub] = row < gm ? __ldg(xg + row * KD + hh) : __float2half_rn(0.f);
+          xv[sub] =
+              row < gm ? __ldg(xg + row * KD_T + hh) : __float2half_rn(0.f);
         }
       }
       float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1004,7 +1365,7 @@ __global__ void __launch_bounds__(160)
         wv.y = pk(tout[row][h4 + 1], utag);
         wv.z = pk(tout[row][h4 + 2], utag);
         wv.w = pk(tout[row][h4 + 3], utag);
-        const int o = (first_row + row) * HD + rk * SW + tile * 8 + h4;
+        const int o = (first_row + row) * HD_T + rk * SW + tile * 8 + h4;
         st_vol4(u_p1 + o, wv);
         st_vol4(u_p2 + o, wv);
         if (full_mesh) st_vol4(u_p3 + o, wv);
@@ -1016,12 +1377,12 @@ __global__ void __launch_bounds__(160)
 
   // 5. Collect peer `up` shards into `out`.
   if (full_mesh) {
-    for (int idx = threadIdx.x; idx < total_m * 6; idx += 160) {
+    for (int idx = threadIdx.x; idx < total_m * 6; idx += UP_THREADS) {
       const int peer_sel = idx % 3;
       const int src = (peer_sel == 0) ? p1 : ((peer_sel == 1) ? p2 : p3);
       const int rh = idx / 3;
       const int row = rh >> 1, h4 = (rh & 1) * 4;
-      const int o = row * HD + src * SW + tile * 8 + h4;
+      const int o = row * HD_T + src * SW + tile * 8 + h4;
       const uint4 v = poll4(u_self + o, utag);
       half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
                                  __ushort_as_half(v.y & 0xffffu));
@@ -1032,9 +1393,9 @@ __global__ void __launch_bounds__(160)
                      *reinterpret_cast<uint32_t*>(&h23));
     }
   } else {
-    for (int t = threadIdx.x; t < 2 * total_m; t += 160) {
+    for (int t = threadIdx.x; t < 2 * total_m; t += UP_THREADS) {
       const int row = t >> 1, h4 = (t & 1) * 4;
-      const int o = row * HD + p1 * SW + tile * 8 + h4;
+      const int o = row * HD_T + p1 * SW + tile * 8 + h4;
       const uint4 v = poll4(u_self + o, utag);
       st_vol4(u_p2 + o, v);
       half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
@@ -1045,10 +1406,10 @@ __global__ void __launch_bounds__(160)
           make_uint2(*reinterpret_cast<uint32_t*>(&h01),
                      *reinterpret_cast<uint32_t*>(&h23));
     }
-    for (int t = threadIdx.x; t < 4 * total_m; t += 160) {
+    for (int t = threadIdx.x; t < 4 * total_m; t += UP_THREADS) {
       const int src = (t & 2) ? p3 : p2;
       const int row = t >> 2, h4 = (t & 1) * 4;
-      const int o = row * HD + src * SW + tile * 8 + h4;
+      const int o = row * HD_T + src * SW + tile * 8 + h4;
       const uint4 v = poll4(u_self + o, utag);
       half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
                                  __ushort_as_half(v.y & 0xffffu));
@@ -1101,19 +1462,24 @@ struct PhysOrder4 {
   int v[4];
 };
 
-// 80 CTAs x 128 threads: fuse el [M, 640] + hl [M, 4, 640] + TP4 LL AllGather
-// -> out [M, 10240] with physical-rank column placement b*2560 + phys[l]*640 +
-// c.
-__global__ void __launch_bounds__(128) fc_add_all_gather_kernel(
-    half* __restrict__ out, const half* __restrict__ el,
-    const half* __restrict__ hl, unsigned* __restrict__ cnt,
-    unsigned* __restrict__ dirty_m, Peer pr, PhysOrder4 phys, int total_m) {
-  constexpr int SW = 640;
+// TILES CTAs x 128 threads: fuse el [M, SW] + hl [M, 4, SW] + TP4 LL AllGather
+// -> out [M, KD_T] with physical-rank column placement b*HD_T + phys[l]*SW + c.
+template <int HD_T>
+__global__ void __launch_bounds__(128)
+    fc_add_all_gather_kernel(half* __restrict__ out,
+                             const half* __restrict__ el,
+                             const half* __restrict__ hl,
+                             unsigned* __restrict__ cnt,
+                             unsigned* __restrict__ dirty_m, Peer pr,
+                             PhysOrder4 phys, int total_m) {
+  constexpr int KD_T = 4 * HD_T;
+  constexpr int SW = HD_T / 4;
+  constexpr int TILES = SW / 8;
   const int tid = threadIdx.x;
-  const int tile = blockIdx.x;  // 0..79, owns cols [tile*8, tile*8 + 8)
+  const int tile = blockIdx.x;  // 0..TILES-1, owns cols [tile*8, tile*8 + 8)
   const unsigned next_seq = ld_vol(pr.seq) + 1u;
   const unsigned page = next_seq & 1u;
-  const size_t page_off = static_cast<size_t>(page) * kPageRows * KD;
+  const size_t page_off = static_cast<size_t>(page) * kPageRows * KD_T;
   for (int i = 0; i < 4; ++i) {
     if (pr.ll[i]) pr.ll[i] += page_off;
   }
@@ -1130,7 +1496,7 @@ __global__ void __launch_bounds__(128) fc_add_all_gather_kernel(
       const int row = total_m + (rem >> 3);
       const int b = (rem >> 1) & 3;
       const int h4 = (rem & 1) * 4;
-      const size_t o = static_cast<size_t>(row) * KD + b * HD +
+      const size_t o = static_cast<size_t>(row) * KD_T + b * HD_T +
                        phys.v[src] * SW + tile * 8 + h4;
       st_vol4(pr.ll[rk] + o, zero4);
     }
@@ -1157,7 +1523,7 @@ __global__ void __launch_bounds__(128) fc_add_all_gather_kernel(
     wv.z = pk(__low2half(s23), tag);
     wv.w = pk(__high2half(s23), tag);
     const size_t o =
-        static_cast<size_t>(row) * KD + b * HD + phys_self * SW + c;
+        static_cast<size_t>(row) * KD_T + b * HD_T + phys_self * SW + c;
     st_vol4(pr.ll[p1] + o, wv);
     st_vol4(pr.ll[p2] + o, wv);
     if (full_mesh) st_vol4(pr.ll[p3] + o, wv);
@@ -1174,7 +1540,7 @@ __global__ void __launch_bounds__(128) fc_add_all_gather_kernel(
       const int row = rem >> 3;
       const int b = (rem >> 1) & 3;
       const int h4 = (rem & 1) * 4;
-      const size_t o = static_cast<size_t>(row) * KD + b * HD +
+      const size_t o = static_cast<size_t>(row) * KD_T + b * HD_T +
                        phys.v[src] * SW + tile * 8 + h4;
       const uint4 v = poll4(pr.ll[rk] + o, tag);
       const half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
@@ -1190,7 +1556,7 @@ __global__ void __launch_bounds__(128) fc_add_all_gather_kernel(
       const int row = idx >> 3;
       const int b = (idx >> 1) & 3;
       const int h4 = (idx & 1) * 4;
-      const size_t o = static_cast<size_t>(row) * KD + b * HD +
+      const size_t o = static_cast<size_t>(row) * KD_T + b * HD_T +
                        phys.v[p1] * SW + tile * 8 + h4;
       const uint4 v = poll4(pr.ll[rk] + o, tag);
       st_vol4(pr.ll[p2] + o, v);
@@ -1208,7 +1574,7 @@ __global__ void __launch_bounds__(128) fc_add_all_gather_kernel(
       const int row = rem >> 3;
       const int b = (rem >> 1) & 3;
       const int h4 = (rem & 1) * 4;
-      const size_t o = static_cast<size_t>(row) * KD + b * HD +
+      const size_t o = static_cast<size_t>(row) * KD_T + b * HD_T +
                        phys.v[src] * SW + tile * 8 + h4;
       const uint4 v = poll4(pr.ll[rk] + o, tag);
       const half2 h01 = __halves2half2(__ushort_as_half(v.x & 0xffffu),
@@ -1223,7 +1589,7 @@ __global__ void __launch_bounds__(128) fc_add_all_gather_kernel(
 
   __syncthreads();
   if (tid == 0) {
-    if (atomicAdd(cnt, 1u) == 79u) {
+    if (atomicAdd(cnt, 1u) == static_cast<unsigned>(TILES - 1)) {
       __threadfence();
       *cnt = 0u;
       st_vol(dirty_m + page, static_cast<unsigned>(total_m));
@@ -1250,20 +1616,21 @@ __device__ __forceinline__ float ar_rank_sum(float v_self, uint32_t u1,
   return __half2float(__float2half_rn(fminf(fmaxf(sum, -65504.f), 65504.f)));
 }
 
-// 1 CTA per row, 640 threads (KPT = 4): full-mesh TP4 LL (16-bit tag | FP16)
+// 1 CTA per row, HD_T/4 threads (KPT = 4): full-mesh TP4 LL (16-bit tag | FP16)
 // AllReduce + FP32 deterministic rank-order sum + hc_combine + optional
 // GroupedGemmaRMSNorm in a single launch. Scalar ArPeerPtrs keep STACK = 0.
-template <bool WITH_NORM>
-__global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
+template <int HD_T, bool WITH_NORM>
+__global__ void __launch_bounds__(HD_T / 4) allreduce_combine_norm_kernel(
     half* __restrict__ res_out, half* __restrict__ norm_out,
     const half* __restrict__ p0, const half* __restrict__ p1_in,
     const half* __restrict__ res, const half* __restrict__ inj,
     const half* __restrict__ nw, int nw_full, float eps,
     unsigned* __restrict__ cnt, unsigned* __restrict__ dirty_m,
     unsigned* __restrict__ seq, ArPeerPtrs peers, int rk, int total_m) {
-  constexpr int THREADS = 640;
+  constexpr int KD_T = 4 * HD_T;
+  constexpr int THREADS = HD_T / 4;
   constexpr int WARPS = THREADS / 32;
-  constexpr int KPT = HD / THREADS;  // 4
+  constexpr int KPT = 4;
 
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
@@ -1274,7 +1641,7 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
   const unsigned next_ep = ld_vol(seq) + 1u;
   const unsigned page = next_ep & 1u;
   const uint32_t tag = tag_of(next_ep);
-  const size_t page_words = static_cast<size_t>(page) * 4 * kPageRows * HD;
+  const size_t page_words = static_cast<size_t>(page) * 4 * kPageRows * HD_T;
   uint32_t* ar_self = peers.self + page_words;
   uint32_t* ar_p1 = peers.p1 + page_words;
   uint32_t* ar_p2 = peers.p2 + page_words;
@@ -1284,13 +1651,16 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
   if (total_m < prev_m) {
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
     for (int clean_r = total_m + row; clean_r < prev_m; clean_r += total_m) {
-      st_vol4(ar_self + static_cast<size_t>(peer1 * kPageRows + clean_r) * HD +
+      st_vol4(ar_self +
+                  static_cast<size_t>(peer1 * kPageRows + clean_r) * HD_T +
                   col0,
               zero4);
-      st_vol4(ar_self + static_cast<size_t>(peer2 * kPageRows + clean_r) * HD +
+      st_vol4(ar_self +
+                  static_cast<size_t>(peer2 * kPageRows + clean_r) * HD_T +
                   col0,
               zero4);
-      st_vol4(ar_self + static_cast<size_t>(peer3 * kPageRows + clean_r) * HD +
+      st_vol4(ar_self +
+                  static_cast<size_t>(peer3 * kPageRows + clean_r) * HD_T +
                   col0,
               zero4);
     }
@@ -1298,13 +1668,13 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
 
   // 1. Load local partials and push 4 tagged FP16 words (1 uint4) per peer.
   const uint2 p0_vec = __ldg(reinterpret_cast<const uint2*>(
-      p0 + static_cast<size_t>(row) * HD + col0));
+      p0 + static_cast<size_t>(row) * HD_T + col0));
   const half* p0_h = reinterpret_cast<const half*>(&p0_vec);
   half loc_h0, loc_h1, loc_h2, loc_h3;
   float v0, v1, v2, v3;
   if (p1_in != nullptr) {
     const uint2 p1_vec = __ldg(reinterpret_cast<const uint2*>(
-        p1_in + static_cast<size_t>(row) * HD + col0));
+        p1_in + static_cast<size_t>(row) * HD_T + col0));
     const half* p1_h = reinterpret_cast<const half*>(&p1_vec);
     loc_h0 = __float2half_rn(
         fminf(fmaxf(__half2float(p0_h[0]) + __half2float(p1_h[0]), -65504.f),
@@ -1334,7 +1704,8 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
   wv.y = pk(loc_h1, tag);
   wv.z = pk(loc_h2, tag);
   wv.w = pk(loc_h3, tag);
-  const size_t self_off = static_cast<size_t>(rk * kPageRows + row) * HD + col0;
+  const size_t self_off =
+      static_cast<size_t>(rk * kPageRows + row) * HD_T + col0;
   st_vol4(ar_p1 + self_off, wv);
   st_vol4(ar_p2 + self_off, wv);
   st_vol4(ar_p3 + self_off, wv);
@@ -1347,10 +1718,10 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
     res_vec[s] = __ldg(reinterpret_cast<const uint2*>(
-        res + static_cast<size_t>(row) * KD + s * HD + col0));
+        res + static_cast<size_t>(row) * KD_T + s * HD_T + col0));
     if constexpr (WITH_NORM) {
       nw_vec[s] = __ldg(
-          reinterpret_cast<const uint2*>(nw + (nw_full ? s * HD : 0) + col0));
+          reinterpret_cast<const uint2*>(nw + (nw_full ? s * HD_T : 0) + col0));
     }
     g[s] = 2.0f * sigm(__half2float(__ldg(inj + row * 4 + s)) * 0.25f);
   }
@@ -1359,11 +1730,11 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
   // 3. Poll all 3 NVLink peers concurrently (1 uint4 each) and reduce in
   //    deterministic FP32 rank order (rank0 + rank1) + (rank2 + rank3).
   const uint32_t* p1_poll =
-      ar_self + static_cast<size_t>(peer1 * kPageRows + row) * HD + col0;
+      ar_self + static_cast<size_t>(peer1 * kPageRows + row) * HD_T + col0;
   const uint32_t* p2_poll =
-      ar_self + static_cast<size_t>(peer2 * kPageRows + row) * HD + col0;
+      ar_self + static_cast<size_t>(peer2 * kPageRows + row) * HD_T + col0;
   const uint32_t* p3_poll =
-      ar_self + static_cast<size_t>(peer3 * kPageRows + row) * HD + col0;
+      ar_self + static_cast<size_t>(peer3 * kPageRows + row) * HD_T + col0;
   uint4 r1, r2, r3;
   bool ok1 = false, ok2 = false, ok3 = false;
   const long long t0 = clock64();
@@ -1418,8 +1789,8 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
     oh[1] = h1;
     oh[2] = h2;
     oh[3] = h3;
-    *reinterpret_cast<uint2*>(res_out + static_cast<size_t>(row) * KD + s * HD +
-                              col0) = out_vec;
+    *reinterpret_cast<uint2*>(res_out + static_cast<size_t>(row) * KD_T +
+                              s * HD_T + col0) = out_vec;
     if constexpr (WITH_NORM) {
       const float f0 = __half2float(h0);
       const float f1 = __half2float(h1);
@@ -1444,7 +1815,7 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
       float tot = 0.f;
 #pragma unroll
       for (int w = 0; w < WARPS; ++w) tot += warp_sq[tid][w];
-      s_rrms[tid] = rsqrtf(tot * (1.0f / 2560.0f) + eps);
+      s_rrms[tid] = rsqrtf(tot * (1.0f / static_cast<float>(HD_T)) + eps);
     }
     __syncthreads();
 #pragma unroll
@@ -1461,8 +1832,8 @@ __global__ void __launch_bounds__(640) allreduce_combine_norm_kernel(
       nh[1] = __float2half_rn(__fmaf_rn(y1, __half2float(wh[1]), y1));
       nh[2] = __float2half_rn(__fmaf_rn(y2, __half2float(wh[2]), y2));
       nh[3] = __float2half_rn(__fmaf_rn(y3, __half2float(wh[3]), y3));
-      *reinterpret_cast<uint2*>(norm_out + static_cast<size_t>(row) * KD +
-                                s * HD + col0) = n_vec;
+      *reinterpret_cast<uint2*>(norm_out + static_cast<size_t>(row) * KD_T +
+                                s * HD_T + col0) = n_vec;
     }
   }
 
@@ -1486,8 +1857,9 @@ void sm70_hc_ll_fused_down_up_out(
     torch::Tensor inj_out) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kHalf && x.dim() == 2 &&
                   x.size(0) >= 1 && x.size(0) <= kMaxRows &&
-                  x.size(1) == 10240 && x.is_contiguous(),
-              "HC LL fused down+up requires CUDA FP16 [1..64,10240]");
+                  (x.size(1) == 10240 || x.size(1) == 8192) &&
+                  x.is_contiguous(),
+              "HC LL fused down+up requires CUDA FP16 [1..64,10240|8192]");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1513,16 +1885,23 @@ void sm70_hc_ll_fused_down_up_out(
   local(lora_out, at::kHalf);
   local(inj_out, at::kHalf);
   const int M = x.size(0);
-  TORCH_CHECK(wd.sizes() == at::IntArrayRef({3, 640, 2, 32, 8}) &&
-                  wu.sizes() == at::IntArrayRef({80, 20, 2, 4, 8, 8}) &&
-                  part.numel() >= 20 * kPageRows * 96 &&
-                  down_cnt.numel() >= 4 && up_cnt.numel() >= 1 &&
-                  down_seq.numel() == 1 && up_seq.numel() == 1 &&
-                  out.sizes() == at::IntArrayRef({M, 2560}) &&
-                  (lora_out.numel() == 0 ||
-                   lora_out.sizes() == at::IntArrayRef({M, 320})) &&
-                  inj_out.sizes() == at::IntArrayRef({M, 4}),
-              "HC LL fused down+up workspace or shape mismatch");
+  const bool is_h2048 = (x.size(1) == 8192);
+  const int64_t hd = is_h2048 ? 2048 : 2560;
+  const int64_t lora_dim = is_h2048 ? 256 : 320;
+  const int64_t kd_g = is_h2048 ? 512 : 640;
+  const int64_t up_tiles = is_h2048 ? 64 : 80;
+  const int64_t lora_g = is_h2048 ? 16 : 20;
+  const int64_t splits = is_h2048 ? 16 : 20;
+  TORCH_CHECK(
+      wd.sizes() == at::IntArrayRef({3, kd_g, 2, 32, 8}) &&
+          wu.sizes() == at::IntArrayRef({up_tiles, lora_g, 2, 4, 8, 8}) &&
+          part.numel() >= splits * kPageRows * 96 && down_cnt.numel() >= 4 &&
+          up_cnt.numel() >= 1 && down_seq.numel() == 1 && up_seq.numel() == 1 &&
+          out.sizes() == at::IntArrayRef({M, hd}) &&
+          (lora_out.numel() == 0 ||
+           lora_out.sizes() == at::IntArrayRef({M, lora_dim})) &&
+          inj_out.sizes() == at::IntArrayRef({M, 4}),
+      "HC LL fused down+up workspace or shape mismatch");
   auto st = at::cuda::getCurrentCUDAStream().stream();
   PeerPtrs dp = make_peer_ptrs(down_ll, down_seq, rank);
   PeerPtrs up = make_peer_ptrs(up_ll, up_seq, rank);
@@ -1533,33 +1912,58 @@ void sm70_hc_ll_fused_down_up_out(
   half* lora_ptr =
       lora_out.numel() ? reinterpret_cast<half*>(lora_out.data_ptr()) : nullptr;
   const int groups_m = (M + 7) / 8;
-  down3_part_only<20, 8><<<dim3(3, 20, groups_m), 256, 0, st>>>(
-      reinterpret_cast<const half*>(x.data_ptr()),
-      reinterpret_cast<const half*>(wd.data_ptr()), part.data_ptr<float>(), M);
-  auto launch_up_groups = [&](auto g_tag) {
-    constexpr int G = decltype(g_tag)::value;
-    up3_fused_groups<20, G><<<80, 160, 0, st>>>(
-        part.data_ptr<float>(), reinterpret_cast<const half*>(wu.data_ptr()),
-        reinterpret_cast<const half*>(x.data_ptr()), uc, d_dm, u_dm, dp, up,
-        reinterpret_cast<half*>(out.data_ptr()), lora_ptr,
-        reinterpret_cast<half*>(inj_out.data_ptr()), M);
+  auto launch_geometry = [&](auto hd_tag, auto lora_tag, auto s_tag) {
+    constexpr int HD_V = decltype(hd_tag)::value;
+    constexpr int LORA_V = decltype(lora_tag)::value;
+    constexpr int S_V = decltype(s_tag)::value;
+    constexpr int UP_T = (HD_V / 4) / 8;
+    constexpr int UP_TH = 32 * ((LORA_V == 320) ? 5 : 4);
+    down3_part_only<HD_V, S_V, 8><<<dim3(3, S_V, groups_m), 256, 0, st>>>(
+        reinterpret_cast<const half*>(x.data_ptr()),
+        reinterpret_cast<const half*>(wd.data_ptr()), part.data_ptr<float>(),
+        M);
+    auto launch_up_groups = [&](auto g_tag) {
+      constexpr int G = decltype(g_tag)::value;
+      up3_fused_groups<HD_V, LORA_V, S_V, G><<<UP_T, UP_TH, 0, st>>>(
+          part.data_ptr<float>(), reinterpret_cast<const half*>(wu.data_ptr()),
+          reinterpret_cast<const half*>(x.data_ptr()), uc, d_dm, u_dm, dp, up,
+          reinterpret_cast<half*>(out.data_ptr()), lora_ptr,
+          reinterpret_cast<half*>(inj_out.data_ptr()), M);
+    };
+    if (M <= 8) {
+      launch_up_groups(std::integral_constant<int, 1>{});
+    } else if constexpr (HD_V == 2048) {
+      up3_fused_tiled<HD_V, LORA_V, S_V>
+          <<<dim3(UP_T, groups_m), UP_TH, 0, st>>>(
+              part.data_ptr<float>(),
+              reinterpret_cast<const half*>(wu.data_ptr()),
+              reinterpret_cast<const half*>(x.data_ptr()), uc, d_dm, u_dm, dp,
+              up, reinterpret_cast<half*>(out.data_ptr()), lora_ptr,
+              reinterpret_cast<half*>(inj_out.data_ptr()), M);
+    } else if (M <= 16) {
+      launch_up_groups(std::integral_constant<int, 2>{});
+    } else if (M <= 24) {
+      launch_up_groups(std::integral_constant<int, 3>{});
+    } else if (M <= 32) {
+      launch_up_groups(std::integral_constant<int, 4>{});
+    } else if (M <= 40) {
+      launch_up_groups(std::integral_constant<int, 5>{});
+    } else {
+      up3_fused<HD_V, LORA_V, S_V><<<UP_T, UP_TH, 0, st>>>(
+          part.data_ptr<float>(), reinterpret_cast<const half*>(wu.data_ptr()),
+          reinterpret_cast<const half*>(x.data_ptr()), uc, d_dm, u_dm, dp, up,
+          reinterpret_cast<half*>(out.data_ptr()), lora_ptr,
+          reinterpret_cast<half*>(inj_out.data_ptr()), M);
+    }
   };
-  if (M <= 8) {
-    launch_up_groups(std::integral_constant<int, 1>{});
-  } else if (M <= 16) {
-    launch_up_groups(std::integral_constant<int, 2>{});
-  } else if (M <= 24) {
-    launch_up_groups(std::integral_constant<int, 3>{});
-  } else if (M <= 32) {
-    launch_up_groups(std::integral_constant<int, 4>{});
-  } else if (M <= 40) {
-    launch_up_groups(std::integral_constant<int, 5>{});
+  if (is_h2048) {
+    launch_geometry(std::integral_constant<int, 2048>{},
+                    std::integral_constant<int, 256>{},
+                    std::integral_constant<int, 16>{});
   } else {
-    up3_fused<20><<<80, 160, 0, st>>>(
-        part.data_ptr<float>(), reinterpret_cast<const half*>(wu.data_ptr()),
-        reinterpret_cast<const half*>(x.data_ptr()), uc, d_dm, u_dm, dp, up,
-        reinterpret_cast<half*>(out.data_ptr()), lora_ptr,
-        reinterpret_cast<half*>(inj_out.data_ptr()), M);
+    launch_geometry(std::integral_constant<int, 2560>{},
+                    std::integral_constant<int, 320>{},
+                    std::integral_constant<int, 20>{});
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1713,18 +2117,22 @@ void sm70_hc_ll_add_all_gather_fc_out(torch::Tensor out, torch::Tensor el,
                                       std::vector<int64_t> phys_order) {
   TORCH_CHECK(el.is_cuda() && el.scalar_type() == at::kHalf && el.dim() == 2 &&
                   el.size(0) >= 1 && el.size(0) <= kMaxRows &&
-                  el.size(1) == 640 && el.is_contiguous(),
-              "FC LL gather requires CUDA FP16 el [1..64, 640]");
+                  (el.size(1) == 640 || el.size(1) == 512) &&
+                  el.is_contiguous(),
+              "FC LL gather requires CUDA FP16 el [1..64, 640|512]");
   const c10::cuda::CUDAGuard guard(el.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
               "SM70 required");
   const int64_t M = el.size(0);
+  const bool is_h2048 = (el.size(1) == 512);
+  const int64_t sw = is_h2048 ? 512 : 640;
+  const int64_t kd = is_h2048 ? 8192 : 10240;
   TORCH_CHECK(
       hl.device() == el.device() && hl.scalar_type() == at::kHalf &&
-          hl.is_contiguous() && hl.sizes() == at::IntArrayRef({M, 4, 640}) &&
+          hl.is_contiguous() && hl.sizes() == at::IntArrayRef({M, 4, sw}) &&
           out.device() == el.device() && out.scalar_type() == at::kHalf &&
-          out.is_contiguous() && out.sizes() == at::IntArrayRef({M, 10240}),
+          out.is_contiguous() && out.sizes() == at::IntArrayRef({M, kd}),
       "FC LL gather tensor shape/dtype mismatch");
   for (const auto& t : {cnt, dirty_m, seq}) {
     TORCH_CHECK(t.device() == el.device() && t.scalar_type() == at::kInt &&
@@ -1743,13 +2151,23 @@ void sm70_hc_ll_add_all_gather_fc_out(torch::Tensor out, torch::Tensor el,
   }
   auto st = at::cuda::getCurrentCUDAStream().stream();
   Peer p = make_peer(ll, seq, rank);
-  fc_add_all_gather_kernel<<<80, 128, 0, st>>>(
-      reinterpret_cast<half*>(out.data_ptr()),
-      reinterpret_cast<const half*>(el.data_ptr()),
-      reinterpret_cast<const half*>(hl.data_ptr()),
-      reinterpret_cast<unsigned*>(cnt.data_ptr<int>()),
-      reinterpret_cast<unsigned*>(dirty_m.data_ptr<int>()), p, phys,
-      static_cast<int>(M));
+  if (is_h2048) {
+    fc_add_all_gather_kernel<2048><<<64, 128, 0, st>>>(
+        reinterpret_cast<half*>(out.data_ptr()),
+        reinterpret_cast<const half*>(el.data_ptr()),
+        reinterpret_cast<const half*>(hl.data_ptr()),
+        reinterpret_cast<unsigned*>(cnt.data_ptr<int>()),
+        reinterpret_cast<unsigned*>(dirty_m.data_ptr<int>()), p, phys,
+        static_cast<int>(M));
+  } else {
+    fc_add_all_gather_kernel<2560><<<80, 128, 0, st>>>(
+        reinterpret_cast<half*>(out.data_ptr()),
+        reinterpret_cast<const half*>(el.data_ptr()),
+        reinterpret_cast<const half*>(hl.data_ptr()),
+        reinterpret_cast<unsigned*>(cnt.data_ptr<int>()),
+        reinterpret_cast<unsigned*>(dirty_m.data_ptr<int>()), p, phys,
+        static_cast<int>(M));
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1760,20 +2178,23 @@ void sm70_hc_ll_allreduce_combine_norm_out(
     std::vector<int64_t> ar_ptrs, int64_t rank) {
   TORCH_CHECK(
       p0.is_cuda() && p0.scalar_type() == at::kHalf && p0.dim() == 2 &&
-          p0.size(0) >= 1 && p0.size(0) <= kMaxRows && p0.size(1) == 2560 &&
-          p0.is_contiguous(),
-      "HC LL allreduce_combine_norm requires CUDA FP16 p0 [1..64, 2560]");
+          p0.size(0) >= 1 && p0.size(0) <= kMaxRows &&
+          (p0.size(1) == 2560 || p0.size(1) == 2048) && p0.is_contiguous(),
+      "HC LL allreduce_combine_norm requires CUDA FP16 p0 [1..64, 2560|2048]");
   const c10::cuda::CUDAGuard guard(p0.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
               "SM70 required");
   const int64_t M = p0.size(0);
+  const bool is_h2048 = (p0.size(1) == 2048);
+  const int64_t hd = is_h2048 ? 2048 : 2560;
+  const int64_t kd = 4 * hd;
   const bool has_p1 = p1.defined() && p1.numel() > 0;
   const bool with_norm = norm_out.defined() && norm_out.numel() > 0;
   if (has_p1) {
     TORCH_CHECK(p1.device() == p0.device() && p1.scalar_type() == at::kHalf &&
                     p1.is_contiguous() &&
-                    p1.sizes() == at::IntArrayRef({M, 2560}) &&
+                    p1.sizes() == at::IntArrayRef({M, hd}) &&
                     reinterpret_cast<uintptr_t>(p1.data_ptr()) % 16 == 0,
                 "Invalid secondary partial p1");
   }
@@ -1782,8 +2203,8 @@ void sm70_hc_ll_allreduce_combine_norm_out(
                     t.is_contiguous(),
                 "HC LL combine tensors must be contiguous FP16");
   }
-  TORCH_CHECK(res_out.sizes() == at::IntArrayRef({M, 10240}) &&
-                  res.sizes() == at::IntArrayRef({M, 10240}) &&
+  TORCH_CHECK(res_out.sizes() == at::IntArrayRef({M, kd}) &&
+                  res.sizes() == at::IntArrayRef({M, kd}) &&
                   inj.sizes() == at::IntArrayRef({M, 4}) &&
                   reinterpret_cast<uintptr_t>(p0.data_ptr()) % 16 == 0 &&
                   reinterpret_cast<uintptr_t>(res.data_ptr()) % 16 == 0 &&
@@ -1796,13 +2217,13 @@ void sm70_hc_ll_allreduce_combine_norm_out(
     TORCH_CHECK(
         norm_out.device() == p0.device() &&
             norm_out.scalar_type() == at::kHalf && norm_out.is_contiguous() &&
-            norm_out.sizes() == at::IntArrayRef({M, 10240}) &&
+            norm_out.sizes() == at::IntArrayRef({M, kd}) &&
             reinterpret_cast<uintptr_t>(norm_out.data_ptr()) % 16 == 0 &&
             nw.device() == p0.device() && nw.scalar_type() == at::kHalf &&
-            nw.is_contiguous() && (nw.numel() == 2560 || nw.numel() == 10240) &&
+            nw.is_contiguous() && (nw.numel() == hd || nw.numel() == kd) &&
             reinterpret_cast<uintptr_t>(nw.data_ptr()) % 16 == 0,
         "HC LL norm tensor shape/alignment mismatch");
-    nw_full = (nw.numel() == 10240) ? 1 : 0;
+    nw_full = (nw.numel() == kd) ? 1 : 0;
     nw_ptr = reinterpret_cast<const half*>(nw.data_ptr());
     norm_ptr = reinterpret_cast<half*>(norm_out.data_ptr());
   }
@@ -1839,14 +2260,26 @@ void sm70_hc_ll_allreduce_combine_norm_out(
   auto* dm_ptr = reinterpret_cast<unsigned*>(dirty_m.data_ptr<int>());
   auto* seq_ptr = reinterpret_cast<unsigned*>(seq.data_ptr<int>());
   const float eps_f = static_cast<float>(eps);
-  if (with_norm) {
-    allreduce_combine_norm_kernel<true><<<m, 640, 0, st>>>(
-        ro, norm_ptr, p0_ptr, p1_ptr, res_ptr, inj_ptr, nw_ptr, nw_full, eps_f,
-        cnt_ptr, dm_ptr, seq_ptr, peers, rk, m);
+  if (is_h2048) {
+    if (with_norm) {
+      allreduce_combine_norm_kernel<2048, true><<<m, 512, 0, st>>>(
+          ro, norm_ptr, p0_ptr, p1_ptr, res_ptr, inj_ptr, nw_ptr, nw_full,
+          eps_f, cnt_ptr, dm_ptr, seq_ptr, peers, rk, m);
+    } else {
+      allreduce_combine_norm_kernel<2048, false><<<m, 512, 0, st>>>(
+          ro, nullptr, p0_ptr, p1_ptr, res_ptr, inj_ptr, nullptr, 0, eps_f,
+          cnt_ptr, dm_ptr, seq_ptr, peers, rk, m);
+    }
   } else {
-    allreduce_combine_norm_kernel<false><<<m, 640, 0, st>>>(
-        ro, nullptr, p0_ptr, p1_ptr, res_ptr, inj_ptr, nullptr, 0, eps_f,
-        cnt_ptr, dm_ptr, seq_ptr, peers, rk, m);
+    if (with_norm) {
+      allreduce_combine_norm_kernel<2560, true><<<m, 640, 0, st>>>(
+          ro, norm_ptr, p0_ptr, p1_ptr, res_ptr, inj_ptr, nw_ptr, nw_full,
+          eps_f, cnt_ptr, dm_ptr, seq_ptr, peers, rk, m);
+    } else {
+      allreduce_combine_norm_kernel<2560, false><<<m, 640, 0, st>>>(
+          ro, nullptr, p0_ptr, p1_ptr, res_ptr, inj_ptr, nullptr, 0, eps_f,
+          cnt_ptr, dm_ptr, seq_ptr, peers, rk, m);
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

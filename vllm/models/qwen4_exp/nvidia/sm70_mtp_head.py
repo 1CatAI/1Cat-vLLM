@@ -80,7 +80,14 @@ class MTPQPN8Head(nn.Module):
             )
             if default_asset.is_file():
                 ranking_path = str(default_asset)
-        if ranking_path:
+        if ranking_path == "qwen4_bpe_special":
+            # Qwen4 tiktoken.model orders BPE ranks 0..248043 by merge frequency,
+            # followed by all 33 special tokens at 248044..248076. Keep the top
+            # (count - 33) BPE IDs plus all 33 special tokens.
+            special = torch.arange(248044, 248077, dtype=torch.int64)
+            n_bpe = max(0, count - int(special.numel()))
+            ranking = torch.cat([torch.arange(0, n_bpe, dtype=torch.int64), special])
+        elif ranking_path:
             ranking = _load_hot_ranking_any(ranking_path)
             if ranking is not None:
                 ranking = ranking[(ranking >= 0) & (ranking < 248320)]
@@ -141,7 +148,7 @@ class MTPQPN8Head(nn.Module):
         rows = x.numel() // x.shape[-1]
         if x.dtype != torch.float16 or not 1 <= rows <= 32:
             return self.head.quant_method.apply(self.head, x, bias)
-        x2 = x.reshape(rows, 2560).contiguous()
+        x2 = x.reshape(rows, x.shape[-1]).contiguous()
         out = x.new_empty(rows, self.weight.shape[0])
         ops.fp8_qpn8_gemm_sm70_out(
             out, x2, self.codes, self.scales, 8 if rows <= 16 else 16, 2, True, False
@@ -410,7 +417,8 @@ def prepare_mtp_qpn8_head(head, hot: int = 0, ranking_path: str = ""):
         or not weight.is_cuda
         or weight.dtype != torch.float16
         or weight.ndim != 2
-        or weight.shape[1] != 2560
+        or weight.shape[1] < 64
+        or weight.shape[1] % 64 != 0
         or weight.shape[0] < 32
         or weight.shape[0] % 32 != 0
         or any(

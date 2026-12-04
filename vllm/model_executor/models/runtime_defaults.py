@@ -118,8 +118,13 @@ def _is_sm70_qwen38_decode_compile_contract(
     architectures = set(getattr(model_config, "architectures", ()) or ())
     # The vision tower only feeds prefill embeddings; decode steps run the
     # same text backbone, so the lane covers the wrapper with or without it.
-    supported_architecture = "Qwen4ExpForCausalLM" in architectures or (
-        "Qwen4ExpForConditionalGeneration" in architectures
+    supported_architecture = bool(
+        architectures & {"Qwen4ExpForCausalLM", "Qwen4MoeForCausalLM"}
+    ) or (
+        bool(
+            architectures
+            & {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+        )
         and getattr(model_config, "multimodal_config", None) is not None
     )
     return bool(
@@ -330,9 +335,11 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
                     "Qwen3_5ForConditionalGeneration",
                     "Qwen4ExpForCausalLM",
                     "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForCausalLM",
+                    "Qwen4MoeForConditionalGeneration",
                 }
                 and getattr(cfg.model_config, "dtype", None) == torch.float16
-                and getattr(hf_text, "hidden_size", None) in (2560, 5120)
+                and getattr(hf_text, "hidden_size", None) in (2048, 2560, 5120)
                 and cfg.parallel_config.pipeline_parallel_size == 1
                 and not cfg.parallel_config.enable_dbo
             ):
@@ -543,12 +550,18 @@ def uses_mtp_weight_policy(model, spec):
             "Qwen3_5MTP",
             "Qwen3_5MoeMTP",
             "Qwen4ExpMTP",
+            "Qwen4MoeMTP",
         ):
             return True
     text = getattr(model, "hf_text_config", None)
     return getattr(spec, "method", None) == "mtp" and getattr(
         text, "model_type", None
-    ) in ("qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp_text")
+    ) in (
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen4_exp_text",
+        "qwen4_moe_text",
+    )
 
 
 def prefer_native_mtp_runner(cfg) -> bool:
@@ -561,6 +574,8 @@ def prefer_native_mtp_runner(cfg) -> bool:
         "Qwen3_5ForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
     }:
         return False
     from vllm.platforms import current_platform
@@ -580,6 +595,8 @@ def default_hybrid_server_max_num_seqs(
     if getattr(text_config, "model_type", None) in (
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
     ) and 0 < dev_bytes <= 34 * (1 << 30):
         return 8
     return None

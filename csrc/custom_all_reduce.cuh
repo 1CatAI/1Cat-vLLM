@@ -257,6 +257,14 @@ inline bool sm70_qwen4exp_verify_batch_bytes(size_t bytes) {
          bytes <= kSm70Tp4PushAllreduceM32Bytes;
 }
 
+// Qwen4-35B-A3B (H2048 FP16 = 4096 B/row = 2 tiles/row) decode and MTP4
+// verification batches across M=1..80 (up to the 320-KiB buffer capacity).
+inline bool sm70_qwen4_h2048_bytes(size_t bytes) {
+  constexpr size_t row_bytes = 2048 * sizeof(half);
+  return bytes >= row_bytes && bytes <= kSm70Tp4PushAllreduceM32Bytes &&
+         bytes % row_bytes == 0;
+}
+
 inline int sm70_tp4_push_allreduce_blocks(const CollectivePolicy& policy,
                                           size_t bytes,
                                           bool allow_generic = false,
@@ -315,7 +323,8 @@ inline int sm70_tp4_push_allreduce_blocks(const CollectivePolicy& policy,
     }
     return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
   }
-  if (batch_enabled && sm70_qwen4exp_verify_batch_bytes(bytes)) {
+  if (batch_enabled && (sm70_qwen4exp_verify_batch_bytes(bytes) ||
+                        sm70_qwen4_h2048_bytes(bytes))) {
     // The push kernels stride over the payload, so larger batches reuse the
     // persistent per-block epochs.
     return static_cast<int>(
@@ -3919,7 +3928,8 @@ class CustomAllreduce {
           (push_bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
            push_bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
            push_bytes == kSm70Tp4PushAllreduceBytes ||
-           sm70_qwen4exp_verify_batch_bytes(push_bytes));
+           sm70_qwen4exp_verify_batch_bytes(push_bytes) ||
+           sm70_qwen4_h2048_bytes(push_bytes));
       const char* batch_fastpath =
           policy_.raw(CollectivePolicyField::sm70_qwen38_batch_fastpath);
       const bool qwen38_m2 = push_bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&

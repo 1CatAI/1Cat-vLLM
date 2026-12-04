@@ -52,21 +52,36 @@ def _pack_hc_batch_weight(
     if weight.dtype != torch.float16 or (rank is not None and not 0 <= rank < 4):
         raise ValueError("HC batch packing requires FP16 and a TP4 rank")
     weight = weight.detach()
-    if role == "down" and weight.shape == (336, 10240):
+    if role == "down" and weight.shape in ((336, 10240), (272, 8192)):
+        is_h2048 = weight.shape[1] == 8192
+        kd = 8192 if is_h2048 else 10240
+        kd_g = kd // 16
+        local_lora = 64 if is_h2048 else 80
+        copy_rows = 72 if is_h2048 else 88
         if rank is None:
+            if is_h2048:
+                raise ValueError("Replicated HC batch pack only supports hidden=2560")
             padded = weight.new_zeros((352, 10240))
             padded[:336].copy_(weight)
             return padded.reshape(11, 32, 640, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
-        padded = weight.new_zeros((96, 10240))
-        padded[:88].copy_(weight[rank * 80 : rank * 80 + 88])
-        return padded.reshape(3, 32, 640, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
-    if role == "up" and weight.shape == (10240, 320):
-        shard = weight.reshape(4, 2560, 320)
+        padded = weight.new_zeros((96, kd))
+        padded[:copy_rows].copy_(
+            weight[rank * local_lora : rank * local_lora + copy_rows]
+        )
+        return padded.reshape(3, 32, kd_g, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+    if role == "up" and weight.shape in ((10240, 320), (8192, 256)):
+        is_h2048 = weight.shape[0] == 8192
+        hd = 2048 if is_h2048 else 2560
+        lora = 256 if is_h2048 else 320
+        sw = hd // 4
+        tiles = (hd if rank is None else sw) // 8
+        lora_g = lora // 16
+        shard = weight.reshape(4, hd, lora)
         if rank is not None:
-            shard = shard[:, rank * 640 : (rank + 1) * 640]
+            shard = shard[:, rank * sw : (rank + 1) * sw]
         return (
             shard.contiguous()
-            .reshape(4, 320 if rank is None else 80, 8, 20, 2, 8)
+            .reshape(4, tiles, 8, lora_g, 2, 8)
             .permute(1, 3, 4, 0, 2, 5)
             .contiguous()
         )
@@ -919,19 +934,29 @@ __all__ = [
 def _unpack_hc_storage(down: torch.Tensor, up: torch.Tensor):
     """Recover local checkpoint rows, never the full replicated matrices."""
     if down.ndim == 6:
+        nc = down.shape[0]
+        kd = nc * 128
+        hd = nc * 32
+        up_warps = up.shape[1]
+        lora = up_warps * 64
+        copy_rows = 72 if hd == 2048 else 88
         return (
-            down.reshape(80, 3, 2, 2, 2, 2, 2, 4, 4, 8)
+            down.reshape(nc, 3, 2, 2, 2, 2, 2, 4, 4, 8)
             .permute(1, 7, 6, 8, 2, 3, 0, 4, 5, 9)
             .contiguous()
-            .reshape(96, 10240)[:88],
-            up.reshape(80, 5, 4, 2, 2, 4, 4, 8)
+            .reshape(96, kd)[:copy_rows],
+            up.reshape(nc, up_warps, 4, 2, 2, 4, 4, 8)
             .permute(5, 0, 4, 6, 1, 2, 3, 7)
             .contiguous()
-            .reshape(2560, 320),
+            .reshape(hd, lora),
         )
+    kd = down.shape[1] * 16
+    hd = kd // 4
+    lora = up.shape[1] * 16
+    copy_rows = 72 if hd == 2048 else 88
     return (
-        down.permute(0, 3, 1, 2, 4).contiguous().reshape(96, 10240)[:88],
-        up.permute(3, 0, 4, 1, 2, 5).contiguous().reshape(2560, 320),
+        down.permute(0, 3, 1, 2, 4).contiguous().reshape(96, kd)[:copy_rows],
+        up.permute(3, 0, 4, 1, 2, 5).contiguous().reshape(hd, lora),
     )
 
 
@@ -958,6 +983,7 @@ def _sharded_hc_project(
     # Keep large-M prefill usable without retaining replicated checkpoint banks.
     # The LL topology can reorder ranks; gathered rows must follow logical order.
     local_down, local_up = _unpack_hc_storage(down, up)
+    lora_width = local_up.shape[1] // 4
     order = tuple(communicator.order)
     local = torch.mm(x, local_down.T)
     del local_down
@@ -965,7 +991,7 @@ def _sharded_hc_project(
     # order, applies the HC SiLU and extracts the injection logits.
     packet = group.all_gather(local, dim=0)
     del local
-    lora, injection = hc_packet_silu(packet, order, 4)
+    lora, injection = hc_packet_silu(packet, order, 4, lora_width=lora_width)
     del packet
     local_gate = torch.mm(lora, local_up.T)
     del lora, local_up
@@ -984,7 +1010,8 @@ def _sharded_hc_project(
 def _sharded_hc_project_fake(
     x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return x.new_empty((x.shape[0], 2560)), x.new_empty((x.shape[0], 4))
+    del down, up
+    return x.new_empty((x.shape[0], x.shape[1] // 4)), x.new_empty((x.shape[0], 4))
 
 
 direct_register_custom_op(
@@ -1032,11 +1059,14 @@ def _sharded_hc_project_sequence_rows(
             x, down, up, order, defer_pull=defer_pull
         )
     local_down, local_up = _unpack_hc_storage(down, up)
+    lora_width = local_up.shape[1] // 4
     full_down = group.all_gather(local_down, dim=0)
     del local_down
     projected = torch.mm(x, full_down.T)
     del full_down
-    lora, injection = hc_packet_silu(projected, order, 4, rank_columns=True)
+    lora, injection = hc_packet_silu(
+        projected, order, 4, lora_width=lora_width, rank_columns=True
+    )
     del projected
     full_up = group.all_gather(local_up, dim=0)
     del local_up
@@ -1056,7 +1086,7 @@ def _sharded_hc_project_sequence_rows_fake(
     defer_min_m: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del down, up, defer_min_m
-    return x.new_empty((4 * x.shape[0], 2560)), x.new_empty((x.shape[0], 4))
+    return x.new_empty((4 * x.shape[0], x.shape[1] // 4)), x.new_empty((x.shape[0], 4))
 
 
 direct_register_custom_op(
@@ -1122,8 +1152,23 @@ def prepare_sharded_hc_storage(model, vllm_config) -> None:
     for module in model.modules():
         if not isinstance(module, GatedResidual) or hasattr(module, "hc_shard_down"):
             continue
-        if (module.hc_count, module.hidden_size, module.lora_rank) != (4, 2560, 320):
-            raise ValueError("Sharded HC storage requires HC4, hidden 2560, rank 320")
+        if (module.hc_count, module.hidden_size, module.lora_rank) not in (
+            (4, 2560, 320),
+            (4, 2048, 256),
+        ):
+            if getattr(vllm_config.kernel_config, "hc_weight_storage_auto", False):
+                vllm_config.kernel_config.hc_weight_storage = "replicated"
+                logger.info_once(
+                    "Retaining replicated HC weights for HC%d hidden=%d rank=%d "
+                    "(sharded HC supports HC4 hidden=2560/2048 rank=320/256).",
+                    module.hc_count,
+                    module.hidden_size,
+                    module.lora_rank,
+                )
+                return
+            raise ValueError(
+                "Sharded HC storage requires HC4 hidden=2560/2048 rank=320/256"
+            )
         down_layer = (
             module.input_mix_weight_down_block_inject
             if module.use_combine

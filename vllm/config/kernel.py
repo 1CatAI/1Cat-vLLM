@@ -1211,10 +1211,16 @@ class KernelConfig:
         text = getattr(model, "hf_text_config", None)
         architectures = set(getattr(model, "architectures", ()) or ())
         if not (
-            architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
+            architectures
+            & {
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4MoeForCausalLM",
+            }
             and getattr(model, "dtype", None) == torch.float16
             and not getattr(model, "enforce_eager", False)
-            and getattr(text, "hidden_size", None) == 2560
+            and getattr(text, "hidden_size", None) in (2048, 2560)
             and getattr(text, "hc_count", None) == 4
         ):
             return False
@@ -1234,8 +1240,16 @@ class KernelConfig:
         if self.sm70_qsa_prep is None:
             self.sm70_qsa_prep = qwen4_sm70
         if self.sm70_hcx is None:
+            model = getattr(cfg, "model_config", None)
+            text = getattr(model, "hf_text_config", None)
             self.sm70_hcx = bool(
                 qwen4_sm70
+                and (
+                    getattr(text, "hc_count", None),
+                    getattr(text, "hidden_size", None),
+                    getattr(text, "hc_lowrank", None),
+                )
+                in ((4, 2560, 320), (4, 2048, 256))
                 and not self.sm70_hcx_diagnostics
                 and getattr(cfg, "lora_config", None) is None
             )
@@ -1256,7 +1270,7 @@ class KernelConfig:
                     getattr(text, "hidden_size", None),
                     getattr(text, "hc_lowrank", None),
                 )
-                == (4, 2560, 320)
+                in ((4, 2560, 320), (4, 2048, 256))
             ):
                 self.hc_weight_storage = "sharded"
                 self.hc_weight_storage_auto = True

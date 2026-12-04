@@ -628,8 +628,8 @@ def _hc_combine_norm(
         launch_pdl=current_platform.is_arch_support_pdl(),
         PREFETCH_WEIGHT=(
             current_platform.is_device_capability(70)
-            and N in (1, 5, 10)
-            and hc_dim == 2560
+            and N in (1, 5, 10, 20, 40)
+            and hc_dim in (2048, 2560)
             and hc_count == 4
             and residual.dtype == torch.float16
         ),

@@ -656,9 +656,18 @@ def enable_sm70_hcx(
             isinstance(down, torch.Tensor)
             and isinstance(up, torch.Tensor)
             and down.dtype == up.dtype == norm.dtype == torch.float16
-            and tuple(down.shape) == (336, 10240)
-            and tuple(up.shape) == (10240, 320)
-            and norm.numel() in (2560, 10240)
+            and (
+                (
+                    tuple(down.shape) == (336, 10240)
+                    and tuple(up.shape) == (10240, 320)
+                    and norm.numel() in (2560, 10240)
+                )
+                or (
+                    tuple(down.shape) == (272, 8192)
+                    and tuple(up.shape) == (8192, 256)
+                    and norm.numel() in (2048, 8192)
+                )
+            )
         ):
             status["reason"] = "requires_fp16_dense_hc_weights_and_norm"
             logger.info_once("SM70 HCX not admitted: %s.", status["reason"])
@@ -741,6 +750,95 @@ def enable_sm70_hcx(
     return True
 
 
+def enable_sm70_ll_partial_hc(model: nn.Module) -> bool:
+    """Wire TP4 full-mesh LL fused allreduce_combine_norm for HC4 H=2048."""
+    from functools import partial
+
+    from .sm70_hcx import (
+        get_ll_allreduce_comm,
+        partial_moe_output,
+        partial_projection,
+        partial_projection_out,
+        register_fused_moe_block,
+        register_moe_runner,
+        register_output_projection,
+    )
+
+    comm = get_ll_allreduce_comm()
+    if comm is None:
+        return False
+    layers = [
+        layer for layer in model.layers if isinstance(layer, Qwen4ExpDecoderLayer)
+    ]
+    if not layers:
+        return False
+    previous_moe = False
+    modules = []
+    for layer in layers:
+        modules.append(layer.mlp_hyper_connection)
+        if previous_moe:
+            modules.append(layer.attn_hyper_connection)
+        previous_moe = isinstance(layer.mlp, Qwen4ExpSparseMoeBlock)
+    for module in modules:
+        down = getattr(module.input_mix_weight_down_block_inject, "weight", None)
+        up = getattr(module.input_mix_weight_up, "weight", None)
+        norm = module.hc_norm.weight
+        if not (
+            isinstance(down, torch.Tensor)
+            and isinstance(up, torch.Tensor)
+            and down.dtype == up.dtype == norm.dtype == torch.float16
+            and tuple(down.shape) == (272, 8192)
+            and tuple(up.shape) == (8192, 256)
+            and norm.numel() in (2048, 8192)
+        ):
+            return False
+    previous_moe = False
+    prepared = 0
+    for layer in layers:
+        attention = (
+            layer.linear_attn.out_proj
+            if layer.layer_type == "linear_attention"
+            else layer.self_attn.o_proj
+        )
+        attention.reduce_results = False
+        prefix = f"layer{layer.layer_idx}"
+        register_output_projection(prefix, attention, defer=False)
+        attention_module = (
+            layer.linear_attn
+            if layer.layer_type == "linear_attention"
+            else layer.self_attn
+        )
+        attention_module.output_projection_override = partial(
+            partial_projection, prefix
+        )
+        attention_module.output_projection_out_override = partial(
+            partial_projection_out, prefix
+        )
+        attention_module.sm70_hcx_projection_name = prefix
+        if isinstance(layer.mlp, Qwen4ExpSparseMoeBlock):
+            runner = layer.mlp.experts.runner
+            runner.output_transform = partial(partial_moe_output, prefix)
+            layer.mlp.sm70_hcx_packed_outputs = True
+            register_moe_runner(prefix, runner)
+            register_fused_moe_block(prefix, layer.mlp)
+            layer.mlp._sm70_hcx_fused_moe_name = prefix
+        if previous_moe:
+            layer.attn_hyper_connection._hcx_moe_payload = True
+            layer.attn_hyper_connection.enable_partial_inputs(prefix + ".attn", None)
+            prepared += 1
+        layer.mlp_hyper_connection.enable_partial_inputs(prefix + ".mlp", None)
+        prepared += 1
+        previous_moe = isinstance(layer.mlp, Qwen4ExpSparseMoeBlock)
+    if previous_moe and model.hyper_connection_mixer is not None:
+        model.hyper_connection_mixer._hcx_moe_payload = True
+        model.hyper_connection_mixer.enable_partial_inputs("final", None)
+    logger.info_once(
+        "SM70 TP4 LL fused allreduce+combine+norm enabled for %d HC4 H=2048 modules.",
+        prepared,
+    )
+    return True
+
+
 def _maybe_fuse_sm70_side_projections(model: nn.Module) -> None:
     from vllm.model_executor.layers.quantization.sm70_dmv13_projection import (
         attach,
@@ -784,6 +882,8 @@ def _maybe_enable_sm70_peer_paths(vllm_config: VllmConfig, model: nn.Module) -> 
     if vllm_config.kernel_config.sm70_fused_side_projections:
         _maybe_fuse_sm70_side_projections(model)
     kernel_config = vllm_config.kernel_config
+    if not kernel_config.sm70_hcx and kernel_config.hc_ll_shard:
+        enable_sm70_ll_partial_hc(model)
     if not (kernel_config.sm70_hcx or kernel_config.sm70_top1x):
         return
     device = next(model.parameters()).device

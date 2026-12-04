@@ -689,6 +689,7 @@ def probe_hardware(
                     )
             else:
                 has_p2p = False
+                p2p_probed = False
                 if probe_torch_p2p:
                     try:
                         import torch
@@ -698,6 +699,7 @@ def probe_hardware(
                             and torch.accelerator.device_count() >= 2
                         ):
                             has_p2p = bool(torch.cuda.can_device_access_peer(0, 1))
+                            p2p_probed = True
                     except Exception:
                         has_p2p = False
                 else:
@@ -761,9 +763,14 @@ def probe_hardware(
                                     for c_idx in check_idx
                                     if r_idx != c_idx
                                 )
+                                p2p_probed = True
                     except Exception:
                         has_p2p = False
                 snap.has_p2p = has_p2p
-                snap.interconnect = "pcie_p2p" if has_p2p else "pcie_no_p2p"
+                snap.interconnect = (
+                    ("pcie_p2p" if has_p2p else "pcie_no_p2p")
+                    if p2p_probed
+                    else "unknown"
+                )
 
     return snap

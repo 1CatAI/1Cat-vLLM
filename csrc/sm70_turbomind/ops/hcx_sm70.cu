@@ -209,8 +209,21 @@ __device__ __forceinline__ unsigned long long gtime() {
 // pushes to all three peers, no forwarding hop. Sums use the fixed order (v0 +
 // v1) + (v2 + v3) on every rank, the same value the two-hop recursive doubling
 // produces.
-template <bool FULL, int OF, bool LOCAL_SCHEDULE = false>
+template <bool FULL, int OF, bool LOCAL_SCHEDULE = false, int HD_T = 2560>
 __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
+  constexpr int KD_T = 4 * HD_T;
+  constexpr int NC_T = HD_T / 32;
+  constexpr int LORA_T = HD_T / 8;
+  constexpr int LOCAL_LORA = LORA_T / 4;
+  constexpr int LW_T = LORA_T + 16;
+  constexpr int LORA_INJ = LORA_T + 4;
+  constexpr int UP_WARPS = LORA_T / 64;
+  constexpr int UP_W0 = 8 - UP_WARPS;
+  constexpr int SLICE_W = HD_T / 4;
+  constexpr int J_CNT = (NC_T + 31) / 32;
+  constexpr int AR_W = 4 * NC_T * 256;
+  constexpr int LORA_W = 8 * LW_T;
+  constexpr int HB_W = 8 * HD_T / 2;
   TS(0);
   const int i = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int MT = a.M, rk = a.rank, p1 = rk ^ 1, p2 = rk ^ 2, p3 = rk ^ 3;
@@ -220,29 +233,29 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
   // Rows are processed in groups of eight (the MMA row tile). Each group has
   // its own exchange slots and scratch, and the weights stay in registers.
   const int groups = (MT + 7) / 8;
-  const unsigned gbar = (OF >= 0 && a.gz) ? NC : 0;
+  const unsigned gbar = (OF >= 0 && a.gz) ? NC_T : 0;
   uint4 dlo[4], dhi[4], ulo[4], uhi[4];
   for (int grp = 0; grp < groups; ++grp) {
     const int M = min(8, MT - grp * 8), r0 = grp * 8;
-    const unsigned bb = grp * (gbar + 2 * NC);
-    const half* const p0 = a.p0 + r0 * HD;
-    const half* const pp1 = a.p1 ? a.p1 + r0 * HD : nullptr;
-    const half* const res = a.res + r0 * KD;
-    half* const res_out = a.res_out + r0 * KD;
+    const unsigned bb = grp * (gbar + 2 * NC_T);
+    const half* const p0 = a.p0 + r0 * HD_T;
+    const half* const pp1 = a.p1 ? a.p1 + r0 * HD_T : nullptr;
+    const half* const res = a.res + r0 * KD_T;
+    half* const res_out = a.res_out + r0 * KD_T;
     const half* const inj = a.inj + r0 * 4;
     half* const inj_out = a.inj_out + r0 * 4;
-    half* const xn = a.xn + r0 * KD;
-    half* const blk_out = a.blk_out + r0 * HD;
-    float* const sq = a.sq + grp * NC * 8 * 4;
-    float* const dpart = a.dpart + grp * NC * 8 * 96 * 4;
+    half* const xn = a.xn + r0 * KD_T;
+    half* const blk_out = a.blk_out + r0 * HD_T;
+    float* const sq = a.sq + grp * NC_T * 8 * 4;
+    float* const dpart = a.dpart + grp * NC_T * 8 * 96 * 4;
     uint2* ar[4];
     uint2* lora[4];
     uint2* hb[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-      ar[q] = a.ar[q] + grp * AR_WORDS;
-      lora[q] = a.lora[q] + grp * LORA_WORDS;
-      hb[q] = a.hb[q] + grp * HB_WORDS;
+      ar[q] = a.ar[q] + grp * AR_W;
+      lora[q] = a.lora[q] + grp * LORA_W;
+      hb[q] = a.hb[q] + grp * HB_W;
     }
     const half* const ox = a.ox ? a.ox + r0 * a.oldx : nullptr;
     const half* const gz = a.gz ? a.gz + r0 * a.ldz : nullptr;
@@ -259,10 +272,10 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
       if (warp < 6)
         pf_l2(reinterpret_cast<const char*>(a.wd + (i * 6 + warp) * 4 * 64) +
               lane * 128);
-      if (warp >= 3)
-        pf_l2(
-            reinterpret_cast<const char*>(a.wu + (i * 5 + warp - 3) * 4 * 64) +
-            lane * 128);
+      if (warp >= UP_W0)
+        pf_l2(reinterpret_cast<const char*>(
+                  a.wu + (i * UP_WARPS + warp - UP_W0) * 4 * 64) +
+              lane * 128);
       extern __shared__ uint4 dsm[];
       float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       const int Kp = a.oG * 128;
@@ -272,7 +285,7 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
         // production kernel; published to a global scratch.
         const int heads = Kp / 128, nrows = M * heads;
         const uint2 wv = *reinterpret_cast<const uint2*>(a.gw + lane * 4);
-        for (int rr = i * 8 + warp; rr < nrows; rr += NC * 8) {
+        for (int rr = i * 8 + warp; rr < nrows; rr += NC_T * 8) {
           const int tok = rr / heads, hd = rr % heads;
           const uint2 xv = __ldg(reinterpret_cast<const uint2*>(
               ox + tok * a.oldx + hd * 128 + lane * 4));
@@ -307,7 +320,7 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
               reinterpret_cast<uint2*>(gscr + tok * Kp + hd * 128 + lane * 4),
               *reinterpret_cast<uint2*>(outv));
         }
-        grid_bar(a.bar, bb + NC);
+        grid_bar(a.bar, bb + NC_T);
       }
       body6<OF, 8, 1>(a.oseg, i, true, warp, 0, 0, a.oG, 4 * a.oG, a.oG,
                       gz ? gscr : ox, gz ? Kp : a.oldx, M, dsm, nullptr, acc,
@@ -332,11 +345,11 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
       if (act) v = red[row * 32 + lane];
     }
     if (act) {
-      if constexpr (OF < 0) v = __half2float(p0[row * HD + col]);
-      if (pp1) v += __half2float(pp1[row * HD + col]);
+      if constexpr (OF == -1) v = __half2float(p0[row * HD_T + col]);
+      if (pp1) v += __half2float(pp1[row * HD_T + col]);
       if (FULL) {
-        const int mine = (rk * NC + i) * 256 +
-                         t;  // slot of source rank s: (s * NC + i) * 256 + t
+        const int mine = (rk * NC_T + i) * 256 +
+                         t;  // slot of source rank s: (s * NC_T + i) * 256 + t
         st2(ar[p1] + mine, __float_as_uint(v), tag);
         st2(ar[p2] + mine, __float_as_uint(v), tag);
         st2(ar[p3] + mine, __float_as_uint(v), tag);
@@ -351,8 +364,8 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
     if (act) {
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        resv[b] = res[row * KD + b * HD + col];
-        nwv[b] = a.nw[a.nw_full ? b * HD + col : col];
+        resv[b] = res[row * KD_T + b * HD_T + col];
+        nwv[b] = a.nw[a.nw_full ? b * HD_T + col : col];
         g[b] = __half2float(inj[row * 4 + b]);
       }
       asm volatile(
@@ -372,11 +385,11 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
         dhi[s] = ldgv(p + 32 + lane);
       }
     }
-    // Up weights use one 128-byte line per lane (5 warps x 4 KB).
+    // Up weights use one 128-byte line per lane (UP_WARPS x 4 KB).
     // The local schedule delays these requests until down weights are ready.
-    if (!LOCAL_SCHEDULE && warp >= 3) {
-      const char* p =
-          reinterpret_cast<const char*>(a.wu + (i * 5 + warp - 3) * 4 * 64);
+    if (!LOCAL_SCHEDULE && warp >= UP_W0) {
+      const char* p = reinterpret_cast<const char*>(
+          a.wu + (i * UP_WARPS + warp - UP_W0) * 4 * 64);
       pf_l2(p + lane * 128);
     }
     if (act) {
@@ -387,13 +400,13 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
         do {
           asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
                        : "=r"(u1), "=r"(e1)
-                       : "l"(ar[rk] + (p1 * NC + i) * 256 + t));
+                       : "l"(ar[rk] + (p1 * NC_T + i) * 256 + t));
           asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
                        : "=r"(u2), "=r"(e2)
-                       : "l"(ar[rk] + (p2 * NC + i) * 256 + t));
+                       : "l"(ar[rk] + (p2 * NC_T + i) * 256 + t));
           asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
                        : "=r"(u3), "=r"(e3)
-                       : "l"(ar[rk] + (p3 * NC + i) * 256 + t));
+                       : "l"(ar[rk] + (p3 * NC_T + i) * 256 + t));
           if (clock64() - start > 4000000000LL) __trap();
         } while (e1 != tag || e2 != tag || e3 != tag);
         const float x1 = __uint_as_float(u1), x2 = __uint_as_float(u2),
@@ -408,17 +421,17 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
         for (int s = 0; s < 4; ++s)
           x[s] = s == rk ? v
                          : __uint_as_float(
-                               poll2(ar[rk] + (s * NC + i) * 256 + t, tag));
+                               poll2(ar[rk] + (s * NC_T + i) * 256 + t, tag));
         v = (x[0] + x[1]) + (x[2] + x[3]);
       } else {
         v = v + __uint_as_float(poll2(ar[rk] + i * 256 + t, tag));
-        const int slot = (NC + i) * 256 + t;
+        const int slot = (NC_T + i) * 256 + t;
         st2(ar[p2] + slot, __float_as_uint(v), tag);
         v = v + __uint_as_float(poll2(ar[rk] + slot, tag));
       }
     }
     __shared__ __align__(16) half xs[8][128 + 8];
-    __shared__ __align__(16) half ls[8][320 + 8];
+    __shared__ __align__(16) half ls[8][LORA_T + 8];
     __shared__ float red[6][8][LOCAL_SCHEDULE ? 33 : 32];
     __shared__ __align__(16) half tout[8][8];
     __shared__ float rr[8][4];
@@ -437,7 +450,7 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
             fminf(fmaxf(__half2float(resv[b]) + B * g[b], -65504.f), 65504.f);
         const half h = __float2half_rn(h_f);
         o[b] = __half2float(h);
-        if (act) res_out[row * KD + b * HD + col] = h;
+        if (act) res_out[row * KD_T + b * HD_T + col] = h;
         sums[b] = act ? o[b] * o[b] : 0.f;
       }
 #pragma unroll
@@ -465,9 +478,9 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
     }
     __syncthreads();
     TS(2);
-    if (LOCAL_SCHEDULE && warp >= 3) {
-      const char* p =
-          reinterpret_cast<const char*>(a.wu + (i * 5 + warp - 3) * 4 * 64);
+    if (LOCAL_SCHEDULE && warp >= UP_W0) {
+      const char* p = reinterpret_cast<const char*>(
+          a.wu + (i * UP_WARPS + warp - UP_W0) * 4 * 64);
       pf_l2(p + lane * 128);
     }
     // ---- 3. per-stream HC down partials over this CTA's 128 K rows (stream b
@@ -501,41 +514,46 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
       }
     }
     TS(3);
-    const unsigned gb = (OF >= 0 && gz) ? NC : 0;
+    const unsigned gb = (OF >= 0 && gz) ? NC_T : 0;
     if constexpr (LOCAL_SCHEDULE)
-      grid_bar_epoch(a.bar + 2, base + grp * 2 * NC + NC);
+      grid_bar_epoch(a.bar + 2, base + grp * 2 * NC_T + NC_T);
     else
-      grid_bar(a.bar, bb + gb + NC);
+      grid_bar(a.bar, bb + gb + NC_T);
     TS(4);
     // The split-K partials of this warp's first output do not depend on rrms:
     // load them now so the two L2 round trips (sq for rrms, dpart for the
     // reduction) overlap.
-    auto valid = [](int q, int n) { return n < 80 || (q == 3 && n < 84); };
-    const int oi0 = i + NC * warp;
+    auto valid = [](int q, int n) {
+      return n < LOCAL_LORA || (q == 3 && n < LOCAL_LORA + 4);
+    };
+    const int oi0 = i + NC_T * warp;
     const bool has0 = oi0 < M * 96 && valid(rk, oi0 % 96);
-    float4 pre[3];
+    float4 pre[J_CNT];
 #pragma unroll
-    for (int j = 0; j < 3; ++j)
-      pre[j] = has0 && lane + 32 * j < NC
+    for (int j = 0; j < J_CNT; ++j)
+      pre[j] = has0 && lane + 32 * j < NC_T
                    ? ldcg4(reinterpret_cast<const float4*>(dpart) +
                            ((lane + 32 * j) * 8 + oi0 / 96) * 96 + oi0 % 96)
                    : make_float4(0.f, 0.f, 0.f, 0.f);
     // ---- 4. rrms; xn for the up mix; split-K + stream reduction lora = sum_b
     // rrms_b * P_b
     if (act) {
-      float4 qs[3];
+      float4 qs[J_CNT];
 #pragma unroll
-      for (int j = 0; j < 3; ++j)
-        qs[j] = lane + 32 * j < NC
+      for (int j = 0; j < J_CNT; ++j)
+        qs[j] = lane + 32 * j < NC_T
                     ? __ldcg(reinterpret_cast<const float4*>(sq) +
                              (lane + 32 * j) * 8 + row)
                     : make_float4(0.f, 0.f, 0.f, 0.f);
-      float sums[4];
+      float sums[4] = {0.f, 0.f, 0.f, 0.f};
       if constexpr (LOCAL_SCHEDULE) {
-        sums[0] = (qs[0].x + qs[1].x) + qs[2].x;
-        sums[1] = (qs[0].y + qs[1].y) + qs[2].y;
-        sums[2] = (qs[0].z + qs[1].z) + qs[2].z;
-        sums[3] = (qs[0].w + qs[1].w) + qs[2].w;
+#pragma unroll
+        for (int j = 0; j < J_CNT; ++j) {
+          sums[0] += qs[j].x;
+          sums[1] += qs[j].y;
+          sums[2] += qs[j].z;
+          sums[3] += qs[j].w;
+        }
 #pragma unroll
         for (int s = 16; s > 0; s >>= 1) {
 #pragma unroll
@@ -552,28 +570,32 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
           auto comp = [&](const float4& f) {
             return b == 0 ? f.x : b == 1 ? f.y : b == 2 ? f.z : f.w;
           };
-          q = (comp(qs[0]) + comp(qs[1])) + comp(qs[2]);
+          q = 0.f;
+#pragma unroll
+          for (int j = 0; j < J_CNT; ++j) q += comp(qs[j]);
 #pragma unroll
           for (int s = 16; s > 0; s >>= 1)
             q += __shfl_xor_sync(0xffffffff, q, s);
         }
-        const float rrms = rsqrtf(q / HD + a.eps);
+        const float rrms = rsqrtf(q / HD_T + a.eps);
         if (lane == 0) rr[row][b] = rrms;
         float y = o[b] * rrms;
         y += y * __half2float(nwv[b]);
-        xn[row * KD + b * HD + col] = __float2half_rn(y);
+        xn[row * KD_T + b * HD_T + col] = __float2half_rn(y);
       }
     }
     __syncthreads();
     TS(9);
-    auto gcol = [](int q, int n) { return n < 80 ? q * 80 + n : 320 + n - 80; };
-    for (int oi = i + NC * warp; oi < M * 96; oi += NC * 8) {
+    auto gcol = [](int q, int n) {
+      return n < LOCAL_LORA ? q * LOCAL_LORA + n : LORA_T + n - LOCAL_LORA;
+    };
+    for (int oi = i + NC_T * warp; oi < M * 96; oi += NC_T * 8) {
       const int rw = oi / 96, n = oi % 96;
       if (!valid(rk, n)) continue;
       float pb[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int j = 0; j < 3; ++j)
-        if (lane + 32 * j < NC) {
+      for (int j = 0; j < J_CNT; ++j)
+        if (lane + 32 * j < NC_T) {
           const float4 pv =
               oi == oi0 ? pre[j]
                         : __ldcg(reinterpret_cast<const float4*>(dpart) +
@@ -592,14 +614,14 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
 #pragma unroll
       for (int b = 0; b < 4; ++b) q = fmaf(rr[rw][b], pb[b], q);
       half hv;
-      if (n < 80) {
+      if (n < LOCAL_LORA) {
         const float xx = q * 0.25f;
         hv = __float2half_rn(xx * sigm(xx));
       } else {
         hv = __float2half_rn(q);
       }
       if (oi == oi0) TS(10);
-      const int pos = rw * LW + gcol(rk, n);
+      const int pos = rw * LW_T + gcol(rk, n);
       const unsigned w = __half_as_ushort(hv);
       if (lane == 0) st2(lora[rk] + pos, w, tag);
       if (lane == 1) st2(lora[p1] + pos, w, tag);
@@ -607,44 +629,46 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
       if (FULL && lane == 3) st2(lora[p3] + pos, w, tag);
     }
     TS(5);
-    if (grp == 0 && warp >= 3) {
+    if (grp == 0 && warp >= UP_W0) {
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
-        const uint4* p = a.wu + ((i * 5 + warp - 3) * 4 + s) * 64;
+        const uint4* p = a.wu + ((i * UP_WARPS + warp - UP_W0) * 4 + s) * 64;
         ulo[s] = ldgv(p + lane);
         uhi[s] = ldgv(p + 32 + lane);
       }
     }
     // ---- 5. HC up: collect the full lora, then gate-mix the rank's hidden
-    // slice Each CTA polls a 1/80 share of the lora + injection words, then one
-    // intra-GPU barrier, then every CTA bulk-reads the (now complete) buffer.
-    // Avoids 80 CTAs spinning on the same lines. The poll pass also forwards
-    // r^1's columns to r^2 (r^2's diagonal).
-    for (int idx = i * 256 + t; idx < M * 324; idx += NC * 256) {
-      const int pos = (idx / 324) * LW + idx % 324, c = idx % 324;
+    // slice Each CTA polls a 1/NC_T share of the lora + injection words, then
+    // one intra-GPU barrier, then every CTA bulk-reads the (now complete)
+    // buffer. Avoids NC_T CTAs spinning on the same lines. The poll pass also
+    // forwards r^1's columns to r^2 (r^2's diagonal).
+    for (int idx = i * 256 + t; idx < M * LORA_INJ; idx += NC_T * 256) {
+      const int pos = (idx / LORA_INJ) * LW_T + idx % LORA_INJ,
+                c = idx % LORA_INJ;
       const unsigned w = poll2(lora[rk] + pos, tag);
       if (!FULL &&
-          ((c >= 80 * p1 && c < 80 * p1 + 80) || (p1 == 3 && c >= 320)))
+          ((c >= LOCAL_LORA * p1 && c < LOCAL_LORA * p1 + LOCAL_LORA) ||
+           (p1 == 3 && c >= LORA_T)))
         st2(lora[p2] + pos, w, tag);
     }
     if constexpr (LOCAL_SCHEDULE)
-      grid_bar_epoch(a.bar + 2, base + grp * 2 * NC + 2 * NC);
+      grid_bar_epoch(a.bar + 2, base + grp * 2 * NC_T + 2 * NC_T);
     else
-      grid_bar(a.bar, bb + gb + 2 * NC);
-    for (int idx = t; idx < M * 320; idx += 256) {
-      const int rw = idx / 320, c = idx % 320;
+      grid_bar(a.bar, bb + gb + 2 * NC_T);
+    for (int idx = t; idx < M * LORA_T; idx += 256) {
+      const int rw = idx / LORA_T, c = idx % LORA_T;
       ls[rw][c] = __ushort_as_half(
-          static_cast<unsigned short>(__ldcg(lora[rk] + rw * LW + c).x));
+          static_cast<unsigned short>(__ldcg(lora[rk] + rw * LW_T + c).x));
     }
-    for (int idx = t; idx < (8 - M) * 320; idx += 256)
-      ls[M + idx / 320][idx % 320] = __float2half_rn(0.f);
+    for (int idx = t; idx < (8 - M) * LORA_T; idx += 256)
+      ls[M + idx / LORA_T][idx % LORA_T] = __float2half_rn(0.f);
     if (i == 0 && t < M * 4)
       inj_out[t] = __ushort_as_half(static_cast<unsigned short>(
-          __ldcg(lora[rk] + (t >> 2) * LW + 320 + (t & 3)).x));
+          __ldcg(lora[rk] + (t >> 2) * LW_T + LORA_T + (t & 3)).x));
     __syncthreads();
     TS(6);
-    if (warp >= 3) {
-      const int uw = warp - 3;
+    if (warp >= UP_W0) {
+      const int uw = warp - UP_W0;
       float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
@@ -671,16 +695,17 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
     __syncthreads();
     if constexpr (LOCAL_SCHEDULE) {
       // One warp owns a row, including all four streams for each hidden column.
-      // It retains the five-part sum and four-stream FMA order, then sends the
-      // packed output directly without another shared-memory rendezvous.
+      // It retains the UP_WARPS-part sum and four-stream FMA order, then sends
+      // the packed output directly without another shared-memory rendezvous.
       if (warp < M) {
         const int hh = lane & 7, stream = lane >> 3;
         float acc = red[0][warp][lane];
 #pragma unroll
-        for (int q = 1; q < 5; ++q) acc += red[q][warp][lane];
-        const int h = 640 * rk + 8 * i + hh;
+        for (int q = 1; q < UP_WARPS; ++q) acc += red[q][warp][lane];
+        const int h = SLICE_W * rk + 8 * i + hh;
         const float sg = sigm(__half2float(__float2half_rn(acc)));
-        const float xv = __half2float(__ldcg(xn + warp * KD + stream * HD + h));
+        const float xv =
+            __half2float(__ldcg(xn + warp * KD_T + stream * HD_T + h));
         float mixed = 0.f;
 #pragma unroll
         for (int b = 0; b < 4; ++b)
@@ -692,10 +717,10 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
             bits | (__shfl_down_sync(0xffffffff, bits, 1) << 16);
         const unsigned upper = __shfl_down_sync(0xffffffff, packed, 2);
         if (lane < 8 && !(lane & 3)) {
-          st4(hb[p1] + (warp * HD + h) / 2, packed, upper, tag);
-          st4(hb[p2] + (warp * HD + h) / 2, packed, upper, tag);
-          st4(hb[p3] + (warp * HD + h) / 2, packed, upper, tag);
-          *reinterpret_cast<uint2*>(blk_out + warp * HD + h) =
+          st4(hb[p1] + (warp * HD_T + h) / 2, packed, upper, tag);
+          st4(hb[p2] + (warp * HD_T + h) / 2, packed, upper, tag);
+          st4(hb[p3] + (warp * HD_T + h) / 2, packed, upper, tag);
+          *reinterpret_cast<uint2*>(blk_out + warp * HD_T + h) =
               make_uint2(packed, upper);
         }
       }
@@ -706,13 +731,14 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
         for (int e = 0; e < 8; ++e) {
           float acc = red[0][e][lane];
 #pragma unroll
-          for (int q = 1; q < 5; ++q) acc += red[q][e][lane];
+          for (int q = 1; q < UP_WARPS; ++q) acc += red[q][e][lane];
           const int rw = (e & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
           const int hh = (e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2);
-          const int h = 640 * rk + 8 * i + hh;
+          const int h = SLICE_W * rk + 8 * i + hh;
           const float sg = sigm(__half2float(__float2half_rn(acc)));
           const float xv =
-              rw < M ? __half2float(__ldcg(xn + rw * KD + quad * HD + h)) : 0.f;
+              rw < M ? __half2float(__ldcg(xn + rw * KD_T + quad * HD_T + h))
+                     : 0.f;
           float mixed = 0.f;
 #pragma unroll
           for (int b = 0; b < 4; ++b) {
@@ -728,12 +754,12 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
       // push own 8 hidden columns (two 8-byte LL words per 4 halves) to r^1,
       // r^2 and the local output
       if (t < 2 * M) {
-        const int rw = t >> 1, h4 = (t & 1) * 4, h = 640 * rk + 8 * i + h4;
+        const int rw = t >> 1, h4 = (t & 1) * 4, h = SLICE_W * rk + 8 * i + h4;
         const uint2 d = *reinterpret_cast<const uint2*>(&tout[rw][h4]);
-        st4(hb[p1] + (rw * HD + h) / 2, d.x, d.y, tag);
-        st4(hb[p2] + (rw * HD + h) / 2, d.x, d.y, tag);
-        if (FULL) st4(hb[p3] + (rw * HD + h) / 2, d.x, d.y, tag);
-        *reinterpret_cast<uint2*>(blk_out + rw * HD + h) = d;
+        st4(hb[p1] + (rw * HD_T + h) / 2, d.x, d.y, tag);
+        st4(hb[p2] + (rw * HD_T + h) / 2, d.x, d.y, tag);
+        if (FULL) st4(hb[p3] + (rw * HD_T + h) / 2, d.x, d.y, tag);
+        *reinterpret_cast<uint2*>(blk_out + rw * HD_T + h) = d;
       }
     }
     if (FULL) {
@@ -743,22 +769,23 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
                         : k == 1 ? p2
                                  : p3,
                   rw = (u / 3) >> 1;
-        const int h = 640 * src + 8 * i + ((u / 3) & 1) * 4;
-        const uint2 d = poll4(hb[rk] + (rw * HD + h) / 2, tag);
-        *reinterpret_cast<uint2*>(blk_out + rw * HD + h) = d;
+        const int h = SLICE_W * src + 8 * i + ((u / 3) & 1) * 4;
+        const uint2 d = poll4(hb[rk] + (rw * HD_T + h) / 2, tag);
+        *reinterpret_cast<uint2*>(blk_out + rw * HD_T + h) = d;
       }
     } else {
       if (t >= 32 && t < 32 + 2 * M) {  // forward r^1's slice to r^2
-        const int u = t - 32, rw = u >> 1, h = 640 * p1 + 8 * i + (u & 1) * 4;
-        const uint2 d = poll4(hb[rk] + (rw * HD + h) / 2, tag);
-        st4(hb[p2] + (rw * HD + h) / 2, d.x, d.y, tag);
-        *reinterpret_cast<uint2*>(blk_out + rw * HD + h) = d;
+        const int u = t - 32, rw = u >> 1,
+                  h = SLICE_W * p1 + 8 * i + (u & 1) * 4;
+        const uint2 d = poll4(hb[rk] + (rw * HD_T + h) / 2, tag);
+        st4(hb[p2] + (rw * HD_T + h) / 2, d.x, d.y, tag);
+        *reinterpret_cast<uint2*>(blk_out + rw * HD_T + h) = d;
       }
       if (t >= 64 && t < 64 + 4 * M) {  // collect r^2 and r^3 slices
         const int u = t - 64, src = (u & 2) ? p3 : p2, rw = u >> 2,
-                  h = 640 * src + 8 * i + (u & 1) * 4;
-        const uint2 d = poll4(hb[rk] + (rw * HD + h) / 2, tag);
-        *reinterpret_cast<uint2*>(blk_out + rw * HD + h) = d;
+                  h = SLICE_W * src + 8 * i + (u & 1) * 4;
+        const uint2 d = poll4(hb[rk] + (rw * HD_T + h) / 2, tag);
+        *reinterpret_cast<uint2*>(blk_out + rw * HD_T + h) = d;
       }
     }
     // Shared staging is reused by the next group.
@@ -771,12 +798,12 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
     // publish the next epoch without an arrival counter or final CTA join.
     // Separate counter words keep interleaved legacy/local calls valid.
     if (i == 0 && t == 0) {
-      a.bar[3] = base + 2 * NC * groups;
+      a.bar[3] = base + 2 * NC_T * groups;
       a.seq[0] = tag;
     }
   } else if (t == 0) {
     __threadfence();
-    if (atomicAdd(a.bar + 1, 1u) == NC - 1) {
+    if (atomicAdd(a.bar + 1, 1u) == NC_T - 1) {
       a.bar[0] = 0;
       a.bar[1] = 0;
       __threadfence();
@@ -807,7 +834,10 @@ void sm70_hcx_out(
   a.res = reinterpret_cast<const half*>(res.data_ptr());
   a.inj = reinterpret_cast<const half*>(inj.data_ptr());
   a.nw = reinterpret_cast<const half*>(nw.data_ptr());
-  a.nw_full = nw.numel() == hcx::KD;
+  const int hd = static_cast<int>(p0.size(1));
+  TORCH_CHECK(hd == 2560 || hd == 2048,
+              "HCX: hidden_size must be 2560 or 2048");
+  a.nw_full = nw.numel() == 4 * hd;
   a.eps = static_cast<float>(eps);
   a.wd = reinterpret_cast<const uint4*>(wd.data_ptr());
   a.wu = reinterpret_cast<const uint4*>(wu.data_ptr());
@@ -890,6 +920,21 @@ void sm70_hcx_out(
     HCXO_GO(true, O); \
   else                \
     HCXO_GO(false, O);
+  if (hd == 2048) {
+    TORCH_CHECK(!ox && a.M >= 1 && a.M <= 8,
+                "HCX H=2048: requires M 1..8 and no fused producer");
+    if (full && local_schedule) {
+      TORCH_CHECK(bar.numel() >= 4,
+                  "HCX local schedule needs four counter words");
+      hcx::hcx_kernel<true, -1, true, 2048><<<64, 256, 0, st>>>(a);
+    } else if (full) {
+      hcx::hcx_kernel<true, -1, false, 2048><<<64, 256, 0, st>>>(a);
+    } else {
+      hcx::hcx_kernel<false, -1, false, 2048><<<64, 256, 0, st>>>(a);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   if (!ox) {
     if (full && local_schedule) {
       TORCH_CHECK(bar.numel() >= 4,

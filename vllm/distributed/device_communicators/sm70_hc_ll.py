@@ -196,9 +196,13 @@ class Sm70HcLLCommunicator:
         if not self.status["enabled"] or not 1 <= x.shape[0] <= 64:
             return None
         m = x.shape[0]
-        output = x.new_empty((m, 2560))
+        kd = x.shape[1]
+        if kd not in (8192, 10240):
+            return None
+        hd = kd // 4
+        output = x.new_empty((m, hd))
         injection = x.new_empty((m, 4))
-        if self.optimized_loads and hasattr(
+        if (self.optimized_loads or kd == 8192) and hasattr(
             torch.ops._C, "sm70_hc_ll_fused_down_up_out"
         ):
             torch.ops._C.sm70_hc_ll_fused_down_up_out(
@@ -218,6 +222,8 @@ class Sm70HcLLCommunicator:
                 injection,
             )
             return output, injection
+        if kd != 10240:
+            return None
         torch.ops._C.sm70_hc_ll_down_out(
             x,
             down,
@@ -303,16 +309,18 @@ class Sm70HcLLCommunicator:
         self, el: torch.Tensor, hl: torch.Tensor
     ) -> torch.Tensor | None:
         m = el.shape[0]
+        sw = el.shape[1] if el.ndim == 2 else 0
         if (
             not self.can_add_all_gather_fc
             or not 1 <= m <= 64
+            or sw not in (512, 640)
             or not el.is_contiguous()
             or not hl.is_contiguous()
-            or el.shape != (m, 640)
-            or hl.shape != (m, 4, 640)
+            or el.shape != (m, sw)
+            or hl.shape != (m, 4, sw)
         ):
             return None
-        out = el.new_empty((m, 10240))
+        out = el.new_empty((m, 16 * sw))
         torch.ops._C.sm70_hc_ll_add_all_gather_fc_out(
             out,
             el,
@@ -344,11 +352,14 @@ class Sm70HcLLCommunicator:
         eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         m = p0.shape[0]
+        hd = p0.shape[1] if p0.ndim == 2 else 0
+        kd = 4 * hd
         if (
             not self.can_allreduce
             or not 1 <= m <= 64
-            or p0.shape != (m, 2560)
-            or res.shape != (m, 10240)
+            or hd not in (2048, 2560)
+            or p0.shape != (m, hd)
+            or res.shape != (m, kd)
             or inj.shape != (m, 4)
             or not p0.is_contiguous()
             or not res.is_contiguous()
@@ -358,15 +369,15 @@ class Sm70HcLLCommunicator:
             or (
                 p1 is not None
                 and (
-                    p1.shape != (m, 2560)
+                    p1.shape != (m, hd)
                     or not p1.is_contiguous()
                     or p1.data_ptr() % 16 != 0
                 )
             )
         ):
             return None
-        res_out = res.new_empty((m, 10240))
-        norm_out = res.new_empty((m, 10240))
+        res_out = res.new_empty((m, kd))
+        norm_out = res.new_empty((m, kd))
         torch.ops._C.sm70_hc_ll_allreduce_combine_norm_out(
             res_out,
             norm_out,
@@ -392,11 +403,14 @@ class Sm70HcLLCommunicator:
         inj: torch.Tensor,
     ) -> torch.Tensor | None:
         m = p0.shape[0]
+        hd = p0.shape[1] if p0.ndim == 2 else 0
+        kd = 4 * hd
         if (
             not self.can_allreduce
             or not 1 <= m <= 64
-            or p0.shape != (m, 2560)
-            or res.shape != (m, 10240)
+            or hd not in (2048, 2560)
+            or p0.shape != (m, hd)
+            or res.shape != (m, kd)
             or inj.shape != (m, 4)
             or not p0.is_contiguous()
             or not res.is_contiguous()
@@ -406,14 +420,14 @@ class Sm70HcLLCommunicator:
             or (
                 p1 is not None
                 and (
-                    p1.shape != (m, 2560)
+                    p1.shape != (m, hd)
                     or not p1.is_contiguous()
                     or p1.data_ptr() % 16 != 0
                 )
             )
         ):
             return None
-        res_out = res.new_empty((m, 10240))
+        res_out = res.new_empty((m, kd))
         torch.ops._C.sm70_hc_ll_allreduce_combine_norm_out(
             res_out,
             self._empty_lora,
