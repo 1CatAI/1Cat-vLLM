@@ -161,14 +161,23 @@ def _detach_model_runtime_state(model: nn.Module) -> None:
             module.cleanup()
 
 
-# VLLM_SM70_PACE_OUTPUT_COPY=0 lets the host run ahead of the device again.
-_PACE_OUTPUT_COPY = os.environ.get("VLLM_SM70_PACE_OUTPUT_COPY", "1") != "0"
+def _pace_output_copy(device: torch.device) -> bool:
+    """Whether speculative decode keeps the host one round behind the device.
+
+    VLLM_SM70_PACE_OUTPUT_COPY=1 forces it on, =0 off; unset means on SM70 only
+    (where it was measured, #1708).
+    """
+    value = os.environ.get("VLLM_SM70_PACE_OUTPUT_COPY")
+    if value is not None:
+        return value != "0"
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (7, 0)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     _prev_output_copy_event: torch.cuda.Event | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        self._pace_output_copy = _pace_output_copy(device)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
@@ -2198,7 +2207,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._step_profiler.finish_context(
                 mtp_profile_ctx, "draft_total", mtp_draft_start
             )
-            if _PACE_OUTPUT_COPY:
+            if self._pace_output_copy:
                 # Keep the host one round behind the device: wait for the copy
                 # of the round before this one, which is the last thing that
                 # round put on the device. Without it the host queues rounds
