@@ -3,13 +3,34 @@
 
 """Compile Volta device code with the CUDA runtime delivered by pip."""
 
+import atexit
 import functools
 import importlib.metadata
 import logging
+import os
 import shlex
+import shutil
+import tempfile
 
 _registered = False
 logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=1)
+def _nvrtc_pch_options():
+    """Return a writable per-PID --pch-dir for NVRTC >= 12.8 (#1098)."""
+    try:
+        from tilelang.contrib.nvrtc import get_nvrtc_version
+
+        version = get_nvrtc_version()
+    except Exception:
+        return ()
+    if version < (12, 8):
+        return ()
+    pch_dir = os.path.join(tempfile.gettempdir(), f"flash_qla_pch_{os.getpid()}")
+    os.makedirs(pch_dir, exist_ok=True)
+    atexit.register(shutil.rmtree, pch_dir, True)
+    return (f"--pch-dir={pch_dir}",)
 
 
 @functools.lru_cache(maxsize=1)
@@ -64,8 +85,14 @@ def register_sm70_runtime_compiler():
         usage = cfg.get(PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL)
         if usage is not None:
             options.append(f"--ptxas-options=--register-usage-level={int(usage)}")
+        if not any(opt.startswith("--pch-dir") for opt in options):
+            options.extend(_nvrtc_pch_options())
         return compile_nvrtc(
-            code, target_format="cubin", arch=int(arch), options=options
+            code,
+            target_format="cubin",
+            arch=int(arch),
+            options=options,
+            verbose=True,
         )
 
     _registered = True

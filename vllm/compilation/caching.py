@@ -330,6 +330,8 @@ class VllmSerializableFunction(SerializableCallable):  # type: ignore[misc]
                 return obj._torch_unpickler, (obj._torch_handler_name,)
             if isinstance(obj, FakeTensorMode):
                 return type(None), ()
+            if inspect.ismodule(obj):
+                return importlib.import_module, (obj.__name__,)
             return graph_reducer_override(self, obj)
 
         with (

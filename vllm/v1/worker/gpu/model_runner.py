@@ -1054,32 +1054,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for mm_hash in scheduler_output.free_encoder_mm_hashes:
                 self.encoder_cache.free_encoder_cache(mm_hash)
 
-    def update_pp_decode_requests(self) -> None:
+    def update_pp_decode_requests(
+        self, scheduler_output: SchedulerOutput | None = None
+    ) -> None:
         pp_handler = getattr(self, "pp_handler", None)
         if pp_handler is None:
             return
-        outputs = pp_handler.get_prev_sampled_outputs()
-        if outputs is None:
-            return
-        idx_mapping = outputs["idx_mapping"]
-        sampled_tokens = outputs["sampled_tokens"]
-        num_sampled = outputs["num_sampled"]
-        num_rejected = outputs["num_rejected"]
-        assert idx_mapping is not None
-        assert sampled_tokens is not None
-        assert num_sampled is not None
-        assert num_rejected is not None
-        self.postprocess_sampled(
-            idx_mapping,
-            sampled_tokens,
-            num_sampled,
-            num_rejected,
-        )
-        scatter_draft_tokens(
-            self.req_states.draft_tokens,
-            idx_mapping,
-            outputs["draft_tokens"],
-        )
+        scheduled_req_indices: set[int] | None = None
+        if scheduler_output is not None and scheduler_output.num_scheduled_tokens:
+            req_id_to_index = self.req_states.req_id_to_index
+            scheduled_req_indices = {
+                req_id_to_index[rid]
+                for rid in scheduler_output.num_scheduled_tokens
+                if rid in req_id_to_index
+            }
+        if hasattr(pp_handler, "drain_ready_sampled_outputs"):
+            outputs_list = pp_handler.drain_ready_sampled_outputs(scheduled_req_indices)
+        else:
+            single = pp_handler.get_prev_sampled_outputs()
+            outputs_list = [single] if single is not None else []
+        for outputs in outputs_list:
+            idx_mapping = outputs["idx_mapping"]
+            sampled_tokens = outputs["sampled_tokens"]
+            num_sampled = outputs["num_sampled"]
+            num_rejected = outputs["num_rejected"]
+            assert idx_mapping is not None
+            assert sampled_tokens is not None
+            assert num_sampled is not None
+            assert num_rejected is not None
+            self.postprocess_sampled(
+                idx_mapping,
+                sampled_tokens,
+                num_sampled,
+                num_rejected,
+            )
+            scatter_draft_tokens(
+                self.req_states.draft_tokens,
+                idx_mapping,
+                outputs["draft_tokens"],
+            )
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
@@ -1573,7 +1586,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.device.type == "cuda":
                 self.mixed_prefill_timer.begin(scheduler_output)
             # Update the request states.
-            self.update_pp_decode_requests()
+            self.update_pp_decode_requests(scheduler_output)
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)

@@ -114,7 +114,8 @@ class KVCacheCoordinator(ABC):
         sparse_mamba = bool(self.drop_eagle_group_ids) and any(
             isinstance(m.kv_cache_spec, MambaSpec)
             and m.kv_cache_spec.mamba_cache_mode == "align"
-            and m.block_size == alignment
+            and alignment > 0
+            and alignment % m.block_size == 0
             for m in mamba
         )
         for manager in self.single_type_managers:

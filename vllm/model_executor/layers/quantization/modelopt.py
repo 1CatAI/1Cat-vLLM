@@ -2611,14 +2611,27 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         proj_name = prefix.rsplit(".", 1)[-1]
         if self.packed_modules_mapping and proj_name in self.packed_modules_mapping:
             algos: set[str] = set()
+            matched_shards: set[str] = set()
+            expected_shards = list(self.packed_modules_mapping[proj_name])
             base = prefix.rsplit(".", 1)[0]
             for base_candidate in self._quantized_layer_prefix_candidates(base):
-                for shard_name in self.packed_modules_mapping[proj_name]:
+                for shard_name in expected_shards:
                     shard_prefix = f"{base_candidate}.{shard_name}"
                     if shard_prefix in self.quantized_layers:
+                        matched_shards.add(shard_name)
                         algos.add(
                             self.quantized_layers[shard_prefix]["quant_algo"].upper()
                         )
+            if algos and len(matched_shards) < len(expected_shards):
+                # Some shards of this fused layer are quantized while others
+                # are absent/unquantized (#649); fail loudly rather than
+                # silently applying a quantized scheme to unquantized shards.
+                missing = [s for s in expected_shards if s not in matched_shards]
+                raise ValueError(
+                    f"Mixed quantized/unquantized shards within fused layer "
+                    f"{prefix}: quantized={sorted(matched_shards)} ({algos}), "
+                    f"unquantized={missing}. All shards must share one scheme."
+                )
             if len(algos) == 1:
                 return algos.pop()
             if len(algos) > 1:

@@ -1804,19 +1804,14 @@ class EngineArgs:
             pt_load_map_location=self.pt_load_map_location,
         )
 
-    def create_speculative_config(
-        self,
-        target_model_config: ModelConfig,
-        target_parallel_config: ParallelConfig,
-    ) -> SpeculativeConfig | None:
-        """Initializes and returns a SpeculativeConfig object based on
-        `speculative_config`.
-        """
-        for flag, key, value in (
-            ("--spec-method", "method", self.spec_method),
-            ("--spec-model", "model", self.spec_model),
-            ("--spec-tokens", "num_speculative_tokens", self.spec_tokens),
+    def _merge_cli_spec_flags(self) -> None:
+        """Merge --spec-method/--spec-model/--spec-tokens into speculative_config."""
+        for flag, key, attr in (
+            ("--spec-method", "method", "spec_method"),
+            ("--spec-model", "model", "spec_model"),
+            ("--spec-tokens", "num_speculative_tokens", "spec_tokens"),
         ):
+            value = getattr(self, attr, None)
             if value is None:
                 continue
             if self.speculative_config is None:
@@ -1826,6 +1821,17 @@ class EngineArgs:
                     f"{flag} and --speculative-config['{key}'] are mutually exclusive"
                 )
             self.speculative_config[key] = value
+            setattr(self, attr, None)
+
+    def create_speculative_config(
+        self,
+        target_model_config: ModelConfig,
+        target_parallel_config: ParallelConfig,
+    ) -> SpeculativeConfig | None:
+        """Initializes and returns a SpeculativeConfig object based on
+        `speculative_config`.
+        """
+        self._merge_cli_spec_flags()
 
         if self.speculative_config is None:
             return None
@@ -2158,6 +2164,7 @@ class EngineArgs:
         self.model_weights = model_config.model_weights
         self.tokenizer = model_config.tokenizer
 
+        self._merge_cli_spec_flags()
         self._check_feature_supported()
         sm70_auto_report = resolve_sm70_auto_profile(
             self,

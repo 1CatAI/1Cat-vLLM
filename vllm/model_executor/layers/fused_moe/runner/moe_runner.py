@@ -625,60 +625,67 @@ class MoERunner(MoERunnerInterface):
         self._maybe_apply_shared_experts(
             shared_experts_input, SharedExpertsOrder.NO_OVERLAP
         )
-        if not torch.compiler.is_compiling():
-            prefill_ops.wait_peer_prefill_if_needed(hidden_states)
+        try:
+            if not torch.compiler.is_compiling():
+                prefill_ops.wait_peer_prefill_if_needed(hidden_states)
 
-        if self._quant_method.is_monolithic:
-            fused_out = self._quant_method.apply_monolithic(
-                layer=layer,
-                x=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
-            )
-        else:
-            if precomputed_topk is not None:
-                topk_weights, topk_ids = precomputed_topk
-            else:
-                topk_weights, topk_ids = self.router.select_experts(
-                    hidden_states=hidden_states,
+            if self._quant_method.is_monolithic:
+                fused_out = self._quant_method.apply_monolithic(
+                    layer=layer,
+                    x=hidden_states,
                     router_logits=router_logits,
                     input_ids=input_ids,
                 )
-            topk_weights = _sm70_dump_moe_runner_tensor(
-                topk_weights,
-                "moe_topk_weights",
+            else:
+                if precomputed_topk is not None:
+                    topk_weights, topk_ids = precomputed_topk
+                else:
+                    topk_weights, topk_ids = self.router.select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        input_ids=input_ids,
+                    )
+                topk_weights = _sm70_dump_moe_runner_tensor(
+                    topk_weights,
+                    "moe_topk_weights",
+                    self.layer_name,
+                )
+                topk_ids = _sm70_dump_moe_runner_tensor(
+                    topk_ids,
+                    "moe_topk_ids",
+                    self.layer_name,
+                )
+
+                # Passing shared_experts_input in case SharedExpertsOrder is
+                # MK_INTERNAL_OVERLAPPED.
+                fused_out = self._quant_method.apply(
+                    layer=layer,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
+
+            self._maybe_apply_shared_experts(
+                shared_experts_input,
+                SharedExpertsOrder.MULTI_STREAM_OVERLAPPED,
+            )
+
+            fused_out = _sm70_dump_moe_runner_tensor(
+                fused_out,
+                "moe_fused_raw",
                 self.layer_name,
             )
-            topk_ids = _sm70_dump_moe_runner_tensor(
-                topk_ids,
-                "moe_topk_ids",
-                self.layer_name,
+            shared_out = (
+                self._shared_experts.output
+                if self._shared_experts is not None
+                else None
             )
-
-            # Passing shared_experts_input in case SharedExpertsOrder is
-            # MK_INTERNAL_OVERLAPPED.
-            fused_out = self._quant_method.apply(
-                layer=layer,
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
-
-        self._maybe_apply_shared_experts(
-            shared_experts_input,
-            SharedExpertsOrder.MULTI_STREAM_OVERLAPPED,
-        )
-
-        fused_out = _sm70_dump_moe_runner_tensor(
-            fused_out,
-            "moe_fused_raw",
-            self.layer_name,
-        )
-        shared_out = (
-            self._shared_experts.output if self._shared_experts is not None else None
-        )
+        except BaseException:
+            if self._shared_experts is not None:
+                self._shared_experts.clear_output()
+            raise
         if shared_out is not None:
             shared_out = _sm70_dump_moe_runner_tensor(
                 shared_out,

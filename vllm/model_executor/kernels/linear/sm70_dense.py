@@ -32,7 +32,7 @@ class DenseLinearState(torch.nn.Module):
         self.prefix = prefix
         self.policy = policy
         self.trace = trace
-        self.native_ops = sm70_ops
+        self.native_ops: NativeBindings | None = None
         self._sm70_f16_forbidden = forbidden
         self._sm70_f16_max_m = max_m
         self._sm70_glm53_tp8_cublaslt = glm_cublaslt
@@ -76,7 +76,8 @@ def _maybe_sm70_glm53_tp8_cublaslt(
             "op. Rebuild vLLM from source with CUDA 12.8 and arch 7.0."
         )
     out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
-    state.native_ops.sm70_glm53_tp8_cublaslt_out(out, x_2d, weight)
+    native_ops = state.native_ops if state.native_ops is not None else sm70_ops
+    native_ops.sm70_glm53_tp8_cublaslt_out(out, x_2d, weight)
     logger.info_once("SM70 GLM-5.3 TP8 cuBLASLt M8 projection path enabled.")
     return restore_linear_output(out, x)
 
@@ -115,15 +116,16 @@ def _maybe_sm70_dense_forward(
 
     tm_weight = getattr(state, "_sm70_f16_tm_weight", None)
     k_ld = getattr(state, "_sm70_f16_k_ld", None)
+    native_ops = state.native_ops if state.native_ops is not None else sm70_ops
     if not torch.compiler.is_compiling() and tm_weight is not None and k_ld is not None:
         out = torch.empty(
             (x_2d.size(0), tm_weight.shape[0]),
             dtype=x_2d.dtype,
             device=x_2d.device,
         )
-        state.native_ops.sm70_f16_gemm_out(out, x_2d, tm_weight, k_ld, False)
+        native_ops.sm70_f16_gemm_out(out, x_2d, tm_weight, k_ld, False)
     else:
-        out = state.native_ops.sm70_f16_gemm(x_2d, state.weight)
+        out = native_ops.sm70_f16_gemm(x_2d, state.weight)
 
     if bias is not None:
         out = out + bias

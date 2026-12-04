@@ -7,6 +7,7 @@ pre-mix are not compatible. The initial implementation deliberately admits
 one request and at most 16K total tokens, with prefix caching disabled.
 """
 
+import os
 from collections.abc import Callable, Iterable
 from copy import copy
 from typing import Any
@@ -408,7 +409,24 @@ class V41Engram(nn.Module):
 
     def forward(self, x, io, valid_tokens):
         embedding = io.runtime.lookup(self.channel, x.shape[0])
-        projected = tensor_model_parallel_all_gather(self.wkv(embedding), dim=-1)
+        local = self.wkv(embedding)
+        # Chunk large prefills to keep transient all-gather VRAM bounded (#1342).
+        if x.shape[0] > 1024 and not torch.cuda.is_current_stream_capturing():
+            for start in range(0, x.shape[0], 1024):
+                end = min(start + 1024, x.shape[0])
+                projected = tensor_model_parallel_all_gather(
+                    local[start:end].contiguous(), dim=-1
+                )
+                apply_engram_gate(
+                    x[start:end],
+                    projected,
+                    self.q_weight,
+                    self.k_weight,
+                    valid_tokens[start:end] if valid_tokens is not None else None,
+                    inplace=True,
+                )
+            return x
+        projected = tensor_model_parallel_all_gather(local, dim=-1)
         return apply_engram_gate(
             x, projected, self.q_weight, self.k_weight, valid_tokens, inplace=True
         )
@@ -777,9 +795,28 @@ def _treport(tokens):
     print(f"[attn timing] tokens {tokens} ms: {text}", flush=True)
 
 
+def _resolve_empty_cache_tokens() -> int:
+    """Resolve the prefill empty_cache threshold.
+
+    When the user has not explicitly configured VLLM_V41_EMPTY_CACHE_TOKENS and
+    PyTorch's expandable_segments allocator is active, skip the per-chunk
+    empty_cache() stall (#1577) because expandable segments already prevents
+    cross-pass fragmentation without forcing cudaMalloc/cudaFree round-trips.
+    """
+    if "VLLM_V41_EMPTY_CACHE_TOKENS" in os.environ:
+        return int(envs.VLLM_V41_EMPTY_CACHE_TOKENS)
+    alloc_conf = (
+        f"{os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')},"
+        f"{os.environ.get('PYTORCH_ALLOC_CONF', '')}"
+    ).lower()
+    if "expandable_segments:true" in alloc_conf.replace(" ", ""):
+        return 0
+    return int(envs.VLLM_V41_EMPTY_CACHE_TOKENS)
+
+
 # G4b: packed FP4 KV (host compressed latents + GPU hot ring, GPU index keys).
 _PACKED_KV = (envs.VLLM_V41_PACKED_KV or "0") == "1"
-_EMPTY_CACHE_TOKENS = int(envs.VLLM_V41_EMPTY_CACHE_TOKENS)
+_EMPTY_CACHE_TOKENS = _resolve_empty_cache_tokens()
 _WINDOW_RINGS = envs.VLLM_V41_WINDOW_RING == "1"
 # Reference for the PP2 bit-identity check (M1): one stage takes the pipeline
 # boundary branch before this target layer. 0: off.
@@ -2210,12 +2247,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if self.stage_commit is None:
             return
         if _BATCH:
+            from collections import deque
+
             reqs = len(req_ids)
             if reqs == 0:
                 return
-            if getattr(self, "_armed_rows", None) is not None:
+            armed_queue = getattr(self, "_armed_rows_queue", None)
+            if armed_queue is None:
+                armed_queue = deque()
+                self._armed_rows_queue = armed_queue
+            if len(armed_queue) >= len(self._snapshots):
                 raise RuntimeError(
-                    "V4.1 PP batch: the previous decode forward was never committed"
+                    "V4.1 PP batch: pending decode microbatches exceeded snapshot ring"
                 )
             prefill = self.batch_prefill[:reqs]
             self._commit_batch(
@@ -2238,7 +2281,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     ),
                 ):
                     target[:reqs].copy_(source[:reqs])
-                self._armed_rows = (list(req_ids), list(num_computed), turn)
+                armed_queue.append((list(req_ids), list(num_computed), turn))
             return
         if self.stage_commit.after_forward(req_ids, num_computed, num_prompt):
             self._commit(self.pending_length)
@@ -2248,23 +2291,31 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if self.stage_commit is None:
             return
         if _BATCH:
-            armed = getattr(self, "_armed_rows", None)
-            if armed is None:
+            armed_queue = getattr(self, "_armed_rows_queue", None)
+            if not armed_queue:
                 return
-            self._armed_rows = None
             now = dict(zip(req_ids, num_computed))
-            counts = [
-                now[r] - before if r in now else -1
-                for r, before in zip(armed[0], armed[1])
-            ]
-            reqs = len(counts)
-            snap_slots, snap_prefill, _, _ = self._snapshots[armed[2]]
-            selector = torch.tensor(counts, dtype=torch.int64).to(
-                self.batch_prefill.device, non_blocking=True
-            )
-            self._commit_batch(
-                torch.where(snap_prefill[:reqs], -1, selector), reqs, snap_slots
-            )
+            # Drain in FIFO microbatch order while requests have advanced (#1572).
+            while armed_queue:
+                head_reqs, head_before, head_turn = armed_queue[0]
+                if len(armed_queue) > 1 and not any(
+                    r in now and now[r] > before
+                    for r, before in zip(head_reqs, head_before)
+                ):
+                    break
+                armed_queue.popleft()
+                counts = [
+                    now[r] - before if r in now else -1
+                    for r, before in zip(head_reqs, head_before)
+                ]
+                reqs = len(counts)
+                snap_slots, snap_prefill, _, _ = self._snapshots[head_turn]
+                selector = torch.tensor(counts, dtype=torch.int64).to(
+                    self.batch_prefill.device, non_blocking=True
+                )
+                self._commit_batch(
+                    torch.where(snap_prefill[:reqs], -1, selector), reqs, snap_slots
+                )
             return
         count = self.stage_commit.before_forward(req_ids, num_computed)
         if count is not None:
@@ -2386,7 +2437,7 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP, SupportsMult
             or (s.async_scheduling and envs.VLLM_V41_ASYNC != "1")
             or s.max_num_batched_tokens > 16384
             or vllm_config.model_config.max_model_len
-            > (524288 if _PACKED_KV else 1048576 if _NATIVE and _BATCH else 16384)
+            > (1048576 if (_PACKED_KV or (_NATIVE and _BATCH)) else 16384)
             or (
                 vllm_config.cache_config.enable_prefix_caching
                 and envs.VLLM_V41_SESSION_PREFIX != "1"
@@ -2395,7 +2446,7 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP, SupportsMult
             raise ValueError(
                 "V4.1 requires SM70 FP16 TP4 (PP 1 or 2; native weights also "
                 "PP4), one request unless VLLM_V41_BATCH, <=16K (native batch "
-                "<=1M, packed KV <=512K), chunks <=16384, synchronous "
+                "or packed KV <=1M), chunks <=16384, synchronous "
                 "scheduling, no prefix caching"
             )
         if (

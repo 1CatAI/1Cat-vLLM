@@ -1276,6 +1276,9 @@ class EngineCoreProc(EngineCore):
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
             self.publish_dp_lb_stats = internal_dp_balancing
+            self.step_counter = 0
+            self.current_wave = 0
+            self.last_counts = (0, 0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1580,6 +1583,19 @@ class EngineCoreProc(EngineCore):
         """Returns true if shutdown has not been requested."""
         return self.shutdown_state == EngineShutdownState.RUNNING
 
+    def _maybe_publish_request_counts(self):
+        if not self.publish_dp_lb_stats:
+            return
+
+        # Publish our request counts (if they've changed).
+        counts = self.scheduler.get_request_counts()
+        if counts != self.last_counts:
+            self.last_counts = counts
+            stats = SchedulerStats(
+                *counts, step_counter=self.step_counter, current_wave=self.current_wave
+            )
+            self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+
     def run_busy_loop(self):
         """Core busy loop of the EngineCore."""
         pin = envs.VLLM_V41_PIN_ENGINE
@@ -1590,8 +1606,13 @@ class EngineCoreProc(EngineCore):
         while self._handle_shutdown():
             # 1) Poll the input queue until there is work to do.
             self._process_input_queue()
+            # Publish request counts for non-MoE DP load balancing (#1405).
+            self._maybe_publish_request_counts()
             # 2) Step the engine core and return the outputs.
-            self._process_engine_step()
+            executed = self._process_engine_step()
+            if executed:
+                self.step_counter += 1
+            self._maybe_publish_request_counts()
 
         raise SystemExit
 

@@ -177,6 +177,9 @@ class SharedExperts:
         self._output[self._output_idx] = None
         return output
 
+    def clear_output(self) -> None:
+        self._output[self._output_idx] = None
+
     def apply(
         self,
         shared_experts_input: torch.Tensor,

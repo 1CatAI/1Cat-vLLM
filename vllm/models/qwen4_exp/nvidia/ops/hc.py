@@ -463,9 +463,10 @@ def _hc_combine_kernel(
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
 
     # Keeping HC as a broadcast dimension is faster here than four separate
-    # residual load/store sequences.
+    # residual load/store sequences. Clamp to finite FP16 range (#643).
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
     out = res.to(tl.float32) + block.to(tl.float32)[None, :] * inj[:, None]
+    out = tl.clamp(out, -65504.0, 65504.0)
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()

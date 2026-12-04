@@ -1633,7 +1633,7 @@ void sm70_local_gemma_fused_add_rms_norm_out(torch::Tensor normalized_out,
               "sm70_local_gemma_fused_add_rms_norm_out requires non-aliasing "
               "output buffers");
   const int num_tokens = static_cast<int>(input.size(0));
-  TORCH_CHECK(num_tokens > 0 && num_tokens <= 64);
+  TORCH_CHECK(num_tokens > 0 && num_tokens < 256);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 

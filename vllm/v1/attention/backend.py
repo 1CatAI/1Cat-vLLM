@@ -513,9 +513,30 @@ class CommonAttentionMetadata:
         )
         num_mapped_tokens = token_to_req_indices.shape[0]
         assert buffer.shape[0] >= max(num_mapped_tokens, num_tokens)
-        buffer[:num_mapped_tokens].copy_(
-            np_to_pinned_tensor(token_to_req_indices), non_blocking=True
-        )
+        if num_mapped_tokens > 0:
+            if buffer.is_cuda and np.array_equal(
+                token_to_req_indices, np.arange(num_mapped_tokens, dtype=np.int32)
+            ):
+                torch.arange(
+                    num_mapped_tokens,
+                    dtype=torch.int32,
+                    device=buffer.device,
+                    out=buffer[:num_mapped_tokens],
+                )
+            elif buffer.is_cuda and torch.cuda.is_current_stream_capturing():
+                token_ids = torch.arange(
+                    num_mapped_tokens, dtype=torch.int32, device=buffer.device
+                )
+                torch.searchsorted(
+                    self.query_start_loc[1:],
+                    token_ids,
+                    right=True,
+                    out=buffer[:num_mapped_tokens],
+                )
+            else:
+                buffer[:num_mapped_tokens].copy_(
+                    np_to_pinned_tensor(token_to_req_indices), non_blocking=True
+                )
         if num_mapped_tokens < num_tokens:
             buffer[num_mapped_tokens:num_tokens].zero_()
         self._token_to_req_indices_cache = buffer[: max(num_mapped_tokens, num_tokens)]

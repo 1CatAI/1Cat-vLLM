@@ -32,6 +32,8 @@ class TopKTopPSampler(nn.Module):
         super().__init__()
         self.logprobs_mode = logprobs_mode
         self.runtime = bind_topk_topp_runtime()
+        if current_platform.is_cuda():
+            self.runtime.no_host_sync = True
         # flashinfer optimization does not apply if intermediate
         # logprobs/logits after top_k/top_p need to be returned
         if (

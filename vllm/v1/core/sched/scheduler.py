@@ -391,9 +391,16 @@ class Scheduler(SchedulerInterface):
         self.mamba_state_retention_interval = (
             self.cache_config.prefix_cache_retention_interval
             if self.need_mamba_block_aligned_split
+            and self.mamba_state_block_size is not None
             and all(spec.mamba_cache_mode == "align" for spec in mamba_specs)
-            and getattr(coordinator, "lcm_block_size", self.mamba_state_block_size)
-            == self.mamba_state_block_size
+            and (
+                (
+                    getattr(coordinator, "lcm_block_size", self.mamba_state_block_size)
+                    or self.mamba_state_block_size
+                )
+                % self.mamba_state_block_size
+                == 0
+            )
             else None
         )
         # Full-chunk recurrent states need dense boundaries under contention
@@ -1864,6 +1871,40 @@ class Scheduler(SchedulerInterface):
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
                 self.skipped_waiting.prepend_requests(step_skipped_waiting)
+
+        # Deadlock-breaker (#1285): when nothing is running and nothing could
+        # be scheduled this step, deferred/waiting requests holding pre-allocated
+        # GPU KV blocks (not actively in WAITING_FOR_REMOTE_KVS) can starve the
+        # head waiting request indefinitely. Evict the lowest-priority
+        # block-holding waiting request so forward progress is guaranteed.
+        if (
+            not self.running
+            and not num_scheduled_tokens
+            and not preempted_reqs
+            and (self.waiting or self.skipped_waiting)
+        ):
+            victim: Request | None = None
+            for queue in (self.skipped_waiting, self.waiting):
+                for req in reversed(list(queue)):
+                    if req.status != RequestStatus.WAITING_FOR_REMOTE_KVS and any(
+                        bid != 0
+                        for grp in self.kv_cache_manager.get_block_ids(req.request_id)
+                        for bid in grp
+                    ):
+                        victim = req
+                        break
+                if victim is not None:
+                    break
+            if victim is not None:
+                logger.warning_once(
+                    "Breaking waiting-queue KV deadlock (#1285): releasing "
+                    "pre-allocated blocks from deferred request %s so waiting "
+                    "requests can make progress.",
+                    victim.request_id,
+                )
+                self.kv_cache_manager.free(victim)
+                victim.num_computed_tokens = 0
+                victim.status = RequestStatus.WAITING
 
         if (
             self.v41_decode_protect
@@ -3664,20 +3705,30 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.update_connector_output(kv_connector_output)
 
-        # KV Connector:: update recv and send status from last step.
+        # KV Connector:: update recv and send status from last step (#1238).
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            req = self.requests[req_id]
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.debug(
+                    "Ignoring late finished_recving for unknown/completed request %s",
+                    req_id,
+                )
+                continue
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
-            else:
-                assert RequestStatus.is_finished(req.status)
-                self._free_blocks(self.requests[req_id])
+            elif RequestStatus.is_finished(req.status):
+                self._free_blocks(req)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.debug(
+                    "Ignoring late finished_sending for unknown/completed request %s",
+                    req_id,
+                )
+                continue
+            self._free_blocks(req)
 
     def _update_requests_with_invalid_blocks(
         self,
@@ -3721,8 +3772,28 @@ class Scheduler(SchedulerInterface):
             is_affected = False
             marked_invalid_block = False
             req_id = request.request_id
-            # TODO (davidb): add support for hybrid memory allocator
-            (req_block_ids,) = self.kv_cache_manager.get_block_ids(req_id)
+            block_id_groups = self.kv_cache_manager.get_block_ids(req_id)
+            if len(block_id_groups) != 1:
+                # Hybrid / multi-KV-group models (#1238): if any group contains
+                # an invalid block, reset computed tokens and evict non-null
+                # blocks across all groups rather than crashing on tuple unpack.
+                if any(
+                    bid in invalid_block_ids
+                    for group_ids in block_id_groups
+                    for bid in group_ids
+                ):
+                    req_num_computed_tokens = (
+                        request.num_computed_tokens
+                        - num_scheduled_tokens.get(req_id, 0)
+                    )
+                    total_affected_tokens += max(req_num_computed_tokens, 0)
+                    request.num_computed_tokens = 0
+                    if evict_blocks:
+                        for group_ids in block_id_groups:
+                            blocks_to_evict.update(bid for bid in group_ids if bid != 0)
+                    affected_req_ids.add(req_id)
+                continue
+            (req_block_ids,) = block_id_groups
             # We iterate only over blocks that may contain externally computed
             # tokens
             req_num_computed_tokens = (

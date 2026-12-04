@@ -481,6 +481,108 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
                     )
                 )
             return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+        # Rank-local ExpertCache can also serve non-dp4a shapes (e.g. Flash-Next
+        # GGUF at TP2 where local intermediate_size=320) inside CUDA graph
+        # capture via current-stream chunked cache.resolve + graph-safe native
+        # _C_gguf projections, avoiding side-stream cache.prefill/prefill_moe
+        # that crashes CUDA graph capture (#1681).
+        capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+        non_dp4a_graph_cache = (
+            cache is not None
+            and not self.is_v41
+            and not getattr(cache, "shared_original", False)
+            and layer.expert_map is None
+            and (1 <= tokens <= 64 or capturing)
+            and all(cap.graph_safe for cap in self.projection_capabilities.values())
+        )
+        if non_dp4a_graph_cache:
+            assert cache is not None
+            max_ids = min(
+                int(getattr(cache, "resident0", 0) or 0),
+                int(cache.ring.shape[1]) - 8
+                if hasattr(cache, "ring") and cache.ring is not None
+                else 0,
+            )
+            step = min(20, max_ids // max(1, top_k)) if max_ids >= top_k else 0
+            if step > 0:
+                native = torch.ops._C_gguf
+                left, physical_k = self.input_padding.get(
+                    "w2", (0, self.intermediate_size)
+                )
+                pieces = []
+                for start in range(0, tokens, step):
+                    stop = min(start + step, tokens)
+                    p_tok = stop - start
+                    p_x = x[start:stop].contiguous()
+                    p_w = topk_weights[start:stop]
+                    p_ids = cache.resolve(self.cache_layer, ids[start:stop], p_w)
+
+                    def _proj(shard: str, p_tokens: int = p_tok):
+                        cap = self.projection_capabilities[shard]
+                        pref = getattr(self, "prefill_capabilities", {}).get(shard)
+                        m = p_tokens * top_k if shard == "w2" else p_tokens
+                        if (
+                            not capturing
+                            and pref is not None
+                            and pref.reason is None
+                            and pref.graph_safe
+                            and pref.supports_m(m)
+                        ):
+                            cap = pref
+                        return getattr(native, cap.operator)
+
+                    p_gate = _proj("w1")(
+                        p_x,
+                        w1,
+                        p_ids,
+                        self.weight_types["w1"],
+                        self.intermediate_size,
+                        top_k,
+                        p_tok,
+                    )
+                    p_up = _proj("w3")(
+                        p_x,
+                        w3,
+                        p_ids,
+                        self.weight_types["w3"],
+                        self.intermediate_size,
+                        top_k,
+                        p_tok,
+                    )
+                    p_hidden = torch.nn.functional.silu(p_gate) * p_up
+                    if left or physical_k != self.intermediate_size:
+                        p_hidden = torch.nn.functional.pad(
+                            p_hidden, (left, physical_k - left - self.intermediate_size)
+                        )
+                    p_down = _proj("w2")(
+                        p_hidden.contiguous(),
+                        w2,
+                        p_ids.reshape(-1, 1),
+                        self.weight_types["w2"],
+                        self.hidden_size,
+                        1,
+                        p_tok * top_k,
+                    ).view(p_tok, top_k, self.hidden_size)
+                    if p_down.is_cuda:
+                        pieces.append(
+                            torch.ops.vllm.gguf_original_expert_reduce(
+                                p_down, p_w.contiguous()
+                            )
+                        )
+                    else:
+                        pieces.append(
+                            (p_down.float() * p_w[..., None].float())
+                            .sum(1)
+                            .to(p_x.dtype)
+                        )
+                return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+            if capturing:
+                raise RuntimeError(
+                    "GGUF expert cache slot capacity is too small for "
+                    f"CUDA-graph decode (max_ids={max_ids}, top_k={top_k}). "
+                    "Pass --enforce-eager or increase expert cache slots."
+                )
+
         decode_cache = cache is not None and self.is_v41 and 1 <= tokens <= 6
         if decode_cache:
             assert cache is not None

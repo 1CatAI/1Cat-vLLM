@@ -248,7 +248,13 @@ def run_sm70_preflight_admission(
 
     tp = max(1, int(getattr(engine_args, "tensor_parallel_size", 1) or 1))
     pp = max(1, int(getattr(engine_args, "pipeline_parallel_size", 1) or 1))
-    dp_local = max(1, int(getattr(engine_args, "data_parallel_size_local", None) or 1))
+    dp_local_raw = getattr(engine_args, "data_parallel_size_local", None)
+    if dp_local_raw is None:
+        dp_total = max(1, int(getattr(engine_args, "data_parallel_size", 1) or 1))
+        dp_external = bool(getattr(engine_args, "data_parallel_external_lb", False))
+        dp_local = 1 if dp_external else dp_total
+    else:
+        dp_local = max(1, int(dp_local_raw or 1))
     requested_gpus = tp * pp * dp_local
 
     # 1. GPU count check.
@@ -363,7 +369,10 @@ def run_sm70_preflight_admission(
 
     # 4. Per-GPU free VRAM vs estimated demand.
     min_target_free_gib = (
-        min((g.free_mib / 1024.0) for g in target_gpus if g.total_mib > 0)
+        min(
+            ((g.free_mib / 1024.0) for g in target_gpus if g.total_mib > 0),
+            default=hw.min_gpu_free_vram_gib,
+        )
         if target_gpus
         else hw.min_gpu_free_vram_gib
     )

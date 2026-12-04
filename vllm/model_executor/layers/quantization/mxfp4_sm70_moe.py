@@ -168,16 +168,18 @@ def _compact_sorted_experts_kernel(
     )
     is_boundary = valid & ((offsets == 0) | (expert_ids != previous_ids))
     active_indices = tl.cumsum(is_boundary.to(tl.int32), axis=0) - 1
+    num_active = tl.sum(is_boundary.to(tl.int32), axis=0)
 
+    # Disjoint stores avoid an intra-CTA write-write data race on Volta ITS (#531).
     tl.store(
         compact_offsets_ptr + offsets,
         TOTAL_SLOTS,
-        mask=offsets <= TOTAL_SLOTS,
+        mask=(offsets >= num_active) & (offsets <= TOTAL_SLOTS),
     )
     tl.store(
         active_expert_ids_ptr + offsets,
         0,
-        mask=valid,
+        mask=valid & (offsets >= num_active),
     )
     tl.store(
         compact_offsets_ptr + active_indices,

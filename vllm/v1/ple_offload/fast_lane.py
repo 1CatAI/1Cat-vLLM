@@ -68,14 +68,18 @@ def _publish_request_kernel(
     starts = request + 8
     context_out = starts + MAX_REQS + 1
     ids_out = context_out + MAX_REQS * 2
-    start_mask = lane < num_reqs + 1
-    value = tl.load(query_start_loc + lane, mask=start_mask, other=0)
-    tl.store(starts + lane, value.to(tl.int64), mask=start_mask)
-    context_mask = lane < num_reqs * 2
-    row = lane // 2
-    column = lane % 2
-    value = tl.load(context + row * CONTEXT + column, mask=context_mask, other=0)
-    tl.store(context_out + lane, value.to(tl.int64), mask=context_mask)
+    for begin in range(0, num_reqs + 1, BLOCK):
+        index = begin + lane
+        start_mask = index < num_reqs + 1
+        value = tl.load(query_start_loc + index, mask=start_mask, other=0)
+        tl.store(starts + index, value.to(tl.int64), mask=start_mask)
+    for begin in range(0, num_reqs * 2, BLOCK):
+        index = begin + lane
+        context_mask = index < num_reqs * 2
+        row = index // 2
+        column = index % 2
+        value = tl.load(context + row * CONTEXT + column, mask=context_mask, other=0)
+        tl.store(context_out + index, value.to(tl.int64), mask=context_mask)
     for begin in range(0, num_tokens, BLOCK):
         index = begin + lane
         mask = index < num_tokens

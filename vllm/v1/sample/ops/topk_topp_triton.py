@@ -1062,7 +1062,9 @@ def _topk_topp_kernel(
                     logits_blk = tl.where(keep_mask, logits_blk, MASK_VALUE)
                     tl.store(LOGITS_ROW + offs_n, logits_blk, mask=mask_n)
             final_pivot = -float("inf")
-        elif final_pivot != -float("inf"):
+        elif final_pivot != -float("inf") and not (
+            REFERENCE_ROWS is not None and needs_reference
+        ):
             for i in range(0, NUM_TILES):
                 offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                 mask_n = offs_n < VOCAB_SIZE
@@ -1678,7 +1680,9 @@ def apply_top_k_top_p_triton(
         # rows are default-on; the measured MTP verifier rows remain opt-in.
         launch_kwargs["num_warps"] = 8
 
-    original_logits = logits.clone()
+    # When _NO_FENCE is inactive, rows flagged in reference_rows are left
+    # untouched by _topk_topp_kernel so no upfront logits.clone() is needed (#1336).
+    original_logits = logits.clone() if (_NO_FENCE and logits.is_cuda) else None
     reference_rows = torch.empty(batch_size, dtype=torch.bool, device=logits.device)
     _topk_topp_kernel[(NUM_PROGRAMS,)](
         logits,
@@ -1700,11 +1704,12 @@ def apply_top_k_top_p_triton(
     )
 
     if _NO_FENCE and logits.is_cuda:
+        assert original_logits is not None
         return _keep_row_maxima(logits, original_logits)
     if no_host_sync:
         _resolve_reference_rows_gpu(
             logits,
-            original_logits,
+            logits,
             reference_rows,
             k_ptr,
             p_ptr,
@@ -1722,7 +1727,7 @@ def apply_top_k_top_p_triton(
         # final scatter without changing the reference's vocabulary tie order.
         reference_indices = reference_rows.nonzero(as_tuple=True)[0]
         reference_logits = apply_top_k_top_p_pytorch(
-            original_logits.index_select(0, reference_indices),
+            logits.index_select(0, reference_indices),
             k.index_select(0, reference_indices) if k is not None else None,
             p.index_select(0, reference_indices) if p is not None else None,
         )

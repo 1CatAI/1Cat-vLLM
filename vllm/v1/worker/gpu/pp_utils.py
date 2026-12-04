@@ -122,9 +122,8 @@ class PPHandler:
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
 
-        self.queue: deque[PendingRecv | None] = (
-            deque() if self.is_last_rank else deque([None] * pp.world_size)
-        )
+        self.pp_world_size = pp.world_size
+        self.queue: deque[PendingRecv] = deque()
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
         self.broadcast_group = pp.make_sibling_device_group(
             group_desc="pp_sampled_draft_broadcast"
@@ -133,15 +132,9 @@ class PPHandler:
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
 
-    def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
-        """Consume the receive from one full pipeline traversal earlier."""
-        if not self.queue:
-            return None
-        slot = self.queue.popleft()
-        self.queue.append(None)
-        if slot is None:
-            return None
-
+    def _materialize_slot(
+        self, slot: PendingRecv
+    ) -> dict[str, torch.Tensor | None] | None:
         freed = self.req_idx_gen_np[slot.idx_mapping_np] != slot.gen_at_receive_np
         exclude_mask = freed | ~slot.need_sampled_mask
         idx_mapping = slot.idx_mapping
@@ -159,6 +152,51 @@ class PPHandler:
             "num_rejected": slot.num_rejected,
             "idx_mapping": idx_mapping,
         }
+
+    def drain_ready_sampled_outputs(
+        self, scheduled_req_indices: set[int] | None = None
+    ) -> list[dict[str, torch.Tensor | None]]:
+        """Drain queued receives needed by scheduled requests or already ready.
+
+        A fixed-depth ring of size ``pp.world_size`` delays broadcasts by
+        ``pp.world_size - 1`` steps whenever fewer than ``pp.world_size``
+        microbatches are in flight (e.g. C=1 on PP=3), causing non-last ranks
+        to read stale draft/sampled tokens (#1678). Draining FIFO up to the
+        newest slot overlapping ``scheduled_req_indices`` (plus any already
+        completed leading slots or full-pipeline backpressure) delivers every
+        broadcast on time without adding bubbles at full occupancy.
+        """
+        if not self.queue:
+            return []
+
+        drain_count = 0
+        if scheduled_req_indices:
+            for i, slot in enumerate(self.queue):
+                if any(
+                    int(idx) in scheduled_req_indices for idx in slot.idx_mapping_np
+                ):
+                    drain_count = i + 1
+        if len(self.queue) >= self.pp_world_size:
+            drain_count = max(drain_count, len(self.queue) - self.pp_world_size + 1)
+
+        outputs: list[dict[str, torch.Tensor | None]] = []
+        idx = 0
+        while self.queue:
+            if idx >= drain_count and not self.queue[0].event.query():
+                break
+            slot = self.queue.popleft()
+            idx += 1
+            materialized = self._materialize_slot(slot)
+            if materialized is not None:
+                outputs.append(materialized)
+        return outputs
+
+    def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
+        """Consume the oldest queued receive (legacy single-slot entrypoint)."""
+        if not self.queue:
+            return None
+        slot = self.queue.popleft()
+        return self._materialize_slot(slot)
 
     def receive(self, input_batch: InputBatch) -> bool:
         """Queue a non-last-rank receive; return whether every row is decode."""
@@ -193,16 +231,18 @@ class PPHandler:
             token_packet.record_stream(self.main_stream)
             combined.record_stream(self.main_stream)
 
-        self.queue[-1] = PendingRecv(
-            event=event,
-            sampled_tokens=sampled_tokens,
-            draft_tokens=draft_tokens,
-            num_sampled=num_sampled,
-            num_rejected=num_rejected,
-            idx_mapping=input_batch.idx_mapping,
-            idx_mapping_np=input_batch.idx_mapping_np,
-            need_sampled_mask=need_sampled_mask,
-            gen_at_receive_np=gen_at_receive_np,
+        self.queue.append(
+            PendingRecv(
+                event=event,
+                sampled_tokens=sampled_tokens,
+                draft_tokens=draft_tokens,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                idx_mapping=input_batch.idx_mapping,
+                idx_mapping_np=input_batch.idx_mapping_np,
+                need_sampled_mask=need_sampled_mask,
+                gen_at_receive_np=gen_at_receive_np,
+            )
         )
         return bool(need_sampled_mask.all())
 

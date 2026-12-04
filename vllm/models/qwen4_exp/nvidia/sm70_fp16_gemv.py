@@ -1086,7 +1086,12 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
         ) and _mtp_batch_packing_allowed(layer, "shared"):
             weight = layer.weight
             if weight.is_cuda and weight.dtype == torch.float16:
-                if not hasattr(torch.ops._C, "qwen38_shared_up_batch_sm70_out"):
+                if not (
+                    hasattr(torch.ops._C, "qwen38_shared_up_batch_sm70_out")
+                    or hasattr(
+                        torch.ops._C, "qwen38_router_shared_up_batch_fp32_sm70_out"
+                    )
+                ):
                     raise RuntimeError("Rebuild the SM70 extension for shared expert")
                 layer.register_buffer(
                     "_sm70_mtp_shared_packed",
@@ -1255,14 +1260,22 @@ def enable_qwen38_sm70_fp16_gemv(
                 and shape == (320, 2560)
                 and _mtp_batch_runtime_contract(vllm_config)
             )
-        if _plan_for(prefix, shape) is None and not shared_batch:
+        hcx_shared_pack = (
+            prefix.endswith(_SHARED_UP_SUFFIX)
+            and shape == (320, 2560)
+            and batch_allowed
+            and (vllm_config is None or vllm_config.kernel_config.sm70_hcx)
+            and hasattr(torch.ops._C, "qwen38_router_shared_up_batch_fp32_sm70_out")
+        )
+        if _plan_for(prefix, shape) is None and not (shared_batch or hcx_shared_pack):
             continue
         child.quant_method = Qwen38SM70FP16LinearMethod()
         child._sm70_qwen38_dense_batch = bool(
             batch_allowed and _dense_batch_limit(prefix, shape)
         )
-        if shared_batch:
+        if shared_batch or hcx_shared_pack:
             child._sm70_mtp_prepare_shared_batch = True
+        if shared_batch:
             child.forward_fused_silu_and_mul = MethodType(
                 _forward_shared_batch_silu, child
             )

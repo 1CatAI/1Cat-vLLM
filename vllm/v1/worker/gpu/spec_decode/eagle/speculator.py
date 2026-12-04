@@ -916,6 +916,7 @@ class EagleSpeculator(TargetSamplingHooks):
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
+        self._draft_seq_lens_cpu_upper_bound = None
 
         # Capture the prefill routine (model forward + compute_logits +
         # sample).
@@ -1067,6 +1068,8 @@ class EagleSpeculator(TargetSamplingHooks):
         self.temperature.copy_(temperature)
         self.seeds.copy_(seeds)
         self.idx_mapping[:num_reqs].copy_(input_batch.idx_mapping)
+        if num_reqs < self.max_num_reqs:
+            self.idx_mapping[num_reqs:].fill_(-1)
 
         # Get the input ids and last token indices for the speculator.
         prepare_eagle_inputs(
@@ -1444,7 +1447,7 @@ def _update_eagle_draft_inputs_kernel(
     tl.store(positions_ptr + req_idx, position)
 
     seq_len = tl.load(seq_lens_ptr + req_idx)
-    seq_len = tl.minimum(seq_len + 1, max_model_len)
+    seq_len = tl.where(seq_len > 0, tl.minimum(seq_len + 1, max_model_len), seq_len)
     tl.store(seq_lens_ptr + req_idx, seq_len)
 
 

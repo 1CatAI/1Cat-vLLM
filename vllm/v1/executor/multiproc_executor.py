@@ -878,6 +878,20 @@ class WorkerProc:
                 for mq in queues_to_shutdown:
                     if mq is not None:
                         mq.shutdown()
+
+                # If the worker main thread is wedged inside a C++/CUDA driver
+                # call (e.g. cuLaunchKernel/NCCL hang, #865), force-exit after
+                # a short grace window so zombie workers never pin GPU VRAM.
+                def _force_exit_if_wedged() -> None:
+                    logger.warning(
+                        "Worker failed to exit cleanly after parent death; "
+                        "forcing os._exit(1) to release GPU memory."
+                    )
+                    os._exit(1)
+
+                timer = threading.Timer(10.0, _force_exit_if_wedged)
+                timer.daemon = True
+                timer.start()
             except Exception as e:
                 logger.warning("Death monitoring error: %s", e)
 

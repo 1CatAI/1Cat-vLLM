@@ -1350,17 +1350,20 @@ class DFlash2Speculator(DFlashSpeculator):
         if (
             assist is None
             or input_batch.has_structured_output_reqs
+            or self.vllm_config.scheduler_config.async_scheduling
             or output_copy_event is None
             or sampled_token_ids_cpu is None
             or num_sampled_tokens_cpu is None
             or all_token_ids_cpu is None
         ):
+            # Host ngram_assist requires exact committed lengths and cannot
+            # safely race async-scheduled UVA token writes across TP ranks (#1173).
             return False
 
-        # The copy stream only depends on target sampling. The main stream can
-        # materialize DFlash context K/V while the host waits here, so lookup
-        # does not serialize the context projection.
+        # Ensure both output copy and main-stream UVA token writes are visible
+        # on CPU before inspecting all_token_ids_cpu (#1173).
         output_copy_event.synchronize()
+        torch.cuda.current_stream().synchronize()
         num_reqs = input_batch.num_reqs
         num_draft_tokens = input_batch.num_draft_tokens_per_req
         if num_draft_tokens is None:
@@ -1383,6 +1386,16 @@ class DFlash2Speculator(DFlashSpeculator):
         )
         self._ngram_rounds += 1
         skip_query = num_reqs > 0 and full_hits == num_reqs
+        if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+            # All TP ranks must agree on skip_query before skipping the draft
+            # forward / TP all-reduces, otherwise peer ranks deadlock (#1173).
+            from torch import distributed as dist
+
+            from vllm.distributed.parallel_state import get_tp_group
+
+            agree = torch.tensor(int(skip_query), dtype=torch.int32)
+            dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=get_tp_group().cpu_group)
+            skip_query = bool(agree.item())
         self._ngram_num_hits = full_hits if skip_query else 0
         if skip_query:
             self._ngram_tokens[:num_reqs].copy_(

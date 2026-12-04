@@ -62,6 +62,13 @@ class QuarkW8A8Fp8(QuarkScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
+            is_fp8_marlin_supported,
+        )
+
+        # Support SM70/SM75 via MarlinFP8ScaledMMLinearKernel (#722).
+        if is_fp8_marlin_supported():
+            return 70
         # lovelace and up
         return 89
 
@@ -133,6 +140,7 @@ class QuarkW8A8Fp8(QuarkScheme):
     ):
         output_size_per_partition = sum(output_partition_sizes)
         layer.logical_widths = output_partition_sizes
+        layer.orig_dtype = params_dtype
 
         # WEIGHT
         weight = ModelWeightParameter(

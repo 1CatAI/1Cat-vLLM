@@ -353,9 +353,10 @@ def _process_weights_marlin(
     )
 
     # --- Permute scales ---
+    # w13 projects hidden_size -> 2 * intermediate_size_per_partition (#719).
     marlin_w13_scales = marlin_moe_permute_scales(
         s=marlin_w13_scales,
-        size_k=layer.intermediate_size_per_partition,
+        size_k=layer.hidden_size,
         size_n=marlin_w13_scales.shape[2],
         group_size=quant_config.group_size,
         is_a_8bit=is_a_8bit,

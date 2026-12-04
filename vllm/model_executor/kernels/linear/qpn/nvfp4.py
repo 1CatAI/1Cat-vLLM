@@ -292,8 +292,24 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
                             layer_idx = int(idx_str)
                             if layer_idx in aux_layers or (layer_idx + 1) in aux_layers:
                                 down_proj_blocked = True
+            par_cfg = (
+                getattr(vllm_cfg, "parallel_config", None)
+                if "vllm_cfg" in locals() and vllm_cfg is not None
+                else None
+            )
+            if par_cfg is None:
+                from vllm.config import get_current_vllm_config_or_none
+
+                _cfg = get_current_vllm_config_or_none()
+                par_cfg = (
+                    getattr(_cfg, "parallel_config", None) if _cfg is not None else None
+                )
+            custom_ar_disabled = bool(
+                getattr(par_cfg, "disable_custom_all_reduce", False)
+            )
             if (
                 state is not None
+                and not custom_ar_disabled
                 and not self.config.gated_silu
                 and n == 5120
                 and (

@@ -28,6 +28,7 @@ from vllm.model_executor.parameter import (
     PackedvLLMParameter,
     RowvLLMParameter,
 )
+from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
@@ -83,6 +84,7 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                 sm70_tm.layer_policy().value("compressed_tensors_turbomind")
             )
             or sm70_tm.forces_marlin()
+            or current_platform.is_device_capability((7, 0))
         ):
             return 70
         # Turing and up

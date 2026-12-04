@@ -374,6 +374,20 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         )
 
         self.tq_config = TurboQuantConfig.from_cache_dtype(kv_cache_dtype, head_size)
+        if (
+            self.tq_config.key_fp8
+            and current_platform.is_cuda()
+            and not current_platform.has_device_capability((8, 9))
+        ):
+            # On pre-Ada GPUs (< SM89), Triton falls back to float8e4b15 (max
+            # finite value 1.875) without per-token/head key scales, silently
+            # saturating post-RoPE keys and corrupting outputs (#1283).
+            raise ValueError(
+                f"kv_cache_dtype='{kv_cache_dtype}' requires native FP8 E4M3 "
+                "(SM89+/Ada or newer) to avoid unscaled e4b15 saturation "
+                "corruption on pre-Ada GPUs (#1283). Use "
+                "--kv-cache-dtype turboquant_4bit_nc instead."
+            )
 
         # Pre-compute kernel constants from config (avoid repeated arithmetic)
         cfg = self.tq_config

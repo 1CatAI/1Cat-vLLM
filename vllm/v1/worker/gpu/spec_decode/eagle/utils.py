@@ -39,6 +39,16 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
         EAGLE_DRAFT_WEIGHTS,
         pp_size=get_pp_group().world_size,
     )
+    from vllm.model_executor.models.utils import PPMissingLayer
+
+    eagle_inner = getattr(eagle_model, "model", None)
+    if eagle_inner is not None and isinstance(
+        getattr(eagle_inner, "embed_tokens", None), PPMissingLayer
+    ):
+        raise RuntimeError(
+            "Speculative draft model embed_tokens remained unbound "
+            "(PPMissingLayer) after share_embeddings()."
+        )
     share_lm_head(eagle_model, target_model, target_language_model, EAGLE_DRAFT_WEIGHTS)
 
     # Specialized draft packs must use the final shared checkpoint head and

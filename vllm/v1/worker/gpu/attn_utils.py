@@ -301,7 +301,7 @@ def _reshape_kv_cache(
                     # (MLA, FlashAttention, TritonAttention, etc.).
                     dtype_size = get_dtype_size(dtype)
                     page_stride = kv_cache_spec.page_size_bytes // dtype_size
-                    strides = list(torch.empty(kv_cache_shape).stride())
+                    strides = list(torch.empty(kv_cache_shape, device="meta").stride())
                     strides[inv_order[0]] = page_stride
                     kv_cache = torch.as_strided(
                         kv_tensor,
@@ -321,7 +321,7 @@ def _reshape_kv_cache(
                     dtype_size = get_dtype_size(dtype)
                     num_element_per_page = kv_cache_spec.page_size_bytes // dtype_size
                     target_shape = (num_blocks, *shape)
-                    stride = torch.empty(target_shape).stride()
+                    stride = torch.empty(target_shape, device="meta").stride()
                     target_stride = (num_element_per_page, *stride[1:])
                     assert storage_offset_bytes % dtype_size == 0
                     tensor = torch.as_strided(

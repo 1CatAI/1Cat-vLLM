@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Iterable
 from enum import Enum
-from typing import Literal, cast, overload
+from typing import Any, Literal, cast, overload
 
 import regex as re
 import torch
@@ -1213,15 +1213,29 @@ class FusedMoE(PluggableLayer):
 
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
+                weight_loader: Any = getattr(param, "weight_loader", self.weight_loader)
                 for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
-                    success = self.weight_loader(
-                        param=param,
-                        loaded_weight=loaded_expert,
-                        weight_name=weight_name,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                        return_success=True,
-                    )
+                    try:
+                        success = weight_loader(
+                            param=param,
+                            loaded_weight=loaded_expert,
+                            weight_name=weight_name,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
+                            return_success=True,
+                        )
+                    except TypeError:
+                        # Quantization-specific param.weight_loader callbacks
+                        # (e.g. moe_wna16_weight_loader, #1029) do not accept
+                        # return_success.
+                        weight_loader(
+                            param=param,
+                            loaded_weight=loaded_expert,
+                            weight_name=weight_name,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
+                        )
+                        success = True
                     if success:
                         logger.debug(
                             "Loaded expert %d of shard %s into %s for layer %s",

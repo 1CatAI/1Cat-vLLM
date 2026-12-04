@@ -692,6 +692,10 @@ class OffloadingConnectorScheduler:
                   (between scheduler steps).
         """
         req_status = self._req_status[request.request_id]
+        if req_status.transfer_jobs:
+            # Defer re-admission while async offload transfers are still
+            # in flight for this request (#1249 / upstream vllm#46231).
+            return None, False
         for group_state in req_status.group_states:
             group_state.block_ids.clear()
 
@@ -756,9 +760,13 @@ class OffloadingConnectorScheduler:
             num_gpu_blocks = cdiv(num_cached_tokens, gpu_block_size)
 
             assert len(group_blocks) >= num_gpu_blocks
+            load_start_gpu_block_idx = cdiv(num_locally_computed_tokens, gpu_block_size)
             num_locally_computed_gpu_blocks = num_gpu_blocks
-            # Skip null placeholder blocks (used for sliding window or mamba padding).
-            for i, block in enumerate(group_blocks[:num_gpu_blocks]):
+            # Scan forward from load_start_gpu_block_idx rather than 0 so
+            # unhashed/evicted earlier hybrid blocks in align mode do not fail
+            # the prefix invariant (#567 / #633).
+            for i in range(load_start_gpu_block_idx, num_gpu_blocks):
+                block = group_blocks[i]
                 if not block.is_null and block.block_hash is None:
                     num_locally_computed_gpu_blocks = i
                     break
@@ -772,7 +780,7 @@ class OffloadingConnectorScheduler:
             if group_config.sliding_window_size_in_blocks is not None:
                 assert (
                     num_pending_gpu_blocks
-                    <= group_config.sliding_window_size_in_blocks
+                    <= (group_config.sliding_window_size_in_blocks + 1)
                     * self.config.block_size_factor
                 )
 
@@ -966,6 +974,7 @@ class OffloadingConnectorScheduler:
                 block_ids = group_state.block_ids
                 num_group_blocks = 0
                 start_gpu_block_idx: int | None = None
+                last_stored_offload_idx: int | None = None
                 for idx, offload_key in enumerate(
                     group_state.offload_keys[start_block_idx:num_blocks]
                 ):
@@ -973,6 +982,7 @@ class OffloadingConnectorScheduler:
                         continue
 
                     offloaded_block_idx = start_block_idx + idx
+                    last_stored_offload_idx = offloaded_block_idx
                     gpu_block_idx = offloaded_block_idx * block_size_factor
                     for i in range(block_size_factor):
                         block_id = block_ids[gpu_block_idx + i]
@@ -991,7 +1001,13 @@ class OffloadingConnectorScheduler:
 
                 group_sizes[group_config.group_idx] = num_group_blocks
                 block_indices[group_config.group_idx] = start_gpu_block_idx or 0
-                group_state.next_stored_block_idx = num_blocks
+                # Advance only to the last block actually scheduled for store
+                # in this KV group so unstored groups are not skipped (#632).
+                if last_stored_offload_idx is not None:
+                    group_state.next_stored_block_idx = max(
+                        group_state.next_stored_block_idx,
+                        last_stored_offload_idx + 1,
+                    )
 
             src_spec = GPULoadStoreSpec(
                 src_block_ids, group_sizes=group_sizes, block_indices=block_indices

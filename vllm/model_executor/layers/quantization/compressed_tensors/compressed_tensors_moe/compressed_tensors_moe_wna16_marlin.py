@@ -420,10 +420,16 @@ class CompressedTensorsWNA16MarlinMoEMethod(CompressedTensorsMoEMethod):
         )
         replace_parameter(layer, "w2_weight_packed", marlin_w2_qweight)
 
-        # Repack scales
+        # Repack scales (w13 projects hidden_size -> 2*N; must not use the
+        # already-repacked w13_weight_packed.shape[2], #721).
+        w13_size_k = (
+            layer.w13_weight_scale.shape[1] * self.group_size
+            if self.group_size != -1
+            else layer.hidden_size
+        )
         marlin_w13_scales = marlin_moe_permute_scales(
             s=layer.w13_weight_scale,
-            size_k=layer.w13_weight_packed.shape[2],
+            size_k=w13_size_k,
             size_n=layer.w13_weight_scale.shape[2],
             group_size=self.group_size,
             is_a_8bit=is_a_8bit,

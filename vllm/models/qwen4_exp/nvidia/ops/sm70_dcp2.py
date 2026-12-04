@@ -100,6 +100,10 @@ class Sm70Dcp2Runtime:
         dist.all_gather_object(admitted, ok, group=group)
         if not all(admitted):
             self.reason = "direct_nvlink_p2p_unavailable"
+            logger.warning_once(
+                "SM70 NVLink P2P fused DCP=2 disabled (%s); falling back to NCCL A2A.",
+                self.reason,
+            )
             return
 
         self.bulk_enabled = has_sm70_flashnext_prefill_ops()

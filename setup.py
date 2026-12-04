@@ -950,8 +950,8 @@ class precompiled_wheel_utils:
                 )
                 sm70_ext_regex = re.compile(
                     r"vllm/(?:_sm70_(?:sampler|exact_reduce|sparse_attention|qsa_device"
-                    r"|qsa_indexer|router|flashnext_prefill)_C|_gguf_expert_cache_C)"
-                    r"(?:\.[^/]+)?\.so$"
+                    r"|qsa_indexer|router|flashnext_prefill|27b_prefill)_C"
+                    r"|_gguf_expert_cache_C)(?:\.[^/]+)?\.so$"
                 )
                 h3_ext_regex = re.compile(
                     r"vllm/_h3_(?:w8a16|flashinfer|flashattn)_C(?:\.[^/]+)?\.so$"
@@ -1378,6 +1378,11 @@ if _is_cuda():
         # vllm/_sm70_flashnext_prefill_ops.py falls back silently without it.
         ext_modules.append(
             CMakeExtension(name="vllm._sm70_flashnext_prefill_C", py_limited_api=False)
+        )
+        # Qwen3.8-27B SM70 prefill kernels (CMake target of the same name);
+        # vllm/_sm70_27b_prefill_ops.py falls back silently without it.
+        ext_modules.append(
+            CMakeExtension(name="vllm._sm70_27b_prefill_C", py_limited_api=False)
         )
     build_sm70_fa2 = (
         _cuda_arch_contains(7, 0) or _cuda_arch_contains(7, 2)
