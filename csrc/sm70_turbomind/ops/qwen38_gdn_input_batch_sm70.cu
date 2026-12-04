@@ -1422,7 +1422,8 @@ __global__ __launch_bounds__(
 
 // Zero-VRAM 100%-coalesced 128B-load + tiny-smem + Tensor-Core GDN_MMA output
 // projection for 1 <= M <= 8 ([M, K] x [N, K]^T -> [M, N]).
-template <int KSplit, int MinBlocks = 4, int N = 2560, int K = 1536>
+template <int KSplit, int MinBlocks = 4, int N = 2560, int K = 1536,
+          int Groups = 1>
 __global__
 __launch_bounds__(KSplit * 32, MinBlocks) void dense_batch_out_smem_m8_kernel(
     const half* __restrict__ x, const half* __restrict__ weight,
@@ -1437,22 +1438,18 @@ __launch_bounds__(KSplit * 32, MinBlocks) void dense_batch_out_smem_m8_kernel(
   __shared__ Smem sm;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int col_tile = blockIdx.x;
-  const int row_base = blockIdx.y * 8;
-  const int gm = min(8, m - row_base);
+  const int row_base = blockIdx.y * (Groups * 8);
   const int col_base = col_tile * 8;
   const int load_r = lane >> 3;
   const int load_c = (lane & 7) * 8;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int split = (lane >> 2) & 3;
-  const bool act_row = (r < gm);
-  const half* x_row =
-      act_row ? (x + static_cast<size_t>(row_base + r) * K) : nullptr;
   const half* w0_ptr =
       weight + static_cast<size_t>(col_base + load_r) * K + load_c;
   const half* w1_ptr =
       weight + static_cast<size_t>(col_base + load_r + 4) * K + load_c;
 
-  float acc[8] = {};
+  float acc[Groups][8] = {};
   const int kt0 = warp * kTiles;
   uint4 u0 = __ldcs(reinterpret_cast<const uint4*>(w0_ptr + kt0 * 64));
   uint4 u1 = __ldcs(reinterpret_cast<const uint4*>(w1_ptr + kt0 * 64));
@@ -1471,42 +1468,52 @@ __launch_bounds__(KSplit * 32, MinBlocks) void dense_batch_out_smem_m8_kernel(
       u0_n = __ldcs(reinterpret_cast<const uint4*>(w0_ptr + (k0 + 64)));
       u1_n = __ldcs(reinterpret_cast<const uint4*>(w1_ptr + (k0 + 64)));
     }
-    uint4 a = make_uint4(0, 0, 0, 0), b = a;
-    if (act_row) {
-      a = __ldg(reinterpret_cast<const uint4*>(x_row + k0 + split * 16));
-      b = __ldg(reinterpret_cast<const uint4*>(x_row + k0 + split * 16 + 8));
+#pragma unroll
+    for (int p = 0; p < Groups; ++p) {
+      const int row = row_base + p * 8 + r;
+      uint4 a = make_uint4(0, 0, 0, 0), b = a;
+      if (row < m) {
+        const half* x_row = x + static_cast<size_t>(row) * K + k0 + split * 16;
+        a = __ldg(reinterpret_cast<const uint4*>(x_row));
+        b = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+      }
+      GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
+      GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
+      GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
+      GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
     }
-    GDN_MMA(acc, a.x, a.y, lo.x, lo.y);
-    GDN_MMA(acc, a.z, a.w, lo.z, lo.w);
-    GDN_MMA(acc, b.x, b.y, hi.x, hi.y);
-    GDN_MMA(acc, b.z, b.w, hi.z, hi.w);
     __syncwarp();
     u0 = u0_n;
     u1 = u1_n;
   }
-  __syncthreads();
   const int base = lane & ~12;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-    const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-    float value = __shfl_sync(0xffffffff, acc[i], base);
+  for (int p = 0; p < Groups; ++p) {
+    __syncthreads();
 #pragma unroll
-    for (int s = 1; s < 4; ++s) {
-      value =
-          __fadd_rn(value, __shfl_sync(0xffffffff, acc[i], base | (s << 2)));
+    for (int i = 0; i < 8; ++i) {
+      const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+      const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+      float value = __shfl_sync(0xffffffff, acc[p][i], base);
+#pragma unroll
+      for (int s = 1; s < 4; ++s) {
+        value = __fadd_rn(value,
+                          __shfl_sync(0xffffffff, acc[p][i], base | (s << 2)));
+      }
+      if (split == 0) sm.red[warp][rr][cc] = value;
     }
-    if (split == 0) sm.red[warp][rr][cc] = value;
-  }
-  __syncthreads();
-  if (threadIdx.x < 64) {
-    const int rr = threadIdx.x >> 3, cc = threadIdx.x & 7;
-    if (rr < gm) {
-      float sum = sm.red[0][rr][cc];
+    __syncthreads();
+    if (threadIdx.x < 64) {
+      const int rr = threadIdx.x >> 3, cc = threadIdx.x & 7;
+      const int grow = row_base + p * 8 + rr;
+      if (grow < m) {
+        float sum = sm.red[0][rr][cc];
 #pragma unroll
-      for (int k = 1; k < KSplit; ++k) sum = __fadd_rn(sum, sm.red[k][rr][cc]);
-      output[static_cast<size_t>(row_base + rr) * N + col_base + cc] =
-          __float2half_rn(sum);
+        for (int k = 1; k < KSplit; ++k)
+          sum = __fadd_rn(sum, sm.red[k][rr][cc]);
+        output[static_cast<size_t>(grow) * N + col_base + cc] =
+            __float2half_rn(sum);
+      }
     }
   }
 }
@@ -1695,6 +1702,265 @@ __global__ __launch_bounds__(256, 2) void qsa_input_8w_packed_m8_kernel(
   }
 }
 
+// Zero-wave-tail Split-K=4 L2-resident scratch for Qwen4 H=2048 GDN & QSA
+// input projections (384/400 CTAs x 2 warps on 80 SMs -> single 12 MiB weight
+// read across M=2..40 with zero register spills and near-HBM-roofline speed).
+static __device__ float g_in_splitk4_buf[4][64][3200];
+static __device__ unsigned g_in_splitk4_done[128];
+
+template <int Groups>
+__global__ __launch_bounds__(64, 8) void gdn_input_splitk4_h2048_kernel(
+    const half* __restrict__ x, const half* __restrict__ qw,
+    const half* __restrict__ bw, half* __restrict__ qkv, half* __restrict__ z,
+    half* __restrict__ b_out, half* __restrict__ a_out, int m) {
+  constexpr int K = 2048;
+  constexpr int kQkvzTiles = 96;
+  constexpr int kQkvTiles = 64;
+  constexpr int kQkvN = 2048;
+  constexpr int kZN = 1024;
+  constexpr int kBN = 8;
+  constexpr int kSplitGroups = 32;  // 128 / 4
+  constexpr int kWarpGroups = 16;   // 32 / 2
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3;
+  const int tile = blockIdx.x;
+  const int k_split = blockIdx.y;
+
+  if (tile < kQkvzTiles) {
+    __shared__ float smem[2][8][33];
+    __shared__ bool is_last;
+    const int col = quad * 8 + r;
+    const half* w = qw + static_cast<size_t>(tile) * K * 32;
+    float acc[Groups][8] = {};
+    const int g0 = k_split * kSplitGroups + warp * kWarpGroups;
+    uint4 lo = __ldcs(reinterpret_cast<const uint4*>(w + (g0 * 64 + col) * 8));
+    uint4 hi =
+        __ldcs(reinterpret_cast<const uint4*>(w + (g0 * 64 + 32 + col) * 8));
+#pragma unroll 4
+    for (int ks = 0; ks < kWarpGroups; ++ks) {
+      const int g = g0 + ks;
+      uint4 lo_n = lo, hi_n = hi;
+      if (ks + 1 < kWarpGroups) {
+        lo_n = __ldcs(
+            reinterpret_cast<const uint4*>(w + ((g + 1) * 64 + col) * 8));
+        hi_n = __ldcs(
+            reinterpret_cast<const uint4*>(w + ((g + 1) * 64 + 32 + col) * 8));
+      }
+#pragma unroll
+      for (int p = 0; p < Groups; ++p) {
+        const int row = p * 8 + r;
+        uint4 a = make_uint4(0, 0, 0, 0), b = a;
+        if (row < m) {
+          const half* input = x + static_cast<size_t>(row) * K + g * 16;
+          a = __ldg(reinterpret_cast<const uint4*>(input));
+          b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+        }
+        GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
+        GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
+        GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
+        GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
+      }
+      lo = lo_n;
+      hi = hi_n;
+    }
+    const int c_base = quad * 8 + (((lane >> 1) & 1) << 1);
+    const int rw_a = ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int rw_b = rw_a | 2;
+    const int outcol = tile * 32 + lane;
+#pragma unroll
+    for (int p = 0; p < Groups; ++p) {
+      if (p > 0) __syncthreads();
+      smem[warp][rw_a][c_base] = acc[p][0];
+      smem[warp][rw_a][c_base + 1] = acc[p][1];
+      smem[warp][rw_b][c_base] = acc[p][2];
+      smem[warp][rw_b][c_base + 1] = acc[p][3];
+      smem[warp][rw_a][c_base + 4] = acc[p][4];
+      smem[warp][rw_a][c_base + 5] = acc[p][5];
+      smem[warp][rw_b][c_base + 4] = acc[p][6];
+      smem[warp][rw_b][c_base + 5] = acc[p][7];
+      __syncthreads();
+#pragma unroll
+      for (int rr_loc = warp; rr_loc < 8; rr_loc += 2) {
+        const int rr = p * 8 + rr_loc;
+        if (rr < m) {
+          g_in_splitk4_buf[k_split][rr][outcol] =
+              __fadd_rn(smem[0][rr_loc][lane], smem[1][rr_loc][lane]);
+        }
+      }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      unsigned prev = atomicAdd(&g_in_splitk4_done[tile], 1u);
+      is_last = (prev == 3u);
+      if (is_last) g_in_splitk4_done[tile] = 0u;
+    }
+    __syncthreads();
+    if (!is_last) return;
+    for (int rr = warp; rr < m; rr += 2) {
+      const float s0 = __ldcg(&g_in_splitk4_buf[0][rr][outcol]);
+      const float s1 = __ldcg(&g_in_splitk4_buf[1][rr][outcol]);
+      const float s2 = __ldcg(&g_in_splitk4_buf[2][rr][outcol]);
+      const float s3 = __ldcg(&g_in_splitk4_buf[3][rr][outcol]);
+      const half val =
+          __float2half_rn(__fadd_rn(__fadd_rn(s0, s1), __fadd_rn(s2, s3)));
+      if (tile < kQkvTiles)
+        qkv[static_cast<size_t>(rr) * kQkvN + outcol] = val;
+      else
+        z[static_cast<size_t>(rr) * kZN + outcol - kQkvN] = val;
+    }
+  } else if (k_split == 0) {
+    const int ba_tile = warp;  // 0, 1
+    const int split = quad;
+    const int col = ba_tile * 8 + r;
+    float acc[Groups][8] = {};
+#pragma unroll 4
+    for (int g = split * 32; g < (split + 1) * 32; ++g) {
+      const uint4 lo = *reinterpret_cast<const uint4*>(bw + (g * 64 + col) * 8);
+      const uint4 hi =
+          *reinterpret_cast<const uint4*>(bw + (g * 64 + 32 + col) * 8);
+#pragma unroll
+      for (int p = 0; p < Groups; ++p) {
+        const int row = p * 8 + r;
+        uint4 a = make_uint4(0, 0, 0, 0), b = a;
+        if (row < m) {
+          const half* input = x + static_cast<size_t>(row) * K + g * 16;
+          a = __ldg(reinterpret_cast<const uint4*>(input));
+          b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+        }
+        GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
+        GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
+        GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
+        GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
+      }
+    }
+    const int base = lane & ~12;
+#pragma unroll
+    for (int p = 0; p < Groups; ++p) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int rr = p * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+        const int cc = ba_tile * 8 +
+                       ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+        float value = __shfl_sync(0xffffffff, acc[p][i], base);
+#pragma unroll
+        for (int s = 1; s < 4; ++s) {
+          value = __fadd_rn(
+              value, __shfl_sync(0xffffffff, acc[p][i], base | (s << 2)));
+        }
+        if (split == 0 && rr < m) {
+          if (cc < kBN)
+            b_out[rr * kBN + cc] = __float2half_rn(value);
+          else
+            a_out[rr * kBN + cc - kBN] = __float2half_rn(value);
+        }
+      }
+    }
+  }
+}
+
+template <int Groups>
+__global__ __launch_bounds__(64, 8) void qsa_input_splitk4_h2048_kernel(
+    const half* __restrict__ x, const half* __restrict__ qw,
+    const half* __restrict__ iw, half* __restrict__ qkv,
+    half* __restrict__ idx_qk, int m) {
+  constexpr int K = 2048;
+  constexpr int kQkvTiles = 80;
+  constexpr int kQkvN = 2560;
+  constexpr int kIdxN = 640;
+  constexpr int kSplitGroups = 32;
+  constexpr int kWarpGroups = 16;
+  __shared__ float smem[2][8][33];
+  __shared__ bool is_last;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3;
+  const int tile = blockIdx.x;
+  const int k_split = blockIdx.y;
+  const bool is_idx = tile >= kQkvTiles;
+  const int local_tile = is_idx ? (tile - kQkvTiles) : tile;
+  const int col = quad * 8 + r;
+  const half* w = (is_idx ? iw : qw) + static_cast<size_t>(local_tile) * K * 32;
+  float acc[Groups][8] = {};
+  const int g0 = k_split * kSplitGroups + warp * kWarpGroups;
+  uint4 lo = __ldcs(reinterpret_cast<const uint4*>(w + (g0 * 64 + col) * 8));
+  uint4 hi =
+      __ldcs(reinterpret_cast<const uint4*>(w + (g0 * 64 + 32 + col) * 8));
+#pragma unroll 4
+  for (int ks = 0; ks < kWarpGroups; ++ks) {
+    const int g = g0 + ks;
+    uint4 lo_n = lo, hi_n = hi;
+    if (ks + 1 < kWarpGroups) {
+      lo_n =
+          __ldcs(reinterpret_cast<const uint4*>(w + ((g + 1) * 64 + col) * 8));
+      hi_n = __ldcs(
+          reinterpret_cast<const uint4*>(w + ((g + 1) * 64 + 32 + col) * 8));
+    }
+#pragma unroll
+    for (int p = 0; p < Groups; ++p) {
+      const int row = p * 8 + r;
+      uint4 a = make_uint4(0, 0, 0, 0), b = a;
+      if (row < m) {
+        const half* input = x + static_cast<size_t>(row) * K + g * 16;
+        a = __ldg(reinterpret_cast<const uint4*>(input));
+        b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+      }
+      GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
+      GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
+      GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
+      GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
+    }
+    lo = lo_n;
+    hi = hi_n;
+  }
+  const int c_base = quad * 8 + (((lane >> 1) & 1) << 1);
+  const int rw_a = ((lane & 16) ? 4 : 0) | (lane & 1);
+  const int rw_b = rw_a | 2;
+  const int outcol = tile * 32 + lane;
+#pragma unroll
+  for (int p = 0; p < Groups; ++p) {
+    if (p > 0) __syncthreads();
+    smem[warp][rw_a][c_base] = acc[p][0];
+    smem[warp][rw_a][c_base + 1] = acc[p][1];
+    smem[warp][rw_b][c_base] = acc[p][2];
+    smem[warp][rw_b][c_base + 1] = acc[p][3];
+    smem[warp][rw_a][c_base + 4] = acc[p][4];
+    smem[warp][rw_a][c_base + 5] = acc[p][5];
+    smem[warp][rw_b][c_base + 4] = acc[p][6];
+    smem[warp][rw_b][c_base + 5] = acc[p][7];
+    __syncthreads();
+#pragma unroll
+    for (int rr_loc = warp; rr_loc < 8; rr_loc += 2) {
+      const int rr = p * 8 + rr_loc;
+      if (rr < m) {
+        g_in_splitk4_buf[k_split][rr][outcol] =
+            __fadd_rn(smem[0][rr_loc][lane], smem[1][rr_loc][lane]);
+      }
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned prev = atomicAdd(&g_in_splitk4_done[tile], 1u);
+    is_last = (prev == 3u);
+    if (is_last) g_in_splitk4_done[tile] = 0u;
+  }
+  __syncthreads();
+  if (!is_last) return;
+  half* dst = is_idx ? idx_qk : qkv;
+  const int out_stride = is_idx ? kIdxN : kQkvN;
+  const int local_outcol = local_tile * 32 + lane;
+  for (int rr = warp; rr < m; rr += 2) {
+    const float s0 = __ldcg(&g_in_splitk4_buf[0][rr][outcol]);
+    const float s1 = __ldcg(&g_in_splitk4_buf[1][rr][outcol]);
+    const float s2 = __ldcg(&g_in_splitk4_buf[2][rr][outcol]);
+    const float s3 = __ldcg(&g_in_splitk4_buf[3][rr][outcol]);
+    dst[static_cast<size_t>(rr) * out_stride + local_outcol] =
+        __float2half_rn(__fadd_rn(__fadd_rn(s0, s1), __fadd_rn(s2, s3)));
+  }
+}
+
 #undef GDN_MMA
 
 void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
@@ -1752,10 +2018,27 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
     else
       launch_out(std::integral_constant<int, 4>{}, 2);
   } else {
-    // Weight [2048, 1024] is 4 MiB (fits in V100 6 MiB L2 cache): tile 8-row
-    // blocks across blockIdx.y for high SM occupancy across M=2..64.
-    dense_batch_out_smem_m8_kernel<4, 6, 2048, 1024>
-        <<<dim3(256, (m + 7) / 8), 128, 0, stream>>>(input, w, out, m);
+    // Weight [2048, 1024] (4 MiB): read once per CTA across all M groups
+    // (100% coalesced 128B cache-line loads into smem -> near 5.4 us HBM
+    // floor).
+    if (m <= 8)
+      dense_batch_out_smem_m8_kernel<4, 6, 2048, 1024, 1>
+          <<<256, 128, 0, stream>>>(input, w, out, m);
+    else if (m <= 16)
+      dense_batch_out_smem_m8_kernel<4, 6, 2048, 1024, 2>
+          <<<256, 128, 0, stream>>>(input, w, out, m);
+    else if (m <= 24)
+      dense_batch_out_smem_m8_kernel<4, 5, 2048, 1024, 3>
+          <<<256, 128, 0, stream>>>(input, w, out, m);
+    else if (m <= 32)
+      dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 4>
+          <<<256, 128, 0, stream>>>(input, w, out, m);
+    else if (m <= 40)
+      dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 5>
+          <<<256, 128, 0, stream>>>(input, w, out, m);
+    else
+      dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 4>
+          <<<dim3(256, 2), 128, 0, stream>>>(input, w, out, m);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2385,20 +2668,23 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
               reinterpret_cast<half*>(b.data_ptr()),
               reinterpret_cast<half*>(a.data_ptr()), m);
     };
+    auto launch_sk4 = [&](auto groups_tag) {
+      constexpr int G = decltype(groups_tag)::value;
+      gdn_input_splitk4_h2048_kernel<G><<<dim3(97, 4), 64, 0, stream>>>(
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const half*>(qw.data_ptr()),
+          reinterpret_cast<const half*>(bw.data_ptr()),
+          reinterpret_cast<half*>(qkv.data_ptr()),
+          reinterpret_cast<half*>(z.data_ptr()),
+          reinterpret_cast<half*>(b.data_ptr()),
+          reinterpret_cast<half*>(a.data_ptr()), m);
+    };
     if (m <= 8)
-      gdn_input_8w_packed_m8_kernel<2048, 96, 64, 2048, 1024, 2, 8>
-          <<<dim3(97, 1), 256, 0, stream>>>(
-              reinterpret_cast<const half*>(x.data_ptr()),
-              reinterpret_cast<const half*>(qw.data_ptr()),
-              reinterpret_cast<const half*>(bw.data_ptr()),
-              reinterpret_cast<half*>(qkv.data_ptr()),
-              reinterpret_cast<half*>(z.data_ptr()),
-              reinterpret_cast<half*>(b.data_ptr()),
-              reinterpret_cast<half*>(a.data_ptr()), m);
+      launch_sk4(std::integral_constant<int, 1>{});
     else if (m <= 16)
-      launch8(std::integral_constant<int, 2>{}, 1);
+      launch_sk4(std::integral_constant<int, 2>{});
     else if (m <= 24)
-      launch8(std::integral_constant<int, 3>{}, 1);
+      launch_sk4(std::integral_constant<int, 3>{});
     else if (m <= 32)
       launch8(std::integral_constant<int, 2>{}, 2);
     else if (m <= 40)
@@ -2479,30 +2765,23 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
               reinterpret_cast<half*>(qkv.data_ptr()),
               reinterpret_cast<half*>(idx_qk.data_ptr()), m);
     };
-    auto launch8 = [&](auto groups_tag, int row_blocks) {
+    auto launch_sk4 = [&](auto groups_tag) {
       constexpr int G = decltype(groups_tag)::value;
-      qsa_input_split4_packed_kernel<G, 2048, 80, 20, 8>
-          <<<dim3(100, row_blocks), 256, 0, stream>>>(
-              reinterpret_cast<const half*>(x.data_ptr()),
-              reinterpret_cast<const half*>(qw.data_ptr()),
-              reinterpret_cast<const half*>(iw.data_ptr()),
-              reinterpret_cast<half*>(qkv.data_ptr()),
-              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+      qsa_input_splitk4_h2048_kernel<G><<<dim3(100, 4), 64, 0, stream>>>(
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const half*>(qw.data_ptr()),
+          reinterpret_cast<const half*>(iw.data_ptr()),
+          reinterpret_cast<half*>(qkv.data_ptr()),
+          reinterpret_cast<half*>(idx_qk.data_ptr()), m);
     };
     if (m <= 8)
-      qsa_input_8w_packed_m8_kernel<2048, 80, 20>
-          <<<dim3(100, 1), 256, 0, stream>>>(
-              reinterpret_cast<const half*>(x.data_ptr()),
-              reinterpret_cast<const half*>(qw.data_ptr()),
-              reinterpret_cast<const half*>(iw.data_ptr()),
-              reinterpret_cast<half*>(qkv.data_ptr()),
-              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+      launch_sk4(std::integral_constant<int, 1>{});
     else if (m <= 16)
-      launch8(std::integral_constant<int, 2>{}, 1);
+      launch_sk4(std::integral_constant<int, 2>{});
     else if (m <= 24)
-      launch8(std::integral_constant<int, 3>{}, 1);
+      launch_sk4(std::integral_constant<int, 3>{});
     else if (m <= 32)
-      launch8(std::integral_constant<int, 2>{}, 2);
+      launch_sk4(std::integral_constant<int, 4>{});
     else if (m <= 40)
       launch4(std::integral_constant<int, 3>{}, 2);
     else

@@ -170,8 +170,6 @@ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> Non
     rows = x.shape[0]
     if 0 < rows <= HCX_BATCH_M and defer:
         out[:, : x.shape[1]].copy_(x)
-        if x.shape[1] < layer.output_size:
-            out[:, x.shape[1] :].zero_()
         return
     needs_allreduce = (
         rows > HCX_BATCH_M
@@ -326,9 +324,6 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
                     router_logits, shared_act, x, router_w, packed_shared
                 )
-                torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
-                    topk_weights, perm, gids, goff, router_logits
-                )
             else:
                 torch.ops._C.qwen38_router_batch_sm70_out(router_logits, x, router_w)
                 torch.ops._C.qwen38_shared_up_batch_fp32_sm70_out(
@@ -337,6 +332,11 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     x,
                     packed_shared,
                 )
+            if m <= 48:
+                torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
+                    topk_weights, perm, gids, goff, router_logits
+                )
+            else:
                 topk_ids = torch.empty((m, 8), dtype=torch.int32, device=x.device)
                 source = torch.empty((m, 8), dtype=torch.int32, device=x.device)
                 torch.ops.vllm_sm70_router.top8_e256_batch(
@@ -361,34 +361,54 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 w1_splitk,
                 fused_experts._scale_mode,
             )
-            y2 = x.new_empty((num_slots, 2048))
-            w2_splitk = skinny_w2_splitk(m, 128)
-            torch.ops._C.skinny_moe_qpn_sm70(
-                inter,
-                w2,
-                scales.w2_scales_u8,
-                scales.g2_t,
-                perm,
-                gids,
-                goff,
-                8,
-                y2,
-                True,
-                m,
-                w2_splitk,
-                1,
-                fused_experts._scale_mode,
-            )
             out = x.new_empty((m, 2048))
-            torch.ops._C.qwen38_shared_down_gated_sm70_out(
-                out, x, shared_act, down_w, gate_w
-            )
-            torch.ops.vllm_sm70_router.skinny_weighted_reduce_add(
-                out, y2.view(m, 8, 2048), topk_weights
-            )
+            if m <= 40 and hasattr(
+                torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_sm70"
+            ):
+                torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
+                    out,
+                    inter,
+                    w2,
+                    scales.w2_scales_u8,
+                    scales.g2_t,
+                    topk_weights,
+                    perm,
+                    gids,
+                    goff,
+                    x,
+                    shared_act,
+                    down_w,
+                    gate_w,
+                    fused_experts._scale_mode,
+                )
+            else:
+                y2 = x.new_empty((num_slots, 2048))
+                w2_splitk = skinny_w2_splitk(m, 128)
+                torch.ops._C.skinny_moe_qpn_sm70(
+                    inter,
+                    w2,
+                    scales.w2_scales_u8,
+                    scales.g2_t,
+                    perm,
+                    gids,
+                    goff,
+                    8,
+                    y2,
+                    True,
+                    m,
+                    w2_splitk,
+                    1,
+                    fused_experts._scale_mode,
+                )
+                torch.ops._C.qwen38_shared_down_gated_sm70_out(
+                    out, x, shared_act, down_w, gate_w
+                )
+                torch.ops.vllm_sm70_router.skinny_weighted_reduce_add(
+                    out, y2.view(m, 8, 2048), topk_weights
+                )
             logger.info_once(
-                "SM70 Tier-4 fused H=2048 MoE decode enabled "
-                "(6-launch M<=8 / 8-launch M<=64, zero-cat single-plane LL)."
+                "SM70 Tier-7 fused H=2048 MoE decode enabled "
+                "(4-launch M<=8 / 6-launch M<=40, 3-in-1 w2+shared+reduce)."
             )
             return out
     if (
@@ -622,18 +642,23 @@ direct_register_custom_op(
 
 
 def pack_down(w: torch.Tensor, rank: int) -> torch.Tensor:
-    """[336, 10240] FP16 -> [80 cta, 6 warp, 4 kstep, 2, 32 lane, 8]."""
-    assert w.shape == (336, KD) and w.dtype == torch.float16
+    """[336, 10240] or [272, 8192] FP16 -> [NC cta, 6 warp, 4 kstep, 2, 32 lane, 8]."""
+    assert w.dtype == torch.float16 and w.shape in ((336, 10240), (272, 8192))
+    lw, kd = w.shape
+    hd = kd // 4
+    nc = hd // 32
+    lora = hd // 8
+    local_lora = lora // 4
     dev = w.device
     lane_r = torch.tensor(_LANE_R, device=dev)
     lane_q = torch.tensor(_LANE_Q, device=dev)
     n = torch.arange(96, device=dev)
-    g = torch.where(n < 80, rank * 80 + n, 320 + n - 80)
-    ok = (n < 80) | ((rank == 3) & (n < 84))
+    g = torch.where(n < local_lora, rank * local_lora + n, lora + n - local_lora)
+    ok = (n < local_lora) | ((rank == 3) & (n < local_lora + 4))
     cols = torch.where(
-        ok[:, None], w[g.clamp(max=335)], torch.zeros((), dtype=w.dtype, device=dev)
+        ok[:, None], w[g.clamp(max=lw - 1)], torch.zeros((), dtype=w.dtype, device=dev)
     )
-    i = torch.arange(80, device=dev).view(80, 1, 1, 1, 1, 1)
+    i = torch.arange(nc, device=dev).view(nc, 1, 1, 1, 1, 1)
     wp = torch.arange(6, device=dev).view(1, 6, 1, 1, 1, 1)
     s = torch.arange(4, device=dev).view(1, 1, 4, 1, 1, 1)
     hl = torch.arange(2, device=dev).view(1, 1, 1, 2, 1, 1)
@@ -642,23 +667,28 @@ def pack_down(w: torch.Tensor, rank: int) -> torch.Tensor:
     tile, kh = wp >> 1, wp & 1
     nn = tile * 32 + (lane_q[lane] * 8 + lane_r[lane])
     kl = (kh * 4 + s) * 16 + hl * 8 + j
-    k = (kl // 32) * HD + 32 * i + kl % 32
+    k = (kl // 32) * hd + 32 * i + kl % 32
     return cols[nn, k].contiguous()
 
 
 def pack_up(w: torch.Tensor, rank: int) -> torch.Tensor:
-    """[10240, 320] FP16 -> [80 cta, 5 warp, 4 kstep, 2, 32 lane, 8]."""
-    assert w.shape == (KD, LORA) and w.dtype == torch.float16
+    """Pack [10240, 320] or [8192, 256] FP16 into [NC, UP_WARPS, 4, 2, 32, 8]."""
+    assert w.dtype == torch.float16 and w.shape in ((10240, 320), (8192, 256))
+    kd, lora = w.shape
+    hd = kd // 4
+    nc = hd // 32
+    up_warps = lora // 64
+    slice_w = hd // 4
     dev = w.device
     lane_r = torch.tensor(_LANE_R, device=dev)
     lane_q = torch.tensor(_LANE_Q, device=dev)
-    i = torch.arange(80, device=dev).view(80, 1, 1, 1, 1, 1)
-    uw = torch.arange(5, device=dev).view(1, 5, 1, 1, 1, 1)
+    i = torch.arange(nc, device=dev).view(nc, 1, 1, 1, 1, 1)
+    uw = torch.arange(up_warps, device=dev).view(1, up_warps, 1, 1, 1, 1)
     s = torch.arange(4, device=dev).view(1, 1, 4, 1, 1, 1)
     hl = torch.arange(2, device=dev).view(1, 1, 1, 2, 1, 1)
     lane = torch.arange(32, device=dev).view(1, 1, 1, 1, 32, 1)
     j = torch.arange(8, device=dev).view(1, 1, 1, 1, 1, 8)
-    row = lane_q[lane] * HD + 640 * rank + 8 * i + lane_r[lane]
+    row = lane_q[lane] * hd + slice_w * rank + 8 * i + lane_r[lane]
     k = (uw * 4 + s) * 16 + hl * 8 + j
     return w[row, k].contiguous()
 
@@ -857,7 +887,7 @@ class Sm70HcxRuntime:
             ox = partial[:, :k]
         if outputs is None:
             hidden_out = torch.empty_like(hidden)
-            block = partial.new_empty((m, HD))
+            block = partial.new_empty((m, partial.shape[1]))
             injection_out = partial.new_empty((m, INJ))
         else:
             # Row slices of the caller's contiguous outputs.

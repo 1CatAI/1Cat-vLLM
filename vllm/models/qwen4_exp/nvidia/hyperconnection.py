@@ -224,7 +224,10 @@ class GatedResidual(nn.Module):
 
             down = self.input_mix_weight_down_block_inject.weight
             up = self.input_mix_weight_up.weight
-            if down.dtype == torch.float16 and tuple(down.shape) == (336, 10240):
+            if down.dtype == torch.float16 and tuple(down.shape) in (
+                (336, 10240),
+                (272, 8192),
+            ):
                 self._hcx = runtime
                 device = self.hc_norm.weight.device
                 self._hcx_down = pack_down(down.data, runtime.logical_rank).to(device)

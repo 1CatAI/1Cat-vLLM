@@ -127,6 +127,94 @@ __launch_bounds__(Warps * 32, MinBlocks) void mtp_q8_0_w13_swiglu_q8_1_kernel(
   }
 }
 
+// Coalesced 1-warp-per-row W2 reduce kernel specialized for inter_groups == 4
+// (inter == 128, e.g. Qwen4-35B TP4 MTP) and top_k == 8:
+//   - 8 warps = 1 warp per routed slot; each warp streams 32 contiguous output
+//     rows (32 * 136 B = 4352 B contiguous per expert!) where all 32 lanes read
+//     one 136-byte row (4 Q8_0 blocks x 8 sub-words) in a single coalesced
+//     burst with zero inner K-loop!
+__global__ __launch_bounds__(256, 4) void mtp_q8_0_w2_reduce_g4_k8_kernel(
+    half* __restrict__ out, const Q8_1* __restrict__ inter_q8,
+    const uint8_t* __restrict__ w2, const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ topk_ids, int num_experts, int hidden) {
+  constexpr int kCols = 32;
+  constexpr int kInterGroups = 4;
+  constexpr int kTopK = 8;
+  constexpr size_t kRowBytes = kInterGroups * kQ80Bytes;  // 136
+
+  __shared__ Q8_1 smem_inter[kTopK * kInterGroups];
+  __shared__ float smem_routed[kTopK][kCols];
+
+  const int token = blockIdx.y;
+  const uint32_t* src_inter = reinterpret_cast<const uint32_t*>(
+      inter_q8 + static_cast<size_t>(token) * (kTopK * kInterGroups));
+  uint32_t* dst_inter = reinterpret_cast<uint32_t*>(smem_inter);
+  for (int i = threadIdx.x; i < kTopK * kInterGroups * 9; i += 256) {
+    dst_inter[i] = src_inter[i];
+  }
+  __syncthreads();
+
+  const int slot = threadIdx.x >> 5;  // 0..7
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 3;   // 0..3 (which Q8_0 block)
+  const int sub = lane & 7;  // 0..7 (which 4-byte chunk inside block)
+  const int route = token * kTopK + slot;
+  const int expert = topk_ids[route];
+  const float prob = topk_weights[route];
+  const int col_base = blockIdx.x * kCols;
+
+  const Q8_1& xq = smem_inter[slot * kInterGroups + g];
+  const float dx = __low2float(xq.ds);
+  const int xw = reinterpret_cast<const int*>(xq.qs)[sub];
+
+  if (expert >= 0 && expert < num_experts) {
+    const uint8_t* base_ptr =
+        w2 + (static_cast<size_t>(expert) * hidden + col_base) * kRowBytes +
+        g * kQ80Bytes;
+#pragma unroll 4
+    for (int lc = 0; lc < kCols; ++lc) {
+      const int col = col_base + lc;
+      float val = 0.0f;
+      if (col < hidden) {
+        const uint8_t* b = base_ptr + static_cast<size_t>(lc) * kRowBytes;
+        const float dw = __half2float(__ldg(reinterpret_cast<const half*>(b)));
+        const uint16_t lo =
+            __ldg(reinterpret_cast<const uint16_t*>(b + 2 + sub * 4));
+        const uint16_t hi =
+            __ldg(reinterpret_cast<const uint16_t*>(b + 4 + sub * 4));
+        const int ww = static_cast<int>(uint32_t(lo) | (uint32_t(hi) << 16));
+        val = (dw * dx) * static_cast<float>(__dp4a(ww, xw, 0));
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, off);
+      }
+      if (lane == 0) {
+        smem_routed[slot][lc] = val * prob;
+      }
+    }
+  } else if (lane == 0) {
+#pragma unroll
+    for (int lc = 0; lc < kCols; ++lc) {
+      smem_routed[slot][lc] = 0.0f;
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < kCols) {
+    const int lc = threadIdx.x;
+    const int out_col = col_base + lc;
+    if (out_col < hidden) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kTopK; ++s) {
+        sum += smem_routed[s][lc];
+      }
+      out[static_cast<size_t>(token) * hidden + out_col] = __float2half_rn(sum);
+    }
+  }
+}
+
 template <int ColsPerCTA>
 __global__ __launch_bounds__(256) void mtp_q8_0_w2_reduce_kernel(
     half* __restrict__ out, const Q8_1* __restrict__ inter_q8,
@@ -300,7 +388,13 @@ void sm70_mtp_q8_0_moe_out(torch::Tensor out, torch::Tensor workspace,
             top_k);
   }
 
-  if (tokens < 4) {
+  if (inter_groups == 4 && top_k == 8) {
+    mtp_q8_0_w2_reduce_g4_k8_kernel<<<dim3((hidden + 31) / 32, tokens), 256, 0,
+                                      stream>>>(
+        reinterpret_cast<half*>(out.data_ptr()), inter_q8,
+        w2.data_ptr<uint8_t>(), topk_weights.data_ptr<float>(),
+        topk_ids.data_ptr<int32_t>(), num_experts, hidden);
+  } else if (tokens < 4) {
     mtp_q8_0_w2_reduce_kernel<8>
         <<<dim3((hidden + 7) / 8, tokens), 256, w2_smem, stream>>>(
             reinterpret_cast<half*>(out.data_ptr()), inter_q8,

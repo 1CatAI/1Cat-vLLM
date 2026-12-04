@@ -656,9 +656,18 @@ def enable_sm70_hcx(
             isinstance(down, torch.Tensor)
             and isinstance(up, torch.Tensor)
             and down.dtype == up.dtype == norm.dtype == torch.float16
-            and tuple(down.shape) == (336, 10240)
-            and tuple(up.shape) == (10240, 320)
-            and norm.numel() in (2560, 10240)
+            and (
+                (
+                    tuple(down.shape) == (336, 10240)
+                    and tuple(up.shape) == (10240, 320)
+                    and norm.numel() in (2560, 10240)
+                )
+                or (
+                    tuple(down.shape) == (272, 8192)
+                    and tuple(up.shape) == (8192, 256)
+                    and norm.numel() in (2048, 8192)
+                )
+            )
         ):
             status["reason"] = "requires_fp16_dense_hc_weights_and_norm"
             logger.info_once("SM70 HCX not admitted: %s.", status["reason"])

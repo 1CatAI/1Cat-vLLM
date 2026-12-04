@@ -1249,7 +1249,7 @@ class KernelConfig:
                     getattr(text, "hidden_size", None),
                     getattr(text, "hc_lowrank", None),
                 )
-                == (4, 2560, 320)
+                in ((4, 2560, 320), (4, 2048, 256))
                 and not self.sm70_hcx_diagnostics
                 and getattr(cfg, "lora_config", None) is None
             )
@@ -1270,7 +1270,7 @@ class KernelConfig:
                     getattr(text, "hidden_size", None),
                     getattr(text, "hc_lowrank", None),
                 )
-                == (4, 2560, 320)
+                in ((4, 2560, 320), (4, 2048, 256))
             ):
                 self.hc_weight_storage = "sharded"
                 self.hc_weight_storage_auto = True

@@ -288,7 +288,7 @@ __device__ __forceinline__ void select_row_e256_k8(const half* logits,
     if (lane < 8) {
       weights[lane] = 0.0f;
       ids[lane] = lane;
-      source[lane] = lane * m + row;
+      if (source != nullptr) source[lane] = lane * m + row;
     }
     return;
   }
@@ -339,7 +339,7 @@ __device__ __forceinline__ void select_row_e256_k8(const half* logits,
         : "f"(exponential), "f"(denominator));
     weights[lane] = norm_w;
     ids[lane] = 511 - static_cast<int>(own_winner & 511u);
-    source[lane] = lane * m + row;
+    if (source != nullptr) source[lane] = lane * m + row;
   }
 }
 
@@ -471,11 +471,15 @@ static __global__ void select_e256_k8_m8_kernel(
     }
     __syncthreads();
 
+    int cnt = 0;
+    int act = 0;
+    int w_cnt = 0;
+    int w_grp = 0;
     if (tid < 256) {
-      const int cnt = s_counts[tid];
-      const int act = cnt > 0 ? 1 : 0;
-      int w_cnt = cnt;
-      int w_grp = act;
+      cnt = s_counts[tid];
+      act = cnt > 0 ? 1 : 0;
+      w_cnt = cnt;
+      w_grp = act;
 #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
         const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
@@ -512,19 +516,6 @@ static __global__ void select_e256_k8_m8_kernel(
     __syncthreads();
 
     if (tid < 256) {
-      const int cnt = s_counts[tid];
-      const int act = cnt > 0 ? 1 : 0;
-      int w_cnt = cnt;
-      int w_grp = act;
-#pragma unroll
-      for (int off = 1; off < 32; off <<= 1) {
-        const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
-        const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
-        if (lane >= off) {
-          w_cnt += n_cnt;
-          w_grp += n_grp;
-        }
-      }
       const int base_cnt = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - cnt;
       const int base_grp = (warp > 0 ? s_warp_grp[warp - 1] : 0) + w_grp - act;
       s_offsets[tid] = base_cnt;
@@ -538,7 +529,7 @@ static __global__ void select_e256_k8_m8_kernel(
     __syncthreads();
 
     if (tid < 256) {
-      if (s_counts[tid] > 0) {
+      if (cnt > 0) {
         const int g = s_gidx[tid];
         gids[g] = tid;
         goff[g] = s_offsets[tid];
@@ -560,6 +551,102 @@ static __global__ void select_e256_k8_kernel(const half* logits, float* weights,
   if (row < m)
     select_row_e256_k8(logits + row * 256, weights + row * 8, ids + row * 8,
                        source + row * 8, m, row);
+}
+
+// Single-CTA fused Top-8 selection + O(1) skinny route planning for E=256,
+// 1 <= m <= 64 (num_slots <= 512). Replaces select + plan (2 launches + HBM
+// topk_ids roundtrip) with 1 launch for C=2/4/8 decode.
+static __global__ void select_and_plan_e256_k8_batch_kernel(
+    const half* __restrict__ logits, float* __restrict__ weights,
+    int* __restrict__ perm, int* __restrict__ gids, int* __restrict__ goff,
+    int m) {
+  __shared__ int s_ids[512];
+  __shared__ int s_counts[256];
+  __shared__ int s_offsets[256];
+  __shared__ int s_gidx[256];
+  __shared__ int s_warp_cnt[8];
+  __shared__ int s_warp_grp[8];
+
+  const int tid = threadIdx.x;  // 0..255
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  s_counts[tid] = 0;
+
+  for (int row = warp; row < m; row += 8) {
+    select_row_e256_k8(logits + row * 256, weights + row * 8, s_ids + row * 8,
+                       nullptr, m, row);
+  }
+  __syncthreads();
+
+  const int num_slots = m * 8;
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    if (e >= 0 && e < 256) atomicAdd(&s_counts[e], 1);
+  }
+  __syncthreads();
+
+  const int cnt = s_counts[tid];
+  const int act = cnt > 0 ? 1 : 0;
+  int w_cnt = cnt;
+  int w_grp = act;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n_cnt = __shfl_up_sync(0xffffffffu, w_cnt, off);
+    const int n_grp = __shfl_up_sync(0xffffffffu, w_grp, off);
+    if (lane >= off) {
+      w_cnt += n_cnt;
+      w_grp += n_grp;
+    }
+  }
+  if (lane == 31) {
+    s_warp_cnt[warp] = w_cnt;
+    s_warp_grp[warp] = w_grp;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    int bc = lane < 8 ? s_warp_cnt[lane] : 0;
+    int bg = lane < 8 ? s_warp_grp[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int nc = __shfl_up_sync(0xffffffffu, bc, off);
+      const int ng = __shfl_up_sync(0xffffffffu, bg, off);
+      if (lane >= off) {
+        bc += nc;
+        bg += ng;
+      }
+    }
+    if (lane < 8) {
+      s_warp_cnt[lane] = bc;
+      s_warp_grp[lane] = bg;
+    }
+  }
+  __syncthreads();
+
+  const int base_cnt = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - cnt;
+  const int base_grp = (warp > 0 ? s_warp_grp[warp - 1] : 0) + w_grp - act;
+  s_offsets[tid] = base_cnt;
+  s_gidx[tid] = base_grp;
+
+  for (int i = tid; i < num_slots; i += 256) {
+    gids[i] = 0;
+    goff[i] = num_slots;
+  }
+  if (tid == 0) goff[num_slots] = num_slots;
+  __syncthreads();
+
+  if (cnt > 0) {
+    const int g = s_gidx[tid];
+    gids[g] = tid;
+    goff[g] = s_offsets[tid];
+  }
+  __syncthreads();
+
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    const int pos = atomicAdd(&s_offsets[e], 1);
+    perm[pos] = i;
+  }
 }
 
 // Single-CTA deterministic routing planner for E <= 256, num_slots <= 512.

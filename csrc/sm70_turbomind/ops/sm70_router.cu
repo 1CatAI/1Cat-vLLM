@@ -106,10 +106,10 @@ void select_and_plan_e256_k8(torch::Tensor weights, torch::Tensor perm,
                              torch::Tensor logits) {
   TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kHalf &&
                   logits.is_contiguous() && logits.dim() == 2 &&
-                  logits.size(0) >= 1 && logits.size(0) <= 8 &&
+                  logits.size(0) >= 1 && logits.size(0) <= 64 &&
                   logits.size(1) == 256 &&
                   reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0,
-              "Expected 8B-aligned CUDA FP16 router logits [1..8,256]");
+              "Expected 8B-aligned CUDA FP16 router logits [1..64,256]");
   const c10::cuda::CUDAGuard guard(logits.device());
   check_sm70();
   const int m = static_cast<int>(logits.size(0));
@@ -125,12 +125,20 @@ void select_and_plan_e256_k8(torch::Tensor weights, torch::Tensor perm,
           goff.device() == logits.device() && goff.scalar_type() == at::kInt &&
           goff.is_contiguous() && goff.numel() == num_slots + 1,
       "Expected contiguous CUDA outputs for select_and_plan_e256_k8");
-  const int threads = m * 64 < 256 ? 256 : m * 64;
-  vllm::sm70_router::select_e256_k8_m8_kernel<true>
-      <<<1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
-          reinterpret_cast<const half*>(logits.data_ptr()),
-          weights.data_ptr<float>(), nullptr, nullptr, perm.data_ptr<int>(),
-          gids.data_ptr<int>(), goff.data_ptr<int>(), m);
+  if (m <= 8) {
+    const int threads = m * 64 < 256 ? 256 : m * 64;
+    vllm::sm70_router::select_e256_k8_m8_kernel<true>
+        <<<1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<const half*>(logits.data_ptr()),
+            weights.data_ptr<float>(), nullptr, nullptr, perm.data_ptr<int>(),
+            gids.data_ptr<int>(), goff.data_ptr<int>(), m);
+  } else {
+    vllm::sm70_router::select_and_plan_e256_k8_batch_kernel<<<
+        1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const half*>(logits.data_ptr()),
+        weights.data_ptr<float>(), perm.data_ptr<int>(), gids.data_ptr<int>(),
+        goff.data_ptr<int>(), m);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void plan_skinny_routes_e256(torch::Tensor perm, torch::Tensor gids,

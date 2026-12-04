@@ -641,6 +641,210 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
   }
 }
 
+// 3-in-1 fused W2 + shared_down_gated + weighted_reduce for Qwen4-35B TP4
+// decode (K=128, N=2048, topk=8, 1 <= M <= 40).
+// Grid = <<<64, 1024>>> (32 warps/CTA):
+//   - Warps 0..27 (28 warps): grouped NVFP4 W2 directly into smem
+//     `values[MaxM*8][32]` (ZERO y2 HBM write/read!).
+//   - Warps 28..31 (4 warps, 128 threads): `shared_down_gated` in parallel via
+//     `bar.sync 1, 128`, writing `s_shared[MaxM][32]`.
+//   - Single `__syncthreads()` joins both halves; epilogue outputs
+//     `half(weighted_routed) + shared_h` directly into `out[M, 2048]`.
+template <int MaxM, int SCALE_MODE = SCALE_NVFP4_FP8_16>
+__global__ void __launch_bounds__(1024, 1)
+    skinny_nvfp4_moe_qpn_w2_reduce_shared(
+        const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
+        const float* __restrict__ gscales, const half* __restrict__ inter,
+        const float* __restrict__ topk_weights, const int* __restrict__ perm,
+        const int* __restrict__ gids, const int* __restrict__ goff,
+        const half* __restrict__ hidden_x, const half* __restrict__ shared_act,
+        const half* __restrict__ shared_down_w,
+        const half* __restrict__ shared_gate_w, half* __restrict__ out,
+        int tokens) {
+  constexpr int kHidden = 2048;
+  constexpr int kInter = 128;
+  constexpr int kTopK = 8;
+  constexpr int kNTiles = kHidden / 32;  // 64
+  constexpr int kW2Warps = 28;
+  constexpr int kSG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? 4 : 8;
+
+  __shared__ __align__(16) half values[MaxM * kTopK][32];
+  __shared__ half s_gate[MaxM];
+  __shared__ __align__(16) half s_act[MaxM][kInter + 8];
+  __shared__ float s_sh_red[3][8][32];
+  __shared__ __align__(16) half s_shared[MaxM][32];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int tile = blockIdx.x;
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int col = qp * 8 + r;
+  const int num_slots = tokens * kTopK;
+
+  if (warp < kW2Warps) {
+    for (int grp = warp; grp < num_slots; grp += kW2Warps) {
+      const int beg = goff[grp];
+      const int cnt = goff[grp + 1] - beg;
+      if (cnt <= 0) break;
+      const int e = gids[grp];
+      const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
+                        ((size_t)e * kNTiles + tile) * 8 * 32 + lane;
+      const uint8_t* sb =
+          qscales + ((size_t)e * kNTiles + tile) * kSG * 32 + lane;
+      const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
+
+      for (int base = 0; base < cnt; base += 8) {
+        const int rows = min(8, cnt - base);
+        const int my_slot = r < rows ? perm[beg + base + r] : 0;
+        const half* xr =
+            r < rows ? (inter + (size_t)my_slot * kInter) : nullptr;
+
+        float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        uint2 q_next = __ldcs(cb);
+        uint8_t s_next = group_scale_byte<SCALE_MODE>(sb, 0);
+#pragma unroll
+        for (int g = 0; g < 8; g++) {
+          const uint2 q2 = q_next;
+          const uint8_t sb_val = s_next;
+          if (g + 1 < 8) {
+            q_next = __ldcs(cb + (size_t)(g + 1) * 32);
+            s_next = group_scale_byte<SCALE_MODE>(sb, g + 1);
+          }
+          const half2 sc2 = __hmul2(decode_scale<SCALE_MODE>(sb_val), gm2);
+          half2 bq[8];
+          dequant8_tm(q2.x, sc2, bq + 0);
+          dequant8_tm(q2.y, sc2, bq + 4);
+          const unsigned* B = reinterpret_cast<const unsigned*>(bq);
+          uint4 a01 = make_uint4(0, 0, 0, 0), a23 = make_uint4(0, 0, 0, 0);
+          if (xr) {
+            a01 = __ldg(reinterpret_cast<const uint4*>(xr + g * 16));
+            a23 = __ldg(reinterpret_cast<const uint4*>(xr + g * 16 + 8));
+          }
+          const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
+          const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
+          SKINNY_MMA_8N8K4(c, A0[0], A0[1], B[0], B[1]);
+          SKINNY_MMA_8N8K4(c, A0[2], A0[3], B[2], B[3]);
+          SKINNY_MMA_8N8K4(c, A1[0], A1[1], B[4], B[5]);
+          SKINNY_MMA_8N8K4(c, A1[2], A1[3], B[6], B[7]);
+        }
+
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+          const int src_lane = (row & 3) | ((row & 4) << 2);
+          const int slot = __shfl_sync(0xffffffffu, my_slot, src_lane);
+          if (row < rows) {
+            const int cc =
+                qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+            values[slot][cc] = __float2half_rn(c[i]);
+          }
+        }
+      }
+    }
+  } else {
+    // Warps 28..31 (4 warps = 128 threads): shared_down_gated overlapped with
+    // W2.
+    const int sw = warp - kW2Warps;
+    const int stid = sw * 32 + lane;
+    for (int rr = sw; rr < tokens; rr += 4) {
+      const half* xrow = hidden_x + (size_t)rr * kHidden;
+      float gsum = 0.0f;
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const uint4 gw = __ldg(reinterpret_cast<const uint4*>(
+            shared_gate_w + (s * 32 + lane) * 8));
+        const uint4 xv =
+            __ldg(reinterpret_cast<const uint4*>(xrow + (s * 32 + lane) * 8));
+        const half* xh = reinterpret_cast<const half*>(&xv);
+        const half* wh = reinterpret_cast<const half*>(&gw);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          gsum = __fmaf_rn(__half2float(xh[j]), __half2float(wh[j]), gsum);
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1)
+        gsum = __fadd_rn(gsum, __shfl_down_sync(0xffffffffu, gsum, off));
+      if (lane == 0) {
+        const float rounded = __half2float(__float2half_rn(gsum));
+        s_gate[rr] = __float2half_rn(1.0f / (1.0f + expf(-rounded)));
+      }
+    }
+    for (int idx = stid * 8; idx < tokens * kInter; idx += 128 * 8) {
+      const int rr = idx / kInter, kk = idx % kInter;
+      *reinterpret_cast<uint4*>(&s_act[rr][kk]) =
+          __ldg(reinterpret_cast<const uint4*>(shared_act +
+                                               (size_t)rr * kInter + kk));
+    }
+    // Load shared_down_w once into registers and reuse across all 8-row groups.
+    const half* wrow = shared_down_w + (size_t)(tile * 32 + col) * kInter;
+    uint4 wlo[2], whi[2];
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const int g = sw * 2 + s;
+      wlo[s] = __ldcs(reinterpret_cast<const uint4*>(wrow + g * 16));
+      whi[s] = __ldcs(reinterpret_cast<const uint4*>(wrow + g * 16 + 8));
+    }
+    asm volatile("bar.sync 1, 128;" ::: "memory");
+
+    for (int first_row = 0; first_row < tokens; first_row += 8) {
+      const int gm = min(8, tokens - first_row);
+      float sh_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int s = 0; s < 2; ++s) {
+        const int g = sw * 2 + s;
+        uint4 a = make_uint4(0, 0, 0, 0), b = a;
+        if (r < gm) {
+          a = *reinterpret_cast<const uint4*>(&s_act[first_row + r][g * 16]);
+          b = *reinterpret_cast<const uint4*>(
+              &s_act[first_row + r][g * 16 + 8]);
+        }
+        SKINNY_MMA_8N8K4(sh_acc, a.x, a.y, wlo[s].x, wlo[s].y);
+        SKINNY_MMA_8N8K4(sh_acc, a.z, a.w, wlo[s].z, wlo[s].w);
+        SKINNY_MMA_8N8K4(sh_acc, b.x, b.y, whi[s].x, whi[s].y);
+        SKINNY_MMA_8N8K4(sh_acc, b.z, b.w, whi[s].z, whi[s].w);
+      }
+      if (first_row > 0) asm volatile("bar.sync 1, 128;" ::: "memory");
+      if (sw > 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s_sh_red[sw - 1][i][lane] = sh_acc[i];
+      }
+      asm volatile("bar.sync 1, 128;" ::: "memory");
+      if (sw == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+          const int cc =
+              qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+          if (rr < gm) {
+            float sum = sh_acc[i];
+#pragma unroll
+            for (int w = 0; w < 3; ++w)
+              sum = __fadd_rn(sum, s_sh_red[w][i][lane]);
+            s_shared[first_row + rr][cc] =
+                __hmul(__float2half_rn(sum), s_gate[first_row + rr]);
+          }
+        }
+      }
+    }
+  }
+
+  __syncthreads();
+  for (int idx = tid; idx < tokens * 32; idx += 1024) {
+    const int token = idx >> 5, cc = idx & 31;
+    float weighted = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < kTopK; ++slot) {
+      weighted = fmaf(__half2float(values[token * kTopK + slot][cc]),
+                      __ldg(topk_weights + token * kTopK + slot), weighted);
+    }
+    const half routed_h = __float2half_rn(weighted);
+    const half shared_h = s_shared[token][cc];
+    out[(size_t)token * kHidden + tile * 32 + cc] = __float2half_rn(
+        __fadd_rn(__half2float(routed_h), __half2float(shared_h)));
+  }
+}
+
 // y_slots[S, N] (S = tokens*topk, slot-major) = x[row(slot)] @ W[expert(slot)]
 // with W in per-expert QPN fragment order (see qpn_prepack).
 
@@ -896,13 +1100,77 @@ void skinny_moe_qpn_w13_silu_sm70(torch::Tensor x, torch::Tensor qcodes,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void skinny_moe_qpn_w2_reduce_shared_sm70(
+    torch::Tensor out, torch::Tensor inter, torch::Tensor qcodes,
+    torch::Tensor qscales, torch::Tensor gscales, torch::Tensor topk_weights,
+    torch::Tensor perm, torch::Tensor gids, torch::Tensor goff,
+    torch::Tensor hidden_x, torch::Tensor shared_act,
+    torch::Tensor shared_down_w, torch::Tensor shared_gate_w,
+    int64_t scale_mode) {
+  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kHalf &&
+              out.is_contiguous() && out.dim() == 2 && out.size(1) == 2048);
+  const c10::cuda::CUDAGuard device_guard(out.device());
+  const int64_t T = out.size(0);
+  TORCH_CHECK(T >= 1 && T <= 40, "w2_reduce_shared supports M 1..40, got ", T);
+  const int64_t S = T * 8;
+  TORCH_CHECK(inter.size(0) == S && inter.size(1) == 128 &&
+              inter.is_contiguous() && hidden_x.size(0) == T &&
+              hidden_x.size(1) == 2048 && hidden_x.is_contiguous() &&
+              shared_act.size(0) == T && shared_act.size(1) == 128 &&
+              shared_act.is_contiguous() && shared_down_w.size(0) == 2048 &&
+              shared_down_w.size(1) == 128 && shared_down_w.is_contiguous() &&
+              shared_gate_w.numel() == 2048 && shared_gate_w.is_contiguous() &&
+              topk_weights.numel() == S && topk_weights.is_contiguous());
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+#define LAUNCH_W2_RS(MAXM, SMv)                                              \
+  skinny_nvfp4_moe_qpn_w2_reduce_shared<MAXM, SMv><<<64, 1024, 0, stream>>>( \
+      qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),               \
+      gscales.data_ptr<float>(),                                             \
+      reinterpret_cast<const half*>(inter.data_ptr<at::Half>()),             \
+      topk_weights.data_ptr<float>(), perm.data_ptr<int>(),                  \
+      gids.data_ptr<int>(), goff.data_ptr<int>(),                            \
+      reinterpret_cast<const half*>(hidden_x.data_ptr<at::Half>()),          \
+      reinterpret_cast<const half*>(shared_act.data_ptr<at::Half>()),        \
+      reinterpret_cast<const half*>(shared_down_w.data_ptr<at::Half>()),     \
+      reinterpret_cast<const half*>(shared_gate_w.data_ptr<at::Half>()),     \
+      reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)T)
+
+#define LAUNCH_W2_RS_M(MAXM)                   \
+  do {                                         \
+    if (scale_mode == SCALE_MXFP4_E8M0_32)     \
+      LAUNCH_W2_RS(MAXM, SCALE_MXFP4_E8M0_32); \
+    else                                       \
+      LAUNCH_W2_RS(MAXM, SCALE_NVFP4_FP8_16);  \
+  } while (0)
+
+  if (T <= 8) {
+    LAUNCH_W2_RS_M(8);
+  } else if (T <= 24) {
+    LAUNCH_W2_RS_M(24);
+  } else {
+    LAUNCH_W2_RS_M(40);
+  }
+#undef LAUNCH_W2_RS_M
+#undef LAUNCH_W2_RS
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "skinny_moe_qpn_w13_silu_sm70(Tensor x, Tensor qcodes, Tensor qscales, "
       "Tensor gscales, Tensor perm, Tensor gids, Tensor goff, int topk, "
       "Tensor(a!) inter_slots, int num_tokens, int splitk, int scale_mode) "
       "-> ()");
+  m.def(
+      "skinny_moe_qpn_w2_reduce_shared_sm70(Tensor(a!) out, Tensor inter, "
+      "Tensor qcodes, Tensor qscales, Tensor gscales, Tensor topk_weights, "
+      "Tensor perm, Tensor gids, Tensor goff, Tensor hidden_x, "
+      "Tensor shared_act, Tensor shared_down_w, Tensor shared_gate_w, "
+      "int scale_mode) -> ()");
 }
 TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("skinny_moe_qpn_w13_silu_sm70", &skinny_moe_qpn_w13_silu_sm70);
+  m.impl("skinny_moe_qpn_w2_reduce_shared_sm70",
+         &skinny_moe_qpn_w2_reduce_shared_sm70);
 }

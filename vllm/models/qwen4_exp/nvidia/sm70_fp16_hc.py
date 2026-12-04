@@ -934,15 +934,21 @@ __all__ = [
 def _unpack_hc_storage(down: torch.Tensor, up: torch.Tensor):
     """Recover local checkpoint rows, never the full replicated matrices."""
     if down.ndim == 6:
+        nc = down.shape[0]
+        kd = nc * 128
+        hd = nc * 32
+        up_warps = up.shape[1]
+        lora = up_warps * 64
+        copy_rows = 72 if hd == 2048 else 88
         return (
-            down.reshape(80, 3, 2, 2, 2, 2, 2, 4, 4, 8)
+            down.reshape(nc, 3, 2, 2, 2, 2, 2, 4, 4, 8)
             .permute(1, 7, 6, 8, 2, 3, 0, 4, 5, 9)
             .contiguous()
-            .reshape(96, 10240)[:88],
-            up.reshape(80, 5, 4, 2, 2, 4, 4, 8)
+            .reshape(96, kd)[:copy_rows],
+            up.reshape(nc, up_warps, 4, 2, 2, 4, 4, 8)
             .permute(5, 0, 4, 6, 1, 2, 3, 7)
             .contiguous()
-            .reshape(2560, 320),
+            .reshape(hd, lora),
         )
     kd = down.shape[1] * 16
     hd = kd // 4
