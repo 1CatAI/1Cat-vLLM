@@ -706,7 +706,9 @@ def ple_disk_offload_requested() -> bool:
     """Whether legacy disk offload was explicitly requested before VllmConfig init."""
     from vllm.config.execution_policy import PlePlacementPolicy
 
-    return bool(getattr(envs, PlePlacementPolicy.aliases["disk"], False))
+    policy = PlePlacementPolicy()
+    policy.resolve()
+    return bool(policy.disk)
 
 
 def ple_host_reserve_bytes(host_total_bytes: int, *, policy=None) -> int:
