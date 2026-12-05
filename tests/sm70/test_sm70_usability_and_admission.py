@@ -527,3 +527,81 @@ def test_align_mode_snaps_auto_block_size_to_mamba_grid():
     assert snapped == 1024
     assert grid % snapped == 0
     assert snapped % block_step == 0
+
+
+def test_preflight_admission_qwen4_ple_offload_modes_on_32gb_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    import vllm.models.qwen4_exp.common.ple as ple
+
+    model_dir = tmp_path / "Qwen4-35B-A3B-NVFP4"
+    model_dir.mkdir()
+    (model_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 44 * _GIB},
+                "weight_map": {
+                    "model.language_model.layers.1.ple.ple_embedding."
+                    "ngram_embedding.shard_0.weight": "ple.safetensors",
+                    "model.language_model.layers.0.mlp.weight": "body.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with open(model_dir / "ple.safetensors", "wb") as f:
+        f.truncate(19 * _GIB)
+    with open(model_dir / "body.safetensors", "wb") as f:
+        f.truncate(25 * _GIB)
+
+    model_cfg = SimpleNamespace(
+        model=str(model_dir),
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        max_model_len=131072,
+        hf_text_config=SimpleNamespace(
+            layer_types=["linear_attention"] * 30 + ["full_attention"] * 10,
+            num_hidden_layers=40,
+            ple_layer_ids=[2],
+            ple_embed_dim=1024,
+            ngram_vocab_size_base=5000000,
+            ngram_size=5,
+        ),
+    )
+    hw_32g = _make_hw(
+        gpu_count=4,
+        vram_gib=32.0,
+        free_gib=31.0,
+        host_total_gib=32.0,
+        host_avail_gib=22.0,
+    )
+    monkeypatch.setattr(ple, "total_host_bytes", lambda: 32 * _GIB)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda: 22 * _GIB)
+
+    # Auto mode on a 32 GiB host falls back to disk-mmap (~1.5 GiB RAM) -> admits.
+    args_auto = _make_engine_args(
+        model=str(model_dir), tensor_parallel_size=4, ple_offload="auto"
+    )
+    rep_auto = run_sm70_preflight_admission(
+        args_auto, model_cfg, hardware=hw_32g, mode="enforce"
+    )
+    assert rep_auto.status == "admit"
+    assert rep_auto.estimated_host_ram_gib < 10.0
+
+    # Explicit disk mode on 32 GiB host -> admits.
+    args_disk = _make_engine_args(
+        model=str(model_dir), tensor_parallel_size=4, ple_offload="disk"
+    )
+    rep_disk = run_sm70_preflight_admission(
+        args_disk, model_cfg, hardware=hw_32g, mode="enforce"
+    )
+    assert rep_disk.status == "admit"
+    assert rep_disk.estimated_host_ram_gib < 10.0
+
+    # Explicit ram mode on 32 GiB host -> rejects with --ple-offload disk hint.
+    args_ram = _make_engine_args(
+        model=str(model_dir), tensor_parallel_size=4, ple_offload="ram"
+    )
+    with pytest.raises(RuntimeError, match="--ple-offload disk"):
+        run_sm70_preflight_admission(
+            args_ram, model_cfg, hardware=hw_32g, mode="enforce"
+        )

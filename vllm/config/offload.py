@@ -11,6 +11,7 @@ from vllm.config.execution_policy import PlePlacementPolicy
 from vllm.config.utils import config
 
 OffloadBackend = Literal["auto", "uva", "prefetch"]
+PleOffloadMode = Literal["auto", "disk", "ram"]
 
 
 @config
@@ -86,6 +87,18 @@ class OffloadConfig:
 
     ple: PlePlacementPolicy = Field(default_factory=PlePlacementPolicy)
     """Per-engine execution decisions and initialization provenance."""
+
+    ple_offload: PleOffloadMode = "auto"
+    """Placement mode for per-layer embedding (PLE) n-gram tables. Options:
+    - "auto": Keep PLE tables in pinned host RAM (0 GiB GPU VRAM) when cgroup-
+      and RLIMIT_MEMLOCK-aware available physical memory safely holds the full
+      table alongside worker overhead; otherwise offload to file-backed disk
+      mmap (~1.5 GiB row cache, 0 GiB GPU VRAM).
+    - "disk": Always offload PLE tables to file-backed disk mmap via the CPU
+      offload worker (0 GiB GPU VRAM, 0 GiB pinned host RAM, ~1.5 GiB cache).
+    - "ram": Keep PLE tables in pinned host RAM (0 GiB GPU VRAM, fastest cold
+      prefill and decode; requires sufficient host RAM and memlock budget).
+    """
 
     offload_backend: OffloadBackend = "auto"
     """The backend for weight offloading. Options:

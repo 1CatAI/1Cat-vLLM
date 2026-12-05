@@ -114,19 +114,27 @@ def checkpoint_kv_quant_allowed(cfg: VllmConfig) -> bool:
 
 
 def _apply_sm70_qwen38_disk_ple_defaults(
-    parallel_config: ParallelConfig, *, defaults, model: str | None = None
+    parallel_config: ParallelConfig,
+    *,
+    defaults,
+    model: str | None = None,
+    offload_mode: str = "auto",
 ) -> tuple[str, float | None]:
-    """Select full pinned-host, hybrid, or disk PLE placement for SM70.
+    """Select full pinned-host or disk-mmap PLE placement for SM70.
 
-    When the full PLE table fits in pinned host RAM (0 GiB GPU VRAM, 0 disk
-    rows), both decode and prefill gather from pinned-host shards without
-    spawning a disk-backed PleOffloadWorker. Otherwise falls back to hybrid
-    or disk-mmap offload and initializes the offload IPC endpoint.
+    Respects ``--ple-offload`` (``auto``, ``disk``, ``ram``). When the full PLE
+    table safely fits in pinned host RAM (0 GiB GPU VRAM, 0 disk rows), both
+    decode and prefill gather from pinned-host shards without spawning a
+    disk-backed PleOffloadWorker. Otherwise falls back to disk-mmap offload
+    (~1.5 GiB row cache, 0 GiB GPU VRAM) and initializes the offload IPC path.
     """
     from vllm.models.qwen4_exp.common.ple import apply_sm70_ple_defaults
 
     mode, host_gib = apply_sm70_ple_defaults(
-        defaults, model, parallel_config.tensor_parallel_size
+        defaults,
+        model,
+        parallel_config.tensor_parallel_size,
+        offload_mode=offload_mode,
     )
     if mode != "pinned":
         # ParallelConfig is validated before these model-aware defaults are
@@ -479,31 +487,64 @@ def apply_runtime_policy_defaults(self):
                 )
             )
         ):
-            # Host KV already holds history in pinned memory, and the device
-            # shards of a hybrid PLE table leave its state pool too little VRAM.
+            # Host KV already holds history in pinned memory, so auto mode
+            # keeps PLE on disk unless the user explicitly requested --ple-offload ram.
             host_kv = self.kernel_config.qsa_host_kv
+            ple_offload_mode = getattr(self.offload_config, "ple_offload", "auto")
             ple_mode, host_gib = _apply_sm70_qwen38_disk_ple_defaults(
                 self.parallel_config,
                 defaults=defaults,
-                model=None if host_kv else self.model_config.model,
+                model=(
+                    None
+                    if (host_kv and ple_offload_mode == "auto")
+                    else self.model_config.model
+                ),
+                offload_mode=ple_offload_mode,
             )
             if ple_mode == "pinned":
                 logger.info_once(
-                    "Auto-enabling full pinned-host PLE for the SM70 Qwen3.8 "
-                    "dual-compile lane: both decode and prefill gather %s GiB "
-                    "pinned-host shards per rank (0.0 GiB GPU VRAM, no disk "
-                    "offload worker).",
-                    host_gib,
+                    "Enabled full pinned-host PLE (ple_offload=%s): both decode "
+                    "and prefill gather %s GiB pinned-host shards per rank "
+                    "(0.0 GiB GPU VRAM, no disk offload worker).",
+                    ple_offload_mode,
+                    host_gib if host_gib is not None else "auto",
                 )
             else:
                 logger.info_once(
-                    "Auto-enabling %s PLE for the SM70 Qwen3.8 dual-compile lane: %s.",
-                    "disk-mmap" if host_gib is None else "hybrid",
-                    "bounded result staging, no resident table"
-                    if host_gib is None
-                    else f"decode gathers {host_gib} GiB pinned-host/device shards "
-                    "per rank, prefill reads the disk-backed table",
+                    "Enabled disk-mmap PLE (ple_offload=%s): bounded row cache "
+                    "(~1.5 GiB host RAM, 0.0 GiB GPU VRAM, no pinned table).",
+                    ple_offload_mode,
                 )
+        elif (
+            getattr(self.offload_config, "ple_offload", "auto") in ("disk", "ram")
+            and getattr(
+                getattr(self.model_config, "hf_text_config", None),
+                "ple_layer_ids",
+                None,
+            )
+            and self.parallel_config.pipeline_parallel_size == 1
+            and not any(
+                name in defaults
+                for name in (
+                    "VLLM_SM70_QWEN38_HYBRID_PLE",
+                    "VLLM_PLE_CPU_OFFLOAD",
+                    "VLLM_PLE_DISK_OFFLOAD",
+                )
+            )
+        ):
+            ple_offload_mode = self.offload_config.ple_offload
+            ple_mode, host_gib = _apply_sm70_qwen38_disk_ple_defaults(
+                self.parallel_config,
+                defaults=defaults,
+                model=self.model_config.model,
+                offload_mode=ple_offload_mode,
+            )
+            logger.info_once(
+                "Applied explicit --ple-offload %s placement (mode=%s, host_gib=%s).",
+                ple_offload_mode,
+                ple_mode,
+                host_gib,
+            )
     qualification = self.apply_model_runtime_defaults(
         defaults, "verifier", is_sm70=is_sm70
     )

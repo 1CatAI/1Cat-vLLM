@@ -525,6 +525,8 @@ def test_sm70_qwen4_full_pinned_ple_disables_offload_worker(monkeypatch, tmp_pat
         f.truncate(19 * gib)
 
     monkeypatch.setattr(ple, "total_host_bytes", lambda: 64 * gib)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda: 56 * gib)
+    monkeypatch.setattr(ple, "memlock_limit_bytes", lambda: None)
     cfg = engine(tp=4, spec="dflash")
     cfg.model_config.model = str(tmp_path)
     cfg.model_config.quantization = "fp8"
@@ -533,3 +535,14 @@ def test_sm70_qwen4_full_pinned_ple_disables_offload_worker(monkeypatch, tmp_pat
     assert not cfg.offload_config.ple.disk
     assert not cfg.offload_config.ple.hybrid
     assert cfg.offload_config.ple.host_gib == 4.75
+
+    # Explicit --ple-offload disk overrides ample host RAM cleanly.
+    cfg_disk = engine(tp=4, spec="dflash")
+    cfg_disk.model_config.model = str(tmp_path)
+    cfg_disk.model_config.quantization = "fp8"
+    cfg_disk.offload_config.ple_offload = "disk"
+    apply(cfg_disk, monkeypatch)
+    assert cfg_disk.offload_config.ple.cpu is True
+    assert cfg_disk.offload_config.ple.disk is True
+    assert cfg_disk.offload_config.ple.hybrid is False
+    assert cfg_disk.offload_config.ple.host_gib is None
