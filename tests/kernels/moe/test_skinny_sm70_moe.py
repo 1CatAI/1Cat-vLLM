@@ -937,7 +937,11 @@ def _triton_steps_in_torch(monkeypatch) -> None:
             )
         )
 
-    monkeypatch.setattr(skinny_moe_module, "group_routing", group_routing_reference)
+    monkeypatch.setattr(
+        skinny_moe_module,
+        "group_routing",
+        lambda topk_ids, num_experts: group_routing_reference(topk_ids),
+    )
     monkeypatch.setattr(skinny_moe_module, "_mtp_weighted_reduce", reduce_reference)
 
 

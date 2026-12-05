@@ -12,12 +12,18 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-# Slots one program sorts (one warp, a register/shuffle bitonic sort): one decode
-# token has 8, a speculative verify of 16 tokens 128.
-_MAX_KERNEL_SLOTS = 128
-# A single warp keeps the sort and the barrier below inside shuffles; more warps
-# only add shared-memory round trips for at most 128 keys.
-_NUM_WARPS = 1
+# Up to this many slots one program sorts the whole routing: one warp (a
+# register/shuffle bitonic sort) up to 128 slots, the 8 of a decode token to
+# the 128 of a 16-token speculative verify; more warps up to 512 slots.
+_ONE_WARP_SLOTS = 128
+_ONE_PROGRAM_SLOTS = 512
+_ONE_PROGRAM_WARPS = 8
+# Larger routings are counted and placed per block of slots by many programs.
+_SLOTS_PER_BLOCK = 256
+_BLOCK_WARPS = 4
+# Rows of the per-block expert counts one placement program sums per loop step;
+# more rows spill registers at 512 experts.
+_COUNT_ROWS_PER_STEP = 8
 
 
 def group_routing_reference(
@@ -79,28 +85,169 @@ def _group_routing_kernel(
     tl.store(goff_ptr + num_slots, num_slots)
 
 
-def group_routing(
-    topk_ids: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sort order, group experts and group offsets of a routing, int32 tensors
-    of ``S``, ``S`` and ``S + 1`` entries (``S`` = token x top-k slots)."""
-    num_slots = topk_ids.numel()
-    if num_slots > _MAX_KERNEL_SLOTS:
-        return group_routing_reference(topk_ids)
-    device = topk_ids.device
+@triton.jit
+def _block_counts_kernel(
+    ids_ptr,
+    counts_ptr,
+    num_slots,
+    BLOCK: tl.constexpr,
+    EXPERTS: tl.constexpr,
+):
+    # counts[block, expert]: how many slots of this block route to the expert.
+    block = tl.program_id(0)
+    slot = block * BLOCK + tl.arange(0, BLOCK)
+    valid = slot < num_slots
+    expert = tl.load(ids_ptr + slot, mask=valid, other=0).to(tl.int32)
+    counts = tl.histogram(expert, EXPERTS, mask=valid)
+    tl.store(counts_ptr + block * EXPERTS + tl.arange(0, EXPERTS), counts)
+
+
+@triton.jit
+def _place_block_kernel(
+    ids_ptr,
+    counts_ptr,
+    perm_ptr,
+    gids_ptr,
+    goff_ptr,
+    num_slots,
+    num_blocks,
+    BLOCK: tl.constexpr,
+    LOG2_BLOCK: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    block = tl.program_id(0)
+    expert_index = tl.arange(0, EXPERTS)
+    # Over all blocks: each expert's slot total, the slots it has in the blocks
+    # before this one, and its slots in this block. The sorted order is
+    # expert-major, then block, then slot, which is the stable order by expert.
+    total = tl.zeros([EXPERTS], dtype=tl.int32)
+    before = tl.zeros([EXPERTS], dtype=tl.int32)
+    own = tl.zeros([EXPERTS], dtype=tl.int32)
+    for first_row in range(0, num_blocks, ROWS):
+        row = first_row + tl.arange(0, ROWS)
+        counts = tl.load(
+            counts_ptr + row[:, None] * EXPERTS + expert_index[None, :],
+            mask=(row < num_blocks)[:, None],
+            other=0,
+        )
+        total += tl.sum(counts, axis=0)
+        before += tl.sum(tl.where((row < block)[:, None], counts, 0), axis=0)
+        own += tl.sum(tl.where((row == block)[:, None], counts, 0), axis=0)
+    expert_start = tl.cumsum(total, axis=0) - total
+    # Sorted position = start of the expert + its slots in earlier blocks + the
+    # slot's rank among this block's slots of the same expert. The block sort
+    # below yields expert-start-in-block + rank, so subtract the former.
+    shift = expert_start + before - (tl.cumsum(own, axis=0) - own)
+
+    local = tl.arange(0, BLOCK)
+    slot = block * BLOCK + local
+    valid = slot < num_slots
+    expert = tl.load(ids_ptr + slot, mask=valid, other=0).to(tl.int32)
+    # The key packing of _group_routing_kernel: distinct, so the sort is stable.
+    key = tl.where(valid, expert * BLOCK + local, 0x7FFFFFFF)
+    ordered = tl.sort(key)
+    sorted_valid = local < num_slots - block * BLOCK
+    sorted_expert = tl.where(sorted_valid, ordered >> LOG2_BLOCK, 0)
+    position = tl.gather(shift, sorted_expert, axis=0) + local
+    tl.store(
+        perm_ptr + position,
+        block * BLOCK + (ordered & (BLOCK - 1)),
+        mask=sorted_valid,
+    )
+
+    # Group rows: block 0 writes the used ones, every block the unused ones of
+    # its own slot range, so no two programs write the same row.
+    used = total > 0
+    group = tl.cumsum(used.to(tl.int32), axis=0) - 1
+    num_groups = tl.sum(used.to(tl.int32), axis=0)
+    first_block = block == 0
+    tl.store(goff_ptr + group, expert_start, mask=used & first_block)
+    tl.store(gids_ptr + group, expert_index, mask=used & first_block)
+    unused = valid & (slot >= num_groups)
+    tl.store(goff_ptr + slot, num_slots, mask=unused)
+    tl.store(gids_ptr + slot, 0, mask=unused)
+    tl.store(goff_ptr + num_slots, num_slots, mask=first_block)
+
+
+def _route_in_one_program(
+    flat_ids: torch.Tensor,
+    perm: torch.Tensor,
+    gids: torch.Tensor,
+    goff: torch.Tensor,
+    num_warps: int,
+) -> None:
+    num_slots = flat_ids.numel()
     # tl.sort needs at least two lanes.
     block = max(2, triton.next_power_of_2(num_slots))
-    perm = torch.empty(num_slots, dtype=torch.int32, device=device)
-    gids = torch.empty(num_slots, dtype=torch.int32, device=device)
-    goff = torch.empty(num_slots + 1, dtype=torch.int32, device=device)
     _group_routing_kernel[(1,)](
-        topk_ids.reshape(-1),
+        flat_ids,
         perm,
         gids,
         goff,
         num_slots,
         BLOCK=block,
         LOG2_BLOCK=block.bit_length() - 1,
-        num_warps=_NUM_WARPS,
+        num_warps=num_warps,
     )
+
+
+def _route_in_blocks(
+    flat_ids: torch.Tensor,
+    num_experts: int,
+    perm: torch.Tensor,
+    gids: torch.Tensor,
+    goff: torch.Tensor,
+) -> None:
+    num_slots = flat_ids.numel()
+    num_blocks = triton.cdiv(num_slots, _SLOTS_PER_BLOCK)
+    # tl.histogram counts into power-of-two bins; the padding bins stay zero.
+    experts = triton.next_power_of_2(num_experts)
+    counts = torch.empty(
+        (num_blocks, experts), dtype=torch.int32, device=flat_ids.device
+    )
+    _block_counts_kernel[(num_blocks,)](
+        flat_ids,
+        counts,
+        num_slots,
+        BLOCK=_SLOTS_PER_BLOCK,
+        EXPERTS=experts,
+        num_warps=_BLOCK_WARPS,
+    )
+    _place_block_kernel[(num_blocks,)](
+        flat_ids,
+        counts,
+        perm,
+        gids,
+        goff,
+        num_slots,
+        num_blocks,
+        BLOCK=_SLOTS_PER_BLOCK,
+        LOG2_BLOCK=_SLOTS_PER_BLOCK.bit_length() - 1,
+        EXPERTS=experts,
+        ROWS=_COUNT_ROWS_PER_STEP,
+        num_warps=_BLOCK_WARPS,
+    )
+
+
+def group_routing(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sort order, group experts and group offsets of a routing, int32 tensors
+    of ``S``, ``S`` and ``S + 1`` entries (``S`` = token x top-k slots), equal
+    to :func:`group_routing_reference`. Every id must lie in
+    ``[0, num_experts)``."""
+    num_slots = topk_ids.numel()
+    device = topk_ids.device
+    flat_ids = topk_ids.reshape(-1)
+    perm = torch.empty(num_slots, dtype=torch.int32, device=device)
+    gids = torch.empty(num_slots, dtype=torch.int32, device=device)
+    goff = torch.empty(num_slots + 1, dtype=torch.int32, device=device)
+    if num_slots <= _ONE_WARP_SLOTS:
+        _route_in_one_program(flat_ids, perm, gids, goff, num_warps=1)
+    elif num_slots <= _ONE_PROGRAM_SLOTS:
+        _route_in_one_program(flat_ids, perm, gids, goff, num_warps=_ONE_PROGRAM_WARPS)
+    else:
+        _route_in_blocks(flat_ids, num_experts, perm, gids, goff)
     return perm, gids, goff
