@@ -144,6 +144,7 @@ class Inkling2DraftAttention(nn.Module):
             self.num_kv_heads,
             self.head_dim,
             config.sliding_window_size if is_local else None,
+            force_fp16=True,
         )
         # Keys a block sees: itself and, if local, the window before it.
         self.window = config.sliding_window_size + self.block if is_local else 0
