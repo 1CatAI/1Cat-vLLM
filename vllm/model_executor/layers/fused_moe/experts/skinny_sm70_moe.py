@@ -468,9 +468,21 @@ class _ScaleCaches:
 
 
 def skinny_w1_splitk(
-    num_tokens: int, hidden_dim: int, order: QpnFragmentOrder, scale_mode: int = 0
+    num_tokens: int,
+    hidden_dim: int,
+    order: QpnFragmentOrder,
+    scale_mode: int = 0,
+    *,
+    raster: bool = True,
 ) -> int:
-    if order == QpnFragmentOrder.M8N8K4 and hidden_dim == 2048:
+    """Split-K of the w13 projection.
+
+    ``raster=False`` is a projection whose scales are not stored in the raster: five-bit
+    planes have none for the split-K 1, 2 and 4 kernels to read, and csf takes the same
+    kernels so a layer gives the same bytes whichever way its scales are stored. The
+    shape-driven choice (8, 10, 16 on Volta) replaces the tuned table.
+    """
+    if raster and order == QpnFragmentOrder.M8N8K4 and hidden_dim == 2048:
         # Empirically tuned on SM70 (V100) for Qwen4-35B-A3B (E=256, K=2048,
         # N_half=128, topk=8) across DFlash2-7 decode widths M=8,16,24,32,48,64.
         if scale_mode == 2:
@@ -489,8 +501,15 @@ def skinny_w1_splitk(
     return grouped_splitk(hidden_dim, order)
 
 
-def skinny_w2_splitk(num_tokens: int, inter_dim: int, order: QpnFragmentOrder) -> int:
-    if order == QpnFragmentOrder.M8N8K4 and inter_dim == 128:
+def skinny_w2_splitk(
+    num_tokens: int,
+    inter_dim: int,
+    order: QpnFragmentOrder,
+    *,
+    raster: bool = True,
+) -> int:
+    """Split-K of the w2 projection; ``raster=False`` as in `skinny_w1_splitk`."""
+    if raster and order == QpnFragmentOrder.M8N8K4 and inter_dim == 128:
         # Split 1 is the m8n8k4 four-tile kernel (skinny_nvfp4_moe_qpn_w2_nt4).
         return 1
     return grouped_splitk(inter_dim, order)
@@ -949,17 +968,24 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 apply_router_weight_on_input,
             )
 
+    def scale_raster_stored(self) -> bool:
+        """Whether the shared scale raster holds every expert's scales as stored.
+
+        Compressed (csf) scales reach the raster only for the experts the grouped
+        operator routes to, and five-bit scales never do: the kernels that read
+        the raster directly (the Volta prefill operator, the Qwen4 fused decode)
+        must stay away from both.
+        """
+        return self._csf_planes is None and self._s5 is None
+
     def _volta_prefill_available(self) -> bool:
         # The prefill operator reads the m8n8k4 fragment order only; weights
         # packed for another card's MMA (m16n8k8 on SM75) go through the
         # grouped operator, which takes the order as an argument. It also reads
-        # the scale raster of every expert as stored, which compressed (csf)
-        # and five-bit scales leave unwritten: the grouped operator expands
-        # the routed experts' raster itself.
+        # the scale raster of every expert as stored (`scale_raster_stored`).
         return (
             self._fragment_order == QpnFragmentOrder.M8N8K4
-            and self._csf_planes is None
-            and self._s5 is None
+            and self.scale_raster_stored()
             and hasattr(torch.ops._C, "skinny_moe_qpn_prefill_sm70")
         )
 
@@ -1340,11 +1366,19 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         inter = torch.empty(
             (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
+        # Main's raster kernels (fused w13+SiLU, split-K 1, 2 and 4) round differently
+        # from the grouped operator. Five-bit planes have no raster for them; csf, whose
+        # raster holds only the routed experts, keeps away from them as well, so a layer
+        # gives the same bytes whichever way its scales are stored.
+        csf13, csf2 = self._csf_planes or (None, None)
+        w13_raster = s5_w13 is None and csf13 is None
+        w2_raster = s5_w2 is None and csf2 is None
         w1_splitk = skinny_w1_splitk(
             num_tokens,
             hidden_states.size(1),
             self._fragment_order,
             self._scale_mode,
+            raster=w13_raster,
         )
         if (
             self._fragment_order == QpnFragmentOrder.M8N8K4
@@ -1353,7 +1387,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
             and w1_splitk in (4, 8, 10, 16)
-            and s5_w13 is None
+            and w13_raster
             and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         ):
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
@@ -1395,7 +1429,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             )
             self.activation(activation, inter, y13)
         y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
-        w2_splitk = skinny_w2_splitk(num_tokens, inter_dim, self._fragment_order)
+        w2_splitk = skinny_w2_splitk(
+            num_tokens, inter_dim, self._fragment_order, raster=w2_raster
+        )
         torch.ops._C.skinny_moe_qpn_sm70(
             inter,
             w2,

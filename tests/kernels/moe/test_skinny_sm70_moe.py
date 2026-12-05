@@ -46,7 +46,7 @@ from vllm.model_executor.layers.quantization.utils.csf32_scales import encode_cs
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     break_fp4_bytes,
 )
-from vllm.model_executor.layers.quantization.utils.s5_scales import encode_s5
+from vllm.model_executor.layers.quantization.utils.s5_scales import S5Scales, encode_s5
 from vllm.platforms import current_platform
 
 
@@ -900,17 +900,22 @@ _VOLTA_ONLY_MOE_OPS = (
 )
 
 
-def _record_moe_ops(monkeypatch) -> list[tuple]:
+def _record_moe_ops(
+    monkeypatch, five_bit_launches: list[bool] | None = None
+) -> list[tuple]:
     """Replace the grouped MoE operators by recorders of (name, splitk, order).
 
-    The routing and the reduction of the slot rows are Triton kernels; on the CPU
-    they run as their torch references.
+    The routing and reduction kernels are Triton; on the CPU they run as their
+    torch references. ``five_bit_launches`` collects whether each grouped launch
+    got five-bit scale planes.
     """
     calls: list[tuple] = []
 
     def grouped(*args):
         # (..., num_tokens, splitk, scale_mode, fragment_order, s5 base, nib, hi)
         calls.append(("skinny_moe_qpn_sm70", args[-6], args[-4]))
+        if five_bit_launches is not None:
+            five_bit_launches.append(args[-3] is not None)
 
     def reduce_reference(expert_rows, topk_weights, output):
         tokens, top_k = topk_weights.shape
@@ -1026,6 +1031,64 @@ def test_volta_prefill_operator_follows_the_fragment_order(monkeypatch, order):
     )
     experts, _ = _qwen4_shaped_experts(order, 1)
     assert experts._volta_prefill_available() == (order == QpnFragmentOrder.M8N8K4)
+
+
+def _placeholder_s5(num_experts: int) -> S5Scales:
+    """Five-bit planes of the right container, for tests that only route."""
+    return S5Scales(
+        groups=4,
+        base=torch.zeros(num_experts, 1, 32, dtype=torch.uint8),
+        nib=torch.zeros(num_experts, 1, 2, 32, dtype=torch.uint8),
+        hi=torch.zeros(num_experts, 1, 4, dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 6, 24, 40, 64])
+def test_five_bit_scales_never_reach_the_raster_reading_kernels(
+    monkeypatch, num_tokens
+):
+    # Main's fused w13+SiLU and its split-K 1, 2 and 4 kernels read the scale
+    # raster; a projection on five-bit planes has none. Hidden 2048 / intermediate
+    # 128 is where main's tuned table picks exactly those kernels.
+    five_bit: list[bool] = []
+    calls = _record_moe_ops(monkeypatch, five_bit)
+    experts, args = _qwen4_shaped_experts(QpnFragmentOrder.M8N8K4, num_tokens)
+    experts._s5 = (_placeholder_s5(4), _placeholder_s5(4))
+    experts.apply(**args)
+    assert [name for name, _, _ in calls] == ["skinny_moe_qpn_sm70"] * 2
+    assert all(splitk in (8, 10, 16) for _, splitk, _ in calls)
+    assert five_bit == [True, True]
+
+
+def test_the_raster_reading_kernels_stay_for_a_projection_without_planes(monkeypatch):
+    # w13 on planes, w2 on a raster: w2 keeps main's four-tile kernel, w13 is the
+    # grouped operator at a split-K the planes can be decoded at.
+    five_bit: list[bool] = []
+    calls = _record_moe_ops(monkeypatch, five_bit)
+    experts, args = _qwen4_shaped_experts(QpnFragmentOrder.M8N8K4, 6)
+    experts._s5 = (_placeholder_s5(4), None)
+    experts.apply(**args)
+    assert calls == [
+        ("skinny_moe_qpn_sm70", 8, QpnFragmentOrder.M8N8K4),
+        ("skinny_moe_qpn_sm70", 1, QpnFragmentOrder.M8N8K4),
+    ]
+    assert five_bit == [True, False]
+
+
+@pytest.mark.parametrize("scales", ["csf", "five_bit"])
+def test_unstored_scales_keep_the_volta_prefill_operator_away(monkeypatch, scales):
+    monkeypatch.setattr(
+        torch.ops._C, "skinny_moe_qpn_prefill_sm70", object(), raising=False
+    )
+    experts, _ = _qwen4_shaped_experts(QpnFragmentOrder.M8N8K4, 1)
+    assert experts.scale_raster_stored()
+    assert experts._volta_prefill_available()
+    if scales == "csf":
+        experts._csf_planes = (None, None)
+    else:
+        experts._s5 = (_placeholder_s5(4), None)
+    assert not experts.scale_raster_stored()
+    assert not experts._volta_prefill_available()
 
 
 def _csf_planes(scales: list[np.ndarray], rows, groups, projections, device):

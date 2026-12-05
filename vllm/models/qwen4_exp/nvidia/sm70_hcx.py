@@ -405,9 +405,11 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
         )
         valid_nvfp4_weights = (
             isinstance(fused_experts, Nvfp4SkinnySm70Experts)
-            # The fused decode kernels read the m8n8k4 order only; the FP8
-            # prepack (fp8_moe_qpn8_prepack_sm70) writes that order on every card.
+            # The fused decode kernels read the m8n8k4 order only, and every
+            # expert's scales from the raster as stored; the FP8 prepack
+            # (fp8_moe_qpn8_prepack_sm70) writes that order on every card.
             and fused_experts._fragment_order == QpnFragmentOrder.M8N8K4
+            and fused_experts.scale_raster_stored()
             and isinstance(w1, torch.Tensor)
             and isinstance(w2, torch.Tensor)
             and tuple(w1.shape) == (256, 256, 1024)
