@@ -1,16 +1,285 @@
-<!-- markdownlint-disable MD041 -->
+<!-- markdownlint-disable MD033 MD041 -->
 
 <p align="center">
   <img src="./assets/1cat-llm-logo.png" alt="1Cat-LLM 标志" width="960">
 </p>
 
-# 1Cat-LLM
+<h1 align="center">1Cat-LLM</h1>
 
-[English](README.md) · **简体中文**
+<h3 align="center">让 Volta 重获高速推理能力 · 面向 NVIDIA Tesla V100 / SM70 的现代大模型推理</h3>
 
-## 让 Volta 重获高速推理能力
+<p align="center">
+  <a href="https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-2ea44f?style=flat-square" alt="Release v1.6.0"></a>
+  <a href="http://156.226.174.161:48152/1.6.0/"><img src="https://img.shields.io/badge/%E6%80%A7%E8%83%BD%E6%8A%A5%E5%91%8A-1.6.0-ff8c00?style=flat-square" alt="1.6.0 性能报告"></a>
+  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
+  <a href="https://github.com/1CatAI/1Cat-vLLM/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1Cat-vLLM?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="#community"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
+</p>
 
-### 面向 NVIDIA Tesla V100 / SM70 的现代大模型推理
+<p align="center">
+  <a href="#community"><b>💬 加入社区</b></a> ·
+  <a href="#tldr"><b>📌 项目摘要</b></a> ·
+  <a href="#hardware-speed"><b>🖥️ 机器与速度</b></a> ·
+  <a href="#demo"><b>🎬 演示视频</b></a> ·
+  <a href="#deepseek-rack"><b>🗄️ DeepSeek 柜机</b></a> ·
+  <a href="#news"><b>🔥 最新动态</b></a> ·
+  <a href="#qwen4"><b>🐱 千问 4 性能</b></a> ·
+  <a href="#quick-start"><b>⚡ 快速开始</b></a> ·
+  <a href="https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0"><b>📦 下载发布版</b></a> ·
+  <a href="http://156.226.174.161:48152/1.6.0/"><b>📊 完整报告</b></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <b>简体中文</b>
+</p>
+
+<a id="community"></a>
+
+## 💬 加入社区
+
+<table>
+<tr>
+<td width="62%" valign="middle">
+
+**1Cat-LLM 开源社区**：V100 部署答疑、模型适配、性能测试、问题反馈与新版本抢先体验。
+
+1. 添加微信号 **`YM_isi`**，备注 **1Cat-LLM** 或 **1Cat-vLLM**。
+2. 获取最新交流群邀请（微信群二维码会过期，添加微信号是最稳妥的入群方式）。
+3. 问题与需求请提交 [GitHub Issues](https://github.com/1CatAI/1Cat-vLLM/issues)，代码贡献请提交 [Pull Requests](https://github.com/1CatAI/1Cat-vLLM/pulls)。
+
+</td>
+<td width="38%" align="center" valign="middle">
+<img src="docs/assets/wechat-group-qr-8-20261005.png" alt="1Cat-vLLM 微信 8 群二维码" width="220"><br>
+<sub>微信 8 群 · 二维码过期请添加 <code>YM_isi</code></sub>
+</td>
+</tr>
+</table>
+
+<a id="tldr"></a>
+
+## 📌 项目摘要
+
+**1Cat-LLM（原 1Cat-vLLM）** 是以 **NVIDIA Volta / SM70 / Tesla V100** 为一等优化目标的 vLLM 工程分支。项目为 Volta 重写 Attention、MoE、量化、投机解码和服务运行时，让 2017 年的硬件以生产级速度运行 2026 年的模型，而不只是“能启动”。
+
+**最新版本：[v1.6.0](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0)（2026-12-04）· 千问 4（Qwen4-35B-A3B-NVFP4）V100 全链路满血适配。**
+
+| **568.1 tok/s** | **1,042 tok/s** | **20,662 tok/s** | **165 万 token** |
+| :---: | :---: | :---: | :---: |
+| 单请求解码<br>Qwen4-35B + DFlash2-7 · 4×V100-16GB | 8 并发稳态峰值<br>原生 MTP4 · 4×V100-32GB | TP4 8K 预填（GPU）<br>相对 TP1 提速 3.04× | GPU KV 容量<br>可容纳 1.58 个 1M 上下文 |
+
+- **零配置部署。** 对 Qwen4-35B-A3B-NVFP4 直接执行 `vllm serve`，即自动启用全部 17 项 SM70 生产优化：视觉不限张数、前缀缓存、自动工具调用、思考解析、MTP4 和 8 并发。
+- **无损优先。** 每条快速路径都要通过正确性验收后才进入默认配置。v1.6.0 正式 wheel 通过全长度 Needle、4 图视觉、工具调用和思考模式验收。
+- **覆盖主流模型。** 千问 4 · Qwen3.8 27B / Flash-Next · Qwen3.6 · DeepSeek-V4 / V4.1-Flash · GLM-5.3 · Inkling 2 · GGUF 权重 · NVFP4 / FP8 / AWQ / MXFP4。
+- **覆盖全部拓扑。** 16GB 与 32GB V100 均支持单卡 TP1 到四卡 TP4；DeepSeek-V4.1 支持 16 卡 PP4×TP4 多机部署。
+- **开箱即用。** 预编译 CUDA 12.8 wheel（内置 21 个 SM70 `.so` 与 110 个 cubin）、Docker 构建包、1Cat Studio 运行时，以及兼容 OpenAI / Anthropic 的 API。
+
+<a id="hardware-speed"></a>
+
+## 🖥️ 什么机器能跑多快
+
+**Qwen4-35B-A3B-NVFP4 · 1Cat-vLLM 1.6.0 · 正式 wheel 实测，无需手动调参。** 速度为每秒输出 token 数；多人列给出总吞吐，以及实测的每人速度。
+
+| 机器配置 | 总显存 | 推荐模式 | 1 人使用 | 4 人同时 | 8 人同时 | 读入 8K 文本 | 适用场景 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 1× V100-SXM2 32GB | 32 GB | MTP4 + RAM-PLE | 98 tok/s | — | — | 1.21 s | 个人开发、单卡独立实例 |
+| 2× V100-SXM2 32GB | 64 GB | MTP4 + RAM-PLE | 160 tok/s | — | — | 0.71 s | 小团队，或把一台四卡机拆成两个实例 |
+| 4× V100-SXM2 16GB · NVLink | 64 GB | DFlash2-7 | **568 tok/s** | 总 794 · 每人 198 ¹ | 总 990 · 每人 146 | — | 写代码与 Agent，性价比之选 |
+| 4× V100-SXM2 32GB · NVLink | 128 GB | MTP4（1M 上下文） | 315 tok/s（代码 368 · 数学 392） | 总 711 · 每人 178 | **总 1,042 · 每人 130** | **0.40 s** | 团队共用、长文档、1M 上下文、165 万 KV token |
+
+<sub>MTP4 多人数据为稳态峰值；DFlash2-7 为代码任务端到端实测。“—”表示 1.6.0 报告未测。¹ [Day 0 演示视频](#demo)中，4× V100-16GB 单卡限功耗 185 W，Agent 四并发总吞吐峰值突破 **1,100 tok/s**。4×32GB 机器同样可以使用 DFlash2-7 配置。完整数据见 [1.6.0 报告](http://156.226.174.161:48152/1.6.0/)。</sub>
+
+<a id="demo"></a>
+
+## 🎬 演示视频
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1yQk4z6Evw/"><img src="docs/assets/demo/bilibili-BV1yQk4z6Evw-qwen4-day0.jpg" alt="Day0 支持：Qwen4 开源首发，一猫之下完成 V100 本地适配，四并发破 1100 tok/s" width="100%"></a><br>
+<b>Day 0 支持｜Qwen4 开源首发，一猫之下完成 V100 本地适配</b><br>
+<sub>4× V100-16GB · 单卡限功耗 185 W · 单路峰值 500+ tok/s · Agent 四并发峰值 1,100+ tok/s · ▶ 哔哩哔哩 5:41</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1J4khz5EQd/"><img src="docs/assets/demo/bilibili-BV1J4khz5EQd-s4n-qwen4.jpg" alt="支持 Qwen4！最佳本地部署工具一猫之下 S4N 介绍，单发 568 tok/s" width="100%"></a><br>
+<b>支持 Qwen4！最佳本地部署工具一猫之下 S4N 介绍</b><br>
+<sub>单发 568.1 tok/s · 八并发 1,042 tok/s · 多 Agent 满载 629 W 仅 49~51 °C · ▶ 哔哩哔哩 3:01</sub>
+</td>
+</tr>
+</table>
+
+视频中，Qwen4-35B-A3B 现场写出可以玩的球球大作战和贪吃蛇，并调用工具查看本机配置。其中一轮 Agent 请求首字约 **0.2 秒**，单次工具调用仅 **21 毫秒**。一猫之下 S4N 使用普通 220 V 墙插即可运行。
+
+<a id="deepseek-rack"></a>
+
+## 🗄️ DeepSeek-V4.1-Flash 单柜方案（4 台 · 16 卡 V100）
+
+一台 18U 机柜容纳 4 台 Dell PowerEdge C4140，共 16 张 V100-SXM2 32GB（512 GB HBM2），通过 56G InfiniBand 互联。借助 1Cat-vLLM 的 PP4×TP4 + DCP=4 + DSpark5，直接加载官方 FP8 + MXFP4 权重，零二次量化，运行 **原版精度 DeepSeek-V4.1-Flash**。
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1btkrzWE1h/"><img src="docs/assets/demo/deepseek-v41-rack-18u-4n.jpg" alt="DeepSeek-V4.1-Flash 18U 单柜：4 台 Dell C4140 与 56G InfiniBand" width="720"></a><br>
+  <sub>整柜正面、背面、四台 C4140 与 56G InfiniBand 直连 · ▶ <a href="https://www.bilibili.com/video/BV1btkrzWE1h/">哔哩哔哩：一猫之下 V100 柜机方案（1:02）</a></sub>
+</p>
+
+| 同时使用人数 | 1 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 每人速度（tok/s） | **226** | 138 | ~100 | 69 | 45 | 27 |
+| 总输出（tok/s） | 226 | 593 | 779–871 | 1,129 | 1,368 | **1,707–1,809** |
+
+- **服务能力：** 最高 64 路并发流式输出，8 人同时使用时每人约 100 tok/s。按 Agent 与编程类生产负载（96% 前缀缓存命中，峰值流式输出 1,301 tok/s）可服务 **500–800 位客户**。
+- **长上下文：** 原生 1M 上下文，有效 KV 438 万 token。8K 首字 1.76 s、128K 首字 20.6 s；直到 512K 解码仍保持每轮 21–25 ms；1K 至 512K 大海捞针 7/7 命中。
+- **接口与功能：** 兼容 OpenAI `/v1/chat/completions` 与 `/v1/responses`。共享 4K System Prompt 前缀缓存命中率 99.16%（平均 156 ms）；工具调用与思考模式 8/8 通过；16 路并发结构化输出零报错；视觉输入不限图片张数。
+- **部署条件：** 机柜尺寸 600×1200×950 mm，带滚轮；典型功耗约 5.3 kW（峰值 6.6 kW），220 V 单相供电即可。出厂预装、预布线，并经 48 小时满载烤机。
+
+<sub>数据为单个 16 卡池在原厂 GPU 频率下实测。技术细节见 [DeepSeek-V4 在 V100 上运行](#deepseek-v4)。</sub>
+
+<a id="news"></a>
+
+## 🔥 最新动态
+
+- **[2026-12-04] v1.6.0 正式发布**：千问 4（Qwen4-35B-A3B-NVFP4）全栈 SM70 适配，一次合流 Decode Wave 1–4、Prefill Roofline 与 DFlash2-7 三路优化；Flash-V100 D=128 寄存器常驻 PV 累加器（分页预填 +12.7%~+19.0%）；4 位开发者共 24 个提交。[发布页](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0) · [性能报告](http://156.226.174.161:48152/1.6.0/) · [详细数据](#qwen4)
+- **v1.5.5**：零配置 MTP4 与自动工具调用，新增 Inkling 2 Mini；共 43 个 PR。[性能报告](http://156.226.174.161:48152/1.5.5/)
+- **v1.5.4**：Flash-Next 默认启用主机 KV + DCP2 + MTP5，FP8 / W8A16 原生快速路径进入默认配置；共 61 个 PR。[性能报告](http://156.226.174.161:48152/1.5.4/)
+- **[2026-11-14] v1.5.3 正式发布**：Qwen3.8-27B DFlash2 / MTP4 与 Flash-Next MTP4 发布配置。[发布页](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3) · [性能报告](http://156.226.174.161:48152/1.5.3/)
+- **1Cat-vLLM → 1Cat-LLM**：扩大模型与运行时覆盖，新增 [GGUF 支持](#gguf-support)。过渡期间，仓库链接、发布文件名和安装命令沿用现有名称。
+
+<details>
+<summary><b>📑 目录</b></summary>
+
+- [什么机器能跑多快](#hardware-speed) · [演示视频](#demo) · [DeepSeek-V4.1-Flash 单柜方案](#deepseek-rack)
+- [v1.6.0 · 千问 4 在 V100 上的性能](#qwen4)
+  - [1.6.0 更新内容](#whats-new-160) · [并发测速 C1–C8](#qwen4-concurrency) · [TP1 / TP2 / TP4 扩展](#qwen4-tp) · [适配与无损验收](#qwen4-adapt)
+- [快速开始](#quick-start)
+- [关于项目](#about)
+- [性能优先与 v1.5.3 数据](#perf-153)
+- [真实模型基准](#real-model-benchmarks) · [数据集质量与吞吐](#quality-benchmarks)
+- [FlashAttention-V100](#flashattention-v100) · [SM70 上的 DFlash2](#dflash2-sm70)
+- [GGUF](#gguf-support) · [DeepSeek-V4 在 V100 上运行](#deepseek-v4)
+- [安装](#installation) · [启动配置](#launch-recipes) · [从源码构建](#build-from-source)
+- [基准测试口径](#benchmarking-policy) · [致谢](#acknowledgements)
+
+</details>
+
+---
+
+<a id="qwen4"></a>
+
+# 🐱 v1.6.0 · 千问 4（Qwen4-35B-A3B-NVFP4）在 V100 上的性能
+
+**Qwen4-35B-A3B-NVFP4 已在 Volta 上端到端运行，采用 SM70 定制内核并通过 100% 无损验收。** 千问 4 混合架构包括 30 层 GDN 线性注意力、10 层 QSA 全注意力、256 选 8 稀疏 NVFP4 MoE、4-Stream HyperConnection、RAM-PLE、视觉塔以及 MTP4 / DFlash2 投机解码，TP1、TP2、TP4 均已打通。
+
+**测试环境。** 原生 MTP4 使用 4× Tesla V100-SXM2-32GB（NVLink），DFlash2-7（block = 8）使用 4× Tesla V100-SXM2-16GB；CUDA 12.8、Python 3.12；正式 wheel `1cat_vllm-1.6.0+cu128` 构建自 [`d02a050666`](https://github.com/1CatAI/1Cat-vLLM/pull/1707)。[1.6.0 完整报告](http://156.226.174.161:48152/1.6.0/)
+
+<a id="whats-new-160"></a>
+
+## 1.6.0 更新内容（v1.5.5b → v1.6.0）
+
+| 方向 | 改动 | PR |
+| --- | --- | --- |
+| **Qwen4-35B Decode Wave 1–4** | H=2048 Sharded HC4 LL AllReduce + Combine + Norm；单遍 Skinny NVFP4 MoE W13 + SiLU 与 4-N-tile W2（约 89% V100 HBM 带宽）；Tensor Core FP16 QSA（13.7×）；K=128 QPN8 投影与 16/32-warp Top-8 路由 | [#1701](https://github.com/1CatAI/1Cat-vLLM/pull/1701) · [#1704](https://github.com/1CatAI/1Cat-vLLM/pull/1704) |
+| **Qwen4-35B Prefill Roofline** | 零原子 MoE 预填，融合共享专家门控直写 RS IPC；All-4-Stream 融合 HC 与异步 NVLink AG/RS P2P 重叠；原生 SM70 HMMA D=256 QSA 稀疏 Page4 与 SMEM 哈希规划器 | [#1705](https://github.com/1CatAI/1Cat-vLLM/pull/1705) |
+| **DFlash2-7（4×16GB 全并发）** | 单 Warp 零同步 `__stcs` GDN Delta-Rule 内核、零 y2 共享专家 FP32 累加与 PASS_ITERS SPLITK=4 MoE；C=8 轮耗时 −52.4% | [#1707](https://github.com/1CatAI/1Cat-vLLM/pull/1707) |
+| **Flash-V100 D=128** | P×V 累加结果跨 K 循环常驻 WMMA 寄存器，消除每块 `sO` 共享内存往返；放宽 `__launch_bounds__` 解除 64 寄存器上限。20/20 用例逐比特一致，稠密预填 +6.4%~+7.4%，分页预填 +12.7%~+19.0% | [#1700](https://github.com/1CatAI/1Cat-vLLM/pull/1700) |
+| **无损缺陷修复** | M=65..256 预填共享专家漏门控；原生多模态分词器多图丢图；编译缓存按源码哈希隔离；DFlash 上下文越界防护；Mamba 空批状态清理；滑动窗口前缀命中准入；Qwen4Exp Graph 捕获防护 | [#1707](https://github.com/1CatAI/1Cat-vLLM/pull/1707) · [#1689](https://github.com/1CatAI/1Cat-vLLM/pull/1689) · [#1692](https://github.com/1CatAI/1Cat-vLLM/pull/1692)–[#1699](https://github.com/1CatAI/1Cat-vLLM/pull/1699) |
+| **DeepSeek-V4.1 / Flash-Next / 27B** | DeepSeek-V4.1 PP4×TP4 流水线解码、动态 DSpark 与结构化输出 PP 草稿；上游 SM70 无损合流（DSpine / DFlash2 / GDN-16、GPU Suffix、VMM KV）；INT8 KV Scale 防护；Flash-Next 动态 MTP5（EntMTP-Async）；27B 停顿上限与热 KV 守护 | [#1684](https://github.com/1CatAI/1Cat-vLLM/pull/1684)–[#1691](https://github.com/1CatAI/1Cat-vLLM/pull/1691) |
+| **社区修复** | @Leonccaa 与 @05yuki 贡献的 KV Offload、logprobs、KV 分页尺寸与 Triton Split-K 修复 | [#1645](https://github.com/1CatAI/1Cat-vLLM/pull/1645) · [#1649](https://github.com/1CatAI/1Cat-vLLM/pull/1649) · [#1692](https://github.com/1CatAI/1Cat-vLLM/pull/1692)–[#1699](https://github.com/1CatAI/1Cat-vLLM/pull/1699) |
+
+<a id="qwen4-concurrency"></a>
+
+## 并发测速（C=1 · C=2 · C=4 · C=8）
+
+覆盖两种主力部署：**4×V100-32GB 原生 MTP4**（无需草稿权重，1M 上下文）与 **4×V100-16GB DFlash2-7**（block = 8，极限低延迟）。吞吐均为总吞吐 tok/s。MTP4 数据为 512 token 端到端耗时（含预填与排队），括号内为稳态峰值。
+
+| 部署方案 | 并发 | 每轮耗时 | 总吞吐 tok/s | 单路吞吐 tok/s | 备注 |
+| --- | --- | ---: | ---: | ---: | --- |
+| 4×32GB · MTP4 | C=1 | 7.96 ms | **314.9** | 314.9 | 正式 wheel 零参数；Math 392.0 / Code 367.7 |
+| 4×32GB · MTP4 | C=2 | 9.69 ms | 474.7（503） | 237.3（252） | 512t 端到端 |
+| 4×32GB · MTP4 | C=4 | 11.92 ms | 650.8（711） | 162.7（178） | 512t 端到端 |
+| 4×32GB · MTP4 | C=8 | 15.75 ms | 884.8（**1,041.9**） | 110.6（130.2） | 512t 端到端 |
+| 4×16GB · DFlash2-7 | C=1 | 9.29 ms | **568.1**（T=1：503.9） | 568.1 | merge_sort AL 6.10；GSM8K 459.2 |
+| 4×16GB · DFlash2-7 | C=2 | 11.62 ms | 629.5 | 314.7 | 端到端 |
+| 4×16GB · DFlash2-7 | C=4 | 16.37 ms | 793.7 | 198.4 | 端到端 |
+| 4×16GB · DFlash2-7 | C=8 | 24.13 ms | **990.2**（T=1：883.9） | 146.3 | B-Tree 代码并发压测 |
+
+未标注时温度为 0。
+
+<a id="qwen4-tp"></a>
+
+## TP1 / TP2 / TP4 扩展
+
+单张 32GB V100 借助 RAM-PLE 即可独立运行 Qwen4-35B-A3B-NVFP4。所有拓扑在 S = 4096..32768 下贪心首 token 100% 逐字一致。
+
+| 拓扑 | 8K 真实文本预填 | 8K 合成预填 | 32K 合成预填 | 单路解码 C=1（MTP4） | 扩展比 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| TP1 · 1×V100 | 6,790 tok/s | 6,699 tok/s | 5,964 tok/s | 98.4 tok/s | 基线 |
+| TP2 · 2×V100 | 11,611 tok/s | 11,443 tok/s | 10,446 tok/s | 159.7 tok/s | 预填 1.71×，解码 1.62× |
+| TP4 · 4×V100 | **20,662 tok/s** | 20,125 tok/s | 17,469 tok/s | **314.9 tok/s**（DFlash2-7：568.1） | 预填 3.04×，解码 3.20× |
+
+TP4 8K 真实文本 GPU 预填耗时 396.5 ms。通过正式 wheel API 冷启动（无缓存），7,685 token 提示的端到端 **TTFT 为 480.5 ms，吞吐 15,995 tok/s**，含 HTTP、分词与调度开销。
+
+<a id="qwen4-adapt"></a>
+
+## 适配与无损验收
+
+| 内核微基准 | v1.6.0 耗时 | 提速 |
+| --- | ---: | ---: |
+| Skinny NVFP4 MoE W2（nt4，M=40） | 42.3 μs | 2.54×（约 89% HBM Roofline） |
+| Tensor Core FP16 QSA（M=40） | 32.7 μs | 13.7× |
+| Bounded Target Head（H=2048，M=5） | 157.9 μs | 2.08× |
+| Grouped MTP Q8_0 MoE（M=40） | 328.8 μs | 1.75× |
+| Router（M=40） | 11.5 μs | 2.31× |
+| QPN8 out_proj | 12.46 μs | 1.43× |
+| GDN Verify（C=1，HV=8） | 9.01 μs | 1.21× · max_diff 0.0 |
+
+**模型与运行时适配。** 注册 `Qwen4MoeForCausalLM` 与 `Qwen4MoeForConditionalGeneration` 多模态模型族；内置无 Jinja 的原生 Python `apply_chat_template`，多图 OpenAI 内容格式完整透传；FP8 PLE 常驻 6 GiB 主机内存且零换页；32GB / 16GB 显存自动准入；均衡草稿热词表 `qwen4_bpe_special`（147,456 个 ID）将草稿 LM Head 裁剪 40.6%，目标模型验证保持 100% 无损。
+
+**正式 wheel 实机验收。**
+
+- ✅ 全长度 Needle（提示长度 67..11,399，重点覆盖 191 / 256 / 464）：100% 命中
+- ✅ 零参数 `image=unlimited` 4 图并发视觉：准确输出 Red / Blue / Green / Yellow
+- ✅ 零参数自动工具调用：准确触发 `get_weather({"city":"Tokyo"})`
+- ✅ 思考模式流式 / 非流式：1192 / 579 计算正确，零标签泄露
+- ✅ 3 个新增 DFlash2 算子 GPU 单测：GDN 0.00000 · Shared ≤ 0.00391 · MoE ≤ 0.00626
+- ✅ 21/21 个 SM70 `.so` 扩展与 110 个 `sm_70` cubin 通过 `tools/check_sm70_release_artifact.py` 与 `cuobjdump` 校验
+
+<a id="quick-start"></a>
+
+# ⚡ 快速开始
+
+环境要求：Linux x86_64、CPython 3.12、兼容 CUDA 12.8 的 NVIDIA 驱动和 V100 GPU。工具链、GLIBC 与 Docker 细节见[安装](#installation)。
+
+```bash
+# 1. 安装 v1.6.0 wheel
+release_base=https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0
+wheel=1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl
+curl -fL -o "$wheel" "$release_base/1cat_vllm-1.6.0%2Bcu128-cp312-cp312-linux_x86_64.whl"
+echo "6af70acb14a57367aa555f87ae22efcc6f6732420f50eed4b7690c1a954363be  $wheel" | sha256sum -c -
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "./$wheel"
+source .venv/bin/activate
+
+# 2. 零配置启动 Qwen4-35B-A3B-NVFP4
+#    （视觉不限张数 + 前缀缓存 + 工具调用 + 思考解析 + MTP4 + 8 并发）
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+
+# 3. 调用 OpenAI 兼容接口
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"你好，V100！"}]}'
+```
+
+使用 Docker：`tar -xzf 1cat-vllm-1.6.0-docker.tar.gz && docker build -t 1cat/vllm-v100:1.6.0 1cat-vllm-1.6.0-docker`，然后以 `-e MODEL=qwen4-35b` 启动。完整显式参数、DFlash2-7 和其他预设见[启动配置](#launch-recipes)。
+
+---
+
+<a id="about"></a>
+
+# 🧠 关于项目
 
 > **1Cat-vLLM 正在向 1Cat-LLM 演进。**
 >
@@ -21,8 +290,6 @@
 新增的 **[GGUF 支持](#gguf-support)** 为受支持的架构引入了更多社区量化模型，便于按模型大小、内存占用和质量选型。新名称延续项目在 Volta 上的工程积累。
 
 **更名仍在计划中。** 过渡期间，仓库链接、发布文件名和安装命令沿用现有名称。
-
-**正式发布 · [v1.5.3](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3) · 2026 年 11 月 14 日**
 
 > Tesla V100 发布于 2017 年。
 >
@@ -40,7 +307,9 @@
 
 > **让现代模型在 V100 上跑得快。**
 
-# 演示与 v1.5.3 性能数据
+<a id="perf-153"></a>
+
+# 📈 上一版本 · v1.5.3 演示与性能数据
 
 Qwen3.8-27B NVFP4 使用原生 MTP4，在 **8K、8 并发**下实测总吞吐为 **892 tok/s**。v1.5.3 测试使用 **4× V100-SXM2 32GB**（NVLink、TP4），显存频率 877 MHz，功耗上限 300 W。 [v1.5.3 测试报告](http://156.226.174.161:48152/1.5.3/)
 
@@ -124,6 +393,8 @@ TP4、TP2、TP1 本地头布局的 FP32 QK/PV 记录分别为 **71.111 / 70.221 
 
 ---
 
+<a id="real-model-benchmarks"></a>
+
 # 🚀 真实模型基准
 
 ## v1.5.3 · 六组真实题目
@@ -168,6 +439,8 @@ TP4、TP2、TP1 本地头布局的 FP32 QK/PV 记录分别为 **71.111 / 70.221 
 | **GLM-5.3-Flash-NVFP4** | 8× V100 · TP4/PP2 · E4M3 KV · 无 MTP | 1K / 256 解码 | **53.016 tok/s** | [#402](https://github.com/1CatAI/1Cat-vLLM/pull/402) · 已合并的历史质量审计 |
 
 ---
+
+<a id="quality-benchmarks"></a>
 
 # 🧪 数据集质量与吞吐评测
 
@@ -490,6 +763,8 @@ DRAM 传输字节数基本持平。
 
 ---
 
+<a id="flashattention-v100"></a>
+
 # 🔥 FlashAttention-V100
 
 ## 让 FlashAttention 在 V100 上高效运行
@@ -759,6 +1034,8 @@ GSM8K: 15/16 严格评分
 
 ---
 
+<a id="dflash2-sm70"></a>
+
 # ⚡ SM70 上的 DFlash2
 
 传统自回归解码每产出一个 token 就要执行一次目标模型前向。
@@ -960,6 +1237,8 @@ GSM8K:
 
 ---
 
+<a id="deepseek-v4"></a>
+
 # DeepSeek-V4 在 V100 上运行
 
 DeepSeek-V4 的优化覆盖稀疏 Attention 和整条推理链路。
@@ -1123,9 +1402,11 @@ V100、A100、H100 和 Blackwell 的理论峰值各不相同。
 
 ---
 
+<a id="installation"></a>
+
 # 📦 安装
 
-[v1.5.3 release](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3) 提供 **Linux x86_64、CPython 3.12、CUDA 12.8** wheel 和 Docker 构建包。宿主机需要兼容 CUDA 12.8 的 NVIDIA 驱动。wheel 固定 PyTorch 2.10.0+cu128 并自带 SM70 扩展。JIT 所需的环境包括 CUDA 12.8 Toolkit、`PATH` 上的 `nvcc` 及 C++ 编译器。TileLang 找不到 `nvcc` 时，FlashQLA GDN prefill 可回退到内置预编译算子。Docker 基于 Ubuntu 24.04，并包含两种编译器。 [GDN 回退 #1400](https://github.com/1CatAI/1Cat-vLLM/pull/1400)
+[v1.6.0 release](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0) 提供 **Linux x86_64、CPython 3.12、CUDA 12.8** wheel（176 MB，内置全部 21 个 SM70 原生扩展与 110 个 `sm_70` cubin）和 Docker 构建包（171 MB）。宿主机需要兼容 CUDA 12.8 的 NVIDIA 驱动。wheel 固定 PyTorch 2.10.0+cu128 并自带 SM70 扩展。JIT 所需的环境包括 CUDA 12.8 Toolkit、`PATH` 上的 `nvcc` 及 C++ 编译器。TileLang 找不到 `nvcc` 时，FlashQLA GDN prefill 可回退到内置预编译算子。Docker 基于 Ubuntu 24.04，并包含两种编译器。 [GDN 回退 #1400](https://github.com/1CatAI/1Cat-vLLM/pull/1400)
 
 wheel 内置原生库引用 **GLIBC 2.38** 和 **GLIBCXX 3.4.30**。宿主环境应提供这些版本，或者使用 Ubuntu 24.04 发布镜像构建。
 
@@ -1133,13 +1414,15 @@ wheel 内置原生库引用 **GLIBC 2.38** 和 **GLIBCXX 3.4.30**。宿主环境
 
 | 配置或路径 | 已验证硬件 | 权重与覆盖范围 |
 | --- | --- | --- |
+| Qwen4-35B-A3B-NVFP4 + MTP4 | 4× V100-SXM2 32GB, NVLink, TP4 · TP1 / TP2 同样已验证 | 自带 MTP 的 Qwen4-35B-A3B-NVFP4，1M 上下文，RAM-PLE · [v1.6.0 正式 wheel 实测](http://156.226.174.161:48152/1.6.0/) |
+| Qwen4-35B-A3B-NVFP4 + DFlash2-7 | 4× V100-SXM2 16GB 或 32GB, TP4 | Qwen4-35B-A3B-DFlash2 草稿，block = 8，256K 上下文 · [v1.6.0 实测](http://156.226.174.161:48152/1.6.0/#concurrency) |
 | 27B DFlash2 q7 | 4× V100-SXM2 32GB, NVLink, TP4 | [Unsloth Qwen3.8-27B NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) 与 [固定版本 DFlash2 草稿](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2/tree/dedf8df68adfb1afeaf7b7480c0a0243108177b4) · 发布 wheel 实测 |
 | 27B 原生 MTP4 | 同上 · 4×32GB 发布配置 | 自带 MTP 的 Unsloth 27B NVFP4，在相同 wheel 上实测。QUASAR NVFP4 和 FP8 在 TP2/TP4 上有独立的 [PR 测试](https://github.com/1CatAI/1Cat-vLLM/pull/1491) |
 | Flash-Next MTP4 | 4× V100-SXM2 32GB, NVLink, TP4 | [RadixArk Flash-Next NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) 是项目列出的权重。发布配置使用 MTP 草稿权重目录和主机内存 QSA KV |
 | DeepSeek-V4.1-Flash-1017 | 4× Dell C4140, 共 16× V100-SXM2 32GB, PP4×TP4 | [原版权重](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), 原生 FP8/MXFP4, DSpark5 · 源码构建实测见 [#1482](https://github.com/1CatAI/1Cat-vLLM/pull/1482) |
 | 其他模型路径 | 按模型与拓扑分别验证 | 见 Qwen3.6 AWQ/NVFP4、Qwen3.8 FP8、GGUF、DeepSeek-V4 和 GLM-5.3 章节。Turing SM75 有部分已合并路径，例如 [GDN prefill](https://github.com/1CatAI/1Cat-vLLM/pull/1228) 与 [FA2 构建改动](https://github.com/1CatAI/1Cat-vLLM/pull/1346). 发布测试覆盖 SM70 |
 
-发布说明建议主机内存至少 **64 GB**。v1.5.3 的启动和内存数据在 TP4 测试机上测得，TP2 结果来自独立的源码构建。
+发布说明建议主机内存至少 **64 GB**；千问 4 的 RAM-PLE 会在主机内存常驻约 6 GiB FP8 PLE。下表保留 v1.5.3 在 TP4 测试机上测得的启动和内存数据，TP2 结果来自独立的源码构建。
 
 | 实测资源指标 | 27B DFlash2 | 27B MTP4 | Flash-Next MTP4 |
 | --- | ---: | ---: | ---: |
@@ -1155,11 +1438,10 @@ wheel 内置原生库引用 **GLIBC 2.38** 和 **GLIBCXX 3.4.30**。宿主环境
 安装 `uv` 和 `curl` 后，从同一个 release 下载 wheel 和校验文件。
 
 ```bash
-release_base=https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3
-wheel=1cat_vllm-1.5.3+cu128-cp312-cp312-linux_x86_64.whl
-curl -fL -o "$wheel" "$release_base/1cat_vllm-1.5.3%2Bcu128-cp312-cp312-linux_x86_64.whl" &&
-  curl -fLO "$release_base/SHA256SUMS" &&
-  sha256sum --ignore-missing -c SHA256SUMS &&
+release_base=https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0
+wheel=1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl
+curl -fL -o "$wheel" "$release_base/1cat_vllm-1.6.0%2Bcu128-cp312-cp312-linux_x86_64.whl" &&
+  echo "6af70acb14a57367aa555f87ae22efcc6f6732420f50eed4b7690c1a954363be  $wheel" | sha256sum -c - &&
   uv venv --python 3.12 .venv &&
   uv pip install --python .venv/bin/python "./$wheel" &&
   source .venv/bin/activate
@@ -1180,31 +1462,116 @@ for i in range(torch.cuda.device_count()):
 PY
 ```
 
-wheel 的 SHA256 为 `0558021651c41ab111609d121cef029c09224de4b6e6f8fd362754dfdd84990f`，Docker 构建包的 SHA256 为 `2c8e43157735964eda8b7691f6cddf61efa06e1715b3dd6438eb252067ee3db1`。 [发布校验文件](https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3/SHA256SUMS)
+| 制品 | 体积 | SHA256 |
+| --- | ---: | --- |
+| [`1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl`](https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0/1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl) | 176 MB | `6af70acb14a57367aa555f87ae22efcc6f6732420f50eed4b7690c1a954363be` |
+| [`1cat-vllm-1.6.0-docker.tar.gz`](https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0/1cat-vllm-1.6.0-docker.tar.gz) | 171 MB | `7273ae0b5993aa6515cfad8a984e06c6a670c26ac9de973d0eac2c90b3152617` |
+
+[v1.6.0 发布页](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0) · [发布制品与完整性校验](http://156.226.174.161:48152/1.6.0/#artifacts)
 
 ## Docker 与 1Cat Studio
 
-Docker 需要支持 CUDA 的宿主机驱动和 NVIDIA Container Toolkit。构建时会访问 Ubuntu、PyPI、PyTorch 和 NVIDIA 软件仓库。按下文命令使用的目录名，将模型目录挂载到 `/models` 下。`MODEL=27b` 需要 `Qwen3.8-27B-NVFP4` 与 `Qwen3.8-27B-DFlash2`；`MODEL=flashnext` 默认直接使用 `Qwen3.8-Flash-Next-NVFP4` 内置的 MTP 权重（外部 `Qwen3.8-Flash-Next-mtp` 目录为可选）。启动脚本除 `EXTRA_ARGS` 外也会透传命令行参数（`"$@"`）。构建包内的 `README-docker.en.md` 记录了镜像源和环境选项。
+Docker 需要支持 CUDA 的宿主机驱动和 NVIDIA Container Toolkit。构建时会访问 Ubuntu、PyPI、PyTorch 和 NVIDIA 软件仓库。按下文命令使用的目录名，将模型目录挂载到 `/models` 下。`MODEL=qwen4-35b` 与 `MODEL=qwen4-35b-dflash2` 使用[千问 4 启动配置](#launch-recipes)中的目录名；构建包同时提供 `27b-mtp` 与 `inkling2` 预设。`MODEL=27b` 需要 `Qwen3.8-27B-NVFP4` 与 `Qwen3.8-27B-DFlash2`；`MODEL=flashnext` 默认直接使用 `Qwen3.8-Flash-Next-NVFP4` 内置的 MTP 权重（外部 `Qwen3.8-Flash-Next-mtp` 目录为可选）。启动脚本除 `EXTRA_ARGS` 外也会透传命令行参数（`"$@"`）。构建包内的 `README-docker.en.md` 记录了镜像源和环境选项。
 
 ```bash
-archive=1cat-vllm-1.5.3-docker.tar.gz
-curl -fLO "https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3/$archive" &&
-  curl -fLO https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3/SHA256SUMS &&
-  sha256sum --ignore-missing -c SHA256SUMS &&
+archive=1cat-vllm-1.6.0-docker.tar.gz
+curl -fLO "https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0/$archive" &&
+  echo "7273ae0b5993aa6515cfad8a984e06c6a670c26ac9de973d0eac2c90b3152617  $archive" | sha256sum -c - &&
   tar -xzf "$archive" &&
-  cd 1cat-vllm-1.5.3-docker &&
-  sha256sum -c SHA256SUMS &&
-  docker build -t 1cat/vllm-v100:1.5.3 .
+  docker build -t 1cat/vllm-v100:1.6.0 1cat-vllm-1.6.0-docker
 ```
 
 ```bash
-docker run -d --runtime=nvidia --gpus all --network host --ipc=host \
-  --ulimit memlock=-1 -e MODEL=27b -e HOST=127.0.0.1 -e PORT=8000 \
-  -v /data/models:/models:ro -v vllm-cache-1.5.3:/cache \
-  1cat/vllm-v100:1.5.3
+docker run -d --name vllm-qwen4-35b --runtime=nvidia --gpus all --network host --ipc=host \
+  --ulimit memlock=-1 -e MODEL=qwen4-35b -e MAX_NUM_SEQS=8 -e PORT=8000 \
+  -v /data/models:/models:ro -v vllm-cache-160:/cache \
+  1cat/vllm-v100:1.6.0
 ```
 
-Flash-Next 使用 `MODEL=flashnext`。Docker 启动脚本支持 `VLLM_API_KEY`、`MAX_NUM_SEQS` 和 `MAX_MODEL_LEN` 环境选项。使用 1Cat Studio 时，安装 **1.5.3** 运行时并在模型配置中选中。回滚可切换到旧版 Studio 运行时，在单独环境重装已校验的旧 wheel，或使用旧版 Docker 镜像及其对应缓存卷重启。 [发布部署与回滚](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3)
+Qwen3.8 预设使用 `MODEL=27b` 或 `MODEL=flashnext`。Docker 启动脚本支持 `VLLM_API_KEY`、`MAX_NUM_SEQS` 和 `MAX_MODEL_LEN` 环境选项。使用 1Cat Studio 时，安装 **1.6.0** 运行时并在模型配置中选中。回滚可切换到旧版 Studio 运行时，在单独环境重装已校验的旧 wheel，或使用旧版 Docker 镜像及其对应缓存卷重启。 [发布部署与回滚](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0)
+
+---
+
+<a id="launch-recipes"></a>
+
+# ▶ Qwen4-35B-A3B-NVFP4 + 原生 MTP4
+
+v1.6.0 已把 Qwen4-35B-A3B-NVFP4 的生产参数写入 SM70 自动配置引擎，[快速开始](#quick-start)中的零配置命令即可启用全部 17 项优化。下面的显式命令列出相同的生产配置：原生 MTP4（无需草稿模型）、1M 上下文、8 并发。[1.6.0 启动参数](http://156.226.174.161:48152/1.6.0/#launch)
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --dtype half \
+  --max-model-len 1048576 \
+  --max-num-seqs 8 \
+  --max-num-batched-tokens 8192 \
+  --attention-backend FLASH_ATTN_V100 \
+  --block-size 2048 \
+  --mamba-block-size 2048 \
+  --enable-prefix-caching \
+  --partial-prefix-cache \
+  --enable-prompt-tokens-details \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 \
+  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}' \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+```
+
+| 功能 | v1.6.0 默认值（零参数生效） | 说明 |
+| --- | --- | --- |
+| 多模态视觉 | `image` 不限张数、`video=0`、`content_format=openai` | 原生模板完整透传多图分段 |
+| 前缀缓存与遥测 | `enable_prefix_caching` · `partial_prefix_cache` · `prompt_tokens_details` | 2048-token 分块边界缓存，OpenAI 响应直接返回 `cached_tokens` |
+| 自动工具调用 | `enable_auto_tool_choice` + `tool_call_parser=qwen3_coder` | 兼容 OpenAI Function Calling、Claude Code 与 Agent 框架 |
+| 思考模式解析 | `reasoning_parser=qwen3`，按请求 `enable_thinking` 动态开关 | 保留 `</think>` 边界，reasoning 与 content 分离且零泄露 |
+| 并发与投机解码 | `max_num_seqs=8` · `max_num_batched_tokens=8192` · MTP k=4 | 单路 315 tok/s，8 并发稳态 1,042 tok/s；可切换为下方 DFlash2-7 |
+| 上下文与 KV 容量 | `max_model_len=1,048,576` · KV FP16 · Mamba SSM FP32 | 4×32GB 实测 GPU KV 1,654,375 token（1M 的 1.58×，262K 的 6.3×） |
+
+## Qwen4-35B-A3B-NVFP4 + DFlash2-7（极限速度）
+
+DFlash2 草稿 7 token（block = 8），4×16GB 与 4×32GB V100 均适用。发布测试中 **C=1 达 568 tok/s，C=8 达 990 tok/s**。
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --dtype half \
+  --max-model-len 262144 \
+  --max-num-seqs 8 \
+  --max-num-batched-tokens 8192 \
+  --attention-backend FLASH_ATTN_V100 \
+  --block-size 2048 \
+  --mamba-block-size 2048 \
+  --enable-prefix-caching \
+  --partial-prefix-cache \
+  --enable-prompt-tokens-details \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 \
+  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "auto", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+```
+
+## 使用 Docker 运行千问 4
+
+v1.6.0 Docker 构建包支持 `qwen4-35b`、`qwen4-35b-dflash2`、`27b`、`27b-mtp`、`flashnext` 与 `inkling2` 预设，默认 `MAX_NUM_SEQS=8`。
+
+```bash
+tar -xzf 1cat-vllm-1.6.0-docker.tar.gz
+docker build -t 1cat/vllm-v100:1.6.0 1cat-vllm-1.6.0-docker
+docker run -d --name vllm-qwen4-35b \
+  --runtime=nvidia --gpus all --network host --ipc=host --ulimit memlock=-1 \
+  -e MODEL=qwen4-35b -e MAX_NUM_SEQS=8 -e PORT=8000 \
+  -v /data/models:/models:ro -v vllm-cache-160:/cache \
+  1cat/vllm-v100:1.6.0
+```
 
 ---
 
@@ -1292,12 +1659,14 @@ Anthropic 兼容的 Messages API 支持 `POST /v1/messages/count_tokens`，两�
 
 ---
 
+<a id="build-from-source"></a>
+
 # 🔨 从源码构建
 
 在 Linux x86_64 上准备 CUDA 12.8 Toolkit、匹配的 C++ 构建工具及 `uv`，检出发布标签并指定 SM70。Python 运行时和内置原生扩展应使用同一源码修订。
 
 ```bash
-git clone --branch v1.5.3 https://github.com/1CatAI/1Cat-vLLM.git
+git clone --branch v1.6.0 https://github.com/1CatAI/1Cat-vLLM.git
 cd 1Cat-vLLM
 uv venv --python 3.12 .venv
 source .venv/bin/activate
@@ -1309,6 +1678,8 @@ uv pip install -e . --torch-backend=cu128
 架构变量仅用于构建。已有 PyTorch 的构建方式及构建依赖见以下文档。 [CUDA 构建依赖](requirements/build/cuda.txt) · [源码安装指南](docs/getting_started/installation/gpu.cuda.inc.md)
 
 ---
+
+<a id="benchmarking-policy"></a>
 
 # 📐 基准测试口径
 
@@ -1382,7 +1753,7 @@ v1.5.3 发布报告提供汇总表，标签中的脚本各有自己的输入和�
 - **混合前缀缓存。** 符合条件的路径默认使用 2048-token KV/Mamba 块和部分前缀快照。支持周期保留时默认间隔为 8192。以主机 QSA KV 为准的路径会关闭默认周期保留，以保留尾部检查点。显式缓存设置优先，创建快照与命中时都检查池容量。 [#1401](https://github.com/1CatAI/1Cat-vLLM/pull/1401) · [#1492](https://github.com/1CatAI/1Cat-vLLM/pull/1492) · [#1500](https://github.com/1CatAI/1Cat-vLLM/pull/1500)
 - **启动与请求稳定性。** MRV2 预热按主机 KV 状态池容量分配，图片编码器状态保留到投机 token 确认，CUDA 设备能力检查可在编译时跟踪。 [#1493](https://github.com/1CatAI/1Cat-vLLM/pull/1493) · [#1494](https://github.com/1CatAI/1Cat-vLLM/pull/1494) · [#1498](https://github.com/1CatAI/1Cat-vLLM/pull/1498)
 
-## 已知限制
+## 已知限制（v1.5.3 配置）
 
 - **Flash-Next 启动与短前缀。** 256K 配置使用 `--max-num-seqs 8`。直接运行 `vllm serve` 可能默认启用 256 个序列槽位，超出 Mamba 状态池容量。预设以 2048 token 为单位复用前缀块，发布测试中 250K 追问的 TTFT 达 **4.58 s**。
 - **并发与容量。** 三个单节点发布配置均设为 8 个序列槽位。27B DFlash2 为图片激活预留显存，报告中的 KV 容量约相当于五个 262144-token 上下文。满长请求还受循环状态及当前输入和输出预算约束。Flash-Next 未发布 64K C8 数据。新到达的长 prefill 可能短暂拖慢正在解码的请求。
@@ -1477,11 +1848,11 @@ v1.5.3 发布报告提供汇总表，标签中的脚本各有自己的输入和�
 
 # 💬 微信社区
 
-添加微信号 **`YM_isi`**，申请加入 **1Cat-LLM 开源社区**的最新交流群。
-
-![1Cat-vLLM 微信 8 群二维码](docs/assets/wechat-group-qr-8-20261005.png)
+添加微信号 **`YM_isi`** 加入 **1Cat-LLM 开源社区**。群二维码与说明见[页面顶部](#community)。
 
 ---
+
+<a id="acknowledgements"></a>
 
 # ❤️ 致谢
 
