@@ -115,25 +115,25 @@ def checkpoint_kv_quant_allowed(cfg: VllmConfig) -> bool:
 
 def _apply_sm70_qwen38_disk_ple_defaults(
     parallel_config: ParallelConfig, *, defaults, model: str | None = None
-) -> float | None:
-    """Keep PLE disk-backed and complete its late-bound parallel config.
+) -> tuple[str, float | None]:
+    """Select full pinned-host, hybrid, or disk PLE placement for SM70.
 
-    When the host can pin the table of ``model``, decode reads local
-    device/host shards (hybrid placement) while prefill keeps the CPU/disk
-    path. Returns the per-rank pinned-host budget, or None for disk only.
+    When the full PLE table fits in pinned host RAM (0 GiB GPU VRAM, 0 disk
+    rows), both decode and prefill gather from pinned-host shards without
+    spawning a disk-backed PleOffloadWorker. Otherwise falls back to hybrid
+    or disk-mmap offload and initializes the offload IPC endpoint.
     """
-    from vllm.models.qwen4_exp.common.ple import apply_hybrid_ple_defaults
+    from vllm.models.qwen4_exp.common.ple import apply_sm70_ple_defaults
 
-    host_gib = apply_hybrid_ple_defaults(
+    mode, host_gib = apply_sm70_ple_defaults(
         defaults, model, parallel_config.tensor_parallel_size
     )
-    defaults["VLLM_PLE_CPU_OFFLOAD"] = "1"
-    defaults["VLLM_PLE_DISK_OFFLOAD"] = "1"
-    # ParallelConfig is validated before these model-aware defaults are
-    # applied, so initialize the endpoint that its validator would have
-    # created for an explicit PLE configuration.
-    parallel_config.ensure_ple_offload_ipc_path()
-    return host_gib
+    if mode != "pinned":
+        # ParallelConfig is validated before these model-aware defaults are
+        # applied, so initialize the endpoint that its validator would have
+        # created for an explicit PLE configuration.
+        parallel_config.ensure_ple_offload_ipc_path()
+    return mode, host_gib
 
 
 def _ple_disk_cascade_cuda_supported() -> bool:
@@ -162,6 +162,7 @@ def _qwen4exp_ple_cascade_requested(cfg: VllmConfig, *, defaults) -> bool:
         defaults.value("VLLM_SM70_QWEN38_HYBRID_PLE")
         or defaults.value("VLLM_PLE_DISK_OFFLOAD")
         or defaults.value("VLLM_PLE_CPU_OFFLOAD")
+        or defaults.get("VLLM_PLE_CPU_OFFLOAD") == "0"
     ):
         reason = "existing explicit PLE placement takes precedence"
     elif cfg.load_config.load_format not in ("auto", "safetensors", "gguf"):
@@ -481,19 +482,28 @@ def apply_runtime_policy_defaults(self):
             # Host KV already holds history in pinned memory, and the device
             # shards of a hybrid PLE table leave its state pool too little VRAM.
             host_kv = self.kernel_config.qsa_host_kv
-            host_gib = _apply_sm70_qwen38_disk_ple_defaults(
+            ple_mode, host_gib = _apply_sm70_qwen38_disk_ple_defaults(
                 self.parallel_config,
                 defaults=defaults,
                 model=None if host_kv else self.model_config.model,
             )
-            logger.info_once(
-                "Auto-enabling %s PLE for the SM70 Qwen3.8 dual-compile lane: %s.",
-                "disk-mmap" if host_gib is None else "hybrid",
-                "bounded result staging, no resident table"
-                if host_gib is None
-                else f"decode gathers {host_gib} GiB pinned-host/device shards "
-                "per rank, prefill reads the disk-backed table",
-            )
+            if ple_mode == "pinned":
+                logger.info_once(
+                    "Auto-enabling full pinned-host PLE for the SM70 Qwen3.8 "
+                    "dual-compile lane: both decode and prefill gather %s GiB "
+                    "pinned-host shards per rank (0.0 GiB GPU VRAM, no disk "
+                    "offload worker).",
+                    host_gib,
+                )
+            else:
+                logger.info_once(
+                    "Auto-enabling %s PLE for the SM70 Qwen3.8 dual-compile lane: %s.",
+                    "disk-mmap" if host_gib is None else "hybrid",
+                    "bounded result staging, no resident table"
+                    if host_gib is None
+                    else f"decode gathers {host_gib} GiB pinned-host/device shards "
+                    "per rank, prefill reads the disk-backed table",
+                )
     qualification = self.apply_model_runtime_defaults(
         defaults, "verifier", is_sm70=is_sm70
     )

@@ -103,3 +103,48 @@ def test_cuda_limit_retains_graph_and_reclaims_old_cache():
             CudaPlatform.limit_allocator_headroom(total - non_torch + 1)
     finally:
         torch.cuda.set_per_process_memory_fraction(old_fraction)
+
+
+def test_reclaim_driver_headroom_if_low_guards_free_and_idle_cache(monkeypatch):
+    from vllm.platforms.cuda import CudaPlatform
+
+    assert Platform.reclaim_driver_headroom_if_low() is False
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda device=None: events.append("sync")
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+
+    # Healthy driver-free VRAM (>= 384 MiB) no-ops with zero sync.
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda device=None: (2048 * 1024**2, 32 * 1024**3),
+    )
+    assert CudaPlatform.reclaim_driver_headroom_if_low() is False
+    assert events == []
+
+    # Low driver-free VRAM with little idle cache no-ops safely.
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda device=None: (96 * 1024**2, 32 * 1024**3),
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 30 * 1024**3)
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_allocated",
+        lambda device=None: 30 * 1024**3 - 128 * 1024**2,
+    )
+    assert CudaPlatform.reclaim_driver_headroom_if_low() is False
+    assert events == []
+
+    # Low driver-free VRAM with >= 512 MiB idle cache reclaims it.
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_allocated",
+        lambda device=None: 28 * 1024**3,
+    )
+    assert CudaPlatform.reclaim_driver_headroom_if_low() is True
+    assert events == ["sync", "empty"]

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
+
 import torch.nn as nn
 
-from vllm.config import VllmConfig, replace
+from vllm.config import CompilationConfig, VllmConfig, replace
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
@@ -37,6 +39,19 @@ def _validate_dflash_shared_weights(
     )
 
 
+def clone_draft_compilation_config(
+    compilation_config: CompilationConfig,
+) -> CompilationConfig:
+    """Shallow-copy CompilationConfig so static_forward_context stays shared
+    while draft cache paths and runtime hash fields stay isolated."""
+    cloned = copy.copy(compilation_config)
+    cloned.cache_dir = ""
+    cloned.local_cache_dir = ""
+    cloned.traced_files = set()
+    cloned.runtime = copy.deepcopy(compilation_config.runtime)
+    return cloned
+
+
 def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
     from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
@@ -58,9 +73,16 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         )
     # Select an attention backend that supports the drafter's attention: mixing
     # a non-causal layer onto a causal-only backend would fail.
+    # Isolate mutable policy sub-configs so draft __post_init__ does not
+    # mutate the target model's offload/kernel hash policies.
     draft_vllm_config = replace(
         vllm_config,
         is_speculative_draft=True,
+        offload_config=copy.deepcopy(vllm_config.offload_config),
+        kernel_config=copy.deepcopy(vllm_config.kernel_config),
+        compilation_config=clone_draft_compilation_config(
+            vllm_config.compilation_config
+        ),
         attention_config=replace(
             vllm_config.attention_config,
             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),

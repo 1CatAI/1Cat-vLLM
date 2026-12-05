@@ -628,7 +628,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if dense_short_prefill:
             from flash_attn_v100 import flash_attn_prefill_paged
 
-            q_starts = attn_metadata.query_start_loc.tolist()
+            qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
+            if qsl_cpu is not None:
+                q_starts = qsl_cpu[: attn_metadata.seq_lens.shape[0] + 1].tolist()
+            else:
+                q_starts = attn_metadata.query_start_loc.tolist()
             num_reqs = len(q_starts) - 1
             for req_i in range(num_reqs):
                 st = int(q_starts[req_i])
@@ -723,6 +727,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             v_scale=layer._v_scale_float,
             k_scale_cache=k_scale_cache,
             v_scale_cache=v_scale_cache,
+            max_seq_len=(
+                int(attn_metadata.max_seq_len)
+                if attn_metadata.max_seq_len > 0
+                else None
+            ),
             **qsa_metadata,
         )
         return output
@@ -1577,7 +1586,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )[:, : self.host_kv.width]
             dcp2_rt = getattr(self, "_sm70_dcp2_runtime", None)
             pre_gathered = getattr(self, "_dcp2_pre_gathered", None)
-            self._dcp2_pre_gathered = None
+            self._dcp2_pre_gathered: (
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+            ) = None
             if (
                 dcp2_rt is not None
                 and dcp2_rt.enabled
@@ -1870,7 +1881,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
 
             workspace = prefill_history_workspace(state)
-        if workspace is None and getattr(self, "_host_kv_write_deferred", False):
+        if (
+            workspace is None
+            and getattr(self, "_host_kv_write_deferred", False)
+            and self._host_kv_new is not None
+        ):
             state.write(*self._host_kv_new)
             self._host_kv_write_deferred = False
 
@@ -2262,27 +2277,39 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         return query, key, value, gate.reshape(*token_shape, self.q_size)
 
     def _use_dense_short_context(
-        self, num_tokens: int, side_metadata: QSAForwardMetadata
+        self,
+        num_tokens: int,
+        side_metadata: QSAForwardMetadata,
+        main_metadata: FlashAttentionMetadata | None = None,
     ) -> bool:
-        """True in context-bucketed graphs where QSA would select every token."""
+        """True when every query attends densely within the indexer budget."""
         if not self._dense_short_context or self.indexer.skip_topk:
             return False
-        if getattr(self, "qsa_dcp_sharded", False):
+        if self.host_kv_enabled or getattr(self, "qsa_dcp_sharded", False):
             return False
         descriptor = get_forward_context().batch_descriptor
         bucket = getattr(descriptor, "attention_context_bucket", None)
+        max_query_len = self._decode_query_len
         if bucket is None or bucket > self.indexer.token_topk:
-            logger.info_once(
-                "QSA dense short-context skipped: tokens=%d bucket=%s budget=%d",
-                num_tokens,
-                bucket,
-                self.indexer.token_topk,
-            )
-            return False
+            if (
+                not torch.cuda.is_current_stream_capturing()
+                and main_metadata is not None
+                and 0 < main_metadata.max_seq_len <= self.indexer.token_topk
+                and num_tokens > 0
+            ):
+                max_query_len = num_tokens
+            else:
+                logger.info_once(
+                    "QSA dense short-context skipped: tokens=%d bucket=%s budget=%d",
+                    num_tokens,
+                    bucket,
+                    self.indexer.token_topk,
+                )
+                return False
         from .ops.qsa_dense import qsa_dense_supported
 
         supported = qsa_dense_supported(
-            self._decode_query_len,
+            max_query_len,
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
@@ -2290,7 +2317,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             side_metadata.seq_lens.shape[0],
         )
         logger.info_once(
-            "QSA dense short-context %s: tokens=%d requests=%d bucket=%d",
+            "QSA dense short-context %s: tokens=%d requests=%d bucket=%s",
             "enabled" if supported else "unsupported",
             num_tokens,
             side_metadata.seq_lens.shape[0],
@@ -2310,7 +2337,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and not self.host_kv_enabled
             and not getattr(self, "qsa_dcp_sharded", False)
             and not torch.cuda.is_current_stream_capturing()
-            and num_tokens >= 64
+            and num_tokens >= 1
             and main_metadata.max_seq_len > 0
             and main_metadata.max_seq_len <= self.indexer.token_topk
             and self.kv_cache_dtype in ("auto", "float16")
@@ -2359,7 +2386,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 key[:num_tokens],
                 value[:num_tokens],
             )
-        dense_decode = self._use_dense_short_context(num_tokens, side_metadata)
+        dense_decode = self._use_dense_short_context(
+            num_tokens, side_metadata, main_metadata=main_metadata
+        )
         dense_prefill = (not dense_decode) and self._use_dense_short_prefill(
             num_tokens, main_metadata
         )
@@ -2390,9 +2419,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
         impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
         if self.host_kv_enabled:
-            self._dcp2_pre_gathered: (
-                tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-            ) = None
+            self._dcp2_pre_gathered = None
             if query.dim() == 2:
                 raw_qkv = query[:num_tokens]
                 prepared_k = raw_qkv.new_empty((num_tokens, 1, self.head_dim))

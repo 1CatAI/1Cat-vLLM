@@ -200,7 +200,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
             and current_platform.is_device_capability(70)
             and (not inplace_final_state or state_contiguous)
             and q_arg.shape[0] == 1
-            and q_arg.shape[1] >= 256
+            and q_arg.shape[1] >= 1
             and q_arg.ndim == 4
             and v_arg.ndim == 4
             and q_arg.shape[3] == 128
