@@ -1,16 +1,285 @@
-<!-- markdownlint-disable MD041 -->
+<!-- markdownlint-disable MD033 MD041 -->
 
 <p align="center">
   <img src="./assets/1cat-llm-logo.png" alt="1Cat-LLM logo" width="960">
 </p>
 
-# 1Cat-LLM
+<h1 align="center">1Cat-LLM</h1>
 
-**English** · [简体中文](README.zh-CN.md)
+<h3 align="center">Make Volta Fast Again · Modern LLM inference for NVIDIA Tesla V100 / SM70</h3>
 
-## Make Volta Fast Again
+<p align="center">
+  <a href="https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-2ea44f?style=flat-square" alt="Release v1.6.0"></a>
+  <a href="http://156.226.174.161:48152/1.6.0/"><img src="https://img.shields.io/badge/benchmark%20report-1.6.0-ff8c00?style=flat-square" alt="1.6.0 benchmark report"></a>
+  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
+  <a href="https://github.com/1CatAI/1Cat-vLLM/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1Cat-vLLM?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="#community"><img src="https://img.shields.io/badge/WeChat-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
+</p>
 
-### Modern LLM inference for NVIDIA Tesla V100 / SM70
+<p align="center">
+  <a href="#community"><b>💬 Community</b></a> ·
+  <a href="#tldr"><b>📌 TL;DR</b></a> ·
+  <a href="#hardware-speed"><b>🖥️ Hardware → Speed</b></a> ·
+  <a href="#demo"><b>🎬 Demo</b></a> ·
+  <a href="#deepseek-rack"><b>🗄️ DeepSeek Rack</b></a> ·
+  <a href="#news"><b>🔥 News</b></a> ·
+  <a href="#qwen4"><b>🐱 Qwen4 Benchmarks</b></a> ·
+  <a href="#quick-start"><b>⚡ Quick Start</b></a> ·
+  <a href="https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0"><b>📦 Release</b></a> ·
+  <a href="http://156.226.174.161:48152/1.6.0/"><b>📊 Full Report</b></a>
+</p>
+
+<p align="center">
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<a id="community"></a>
+
+## 💬 Join the Community
+
+<table>
+<tr>
+<td width="62%" valign="middle">
+
+**1Cat-LLM Open-Source Community** — Volta deployment, model support, benchmarks, bug reports and release previews.
+
+1. Add WeChat ID **`YM_isi`** and mention **1Cat-LLM** / **1Cat-vLLM**.
+2. You will receive the latest group invitation (WeChat group QR codes expire, so the ID is the most reliable route).
+3. Bugs and feature requests: [GitHub Issues](https://github.com/1CatAI/1Cat-vLLM/issues) · Code: [Pull Requests](https://github.com/1CatAI/1Cat-vLLM/pulls)
+
+</td>
+<td width="38%" align="center" valign="middle">
+<img src="docs/assets/wechat-group-qr-8-20261005.png" alt="1Cat-vLLM WeChat Group 8 QR code" width="220"><br>
+<sub>WeChat Group 8 · add <code>YM_isi</code> if the code has expired</sub>
+</td>
+</tr>
+</table>
+
+<a id="tldr"></a>
+
+## 📌 TL;DR
+
+**1Cat-LLM (formerly 1Cat-vLLM)** is a vLLM engineering fork that treats **NVIDIA Volta / SM70 / Tesla V100** as a first-class optimization target. It rebuilds Attention, MoE, quantization, speculative decoding and the serving runtime for Volta, so that 2017 hardware runs 2026 models at production speed — not just "it starts".
+
+**Latest: [v1.6.0](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0) (2026-12-04) — Qwen4-35B-A3B-NVFP4, full-stack on V100.**
+
+| **568.1 tok/s** | **1,042 tok/s** | **20,662 tok/s** | **1.65 M tokens** |
+| :---: | :---: | :---: | :---: |
+| Single-request decode<br>Qwen4-35B + DFlash2-7 · 4×V100-16GB | 8-concurrent steady peak<br>native MTP4 · 4×V100-32GB | TP4 8K prefill (GPU)<br>3.04× over TP1 | GPU KV capacity<br>1.58× of a 1M context |
+
+- **Zero-config serving.** A bare `vllm serve` on Qwen4-35B-A3B-NVFP4 applies all 17 SM70 production optimizations: unlimited images, prefix caching, auto tool calling, reasoning parsing, MTP4 and 8 concurrent sequences.
+- **Lossless by policy.** Every fast path is promoted only after correctness gates. v1.6.0 passes all-length Needle, 4-image vision, tool calling and thinking-mode checks on the published wheel.
+- **Broad model coverage.** Qwen4 · Qwen3.8 27B / Flash-Next · Qwen3.6 · DeepSeek-V4 / V4.1-Flash · GLM-5.3 · Inkling 2 · GGUF checkpoints · NVFP4 / FP8 / AWQ / MXFP4.
+- **Every topology.** Single-card TP1 through TP4 on 16GB or 32GB V100s, up to 16-GPU PP4×TP4 multi-node for DeepSeek-V4.1.
+- **Ships as a product.** Prebuilt CUDA 12.8 wheel (21 SM70 `.so` + 110 cubins), Docker bundle, 1Cat Studio runtime, OpenAI- and Anthropic-compatible APIs.
+
+<a id="hardware-speed"></a>
+
+## 🖥️ What Hardware Runs How Fast
+
+**Qwen4-35B-A3B-NVFP4 · 1Cat-vLLM 1.6.0 · measured with the published wheel, no manual tuning.** Speeds are output tokens per second; multi-user columns show the total and, where measured, the speed each user sees.
+
+| Machine | Total VRAM | Mode | 1 user | 4 users | 8 users | Read an 8K prompt | Best for |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 1× V100-SXM2 32GB | 32 GB | MTP4 + RAM-PLE | 98 tok/s | — | — | 1.21 s | Personal development, single-card instance |
+| 2× V100-SXM2 32GB | 64 GB | MTP4 + RAM-PLE | 160 tok/s | — | — | 0.71 s | Small team, or one 4-GPU box split into two instances |
+| 4× V100-SXM2 16GB · NVLink | 64 GB | DFlash2-7 | **568 tok/s** | 794 total · 198 each ¹ | 990 total · 146 each | — | Coding and agents, best price-performance |
+| 4× V100-SXM2 32GB · NVLink | 128 GB | MTP4 (1M context) | 315 tok/s (code 368 · math 392) | 711 total · 178 each | **1,042 total · 130 each** | **0.40 s** | Teams, long documents, 1M context, 1.65M KV tokens |
+
+<sub>MTP4 multi-user figures are steady-state peaks; DFlash2-7 figures are end-to-end on a coding load. "—" means not measured in the 1.6.0 report. ¹ In the [Day 0 demo](#demo), a 4-way agent workload on 4× V100-16GB capped at 185 W per card peaked above **1,100 tok/s** total. The 4×32GB machine can also run the DFlash2-7 recipe. Full data: [1.6.0 report](http://156.226.174.161:48152/1.6.0/).</sub>
+
+<a id="demo"></a>
+
+## 🎬 Demo
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1yQk4z6Evw/"><img src="docs/assets/demo/bilibili-BV1yQk4z6Evw-qwen4-day0.jpg" alt="Day 0 support: Qwen4 on V100, 4-way concurrency above 1100 tok/s" width="100%"></a><br>
+<b>Day 0 support · Qwen4 adapted on V100 on launch day</b><br>
+<sub>4× V100-16GB · 185 W per card · single request 500+ tok/s · 4-way agent peak 1,100+ tok/s · ▶ Bilibili 5:41</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1J4khz5EQd/"><img src="docs/assets/demo/bilibili-BV1J4khz5EQd-s4n-qwen4.jpg" alt="Qwen4 on the 1Cat S4N four-GPU liquid-cooled V100 workstation, 568 tok/s" width="100%"></a><br>
+<b>Qwen4 on 1Cat S4N · four-GPU liquid-cooled V100 workstation</b><br>
+<sub>Single request 568.1 tok/s · 8 users 1,042 tok/s · 629 W full load at 49–51 °C · ▶ Bilibili 3:01</sub>
+</td>
+</tr>
+</table>
+
+In the recordings, Qwen4-35B-A3B writes playable Agar.io-style and Snake games live and calls tools to inspect the local machine. One agent round showed about **0.2 s to first token** and a single tool call took **21 ms**. The 1Cat S4N runs from a standard 220 V office outlet.
+
+<a id="deepseek-rack"></a>
+
+## 🗄️ DeepSeek-V4.1-Flash · Single-Rack Solution (4 Nodes · 16× V100)
+
+One 18U rack holds four Dell PowerEdge C4140 nodes: 16× V100-SXM2 32GB (512 GB HBM2) over 56G InfiniBand. It serves **original-precision DeepSeek-V4.1-Flash**, loading the official FP8 + MXFP4 weights directly with no re-quantization, using 1Cat-vLLM PP4×TP4 + DCP=4 + DSpark5.
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1btkrzWE1h/"><img src="docs/assets/demo/deepseek-v41-rack-18u-4n.jpg" alt="18U rack with four Dell C4140 nodes and 56G InfiniBand for DeepSeek-V4.1-Flash" width="720"></a><br>
+  <sub>Rack front, rear, four C4140 nodes and 56G InfiniBand cabling · ▶ <a href="https://www.bilibili.com/video/BV1btkrzWE1h/">Rack walkthrough on Bilibili (1:02)</a></sub>
+</p>
+
+| Concurrent users | 1 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Speed per user (tok/s) | **226** | 138 | ~100 | 69 | 45 | 27 |
+| Total output (tok/s) | 226 | 593 | 779–871 | 1,129 | 1,368 | **1,707–1,809** |
+
+- **Capacity:** up to 64 concurrent streams, with 8 users at about 100 tok/s each. Sized for **500–800 clients** on production agent and coding workloads (96% prefix-cache hit, 1,301 tok/s peak streaming output).
+- **Long context:** native 1M context and 4.38M KV tokens. 8K TTFT 1.76 s, 128K 20.6 s; decode stays at 21–25 ms per round up to 512K; needle retrieval 7/7 from 1K to 512K.
+- **Serving:** OpenAI `/v1/chat/completions` and `/v1/responses`. A shared 4K system prompt hits the prefix cache 99.16% of the time (156 ms average). Tool calling and thinking mode pass 8/8; 16-way concurrent structured output has zero errors; vision has no image limit.
+- **Deployment:** 600×1200×950 mm rack on casters, about 5.3 kW typical (6.6 kW peak) on 220 V single-phase power. Delivered pre-installed and pre-cabled after a 48-hour burn-in.
+
+<sub>Measured on one 16-GPU pool at stock GPU clocks. Engineering details: [DeepSeek-V4 on V100](#deepseek-v4).</sub>
+
+<a id="news"></a>
+
+## 🔥 News
+
+- **[2026-12-04] v1.6.0 released** — Qwen4-35B-A3B-NVFP4 full-stack SM70 adaptation: Decode Wave 1–4, Prefill Roofline and DFlash2-7 merged in one release; Flash-V100 D=128 register-resident PV accumulator (+12.7%–19.0% paged prefill); 24 commits from 4 developers. [Release](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0) · [Report](http://156.226.174.161:48152/1.6.0/) · [Details below](#qwen4)
+- **v1.5.5** — Zero-config MTP4 and auto tool calling, new Inkling 2 Mini; 43 PRs. [Report](http://156.226.174.161:48152/1.5.5/)
+- **v1.5.4** — Flash-Next host KV + DCP2 + MTP5 by default, native FP8 / W8A16 fast paths; 61 PRs. [Report](http://156.226.174.161:48152/1.5.4/)
+- **[2026-11-14] v1.5.3 released** — Qwen3.8-27B DFlash2 / MTP4 and Flash-Next MTP4 release profiles. [Release](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3) · [Report](http://156.226.174.161:48152/1.5.3/)
+- **1Cat-vLLM → 1Cat-LLM** — broader model and runtime support plus new [GGUF support](#gguf-support). Repository links, release filenames and install commands keep their current names during the transition.
+
+<details>
+<summary><b>📑 Table of Contents</b></summary>
+
+- [What hardware runs how fast](#hardware-speed) · [Demo videos](#demo) · [DeepSeek-V4.1-Flash single-rack solution](#deepseek-rack)
+- [v1.6.0 · Qwen4-35B-A3B-NVFP4 on V100](#qwen4)
+  - [What's new in 1.6.0](#whats-new-160) · [Concurrency C1–C8](#qwen4-concurrency) · [TP1 / TP2 / TP4 scaling](#qwen4-tp) · [Adaptation and lossless gates](#qwen4-adapt)
+- [Quick Start](#quick-start)
+- [About the Project](#about)
+- [Performance and v1.5.3 benchmarks](#perf-153)
+- [Real model benchmarks](#real-model-benchmarks) · [Dataset / quality × throughput](#quality-benchmarks)
+- [FlashAttention-V100](#flashattention-v100) · [DFlash2 on SM70](#dflash2-sm70)
+- [GGUF](#gguf-support) · [DeepSeek-V4 on V100](#deepseek-v4)
+- [Installation](#installation) · [Launch recipes](#launch-recipes) · [Build from source](#build-from-source)
+- [Benchmarking policy](#benchmarking-policy) · [Acknowledgements](#acknowledgements)
+
+</details>
+
+---
+
+<a id="qwen4"></a>
+
+# 🐱 v1.6.0 · Qwen4-35B-A3B-NVFP4 on V100
+
+**Qwen4-35B-A3B-NVFP4 runs end to end on Volta with custom SM70 kernels and 100% lossless validation.** The hybrid architecture — 30 GDN linear-attention layers, 10 QSA full-attention layers, 256-choose-8 sparse NVFP4 MoE, 4-stream HyperConnection, RAM-resident PLE, a vision tower and MTP4 / DFlash2 drafting — is covered on TP1, TP2 and TP4.
+
+**Test setup.** 4× Tesla V100-SXM2-32GB (NVLink) for native MTP4, 4× Tesla V100-SXM2-16GB for DFlash2-7 (block = 8), CUDA 12.8, Python 3.12, published wheel `1cat_vllm-1.6.0+cu128` built from [`d02a050666`](https://github.com/1CatAI/1Cat-vLLM/pull/1707). [Full 1.6.0 report](http://156.226.174.161:48152/1.6.0/)
+
+<a id="whats-new-160"></a>
+
+## What's New in 1.6.0 (v1.5.5b → v1.6.0)
+
+| Area | Change | PRs |
+| --- | --- | --- |
+| **Qwen4-35B Decode Wave 1–4** | Sharded HC4 LL AllReduce + Combine + Norm for H=2048; single-pass skinny NVFP4 MoE W13 + SiLU and 4-N-tile W2 (~89% of V100 HBM bandwidth); Tensor Core FP16 QSA (13.7×); K=128 QPN8 projections and 16/32-warp top-8 routing | [#1701](https://github.com/1CatAI/1Cat-vLLM/pull/1701) · [#1704](https://github.com/1CatAI/1Cat-vLLM/pull/1704) |
+| **Qwen4-35B Prefill Roofline** | Atomic-free MoE prefill with fused shared-expert gating written straight into RS IPC; all-4-stream fused HC with async NVLink AG/RS P2P overlap; native SM70 HMMA D=256 QSA sparse Page4 with an SMEM hash planner | [#1705](https://github.com/1CatAI/1Cat-vLLM/pull/1705) |
+| **DFlash2-7 (4×16GB, full concurrency)** | Single-warp sync-free `__stcs` GDN delta-rule kernel, y2-free FP32 shared-expert accumulation and PASS_ITERS SPLITK=4 MoE; C=8 round time −52.4% | [#1707](https://github.com/1CatAI/1Cat-vLLM/pull/1707) |
+| **Flash-V100 D=128** | P×V accumulator stays in WMMA registers across the K loop, removing the per-block `sO` shared-memory round trip; `__launch_bounds__` relaxed to lift the 64-register cap. 20/20 cases bit-identical, dense prefill +6.4%–7.4%, paged prefill +12.7%–19.0% | [#1700](https://github.com/1CatAI/1Cat-vLLM/pull/1700) |
+| **Lossless fixes** | Shared-expert gating for M=65..256 prefill; multi-image loss in the native multimodal tokenizer; compile cache keyed by source hash; DFlash context-bound guard; Mamba empty-batch cleanup; sliding-window prefix admission; Qwen4Exp graph-capture guard | [#1707](https://github.com/1CatAI/1Cat-vLLM/pull/1707) · [#1689](https://github.com/1CatAI/1Cat-vLLM/pull/1689) · [#1692](https://github.com/1CatAI/1Cat-vLLM/pull/1692)–[#1699](https://github.com/1CatAI/1Cat-vLLM/pull/1699) |
+| **DeepSeek-V4.1 / Flash-Next / 27B** | DeepSeek-V4.1 PP4×TP4 pipelined decode, dynamic DSpark and PP structured-output drafts; upstream SM70 lossless merge (DSpine / DFlash2 / GDN-16, GPU suffix, VMM KV); INT8 KV scale guard; Flash-Next dynamic MTP5 (EntMTP-Async); 27B stall cap and hot-KV guard | [#1684](https://github.com/1CatAI/1Cat-vLLM/pull/1684)–[#1691](https://github.com/1CatAI/1Cat-vLLM/pull/1691) |
+| **Community fixes** | KV offload, logprobs, KV page sizing and Triton split-K fixes from @Leonccaa and @05yuki | [#1645](https://github.com/1CatAI/1Cat-vLLM/pull/1645) · [#1649](https://github.com/1CatAI/1Cat-vLLM/pull/1649) · [#1692](https://github.com/1CatAI/1Cat-vLLM/pull/1692)–[#1699](https://github.com/1CatAI/1Cat-vLLM/pull/1699) |
+
+<a id="qwen4-concurrency"></a>
+
+## Concurrency Scaling (C=1 · C=2 · C=4 · C=8)
+
+Two production deployments: **native MTP4 on 4×V100-32GB** (no draft weights, 1M context) and **DFlash2-7 on 4×V100-16GB** (block = 8, lowest latency). Throughput is aggregate tok/s. MTP4 figures are 512-token end-to-end wall time including prefill and queuing, with steady-state peak in parentheses.
+
+| Deployment | Concurrency | Time per round | Aggregate tok/s | Per request tok/s | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| 4×32GB · MTP4 | C=1 | 7.96 ms | **314.9** | 314.9 | Zero-config wheel; Math 392.0 / Code 367.7 |
+| 4×32GB · MTP4 | C=2 | 9.69 ms | 474.7 (503) | 237.3 (252) | 512t end to end |
+| 4×32GB · MTP4 | C=4 | 11.92 ms | 650.8 (711) | 162.7 (178) | 512t end to end |
+| 4×32GB · MTP4 | C=8 | 15.75 ms | 884.8 (**1,041.9**) | 110.6 (130.2) | 512t end to end |
+| 4×16GB · DFlash2-7 | C=1 | 9.29 ms | **568.1** (T=1: 503.9) | 568.1 | merge_sort AL 6.10; GSM8K 459.2 |
+| 4×16GB · DFlash2-7 | C=2 | 11.62 ms | 629.5 | 314.7 | End to end |
+| 4×16GB · DFlash2-7 | C=4 | 16.37 ms | 793.7 | 198.4 | End to end |
+| 4×16GB · DFlash2-7 | C=8 | 24.13 ms | **990.2** (T=1: 883.9) | 146.3 | B-Tree coding load |
+
+Temperature 0 unless marked T=1.
+
+<a id="qwen4-tp"></a>
+
+## TP1 / TP2 / TP4 Scaling
+
+A single 32GB V100 runs Qwen4-35B-A3B-NVFP4 on its own with RAM-PLE. Greedy first tokens are verbatim identical across all topologies for S = 4096..32768.
+
+| Topology | Prefill 8K real prose | Prefill 8K synthetic | Prefill 32K synthetic | Decode C=1 (MTP4) | Scaling |
+| --- | ---: | ---: | ---: | ---: | --- |
+| TP1 · 1×V100 | 6,790 tok/s | 6,699 tok/s | 5,964 tok/s | 98.4 tok/s | baseline |
+| TP2 · 2×V100 | 11,611 tok/s | 11,443 tok/s | 10,446 tok/s | 159.7 tok/s | prefill 1.71×, decode 1.62× |
+| TP4 · 4×V100 | **20,662 tok/s** | 20,125 tok/s | 17,469 tok/s | **314.9 tok/s** (DFlash2-7: 568.1) | prefill 3.04×, decode 3.20× |
+
+TP4 8K real-prose prefill takes 396.5 ms on GPU. Through the published wheel's API with a cold cache, a 7,685-token prompt reaches **480.5 ms TTFT / 15,995 tok/s** end to end, including HTTP, tokenization and scheduling.
+
+<a id="qwen4-adapt"></a>
+
+## Adaptation and Lossless Gates
+
+| Kernel microbenchmark | v1.6.0 latency | Speedup |
+| --- | ---: | ---: |
+| Skinny NVFP4 MoE W2 (nt4, M=40) | 42.3 μs | 2.54× (~89% HBM roofline) |
+| Tensor Core FP16 QSA (M=40) | 32.7 μs | 13.7× |
+| Bounded target head (H=2048, M=5) | 157.9 μs | 2.08× |
+| Grouped MTP Q8_0 MoE (M=40) | 328.8 μs | 1.75× |
+| Router (M=40) | 11.5 μs | 2.31× |
+| QPN8 out_proj | 12.46 μs | 1.43× |
+| GDN verify (C=1, HV=8) | 9.01 μs | 1.21× · max_diff 0.0 |
+
+**Model and runtime support.** `Qwen4MoeForCausalLM` and `Qwen4MoeForConditionalGeneration` are registered; a Jinja-free native Python `apply_chat_template` passes multi-image OpenAI content through intact; FP8 PLE stays resident in 6 GiB of host RAM with no paging; 32GB and 16GB cards are admitted automatically; the balanced draft vocabulary `qwen4_bpe_special` (147,456 IDs) trims the draft LM head by 40.6% while target verification stays lossless.
+
+**Published-wheel acceptance.**
+
+- ✅ All-length Needle (prompt tokens 67..11,399, focus on 191 / 256 / 464): 100% hit
+- ✅ 4-image concurrent vision with zero-config `image=unlimited`: Red / Blue / Green / Yellow exact
+- ✅ Zero-config auto tool calling: `get_weather({"city":"Tokyo"})` triggered correctly
+- ✅ Thinking mode, streaming and non-streaming: 1192 / 579 computed correctly, no tag leakage
+- ✅ Three new DFlash2 kernels, GPU unit tests: GDN 0.00000 · shared ≤ 0.00391 · MoE ≤ 0.00626
+- ✅ 21/21 SM70 `.so` extensions and 110 `sm_70` cubins verified with `tools/check_sm70_release_artifact.py` and `cuobjdump`
+
+<a id="quick-start"></a>
+
+# ⚡ Quick Start
+
+Requires Linux x86_64, CPython 3.12, an NVIDIA driver compatible with CUDA 12.8, and V100 GPUs. See [Installation](#installation) for toolchain, GLIBC and Docker details.
+
+```bash
+# 1. Install the v1.6.0 wheel
+release_base=https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0
+wheel=1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl
+curl -fL -o "$wheel" "$release_base/1cat_vllm-1.6.0%2Bcu128-cp312-cp312-linux_x86_64.whl"
+echo "6af70acb14a57367aa555f87ae22efcc6f6732420f50eed4b7690c1a954363be  $wheel" | sha256sum -c -
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "./$wheel"
+source .venv/bin/activate
+
+# 2. Serve Qwen4-35B-A3B-NVFP4 with zero configuration
+#    (unlimited images + prefix cache + tool calling + reasoning parser + MTP4 + 8 concurrent)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+
+# 3. Call the OpenAI-compatible API
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Hello from V100!"}]}'
+```
+
+Prefer Docker? `tar -xzf 1cat-vllm-1.6.0-docker.tar.gz && docker build -t 1cat/vllm-v100:1.6.0 1cat-vllm-1.6.0-docker`, then run with `-e MODEL=qwen4-35b`. Explicit production flags, DFlash2-7 and all presets are in [Launch recipes](#launch-recipes).
+
+---
+
+<a id="about"></a>
+
+# 🧠 About the Project
 
 > **1Cat-vLLM is becoming 1Cat-LLM.**
 >
@@ -21,8 +290,6 @@ We started by making modern models fast on V100. The next chapter carries that w
 New **[GGUF support](#gguf-support)** brings a wider choice of community-quantized checkpoints for supported architectures, with more options for model size, memory use and quality. The new name reflects that direction, with Volta engineering at its foundation.
 
 **The rename is planned.** Repository links, release filenames and installation commands below retain their current names during the transition.
-
-**Published release · [v1.5.3](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3) · November 14, 2026**
 
 > Tesla V100 was released in 2017.
 >
@@ -40,7 +307,9 @@ Our goal is:
 
 > **Make modern models actually run fast on V100.**
 
-# Demo and v1.5.3 Benchmarks
+<a id="perf-153"></a>
+
+# 📈 Previous Release · v1.5.3 Demo and Benchmarks
 
 **892 aggregate tok/s measured at 8K with eight concurrent requests** using Qwen3.8-27B NVFP4 with native MTP4. The v1.5.3 tests use **4× V100-SXM2 32GB** (NVLink, TP4) at 877 MHz memory and a 300 W limit. [v1.5.3 benchmark report](http://156.226.174.161:48152/1.5.3/)
 
@@ -124,6 +393,8 @@ The later FP32 QK/PV record is **71.111 / 70.221 / 69.982 TFLOP/s** for TP4 / TP
 
 ---
 
+<a id="real-model-benchmarks"></a>
+
 # 🚀 Real Model Benchmarks
 
 ## v1.5.3 · Six Real Prompt Sets
@@ -169,6 +440,8 @@ The table below preserves **complete-model / API / pure-decode / speculative-dec
 | **GLM-5.3-Flash-NVFP4** | 8× V100 · TP4/PP2 · E4M3 KV · no-MTP | 1K / 256 decode | **53.016 tok/s** | [#402](https://github.com/1CatAI/1Cat-vLLM/pull/402) · merged historical quality audit |
 
 ---
+
+<a id="quality-benchmarks"></a>
 
 # 🧪 Dataset / Quality × Throughput Benchmarks
 
@@ -492,6 +765,8 @@ Representative gates include:
 
 ---
 
+<a id="flashattention-v100"></a>
+
 # 🔥 FlashAttention-V100
 
 ## We are not just “making FlashAttention compile on V100.”
@@ -761,6 +1036,8 @@ Weighted natural-output decode: 80.935 tok/s
 
 ---
 
+<a id="dflash2-sm70"></a>
+
 # ⚡ DFlash2 on SM70
 
 Traditional autoregressive decode requires one target-model pass per emitted token.
@@ -962,6 +1239,8 @@ repetitive records:
 
 ---
 
+<a id="deepseek-v4"></a>
+
 # DeepSeek-V4 on V100
 
 DeepSeek-V4 work extends beyond a single sparse-attention kernel.
@@ -1125,9 +1404,11 @@ The conclusion is:
 
 ---
 
+<a id="installation"></a>
+
 # 📦 Installation
 
-The [v1.5.3 release](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3) ships a **Linux x86_64, CPython 3.12, CUDA 12.8** wheel and a Docker build bundle. Use an NVIDIA driver compatible with CUDA 12.8. The wheel pins PyTorch 2.10.0+cu128 and bundles the SM70 extensions. Use a CUDA 12.8 Toolkit with `nvcc` on `PATH` and a C++ compiler for JIT compilation. The FlashQLA GDN prefill route can use its bundled precompiled kernel when TileLang cannot find `nvcc`. The Docker build uses Ubuntu 24.04 and includes both compilers. [GDN fallback #1400](https://github.com/1CatAI/1Cat-vLLM/pull/1400)
+The [v1.6.0 release](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0) ships a **Linux x86_64, CPython 3.12, CUDA 12.8** wheel (176 MB, with all 21 SM70 native extensions and 110 `sm_70` cubins) and a Docker build bundle (171 MB). Use an NVIDIA driver compatible with CUDA 12.8. The wheel pins PyTorch 2.10.0+cu128 and bundles the SM70 extensions. Use a CUDA 12.8 Toolkit with `nvcc` on `PATH` and a C++ compiler for JIT compilation. The FlashQLA GDN prefill route can use its bundled precompiled kernel when TileLang cannot find `nvcc`. The Docker build uses Ubuntu 24.04 and includes both compilers. [GDN fallback #1400](https://github.com/1CatAI/1Cat-vLLM/pull/1400)
 
 The wheel's bundled native libraries reference **GLIBC 2.38** and **GLIBCXX 3.4.30**. Use a host that provides those versions or build the Ubuntu 24.04 release image.
 
@@ -1135,13 +1416,15 @@ The wheel's bundled native libraries reference **GLIBC 2.38** and **GLIBCXX 3.4.
 
 | Profile or path | Hardware evidence | Checkpoint and scope |
 | --- | --- | --- |
+| Qwen4-35B-A3B-NVFP4 + MTP4 | 4× V100-SXM2 32GB, NVLink, TP4 · TP1 / TP2 also verified | Qwen4-35B-A3B-NVFP4 with built-in MTP, 1M context, RAM-PLE · [v1.6.0 release-wheel measurements](http://156.226.174.161:48152/1.6.0/) |
+| Qwen4-35B-A3B-NVFP4 + DFlash2-7 | 4× V100-SXM2 16GB or 32GB, TP4 | Qwen4-35B-A3B-DFlash2 draft, block = 8, 256K context · [v1.6.0 measurements](http://156.226.174.161:48152/1.6.0/#concurrency) |
 | 27B DFlash2 q7 | 4× V100-SXM2 32GB, NVLink, TP4 | [Unsloth Qwen3.8-27B NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) and [pinned DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2/tree/dedf8df68adfb1afeaf7b7480c0a0243108177b4) · release-wheel measurements |
 | Native 27B MTP4 | Same 4×32GB release setup | Unsloth 27B NVFP4 with built-in MTP · same-wheel measurements. QUASAR NVFP4 and FP8 at TP2/TP4 have separate [PR tests](https://github.com/1CatAI/1Cat-vLLM/pull/1491) |
 | Flash-Next MTP4 | 4× V100-SXM2 32GB, NVLink, TP4 | [RadixArk Flash-Next NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) is a project-listed checkpoint. The release recipe uses an MTP checkpoint directory and host-backed QSA KV |
 | DeepSeek-V4.1-Flash-1017 | 4× Dell C4140, 16× V100-SXM2 32GB in total, PP4×TP4 | [Original checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), native FP8/MXFP4, DSpark5 · source-build test in [#1482](https://github.com/1CatAI/1Cat-vLLM/pull/1482) |
 | Other model paths | Model- and topology-specific evidence | See the Qwen3.6 AWQ/NVFP4, Qwen3.8 FP8, GGUF, DeepSeek-V4 and GLM-5.3 sections. Turing SM75 has individual merged paths such as [GDN prefill](https://github.com/1CatAI/1Cat-vLLM/pull/1228) and an [FA2 build change](https://github.com/1CatAI/1Cat-vLLM/pull/1346). The published release matrix covers SM70 |
 
-The release recommends **at least 64 GB host RAM**. The v1.5.3 benchmark report records these startup and memory observations on its TP4 test host. The TP2 results come from separate source builds.
+The release recommends **at least 64 GB host RAM**; Qwen4 RAM-PLE keeps about 6 GiB of FP8 PLE resident in host memory. The table below keeps the v1.5.3 benchmark report's startup and memory observations on its TP4 test host. The TP2 results come from separate source builds.
 
 | Measured resource | 27B DFlash2 | 27B MTP4 | Flash-Next MTP4 |
 | --- | ---: | ---: | ---: |
@@ -1157,11 +1440,10 @@ The release recommends **at least 64 GB host RAM**. The v1.5.3 benchmark report 
 With `uv` and `curl` installed, download the wheel and checksum file from the same release.
 
 ```bash
-release_base=https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3
-wheel=1cat_vllm-1.5.3+cu128-cp312-cp312-linux_x86_64.whl
-curl -fL -o "$wheel" "$release_base/1cat_vllm-1.5.3%2Bcu128-cp312-cp312-linux_x86_64.whl" &&
-  curl -fLO "$release_base/SHA256SUMS" &&
-  sha256sum --ignore-missing -c SHA256SUMS &&
+release_base=https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0
+wheel=1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl
+curl -fL -o "$wheel" "$release_base/1cat_vllm-1.6.0%2Bcu128-cp312-cp312-linux_x86_64.whl" &&
+  echo "6af70acb14a57367aa555f87ae22efcc6f6732420f50eed4b7690c1a954363be  $wheel" | sha256sum -c - &&
   uv venv --python 3.12 .venv &&
   uv pip install --python .venv/bin/python "./$wheel" &&
   source .venv/bin/activate
@@ -1182,31 +1464,116 @@ for i in range(torch.cuda.device_count()):
 PY
 ```
 
-The wheel SHA256 is `0558021651c41ab111609d121cef029c09224de4b6e6f8fd362754dfdd84990f`. The Docker bundle SHA256 is `2c8e43157735964eda8b7691f6cddf61efa06e1715b3dd6438eb252067ee3db1`. [Published checksums](https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3/SHA256SUMS)
+| Artifact | Size | SHA256 |
+| --- | ---: | --- |
+| [`1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl`](https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0/1cat_vllm-1.6.0+cu128-cp312-cp312-linux_x86_64.whl) | 176 MB | `6af70acb14a57367aa555f87ae22efcc6f6732420f50eed4b7690c1a954363be` |
+| [`1cat-vllm-1.6.0-docker.tar.gz`](https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0/1cat-vllm-1.6.0-docker.tar.gz) | 171 MB | `7273ae0b5993aa6515cfad8a984e06c6a670c26ac9de973d0eac2c90b3152617` |
+
+[v1.6.0 release](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0) · [Release artifacts and integrity](http://156.226.174.161:48152/1.6.0/#artifacts)
 
 ## Docker and 1Cat Studio
 
-Docker requires a CUDA-compatible host driver and the NVIDIA Container Toolkit. The build contacts Ubuntu, PyPI, PyTorch and NVIDIA package sources. Mount model directories under `/models` using the names in the launch commands below. `MODEL=27b` expects `Qwen3.8-27B-NVFP4` and `Qwen3.8-27B-DFlash2`; `MODEL=flashnext` uses the MTP layers bundled in `Qwen3.8-Flash-Next-NVFP4` automatically (an external `Qwen3.8-Flash-Next-mtp` directory is optional). The entrypoint also forwards trailing CLI arguments (`"$@"`) in addition to `EXTRA_ARGS`. The bundle's `README-docker.en.md` documents mirrors and environment options.
+Docker requires a CUDA-compatible host driver and the NVIDIA Container Toolkit. The build contacts Ubuntu, PyPI, PyTorch and NVIDIA package sources. Mount model directories under `/models` using the names in the launch commands below. `MODEL=qwen4-35b` and `MODEL=qwen4-35b-dflash2` use the Qwen4 directory names from the [Qwen4 launch recipes](#launch-recipes); the bundle also provides `27b-mtp` and `inkling2` presets. `MODEL=27b` expects `Qwen3.8-27B-NVFP4` and `Qwen3.8-27B-DFlash2`; `MODEL=flashnext` uses the MTP layers bundled in `Qwen3.8-Flash-Next-NVFP4` automatically (an external `Qwen3.8-Flash-Next-mtp` directory is optional). The entrypoint also forwards trailing CLI arguments (`"$@"`) in addition to `EXTRA_ARGS`. The bundle's `README-docker.en.md` documents mirrors and environment options.
 
 ```bash
-archive=1cat-vllm-1.5.3-docker.tar.gz
-curl -fLO "https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3/$archive" &&
-  curl -fLO https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.3/SHA256SUMS &&
-  sha256sum --ignore-missing -c SHA256SUMS &&
+archive=1cat-vllm-1.6.0-docker.tar.gz
+curl -fLO "https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.6.0/$archive" &&
+  echo "7273ae0b5993aa6515cfad8a984e06c6a670c26ac9de973d0eac2c90b3152617  $archive" | sha256sum -c - &&
   tar -xzf "$archive" &&
-  cd 1cat-vllm-1.5.3-docker &&
-  sha256sum -c SHA256SUMS &&
-  docker build -t 1cat/vllm-v100:1.5.3 .
+  docker build -t 1cat/vllm-v100:1.6.0 1cat-vllm-1.6.0-docker
 ```
 
 ```bash
-docker run -d --runtime=nvidia --gpus all --network host --ipc=host \
-  --ulimit memlock=-1 -e MODEL=27b -e HOST=127.0.0.1 -e PORT=8000 \
-  -v /data/models:/models:ro -v vllm-cache-1.5.3:/cache \
-  1cat/vllm-v100:1.5.3
+docker run -d --name vllm-qwen4-35b --runtime=nvidia --gpus all --network host --ipc=host \
+  --ulimit memlock=-1 -e MODEL=qwen4-35b -e MAX_NUM_SEQS=8 -e PORT=8000 \
+  -v /data/models:/models:ro -v vllm-cache-160:/cache \
+  1cat/vllm-v100:1.6.0
 ```
 
-Select `MODEL=flashnext` for the Flash-Next preset. The released Docker entrypoint exposes `VLLM_API_KEY`, `MAX_NUM_SEQS` and `MAX_MODEL_LEN` as environment options. In 1Cat Studio, install the **1.5.3** runtime and select it in the model configuration. For rollback, select the prior Studio runtime, reinstall its verified wheel in a separate environment, or restart with the prior Docker image and its matching cache volume. [Release deployment and rollback](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3)
+Select `MODEL=27b` or `MODEL=flashnext` for the Qwen3.8 presets. The released Docker entrypoint exposes `VLLM_API_KEY`, `MAX_NUM_SEQS` and `MAX_MODEL_LEN` as environment options. In 1Cat Studio, install the **1.6.0** runtime and select it in the model configuration. For rollback, select the prior Studio runtime, reinstall its verified wheel in a separate environment, or restart with the prior Docker image and its matching cache volume. [Release deployment and rollback](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0)
+
+---
+
+<a id="launch-recipes"></a>
+
+# ▶ Qwen4-35B-A3B-NVFP4 + Native MTP4
+
+v1.6.0 writes the Qwen4-35B-A3B-NVFP4 production profile into the SM70 auto-configuration engine, so the zero-config command in [Quick Start](#quick-start) applies all 17 optimizations. The explicit command below spells out the same production settings: native MTP4 with no draft model, a 1M-token context and eight concurrent sequences. [1.6.0 launch parameters](http://156.226.174.161:48152/1.6.0/#launch)
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --dtype half \
+  --max-model-len 1048576 \
+  --max-num-seqs 8 \
+  --max-num-batched-tokens 8192 \
+  --attention-backend FLASH_ATTN_V100 \
+  --block-size 2048 \
+  --mamba-block-size 2048 \
+  --enable-prefix-caching \
+  --partial-prefix-cache \
+  --enable-prompt-tokens-details \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 \
+  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}' \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+```
+
+| Feature | v1.6.0 default (zero-config) | Notes |
+| --- | --- | --- |
+| Vision | `image` unlimited, `video=0`, `content_format=openai` | Multi-image segments pass through the native template intact |
+| Prefix cache and telemetry | `enable_prefix_caching` · `partial_prefix_cache` · `prompt_tokens_details` | 2048-token block-boundary caching; OpenAI responses report `cached_tokens` |
+| Tool calling | `enable_auto_tool_choice` + `tool_call_parser=qwen3_coder` | Works with OpenAI function calling, Claude Code and agent frameworks |
+| Reasoning | `reasoning_parser=qwen3`, switched per request by `enable_thinking` | Keeps the `</think>` boundary; reasoning and content are separated with no leakage |
+| Concurrency and speculation | `max_num_seqs=8` · `max_num_batched_tokens=8192` · MTP k=4 | 315 tok/s single request, 1,042 tok/s steady at C=8; switch to DFlash2-7 below |
+| Context and KV | `max_model_len=1,048,576` · KV FP16 · Mamba SSM FP32 | 1,654,375 GPU KV tokens on 4×32GB (1.58× of 1M, 6.3× of 262K) |
+
+## Qwen4-35B-A3B-NVFP4 + DFlash2-7 (Maximum Speed)
+
+DFlash2 with seven draft tokens (block = 8) works on both 4×16GB and 4×32GB V100s. It reached **568 tok/s at C=1** and **990 tok/s at C=8** in the release tests.
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --dtype half \
+  --max-model-len 262144 \
+  --max-num-seqs 8 \
+  --max-num-batched-tokens 8192 \
+  --attention-backend FLASH_ATTN_V100 \
+  --block-size 2048 \
+  --mamba-block-size 2048 \
+  --enable-prefix-caching \
+  --partial-prefix-cache \
+  --enable-prompt-tokens-details \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 \
+  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "auto", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+```
+
+## Qwen4 with Docker
+
+The v1.6.0 Docker bundle supports the `qwen4-35b`, `qwen4-35b-dflash2`, `27b`, `27b-mtp`, `flashnext` and `inkling2` presets and defaults to `MAX_NUM_SEQS=8`.
+
+```bash
+tar -xzf 1cat-vllm-1.6.0-docker.tar.gz
+docker build -t 1cat/vllm-v100:1.6.0 1cat-vllm-1.6.0-docker
+docker run -d --name vllm-qwen4-35b \
+  --runtime=nvidia --gpus all --network host --ipc=host --ulimit memlock=-1 \
+  -e MODEL=qwen4-35b -e MAX_NUM_SEQS=8 -e PORT=8000 \
+  -v /data/models:/models:ro -v vllm-cache-160:/cache \
+  1cat/vllm-v100:1.6.0
+```
 
 ---
 
@@ -1294,12 +1661,14 @@ The Anthropic-compatible Messages API includes `POST /v1/messages/count_tokens` 
 
 ---
 
+<a id="build-from-source"></a>
+
 # 🔨 Build From Source
 
 On Linux x86_64 with the CUDA 12.8 Toolkit, matching C++ build tools and `uv`, check out the release tag and target SM70. Use the same source revision for the Python runtime and bundled native extensions.
 
 ```bash
-git clone --branch v1.5.3 https://github.com/1CatAI/1Cat-vLLM.git
+git clone --branch v1.6.0 https://github.com/1CatAI/1Cat-vLLM.git
 cd 1Cat-vLLM
 uv venv --python 3.12 .venv
 source .venv/bin/activate
@@ -1311,6 +1680,8 @@ uv pip install -e . --torch-backend=cu128
 The architecture variables are build-time inputs. See the [CUDA build requirements](requirements/build/cuda.txt) and [source installation guide](docs/getting_started/installation/gpu.cuda.inc.md) for the existing-Torch workflow and build dependencies.
 
 ---
+
+<a id="benchmarking-policy"></a>
 
 # 📐 Benchmarking Policy
 
@@ -1384,7 +1755,7 @@ The early ≈79 TFLOP/s Attention candidate is a good example: its historical 25
 - **Hybrid prefix cache.** The default geometry uses 2048-token KV/Mamba blocks and partial prefix snapshots on admitted paths. Periodic retention defaults to 8192 where supported and is disabled with authoritative QSA host KV to preserve tail checkpoints. Explicit cache choices take precedence. Pool-capacity checks cover snapshot and hit paths. [#1401](https://github.com/1CatAI/1Cat-vLLM/pull/1401) · [#1492](https://github.com/1CatAI/1Cat-vLLM/pull/1492) · [#1500](https://github.com/1CatAI/1Cat-vLLM/pull/1500)
 - **Startup and request stability.** MRV2 warmup respects bounded host-KV state pools, image encoder state survives until speculative tokens are confirmed, and CUDA capability checks are traceable during compilation. [#1493](https://github.com/1CatAI/1Cat-vLLM/pull/1493) · [#1494](https://github.com/1CatAI/1Cat-vLLM/pull/1494) · [#1498](https://github.com/1CatAI/1Cat-vLLM/pull/1498)
 
-## Known Limitations
+## Known Limitations (v1.5.3 Profiles)
 
 - **Flash-Next startup and short prefixes.** Set `--max-num-seqs 8` with the 256K recipe. Bare `vllm serve` may select 256 sequence slots and exhaust the Mamba state pool. The preset reuses prefix blocks at a 2048-token granularity and 250K follow-up TTFT reached **4.58 s** in the release test.
 - **Concurrency and capacity.** Eight sequence slots is the configured limit of the three single-node release profiles. The 27B DFlash2 profile reserves activation memory for images and reports KV capacity equivalent to about five 262144-token contexts. Full-length requests are also constrained by recurrent state and the live prompt-plus-output budget. Flash-Next 64K C8 is absent from the published benchmark matrix. Long incoming prefills can briefly delay active decode.
@@ -1479,11 +1850,11 @@ Current directions include:
 
 # 💬 WeChat Community
 
-Join the **1Cat-LLM Open-Source Community** by adding WeChat ID **`YM_isi`** to request the latest group invitation.
-
-![1Cat-vLLM WeChat Group 8 QR code](docs/assets/wechat-group-qr-8-20261005.png)
+Add WeChat ID **`YM_isi`** to join the **1Cat-LLM Open-Source Community**. The group QR code and details are at the [top of this page](#community).
 
 ---
+
+<a id="acknowledgements"></a>
 
 # ❤️ Acknowledgements
 
