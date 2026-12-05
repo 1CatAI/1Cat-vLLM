@@ -420,7 +420,7 @@ def _expand_qsa_indices_kernel(
     TOKEN_TOPK: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
     COLUMN_BLOCK: tl.constexpr,
-    FOLDED8: tl.constexpr = False,
+    FOLD_COUNT: tl.constexpr = 1,
 ) -> None:
     row = tl.program_id(0)
     columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
@@ -447,11 +447,15 @@ def _expand_qsa_indices_kernel(
     block_rank = columns // COMPRESS_RATIO
     offset = columns % COMPRESS_RATIO
     safe_rank = tl.minimum(block_rank, BLOCK_TOPK - 1)
-    if FOLDED8:
-        h_step = rows >> 3
+    if FOLD_COUNT != 1:
+        # Gathered rank r owns logical segments r and FOLD_COUNT-1-r.
+        # Invert that permutation on load instead of materializing a cat.
+        h_step = rows // FOLD_COUNT
         seg = row // h_step
         seg_off = row - seg * h_step
-        folded_seg = tl.where(seg < 4, seg * 2, (7 - seg) * 2 + 1)
+        folded_seg = tl.where(
+            seg < FOLD_COUNT // 2, seg * 2, (FOLD_COUNT - 1 - seg) * 2 + 1
+        )
         src_row = folded_seg * h_step + seg_off
     else:
         src_row = row
@@ -1559,6 +1563,7 @@ def expand_qsa_block_indices_cuda(
     out: torch.Tensor | None = None,
     *,
     folded8: bool = False,
+    folded4: bool = False,
 ) -> torch.Tensor:
     """Expand compressed blocks and compact the causal tail of the open group."""
 
@@ -1570,6 +1575,11 @@ def expand_qsa_block_indices_cuda(
     output_width = token_topk + compress_ratio - 1
     if block_indices.shape != (query_positions.numel(), block_topk):
         raise ValueError("QSA compressed top-k has an invalid shape")
+    if folded4 and folded8:
+        raise ValueError("QSA expansion cannot use two folded layouts")
+    fold_count = 8 if folded8 else 4 if folded4 else 1
+    if block_indices.shape[0] % fold_count:
+        raise ValueError("QSA folded expansion requires complete row segments")
     if token_to_req.shape != query_positions.shape:
         raise ValueError("QSA request mapping must match query positions")
     if sequence_lengths.ndim != 1 or not sequence_lengths.shape[0]:
@@ -1604,7 +1614,7 @@ def expand_qsa_block_indices_cuda(
         TOKEN_TOPK=token_topk,
         OUTPUT_WIDTH=output_width,
         COLUMN_BLOCK=column_block,
-        FOLDED8=bool(folded8),
+        FOLD_COUNT=fold_count,
         num_warps=4,
     )
     return out
@@ -2063,17 +2073,6 @@ def qsa_select_paged_tokens(
             peer_owner.allgather_ag_into(gathered_blocks, blocks_buffer)
         else:
             gathered_blocks = tp_group.all_gather(blocks_buffer, dim=0)[: out.shape[0]]
-        if tp_folded4:
-            # Gathered layout is [blk0, blk3, blk1, blk2]; restore [0, 1, 2, 3].
-            h_step = out.shape[0] >> 2
-            gathered_blocks = torch.cat(
-                (
-                    gathered_blocks[:h_step],
-                    gathered_blocks[2 * h_step : 4 * h_step],
-                    gathered_blocks[h_step : 2 * h_step],
-                ),
-                dim=0,
-            )
         expand_qsa_block_indices_cuda(
             gathered_blocks,
             query_positions,
@@ -2083,6 +2082,7 @@ def qsa_select_paged_tokens(
             token_topk,
             out,
             folded8=tp_folded8,
+            folded4=tp_folded4,
         )
     return out
 
