@@ -36,6 +36,21 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
+    """The API key is a credential, not a compile input.
+
+    Launchers that generate a key per start would otherwise get a new cache
+    key, and a full recompile, on every launch, and the key would be written
+    in clear to cache_key_factors.json next to the compiled artifacts.
+    """
+    monkeypatch.setenv("VLLM_API_KEY", "test-key-one")
+    factors = envs.compile_factors()
+    assert "VLLM_API_KEY" not in factors
+
+    monkeypatch.setenv("VLLM_API_KEY", "test-key-two")
+    assert envs.compile_factors() == factors
+
+
 def test_unregistered_vllm_env_vars_are_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):
