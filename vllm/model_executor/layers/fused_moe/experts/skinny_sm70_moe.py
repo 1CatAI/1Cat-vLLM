@@ -1346,7 +1346,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         if planned is not None:
             perm, gids32, goff32 = planned
         else:
-            perm, gids32, goff32 = group_routing(topk_ids)
+            perm, gids32, goff32 = group_routing(topk_ids, w1.size(0))
         s5_w13, s5_w2 = self._s5 if self._s5 is not None else (None, None)
         if self._csf_planes is not None:
             # Projections without five-bit planes: csf expanded to the raster here.

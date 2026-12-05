@@ -925,7 +925,11 @@ def _record_moe_ops(
             )
         )
 
-    monkeypatch.setattr(skinny_moe_module, "group_routing", group_routing_reference)
+    monkeypatch.setattr(
+        skinny_moe_module,
+        "group_routing",
+        lambda topk_ids, num_experts: group_routing_reference(topk_ids),
+    )
     monkeypatch.setattr(skinny_moe_module, "_mtp_weighted_reduce", reduce_reference)
     monkeypatch.setattr(torch.ops._C, "skinny_moe_qpn_sm70", grouped, raising=False)
     for name in _VOLTA_ONLY_MOE_OPS:
