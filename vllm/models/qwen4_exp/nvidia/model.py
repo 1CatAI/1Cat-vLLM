@@ -1378,7 +1378,7 @@ class Qwen4ExpModel(nn.Module):
             if (
                 layer1_ple is not None
                 and getattr(self.layers[0], "ple", None) is None
-                and not layer1_ple._sm70_hcx_diagnostics
+                and layer1_ple._supports_sm70_ple_prefetch()
             ):
                 ple_prefetch_token = torch.ops.vllm.qwen4_exp_ple_prefetch_start(
                     input_ids,

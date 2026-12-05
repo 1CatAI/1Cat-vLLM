@@ -3224,6 +3224,23 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         )
         return _ple_output_rows(result, output_start, output_rows)
 
+    def _supports_sm70_ple_prefetch(self) -> bool:
+        """Whether Layer-0/Layer-1 async pinned-host PLE gather can run."""
+        if self._sm70_hcx_diagnostics:
+            return False
+        ple_emb = self.ple_embedding
+        if not hasattr(ple_emb, "embedding_dim"):
+            return False
+        table = getattr(ple_emb, "ngram_embedding", None)
+        if not isinstance(table, Qwen4ExpPinnedHostEmbedding):
+            return False
+        if getattr(ple_emb, "_is_cpu_offloaded", False):
+            return bool(
+                (ple_policy().hybrid or getattr(ple_emb, "_pinned_decode", False))
+                and not getattr(ple_emb, "_cascade", False)
+            )
+        return True
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -3252,7 +3269,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 f"PLE expects {expected_rows} hidden rows for "
                 f"{input_ids.shape[0]} query tokens, got {hidden_states.shape[0]}"
             )
-        if prefetch_token is not None and not diagnostic and not hc_sequence_parallel:
+        if (
+            prefetch_token is not None
+            and not diagnostic
+            and not hc_sequence_parallel
+            and hasattr(self.ple_embedding, "embedding_dim")
+        ):
             embeddings = torch.ops.vllm.qwen4_exp_ple_prefetch_finish(
                 prefetch_token,
                 hidden_states,

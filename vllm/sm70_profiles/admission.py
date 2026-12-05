@@ -497,19 +497,74 @@ def run_sm70_preflight_admission(
     # 5. Host Physical RAM check (strictly excluding swap!).
     worker_rss_gib = 1.4 * requested_gpus + 1.0
     qsa_host_kv_gib = _estimate_qsa_host_kv_bytes(model_config, engine_args, tp) / _GIB
+    ple_offload_mode = (
+        str(getattr(engine_args, "ple_offload", "auto") or "auto").strip().lower()
+    )
+    row_cache_gib = (
+        float(getattr(kc, "ple_row_cache_mib", 1536) or 0) / 1024.0
+        if kc is not None
+        else 1.5
+    )
     ple_row_cache_gib = 0.0
     if cpu_ple_bytes > 0:
-        if ple_disk_offload and kc is not None:
-            ple_row_cache_gib = (
-                float(getattr(kc, "ple_row_cache_mib", 1536) or 0) / 1024.0
+        exact_ple_bytes = None
+        explicit_disk_env = False
+        explicit_host_gib_set = False
+        if is_qwen4_ple_arch:
+            from vllm.models.qwen4_exp.common.ple import (
+                default_full_pinned_host_gib,
+                ple_disk_offload_requested,
+                ple_host_budget_bytes,
+                ple_table_bytes,
             )
+
+            exact_ple_bytes = ple_table_bytes(model_path)
+            explicit_disk_env = ple_disk_offload_requested()
+            explicit_host_gib_set = ple_host_budget_bytes() is not None
+        full_ple_gib = (exact_ple_bytes or cpu_ple_bytes) / _GIB
+        if ple_offload_mode == "ram":
+            ple_row_cache_gib = full_ple_gib
+        elif (
+            ple_offload_mode == "disk"
+            or explicit_disk_env
+            or bool(kc is not None and getattr(kc, "ple_disk_only", False))
+        ):
+            ple_row_cache_gib = row_cache_gib
+        elif explicit_host_gib_set:
+            ple_row_cache_gib = full_ple_gib
+        elif is_qwen4_ple_arch:
+            # In auto mode, PLE only pins to host RAM when real available
+            # physical RAM (cgroup- and RLIMIT_MEMLOCK-aware) safely holds the
+            # full table alongside worker RSS; otherwise it automatically falls
+            # back to disk-mmap (~1.5 GiB row cache, 0 GiB VRAM).
+            host_kv_active = bool(kc is not None and getattr(kc, "qsa_host_kv", False))
+            worker_headroom_gib = max(16.0, 3.0 * tp + 6.0)
+            fits_in_snapshot = (
+                not host_kv_active
+                and hw.host_memory.available_gib - full_ple_gib >= worker_headroom_gib
+            )
+            will_pin = fits_in_snapshot and (
+                default_full_pinned_host_gib(model_path, tp) is not None
+            )
+            ple_row_cache_gib = full_ple_gib if will_pin else row_cache_gib
+        elif ple_disk_offload:
+            ple_row_cache_gib = row_cache_gib
         else:
-            ple_row_cache_gib = cpu_ple_bytes / _GIB
+            ple_row_cache_gib = full_ple_gib
     est_host_ram_gib = worker_rss_gib + qsa_host_kv_gib + ple_row_cache_gib
     report.estimated_host_ram_gib = round(est_host_ram_gib, 2)
 
     if hw.host_memory.effective_available_bytes > 0:
         if est_host_ram_gib > hw.host_memory.available_gib:
+            host_ram_suggestion = (
+                "Pass --ple-offload disk (or auto) to offload PLE n-gram "
+                "tables to disk mmap (~1.5 GiB RAM, 0 GiB VRAM)."
+                if is_qwen4_ple_arch and ple_row_cache_gib > row_cache_gib
+                else (
+                    "Reduce --max-model-len, --max-num-seqs, or "
+                    "kernel_config.qsa_host_kv_history_blocks."
+                )
+            )
             report.issues.append(
                 AdmissionIssue(
                     severity="reject",
@@ -523,10 +578,7 @@ def run_sm70_preflight_admission(
                         f"available RAM {hw.host_memory.available_gib:.1f} GiB "
                         f"(swap {report.swap_excluded_gib:.1f} GiB is excluded)."
                     ),
-                    suggestion=(
-                        "Reduce --max-model-len, --max-num-seqs, or "
-                        "kernel_config.qsa_host_kv_history_blocks."
-                    ),
+                    suggestion=host_ram_suggestion,
                 )
             )
         elif est_host_ram_gib > hw.host_memory.usable_gib:
