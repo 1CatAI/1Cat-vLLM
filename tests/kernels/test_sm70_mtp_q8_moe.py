@@ -104,3 +104,47 @@ def test_sm70_mtp_q8_moe_cudagraph_replay_and_invalid_ids(tokens):
     graph.replay()
     assert torch.isfinite(out).all()
     assert torch.all(out[-1] == 0)
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 9])
+def test_sm70_mtp_q8_moe_g8_candidate_matches_baseline(tokens):
+    _require_sm70_mtp_q8()
+    if not hasattr(torch.ops._C, "sm70_mtp_q8_0_moe_g8_candidate_out"):
+        pytest.skip("Requires rebuilt experimental G8 kernel")
+
+    torch.manual_seed(1719 + tokens)
+    experts, hidden, inter, top_k = 16, 2048, 256, 8
+    device = torch.device("cuda")
+    w13 = quantize_q8_0(torch.randn(experts, 2 * inter, hidden, device=device) * 0.02)
+    w2 = quantize_q8_0(torch.randn(experts, hidden, inter, device=device) * 0.02)
+    x = torch.randn(tokens, hidden, dtype=torch.float16, device=device)
+    ids = torch.randint(0, experts, (tokens, top_k), dtype=torch.int32, device=device)
+    weights = torch.rand(tokens, top_k, device=device).softmax(-1)
+    # Q8_1 has 36 bytes per 32 values; keep a distinct workspace per arm.
+    size = (tokens * hidden // 32 + tokens * top_k * inter // 32) * 36
+    workspace = torch.empty(size, dtype=torch.uint8, device=device)
+    baseline_ws = torch.empty_like(workspace)
+    actual, expected = torch.empty_like(x), torch.empty_like(x)
+    candidate = torch.ops._C.sm70_mtp_q8_0_moe_g8_candidate_out
+    baseline = torch.ops._C.sm70_mtp_q8_0_moe_out
+    for _ in range(3):
+        candidate(actual, workspace, x, w13, w2, weights, ids)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        candidate(actual, workspace, x, w13, w2, weights, ids)
+    for _ in range(3):
+        x.normal_()
+        ids.random_(0, experts)
+        weights.copy_(torch.rand_like(weights).softmax(-1))
+        # Invalid experts must not read W2 or contribute to the reduction.
+        ids[-1].fill_(-1)
+        graph.replay()
+        baseline(expected, baseline_ws, x, w13, w2, weights, ids)
+        assert torch.isfinite(actual).all()
+        assert torch.count_nonzero(actual[-1]) == 0
+        if tokens == 9:  # Outside the experimental M range.
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        else:
+            error = (actual.float() - expected.float()).norm()
+            assert error <= 2e-3 * expected.float().norm() + 1e-6
