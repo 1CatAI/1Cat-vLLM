@@ -1270,6 +1270,8 @@ serve_flash_next_nvfp4_v100.sh /models/Qwen3.8-Flash-Next-NVFP4 \
   --trust-remote-code --seed 0 --default-chat-template-kwargs '{"enable_thinking":false}'
 ```
 
+长时间以解码为主、前缀缓存已命中的 agent 或对话会话，可加 `--prefer-decode`。它关闭 `ple_prefill_early_request`：解码步缩短 7-26%，冷提示首 token 时间变为 1.2-1.8 倍（4x V100-SXM2-32GB，8K 与 64K 提示，1 与 4 路并发）。[#1654](https://github.com/1CatAI/1Cat-vLLM/issues/1654)
+
 ## OpenAI 与 Anthropic API 示例
 
 在 8000 端口启动一种配置。`model` 应与启动时的 `--served-model-name` 一致。以下示例使用 27B MTP4。服务端设置了 `--api-key` 时，请将客户端环境变量设为对应密钥，并添加 `-H "Authorization: Bearer $VLLM_API_KEY"`。
