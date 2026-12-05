@@ -392,9 +392,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   set(VLLM_SM70_TURBOMIND_INCLUDE_DIRS "")
   cuda_archs_loose_intersection(SM70_TURBOMIND_ARCHS "7.0" "${CUDA_ARCHS}")
   if (SM70_TURBOMIND_ARCHS)
-    list(APPEND VLLM_EXT_SRC "csrc/sm70_ring_collectives.cu" "csrc/host_reduce.cu")
+    list(APPEND VLLM_EXT_SRC "csrc/sm70_ring_collectives.cu" "csrc/host_reduce.cu" "csrc/attention/sm70_fp8_e5m2_decode.cu")
     set_gencode_flags_for_srcs(
-      SRCS "csrc/sm70_ring_collectives.cu" "csrc/host_reduce.cu"
+      SRCS "csrc/sm70_ring_collectives.cu" "csrc/host_reduce.cu" "csrc/attention/sm70_fp8_e5m2_decode.cu"
       CUDA_ARCHS "${SM70_TURBOMIND_ARCHS}")
     set(VLLM_SM70_TURBOMIND_ROOT
         "${CMAKE_CURRENT_LIST_DIR}/csrc/sm70_turbomind")
