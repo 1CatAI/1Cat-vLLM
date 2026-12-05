@@ -1329,43 +1329,58 @@ def qsa_mqa_paged(
     MAX_N = max(16, triton.next_power_of_2(q.shape[1]))
     # Tuned on GB300: larger row batches provide enough parallelism to reuse Q.
     tiles_per_program = 1 if q.shape[0] <= 32 else 8
-    _qsa_mqa_paged_kernel[
-        (q.shape[0], triton.cdiv(columns, BLOCK_N * tiles_per_program))
-    ](
-        q,
-        k_cache,
-        page_table,
-        token_to_req,
-        query_positions,
-        sequence_lengths,
-        visible_blocks,
-        logits,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        k_cache.stride(3),
-        page_table.stride(0),
-        page_table.stride(1),
-        logits.stride(0),
-        q.shape[0],
-        columns,
-        k_cache.shape[0],
-        page_table.shape[0],
-        float(score_divisor),
-        PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=page_table.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        BLOCK_N=BLOCK_N,
-        BLOCK_D=BLOCK_D,
-        TILES_PER_PROG=tiles_per_program,
-        STAGES=2,
-        MAX_N=MAX_N,
-        COMPRESS_RATIO=compress_ratio,
-        num_warps=2,
-    )
+
+    def _launch_qsa_mqa_paged() -> None:
+        _qsa_mqa_paged_kernel[
+            (q.shape[0], triton.cdiv(columns, BLOCK_N * tiles_per_program))
+        ](
+            q,
+            k_cache,
+            page_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            visible_blocks,
+            logits,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(3),
+            page_table.stride(0),
+            page_table.stride(1),
+            logits.stride(0),
+            q.shape[0],
+            columns,
+            k_cache.shape[0],
+            page_table.shape[0],
+            float(score_divisor),
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=page_table.shape[1],
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=q.shape[2],
+            BLOCK_N=BLOCK_N,
+            BLOCK_D=BLOCK_D,
+            TILES_PER_PROG=tiles_per_program,
+            STAGES=2,
+            MAX_N=MAX_N,
+            COMPRESS_RATIO=compress_ratio,
+            num_warps=2,
+        )
+
+    try:
+        _launch_qsa_mqa_paged()
+    except RuntimeError as exc:
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            and "out of memory" in str(exc).lower()
+        ):
+            torch.accelerator.synchronize(q.device)
+            torch.accelerator.empty_cache()
+            _launch_qsa_mqa_paged()
+        else:
+            raise
     return logits, visible_blocks
 
 
@@ -2790,7 +2805,7 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4_batch(
 
 
 _SM70_QSA_NATIVE_G4G8_WORKSPACES: dict[
-    tuple[int, int, int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
+    tuple[int, int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
 ] = {}
 
 
@@ -2801,19 +2816,31 @@ def _qsa_native_g4g8_plan_workspace(
     q_group: int = 8,
     max_pages: int = _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    dev_idx = device.index if device.index is not None else -1
+    dev_idx = int(device.index) if device.index is not None else -1
     stream_id = int(torch.cuda.current_stream(device).cuda_stream)
     mask_dtype = torch.int64 if q_group == 16 else torch.uint32
-    key = (dev_idx, stream_id, q_group, max_pages)
+    key = (dev_idx, stream_id, q_group)
+    needed_elems = num_groups * max_pages
     ent = _SM70_QSA_NATIVE_G4G8_WORKSPACES.get(key)
-    if ent is None or ent[0] < num_groups:
-        cap = 1 << (num_groups - 1).bit_length()
-        pages = torch.empty((cap, max_pages), dtype=torch.int32, device=device)
-        masks = torch.empty((cap, max_pages), dtype=mask_dtype, device=device)
-        lens = torch.empty((cap,), dtype=torch.int32, device=device)
-        ent = (cap, pages, masks, lens)
+    if ent is None or ent[0] < num_groups or ent[1].numel() < needed_elems:
+        cap_groups = max(
+            1 << (num_groups - 1).bit_length(),
+            ent[0] if ent is not None else 0,
+        )
+        cap_elems = max(
+            cap_groups * max_pages,
+            ent[1].numel() if ent is not None else 0,
+        )
+        pages = torch.empty((cap_elems,), dtype=torch.int32, device=device)
+        masks = torch.empty((cap_elems,), dtype=mask_dtype, device=device)
+        lens = torch.empty((cap_groups,), dtype=torch.int32, device=device)
+        ent = (cap_groups, pages, masks, lens)
         _SM70_QSA_NATIVE_G4G8_WORKSPACES[key] = ent
-    return ent[1][:num_groups], ent[2][:num_groups], ent[3][:num_groups]
+    return (
+        ent[1][:needed_elems].view(num_groups, max_pages),
+        ent[2][:needed_elems].view(num_groups, max_pages),
+        ent[3][:num_groups],
+    )
 
 
 def _qsa_sparse_paged_attention_sm70_xqa_page4(
@@ -2829,6 +2856,7 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
     kv_cache_dtype: str,
     k_scale: float,
     v_scale: float,
+    max_seq_len: int | None = None,
 ) -> torch.Tensor | None:
     kv_heads = k_cache.shape[2]
     group_heads = q.shape[1] // kv_heads if kv_heads > 0 else 0
@@ -2860,7 +2888,11 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
             num_groups = grouped_rows // q_group
             pages_per_blk = k_cache.shape[1] // 4
             if has_fast_plan:
-                max_ctx_tokens = int(block_table.shape[1]) * int(k_cache.shape[1])
+                max_ctx_tokens = (
+                    int(max_seq_len)
+                    if max_seq_len is not None and max_seq_len > 0
+                    else int(block_table.shape[1]) * int(k_cache.shape[1])
+                )
                 use_small_hash = bool(use_q16 and max_ctx_tokens <= 14336)
                 out_pages = 4096 if (not use_q16 or use_small_hash) else 8192
                 pages, masks, g_lens = _qsa_native_g4g8_plan_workspace(
@@ -3472,6 +3504,7 @@ def qsa_sparse_paged_attention(
     lse: torch.Tensor | None = None,
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
+    max_seq_len: int | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA, optionally returning base-2 LSE for a cross-rank merge.
 
@@ -3612,6 +3645,7 @@ def qsa_sparse_paged_attention(
             "fp8_e4m3" if kv_e4m3 else "auto",
             k_scale,
             v_scale,
+            max_seq_len=max_seq_len,
         )
         if xqa_output is not None:
             if output_gate_view is not None:

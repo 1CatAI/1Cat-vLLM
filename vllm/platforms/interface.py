@@ -916,6 +916,19 @@ class Platform:
         raise NotImplementedError
 
     @classmethod
+    def reclaim_driver_headroom_if_low(
+        cls,
+        device: torch.types.Device | None = None,
+        min_free_bytes: int = 384 * 1024 * 1024,
+        min_reclaimable_bytes: int = 512 * 1024 * 1024,
+    ) -> bool:
+        """Reclaim idle framework allocator cache when driver-free memory is low.
+
+        Returns True when cached segments were released back to the driver.
+        """
+        return False
+
+    @classmethod
     def get_punica_wrapper(cls) -> str:
         """
         Return the punica wrapper for current platform.

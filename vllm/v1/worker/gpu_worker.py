@@ -1811,7 +1811,7 @@ class Worker(WorkerBase):
             and views["hidden"].shape[2] == 5120
         )
         fp32_hidden_dst = views["hidden"] if use_pf_fp16 else None
-        if use_pf_fp16:
+        if fp32_hidden_dst is not None:
             h_shape = fp32_hidden_dst.shape
             h_dev = fp32_hidden_dst.device
             wire_views: dict[str, torch.Tensor] = {}
@@ -2071,6 +2071,8 @@ class Worker(WorkerBase):
                 if _MEMSNAP_DIR:
                     _memsnap_dump(get_pp_group().rank_in_group)
                 raise
+            if num_scheduled_tokens >= 2048:
+                current_platform.reclaim_driver_headroom_if_low(self.device)
             if _STEP_TIMING and num_scheduled_tokens <= 8 and _TIMING["ready"]:
                 self._record_step_timing(host_start)
             if v41_trace.ENABLED:

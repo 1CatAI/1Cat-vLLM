@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 import os
 from collections.abc import Mapping
 from typing import Any, cast
@@ -31,7 +32,10 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
-from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
+from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    clone_draft_compilation_config,
+    load_dflash_model,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup
@@ -266,11 +270,19 @@ class DFlashSpeculator(DraftModelSpeculator):
     @property
     def attn_vllm_config(self) -> VllmConfig:
         # The draft's attention differs from the target's in causality.
+        # Isolate mutable policy sub-configs so draft __post_init__ does not
+        # clobber the target model's offload_config.ple.active or kernel hash
+        # fields (which causes AOT compile-cache hash collisions).
         derived = replace(
             self.vllm_config,
             is_speculative_draft=True,
             model_config=self.draft_model_config,
             parallel_config=self.speculative_config.draft_parallel_config,
+            offload_config=copy.deepcopy(self.vllm_config.offload_config),
+            kernel_config=copy.deepcopy(self.vllm_config.kernel_config),
+            compilation_config=clone_draft_compilation_config(
+                self.vllm_config.compilation_config
+            ),
             attention_config=replace(
                 self.vllm_config.attention_config,
                 use_non_causal=self.requires_non_causal,

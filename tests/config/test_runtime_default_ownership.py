@@ -492,3 +492,44 @@ def test_inactive_speculation_and_gated_norm_do_not_salt_other_engines(monkeypat
     assert envs.compile_factors(cfg.kernel_config, vllm_config=cfg) == before
     for reader in readers.values():
         reader.assert_not_called()
+
+
+def test_sm70_qwen4_fp8_prefill_defaults_enabled(monkeypatch):
+    cfg = engine(tp=4, spec="dflash")
+    cfg.model_config.quantization = "fp8"
+    apply(cfg, monkeypatch)
+    layers = cfg.kernel_config.layer_execution
+    assert layers.ple_prefill_conv is True
+    assert layers.hc_prefill_sequence_parallel is True
+    assert layers.hc_prefill_peer_norm is True
+    assert cfg.kernel_config.sm70_sparse.qsa_prefill_tp_rows is True
+
+
+def test_sm70_qwen4_full_pinned_ple_disables_offload_worker(monkeypatch, tmp_path):
+    import json
+
+    import vllm.models.qwen4_exp.common.ple as ple
+
+    gib = 1 << 30
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.language_model.layers.1.ple.ple_embedding."
+                    "ngram_embedding.weight": "ple.safetensors",
+                }
+            }
+        )
+    )
+    with open(tmp_path / "ple.safetensors", "wb") as f:
+        f.truncate(19 * gib)
+
+    monkeypatch.setattr(ple, "total_host_bytes", lambda: 64 * gib)
+    cfg = engine(tp=4, spec="dflash")
+    cfg.model_config.model = str(tmp_path)
+    cfg.model_config.quantization = "fp8"
+    apply(cfg, monkeypatch)
+    assert not cfg.offload_config.ple.cpu
+    assert not cfg.offload_config.ple.disk
+    assert not cfg.offload_config.ple.hybrid
+    assert cfg.offload_config.ple.host_gib == 4.75

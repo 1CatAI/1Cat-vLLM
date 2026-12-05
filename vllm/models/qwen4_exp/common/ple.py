@@ -438,6 +438,35 @@ def ple_table_bytes(model_path: str | None) -> int | None:
         return None
 
 
+def default_full_pinned_host_gib(model_path: str | None, tp_size: int) -> float | None:
+    """Per-rank pinned-host PLE budget when the complete table fits in host RAM.
+
+    When every TP rank can hold its full shard of the PLE table in pinned host
+    memory (0 GiB GPU VRAM, 0 disk rows) while respecting the standard host
+    reserve and per-rank margin, keeping PLE purely in pinned host RAM avoids
+    spawning a disk-mmap PleOffloadWorker and eliminates cold-SSD prefill
+    stalls while GPU UVA gather takes ~1.4 ms per 8K prefill chunk.
+    """
+    table = ple_table_bytes(model_path)
+    total = total_host_bytes()
+    if not table or total is None:
+        return None
+    if total - HYBRID_DEFAULT_HOST_RESERVE_BYTES < table:
+        return None
+    ranks = max(int(tp_size), 1)
+    share = (total - ple_host_reserve_bytes(total)) // ranks
+    max_per_rank = share - HYBRID_DEFAULT_RANK_MARGIN_BYTES
+    per_rank_table = (table + ranks - 1) // ranks
+    if per_rank_table <= 0 or per_rank_table > max_per_rank:
+        return None
+    gib = math.ceil(per_rank_table / (1 << 30) * 100) / 100
+    if int(gib * (1 << 30)) > max_per_rank:
+        gib = round(max_per_rank / (1 << 30), 2)
+        if int(gib * (1 << 30)) < per_rank_table:
+            return None
+    return gib
+
+
 def default_hybrid_host_gib(model_path: str | None, tp_size: int) -> float | None:
     """Per-rank pinned-host PLE budget for the hybrid default, or None for disk.
 
@@ -474,6 +503,24 @@ def apply_hybrid_ple_defaults(
     if host_gib is not None and "VLLM_QWEN4EXP_PLE_HOST_GIB" not in defaults:
         defaults["VLLM_QWEN4EXP_PLE_HOST_GIB"] = str(host_gib)
     return host_gib
+
+
+def apply_sm70_ple_defaults(
+    defaults, model_path: str | None, tp_size: int
+) -> tuple[str, float | None]:
+    """Choose full pinned-host, hybrid, or disk PLE placement for SM70."""
+    full_pinned_gib = default_full_pinned_host_gib(model_path, tp_size)
+    if full_pinned_gib is not None:
+        defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
+        defaults["VLLM_PLE_CPU_OFFLOAD"] = "0"
+        defaults["VLLM_PLE_DISK_OFFLOAD"] = "0"
+        if "VLLM_QWEN4EXP_PLE_HOST_GIB" not in defaults:
+            defaults["VLLM_QWEN4EXP_PLE_HOST_GIB"] = str(full_pinned_gib)
+        return "pinned", full_pinned_gib
+    host_gib = apply_hybrid_ple_defaults(defaults, model_path, tp_size)
+    defaults["VLLM_PLE_CPU_OFFLOAD"] = "1"
+    defaults["VLLM_PLE_DISK_OFFLOAD"] = "1"
+    return ("disk" if host_gib is None else "hybrid"), host_gib
 
 
 def env_gib_bytes(name: str) -> int | None:

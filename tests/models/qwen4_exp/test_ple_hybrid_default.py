@@ -58,3 +58,17 @@ def test_apply_keeps_an_explicit_host_budget(monkeypatch, tmp_path):
     defaults = {}
     assert ple.apply_hybrid_ple_defaults(defaults, None, 4) is None
     assert defaults == {"VLLM_SM70_QWEN38_HYBRID_PLE": "0"}
+
+
+def test_full_pinned_default_uses_physical_memory(monkeypatch, tmp_path):
+    path = _checkpoint(tmp_path, 19)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda: 0)
+    # 64 GiB host: reserve 16 GiB -> 12 GiB/rank - 2 GiB margin = 10 GiB/rank;
+    # 19 GiB / 4 = 4.75 GiB/rank fits completely in pinned host RAM.
+    monkeypatch.setattr(ple, "total_host_bytes", lambda: 64 * GIB)
+    assert ple.default_full_pinned_host_gib(path, 4) == 4.75
+    # 32 GiB host: reserve 8 GiB -> 6 GiB/rank - 2 GiB margin = 4 GiB/rank;
+    # 4.75 GiB/rank does not fit, so fall back to hybrid/disk selection.
+    monkeypatch.setattr(ple, "total_host_bytes", lambda: 32 * GIB)
+    assert ple.default_full_pinned_host_gib(path, 4) is None
+    assert ple.default_full_pinned_host_gib("org/remote-model", 4) is None
