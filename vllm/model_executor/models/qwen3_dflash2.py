@@ -37,9 +37,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from .dflash_sm70 import (
+    DFLASH_SM70_GATE_UP_INPUT_SCALE,
     DFLASH_SM70_WIDE_OUTPUT_SCALE,
     DFlashSM70MLP,
     DFlashSM70RMSNorm,
@@ -115,6 +118,127 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return impl(scores, k, sorted=True, deterministic=True)
 
 
+@triton.jit
+def _dflash_grouped_conv_kernel(
+    x_ptr,
+    delta_ptr,
+    base_ptr,
+    out_ptr,
+    in_row_scale_ptr,
+    x_stride0,
+    d_stride0,
+    d_stride1,
+    d_stride2,
+    H: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    TAPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    OUT_SCALE: tl.constexpr,
+    HAS_IN_ROW_SCALE: tl.constexpr,
+    INV_IN_RESIDUAL_SCALE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = col < H
+    grp = col // GROUP_SIZE
+    pos = row % BLOCK_SIZE
+
+    x0 = tl.load(x_ptr + row * x_stride0 + col, mask=mask, other=0)
+    if HAS_IN_ROW_SCALE:
+        s0 = tl.load(in_row_scale_ptr + row).to(tl.float32) * INV_IN_RESIDUAL_SCALE
+        x0 = (x0.to(tl.float32) * s0).to(x0.dtype)
+    b0 = tl.load(base_ptr + col, mask=mask, other=0)
+    d0 = tl.load(delta_ptr + row * d_stride0 + grp * d_stride2, mask=mask, other=0)
+    acc = (b0 + d0) * x0
+
+    for tap in tl.static_range(1, TAPS):
+        if pos >= tap:
+            xt = tl.load(x_ptr + (row - tap) * x_stride0 + col, mask=mask, other=0)
+            if HAS_IN_ROW_SCALE:
+                st = (
+                    tl.load(in_row_scale_ptr + (row - tap)).to(tl.float32)
+                    * INV_IN_RESIDUAL_SCALE
+                )
+                xt = (xt.to(tl.float32) * st).to(xt.dtype)
+            bt = tl.load(base_ptr + tap * H + col, mask=mask, other=0)
+            dt = tl.load(
+                delta_ptr + row * d_stride0 + tap * d_stride1 + grp * d_stride2,
+                mask=mask,
+                other=0,
+            )
+            acc = acc + (bt + dt) * xt
+
+    if OUT_SCALE != 1.0:
+        acc = (acc.to(x0.dtype) * OUT_SCALE).to(x0.dtype)
+    tl.store(out_ptr + row * H + col, acc, mask=mask)
+
+
+def _dflash_grouped_conv_triton_op(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    num_groups: int,
+    group_size: int,
+    taps: int,
+    output_scale: float = 1.0,
+    in_row_scales: torch.Tensor | None = None,
+    in_residual_scale: float = 1.0,
+) -> torch.Tensor:
+    m, h = hidden_states.shape
+    out = torch.empty_like(hidden_states)
+    if m == 0:
+        return out
+    block_h = 256
+    grid = (m, triton.cdiv(h, block_h))
+    has_in_scale = in_row_scales is not None
+    scale_ptr = in_row_scales if in_row_scales is not None else hidden_states
+    _dflash_grouped_conv_kernel[grid](
+        hidden_states,
+        delta,
+        base,
+        out,
+        scale_ptr,
+        hidden_states.stride(0),
+        delta.stride(0),
+        delta.stride(1),
+        delta.stride(2),
+        H=h,
+        BLOCK_SIZE=block_size,
+        GROUP_SIZE=group_size,
+        TAPS=taps,
+        BLOCK_H=block_h,
+        OUT_SCALE=float(output_scale),
+        HAS_IN_ROW_SCALE=has_in_scale,
+        INV_IN_RESIDUAL_SCALE=float(1.0 / in_residual_scale),
+        num_warps=4,
+    )
+    return out
+
+
+def _dflash_grouped_conv_triton_fake(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    num_groups: int,
+    group_size: int,
+    taps: int,
+    output_scale: float = 1.0,
+    in_row_scales: torch.Tensor | None = None,
+    in_residual_scale: float = 1.0,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+direct_register_custom_op(
+    op_name="sm70_dflash_grouped_conv",
+    op_func=_dflash_grouped_conv_triton_op,
+    fake_impl=_dflash_grouped_conv_triton_fake,
+)
+
+
 def _grouped_conv(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
@@ -123,7 +247,35 @@ def _grouped_conv(
     num_groups: int,
     group_size: int,
     taps: int,
+    *,
+    output_scale: float = 1.0,
+    in_row_scales: torch.Tensor | None = None,
+    in_residual_scale: float = 1.0,
 ) -> torch.Tensor:
+    if (
+        hidden_states.is_cuda
+        and hidden_states.ndim == 2
+        and hidden_states.stride(-1) == 1
+        and base.is_contiguous()
+        and taps in (2, 4)
+        and hidden_states.shape[1] == num_groups * group_size
+    ):
+        return torch.ops.vllm.sm70_dflash_grouped_conv(
+            hidden_states,
+            delta,
+            base,
+            block_size,
+            num_groups,
+            group_size,
+            taps,
+            output_scale,
+            in_row_scales,
+            in_residual_scale,
+        )
+    if in_row_scales is not None:
+        hidden_states = (
+            hidden_states.float() * (in_row_scales.reshape(-1, 1) / in_residual_scale)
+        ).to(hidden_states.dtype)
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks
@@ -135,7 +287,10 @@ def _grouped_conv(
     for tap in range(1, taps):
         shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
         output += coefficients[:, tap] * shifted * (position >= tap).view(-1, 1, 1)
-    return output.flatten(-2)
+    out = output.flatten(-2)
+    if output_scale != 1.0:
+        out = out * output_scale
+    return out
 
 
 class DFlashGroupedConv(nn.Module):
@@ -172,7 +327,14 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(
-        self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
+        self,
+        hidden_states: torch.Tensor,
+        delta: torch.Tensor,
+        side: int,
+        *,
+        output_scale: float = 1.0,
+        in_row_scales: torch.Tensor | None = None,
+        in_residual_scale: float = 1.0,
     ) -> torch.Tensor:
         return _grouped_conv(
             hidden_states,
@@ -182,18 +344,39 @@ class DFlashGroupedConv(nn.Module):
             self.num_groups,
             self.group_size,
             self.taps,
+            output_scale=output_scale,
+            in_row_scales=in_row_scales,
+            in_residual_scale=in_residual_scale,
         )
 
-    def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def prepare(
+        self, hidden_states: torch.Tensor, *, output_scale: float = 1.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         coefficients = self.kernel_projection(hidden_states).reshape(
             hidden_states.shape[0], 2, self.taps, self.num_groups
         )
-        return self._convolve(hidden_states, coefficients[:, 0], 0), coefficients[:, 1]
+        return (
+            self._convolve(
+                hidden_states, coefficients[:, 0], 0, output_scale=output_scale
+            ),
+            coefficients[:, 1],
+        )
 
     def finish(
-        self, hidden_states: torch.Tensor, coefficients: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        coefficients: torch.Tensor,
+        *,
+        in_row_scales: torch.Tensor | None = None,
+        in_residual_scale: float = 1.0,
     ) -> torch.Tensor:
-        return self._convolve(hidden_states, coefficients, 1)
+        return self._convolve(
+            hidden_states,
+            coefficients,
+            1,
+            in_row_scales=in_row_scales,
+            in_residual_scale=in_residual_scale,
+        )
 
 
 class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
@@ -318,14 +501,39 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         hidden_states = self.attention_conv.finish(hidden_states, coefficients)
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
+        if self.use_sm70_bf16_emulation and isinstance(self.mlp, DFlashSM70MLP):
+            hidden_states, coefficients = self.mlp_conv.prepare(
+                hidden_states, output_scale=1.0 / DFLASH_SM70_GATE_UP_INPUT_SCALE
+            )
+            hidden_states, row_scales = self.mlp.forward_unscaled(
+                hidden_states, pre_scaled=True
+            )
+            hidden_states = self.mlp_conv.finish(
+                hidden_states,
+                coefficients,
+                in_row_scales=row_scales,
+                in_residual_scale=DFLASH_SM70_WIDE_OUTPUT_SCALE,
+            )
+        else:
+            hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
+            hidden_states = self.mlp(hidden_states)
+            hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
         return hidden_states, residual
 
 
 def _lookup_rows(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     return table[ids]
+
+
+def _lookup_sharded_rows_local(
+    table: torch.Tensor,
+    ids: torch.Tensor,
+    start: int,
+) -> torch.Tensor:
+    local = ids - start
+    owned = (local >= 0) & (local < table.shape[0])
+    rows = table[local.clamp(0, table.shape[0] - 1)]
+    return torch.where(owned[..., None], rows, torch.zeros_like(rows))
 
 
 def _lookup_sharded_rows(
@@ -340,11 +548,7 @@ def _lookup_sharded_rows(
     the sum preserves finite nonzero values bitwise. Zero values are equal,
     but adding +0 from non-owners may clear an owner's negative-zero sign.
     """
-    local = ids - start
-    owned = (local >= 0) & (local < table.shape[0])
-    rows = table[local.clamp(0, table.shape[0] - 1)]
-    rows = torch.where(owned[..., None], rows, torch.zeros_like(rows))
-    return reduce(rows)
+    return reduce(_lookup_sharded_rows_local(table, ids, start))
 
 
 def _score_edges(
@@ -357,18 +561,34 @@ def _score_edges(
     top_k: int,
     vocab_size: int | None = None,
     lookup: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = _lookup_rows,
+    sharded_start: int | None = None,
 ) -> torch.Tensor:
     if vocab_size is None:
         vocab_size = successor_table.shape[0]
-    successors = lookup(successor_table, candidate_ids.clamp(0, vocab_size - 1))
+    succ_ids = candidate_ids.clamp(0, vocab_size - 1)
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
             candidate_ids[:, :-1],
         ),
         dim=1,
-    )
-    predecessors = lookup(predecessor_table, predecessor_ids.clamp(0, vocab_size - 1))
+    ).clamp(0, vocab_size - 1)
+    if sharded_start is not None:
+        # Batch both sharded table lookups into a single TP all-reduce so
+        # sharded_selector_codebook saves ~191 MiB/GPU at half the comm cost.
+        succ_local = _lookup_sharded_rows_local(
+            successor_table, succ_ids, sharded_start
+        )
+        pred_local = _lookup_sharded_rows_local(
+            predecessor_table, predecessor_ids, sharded_start
+        )
+        reduced = tensor_model_parallel_all_reduce(
+            torch.stack((succ_local, pred_local), dim=0)
+        )
+        successors, predecessors = reduced[0], reduced[1]
+    else:
+        successors = lookup(successor_table, succ_ids)
+        predecessors = lookup(predecessor_table, predecessor_ids)
     return unary_logits[:, :, None] + torch.einsum(
         "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
     )
@@ -437,6 +657,7 @@ class CandidateSelector(nn.Module):
             self.top_k,
             self.vocab_size,
             self._lookup,
+            sharded_start=self.vocab_start if self.shard_codebooks else None,
         )
 
     def _lookup(self, table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:

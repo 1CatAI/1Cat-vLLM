@@ -463,7 +463,7 @@ struct PeerPtrs {
 // down+up Stage 1: pure split-K MMA write into `part` across all 80 SMs (3 x S
 // x groups_m CTAs x 8 warps), 0 fences / 0 atomics / 8 KB smem.
 template <int HD_T, int S, int WARPS, int Groups = 1>
-__global__ void __launch_bounds__(32 * WARPS, 4)
+__global__ void __launch_bounds__(32 * WARPS, Groups >= 4 ? 2 : 4)
     down3_part_only(const half* __restrict__ x, const half* __restrict__ wd,
                     float* __restrict__ part, int total_m) {
   constexpr int KD_T = 4 * HD_T, KC = KD_T / S, KW = KC / WARPS, G = KW / 16,
@@ -1931,16 +1931,17 @@ void sm70_hc_ll_fused_down_up_out(
     constexpr int S_V = decltype(s_tag)::value;
     constexpr int UP_T = (HD_V / 4) / 8;
     constexpr int UP_TH = 32 * ((LORA_V == 320) ? 5 : 4);
+    const int d_tiles = (HD_V == 2048 && rank != 3) ? 2 : 3;
     if (M <= 8) {
-      down3_part_only<HD_V, S_V, 8, 1><<<dim3(3, S_V, 1), 256, 0, st>>>(
+      down3_part_only<HD_V, S_V, 8, 1><<<dim3(d_tiles, S_V, 1), 256, 0, st>>>(
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(wd.data_ptr()), part.data_ptr<float>(),
           M);
     } else {
-      // Groups=2 (16 rows/CTA) halves wd traffic while keeping 96..192 CTAs
-      // across all 80 V100 SMs at M=32..64 without Groups=4 register pressure.
+      // Groups=2 (16 rows/CTA, REG=64, 4 CTAs/SM) halves wd traffic while
+      // keeping full SM occupancy across M=9..64 without Groups=4 reg bloat.
       down3_part_only<HD_V, S_V, 8, 2>
-          <<<dim3(3, S_V, (M + 15) / 16), 256, 0, st>>>(
+          <<<dim3(d_tiles, S_V, (M + 15) / 16), 256, 0, st>>>(
               reinterpret_cast<const half*>(x.data_ptr()),
               reinterpret_cast<const half*>(wd.data_ptr()),
               part.data_ptr<float>(), M);
@@ -1956,6 +1957,8 @@ void sm70_hc_ll_fused_down_up_out(
     if (M <= 8) {
       launch_up_groups(std::integral_constant<int, 1>{});
     } else if constexpr (HD_V == 2048) {
+      // Single-CTA-per-group d_self poll + parallel 8-row groups avoids
+      // 64-CTA volatile L2 contention and sequential 32-row chunking at M=64.
       up3_fused_tiled<HD_V, LORA_V, S_V>
           <<<dim3(UP_T, groups_m), UP_TH, 0, st>>>(
               part.data_ptr<float>(),
@@ -1971,10 +1974,6 @@ void sm70_hc_ll_fused_down_up_out(
       launch_up_groups(std::integral_constant<int, 4>{});
     } else if (M <= 40) {
       launch_up_groups(std::integral_constant<int, 5>{});
-    } else if (HD_V == 2048 && M <= 48) {
-      if constexpr (HD_V == 2048) {
-        launch_up_groups(std::integral_constant<int, 6>{});
-      }
     } else {
       up3_fused<HD_V, LORA_V, S_V><<<UP_T, UP_TH, 0, st>>>(
           part.data_ptr<float>(), reinterpret_cast<const half*>(wu.data_ptr()),

@@ -3293,20 +3293,25 @@ def _try_sm70_qsa_gpu_kv_fp16(
     req = token_to_req if token_to_req.is_contiguous() else token_to_req.contiguous()
     width = logical_indices.shape[1]
     total_tiles = (width + 63) // 64
-    max_splits = 64 if m_rows <= 16 else 16
+    head_step = 8 if q.shape[1] % 8 == 0 else 4
+    max_splits = 64 if m_rows <= 16 else (32 if m_rows <= 32 else 16)
     splits = min(total_tiles, max_splits)
-    max_m_ws = 16 if m_rows <= 16 else 64
+    max_m_ws = 16 if m_rows <= 16 else (32 if m_rows <= 32 else 64)
     stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
-    ws_key = (q.device, max_m_ws, splits, stream_id)
+    ws_key = (q.device, head_step, max_m_ws, splits, stream_id)
     cache = workspace_cache("qsa_gpu_fp16", _SM70_QSA_GPU_FP16_WORKSPACES)
     ws = cache.get(ws_key)
     if ws is None:
         ws = (
             torch.empty(
-                max_m_ws * 4 * splits * 256, dtype=torch.float32, device=q.device
+                max_m_ws * head_step * splits * 256,
+                dtype=torch.float32,
+                device=q.device,
             ),
             torch.empty(
-                max_m_ws * 4 * splits * 2, dtype=torch.float32, device=q.device
+                max_m_ws * head_step * splits * 2,
+                dtype=torch.float32,
+                device=q.device,
             ),
         )
         cache[ws_key] = ws
@@ -3371,7 +3376,7 @@ def _try_sm70_qsa_gpu_kv_int8(
         or v_scale_cache is None
         or q.dtype != torch.float16
         or q.shape[2] != 256
-        or q.shape[1] % 6 != 0
+        or (q.shape[1] % 6 != 0 and q.shape[1] % 4 != 0)
         or k_cache.shape[2] != 1
         or k_cache.dtype != torch.int8
         or v_cache.dtype != torch.int8
@@ -3409,16 +3414,23 @@ def _try_sm70_qsa_gpu_kv_int8(
     splits = (width + 63) // 64
     partial_buf = state_buf = None
     if m_rows <= 32 and splits <= 64:
+        head_step = 8 if q.shape[1] % 8 == 0 else (6 if q.shape[1] % 6 == 0 else 4)
         stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
-        ws_key = (q.device, splits, stream_id)
+        ws_key = (q.device, head_step, splits, stream_id)
         cache = workspace_cache("qsa_gpu_int8", _SM70_QSA_GPU_INT8_WORKSPACES)
         ws = cache.get(ws_key)
         if ws is None:
             ws = (
                 torch.empty(
-                    32 * 6 * splits * 256, dtype=torch.float32, device=q.device
+                    32 * head_step * splits * 256,
+                    dtype=torch.float32,
+                    device=q.device,
                 ),
-                torch.empty(32 * 6 * splits * 2, dtype=torch.float32, device=q.device),
+                torch.empty(
+                    32 * head_step * splits * 2,
+                    dtype=torch.float32,
+                    device=q.device,
+                ),
             )
             cache[ws_key] = ws
         retain_for_capture(cache, ws, q)

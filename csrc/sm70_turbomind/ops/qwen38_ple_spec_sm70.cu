@@ -197,16 +197,16 @@ __device__ __forceinline__ half decode_ple_e4m3_byte(uint8_t raw, float scale) {
   return __float2half_rn(signed_val * scale);
 }
 
-template <bool IsFp8Bytes>
+template <bool IsFp8Bytes, int EmbDim = 1024>
 __device__ __forceinline__ void load_ple_emb_group(
-    half (&emb_s)[8][1032], const void* __restrict__ emb_ptr, float scale,
+    half (&emb_s)[8][EmbDim + 8], const void* __restrict__ emb_ptr, float scale,
     int first_row, int gm) {
-  const int tid = threadIdx.x;  // 0..127; 128 * 8 = 1024 cols per row
+  const int tid = threadIdx.x;  // EmbDim/8 threads; 8 cols per thread
   const int col8 = tid * 8;
   for (int rr = 0; rr < gm; ++rr) {
     if constexpr (IsFp8Bytes) {
       const auto* src = static_cast<const uint8_t*>(emb_ptr) +
-                        static_cast<size_t>(first_row + rr) * 1024 + col8;
+                        static_cast<size_t>(first_row + rr) * EmbDim + col8;
       const uint2 raw8 = *reinterpret_cast<const uint2*>(src);
       const auto* bytes = reinterpret_cast<const uint8_t*>(&raw8);
       half decoded[8];
@@ -217,7 +217,7 @@ __device__ __forceinline__ void load_ple_emb_group(
           *reinterpret_cast<const uint4*>(decoded);
     } else {
       const auto* src = static_cast<const half*>(emb_ptr) +
-                        static_cast<size_t>(first_row + rr) * 1024 + col8;
+                        static_cast<size_t>(first_row + rr) * EmbDim + col8;
       *reinterpret_cast<uint4*>(&emb_s[rr][col8]) =
           *reinterpret_cast<const uint4*>(src);
     }
@@ -353,18 +353,27 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_tp4_kernel(
   }
 }
 
-template <bool IsFp8Bytes, bool ScaleIsHalf>
-__global__ __launch_bounds__(128, 4) void ple_kv_proj_local_kernel(
-    half* __restrict__ key_out, half* __restrict__ val_out,
-    const void* __restrict__ emb_ptr, const void* __restrict__ scale_ptr,
-    const half* __restrict__ key_w, const half* __restrict__ val_w,
-    int total_m) {
+template <bool IsFp8Bytes, bool ScaleIsHalf, int HD = 2560, int EmbDim = 1024>
+__global__ __launch_bounds__(
+    EmbDim / 8,
+    EmbDim == 2048
+        ? 2
+        : 4) void ple_kv_proj_local_kernel(half* __restrict__ key_out,
+                                           half* __restrict__ val_out,
+                                           const void* __restrict__ emb_ptr,
+                                           const void* __restrict__ scale_ptr,
+                                           const half* __restrict__ key_w,
+                                           const half* __restrict__ val_w,
+                                           int total_m) {
+  constexpr int kKeyDim = 4 * HD;
+  constexpr int kKeyTiles = kKeyDim / 32;
+  constexpr int kWarps = EmbDim / 256;
   const int tid = threadIdx.x;
   const int lane = tid & 31, warp = tid >> 5;
-  const int tile = blockIdx.x;  // 0..319 key, 320..399 val
-  const bool is_key = tile < 320;
-  const int local_tile = is_key ? tile : (tile - 320);
-  const int out_stride = is_key ? 10240 : 2560;
+  const int tile = blockIdx.x;  // 0..kKeyTiles-1 key, kKeyTiles.. val
+  const bool is_key = tile < kKeyTiles;
+  const int local_tile = is_key ? tile : (tile - kKeyTiles);
+  const int out_stride = is_key ? kKeyDim : HD;
   half* out_base = is_key ? key_out : val_out;
   const half* w_base = is_key ? key_w : val_w;
 
@@ -377,54 +386,116 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_local_kernel(
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int quad = (lane >> 2) & 3;
   const int col = local_tile * 32 + quad * 8 + r;
-  const half* wrow = w_base + static_cast<size_t>(col) * 1024;
-  uint4 wlo[16], whi[16];
+  const half* wrow = w_base + static_cast<size_t>(col) * EmbDim;
+
+  __shared__ __align__(16) half emb_s[8][EmbDim + 8];
+  __shared__ float red[kWarps][8][32];
+
+  if constexpr (EmbDim == 2048) {
+    // Stream double-buffered 16-elem weight slices per warp (zero register
+    // spill).
+    const int groups_m = (total_m + 7) / 8;
+    for (int grp = 0; grp < groups_m; ++grp) {
+      const int first_row = grp * 8;
+      const int gm = min(8, total_m - first_row);
+      if (grp > 0) __syncthreads();
+      load_ple_emb_group<IsFp8Bytes, EmbDim>(emb_s, emb_ptr, scale, first_row,
+                                             gm);
+      __syncthreads();
+
+      float acc[8] = {};
+      const int k0 = warp * 256;
+      uint4 wlo = __ldg(reinterpret_cast<const uint4*>(wrow + k0));
+      uint4 whi = __ldg(reinterpret_cast<const uint4*>(wrow + k0 + 8));
 #pragma unroll
-  for (int g = 0; g < 16; ++g) {
-    const int k = (warp * 16 + g) * 16;
-    wlo[g] = __ldg(reinterpret_cast<const uint4*>(wrow + k));
-    whi[g] = __ldg(reinterpret_cast<const uint4*>(wrow + k + 8));
-  }
-
-  __shared__ __align__(16) half emb_s[8][1032];
-  __shared__ float red[4][8][32];
-
-  const int groups_m = (total_m + 7) / 8;
-  for (int grp = 0; grp < groups_m; ++grp) {
-    const int first_row = grp * 8;
-    const int gm = min(8, total_m - first_row);
-    if (grp > 0) __syncthreads();
-    load_ple_emb_group<IsFp8Bytes>(emb_s, emb_ptr, scale, first_row, gm);
-    __syncthreads();
-
-    float acc[8] = {};
+      for (int g = 0; g < 16; ++g) {
+        const int k = k0 + g * 16;
+        uint4 wlo_n, whi_n;
+        if (g < 15) {
+          wlo_n = __ldg(reinterpret_cast<const uint4*>(wrow + k + 16));
+          whi_n = __ldg(reinterpret_cast<const uint4*>(wrow + k + 24));
+        }
+        uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
+        if (r < gm) {
+          a = *reinterpret_cast<const uint4*>(&emb_s[r][k]);
+          b = *reinterpret_cast<const uint4*>(&emb_s[r][k + 8]);
+        }
+        ple_mma(acc, a.x, a.y, wlo.x, wlo.y);
+        ple_mma(acc, a.z, a.w, wlo.z, wlo.w);
+        ple_mma(acc, b.x, b.y, whi.x, whi.y);
+        ple_mma(acc, b.z, b.w, whi.z, whi.w);
+        if (g < 15) {
+          wlo = wlo_n;
+          whi = whi_n;
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
+      __syncthreads();
+      if (warp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int w = 0; w < kWarps; ++w) sum += red[w][i][lane];
+          const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+          const int cc = local_tile * 32 + quad * 8 +
+                         ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+          if (rr < gm) {
+            out_base[static_cast<size_t>(first_row + rr) * out_stride + cc] =
+                __float2half_rn(sum);
+          }
+        }
+      }
+    }
+  } else {
+    uint4 wlo[16], whi[16];
 #pragma unroll
     for (int g = 0; g < 16; ++g) {
       const int k = (warp * 16 + g) * 16;
-      uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
-      if (r < gm) {
-        a = *reinterpret_cast<const uint4*>(&emb_s[r][k]);
-        b = *reinterpret_cast<const uint4*>(&emb_s[r][k + 8]);
-      }
-      ple_mma(acc, a.x, a.y, wlo[g].x, wlo[g].y);
-      ple_mma(acc, a.z, a.w, wlo[g].z, wlo[g].w);
-      ple_mma(acc, b.x, b.y, whi[g].x, whi[g].y);
-      ple_mma(acc, b.z, b.w, whi[g].z, whi[g].w);
+      wlo[g] = __ldg(reinterpret_cast<const uint4*>(wrow + k));
+      whi[g] = __ldg(reinterpret_cast<const uint4*>(wrow + k + 8));
     }
+
+    const int groups_m = (total_m + 7) / 8;
+    for (int grp = 0; grp < groups_m; ++grp) {
+      const int first_row = grp * 8;
+      const int gm = min(8, total_m - first_row);
+      if (grp > 0) __syncthreads();
+      load_ple_emb_group<IsFp8Bytes, EmbDim>(emb_s, emb_ptr, scale, first_row,
+                                             gm);
+      __syncthreads();
+
+      float acc[8] = {};
 #pragma unroll
-    for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
-    __syncthreads();
-    if (warp == 0) {
+      for (int g = 0; g < 16; ++g) {
+        const int k = (warp * 16 + g) * 16;
+        uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
+        if (r < gm) {
+          a = *reinterpret_cast<const uint4*>(&emb_s[r][k]);
+          b = *reinterpret_cast<const uint4*>(&emb_s[r][k + 8]);
+        }
+        ple_mma(acc, a.x, a.y, wlo[g].x, wlo[g].y);
+        ple_mma(acc, a.z, a.w, wlo[g].z, wlo[g].w);
+        ple_mma(acc, b.x, b.y, whi[g].x, whi[g].y);
+        ple_mma(acc, b.z, b.w, whi[g].z, whi[g].w);
+      }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float sum = red[0][i][lane] + red[1][i][lane] + red[2][i][lane] +
-                          red[3][i][lane];
-        const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-        const int cc = local_tile * 32 + quad * 8 +
-                       ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-        if (rr < gm) {
-          out_base[static_cast<size_t>(first_row + rr) * out_stride + cc] =
-              __float2half_rn(sum);
+      for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
+      __syncthreads();
+      if (warp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int w = 0; w < kWarps; ++w) sum += red[w][i][lane];
+          const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+          const int cc = local_tile * 32 + quad * 8 +
+                         ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+          if (rr < gm) {
+            out_base[static_cast<size_t>(first_row + rr) * out_stride + cc] =
+                __float2half_rn(sum);
+          }
         }
       }
     }
@@ -439,21 +510,25 @@ __device__ __forceinline__ float ple_warp_sum(float v) {
   return v;
 }
 
-template <bool FromLL>
-__global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
+template <bool FromLL, int HD = 2560>
+__global__ __launch_bounds__(HD / 8, 3) void ple_gate_norm_kernel(
     half* __restrict__ gated_value_out, half* __restrict__ normalized_out,
     const half* __restrict__ hidden_states, const half* __restrict__ key_in,
     const half* __restrict__ val_in, const uint32_t* __restrict__ ll_ple,
     const unsigned* __restrict__ ple_seq, const half* __restrict__ norm_key_w,
     const half* __restrict__ norm_query_w, const half* __restrict__ norm_conv_w,
     float eps) {
+  constexpr int kWarps = HD / 256;
+  constexpr float kInvHd = 1.0f / static_cast<float>(HD);
+  constexpr float kSqrtHd =
+      (HD == 2048) ? 45.254833995939045f : 50.59644256269407f;
   const int b = blockIdx.x;    // 0..3
   const int row = blockIdx.y;  // 0..M-1
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int c0 = tid * 8;
-  const size_t hb_off = (static_cast<size_t>(row) * 4 + b) * 2560 + c0;
-  const size_t w_off = static_cast<size_t>(b) * 2560 + c0;
+  const size_t hb_off = (static_cast<size_t>(row) * 4 + b) * HD + c0;
+  const size_t w_off = static_cast<size_t>(b) * HD + c0;
 
   const uint4 qv = *reinterpret_cast<const uint4*>(hidden_states + hb_off);
   const uint4 nkw_v = *reinterpret_cast<const uint4*>(norm_key_w + w_off);
@@ -468,10 +543,10 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
         ll_ple +
         static_cast<size_t>(dseq & 1u) * kPlePageRows * kPleLLRowWords +
         static_cast<size_t>(row) * kPleLLRowWords;
-    const uint4 k0 = ple_poll4(row_ll + b * 2560 + c0, tag);
-    const uint4 k1 = ple_poll4(row_ll + b * 2560 + c0 + 4, tag);
-    const uint4 v0 = ple_poll4(row_ll + 10240 + c0, tag);
-    const uint4 v1 = ple_poll4(row_ll + 10240 + c0 + 4, tag);
+    const uint4 k0 = ple_poll4(row_ll + b * HD + c0, tag);
+    const uint4 k1 = ple_poll4(row_ll + b * HD + c0 + 4, tag);
+    const uint4 v0 = ple_poll4(row_ll + 4 * HD + c0, tag);
+    const uint4 v1 = ple_poll4(row_ll + 4 * HD + c0 + 4, tag);
     kh[0] = __ushort_as_half(k0.x & 0xffffu);
     kh[1] = __ushort_as_half(k0.y & 0xffffu);
     kh[2] = __ushort_as_half(k0.z & 0xffffu);
@@ -492,7 +567,7 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
     *reinterpret_cast<uint4*>(kh) =
         *reinterpret_cast<const uint4*>(key_in + hb_off);
     *reinterpret_cast<uint4*>(vh) = *reinterpret_cast<const uint4*>(
-        val_in + static_cast<size_t>(row) * 2560 + c0);
+        val_in + static_cast<size_t>(row) * HD + c0);
   }
 
   const auto* qh = reinterpret_cast<const half*>(&qv);
@@ -506,13 +581,13 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
   for (int j = 0; j < 8; ++j) {
     kf[j] = __half2float(kh[j]);
     qf[j] = __half2float(qh[j]);
-    ksq = __fmaf_rn(kf[j], kf[j], ksq);
-    qsq = __fmaf_rn(qf[j], qf[j], qsq);
+    ksq = __fadd_rn(ksq, __fmul_rn(kf[j], kf[j]));
+    qsq = __fadd_rn(qsq, __fmul_rn(qf[j], qf[j]));
   }
   ksq = ple_warp_sum(ksq);
   qsq = ple_warp_sum(qsq);
 
-  __shared__ float s_red[2][10];
+  __shared__ float s_red[2][kWarps];
   __shared__ float s_scalars[3];
   if (lane == 0) {
     s_red[0][warp] = ksq;
@@ -522,12 +597,12 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
   if (tid == 0) {
     float tk = 0.0f, tq = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 10; ++w) {
-      tk += s_red[0][w];
-      tq += s_red[1][w];
+    for (int w = 0; w < kWarps; ++w) {
+      tk = __fadd_rn(tk, s_red[0][w]);
+      tq = __fadd_rn(tq, s_red[1][w]);
     }
-    s_scalars[0] = rsqrtf(tk * (1.0f / 2560.0f) + eps);
-    s_scalars[1] = rsqrtf(tq * (1.0f / 2560.0f) + eps);
+    s_scalars[0] = rsqrtf(__fadd_rn(__fmul_rn(tk, kInvHd), eps));
+    s_scalars[1] = rsqrtf(__fadd_rn(__fmul_rn(tq, kInvHd), eps));
   }
   __syncthreads();
 
@@ -536,11 +611,11 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
   float dot = 0.0f;
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
-    const half kn =
-        __float2half_rn((kf[j] * inv_k) * (1.0f + __half2float(nkw[j])));
-    const half qn =
-        __float2half_rn((qf[j] * inv_q) * (1.0f + __half2float(nqw[j])));
-    dot += __half2float(__hmul(kn, qn));
+    const half kn = __float2half_rn(__fmul_rn(
+        __fmul_rn(kf[j], inv_k), __fadd_rn(1.0f, __half2float(nkw[j]))));
+    const half qn = __float2half_rn(__fmul_rn(
+        __fmul_rn(qf[j], inv_q), __fadd_rn(1.0f, __half2float(nqw[j]))));
+    dot = __fadd_rn(dot, __half2float(__hmul(kn, qn)));
   }
   dot = ple_warp_sum(dot);
   if (lane == 0) s_red[0][warp] = dot;
@@ -548,9 +623,9 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
   if (tid == 0) {
     float tdot = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 10; ++w) tdot += s_red[0][w];
-    const float g0 = __half2float(__float2half_rn(
-        __half2float(__float2half_rn(tdot)) / 50.59644256269407f));
+    for (int w = 0; w < kWarps; ++w) tdot = __fadd_rn(tdot, s_red[0][w]);
+    const float g0 = __half2float(
+        __float2half_rn(__half2float(__float2half_rn(tdot)) / kSqrtHd));
     const float sign_g =
         isnan(g0) ? g0 : (g0 > 0.0f ? 1.0f : (g0 < 0.0f ? -1.0f : 0.0f));
     const half min_clamp = __ushort_as_half(0x0011u);  // float16(1e-6)
@@ -569,7 +644,7 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
   for (int j = 0; j < 8; ++j) {
     gv_h[j] = __hmul(gate_h, vh[j]);
     gv_f[j] = __half2float(gv_h[j]);
-    gvsq = __fmaf_rn(gv_f[j], gv_f[j], gvsq);
+    gvsq = __fadd_rn(gvsq, __fmul_rn(gv_f[j], gv_f[j]));
   }
   *reinterpret_cast<uint4*>(gated_value_out + hb_off) =
       *reinterpret_cast<const uint4*>(gv_h);
@@ -580,8 +655,8 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
   if (tid == 0) {
     float tgv = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 10; ++w) tgv += s_red[0][w];
-    s_scalars[0] = rsqrtf(tgv * (1.0f / 2560.0f) + eps);
+    for (int w = 0; w < kWarps; ++w) tgv = __fadd_rn(tgv, s_red[0][w]);
+    s_scalars[0] = rsqrtf(__fadd_rn(__fmul_rn(tgv, kInvHd), eps));
   }
   __syncthreads();
 
@@ -589,8 +664,8 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
   half norm_h[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
-    norm_h[j] =
-        __float2half_rn((gv_f[j] * inv_gv) * (1.0f + __half2float(ncw[j])));
+    norm_h[j] = __float2half_rn(__fmul_rn(
+        __fmul_rn(gv_f[j], inv_gv), __fadd_rn(1.0f, __half2float(ncw[j]))));
   }
   *reinterpret_cast<uint4*>(normalized_out + hb_off) =
       *reinterpret_cast<const uint4*>(norm_h);
@@ -599,9 +674,11 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
 void ple_spec_conv(torch::Tensor output, torch::Tensor state, torch::Tensor x,
                    torch::Tensor weight, torch::Tensor ids,
                    torch::Tensor starts, torch::Tensor accepted) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 10240 &&
-                  x.size(0) >= 1 && x.size(0) <= 64,
-              "SM70 PLE spec requires M1..64 and H10240");
+  const int64_t hidden = x.dim() == 2 ? x.size(1) : 0;
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 &&
+                  (hidden == 8192 || hidden == 10240) && x.size(0) >= 1 &&
+                  x.size(0) <= 64,
+              "SM70 PLE spec requires M1..64 and H8192|H10240");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -621,29 +698,31 @@ void ple_spec_conv(torch::Tensor output, torch::Tensor state, torch::Tensor x,
               "PLE spec fast path requires 1..8 speculative requests");
   const int64_t cap = state.dim() == 3 ? state.size(2) : 0;
   const int64_t qlen = cap - 8;
-  TORCH_CHECK(state.dim() == 3 && state.size(0) > 0 && state.size(1) == 10240 &&
-                  qlen >= 5 && qlen <= 8 &&
+  TORCH_CHECK(state.dim() == 3 && state.size(0) > 0 &&
+                  state.size(1) == hidden && qlen >= 5 && qlen <= 8 &&
                   (state.scalar_type() == at::kHalf ||
                    state.scalar_type() == at::kFloat),
-              "PLE spec requires FP16/FP32 [states,10240,13..16] cache");
+              "PLE spec requires FP16/FP32 [states,H,13..16] cache");
   TORCH_CHECK((state.stride(2) == 1 && state.stride(1) >= cap) ||
-                  (state.stride(1) == 1 && state.stride(2) >= 10240),
+                  (state.stride(1) == 1 && state.stride(2) >= hidden),
               "Unsupported PLE cache layout");
-  TORCH_CHECK(state.stride(0) >=
-                  10239 * state.stride(1) + (cap - 1) * state.stride(2) + 1,
+  TORCH_CHECK(state.stride(0) >= (hidden - 1) * state.stride(1) +
+                                     (cap - 1) * state.stride(2) + 1,
               "PLE cache rows must not overlap");
-  TORCH_CHECK(weight.sizes() == at::IntArrayRef({10240, 4}) &&
+  TORCH_CHECK(weight.sizes() == at::IntArrayRef({hidden, 4}) &&
                   output.sizes() == x.sizes(),
               "Invalid PLE spec weight/output geometry");
   const auto stream = at::cuda::getCurrentCUDAStream();
+  const unsigned grid_x = static_cast<unsigned>(hidden / 128);
 #define LAUNCH_Q(T, Q)                                                       \
-  ple_conv<T, Q><<<dim3(80, ids.numel()), 128, 0, stream>>>(                 \
+  ple_conv<T, Q><<<dim3(grid_x, ids.numel()), 128, 0, stream>>>(             \
       reinterpret_cast<const half*>(x.data_ptr()),                           \
       reinterpret_cast<T*>(state.data_ptr()),                                \
       reinterpret_cast<const half*>(weight.data_ptr()), ids.data_ptr<int>(), \
       starts.data_ptr<int>(), accepted.data_ptr<int>(),                      \
-      reinterpret_cast<half*>(output.data_ptr()), x.size(0), 10240,          \
-      state.stride(0), state.stride(1), state.stride(2))
+      reinterpret_cast<half*>(output.data_ptr()), x.size(0),                 \
+      static_cast<int>(hidden), state.stride(0), state.stride(1),            \
+      state.stride(2))
 #define LAUNCH(T)     \
   switch (qlen) {     \
     case 5:           \
@@ -672,9 +751,11 @@ void ple_spec_conv(torch::Tensor output, torch::Tensor state, torch::Tensor x,
 void ple_spec_conv_add(torch::Tensor residual_inout, torch::Tensor state,
                        torch::Tensor x, torch::Tensor weight, torch::Tensor ids,
                        torch::Tensor starts, torch::Tensor accepted) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 10240 &&
-                  x.size(0) >= 1 && x.size(0) <= 64,
-              "SM70 PLE spec add requires M1..64 and H10240");
+  const int64_t hidden = x.dim() == 2 ? x.size(1) : 0;
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 &&
+                  (hidden == 8192 || hidden == 10240) && x.size(0) >= 1 &&
+                  x.size(0) <= 64,
+              "SM70 PLE spec add requires M1..64 and H8192|H10240");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -695,29 +776,31 @@ void ple_spec_conv_add(torch::Tensor residual_inout, torch::Tensor state,
               "PLE spec add fast path requires 1..8 speculative requests");
   const int64_t cap = state.dim() == 3 ? state.size(2) : 0;
   const int64_t qlen = cap - 8;
-  TORCH_CHECK(state.dim() == 3 && state.size(0) > 0 && state.size(1) == 10240 &&
-                  qlen >= 5 && qlen <= 8 &&
+  TORCH_CHECK(state.dim() == 3 && state.size(0) > 0 &&
+                  state.size(1) == hidden && qlen >= 5 && qlen <= 8 &&
                   (state.scalar_type() == at::kHalf ||
                    state.scalar_type() == at::kFloat),
-              "PLE spec add requires FP16/FP32 [states,10240,13..16] cache");
+              "PLE spec add requires FP16/FP32 [states,H,13..16] cache");
   TORCH_CHECK((state.stride(2) == 1 && state.stride(1) >= cap) ||
-                  (state.stride(1) == 1 && state.stride(2) >= 10240),
+                  (state.stride(1) == 1 && state.stride(2) >= hidden),
               "Unsupported PLE cache layout");
-  TORCH_CHECK(state.stride(0) >=
-                  10239 * state.stride(1) + (cap - 1) * state.stride(2) + 1,
+  TORCH_CHECK(state.stride(0) >= (hidden - 1) * state.stride(1) +
+                                     (cap - 1) * state.stride(2) + 1,
               "PLE cache rows must not overlap");
-  TORCH_CHECK(weight.sizes() == at::IntArrayRef({10240, 4}) &&
+  TORCH_CHECK(weight.sizes() == at::IntArrayRef({hidden, 4}) &&
                   residual_inout.sizes() == x.sizes(),
               "Invalid PLE spec add weight/residual geometry");
   const auto stream = at::cuda::getCurrentCUDAStream();
+  const unsigned grid_x = static_cast<unsigned>(hidden / 128);
 #define LAUNCH_ADD_Q(T, Q)                                                   \
-  ple_conv_add<T, Q><<<dim3(80, ids.numel()), 128, 0, stream>>>(             \
+  ple_conv_add<T, Q><<<dim3(grid_x, ids.numel()), 128, 0, stream>>>(         \
       reinterpret_cast<const half*>(x.data_ptr()),                           \
       reinterpret_cast<T*>(state.data_ptr()),                                \
       reinterpret_cast<const half*>(weight.data_ptr()), ids.data_ptr<int>(), \
       starts.data_ptr<int>(), accepted.data_ptr<int>(),                      \
-      reinterpret_cast<half*>(residual_inout.data_ptr()), x.size(0), 10240,  \
-      state.stride(0), state.stride(1), state.stride(2))
+      reinterpret_cast<half*>(residual_inout.data_ptr()), x.size(0),         \
+      static_cast<int>(hidden), state.stride(0), state.stride(1),            \
+      state.stride(2))
 #define LAUNCH_ADD(T)     \
   switch (qlen) {         \
     case 5:               \
@@ -819,10 +902,12 @@ void ple_kv_proj_tp4(torch::Tensor embeddings, torch::Tensor scale,
 void ple_kv_proj_local(torch::Tensor key_out, torch::Tensor val_out,
                        torch::Tensor embeddings, torch::Tensor scale,
                        torch::Tensor key_w, torch::Tensor val_w) {
+  const int64_t emb_dim = embeddings.dim() == 2 ? embeddings.size(1) : 0;
   TORCH_CHECK(embeddings.is_cuda() && embeddings.dim() == 2 &&
                   embeddings.size(0) >= 1 && embeddings.size(0) <= 64 &&
-                  embeddings.size(1) == 1024 && embeddings.is_contiguous(),
-              "PLE local KV proj requires contiguous CUDA [1..64, 1024]");
+                  (emb_dim == 1024 || emb_dim == 2048) &&
+                  embeddings.is_contiguous(),
+              "PLE local KV proj requires contiguous CUDA [1..64, 1024|2048]");
   const bool is_bytes = embeddings.scalar_type() == at::kByte;
   TORCH_CHECK(is_bytes || embeddings.scalar_type() == at::kHalf,
               "PLE local KV proj requires uint8 or float16 embeddings");
@@ -847,28 +932,48 @@ void ple_kv_proj_local(torch::Tensor key_out, torch::Tensor val_out,
                     reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
                 "PLE local KV proj tensors must be aligned FP16");
   }
-  TORCH_CHECK(key_out.sizes() == at::IntArrayRef({m, 10240}) &&
-                  val_out.sizes() == at::IntArrayRef({m, 2560}) &&
-                  key_w.sizes() == at::IntArrayRef({10240, 1024}) &&
-                  val_w.sizes() == at::IntArrayRef({2560, 1024}),
+  const int64_t hd = val_out.dim() == 2 ? val_out.size(1) : 0;
+  TORCH_CHECK((hd == 2560 || hd == 2048) &&
+                  key_out.sizes() == at::IntArrayRef({m, 4 * hd}) &&
+                  val_out.sizes() == at::IntArrayRef({m, hd}) &&
+                  key_w.sizes() == at::IntArrayRef({4 * hd, emb_dim}) &&
+                  val_w.sizes() == at::IntArrayRef({hd, emb_dim}),
               "Invalid PLE local KV proj shapes");
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto* ko = reinterpret_cast<half*>(key_out.data_ptr());
   auto* vo = reinterpret_cast<half*>(val_out.data_ptr());
   const auto* kw = reinterpret_cast<const half*>(key_w.data_ptr());
   const auto* vw = reinterpret_cast<const half*>(val_w.data_ptr());
-  if (is_bytes) {
-    if (scale.scalar_type() == at::kHalf) {
-      ple_kv_proj_local_kernel<true, true><<<400, 128, 0, stream>>>(
-          ko, vo, embeddings.data_ptr(), scale.data_ptr(), kw, vw, m);
-    } else {
-      ple_kv_proj_local_kernel<true, false><<<400, 128, 0, stream>>>(
-          ko, vo, embeddings.data_ptr(), scale.data_ptr(), kw, vw, m);
-    }
+#define LAUNCH_PLE_KV_LOCAL(HD_V, EMB_V)                                      \
+  do {                                                                        \
+    constexpr int kBlocks = (5 * (HD_V)) / 32;                                \
+    constexpr int kThreads = (EMB_V) / 8;                                     \
+    if (is_bytes) {                                                           \
+      if (scale.scalar_type() == at::kHalf) {                                 \
+        ple_kv_proj_local_kernel<true, true, HD_V, EMB_V>                     \
+            <<<kBlocks, kThreads, 0, stream>>>(ko, vo, embeddings.data_ptr(), \
+                                               scale.data_ptr(), kw, vw, m);  \
+      } else {                                                                \
+        ple_kv_proj_local_kernel<true, false, HD_V, EMB_V>                    \
+            <<<kBlocks, kThreads, 0, stream>>>(ko, vo, embeddings.data_ptr(), \
+                                               scale.data_ptr(), kw, vw, m);  \
+      }                                                                       \
+    } else {                                                                  \
+      ple_kv_proj_local_kernel<false, false, HD_V, EMB_V>                     \
+          <<<kBlocks, kThreads, 0, stream>>>(ko, vo, embeddings.data_ptr(),   \
+                                             nullptr, kw, vw, m);             \
+    }                                                                         \
+  } while (0)
+  if (hd == 2560 && emb_dim == 1024) {
+    LAUNCH_PLE_KV_LOCAL(2560, 1024);
+  } else if (hd == 2048 && emb_dim == 2048) {
+    LAUNCH_PLE_KV_LOCAL(2048, 2048);
+  } else if (hd == 2048 && emb_dim == 1024) {
+    LAUNCH_PLE_KV_LOCAL(2048, 1024);
   } else {
-    ple_kv_proj_local_kernel<false, false><<<400, 128, 0, stream>>>(
-        ko, vo, embeddings.data_ptr(), nullptr, kw, vw, m);
+    TORCH_CHECK(false, "Unsupported PLE local KV proj (hd, emb_dim)");
   }
+#undef LAUNCH_PLE_KV_LOCAL
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -878,11 +983,13 @@ void ple_gate_norm(torch::Tensor gated_value_out, torch::Tensor normalized_out,
                    torch::Tensor ple_seq, torch::Tensor norm_key_w,
                    torch::Tensor norm_query_w, torch::Tensor norm_conv_w,
                    double eps) {
+  const int64_t total_hd = hidden_states.dim() == 2 ? hidden_states.size(1) : 0;
   TORCH_CHECK(hidden_states.is_cuda() && hidden_states.dim() == 2 &&
                   hidden_states.size(0) >= 1 &&
                   hidden_states.size(0) <= 32768 &&
-                  hidden_states.size(1) == 10240,
-              "PLE gate+norm requires [1..32768, 10240] hidden_states");
+                  (total_hd == 10240 || total_hd == 8192),
+              "PLE gate+norm requires [1..32768, 8192|10240] hidden_states");
+  const int64_t hd = total_hd / 4;
   const c10::cuda::CUDAGuard guard(hidden_states.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -894,20 +1001,20 @@ void ple_gate_norm(torch::Tensor gated_value_out, torch::Tensor normalized_out,
                 "PLE gate+norm requires aligned contiguous FP16 tensors");
   }
   const int64_t m = hidden_states.size(0);
-  TORCH_CHECK(gated_value_out.sizes() == at::IntArrayRef({m, 10240}) &&
-                  normalized_out.sizes() == at::IntArrayRef({m, 10240}) &&
-                  norm_key_w.sizes() == at::IntArrayRef({10240}) &&
-                  norm_query_w.sizes() == at::IntArrayRef({10240}) &&
-                  norm_conv_w.sizes() == at::IntArrayRef({10240}),
+  TORCH_CHECK(gated_value_out.sizes() == at::IntArrayRef({m, total_hd}) &&
+                  normalized_out.sizes() == at::IntArrayRef({m, total_hd}) &&
+                  norm_key_w.sizes() == at::IntArrayRef({total_hd}) &&
+                  norm_query_w.sizes() == at::IntArrayRef({total_hd}) &&
+                  norm_conv_w.sizes() == at::IntArrayRef({total_hd}),
               "Invalid PLE gate+norm shapes");
   const auto stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(4, static_cast<unsigned>(m));
   if (ll_ple_ptr != 0) {
-    TORCH_CHECK(m <= kPlePageRows && ple_seq.is_cuda() &&
+    TORCH_CHECK(hd == 2560 && m <= kPlePageRows && ple_seq.is_cuda() &&
                     ple_seq.device() == hidden_states.device() &&
                     ple_seq.scalar_type() == at::kInt && ple_seq.numel() >= 1,
                 "Invalid PLE gate+norm LL sequence tensor");
-    ple_gate_norm_kernel<true><<<grid, 320, 0, stream>>>(
+    ple_gate_norm_kernel<true, 2560><<<grid, 320, 0, stream>>>(
         reinterpret_cast<half*>(gated_value_out.data_ptr()),
         reinterpret_cast<half*>(normalized_out.data_ptr()),
         reinterpret_cast<const half*>(hidden_states.data_ptr()), nullptr,
@@ -925,19 +1032,32 @@ void ple_gate_norm(torch::Tensor gated_value_out, torch::Tensor normalized_out,
                       reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
                   "PLE gate+norm local key/value must be aligned FP16");
     }
-    TORCH_CHECK(key.sizes() == at::IntArrayRef({m, 10240}) &&
-                    value.sizes() == at::IntArrayRef({m, 2560}),
+    TORCH_CHECK(key.sizes() == at::IntArrayRef({m, total_hd}) &&
+                    value.sizes() == at::IntArrayRef({m, hd}),
                 "Invalid PLE gate+norm local key/value shapes");
-    ple_gate_norm_kernel<false><<<grid, 320, 0, stream>>>(
-        reinterpret_cast<half*>(gated_value_out.data_ptr()),
-        reinterpret_cast<half*>(normalized_out.data_ptr()),
-        reinterpret_cast<const half*>(hidden_states.data_ptr()),
-        reinterpret_cast<const half*>(key.data_ptr()),
-        reinterpret_cast<const half*>(value.data_ptr()), nullptr, nullptr,
-        reinterpret_cast<const half*>(norm_key_w.data_ptr()),
-        reinterpret_cast<const half*>(norm_query_w.data_ptr()),
-        reinterpret_cast<const half*>(norm_conv_w.data_ptr()),
-        static_cast<float>(eps));
+    if (hd == 2048) {
+      ple_gate_norm_kernel<false, 2048><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<half*>(gated_value_out.data_ptr()),
+          reinterpret_cast<half*>(normalized_out.data_ptr()),
+          reinterpret_cast<const half*>(hidden_states.data_ptr()),
+          reinterpret_cast<const half*>(key.data_ptr()),
+          reinterpret_cast<const half*>(value.data_ptr()), nullptr, nullptr,
+          reinterpret_cast<const half*>(norm_key_w.data_ptr()),
+          reinterpret_cast<const half*>(norm_query_w.data_ptr()),
+          reinterpret_cast<const half*>(norm_conv_w.data_ptr()),
+          static_cast<float>(eps));
+    } else {
+      ple_gate_norm_kernel<false, 2560><<<grid, 320, 0, stream>>>(
+          reinterpret_cast<half*>(gated_value_out.data_ptr()),
+          reinterpret_cast<half*>(normalized_out.data_ptr()),
+          reinterpret_cast<const half*>(hidden_states.data_ptr()),
+          reinterpret_cast<const half*>(key.data_ptr()),
+          reinterpret_cast<const half*>(value.data_ptr()), nullptr, nullptr,
+          reinterpret_cast<const half*>(norm_key_w.data_ptr()),
+          reinterpret_cast<const half*>(norm_query_w.data_ptr()),
+          reinterpret_cast<const half*>(norm_conv_w.data_ptr()),
+          static_cast<float>(eps));
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

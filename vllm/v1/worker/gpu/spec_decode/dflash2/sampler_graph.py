@@ -24,13 +24,13 @@ logger = init_logger(__name__)
 
 ROWS_PER_REQUEST = 8
 SUPPORTED_ROWS_PER_REQUEST = (8, 16)
-# Up to 4 requests share one (prefix, reference, compact) CUDA graph memory
-# pool triple (~170 MiB total when captured from max_reqs down to 1).
-MAX_GRAPH_REQUESTS = 4
-MAX_GRAPHS = 32
-# Capture allocates outside the budget. Serving still needs room after it: the
-# host-decision path at c8 reserves about 1.3 GiB on top of the idle footprint.
-CAPTURE_HEADROOM_BYTES = 5 << 29
+# Up to 8 requests share one (prefix, reference, compact) CUDA graph memory
+# pool triple (captured from max_reqs down to 1 so smaller batches reuse pools).
+MAX_GRAPH_REQUESTS = 8
+MAX_GRAPHS = 24
+# Capture allocates outside the budget. Reserve ~1.5 GiB headroom so C=8 graph
+# capture succeeds reliably on 32 GiB cards (both NVFP4 and FP8).
+CAPTURE_HEADROOM_BYTES = 3 << 29
 
 
 @triton.jit
@@ -65,11 +65,29 @@ def _prepare_request(
     fixed_ids,
     values,
     fixed_values,
+    src_temp,
+    dst_temp,
+    src_topk,
+    dst_topk,
+    src_topp,
+    dst_topp,
+    src_minp,
+    dst_minp,
+    src_seeds,
+    dst_seeds,
+    src_rep,
+    dst_rep,
+    src_freq,
+    dst_freq,
+    src_pres,
+    dst_pres,
     sparse_size: tl.constexpr,
     source_sparse_stride: tl.constexpr,
     fixed_sparse_stride: tl.constexpr,
     rows: tl.constexpr,
     block: tl.constexpr,
+    COPY_PARAMS: tl.constexpr,
+    COPY_PENALTIES: tl.constexpr,
 ):
     index = tl.program_id(0)
     request = tl.load(source_mapping + index)
@@ -101,6 +119,16 @@ def _prepare_request(
         tl.load(positions + first + offsets, offsets < rows, 0),
         offsets < rows,
     )
+    if COPY_PARAMS:
+        tl.store(dst_temp + request, tl.load(src_temp + request))
+        tl.store(dst_topk + request, tl.load(src_topk + request))
+        tl.store(dst_topp + request, tl.load(src_topp + request))
+        tl.store(dst_minp + request, tl.load(src_minp + request))
+        tl.store(dst_seeds + request, tl.load(src_seeds + request))
+        if COPY_PENALTIES:
+            tl.store(dst_rep + request, tl.load(src_rep + request))
+            tl.store(dst_freq + request, tl.load(src_freq + request))
+            tl.store(dst_pres + request, tl.load(src_pres + request))
 
 
 @triton.jit
@@ -147,10 +175,10 @@ def _all_ranks_support(status: int) -> bool:
 
 def _snapshot_sampling_inputs(
     sampler: Any,
-) -> tuple[Any, list[tuple[Any, torch.Tensor]]]:
+) -> tuple[Any, dict[str, tuple[Any, torch.Tensor]]]:
     """Give this graph fixed addresses without changing eager sampling state."""
     view = copy(sampler)
-    copies: list[tuple[Any, torch.Tensor]] = []
+    copies: dict[str, tuple[Any, torch.Tensor]] = {}
     for state_name, names in (
         ("sampling_states", ("temperature", "top_k", "top_p", "min_p", "seeds")),
         (
@@ -168,7 +196,7 @@ def _snapshot_sampling_inputs(
             field = copy(source)
             field.gpu = tensor
             setattr(state, name, field)
-            copies.append((source, tensor))
+            copies[name] = (source, tensor)
         setattr(view, state_name, state)
     return view, copies
 
@@ -231,7 +259,7 @@ class _RejectionGraph:
         )
         self.count = self.inputs.new_empty(self.requests, dtype=torch.int32)
         self.counters = self.inputs.new_zeros(2, dtype=torch.int64)
-        self.request_id = None
+        self.request_id: tuple[Any, ...] | None = None
         # `reference` and `compact` are mutually exclusive conditional branches
         # attached to `prefix`, so they can safely share one branch pool.
         pools = getattr(rejection, "_sm70_dflash2_graph_pools", None)
@@ -254,11 +282,19 @@ class _RejectionGraph:
         self.fallback = None
 
     def prepare(self, hidden, batch, sparse):
-        # UVA pools rotate their GPU aliases. Refresh fixed graph-owned tensors
-        # on the consumer stream, including parameters indexed by high slots.
-        for source, tensor in self._parameter_copies:
-            tensor.copy_(source.gpu)
-        self.cu.copy_(batch.cu_num_logits[: self.requests + 1])
+        # UVA pools rotate their GPU aliases. Refresh active request slots in
+        # fixed graph-owned tensors inside _prepare_request (0 extra launches).
+        pc = self._parameter_copies
+        req_keys = ("temperature", "top_k", "top_p", "min_p", "seeds")
+        pen_keys = ("repetition_penalty", "frequency_penalty", "presence_penalty")
+        fused_params = all(k in pc for k in req_keys) and (
+            not self.penalties or all(k in pc for k in pen_keys)
+        )
+        if not fused_params:
+            for name, (source, tensor) in pc.items():
+                if not self.penalties and name in pen_keys:
+                    continue
+                tensor.copy_(source.gpu)
         ids, values = sparse
         fixed_ids, fixed_values = self.sparse
         _prepare_hidden[(triton.cdiv(hidden.numel(), 1024),)](
@@ -270,6 +306,32 @@ class _RejectionGraph:
             1024,
             num_warps=4,
         )
+        dummy = self.mapping
+        if fused_params:
+            s_temp, d_temp = pc["temperature"][0].gpu, pc["temperature"][1]
+            s_topk, d_topk = pc["top_k"][0].gpu, pc["top_k"][1]
+            s_topp, d_topp = pc["top_p"][0].gpu, pc["top_p"][1]
+            s_minp, d_minp = pc["min_p"][0].gpu, pc["min_p"][1]
+            s_seeds, d_seeds = pc["seeds"][0].gpu, pc["seeds"][1]
+            if self.penalties:
+                s_rep, d_rep = (
+                    pc["repetition_penalty"][0].gpu,
+                    pc["repetition_penalty"][1],
+                )
+                s_freq, d_freq = (
+                    pc["frequency_penalty"][0].gpu,
+                    pc["frequency_penalty"][1],
+                )
+                s_pres, d_pres = (
+                    pc["presence_penalty"][0].gpu,
+                    pc["presence_penalty"][1],
+                )
+            else:
+                s_rep = d_rep = s_freq = d_freq = s_pres = d_pres = dummy
+        else:
+            s_temp = d_temp = s_topk = d_topk = s_topp = d_topp = dummy
+            s_minp = d_minp = s_seeds = d_seeds = dummy
+            s_rep = d_rep = s_freq = d_freq = s_pres = d_pres = dummy
         _prepare_request[(self.requests,)](
             batch.input_ids,
             self.inputs,
@@ -282,11 +344,29 @@ class _RejectionGraph:
             fixed_ids,
             values,
             fixed_values,
+            s_temp,
+            d_temp,
+            s_topk,
+            d_topk,
+            s_topp,
+            d_topp,
+            s_minp,
+            d_minp,
+            s_seeds,
+            d_seeds,
+            s_rep,
+            d_rep,
+            s_freq,
+            d_freq,
+            s_pres,
+            d_pres,
             ids.shape[1] * ids.shape[2],
             ids.stride(0),
             fixed_ids.stride(0),
             self.rows_per_request,
             triton.next_power_of_2(ids.shape[1] * ids.shape[2]),
+            fused_params,
+            bool(fused_params and self.penalties),
             num_warps=1,
         )
         # Dense proposals are accessed indirectly inside a conditional body.
@@ -301,7 +381,7 @@ class _RejectionGraph:
             "get_compact_target_probe_with_fallback",
             self.model.get_topk_tokens_and_logits_with_fallback,
         )
-        probe_k = 24 if not self.penalties else 64
+        probe_k = 64 if self.penalties else (48 if self.requests >= 2 else 24)
         self.ids, self.values, self.fallback = probe(self.hidden, probe_k)
         if self.fallback is None:
             return False
@@ -317,9 +397,13 @@ class _RejectionGraph:
                 self.inputs,
                 self.local,
             )
-        self.values, self.ids = sort_topk_with_vocab_ties(
-            self.values, self.ids, vocab_size=states.vocab_size, descending=True
-        )
+            self.values, self.ids = sort_topk_with_vocab_ties(
+                self.values, self.ids, vocab_size=states.vocab_size, descending=True
+            )
+        elif self.values.dtype != torch.float32:
+            self.values, self.ids = sort_topk_with_vocab_ties(
+                self.values, self.ids, vocab_size=states.vocab_size, descending=True
+            )
         self.flags = _compact_target_reference_flags(
             self.values, states.temperature.gpu, states.top_p.gpu, self.expanded, floors
         )
@@ -583,11 +667,13 @@ def pre_capture_dflash2_sampler_graphs(
     saved_pres = penalties.presence_penalty.np[:max_reqs].copy()
     saved_use_pen = penalties.use_penalty[:max_reqs].copy()
     try:
+        # Pre-capture the 2 hot modes (top_p<1 no-penalty, top_p<1 with-penalty)
+        # across power-of-2 batch sizes (8, 4, 2, 1) so shared graph pools size
+        # once at high-water mark without exhausting driver VRAM on 16GB/32GB.
+        _req_order = [r for r in (8, 4, 2, 1) if r <= max_reqs]
         for use_pen, temp, top_p, pres in (
             (False, 1.0, 0.95, 0.0),
             (True, 0.7, 0.80, 1.5),
-            (False, 1.0, 1.0, 0.0),
-            (True, 0.7, 1.0, 1.5),
         ):
             states.temperature.np[:max_reqs] = temp
             states.top_k.np[:max_reqs] = 20
@@ -599,9 +685,7 @@ def pre_capture_dflash2_sampler_graphs(
             penalties.presence_penalty.copy_to_uva()
             penalties.use_penalty[:max_reqs] = use_pen
 
-            # Capture from largest batch down to 1 so the shared pools allocate
-            # the high-water mark once and smaller batches reuse the same blocks.
-            for requests in range(max_reqs, 0, -1):
+            for requests in _req_order:
                 rows = requests * rows_per_req
                 if (
                     input_buffers is not None

@@ -41,7 +41,7 @@ _CUDA_GRID_Y_LIMIT = 65535
 _QPN_MAX_M = 16
 _SKINNY_PREFILL_ENABLE = True
 _SKINNY_PREFILL_MIN_M = 64
-_SKINNY_PREFILL_MAX_CHUNK = 8192
+_SKINNY_PREFILL_MAX_CHUNK = 4096
 _SKINNY_PREFILL_WS: dict[torch.device, dict[str, torch.Tensor]] = {}
 
 
@@ -343,21 +343,23 @@ class _ScaleCaches:
     w2_scales_u8: torch.Tensor
 
 
-def skinny_w1_splitk(num_tokens: int, hidden_dim: int) -> int:
+def skinny_w1_splitk(num_tokens: int, hidden_dim: int, scale_mode: int = 0) -> int:
     override = os.environ.get("VLLM_SM70_SKINNY_W1_SPLITK")
     if override:
         return int(override)
     if hidden_dim == 2048:
         # Empirically tuned on SM70 (V100) for Qwen4-35B-A3B (E=256, K=2048,
         # N_half=128, topk=8) across DFlash2-7 decode widths M=8,16,24,32,48,64.
+        if scale_mode == 2:
+            # Block-128x128 FP8: sk=16 at M<=12 (-2.7us),
+            # sk=8 at M>=13 (-11.5us at M=16).
+            return 16 if num_tokens <= 12 else 8
         if 6 <= num_tokens <= 12:
             return 8
-        if 20 <= num_tokens <= 28:
+        if 13 <= num_tokens <= 28:
             return 4
-        if 29 <= num_tokens <= 52:
+        if num_tokens >= 29:
             return 8
-        if num_tokens >= 53:
-            return 4
     return grouped_splitk(hidden_dim, 16)
 
 
@@ -1062,13 +1064,15 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         inter = torch.empty(
             (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
-        w1_splitk = skinny_w1_splitk(num_tokens, hidden_states.size(1))
+        w1_splitk = skinny_w1_splitk(
+            num_tokens, hidden_states.size(1), self._scale_mode
+        )
         if (
             activation == MoEActivation.SILU
             and num_tokens <= 64
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
-            and w1_splitk in (8, 10, 16)
+            and w1_splitk in (4, 8, 10, 16)
             and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         ):
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(

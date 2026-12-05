@@ -85,7 +85,7 @@ void top8_e256_batch(torch::Tensor weights, torch::Tensor ids,
   if (m >= 1 && m <= 8 &&
       reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0) {
     vllm::sm70_router::select_e256_k8_m8_kernel<false>
-        <<<1, m * 64, 0, at::cuda::getCurrentCUDAStream()>>>(
+        <<<1, m * 32, 0, at::cuda::getCurrentCUDAStream()>>>(
             reinterpret_cast<const half*>(logits.data_ptr()),
             weights.data_ptr<float>(), ids.data_ptr<int>(),
             source.data_ptr<int>(), nullptr, nullptr, nullptr, m);
@@ -126,9 +126,8 @@ void select_and_plan_e256_k8(torch::Tensor weights, torch::Tensor perm,
           goff.is_contiguous() && goff.numel() == num_slots + 1,
       "Expected contiguous CUDA outputs for select_and_plan_e256_k8");
   if (m <= 8) {
-    const int threads = m * 64 < 256 ? 256 : m * 64;
     vllm::sm70_router::select_e256_k8_m8_kernel<true>
-        <<<1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        <<<1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
             reinterpret_cast<const half*>(logits.data_ptr()),
             weights.data_ptr<float>(), nullptr, nullptr, perm.data_ptr<int>(),
             gids.data_ptr<int>(), goff.data_ptr<int>(), m);
@@ -237,6 +236,57 @@ void select_quantize(torch::Tensor weights, torch::Tensor ids,
       reinterpret_cast<vllm::sm70_gguf::Q8_1*>(q8.data_ptr()), m);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+void resolve_reference_rows_out(torch::Tensor out, torch::Tensor src,
+                                torch::Tensor reference_rows,
+                                torch::Tensor k_ptr, torch::Tensor p_ptr,
+                                double mask_value, bool topk_enabled,
+                                bool topp_enabled) {
+  TORCH_CHECK(out.is_cuda() && src.is_cuda() && reference_rows.is_cuda() &&
+                  k_ptr.is_cuda() && p_ptr.is_cuda(),
+              "resolve_reference_rows_out: CUDA tensors required");
+  TORCH_CHECK(
+      out.scalar_type() == at::kFloat && src.scalar_type() == at::kFloat &&
+          reference_rows.scalar_type() == at::kBool &&
+          k_ptr.scalar_type() == at::kInt && p_ptr.scalar_type() == at::kFloat,
+      "resolve_reference_rows_out: dtype mismatch");
+  TORCH_CHECK(out.dim() == 2 && src.dim() == 2 && out.sizes() == src.sizes() &&
+                  out.stride(1) == 1 && src.stride(1) == 1 &&
+                  reference_rows.is_contiguous() && k_ptr.is_contiguous() &&
+                  p_ptr.is_contiguous(),
+              "resolve_reference_rows_out: shape/stride mismatch");
+  const int rows = static_cast<int>(out.size(0));
+  const int vocab = static_cast<int>(out.size(1));
+  if (rows == 0 || vocab == 0) return;
+  const c10::cuda::CUDAGuard guard(out.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const float mv = static_cast<float>(mask_value);
+  if (topk_enabled && topp_enabled) {
+    vllm::sm70_router::resolve_reference_rows_kernel<true, true>
+        <<<rows, 256, 0, stream>>>(
+            out.data_ptr<float>(), src.data_ptr<float>(),
+            reference_rows.data_ptr<bool>(), k_ptr.data_ptr<int>(),
+            p_ptr.data_ptr<float>(), out.stride(0), src.stride(0), vocab, mv);
+  } else if (topk_enabled) {
+    vllm::sm70_router::resolve_reference_rows_kernel<true, false>
+        <<<rows, 256, 0, stream>>>(
+            out.data_ptr<float>(), src.data_ptr<float>(),
+            reference_rows.data_ptr<bool>(), k_ptr.data_ptr<int>(),
+            p_ptr.data_ptr<float>(), out.stride(0), src.stride(0), vocab, mv);
+  } else if (topp_enabled) {
+    vllm::sm70_router::resolve_reference_rows_kernel<false, true>
+        <<<rows, 256, 0, stream>>>(
+            out.data_ptr<float>(), src.data_ptr<float>(),
+            reference_rows.data_ptr<bool>(), k_ptr.data_ptr<int>(),
+            p_ptr.data_ptr<float>(), out.stride(0), src.stride(0), vocab, mv);
+  } else {
+    vllm::sm70_router::resolve_reference_rows_kernel<false, false>
+        <<<rows, 256, 0, stream>>>(
+            out.data_ptr<float>(), src.data_ptr<float>(),
+            reference_rows.data_ptr<bool>(), k_ptr.data_ptr<int>(),
+            p_ptr.data_ptr<float>(), out.stride(0), src.stride(0), vocab, mv);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 }  // namespace
 TORCH_LIBRARY(vllm_sm70_router, m) {
   m.def(
@@ -263,6 +313,10 @@ TORCH_LIBRARY(vllm_sm70_router, m) {
   m.def(
       "select_quantize(Tensor(a!) weights, Tensor(b!) ids, Tensor(c!) source, "
       "Tensor(d!) q8, Tensor logits, Tensor x) -> ()");
+  m.def(
+      "resolve_reference_rows_out(Tensor(a!) out, Tensor src, "
+      "Tensor reference_rows, Tensor k_ptr, Tensor p_ptr, float mask_value, "
+      "bool topk_enabled, bool topp_enabled) -> ()");
   m.impl("top10", torch::kCUDA, &top10);
   m.impl("top10_batch", torch::kCUDA, &top10_batch);
   m.impl("top8_e256_batch", torch::kCUDA, &top8_e256_batch);
@@ -272,5 +326,7 @@ TORCH_LIBRARY(vllm_sm70_router, m) {
   m.impl("skinny_weighted_reduce_add", torch::kCUDA,
          &skinny_weighted_reduce_add);
   m.impl("select_quantize", torch::kCUDA, &select_quantize);
+  m.impl("resolve_reference_rows_out", torch::kCUDA,
+         &resolve_reference_rows_out);
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

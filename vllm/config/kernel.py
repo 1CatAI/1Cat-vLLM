@@ -1324,22 +1324,32 @@ class KernelConfig:
                 and (moe_inter // tp_size) % 32 == 0
             )
         if self.sm70_gdn_spec_replay is None:
-            from vllm.model_executor.models.config import sm70_mtp_verifier_qualified
+            from vllm.model_executor.models.config import (
+                sm70_dflash2_verifier_qualified,
+                sm70_mtp_verifier_qualified,
+            )
 
             cache = getattr(cfg, "cache_config", None)
             spec = getattr(cfg, "speculative_config", None)
             self.sm70_gdn_spec_replay = bool(
-                prefer
+                (prefer or dflash2_sm70)
                 and cache is not None
                 and getattr(cache, "mamba_cache_mode", None) in ("align", "none")
                 and getattr(cache, "mamba_ssm_cache_dtype", "auto")
                 in ("auto", "float32")
                 and spec is not None
                 and 0 < spec.num_speculative_state_tokens() < 8
-                and sm70_mtp_verifier_qualified(
-                    cfg.model_config,
-                    spec,
-                    cfg.parallel_config,
+                and (
+                    sm70_mtp_verifier_qualified(
+                        cfg.model_config,
+                        spec,
+                        cfg.parallel_config,
+                    )
+                    or sm70_dflash2_verifier_qualified(
+                        cfg.model_config,
+                        spec,
+                        cfg.parallel_config,
+                    )
                 )
             )
 
@@ -1374,11 +1384,19 @@ class KernelConfig:
     def mtp_native_gdn_verify(
         model_config, speculative_config=None, parallel_config=None
     ) -> bool:
-        from vllm.model_executor.models.config import sm70_mtp_verifier_qualified
+        from vllm.model_executor.models.config import (
+            sm70_dflash2_verifier_qualified,
+            sm70_mtp_verifier_qualified,
+        )
         from vllm.platforms import current_platform
 
-        if not sm70_mtp_verifier_qualified(
-            model_config, speculative_config, parallel_config
+        if not (
+            sm70_mtp_verifier_qualified(
+                model_config, speculative_config, parallel_config
+            )
+            or sm70_dflash2_verifier_qualified(
+                model_config, speculative_config, parallel_config
+            )
         ):
             return False
         return bool(current_platform.is_device_capability(70))

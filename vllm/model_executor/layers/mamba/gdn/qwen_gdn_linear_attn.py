@@ -2782,6 +2782,43 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ):
         return self._forward_method(hidden_states, output)
 
+    def _alloc_sm70_gdn_core_out(
+        self,
+        output: torch.Tensor | None,
+        num_tokens: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        fuse_gdn_norm: bool,
+        core_factory,
+    ) -> torch.Tensor:
+        local_heads = self.num_v_heads // self.tp_size
+        val_width = local_heads * self.head_v_dim
+        if (
+            output is not None
+            and fuse_gdn_norm
+            and 1 <= num_tokens <= 8
+            and not torch.compiler.is_compiling()
+            and output.is_contiguous()
+            and output.dtype == dtype
+            and output.device == device
+            and output.numel() >= num_tokens * val_width
+        ):
+            hcx_name = getattr(self, "sm70_hcx_projection_name", None)
+            if hcx_name is not None:
+                from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
+                    is_output_projection_deferred,
+                )
+
+                if is_output_projection_deferred(hcx_name):
+                    return output.reshape(-1)[: num_tokens * val_width].view(
+                        num_tokens, local_heads, self.head_v_dim
+                    )
+        return core_factory(
+            (num_tokens, local_heads, self.head_v_dim),
+            dtype=dtype,
+            device=device,
+        )
+
     def _supports_sm70_fused_norm_verify(self) -> bool:
         return bool(
             getattr(self, "verification_update", None) is not None
@@ -3115,8 +3152,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 layer_name,
             )
             fuse_gdn_norm = self._supports_sm70_fused_norm_verify()
-            core_attn_out = (
-                torch.empty_like(z) if fuse_gdn_norm else torch.zeros_like(z)
+            core_attn_out = self._alloc_sm70_gdn_core_out(
+                output,
+                num_tokens,
+                hidden_states.dtype,
+                hidden_states.device,
+                fuse_gdn_norm,
+                torch.empty if fuse_gdn_norm else torch.zeros,
             )
             conv_state_cache, ssm_state_cache = _resolve_qwen_gdn_kv_cache_args(
                 layer_name,
@@ -3292,10 +3334,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and attn_meta.num_actual_tokens == num_tokens
                 ):
                     core_factory = torch.empty
-        core_attn_out = core_factory(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+        core_attn_out = self._alloc_sm70_gdn_core_out(
+            output,
+            num_tokens,
+            hidden_states.dtype,
+            hidden_states.device,
+            fuse_gdn_norm,
+            core_factory,
         )
         conv_state_cache, ssm_state_cache = _resolve_qwen_gdn_kv_cache_args(
             layer_name,
@@ -3767,7 +3812,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             and current_platform.is_device_capability(70)
             and key_heads > 0
-            and value_heads == 3 * key_heads
+            and value_heads > 0
+            and value_heads % key_heads == 0
             and self.head_k_dim == self.head_v_dim == 128
             and not self.gqa_interleaved_layout
             and self.conv1d.bias is None
@@ -4145,10 +4191,61 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
 
         precomputed_gating = None
+        _fused_conv_args_1 = None
+        _fused_z_peek_1 = getattr(self, "_sm70_fused_norm_z", None)
+        _can_triple_fuse_1 = bool(
+            not getattr(self, "_sm70_conv1d_fused_done", False)
+            and spec_sequence_masks is not None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decodes == 0
+            and ddtree_parent_ids is None
+            and getattr(self, "verification_update", None) is not None
+            and getattr(self, "_spec_replay", False)
+            and 1 <= attn_metadata.num_spec_decodes <= 6
+            and self.head_k_dim == self.head_v_dim == 128
+            and ssm_state.dtype == torch.float32
+            and _fused_z_peek_1 is not None
+            and core_attn_out.is_contiguous()
+            and core_attn_out.dtype == mixed_qkv.dtype
+            and core_attn_out.shape[0] >= mixed_qkv.shape[0]
+            and num_actual_tokens == mixed_qkv.shape[0]
+            and _fused_z_peek_1.shape == core_attn_out.shape
+            and hasattr(torch.ops._C, "sm70_gdn_verify_conv_gated_norm_out")
+            and self._can_use_sm70_gdn_preprocess(
+                mixed_qkv, a, b, conv_state, attn_metadata
+            )
+            and not self._can_use_dflash2_packed_gdn_verify(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                core_attn_out=core_attn_out,
+                ssm_state=ssm_state,
+                attn_metadata=attn_metadata,
+            )
+            and spec_state_indices_tensor is not None
+            and spec_state_slot_selectors is not None
+            and spec_query_start_loc is not None
+            and spec_state_slot_selectors.dtype == torch.int32
+            and spec_state_slot_selectors.is_contiguous()
+            and conv_state.dtype == torch.float16
+            and conv_weights.dtype == torch.float16
+            and conv_weights.shape == (mixed_qkv.shape[1], 4)
+        )
         # 1.1: Process the multi-query part
         if getattr(self, "_sm70_conv1d_fused_done", False):
             self._sm70_conv1d_fused_done = False
             mixed_qkv_spec = mixed_qkv
+        elif _can_triple_fuse_1:
+            assert spec_state_slot_selectors is not None
+            mixed_qkv_spec = mixed_qkv
+            _fused_conv_args_1 = (
+                conv_state,
+                conv_weights,
+                spec_state_slot_selectors[: attn_metadata.num_spec_decodes],
+            )
+            _log_runtime_route_once(
+                "SM70 GDN triple-fused conv1d + verify + gated-RMSNorm route hit."
+            )
         elif self._can_use_sm70_gdn_preprocess(
             mixed_qkv, a, b, conv_state, attn_metadata
         ):
@@ -4657,6 +4754,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                             if _use_fused_norm
                             else None
                         ),
+                        fused_conv=_fused_conv_args_1,
                     )
                     if self.verification_update is not None
                     else None
@@ -5573,9 +5671,44 @@ def qwen_gdn_attention_core_spec_commit(
             )
             return core_attn_out
         precomputed_gating = None
+        _fused_conv_args = None
+        _fused_z_peek = getattr(self, "_sm70_fused_norm_z", None)
+        _can_triple_fuse = bool(
+            not getattr(self, "_sm70_conv1d_fused_done", False)
+            and getattr(self, "verification_update", None) is not None
+            and getattr(self, "_spec_replay", False)
+            and attn_metadata.num_spec_decodes <= 6
+            and _fused_z_peek is not None
+            and core_attn_out.is_contiguous()
+            and core_attn_out.dtype == mixed_qkv.dtype
+            and core_attn_out.shape[0] >= mixed_qkv.shape[0]
+            and _fused_z_peek.shape == core_attn_out.shape
+            and hasattr(torch.ops._C, "sm70_gdn_verify_conv_gated_norm_out")
+            and self._can_use_sm70_gdn_preprocess(
+                mixed_qkv, a, b, conv_state, attn_metadata
+            )
+            and spec_state_indices_tensor is not None
+            and spec_state_slot_selectors is not None
+            and spec_query_start_loc is not None
+            and spec_state_slot_selectors.dtype == torch.int32
+            and spec_state_slot_selectors.is_contiguous()
+            and conv_state.dtype == torch.float16
+            and conv_weights.dtype == torch.float16
+            and conv_weights.shape == (mixed_qkv.shape[1], 4)
+        )
         if getattr(self, "_sm70_conv1d_fused_done", False):
             self._sm70_conv1d_fused_done = False
             mixed_qkv_spec = mixed_qkv
+        elif _can_triple_fuse:
+            mixed_qkv_spec = mixed_qkv
+            _fused_conv_args = (
+                conv_state,
+                conv_weights,
+                spec_state_slot_selectors[: attn_metadata.num_spec_decodes],
+            )
+            _log_runtime_route_once(
+                "SM70 GDN triple-fused conv1d + verify + gated-RMSNorm route hit."
+            )
         elif self._can_use_sm70_gdn_preprocess(
             mixed_qkv, a, b, conv_state, attn_metadata
         ):
@@ -5667,6 +5800,7 @@ def qwen_gdn_attention_core_spec_commit(
                     if _use_fused_norm
                     else None
                 ),
+                fused_conv=_fused_conv_args,
             )
             if verified is None and getattr(self, "_spec_replay", False):
                 raise RuntimeError(

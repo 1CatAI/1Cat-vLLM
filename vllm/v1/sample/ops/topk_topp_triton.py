@@ -1379,6 +1379,41 @@ def _resolve_reference_rows_gpu(
     topk_enabled: bool,
     topp_enabled: bool,
 ) -> None:
+    if (
+        out.is_cuda
+        and out.dtype == torch.float32
+        and src.dtype == torch.float32
+        and out.stride(1) == 1
+        and src.stride(1) == 1
+        and reference_rows.dtype == torch.bool
+        and reference_rows.is_contiguous()
+        and k_ptr.dtype == torch.int32
+        and k_ptr.is_contiguous()
+        and p_ptr.dtype == torch.float32
+        and p_ptr.is_contiguous()
+    ):
+        try:
+            import vllm._sm70_router_C  # noqa: F401
+
+            op = getattr(
+                getattr(torch.ops, "vllm_sm70_router", None),
+                "resolve_reference_rows_out",
+                None,
+            )
+        except Exception:
+            op = None
+        if op is not None:
+            op(
+                out,
+                src,
+                reference_rows,
+                k_ptr,
+                p_ptr,
+                float(mask_value),
+                bool(topk_enabled),
+                bool(topp_enabled),
+            )
+            return
     _resolve_reference_rows_kernel[(out.shape[0],)](
         out,
         src,

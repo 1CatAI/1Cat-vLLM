@@ -611,8 +611,9 @@ def try_dflash2_sparse_target_rejection(
         # When penalties are absent and req_top_k <= 20, probing req_top_k + 4
         # (24) retains cutoff-tie slack while keeping MTPBoundedTargetHead's
         # 64-candidate FP8->FP16 certification margin wide (~40 ranks).
+        _total_rows = int(input_batch.cu_num_logits_np[-1])
         probe_k = (
-            min(_TARGET_PROBE_K, req_top_k + 4)
+            min(_TARGET_PROBE_K, 32 if _total_rows >= 16 else req_top_k + 4)
             if (not has_penalties and req_top_k <= 20)
             else _TARGET_PROBE_K
         )

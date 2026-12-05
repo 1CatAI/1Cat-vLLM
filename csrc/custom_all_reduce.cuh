@@ -969,9 +969,13 @@ __global__ void __launch_bounds__(1024, 1)
       sm70_push_escape_sentinel(value.data[element]);
     }
 
+    P peer_values[ngpus];
+    peer_values[rank] = value;
+
 #pragma unroll
     for (int destination_rank = 0; destination_rank < ngpus;
          ++destination_rank) {
+      if (destination_rank == rank) continue;
       auto* destination_base = const_cast<char*>(
           reinterpret_cast<const char*>(push_buffers.ptrs[destination_rank]));
       void* destination = destination_base + kSm70Tp4PushAllreduceSignalBytes +
@@ -979,22 +983,27 @@ __global__ void __launch_bounds__(1024, 1)
       sm70_push_store_volatile_16b(value, destination, offset);
     }
 
-    P peer_values[ngpus];
-    while (true) {
-      bool has_empty_slot = false;
+    unsigned done_mask = (1u << rank);
+    constexpr unsigned all_done_mask = (1u << ngpus) - 1u;
+    while (done_mask != all_done_mask) {
 #pragma unroll
       for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
+        if (done_mask & (1u << source_rank)) continue;
         const void* source =
             local_storage + kSm70Tp4PushAllreduceSignalBytes +
             (epoch_offset + source_rank * packed_stride) * sizeof(P);
-        sm70_push_load_volatile_16b(peer_values[source_rank], source, offset);
+        P v;
+        sm70_push_load_volatile_16b(v, source, offset);
+        bool has_sentinel = false;
 #pragma unroll
         for (int element = 0; element < P::size; ++element) {
-          has_empty_slot |=
-              sm70_push_is_sentinel(peer_values[source_rank].data[element]);
+          has_sentinel |= sm70_push_is_sentinel(v.data[element]);
+        }
+        if (!has_sentinel) {
+          peer_values[source_rank] = v;
+          done_mask |= (1u << source_rank);
         }
       }
-      if (!has_empty_slot) break;
     }
 
     P reduced;
@@ -1018,6 +1027,7 @@ __global__ void __launch_bounds__(1024, 1)
     }
 #pragma unroll
     for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
+      if (source_rank == rank) continue;
       void* source = local_storage + kSm70Tp4PushAllreduceSignalBytes +
                      (epoch_offset + source_rank * packed_stride) * sizeof(P);
       sm70_push_store_volatile_16b(empty, source, offset);

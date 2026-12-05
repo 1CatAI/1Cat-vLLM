@@ -412,8 +412,15 @@ class DFlashSM70MLP(nn.Module):
         self.gate_up_proj = mlp.gate_up_proj
         self.down_proj = mlp.down_proj
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
+    def forward_unscaled(
+        self, x: torch.Tensor, *, pre_scaled: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        inp = x if pre_scaled else (x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
+        gate_up, _ = self.gate_up_proj(inp)
         x, row_scales = dflash_silu_and_mul_sm70(gate_up)
         x, _ = self.down_proj(x)
+        return x, row_scales
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x, row_scales = self.forward_unscaled(x, pre_scaled=False)
         return dflash_scale_output_sm70(x, row_scales)

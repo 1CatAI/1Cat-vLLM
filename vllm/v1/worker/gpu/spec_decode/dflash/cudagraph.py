@@ -49,7 +49,12 @@ def _prepare_dflash_inputs_to_capture(
     if not skip_attn:
         query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
         dcp_local_seq_lens = None
-        if block_tables.cp_size > 1:
+        draft_dcp_sharded = any(
+            block_tables._dcp_sharded[gid]
+            for gid, groups in enumerate(attn_groups)
+            if groups
+        )
+        if block_tables.cp_size > 1 and draft_dcp_sharded:
             prepare_dcp_local_seq_lens(
                 input_buffers.dcp_local_seq_lens,
                 input_buffers.seq_lens,

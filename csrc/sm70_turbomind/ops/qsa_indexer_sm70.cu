@@ -64,7 +64,7 @@ __device__ __forceinline__ int32_t ldcg_s32(const int32_t* p) {
   return v;
 }
 
-template <typename Position>
+template <typename Position, bool FusedHist = false>
 __global__ void mqa_multiquery(
     const half* __restrict__ q, const half* __restrict__ cache,
     const int* __restrict__ table, const int* __restrict__ requests,
@@ -72,7 +72,7 @@ __global__ void mqa_multiquery(
     float* __restrict__ scores, int* __restrict__ visible, int m, int columns,
     int pages, int page_size, int page_shift, int page_mask, int table_width,
     int sq0, int sq1, int sq2, int sc0, int sc1, int sc3, int st0, int st1,
-    float divisor, int compress) {
+    float divisor, int compress, uint32_t* __restrict__ ws_hist = nullptr) {
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int quad = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
@@ -130,6 +130,18 @@ __global__ void mqa_multiquery(
 
   __shared__ __align__(16) half s_q[32][136];
   __shared__ __align__(16) half s_k[4][8][136];
+  __shared__ uint32_t s_hist[FusedHist ? 8 : 1][FusedHist ? kHistBins : 1];
+  const bool use_smem_hist = FusedHist && (ws_hist != nullptr) &&
+                             (count <= 8) && (end > kSingleCTAMaxLen);
+  if constexpr (FusedHist) {
+    if (use_smem_hist) {
+      const int total_bins = count * kHistBins;
+      for (int idx = threadIdx.x; idx < total_bins; idx += 128) {
+        s_hist[idx >> 9][idx & 511] = 0u;
+      }
+      __syncthreads();
+    }
+  }
 
   if (fast_aligned && count <= 8) {
     const int total_q_vec = count * 4 * 16;
@@ -258,8 +270,21 @@ __global__ void mqa_multiquery(
           const bool valid =
               __shfl_sync(0xffffffff, static_cast<int>(key_valid), key_lane);
           if ((lane & 2) == 0 && local < tm && column < s_row_vis[row]) {
-            scores[static_cast<int64_t>(row) * columns + column] =
-                valid ? sum / divisor : -CUDART_INF_F;
+            const float score_val = valid ? sum / divisor : -CUDART_INF_F;
+            scores[static_cast<int64_t>(row) * columns + column] = score_val;
+            if constexpr (FusedHist) {
+              if (ws_hist != nullptr && s_row_vis[row] > kSingleCTAMaxLen) {
+                const uint32_t bin =
+                    coarse_bin_from_ordered(ordered_float_bits(score_val));
+                if (use_smem_hist) {
+                  atomicAdd(&s_hist[local][bin], 1u);
+                } else {
+                  atomicAdd(
+                      ws_hist + static_cast<int64_t>(row) * kHistBins + bin,
+                      1u);
+                }
+              }
+            }
           }
         }
       }
@@ -271,83 +296,25 @@ __global__ void mqa_multiquery(
       for (int p4 = 0; p4 < 4; ++p4) kv[p4] = kv_next[p4];
     }
   }  // persistent column tile
-}
 
-#undef QSA_MMA
-
-// Ultra-lean L2-resident coarse histogram pass: 2 KB smem/CTA, float4 loads,
-// single non-zero flush per CTA. Skips rows with length <= 512 completely.
-__global__ __launch_bounds__(kTopKThreads) void qsa_coarse_hist_kernel(
-    const float* __restrict__ scores, const int32_t* __restrict__ visible,
-    uint32_t* __restrict__ ws_hist, int columns) {
-  const int part = blockIdx.x;
-  const int parts = gridDim.x;
-  const int row = blockIdx.y;
-  const uint32_t tx = threadIdx.x;
-
-  const int32_t raw_len = visible[row];
-  const uint32_t length = raw_len > 0 ? min(static_cast<uint32_t>(raw_len),
-                                            static_cast<uint32_t>(columns))
-                                      : 0u;
-  if (length <= static_cast<uint32_t>(kSingleCTAMaxLen)) return;
-
-  __shared__ uint32_t s_hist[kHistBins];
-  s_hist[tx] = 0u;
-  s_hist[tx + kTopKThreads] = 0u;
-  __syncthreads();
-
-  const float* row_scores = scores + static_cast<int64_t>(row) * columns;
-  const uint32_t chunk = ((length + static_cast<uint32_t>(parts) - 1u) /
-                              static_cast<uint32_t>(parts) +
-                          3u) &
-                         ~3u;
-  const uint32_t start = min(static_cast<uint32_t>(part) * chunk, length);
-  const uint32_t end = min(start + chunk, length);
-
-  if (start < end) {
-    const bool aligned4 =
-        ((reinterpret_cast<uintptr_t>(row_scores) & 15u) == 0u);
-    if (aligned4) {
-      const uint32_t vec_end = max(start, end & ~3u);
-      for (uint32_t base = start + tx * 4u; base < vec_end;
-           base += kTopKThreads * 4u) {
-        const float4 v = *reinterpret_cast<const float4*>(row_scores + base);
-        atomicAdd(&s_hist[coarse_bin_from_ordered(ordered_float_bits(v.x))],
-                  1u);
-        atomicAdd(&s_hist[coarse_bin_from_ordered(ordered_float_bits(v.y))],
-                  1u);
-        atomicAdd(&s_hist[coarse_bin_from_ordered(ordered_float_bits(v.z))],
-                  1u);
-        atomicAdd(&s_hist[coarse_bin_from_ordered(ordered_float_bits(v.w))],
-                  1u);
-      }
-      const uint32_t tail_col = vec_end + tx;
-      if (tail_col < end) {
-        atomicAdd(&s_hist[coarse_bin_from_ordered(
-                      ordered_float_bits(row_scores[tail_col]))],
-                  1u);
-      }
-    } else {
-      for (uint32_t col = start + tx; col < end; col += kTopKThreads) {
-        atomicAdd(&s_hist[coarse_bin_from_ordered(
-                      ordered_float_bits(row_scores[col]))],
-                  1u);
+  if constexpr (FusedHist) {
+    if (use_smem_hist) {
+      __syncthreads();
+      for (int r_loc = 0; r_loc < count; ++r_loc) {
+        const int row = first + r_loc;
+        if (s_row_vis[row] > kSingleCTAMaxLen) {
+          uint32_t* const dst = ws_hist + static_cast<int64_t>(row) * kHistBins;
+          for (int b = threadIdx.x; b < kHistBins; b += 128) {
+            const uint32_t c = s_hist[r_loc][b];
+            if (c) atomicAdd(dst + b, c);
+          }
+        }
       }
     }
   }
-  __syncthreads();
-
-  uint32_t* row_hist = ws_hist + static_cast<int64_t>(row) * kHistBins;
-  const uint32_t c0 = s_hist[tx];
-  const uint32_t c1 = s_hist[tx + kTopKThreads];
-  if (parts == 1) {
-    row_hist[tx] = c0;
-    row_hist[tx + kTopKThreads] = c1;
-  } else {
-    if (c0) atomicAdd(&row_hist[tx], c0);
-    if (c1) atomicAdd(&row_hist[tx + kTopKThreads], c1);
-  }
 }
+
+#undef QSA_MMA
 
 struct MultiCTATopKShared {
   using ScanU32 = cub::BlockScan<uint32_t, kTopKThreads>;
@@ -1051,31 +1018,6 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
   const int max_col_ctas = std::max(16, 400 / nreq);
   const dim3 score_grid(std::min(total_col_tiles, max_col_ctas), nreq);
 
-  if (positions.scalar_type() == at::kLong) {
-    configure_max_smem_once(mqa_multiquery<int64_t>);
-    mqa_multiquery<int64_t><<<score_grid, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(q.data_ptr()),
-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
-        requests.data_ptr<int>(), positions.data_ptr<int64_t>(),
-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
-        table.stride(0), table.stride(1), divisor, compress);
-  } else {
-    configure_max_smem_once(mqa_multiquery<int32_t>);
-    mqa_multiquery<int32_t><<<score_grid, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(q.data_ptr()),
-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
-        requests.data_ptr<int>(), positions.data_ptr<int>(),
-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
-        table.stride(0), table.stride(1), divisor, compress);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-
   uint32_t* hist_ptr = reinterpret_cast<uint32_t*>(ws_hist.data_ptr<int32_t>());
   int32_t* greater_ptr = ws_greater.data_ptr<int32_t>();
   uint32_t* tie_keys_ptr =
@@ -1083,14 +1025,35 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
   int32_t* tie_idx_ptr = ws_tie_idx.data_ptr<int32_t>();
   uint32_t* meta_ptr = reinterpret_cast<uint32_t*>(ws_meta.data_ptr<int32_t>());
 
+  if (positions.scalar_type() == at::kLong) {
+    configure_max_smem_once(mqa_multiquery<int64_t, true>);
+    mqa_multiquery<int64_t, true><<<score_grid, 128, 0, stream>>>(
+        reinterpret_cast<const half*>(q.data_ptr()),
+        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
+        requests.data_ptr<int>(), positions.data_ptr<int64_t>(),
+        lengths.data_ptr<int>(), scores.data_ptr<float>(),
+        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
+        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
+        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
+        table.stride(0), table.stride(1), divisor, compress, hist_ptr);
+  } else {
+    configure_max_smem_once(mqa_multiquery<int32_t, true>);
+    mqa_multiquery<int32_t, true><<<score_grid, 128, 0, stream>>>(
+        reinterpret_cast<const half*>(q.data_ptr()),
+        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
+        requests.data_ptr<int>(), positions.data_ptr<int>(),
+        lengths.data_ptr<int>(), scores.data_ptr<float>(),
+        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
+        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
+        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
+        table.stride(0), table.stride(1), divisor, compress, hist_ptr);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
   const int max_parts_by_cols = std::max(1, (columns + 2047) / 2048);
   const int target_parts = std::max(1, 160 / m);
   const int parts = std::min(max_parts_by_cols, std::min(target_parts, 32));
   const dim3 topk_grid(parts, m);
-
-  qsa_coarse_hist_kernel<<<topk_grid, kTopKThreads, 0, stream>>>(
-      scores.data_ptr<float>(), visible.data_ptr<int32_t>(), hist_ptr, columns);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   qsa_multicta_topk_kernel<<<topk_grid, kTopKThreads, 0, stream>>>(
       scores.data_ptr<float>(), visible.data_ptr<int32_t>(),

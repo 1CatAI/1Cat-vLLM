@@ -894,7 +894,7 @@ class MTPBoundedTargetHead(nn.Module):
         num_pad = int(getattr(self.shard_indices, "num_org_vocab_padding", 0))
         valid_vocab = vocab - num_pad
         k_req = min(int(top_k), valid_vocab)
-        max_rows = 16 if width == 2048 else _MAX_BOUNDED_ROWS
+        max_rows = 8 if width == 2048 else _MAX_BOUNDED_ROWS
         if (
             not 1 <= rows <= max_rows
             or not 1 <= k_req <= 64
@@ -957,7 +957,7 @@ class MTPBoundedTargetHead(nn.Module):
         rows = int(x_2d.shape[0])
         vocab = int(self.weight.shape[0])
         k_req = min(int(top_k), vocab)
-        if not 1 <= rows <= 32 or not 1 <= k_req <= 24:
+        if not 1 <= rows <= 64 or not 1 <= k_req <= 24:
             return None
         from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
         from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
@@ -981,11 +981,39 @@ class MTPBoundedTargetHead(nn.Module):
             )
         else:
             coarse = torch.mm(x_2d, self.weight.t())
-        selected = compact_half_topk(coarse)
-        if selected is None:
-            return None
-        _, cand_ids = selected
-        cand_ids = cand_ids.contiguous()
+        cand_ids = None
+        if (
+            k_req <= 24
+            and 64 <= vocab <= 131072
+            and coarse.stride(1) == 1
+            and hasattr(torch.ops._C, "sm70_compact_half_topk_ids_out")
+        ):
+            cand_k = 32
+            if vocab <= 65535:
+                partial = torch.empty(
+                    (rows, ((vocab + 1023) // 1024) * cand_k),
+                    dtype=torch.uint32,
+                    device=x_2d.device,
+                )
+            else:
+                partial = torch.empty(
+                    (rows, ((vocab + 2047) // 2048) * cand_k),
+                    dtype=torch.int64,
+                    device=x_2d.device,
+                )
+            cand_ids_i32 = torch.empty(
+                (rows, cand_k), dtype=torch.int32, device=x_2d.device
+            )
+            torch.ops._C.sm70_compact_half_topk_ids_out(
+                coarse, partial, cand_ids_i32, cand_k
+            )
+            cand_ids = cand_ids_i32.to(torch.int64)
+        if cand_ids is None:
+            selected = compact_half_topk(coarse)
+            if selected is None:
+                return None
+            _, cand_ids = selected
+            cand_ids = cand_ids.contiguous()
         cand_fp32 = torch.empty(
             (rows, cand_ids.shape[1]), device=x_2d.device, dtype=torch.float32
         )

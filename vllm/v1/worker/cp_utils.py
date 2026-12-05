@@ -19,6 +19,10 @@ def check_attention_cp_compatibility(vllm_config: VllmConfig) -> None:
         layer_type = cast(type[Any], AttentionLayerBase)
         layers = get_layers_from_vllm_config(vllm_config, layer_type)
         for layer in layers.values():
+            get_spec = getattr(layer, "get_kv_cache_spec", None)
+            kv_spec = get_spec(vllm_config) if callable(get_spec) else None
+            if kv_spec is not None and not getattr(kv_spec, "dcp_sharded", True):
+                continue
             layer_impl = getattr(layer, "impl", None)
             if layer_impl is None:
                 continue

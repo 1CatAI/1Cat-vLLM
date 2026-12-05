@@ -166,6 +166,39 @@ def _qpn8_native_linear_write(
             prefetch_codes,
         )
         return
+    if x.shape[0] <= 64 and k_dim >= 2048 and current_platform.is_device_capability(70):
+        batch_split_k = 16 if (split_k == 8 and k_dim % 256 == 0) else split_k
+        if (
+            batch_split_k in (12, 16)
+            and k_dim % (16 * batch_split_k) == 0
+            and n_dim % 128 == 0
+            and hasattr(torch.ops._C, "fp8_qpn8_block_native_sm70_out")
+        ):
+            if x.shape[0] <= _QPN8_BATCH_NATIVE_MAX_M:
+                torch.ops._C.fp8_qpn8_block_native_sm70_out(
+                    out,
+                    x,
+                    codes,
+                    group_scales,
+                    batch_split_k,
+                    0,
+                    False,
+                    False,
+                )
+                return
+            for row in range(0, x.shape[0], _QPN8_ROW_BLOCK):
+                end = min(row + _QPN8_ROW_BLOCK, x.shape[0])
+                torch.ops._C.fp8_qpn8_block_native_sm70_out(
+                    out[row:end],
+                    x[row:end],
+                    codes,
+                    group_scales,
+                    batch_split_k,
+                    0,
+                    False,
+                    False,
+                )
+            return
     if fallback_weight is not None:
         call_native(
             sm70_ops.fp8_gemm_sm70_out,

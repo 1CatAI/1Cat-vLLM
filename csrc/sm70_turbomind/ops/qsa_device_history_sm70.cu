@@ -580,7 +580,7 @@ __device__ __forceinline__ void merge_head(const Args& a, int row, int head,
 // used, with the same arithmetic as `partial` (half(e4m3 * scale), FP32
 // QK/PV). Half the tile footprint fits three CTAs per SM.
 constexpr int KP = 272;  // 8-bit tile row stride (bytes)
-template <bool IS_INT8 = false, bool GPU_INT8 = false>
+template <bool IS_INT8 = false, bool GPU_INT8 = false, int NH = H>
 __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
   const int row = blockIdx.y, split = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -625,9 +625,9 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
     }
   }
   const int head = t / 32, d8 = (t % 32) * 8;
-  const uint4 qv = head < H ? __ldg(reinterpret_cast<const uint4*>(
-                                  a.q + row * a.qs0 + head * a.qs1 + d8))
-                            : make_uint4(0, 0, 0, 0);
+  const uint4 qv = head < NH ? __ldg(reinterpret_cast<const uint4*>(
+                                   a.q + row * a.qs0 + head * a.qs1 + d8))
+                             : make_uint4(0, 0, 0, 0);
   *reinterpret_cast<uint4*>(&query[head][d8]) = qv;
   __syncthreads();
   constexpr int kChunks = C * 32 / 256;
@@ -711,9 +711,9 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
   float sum = p0 + p1;
 #pragma unroll
   for (int s = 16; s; s >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, s);
-  if (lane == 0 && warp < H) {
-    a.state[((row * H + warp) * a.splits + split) * 2] = maximum;
-    a.state[((row * H + warp) * a.splits + split) * 2 + 1] = sum;
+  if (lane == 0 && warp < NH) {
+    a.state[((row * NH + warp) * a.splits + split) * 2] = maximum;
+    a.state[((row * NH + warp) * a.splits + split) * 2 + 1] = sum;
   }
   __syncthreads();  // the K tile is retired
 #pragma unroll
@@ -722,7 +722,7 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
     *reinterpret_cast<uint2*>(&tile[token][dim]) = vraw[i];
   }
   __syncthreads();
-  float result[H] = {};
+  float result[NH] = {};
 #pragma unroll 4
   for (int k = 0; k < C; ++k) {
     const float raw_v =
@@ -731,12 +731,12 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
     const float value =
         __half2float(__float2half_rn(__fmul_rn(raw_v, vscale[k])));
 #pragma unroll
-    for (int h = 0; h < H; ++h)
+    for (int h = 0; h < NH; ++h)
       result[h] = __fmaf_rn(scores[0][h][k], value, result[h]);
   }
 #pragma unroll
-  for (int h = 0; h < H; ++h)
-    a.partial[((row * H + h) * a.splits + split) * D + t] = result[h];
+  for (int h = 0; h < NH; ++h)
+    a.partial[((row * NH + h) * a.splits + split) * D + t] = result[h];
 }
 
 // Decode/verify over encoded E4M3/INT8 hot cache + mapped host history: keep
@@ -1342,7 +1342,7 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
 // weight. QK on tensor cores with FP32 accumulation and softmax; PV in FP32
 // FMAs, or with MMA_PV on tensor cores (FP16 weights, FP32 accumulation).
 template <int MIN_BLOCKS, bool MMA_PV, bool IS_INT8 = false,
-          bool GPU_INT8 = false>
+          bool GPU_INT8 = false, int NH = H>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
   const int row = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -1446,9 +1446,9 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
   };
   {
     const int head = t / 32, d8 = (t % 32) * 8;
-    const uint4 qv = head < H ? __ldg(reinterpret_cast<const uint4*>(
-                                    a.q + row * a.qs0 + head * a.qs1 + d8))
-                              : make_uint4(0, 0, 0, 0);
+    const uint4 qv = head < NH ? __ldg(reinterpret_cast<const uint4*>(
+                                     a.q + row * a.qs0 + head * a.qs1 + d8))
+                               : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&query[head][d8]) = qv;
   }
   // Prologue: tiles 0 and 1 located, tile 0's K/V in flight.
@@ -1469,7 +1469,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
   const int nr =
       nt * 32 + ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
   float running_max = -1e20f, running_sum = 0.f;  // head `warp`
-  float result[H] = {};
+  float result[NH] = {};
   float pv[8] = {};  // MMA_PV: element e is head pv_head(e), dim pv_dim(e)
   const int c8 = r8;
   const int pv_base = warp * 32 + ((lane >> 2) & 3) * 8;
@@ -1578,14 +1578,14 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
         }
       } else {
 #pragma unroll
-        for (int h = 0; h < H; ++h) result[h] *= alpha[h];
+        for (int h = 0; h < NH; ++h) result[h] *= alpha[h];
 #pragma unroll 4
         for (int k = 0; k < C; ++k) {
           const float value =
               IS_INT8 ? static_cast<float>(static_cast<int8_t>(tile[k][t]))
                       : e4m3_bits(tile[k][t]) * (1.f / 256.f);
 #pragma unroll
-          for (int h = 0; h < H; ++h)
+          for (int h = 0; h < NH; ++h)
             result[h] = __fmaf_rn(scores[0][h][k], value, result[h]);
         }
       }
@@ -1596,10 +1596,10 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
     count1 = count2;
   }
   if (lane == 0) denom[warp] = running_sum;
-  if (a.window && lane == 0 && warp < H) {
-    a.state[(int64_t(row) * H + warp) * 2] = running_max;
-    a.state[(int64_t(row) * H + warp) * 2 + 1] = running_sum;
-  } else if (a.lse && lane == 0 && warp < H) {
+  if (a.window && lane == 0 && warp < NH) {
+    a.state[(int64_t(row) * NH + warp) * 2] = running_max;
+    a.state[(int64_t(row) * NH + warp) * 2 + 1] = running_sum;
+  } else if (a.lse && lane == 0 && warp < NH) {
     a.lse[row * a.ls0 + warp] =
         running_sum > 0.f ? (running_max + log2f(running_sum)) : -CUDART_INF_F;
   }
@@ -1608,7 +1608,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
     constexpr float kInvVBoost = IS_INT8 ? (1.f / 127.f) : 1.f;
     float value = denom[h] > 0 ? __fdiv_rn(sum * kInvVBoost, denom[h]) : 0.f;
     if (a.window) {
-      a.partial[(int64_t(row) * H + h) * D + dim] = value;
+      a.partial[(int64_t(row) * NH + h) * D + dim] = value;
       return;
     }
     if (a.gate) {
@@ -1625,10 +1625,10 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void rows_fp8(Args a) {
   if constexpr (MMA_PV) {
 #pragma unroll
     for (int e = 0; e < 8; ++e)
-      if (pv_head(e) < H) emit(pv_head(e), pv_dim(e), pv[e]);
+      if (pv_head(e) < NH) emit(pv_head(e), pv_dim(e), pv[e]);
   } else {
 #pragma unroll
-    for (int h = 0; h < H; ++h) emit(h, t, result[h]);
+    for (int h = 0; h < NH; ++h) emit(h, t, result[h]);
   }
 }
 
@@ -4327,7 +4327,8 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
          std::optional<torch::Tensor> state) {
         const c10::cuda::CUDAGuard guard(q.device());
         TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf &&
-                    q.dim() == 3 && q.size(0) > 0 && q.size(1) % 6 == 0 &&
+                    q.dim() == 3 && q.size(0) > 0 &&
+                    (q.size(1) % 6 == 0 || q.size(1) % 4 == 0) &&
                     q.size(2) == 256 && q.stride(2) == 1);
         TORCH_CHECK(k_cache.is_cuda() && v_cache.is_cuda() &&
                     k_cache.scalar_type() == at::kChar &&
@@ -4380,13 +4381,15 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
                     v_cache.stride(0) % 8 == 0 && v_cache.stride(1) % 8 == 0);
         const int64_t M = q.size(0);
         const int64_t total_heads = q.size(1);
+        const int64_t head_step =
+            (total_heads % 8 == 0) ? 8 : ((total_heads % 6 == 0) ? 6 : 4);
         const int64_t width = indices.size(1);
         const int splits = static_cast<int>((width + 63) / 64);
         const bool use_splitk = (M <= 32 && splits <= 64);
         torch::Tensor partial_buf, state_buf;
         if (use_splitk) {
-          const int64_t need_p = M * 6 * splits * 256;
-          const int64_t need_s = M * 6 * splits * 2;
+          const int64_t need_p = M * head_step * splits * 256;
+          const int64_t need_s = M * head_step * splits * 2;
           if (partial && partial->is_cuda() &&
               partial->scalar_type() == at::kFloat &&
               partial->is_contiguous() && partial->numel() >= need_p) {
@@ -4402,9 +4405,9 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
           }
         }
         const auto stream = at::cuda::getCurrentCUDAStream();
-        for (int64_t h0 = 0; h0 < total_heads; h0 += 6) {
-          auto q_sl = q.narrow(1, h0, 6);
-          auto o_sl = out.narrow(1, h0, 6);
+        for (int64_t h0 = 0; h0 < total_heads; h0 += head_step) {
+          auto q_sl = q.narrow(1, h0, head_step);
+          auto o_sl = out.narrow(1, h0, head_step);
           device_qsa::Args a{};
           a.q = reinterpret_cast<const half*>(q_sl.data_ptr());
           a.k_cache = k_cache.data_ptr<int8_t>();
@@ -4428,13 +4431,13 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
               out_is_f32 ? nullptr : reinterpret_cast<half*>(o_sl.data_ptr());
           a.out_f32 = out_is_f32 ? o_sl.data_ptr<float>() : nullptr;
           if (gate) {
-            auto g_sl = gate->narrow(1, h0, 6);
+            auto g_sl = gate->narrow(1, h0, head_step);
             a.gate = reinterpret_cast<const half*>(g_sl.data_ptr());
             a.gs0 = g_sl.stride(0);
             a.gs1 = g_sl.stride(1);
           }
           if (lse) {
-            auto l_sl = lse->narrow(1, h0, 6);
+            auto l_sl = lse->narrow(1, h0, head_step);
             a.lse = l_sl.data_ptr<float>();
             a.ls0 = l_sl.stride(0);
           }
@@ -4456,12 +4459,30 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
             a.partial = partial_buf.data_ptr<float>();
             a.state = state_buf.data_ptr<float>();
             const dim3 grid(a.splits, a.M);
-            device_qsa::partial_fp8_lite<true, true>
-                <<<grid, 256, 0, stream>>>(a);
-            device_qsa::merge_n<6><<<a.M * 6, 256, 0, stream>>>(a);
+            if (head_step == 8) {
+              device_qsa::partial_fp8_lite<true, true, 8>
+                  <<<grid, 256, 0, stream>>>(a);
+              device_qsa::merge_n<8><<<a.M * 8, 256, 0, stream>>>(a);
+            } else if (head_step == 6) {
+              device_qsa::partial_fp8_lite<true, true, 6>
+                  <<<grid, 256, 0, stream>>>(a);
+              device_qsa::merge_n<6><<<a.M * 6, 256, 0, stream>>>(a);
+            } else {
+              device_qsa::partial_fp8_lite<true, true, 4>
+                  <<<grid, 256, 0, stream>>>(a);
+              device_qsa::merge_n<4><<<a.M * 4, 256, 0, stream>>>(a);
+            }
           } else {
-            device_qsa::rows_fp8<3, true, true, true>
-                <<<a.M, 256, 0, stream>>>(a);
+            if (head_step == 8) {
+              device_qsa::rows_fp8<3, true, true, true, 8>
+                  <<<a.M, 256, 0, stream>>>(a);
+            } else if (head_step == 6) {
+              device_qsa::rows_fp8<3, true, true, true, 6>
+                  <<<a.M, 256, 0, stream>>>(a);
+            } else {
+              device_qsa::rows_fp8<3, true, true, true, 4>
+                  <<<a.M, 256, 0, stream>>>(a);
+            }
           }
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -4528,13 +4549,14 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
                     v_cache.stride(0) % 8 == 0 && v_cache.stride(1) % 8 == 0);
         const int64_t M = q.size(0);
         const int64_t total_heads = q.size(1);
+        const int64_t head_step = (total_heads % 8 == 0) ? 8 : 4;
         const int64_t width = indices.size(1);
         const int total_tiles = static_cast<int>((width + 63) / 64);
-        const int max_splits = (M <= 16) ? 64 : 16;
+        const int max_splits = (M <= 16) ? 64 : ((M <= 32) ? 32 : 16);
         const int splits = std::min(total_tiles, max_splits);
         const int tiles = (total_tiles + splits - 1) / splits;
-        const int64_t need_p = M * 4 * splits * 256;
-        const int64_t need_s = M * 4 * splits * 2;
+        const int64_t need_p = M * head_step * splits * 256;
+        const int64_t need_s = M * head_step * splits * 2;
         torch::Tensor partial_buf, state_buf;
         if (partial && partial->is_cuda() &&
             partial->scalar_type() == at::kFloat && partial->is_contiguous() &&
@@ -4550,9 +4572,9 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
           state_buf = at::empty({need_s}, q.options().dtype(at::kFloat));
         }
         const auto stream = at::cuda::getCurrentCUDAStream();
-        for (int64_t h0 = 0; h0 < total_heads; h0 += 4) {
-          auto q_sl = q.narrow(1, h0, 4);
-          auto o_sl = out.narrow(1, h0, 4);
+        for (int64_t h0 = 0; h0 < total_heads; h0 += head_step) {
+          auto q_sl = q.narrow(1, h0, head_step);
+          auto o_sl = out.narrow(1, h0, head_step);
           device_qsa::Args a{};
           a.q = reinterpret_cast<const half*>(q_sl.data_ptr());
           a.k_cache = reinterpret_cast<const int8_t*>(k_cache.data_ptr());
@@ -4570,13 +4592,13 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
               out_is_f32 ? nullptr : reinterpret_cast<half*>(o_sl.data_ptr());
           a.out_f32 = out_is_f32 ? o_sl.data_ptr<float>() : nullptr;
           if (gate) {
-            auto g_sl = gate->narrow(1, h0, 4);
+            auto g_sl = gate->narrow(1, h0, head_step);
             a.gate = reinterpret_cast<const half*>(g_sl.data_ptr());
             a.gs0 = g_sl.stride(0);
             a.gs1 = g_sl.stride(1);
           }
           if (lse) {
-            auto l_sl = lse->narrow(1, h0, 4);
+            auto l_sl = lse->narrow(1, h0, head_step);
             a.lse = l_sl.data_ptr<float>();
             a.ls0 = l_sl.stride(0);
           }
@@ -4597,8 +4619,13 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
           a.partial = partial_buf.data_ptr<float>();
           a.state = state_buf.data_ptr<float>();
           const dim3 grid(a.splits, a.M);
-          device_qsa::partial_gpu_fp16<4><<<grid, 256, 0, stream>>>(a);
-          device_qsa::merge_n<4><<<a.M * 4, 256, 0, stream>>>(a);
+          if (head_step == 8) {
+            device_qsa::partial_gpu_fp16<8><<<grid, 256, 0, stream>>>(a);
+            device_qsa::merge_n<8><<<a.M * 8, 256, 0, stream>>>(a);
+          } else {
+            device_qsa::partial_gpu_fp16<4><<<grid, 256, 0, stream>>>(a);
+            device_qsa::merge_n<4><<<a.M * 4, 256, 0, stream>>>(a);
+          }
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       });
