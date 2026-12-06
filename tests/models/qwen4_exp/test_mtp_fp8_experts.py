@@ -35,6 +35,7 @@ def test_fp8_feature_requires_supported_draft_and_real_verification(
         SimpleNamespace(is_cuda=lambda: True, is_device_capability=lambda cap: True),
     )
     config = SimpleNamespace(
+        _drafter_stage_in_profile=lambda: True,
         mtp_expert_quantization="fp8",
         method=method,
         draft_model_config=SimpleNamespace(
@@ -61,6 +62,7 @@ def test_fp8_feature_rejects_unsupported_platform(monkeypatch, platform, capabil
         ),
     )
     config = SimpleNamespace(
+        _drafter_stage_in_profile=lambda: capability == 70,
         mtp_expert_quantization="fp8",
         method="mtp",
         draft_model_config=SimpleNamespace(

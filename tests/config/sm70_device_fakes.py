@@ -8,10 +8,7 @@ import torch
 
 from vllm.config.kernel import KernelConfig
 from vllm.platforms.interface import DeviceCapability
-from vllm.platforms.runtime_defaults import (
-    drafter_stage_capabilities,
-    participating_capabilities,
-)
+from vllm.platforms.runtime_defaults import ProfileDevices, profile_devices
 from vllm.sm70_profiles.hardware import (
     GpuDeviceSnapshot,
     HardwareSnapshot,
@@ -32,6 +29,10 @@ MIXED = [SM75, SM70, SM75, SM70, SM70]
 RIG_PP5 = [SM75, SM70, SM70, SM70, SM75]
 # A synthetic order with the Turing cards last, for the drafter-stage rule.
 MIXED_RTX_LAST = [SM70, SM70, SM70, SM75, SM75]
+
+
+# What a profile-only engine (every engine and drafter-stage device) resolves to.
+PROFILE_ONLY = ProfileDevices(any_engine=True, all_engine=True, all_drafter_stage=True)
 
 
 def caps(*pairs: tuple[int, int]) -> tuple[DeviceCapability, ...]:
@@ -108,12 +109,7 @@ def engine_device_args(
         **placement,
     )
     parallel, device_config = cfg.parallel_config, cfg.device_config
-    return (
-        parallel,
-        device_config,
-        participating_capabilities(parallel, device_config.device),
-        drafter_stage_capabilities(parallel, device_config.device),
-    )
+    return parallel, device_config, profile_devices(parallel, device_config.device)
 
 
 def hardware_snapshot(capabilities, vram_gib=32.0) -> HardwareSnapshot:

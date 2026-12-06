@@ -202,7 +202,10 @@ def enable_allreduce_rms_fusion(cfg: "VllmConfig") -> bool:
             and cfg.model_config.get_hidden_size() == 5120
             and cfg.model_config.dtype == torch.float16
             and current_platform.is_cuda()
-            and current_platform.is_device_capability(70)
+            # Every rank joins the collective, so every rank must qualify.
+            and _platform_defaults.profile_devices(
+                cfg.parallel_config, cfg.device_config.device
+            ).all_engine
         )
 
     return (
