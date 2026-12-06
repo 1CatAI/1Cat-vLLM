@@ -11114,6 +11114,94 @@ void hc_p2p_allgather_rows_out(torch::Tensor out, torch::Tensor src, int64_t p0,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__global__ __launch_bounds__(256, 3) void hc_p2p_gather_cols_kernel(
+    PeerPtrs4 ag_ptrs, uintptr_t my_sync_ptr,
+    const unsigned* __restrict__ ep_ptr, int64_t bank_elems,
+    half* __restrict__ out, int my_rank, int rows, int vec_per_peer_row,
+    int local_ctas) {
+  const unsigned ep = *ep_ptr;
+  if (my_sync_ptr != 0) {
+    hc_p2p_wait_peers(my_sync_ptr, ep);
+  }
+  const int slot = static_cast<int>((ep - 1u) & 1u);
+  const int vec_per_out_row = vec_per_peer_row * 4;
+
+  int owner = my_rank;
+  int cta_idx = blockIdx.x;
+  int num_ctas = local_ctas;
+  const bool is_peer = (static_cast<int>(blockIdx.x) >= local_ctas);
+  if (is_peer) {
+    const int rel = static_cast<int>(blockIdx.x) - local_ctas;
+    const int p = rel % 3;
+    owner = (my_rank + 1 + p) & 3;
+    cta_idx = rel / 3;
+    num_ctas = (static_cast<int>(gridDim.x) - local_ctas) / 3;
+  }
+
+  const int64_t peer_vecs = static_cast<int64_t>(rows) * vec_per_peer_row;
+  const int64_t stride = static_cast<int64_t>(num_ctas) * 256;
+  const int64_t tid = static_cast<int64_t>(cta_idx) * 256 + threadIdx.x;
+
+  const uintptr_t owner_ptr =
+      (owner == 0)
+          ? ag_ptrs.p[0]
+          : ((owner == 1) ? ag_ptrs.p[1]
+                          : ((owner == 2) ? ag_ptrs.p[2] : ag_ptrs.p[3]));
+  const uint4* src =
+      reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(owner_ptr) +
+                                     static_cast<int64_t>(slot) * bank_elems);
+  uint4* dst_base = reinterpret_cast<uint4*>(out) +
+                    static_cast<int64_t>(owner) * vec_per_peer_row;
+
+  for (int64_t v = tid; v < peer_vecs; v += stride) {
+    const int64_t r = v / vec_per_peer_row;
+    const int64_t c = v - r * vec_per_peer_row;
+    const uint4 u = is_peer ? p2p_ld_cv_u4(src + v) : __ldg(src + v);
+    dst_base[r * vec_per_out_row + c] = u;
+  }
+}
+
+void hc_p2p_allgather_cols_out(torch::Tensor out, torch::Tensor src, int64_t p0,
+                               int64_t p1, int64_t p2, int64_t p3, int64_t s0,
+                               int64_t s1, int64_t s2, int64_t s3,
+                               torch::Tensor ep_state, int64_t bank_bytes,
+                               int64_t my_rank) {
+  const c10::cuda::CUDAGuard guard(src.device());
+  const int rows = static_cast<int>(src.size(0));
+  if (rows == 0) return;
+  const int64_t row_bytes =
+      static_cast<int64_t>(src.size(1)) * src.element_size();
+  TORCH_CHECK(out.size(0) == rows && out.size(1) == src.size(1) * 4);
+  TORCH_CHECK((row_bytes % 16) == 0 &&
+              static_cast<int64_t>(rows) * row_bytes <= bank_bytes);
+  const int vec_per_peer_row = static_cast<int>(row_bytes / 16);
+  const int64_t bank_elems = bank_bytes / sizeof(half);
+  const int64_t total_vecs = static_cast<int64_t>(rows) * vec_per_peer_row;
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+  PeerPtrs4 ptrs{{static_cast<uintptr_t>(p0), static_cast<uintptr_t>(p1),
+                  static_cast<uintptr_t>(p2), static_cast<uintptr_t>(p3)}};
+  PeerPtrs4 sync_ptrs{{static_cast<uintptr_t>(s0), static_cast<uintptr_t>(s1),
+                       static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
+  unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
+  const int rk = static_cast<int>(my_rank);
+
+  const int copy_ctas =
+      static_cast<int>(std::min<int64_t>((total_vecs + 255) / 256, 160));
+  const int local_g_ctas = (total_vecs <= 32768) ? 4 : 16;
+  const int peer_g_ctas = static_cast<int>(
+      std::max<int64_t>(4, std::min<int64_t>((total_vecs + 1023) / 1024, 80)));
+  const int gather_ctas = local_g_ctas + 3 * peer_g_ctas;
+  hc_copy_rows_to_ipc_kernel<<<copy_ctas, 256, 0, stream>>>(
+      reinterpret_cast<half*>(ptrs.p[rk]), sync_ptrs, ep_ptr, rk, bank_elems,
+      reinterpret_cast<const uint4*>(src.data_ptr()), total_vecs);
+  hc_p2p_gather_cols_kernel<<<gather_ctas, 256, 0, stream>>>(
+      ptrs, sync_ptrs.p[rk], ep_ptr, bank_elems,
+      reinterpret_cast<half*>(out.data_ptr()), rk, rows, vec_per_peer_row,
+      local_g_ctas);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <typename IdT>
 __global__ __launch_bounds__(256) void hc_stage_topk_to_ipc_kernel(
     half* __restrict__ ipc_base, PeerPtrs4 sync_ptrs,
@@ -12797,6 +12885,256 @@ void hc_p2p_up_gate_mix_h2048_peers_pull_out(
   hc_p2p_gather_peers_only_kernel<2048>
       <<<240, 256, 0, stream>>>(ag_ptrs, sync_ptrs.p[rk], ep_ptr, bank_elems,
                                 rk, local_rows, static_cast<int>(out_rows));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+constexpr int kLocalDownHalvesH2048 = 72 * 8192;
+constexpr int kLocalUpHalvesH2048 = 2048 * 256;
+constexpr int kWeightBankHalvesH2048 =
+    kLocalDownHalvesH2048 + kLocalUpHalvesH2048;
+
+__global__ __launch_bounds__(256) void hc_unpack_to_slot_h2048_kernel(
+    half* __restrict__ ipc_base, const unsigned* __restrict__ ep_ptr,
+    int fixed_slot, const uint4* __restrict__ down_src,
+    const uint4* __restrict__ up_src, int pack_mode, int down_rows) {
+  const int slot =
+      (fixed_slot >= 0) ? fixed_slot : static_cast<int>(*ep_ptr & 3u);
+  uint4* dst_down = reinterpret_cast<uint4*>(
+      ipc_base + static_cast<int64_t>(slot) * kWeightBankHalvesH2048);
+  uint4* dst_up = dst_down + (kLocalDownHalvesH2048 / 8);
+
+  constexpr int kDownVecs = kLocalDownHalvesH2048 / 8;  // 73,728
+  constexpr int kUpVecs = kLocalUpHalvesH2048 / 8;      // 65,536
+  constexpr int kTotVecs = kDownVecs + kUpVecs;         // 139,264
+
+  for (int v = blockIdx.x * 256 + threadIdx.x; v < kTotVecs;
+       v += gridDim.x * 256) {
+    if (pack_mode == 0) {
+      if (v < kDownVecs) {
+        const int r72 = v >> 10;
+        dst_down[v] = (r72 < down_rows) ? __ldg(down_src + v)
+                                        : make_uint4(0, 0, 0, 0);
+      } else {
+        dst_up[v - kDownVecs] = __ldg(up_src + (v - kDownVecs));
+      }
+    } else if (pack_mode == 1) {
+      if (v < kDownVecs) {
+        const int r72 = v >> 10;
+        const int c_vec = v & 1023;
+        const int d0 = r72 >> 5;
+        const int d3 = r72 & 31;
+        const int d1 = c_vec >> 1;
+        const int d2 = c_vec & 1;
+        const int src_idx = ((d0 * 512 + d1) * 2 + d2) * 32 + d3;
+        dst_down[v] = __ldg(down_src + src_idx);
+      } else {
+        const int uv = v - kDownVecs;
+        const int r2048 = uv >> 5;
+        const int c_vec = uv & 31;
+        const int stream = r2048 >> 9;
+        const int c512 = r2048 & 511;
+        const int u0 = c512 >> 3;
+        const int u4 = c512 & 7;
+        const int u1 = c_vec >> 1;
+        const int u2 = c_vec & 1;
+        const int src_idx = (((u0 * 16 + u1) * 2 + u2) * 4 + stream) * 8 + u4;
+        dst_up[uv] = __ldg(up_src + src_idx);
+      }
+    } else {
+      if (v < kDownVecs) {
+        const int r72 = v >> 10;
+        const int c_vec = v & 1023;
+        const int d1 = r72 >> 5;
+        const int rem32 = r72 & 31;
+        const int d7 = rem32 >> 3;
+        const int d6 = (rem32 >> 2) & 1;
+        const int d8 = rem32 & 3;
+        const int lane = (d6 << 4) | (d7 << 2) | d8;
+        const int hl = c_vec & 1;
+        const int d4 = (c_vec >> 1) & 1;
+        const int d0 = (c_vec >> 2) & 63;
+        const int d3 = (c_vec >> 8) & 1;
+        const int d2 = (c_vec >> 9) & 1;
+        const int wp = (d1 << 1) | d2;
+        const int s = (d3 << 1) | d4;
+        const int src_idx = (((d0 * 6 + wp) * 4 + s) * 2 + hl) * 32 + lane;
+        dst_down[v] = __ldg(down_src + src_idx);
+      } else {
+        const int uv = v - kDownVecs;
+        const int r2048 = uv >> 5;
+        const int c_vec = uv & 31;
+        const int u5 = r2048 >> 9;
+        const int c512 = r2048 & 511;
+        const int u0 = c512 >> 3;
+        const int rem8 = c512 & 7;
+        const int u4 = rem8 >> 2;
+        const int u6 = rem8 & 3;
+        const int lane = (u4 << 4) | (u5 << 2) | u6;
+        const int hl = c_vec & 1;
+        const int s = (c_vec >> 1) & 3;
+        const int uw = c_vec >> 3;
+        const int src_idx = (((u0 * 4 + uw) * 4 + s) * 2 + hl) * 32 + lane;
+        dst_up[uv] = __ldg(up_src + src_idx);
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(256, 3) void
+hc_p2p_gather_weights_striped_h2048_kernel(
+    PeerPtrs4 w_ptrs, const unsigned* __restrict__ ep_ptr, int fixed_slot,
+    int local_ctas, int my_rank, int r0, int r1, int r2, int r3,
+    uint4* __restrict__ full_down, uint4* __restrict__ full_up) {
+  const int slot =
+      (fixed_slot >= 0) ? fixed_slot : static_cast<int>((*ep_ptr - 1u) & 3u);
+
+  const int local_j =
+      (r0 == my_rank) ? 0 : ((r1 == my_rank) ? 1 : ((r2 == my_rank) ? 2 : 3));
+  auto find_j = [&](int target_phys) -> int {
+    return (r0 == target_phys)
+               ? 0
+               : ((r1 == target_phys) ? 1 : ((r2 == target_phys) ? 2 : 3));
+  };
+  const int rem_j0 = find_j((my_rank + 1) & 3);
+  const int rem_j1 = find_j((my_rank + 2) & 3);
+  const int rem_j2 = find_j((my_rank + 3) & 3);
+
+  int j = local_j;
+  int cta_idx = blockIdx.x;
+  int num_ctas = local_ctas;
+  const bool is_peer = (static_cast<int>(blockIdx.x) >= local_ctas);
+  if (is_peer) {
+    const int rel = static_cast<int>(blockIdx.x) - local_ctas;
+    const int p = rel % 3;
+    j = (p == 0) ? rem_j0 : ((p == 1) ? rem_j1 : rem_j2);
+    cta_idx = rel / 3;
+    num_ctas = (static_cast<int>(gridDim.x) - local_ctas) / 3;
+  }
+
+  const int phys = (j == 0) ? r0 : ((j == 1) ? r1 : ((j == 2) ? r2 : r3));
+  const uintptr_t phys_ptr =
+      (phys == 0) ? w_ptrs.p[0]
+                  : ((phys == 1) ? w_ptrs.p[1]
+                                 : ((phys == 2) ? w_ptrs.p[2] : w_ptrs.p[3]));
+  const uint4* peer_down = reinterpret_cast<const uint4*>(
+      reinterpret_cast<const half*>(phys_ptr) +
+      static_cast<int64_t>(slot) * kWeightBankHalvesH2048);
+  const uint4* peer_up = peer_down + (kLocalDownHalvesH2048 / 8);
+
+  const int stride = num_ctas * 256;
+  const int tid = cta_idx * 256 + threadIdx.x;
+
+  const int down_vecs = ((j < 3) ? 64 : 68) * 1024;
+  uint4* dst_d = full_down + j * 64 * 1024;
+  int idx = tid;
+  const int s3 = stride * 3;
+  const int s4 = stride * 4;
+  if (is_peer) {
+    for (; idx + s3 < down_vecs; idx += s4) {
+      const uint4 d0 = p2p_ld_cv_u4(peer_down + idx);
+      const uint4 d1 = p2p_ld_cv_u4(peer_down + idx + stride);
+      const uint4 d2 = p2p_ld_cv_u4(peer_down + idx + stride * 2);
+      const uint4 d3 = p2p_ld_cv_u4(peer_down + idx + s3);
+      dst_d[idx] = d0;
+      dst_d[idx + stride] = d1;
+      dst_d[idx + stride * 2] = d2;
+      dst_d[idx + s3] = d3;
+    }
+    for (; idx < down_vecs; idx += stride) {
+      dst_d[idx] = p2p_ld_cv_u4(peer_down + idx);
+    }
+  } else {
+    for (; idx + s3 < down_vecs; idx += s4) {
+      const uint4 d0 = __ldg(peer_down + idx);
+      const uint4 d1 = __ldg(peer_down + idx + stride);
+      const uint4 d2 = __ldg(peer_down + idx + stride * 2);
+      const uint4 d3 = __ldg(peer_down + idx + s3);
+      dst_d[idx] = d0;
+      dst_d[idx + stride] = d1;
+      dst_d[idx + stride * 2] = d2;
+      dst_d[idx + s3] = d3;
+    }
+    for (; idx < down_vecs; idx += stride) {
+      dst_d[idx] = __ldg(peer_down + idx);
+    }
+  }
+
+  constexpr int kUpVecsPerPeer = 4 * 512 * 32;  // 65,536
+  int uidx = tid;
+  if (is_peer) {
+    for (; uidx + s3 < kUpVecsPerPeer; uidx += s4) {
+      const uint4 u0 = p2p_ld_cv_u4(peer_up + uidx);
+      const uint4 u1 = p2p_ld_cv_u4(peer_up + uidx + stride);
+      const uint4 u2 = p2p_ld_cv_u4(peer_up + uidx + stride * 2);
+      const uint4 u3 = p2p_ld_cv_u4(peer_up + uidx + s3);
+      const int i0 = uidx, i1 = uidx + stride, i2 = uidx + stride * 2,
+                i3 = uidx + s3;
+      full_up[((i0 >> 14) * 2048 + j * 512) * 32 + (i0 & 16383)] = u0;
+      full_up[((i1 >> 14) * 2048 + j * 512) * 32 + (i1 & 16383)] = u1;
+      full_up[((i2 >> 14) * 2048 + j * 512) * 32 + (i2 & 16383)] = u2;
+      full_up[((i3 >> 14) * 2048 + j * 512) * 32 + (i3 & 16383)] = u3;
+    }
+    for (; uidx < kUpVecsPerPeer; uidx += stride) {
+      full_up[((uidx >> 14) * 2048 + j * 512) * 32 + (uidx & 16383)] =
+          p2p_ld_cv_u4(peer_up + uidx);
+    }
+  } else {
+    for (; uidx + s3 < kUpVecsPerPeer; uidx += s4) {
+      const uint4 u0 = __ldg(peer_up + uidx);
+      const uint4 u1 = __ldg(peer_up + uidx + stride);
+      const uint4 u2 = __ldg(peer_up + uidx + stride * 2);
+      const uint4 u3 = __ldg(peer_up + uidx + s3);
+      const int i0 = uidx, i1 = uidx + stride, i2 = uidx + stride * 2,
+                i3 = uidx + s3;
+      full_up[((i0 >> 14) * 2048 + j * 512) * 32 + (i0 & 16383)] = u0;
+      full_up[((i1 >> 14) * 2048 + j * 512) * 32 + (i1 & 16383)] = u1;
+      full_up[((i2 >> 14) * 2048 + j * 512) * 32 + (i2 & 16383)] = u2;
+      full_up[((i3 >> 14) * 2048 + j * 512) * 32 + (i3 & 16383)] = u3;
+    }
+    for (; uidx < kUpVecsPerPeer; uidx += stride) {
+      full_up[((uidx >> 14) * 2048 + j * 512) * 32 + (uidx & 16383)] =
+          __ldg(peer_up + uidx);
+    }
+  }
+
+  if (!is_peer) {
+    for (int zidx = tid; zidx < 12 * 1024; zidx += stride) {
+      full_down[260 * 1024 + zidx] = make_uint4(0, 0, 0, 0);
+    }
+  }
+}
+
+void hc_p2p_unpack_gather_weights_h2048_out(
+    torch::Tensor full_down, torch::Tensor full_up, torch::Tensor down_shard,
+    torch::Tensor up_shard, int64_t pack_mode, int64_t w0, int64_t w1,
+    int64_t w2, int64_t w3, int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+    torch::Tensor ep_state, int64_t my_rank, int64_t ord0, int64_t ord1,
+    int64_t ord2, int64_t ord3, bool async_low_sm = false) {
+  const c10::cuda::CUDAGuard guard(down_shard.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  PeerPtrs4 w_ptrs{{static_cast<uintptr_t>(w0), static_cast<uintptr_t>(w1),
+                    static_cast<uintptr_t>(w2), static_cast<uintptr_t>(w3)}};
+  PeerPtrs4 sync_ptrs{{static_cast<uintptr_t>(s0), static_cast<uintptr_t>(s1),
+                       static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
+  unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
+  const int unpack_ctas = async_low_sm ? 16 : 160;
+  const int local_ctas = async_low_sm ? 4 : 40;
+  const int gather_ctas = async_low_sm ? 28 : 256;
+  const int down_rows =
+      (pack_mode == 0) ? static_cast<int>(down_shard.size(0)) : 72;
+
+  hc_unpack_to_slot_h2048_kernel<<<unpack_ctas, 256, 0, stream>>>(
+      reinterpret_cast<half*>(w_ptrs.p[my_rank]), ep_ptr, -1,
+      reinterpret_cast<const uint4*>(down_shard.data_ptr()),
+      reinterpret_cast<const uint4*>(up_shard.data_ptr()),
+      static_cast<int>(pack_mode), down_rows);
+  hc_p2p_barrier_kernel<<<1, 32, 0, stream>>>(sync_ptrs, ep_ptr,
+                                              static_cast<int>(my_rank));
+  hc_p2p_gather_weights_striped_h2048_kernel<<<gather_ctas, 256, 0, stream>>>(
+      w_ptrs, ep_ptr, -1, local_ctas, static_cast<int>(my_rank),
+      static_cast<int>(ord0), static_cast<int>(ord1), static_cast<int>(ord2),
+      static_cast<int>(ord3), reinterpret_cast<uint4*>(full_down.data_ptr()),
+      reinterpret_cast<uint4*>(full_up.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -15902,6 +16240,22 @@ TORCH_LIBRARY(vllm_sm70_fn_prefill, m) {
       "int bank_bytes, int my_rank) -> ()");
   m.impl("hc_p2p_allgather_rows", torch::kCUDA,
          &vllm_fn_sm70::hc_p2p::hc_p2p_allgather_rows_out);
+
+  m.def(
+      "hc_p2p_allgather_cols(Tensor(a!) out, Tensor src, int p0, int p1, "
+      "int p2, int p3, int s0, int s1, int s2, int s3, Tensor(b!) ep_state, "
+      "int bank_bytes, int my_rank) -> ()");
+  m.impl("hc_p2p_allgather_cols", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_allgather_cols_out);
+
+  m.def(
+      "hc_p2p_unpack_gather_weights_h2048(Tensor(a!) full_down, "
+      "Tensor(b!) full_up, Tensor down_shard, Tensor up_shard, int pack_mode, "
+      "int w0, int w1, int w2, int w3, int s0, int s1, int s2, int s3, "
+      "Tensor(c!) ep_state, int my_rank, int ord0, int ord1, int ord2, "
+      "int ord3, bool async_low_sm=False) -> ()");
+  m.impl("hc_p2p_unpack_gather_weights_h2048", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_unpack_gather_weights_h2048_out);
 
   m.def(
       "hc_p2p_allgather_topk(Tensor(a!) out_w, Tensor(b!) out_ids, "

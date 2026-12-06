@@ -1458,7 +1458,9 @@ if hasattr(torch.ops._C, "sm70_dflash_ar_conv_rmsnorm_out"):
         return None
 
 
-def maybe_col_allgather(src: torch.Tensor) -> torch.Tensor | None:
+def maybe_col_allgather(
+    src: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor | None:
     """1-stage NVLink TP4 column AllGather [M, C] -> [M, 4*C] for FP16."""
     runtime = current_hcx_runtime()
     if (
@@ -1475,9 +1477,20 @@ def maybe_col_allgather(src: torch.Tensor) -> torch.Tensor | None:
     ):
         return None
     src_c = src.contiguous()
-    out = src_c.new_empty((src_c.shape[0], src_c.shape[1] * 4))
+    out_shape = (src_c.shape[0], src_c.shape[1] * 4)
+    target = (
+        out
+        if (
+            out is not None
+            and out.shape == out_shape
+            and out.dtype == torch.float16
+            and out.device == src_c.device
+            and out.is_contiguous()
+        )
+        else src_c.new_empty(out_shape)
+    )
     torch.ops._C.sm70_hcx_col_allgather_out(
-        out, src_c, runtime.col_ag_buffers, runtime.col_ag_seq, runtime.logical_rank
+        target, src_c, runtime.col_ag_buffers, runtime.col_ag_seq, runtime.logical_rank
     )
     logger.info_once("SM70 NVLink P2P column AllGather enabled.")
-    return out
+    return target

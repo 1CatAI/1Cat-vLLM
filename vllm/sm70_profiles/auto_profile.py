@@ -639,7 +639,14 @@ def resolve_sm70_auto_profile(
         ):
             _apply("decode_context_parallel_size", 2)
 
-        target_batched = 2048 if vram_tier == "16gb" else 8192
+        is_compact_qwen4_tp4_nvlink = (
+            is_compact_qwen4_32gb and hw.interconnect == "nvlink" and tp >= 4
+        )
+        target_batched = (
+            8192
+            if is_compact_qwen4_tp4_nvlink
+            else (2048 if vram_tier == "16gb" else 8192)
+        )
         if getattr(
             engine_args, "enable_chunked_prefill", None
         ) is not False and _can_set(
@@ -650,11 +657,14 @@ def resolve_sm70_auto_profile(
             _apply("max_num_batched_tokens", target_batched)
 
         if _can_set("max_num_seqs", getattr(engine_args, "max_num_seqs", None), None):
-            target_seqs = (
-                (4 if vram_tier == "16gb" else 8)
-                if is_server
-                else (8 if vram_tier == "16gb" else 16)
-            )
+            if is_compact_qwen4_tp4_nvlink:
+                target_seqs = 8 if is_server else 16
+            else:
+                target_seqs = (
+                    (4 if vram_tier == "16gb" else 8)
+                    if is_server
+                    else (8 if vram_tier == "16gb" else 16)
+                )
             _apply("max_num_seqs", target_seqs)
 
         if (

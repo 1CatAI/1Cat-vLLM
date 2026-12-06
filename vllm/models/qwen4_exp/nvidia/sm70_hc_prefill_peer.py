@@ -155,6 +155,12 @@ class HcPrefillPeerRuntime:
         self.hc_hidden_size = 4 * self.hidden_size
         self.sharded_weights = bool(sharded_weights)
         self.nccl = group.device_communicator.pynccl_comm
+        self._async_pull_enabled = os.getenv("FN_HC_ASYNC_PULL", "1") != "0"
+        self._pull_ctas_h2048 = int(os.getenv("FN_HC_PULL_CTAS_H2048", "18"))
+        self._pull_ctas_h2560 = int(os.getenv("FN_HC_PULL_CTAS", "60"))
+        self._async_w_enabled = os.getenv("FN_HC_ASYNC_W", "1") != "0"
+        self._fused_down_enabled = os.getenv("FN_HC_FUSED_DOWN", "0") != "0"
+        self._fused_up_enabled = os.getenv("FN_HC_FUSED_UP", "0") != "0"
 
         # Check whether direct lockless 4-GPU NVLink P2P kernels are available.
         local_dev = device.index or 0
@@ -192,21 +198,31 @@ class HcPrefillPeerRuntime:
             padded_max_rows = ((max_rows + 3) // 4) * 4
             self.rs_bank_bytes = padded_max_rows * self.hidden_size * 2
             use_h2560_sw = bool(self.sharded_weights and self.hidden_size == 2560)
-            total_vram = torch.cuda.get_device_properties(local_dev).total_memory
-            self._can_cache_h2048_sharded = bool(
+            use_h2048_sw = bool(
                 self.sharded_weights
                 and self.hidden_size == 2048
-                and total_vram >= (28 << 30)
+                and hasattr(
+                    torch.ops.vllm_sm70_fn_prefill,
+                    "hc_p2p_unpack_gather_weights_h2048",
+                )
+                and hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_split_silu_h256")
             )
-            self._h2048_sharded_cache: dict[
-                tuple[int, int], tuple[torch.Tensor, torch.Tensor]
-            ] = {}
+            self._use_h2560_sw = use_h2560_sw
+            self._use_h2048_sw = use_h2048_sw
+            use_sw = use_h2560_sw or use_h2048_sw
+            total_vram = torch.cuda.get_device_properties(local_dev).total_memory
             if use_h2560_sw:
                 self.w_bank_bytes = (88 * 10240 + 2560 * 320) * 2
                 # Pin 100 static HC weight slots (~344 MiB) on 32GB V100 to avoid
                 # per-layer dynamic P2P weight unpack/gather during prefill; keep
                 # 0 on 16GB V100 where VRAM headroom is tighter.
                 self.num_static_w_slots = 100 if total_vram >= (28 << 30) else 0
+            elif use_h2048_sw:
+                # 4 dynamic IPC weight slots (8.50 MiB) + 2 local double-buffers
+                # (16.50 MiB) = 25.00 MiB total, allocated at startup on both
+                # 16GB and 32GB V100 so profile_run accounts for 100% of it.
+                self.w_bank_bytes = (72 * 8192 + 2048 * 256) * 2
+                self.num_static_w_slots = 0
             else:
                 self.w_bank_bytes = 0
                 self.num_static_w_slots = 0
@@ -214,11 +230,7 @@ class HcPrefillPeerRuntime:
             self.sync_bytes = 256
             self.total_bytes = (
                 2 * self.rs_bank_bytes
-                + (
-                    (self.num_static_w_slots + 4) * self.w_bank_bytes
-                    if use_h2560_sw
-                    else 0
-                )
+                + ((self.num_static_w_slots + 4) * self.w_bank_bytes if use_sw else 0)
                 + 2 * self.ag_bank_bytes
                 + self.sync_bytes
             )
@@ -230,7 +242,7 @@ class HcPrefillPeerRuntime:
             )
             sw_off = 2 * self.rs_bank_bytes
             w_off = sw_off + self.num_static_w_slots * self.w_bank_bytes
-            ag_off = w_off + (4 * self.w_bank_bytes if use_h2560_sw else 0)
+            ag_off = w_off + (4 * self.w_bank_bytes if use_sw else 0)
             self.rs_ptrs = [int(p) for p in self.pointers]
             self.sw_ptrs = [int(p) + sw_off for p in self.pointers]
             self.w_ptrs = [int(p) + w_off for p in self.pointers]
@@ -252,12 +264,23 @@ class HcPrefillPeerRuntime:
             self._static_slot_by_key: dict[tuple[int, int], int] = {}
             if use_h2560_sw:
                 self.full_down_bufs = [
-                    torch.empty((336, 10240), dtype=torch.float16, device=device),
-                    torch.empty((336, 10240), dtype=torch.float16, device=device),
+                    torch.zeros((336, 10240), dtype=torch.float16, device=device),
+                    torch.zeros((336, 10240), dtype=torch.float16, device=device),
                 ]
                 self.full_up_bufs = [
                     torch.empty((10240, 320), dtype=torch.float16, device=device),
                     torch.empty((10240, 320), dtype=torch.float16, device=device),
+                ]
+                self.full_down_buf = self.full_down_bufs[0]
+                self.full_up_buf = self.full_up_bufs[0]
+            elif use_h2048_sw:
+                self.full_down_bufs = [
+                    torch.zeros((272, 8192), dtype=torch.float16, device=device),
+                    torch.zeros((272, 8192), dtype=torch.float16, device=device),
+                ]
+                self.full_up_bufs = [
+                    torch.empty((8192, 256), dtype=torch.float16, device=device),
+                    torch.empty((8192, 256), dtype=torch.float16, device=device),
                 ]
                 self.full_down_buf = self.full_down_bufs[0]
                 self.full_up_buf = self.full_up_bufs[0]
@@ -275,6 +298,7 @@ class HcPrefillPeerRuntime:
             self._ag_pending_ptr = 0
             self._ag_pending_local_rows = 0
             self._w_ready_event = torch.cuda.Event()
+            self._w_main_sync_event = torch.cuda.Event()
             self._ag_done_event = torch.cuda.Event()
             self._w_free_events = [torch.cuda.Event(), torch.cuda.Event()]
             self._prefetched_spec: tuple[int, int, int, int, int] | None = None
@@ -283,6 +307,15 @@ class HcPrefillPeerRuntime:
                 tuple[int, int, int, int, int], tuple[int, int, int, int, int]
             ] = {}
             self._prev_spec: tuple[int, int, int, int, int] | None = None
+            self._prefetched_dyn_key: (
+                tuple[int, int, int, int, int, int, int] | None
+            ) = None
+            self._prefetched_dyn_buf_idx: int = -1
+            self._next_dyn_after: dict[
+                tuple[int, int, int, int, int, int, int],
+                tuple[torch.Tensor, torch.Tensor, int, int, int, int, int],
+            ] = {}
+            self._prev_dyn_key: tuple[int, int, int, int, int, int, int] | None = None
             torch.accelerator.synchronize(device)
             dist.barrier(group=group.cpu_group)
         else:
@@ -447,7 +480,7 @@ class HcPrefillPeerRuntime:
             do_async_pull = (
                 defer_pull
                 and local_rows >= 512
-                and os.getenv("FN_HC_ASYNC_PULL", "1") != "0"
+                and self._async_pull_enabled
                 and hasattr(
                     torch.ops.vllm_sm70_fn_prefill, "hc_p2p_gather_peers_async_h2048"
                 )
@@ -465,7 +498,7 @@ class HcPrefillPeerRuntime:
                     self.rank,
                 )
                 self._ag_mix_event.record(main_stream)
-                pull_ctas = int(os.getenv("FN_HC_PULL_CTAS_H2048", "18"))
+                pull_ctas = self._pull_ctas_h2048
                 with torch.cuda.stream(self._ag_pull_stream):
                     self._ag_pull_stream.wait_event(self._ag_mix_event)
                     torch.ops.vllm_sm70_fn_prefill.hc_p2p_gather_peers_async_h2048(
@@ -603,16 +636,29 @@ class HcPrefillPeerRuntime:
         self.nccl.all_reduce(self.barrier_in, self.barrier_out)
         return updated, normalized
 
+    @staticmethod
+    def _h2048_pack_mode(down: torch.Tensor, up: torch.Tensor) -> int:
+        if down.shape == (3, 512, 2, 32, 8) and up.shape == (64, 16, 2, 4, 8, 8):
+            return 1
+        if down.shape == (64, 6, 4, 2, 32, 8) and up.shape == (64, 4, 4, 2, 32, 8):
+            return 2
+        if (
+            down.ndim == 2
+            and down.shape[0] in (64, 68, 72)
+            and down.shape[1] == 8192
+            and up.shape == (2048, 256)
+        ):
+            return 0
+        return -1
+
     def can_project(
         self, x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
     ) -> bool:
-        return bool(
+        if not (
             getattr(self, "p2p_enabled", False)
             and self.pointers
             and not torch.cuda.is_current_stream_capturing()
             and x.ndim == 2
-            and 80 <= x.shape[0] <= (self.max_rows + 3) // 4
-            and x.shape[1] == 10240
             and x.dtype == torch.float16
             and x.device == self.device
             and x.is_contiguous()
@@ -622,6 +668,23 @@ class HcPrefillPeerRuntime:
             and up.device == self.device
             and down.is_contiguous()
             and up.is_contiguous()
+        ):
+            return False
+        if self.hidden_size == 2048:
+            return bool(
+                getattr(self, "_use_h2048_sw", False)
+                and 1 <= x.shape[0] <= (self.max_rows + 3) // 4
+                and x.shape[1] == 8192
+                and x.shape[0] * 2048 * 2 <= self.ag_bank_bytes
+                and self._h2048_pack_mode(down, up) >= 0
+                and hasattr(
+                    torch.ops.vllm_sm70_fn_prefill,
+                    "hc_p2p_up_gate_mix_h2048_allgather",
+                )
+            )
+        return bool(
+            80 <= x.shape[0] <= (self.max_rows + 3) // 4
+            and x.shape[1] == 10240
             and (
                 (down.shape == (3, 640, 2, 32, 8) and up.shape == (80, 20, 2, 4, 8, 8))
                 or (down.shape == (88, 10240) and up.shape == (2560, 320))
@@ -640,7 +703,6 @@ class HcPrefillPeerRuntime:
         self.wait_ag_peers_ready()
         local_rows = x.shape[0]
         out_rows = 4 * local_rows
-        already_unpacked = down.ndim == 2
         o0, o1, o2, o3 = (
             int(order[0]),
             int(order[1]),
@@ -648,6 +710,122 @@ class HcPrefillPeerRuntime:
             int(order[3]),
         )
         main_stream = torch.cuda.current_stream(self.device)
+        if self.hidden_size == 2048:
+            pack_mode = self._h2048_pack_mode(down, up)
+            cur_dyn_key = (
+                int(down.data_ptr()),
+                int(up.data_ptr()),
+                pack_mode,
+                o0,
+                o1,
+                o2,
+                o3,
+            )
+            if self._prev_dyn_key is not None and self._prev_dyn_key != cur_dyn_key:
+                self._next_dyn_after[self._prev_dyn_key] = (
+                    down,
+                    up,
+                    pack_mode,
+                    o0,
+                    o1,
+                    o2,
+                    o3,
+                )
+            self._prev_dyn_key = cur_dyn_key
+            if (
+                self._prefetched_dyn_key == cur_dyn_key
+                and self._prefetched_dyn_buf_idx >= 0
+            ):
+                buf_idx = self._prefetched_dyn_buf_idx
+                main_stream.wait_event(self._w_ready_event)
+            else:
+                if self._prefetched_dyn_key is not None:
+                    main_stream.wait_event(self._w_ready_event)
+                buf_idx = self._w_buf_idx
+                torch.ops.vllm_sm70_fn_prefill.hc_p2p_unpack_gather_weights_h2048(
+                    self.full_down_bufs[buf_idx],
+                    self.full_up_bufs[buf_idx],
+                    down,
+                    up,
+                    pack_mode,
+                    *self.w_ptrs,
+                    *self.w_sync,
+                    self.w_ep,
+                    self.rank,
+                    o0,
+                    o1,
+                    o2,
+                    o3,
+                    False,
+                )
+                self._w_main_sync_event.record(main_stream)
+            self._prefetched_dyn_key = None
+            self._prefetched_dyn_buf_idx = -1
+
+            cur_down = self.full_down_bufs[buf_idx]
+            cur_up = self.full_up_bufs[buf_idx]
+            down_out = torch.mm(x, cur_down.T)
+            lora = torch.empty(
+                (local_rows, 256), dtype=torch.float16, device=self.device
+            )
+            injection = torch.empty(
+                (local_rows, 4), dtype=torch.float16, device=self.device
+            )
+            torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(lora, injection, down_out)
+            del down_out
+            block = self.up_gate_mix_h2048_allgather(
+                x, lora, cur_up, defer_pull=defer_pull
+            )
+            del lora
+            self._w_free_events[buf_idx].record(main_stream)
+
+            if self._async_w_enabled:
+                next_dyn = self._next_dyn_after.get(cur_dyn_key)
+                next_buf_idx = buf_idx ^ 1
+                self._w_buf_idx = next_buf_idx
+                if next_dyn is not None:
+                    if self._ag_pull_pending:
+                        after_ag_ev = self._ag_pull_done_event
+                    else:
+                        self._ag_done_event.record(main_stream)
+                        after_ag_ev = self._ag_done_event
+                    ndown, nup, npm, no0, no1, no2, no3 = next_dyn
+                    with torch.cuda.stream(self._w_prefetch_stream):
+                        self._w_prefetch_stream.wait_event(after_ag_ev)
+                        self._w_prefetch_stream.wait_event(
+                            self._w_free_events[next_buf_idx]
+                        )
+                        self._w_prefetch_stream.wait_event(self._w_main_sync_event)
+                        torch.ops.vllm_sm70_fn_prefill.hc_p2p_unpack_gather_weights_h2048(
+                            self.full_down_bufs[next_buf_idx],
+                            self.full_up_bufs[next_buf_idx],
+                            ndown,
+                            nup,
+                            npm,
+                            *self.w_ptrs,
+                            *self.w_sync,
+                            self.w_ep,
+                            self.rank,
+                            no0,
+                            no1,
+                            no2,
+                            no3,
+                            True,
+                        )
+                        self._w_ready_event.record(self._w_prefetch_stream)
+                    self._prefetched_dyn_key = (
+                        int(ndown.data_ptr()),
+                        int(nup.data_ptr()),
+                        npm,
+                        no0,
+                        no1,
+                        no2,
+                        no3,
+                    )
+                    self._prefetched_dyn_buf_idx = next_buf_idx
+            return block, injection
+
+        already_unpacked = down.ndim == 2
         w_key = (int(down.data_ptr()), int(up.data_ptr()))
         static_slot = self._static_slot_by_key.get(w_key)
         if (
@@ -727,7 +905,7 @@ class HcPrefillPeerRuntime:
         injection = torch.empty(
             (local_rows, 4), dtype=torch.float16, device=self.device
         )
-        if local_rows >= 80 and os.getenv("FN_HC_FUSED_DOWN", "0") != "0":
+        if local_rows >= 80 and self._fused_down_enabled:
             torch.ops.vllm_sm70_fn_prefill.hc_down_proj_split_silu(
                 lora, injection, x, cur_down
             )
@@ -741,12 +919,8 @@ class HcPrefillPeerRuntime:
 
         slot = self._ag_ep_host & 1
         ptr = self.ag_ptrs[self.rank] + slot * self.ag_bank_bytes
-        use_fused_up = local_rows >= 80 and os.getenv("FN_HC_FUSED_UP", "0") != "0"
-        do_async_pull = (
-            defer_pull
-            and local_rows >= 80
-            and os.getenv("FN_HC_ASYNC_PULL", "1") != "0"
-        )
+        use_fused_up = local_rows >= 80 and self._fused_up_enabled
+        do_async_pull = defer_pull and local_rows >= 80 and self._async_pull_enabled
         if use_fused_up and do_async_pull:
             torch.ops.vllm_sm70_fn_prefill.hc_p2p_up_gate_mix_local_only(
                 x,
@@ -761,7 +935,7 @@ class HcPrefillPeerRuntime:
             del lora
             self._w_free_events[buf_idx].record(main_stream)
             self._ag_mix_event.record(main_stream)
-            pull_ctas = int(os.getenv("FN_HC_PULL_CTAS", "60"))
+            pull_ctas = self._pull_ctas_h2560
             with torch.cuda.stream(self._ag_pull_stream):
                 self._ag_pull_stream.wait_event(self._ag_mix_event)
                 torch.ops.vllm_sm70_fn_prefill.hc_p2p_gather_peers_async(
@@ -810,7 +984,7 @@ class HcPrefillPeerRuntime:
             )
             del gate
             self._ag_mix_event.record(main_stream)
-            pull_ctas = int(os.getenv("FN_HC_PULL_CTAS", "60"))
+            pull_ctas = self._pull_ctas_h2560
             with torch.cuda.stream(self._ag_pull_stream):
                 self._ag_pull_stream.wait_event(self._ag_mix_event)
                 torch.ops.vllm_sm70_fn_prefill.hc_p2p_gather_peers_async(
@@ -847,7 +1021,7 @@ class HcPrefillPeerRuntime:
             del gate
         self._ag_ep_host += 1
 
-        if cur_spec is not None and os.getenv("FN_HC_ASYNC_W", "1") != "0":
+        if cur_spec is not None and self._async_w_enabled:
             next_spec = self._next_spec_after.get(cur_spec)
             next_buf_idx = buf_idx ^ 1
             self._w_buf_idx = next_buf_idx
@@ -952,6 +1126,36 @@ class HcPrefillPeerRuntime:
     def allgather_ag_into(self, out: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
         self.wait_ag_peers_ready()
         torch.ops.vllm_sm70_fn_prefill.hc_p2p_allgather_rows(
+            out,
+            src,
+            *self.ag_ptrs,
+            *self.ag_sync,
+            self.ag_ep,
+            self.ag_bank_bytes,
+            self.rank,
+        )
+        self._ag_ep_host += 1
+        return out
+
+    def can_allgather_cols_ag(self, src: torch.Tensor) -> bool:
+        return bool(
+            getattr(self, "p2p_enabled", False)
+            and self.pointers
+            and not torch.cuda.is_current_stream_capturing()
+            and src.ndim == 2
+            and src.shape[0] > 0
+            and src.device == self.device
+            and src.is_contiguous()
+            and (src.shape[1] * src.element_size()) % 16 == 0
+            and src.shape[0] * src.shape[1] * src.element_size() <= self.ag_bank_bytes
+            and hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_p2p_allgather_cols")
+        )
+
+    def allgather_cols_ag_into(
+        self, out: torch.Tensor, src: torch.Tensor
+    ) -> torch.Tensor:
+        self.wait_ag_peers_ready()
+        torch.ops.vllm_sm70_fn_prefill.hc_p2p_allgather_cols(
             out,
             src,
             *self.ag_ptrs,

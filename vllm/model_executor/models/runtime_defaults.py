@@ -422,7 +422,14 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
             and cfg.parallel_config.decode_context_parallel_size in (1, 2)
             and cfg.parallel_config.prefill_context_parallel_size == 1
             and getattr(cfg.model_config, "quantization", None)
-            in ("fp8", "gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
+            in (
+                "compressed-tensors",
+                "fp8",
+                "gguf",
+                "modelopt",
+                "modelopt_fp4",
+                "modelopt_mixed",
+            )
         ):
             layers = cfg.kernel_config.layer_execution
             if layers.sources.get("ple_prefill_conv") != "typed":
