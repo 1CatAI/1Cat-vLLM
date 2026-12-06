@@ -192,6 +192,152 @@ def test_host_kv_history_blocks_auto_caps_on_64gb_host(monkeypatch):
     assert floored == 129
 
 
+def test_host_kv_history_blocks_cap_honours_configured_host_reserve(monkeypatch):
+    layout = SimpleNamespace(
+        main_kv_names=["layer.0", "layer.1"],
+        host_main_kv_names={"layer.0", "layer.1"},
+        main_kv_page_sizes=[3 * (1 << 20), 3 * (1 << 20)],  # 6 MiB/rank/block
+        compressed_names=[],
+        host_compressed_names=set(),
+        compressed_page_sizes=[],
+    )
+
+    def config(reserved_gib):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=4,
+                data_parallel_size_local=1,
+            ),
+            kernel_config=SimpleNamespace(qsa_host_kv_host_reserved_gib=reserved_gib),
+        )
+
+    # 64 GiB host with 34 GiB MemAvailable, 24 MiB per block over 4 ranks.
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "_read_linux_host_memory_bytes",
+        lambda: (64 << 30, 34 << 30),
+    )
+
+    def cap(reserved_gib, target=2048):
+        return kv_cache_utils._cap_host_kv_history_blocks_by_ram(
+            config(reserved_gib),
+            layout,
+            state_blocks=176,
+            min_history_blocks=129,
+            target_history_blocks=target,
+        )
+
+    # None keeps the automatic 16 GiB reserve: 18 GiB / 24 MiB - 176 = 592.
+    assert cap(None) == 592
+    # 4 GiB reserve: 30 GiB / 24 MiB = 1280 total blocks - 176 = 1104.
+    assert cap(4.0) == 1104
+    # Fractional GiB values are honoured: 4.5 GiB -> 1258 - 176 = 1082.
+    assert cap(4.5) == 1082
+    # A larger reserve than the default caps harder: 24 GiB -> 426 - 176 = 250.
+    assert cap(24.0) == 250
+    # Zero reserve pins everything MemAvailable reports: 1450 - 176 = 1274.
+    assert cap(0.0) == 1274
+    # The configured reserve never drops below min_history_blocks ...
+    assert cap(33.0) == 129
+    # ... and never raises a target that already fits.
+    assert cap(4.0, target=700) == 700
+
+
+@pytest.mark.parametrize("mem_total_gib", [32, 64, 128, 256])
+@pytest.mark.parametrize("reserved_gib", [None, 0.0, 4.0, 6.5, 16.0, 48.0])
+@pytest.mark.parametrize(
+    ("page_mib", "local_ranks", "state_blocks"),
+    [
+        (6.0, 4, 176),  # TP4, large recurrent-state pool
+        (14.0, 2, 49),  # TP2 Flash-Next GGUF, 4-way + 2 spare conversations
+        (1.625, 1, 13),  # TP1, small pages
+        (28.0, 8, 0),  # TP8, no bounded state pool
+    ],
+)
+@pytest.mark.parametrize("available_fraction", [0.1, 0.5, 0.9])
+def test_host_kv_history_cap_keeps_reserve_on_any_host_and_model(
+    monkeypatch,
+    mem_total_gib,
+    reserved_gib,
+    page_mib,
+    local_ranks,
+    state_blocks,
+    available_fraction,
+):
+    gib = 1 << 30
+    mem_total = mem_total_gib * gib
+    mem_available = int(mem_total * available_fraction)
+    page_bytes = int(page_mib * (1 << 20))
+    block_bytes = page_bytes * local_ranks
+    min_history_blocks = 8
+    layout = SimpleNamespace(
+        main_kv_names=["layer.0"],
+        host_main_kv_names={"layer.0"},
+        main_kv_page_sizes=[page_bytes],
+        compressed_names=[],
+        host_compressed_names=set(),
+        compressed_page_sizes=[],
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=local_ranks,
+            data_parallel_size_local=1,
+        ),
+        kernel_config=SimpleNamespace(qsa_host_kv_host_reserved_gib=reserved_gib),
+    )
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "_read_linux_host_memory_bytes",
+        lambda: (mem_total, mem_available),
+    )
+
+    # A configured reserve is the same fixed amount on every host size; only
+    # the automatic reserve scales with installed memory.
+    if reserved_gib is None:
+        reserve = min(20 * gib, max(16 * gib, mem_total // 4))
+    else:
+        reserve = int(reserved_gib * gib)
+    budget = max(0, mem_available - reserve)
+
+    history = kv_cache_utils._cap_host_kv_history_blocks_by_ram(
+        vllm_config,
+        layout,
+        state_blocks=state_blocks,
+        min_history_blocks=min_history_blocks,
+        target_history_blocks=1 << 30,  # more than any host can hold
+    )
+
+    pinned = (history + state_blocks) * block_bytes
+    if history > min_history_blocks:
+        # The pinned history and state pages leave the whole reserve free ...
+        assert pinned <= budget
+        assert mem_available - pinned >= reserve
+        # ... and the cap is as large as possible without touching it.
+        assert pinned + block_bytes > budget
+    else:
+        # Only the required minimum is kept, and only when the reserve leaves
+        # no room above it.
+        assert history == min_history_blocks
+        assert (min_history_blocks + state_blocks + 1) * block_bytes > budget
+
+
+def test_qsa_host_kv_host_reserved_gib_is_validated_and_not_hashed():
+    from pydantic import ValidationError
+
+    from vllm.config.kernel import KernelConfig
+
+    assert KernelConfig().qsa_host_kv_host_reserved_gib is None
+    assert (
+        KernelConfig(qsa_host_kv_host_reserved_gib=4).qsa_host_kv_host_reserved_gib == 4
+    )
+    with pytest.raises(ValidationError):
+        KernelConfig(qsa_host_kv_host_reserved_gib=-1)
+    assert (
+        KernelConfig().compute_hash()
+        == KernelConfig(qsa_host_kv_host_reserved_gib=4).compute_hash()
+    )
+
+
 def test_release_shell_scripts_syntax_and_27b_int8_parity():
     serve_sm70 = ROOT / "docker" / "sm70_release" / "serve.sh"
     serve_fn = ROOT / "scripts" / "serve_flash_next_nvfp4_v100.sh"

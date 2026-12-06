@@ -2010,8 +2010,17 @@ def _cap_host_kv_history_blocks_by_ram(
     )
     cluster_host_page_bytes = host_page_bytes * local_ranks
     # Keep at least 16 GiB (up to 20 GiB on >=80 GiB hosts) unpinned for OS
-    # page cache, Python/API workers, and transient prefill/vision staging.
-    reserve_bytes = min(20 << 30, max(16 << 30, mem_total // 4))
+    # page cache, Python/API workers, and transient prefill/vision staging,
+    # unless kernel_config.qsa_host_kv_host_reserved_gib sets the reserve.
+    reserved_gib = getattr(
+        getattr(vllm_config, "kernel_config", None),
+        "qsa_host_kv_host_reserved_gib",
+        None,
+    )
+    if reserved_gib is None:
+        reserve_bytes = min(20 << 30, max(16 << 30, mem_total // 4))
+    else:
+        reserve_bytes = int(float(reserved_gib) * (1 << 30))
     pinned_budget = max(0, mem_available - reserve_bytes)
     max_total_blocks = pinned_budget // cluster_host_page_bytes
     max_history_by_ram = max(min_history_blocks, max_total_blocks - state_blocks)
@@ -2019,7 +2028,8 @@ def _cap_host_kv_history_blocks_by_ram(
         logger.warning_once(
             "Capping qsa_host_kv_history_blocks from %d to %d based on host "
             "RAM (MemAvailable=%s GiB, MemTotal=%s GiB, reserve=%s GiB, "
-            "%d local ranks x %s MiB/block).",
+            "%d local ranks x %s MiB/block). Set "
+            "kernel_config.qsa_host_kv_host_reserved_gib to change the reserve.",
             target_history_blocks,
             max_history_by_ram,
             format_gib(mem_available),
