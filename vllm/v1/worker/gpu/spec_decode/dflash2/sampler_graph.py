@@ -38,6 +38,77 @@ _EXPECTED_CU_NP: dict[tuple[int, int], np.ndarray] = {
     for rows_per_req in SUPPORTED_ROWS_PER_REQUEST
     for reqs in range(1, MAX_GRAPH_REQUESTS + 1)
 }
+_DF2_MR_IPC_BYTES = 2 * 4 * 64 * 24 * 16  # 196,608 B (192 KiB)
+_DF2_MR_IPC_CACHE: dict[int, tuple[list[int], torch.Tensor] | None] = {}
+
+if hasattr(torch.ops._C, "sm70_dflash2_tp4_merge_and_reject_multi_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash2_tp4_merge_and_reject_multi_out")
+    def _sm70_dflash2_tp4_merge_and_reject_multi_out_fake(
+        out_sampled,
+        out_num_sampled,
+        any_ref,
+        req_ref_i32,
+        row_certified_i32,
+        row_ref_bool,
+        counters,
+        local_vals,
+        local_ids,
+        draft_ids,
+        draft_logits,
+        draft_sampled,
+        positions,
+        idx_mapping,
+        temperatures,
+        top_ps,
+        seeds,
+        buffers,
+        seq,
+        rank,
+        use_fp64,
+    ):
+        return None
+
+
+def _get_dflash2_mr_ipc(
+    device: torch.device, runtime: Any
+) -> tuple[list[int], torch.Tensor] | None:
+    dev_idx = -1 if device.index is None else int(device.index)
+    if dev_idx in _DF2_MR_IPC_CACHE:
+        return _DF2_MR_IPC_CACHE[dev_idx]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    if not (
+        hasattr(torch.ops._C, "sm70_dflash2_tp4_merge_and_reject_multi_out")
+        and hasattr(torch.ops._C, "sm70_dflash2_init_ipc_buffer")
+    ):
+        _DF2_MR_IPC_CACHE[dev_idx] = None
+        return None
+    try:
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            CustomAllreduce,
+        )
+
+        group = get_tp_group().cpu_group
+        with torch.accelerator.device_index(dev_idx):
+            ptrs = CustomAllreduce.create_shared_buffer(
+                _DF2_MR_IPC_BYTES, group=group, peer_ranks={0, 1, 2, 3}
+            )
+            buffers = [int(p) if p else 0 for p in ptrs]
+            if not all(buffers):
+                _DF2_MR_IPC_CACHE[dev_idx] = None
+                return None
+            rk = int(runtime.logical_rank)
+            torch.ops._C.sm70_dflash2_init_ipc_buffer(buffers[rk], 0, _DF2_MR_IPC_BYTES)
+            seq = torch.zeros(MAX_GRAPH_REQUESTS, dtype=torch.int32, device=device)
+            torch.accelerator.synchronize(device)
+        dist.barrier(group=group)
+        res = (buffers, seq)
+        _DF2_MR_IPC_CACHE[dev_idx] = res
+        return res
+    except Exception:
+        _DF2_MR_IPC_CACHE[dev_idx] = None
+        return None
 
 
 @triton.jit
@@ -437,13 +508,19 @@ class _RejectionGraph:
             self._local_logits_f16 = None
             self._full_logits_f32 = None
         self._fused_lm_head = None
+        self._mr_ipc: tuple[list[int], torch.Tensor] | None = None
         self._use_fused_tp4_merge_reject = False
+        has_mr_op = (
+            hasattr(torch.ops._C, "sm70_dflash2_tp4_merge_and_reject_out")
+            if self.requests == 1
+            else hasattr(torch.ops._C, "sm70_dflash2_tp4_merge_and_reject_multi_out")
+        )
         if (
             self.use_predicated_plain
-            and self.requests == 1
+            and 1 <= self.requests <= MAX_GRAPH_REQUESTS
             and self.rows_per_request == 8
             and not self.penalties
-            and hasattr(torch.ops._C, "sm70_dflash2_tp4_merge_and_reject_out")
+            and has_mr_op
             and int(self.sampler.sampling_states.vocab_size) < (1 << 24)
             and self.sparse[0].ndim == 3
             and self.sparse[0].shape[1] == 7
@@ -461,7 +538,15 @@ class _RejectionGraph:
                 and hasattr(lm_head, "maybe_get_sm70_dflash2_top20")
                 and getattr(lm_head, "bias", None) is None
             ):
-                self._fused_lm_head = lm_head
+                if self.requests == 1:
+                    self._fused_lm_head = lm_head
+                else:
+                    assert self._predicated_backend is not None
+                    _, _, runtime, _ = self._predicated_backend
+                    mr_ipc = _get_dflash2_mr_ipc(hidden.device, runtime)
+                    if mr_ipc is not None:
+                        self._mr_ipc = mr_ipc
+                        self._fused_lm_head = lm_head
         # `reference` and `compact` are mutually exclusive conditional branches
         # attached to `prefix`, so they can safely share one branch pool.
         pools = getattr(rejection, "_sm70_dflash2_graph_pools", None)
@@ -778,9 +863,10 @@ class _RejectionGraph:
         if local_candidates is None:
             return None
         local_vals, local_ids = local_candidates
+        expected_shape = (self.requests * 8, 24)
         if (
-            local_vals.shape != (8, 24)
-            or local_ids.shape != (8, 24)
+            local_vals.shape != expected_shape
+            or local_ids.shape != expected_shape
             or local_vals.dtype != torch.float32
             or local_ids.dtype != torch.int64
         ):
@@ -795,7 +881,34 @@ class _RejectionGraph:
         sampler = self.sampler
         states = sampler.sampling_states
         draft_ids, draft_logits = self.sparse
-        torch.ops._C.sm70_dflash2_tp4_merge_and_reject_out(
+        if self.requests == 1:
+            torch.ops._C.sm70_dflash2_tp4_merge_and_reject_out(
+                self.output,
+                self.count,
+                self.any_ref,
+                self.req_ref_i32,
+                self.row_certified_i32,
+                self.row_ref_bool,
+                self.counters,
+                local_vals,
+                local_ids,
+                draft_ids,
+                draft_logits,
+                self.inputs,
+                self.positions,
+                self.mapping,
+                states.temperature.gpu,
+                states.top_p.gpu,
+                states.seeds.gpu,
+                runtime.col_ag_buffers,
+                runtime.col_ag_seq,
+                runtime.logical_rank,
+                bool(sampler.use_fp64_gumbel),
+            )
+            return
+        assert self._mr_ipc is not None
+        mr_buffers, mr_seq = self._mr_ipc
+        torch.ops._C.sm70_dflash2_tp4_merge_and_reject_multi_out(
             self.output,
             self.count,
             self.any_ref,
@@ -813,8 +926,8 @@ class _RejectionGraph:
             states.temperature.gpu,
             states.top_p.gpu,
             states.seeds.gpu,
-            runtime.col_ag_buffers,
-            runtime.col_ag_seq,
+            mr_buffers,
+            mr_seq,
             runtime.logical_rank,
             bool(sampler.use_fp64_gumbel),
         )

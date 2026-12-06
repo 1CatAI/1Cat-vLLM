@@ -118,6 +118,15 @@ def _dflash2_scaled_fp8_m8_dispatch(
         else:
             src_x = x_c / input_scale
             use_scales = scales
+        if (
+            rows > 32
+            and src_x.shape[1] >= 256
+            and src_x.shape[1] % 256 == 0
+            and weight.shape[0] % 32 == 0
+            and hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out")
+        ):
+            torch.ops._C.sm70_qpn8_m64_gemm_out(output, src_x, codes, use_scales)
+            return output
         step = 32
         for start in range(0, rows, step):
             end = min(start + step, rows)
@@ -843,7 +852,7 @@ class DFlashQwen3Model(nn.Module):
             and normed_context_states.ndim == 2
             and normed_context_states.dtype == torch.float16
             and normed_context_states.is_contiguous()
-            and 1 <= normed_context_states.shape[0] <= 8
+            and 1 <= normed_context_states.shape[0] <= 64
         ):
             all_kv_flat = normed_context_states.new_empty(
                 (normed_context_states.shape[0], self._fused_kv_weight.shape[0])
