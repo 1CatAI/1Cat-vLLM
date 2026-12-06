@@ -441,13 +441,16 @@ class QSAIndexer(nn.Module):
         _, compressed_metadata = metadata
         compressed_key_cache = self.compressed_key_cache.kv_cache
         num_tokens = q.shape[0]
+        nreq = int(compressed_metadata.block_table.shape[0])
         if (
             allow_direct_union
             and self.shared_key_scoring
             and self.token_topk == 2048
             and self.compress_ratio == 4
-            and compressed_metadata.block_table.shape[0] == 1
-            and 1 <= num_tokens <= 8
+            and 1 <= nreq <= 8
+            and num_tokens >= nreq
+            and (num_tokens % nreq) == 0
+            and (num_tokens // nreq) <= 8
         ):
             import math
 
