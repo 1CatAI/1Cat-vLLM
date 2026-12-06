@@ -41,6 +41,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
     kNvfp4Static,
 )
+from vllm.model_executor.layers.quantization.utils.s5_scales import (
+    S5Scales,
+    encode_s5,
+)
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -204,6 +208,18 @@ def nvfp4_skinny_scale_reason(
             if not torch.isfinite((bs_max * gm_eff).half()).all():
                 return "block * global NVFP4 scale rebias exceeds FP16 range"
     return None
+
+
+def qpn_scale_entries(order: QpnFragmentOrder, device: torch.device) -> torch.Tensor:
+    """Raster position of each tile row's scale byte, int32 [32].
+
+    The inverse of the scale column table of ``_fragment_tables``; the CSF
+    expansion writes compressed expert scales through it.
+    """
+    _, _, scale_col = _fragment_tables(order, device)
+    entries = torch.empty(32, dtype=torch.int32, device=device)
+    entries[scale_col] = torch.arange(32, dtype=torch.int32, device=device)
+    return entries
 
 
 @overload
@@ -512,10 +528,17 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # csf_32x2_v1 planes (w13, w2): the block scales above are then shared
         # rasters that each grouped call fills for its routed experts.
         self._csf_planes: tuple[CsfExpertScales, CsfExpertScales] | None = None
+        self._csf_scale_entries: torch.Tensor | None = None
+        # The same scales as five-bit planes (s5_scales.py), which the kernels
+        # read in place; they replace the csf planes once the weights are loaded.
+        self._s5: tuple[S5Scales, S5Scales] | None = None
 
     def attach_csf_scales(self, w13: CsfExpertScales, w2: CsfExpertScales) -> None:
         """Serve compressed expert scales; call before process_weights_after_loading."""
         self._csf_planes = (w13, w2)
+        self._csf_scale_entries = qpn_scale_entries(
+            self._fragment_order, w13.bases.device
+        )
 
     @property
     def quant_dtype(self) -> torch.dtype | str | None:
@@ -606,7 +629,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                     f"K={w.size(2) * 2}"
                 )
         if self._csf_planes is not None:
-            # The shared rasters already take expanded scales in QPN order.
+            # The shared rasters take the expanded scales in this card's order.
             for e in range(w13.size(0)):
                 w13[e].view(-1).copy_(
                     qpn_prepack(w13[e], None, 16, self._fragment_order)[0]
@@ -614,9 +637,10 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 w2[e].view(-1).copy_(
                     qpn_prepack(w2[e], None, 16, self._fragment_order)[0]
                 )
+            self._s5 = self._csf_to_s5()
             logger.info_once(
                 "Skinny MoE: expert codes re-permuted to QPN fragment order; "
-                "csf_32x2_v1 scales stay compressed (%d experts)",
+                "csf_32x2_v1 scales re-encoded as five-bit planes (%d experts)",
                 w13.size(0),
             )
             return
@@ -669,6 +693,32 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             sg,
             use_w13_vec4,
         )
+
+    def _csf_to_s5(self) -> tuple[S5Scales, S5Scales]:
+        """Re-encode the csf planes as five-bit planes and drop the csf planes.
+
+        Each projection set is expanded for all experts into its shared raster
+        (the expansion kernel the csf planes always went through), then packed.
+        """
+        assert self._csf_planes is not None and self._csf_scale_entries is not None
+        scales = self._get_scale_caches()
+        converted = []
+        for planes, raster in zip(
+            self._csf_planes, (scales.w1_scales_u8, scales.w2_scales_u8)
+        ):
+            experts = raster.shape[0]
+            routed = torch.arange(experts, dtype=torch.int32, device=raster.device)
+            expand_csf32_experts(
+                raster.view(experts, -1),
+                planes,
+                routed,
+                torch.arange(experts + 1, dtype=torch.int32, device=raster.device),
+                self._csf_scale_entries,
+            )
+            converted.append(encode_s5(raster.view(experts, -1), planes.groups))
+        self._csf_planes = None
+        self._csf_scale_entries = None
+        return converted[0], converted[1]
 
     def _scale_rasters(
         self, layer: torch.nn.Module
@@ -850,9 +900,15 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
     def _volta_prefill_available(self) -> bool:
         # The prefill operator reads the m8n8k4 fragment order only; weights
         # packed for another card's MMA (m16n8k8 on SM75) go through the
-        # grouped operator, which takes the order as an argument.
-        return self._fragment_order == QpnFragmentOrder.M8N8K4 and hasattr(
-            torch.ops._C, "skinny_moe_qpn_prefill_sm70"
+        # grouped operator, which takes the order as an argument. It also reads
+        # the scale raster of every expert as stored, which compressed (csf)
+        # and five-bit scales leave unwritten: the grouped operator expands
+        # the routed experts' raster itself.
+        return (
+            self._fragment_order == QpnFragmentOrder.M8N8K4
+            and self._csf_planes is None
+            and self._s5 is None
+            and hasattr(torch.ops._C, "skinny_moe_qpn_prefill_sm70")
         )
 
     def maybe_apply_prefill_with_shared(
@@ -1213,14 +1269,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             perm, gids32, goff32 = planned
         else:
             perm, gids32, goff32 = group_routing(topk_ids)
-        if self._csf_planes is not None:
-            w13_planes, w2_planes = self._csf_planes
-            expand_csf32_experts(
-                scales.w1_scales_u8.view(w1.size(0), -1), w13_planes, gids32, goff32
-            )
-            expand_csf32_experts(
-                scales.w2_scales_u8.view(w2.size(0), -1), w2_planes, gids32, goff32
-            )
+        s5_w13, s5_w2 = self._s5 if self._s5 is not None else (None, None)
         inter = torch.empty(
             (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
@@ -1237,6 +1286,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
             and w1_splitk in (4, 8, 10, 16)
+            and s5_w13 is None
             and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         ):
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
@@ -1272,6 +1322,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 w1_splitk,
                 self._scale_mode,
                 self._fragment_order,
+                None if s5_w13 is None else s5_w13.base,
+                None if s5_w13 is None else s5_w13.nib,
+                None if s5_w13 is None else s5_w13.hi,
             )
             self.activation(activation, inter, y13)
         y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
@@ -1291,6 +1344,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             w2_splitk,
             self._scale_mode,
             self._fragment_order,
+            None if s5_w2 is None else s5_w2.base,
+            None if s5_w2 is None else s5_w2.nib,
+            None if s5_w2 is None else s5_w2.hi,
         )
         y2_3d = y2.view(num_tokens, top_k, -1)
         # One pass over the slot rows straight into the output (the reduction

@@ -371,7 +371,10 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
                          torch::Tensor goff, int64_t topk,
                          torch::Tensor y_slots, bool x_slot_major,
                          int64_t num_tokens, int64_t splitk, int64_t scale_mode,
-                         int64_t fragment_order);
+                         int64_t fragment_order,
+                         std::optional<torch::Tensor> s5_base,
+                         std::optional<torch::Tensor> s5_nib,
+                         std::optional<torch::Tensor> s5_hi);
 
 void skinny_moe_qpn_prefill_sm70(
     torch::Tensor output, torch::Tensor x, torch::Tensor topk_ids,
