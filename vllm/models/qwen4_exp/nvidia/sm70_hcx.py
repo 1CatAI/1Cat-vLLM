@@ -25,13 +25,11 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 HD, KD, LORA, INJ = 2560, 10240, 320, 4
-HCX_MAX_M = 8
-# Producers hand over TP partials and the combine runs HCX only for batches
-# that fit one 8-row MMA group (one MTP4 request). HCX walks larger batches
-# group by group, repeating its cross-GPU exchanges per group, which measured
-# no faster than the explicit all-reduce path at four requests and 2.5 ms per
-# round slower at eight; those batches use the explicit path.
-HCX_BATCH_M = 8
+HCX_MAX_M = 64
+# Producers hand over TP partials for decode/verification batches up to M <= 64.
+# H=2048 full-mesh uses a single-launch bulk 1-hop HCX kernel across 1 <= M <= 64;
+# H=2560 legacy paths slice batches above MAX_M=40 cleanly inside runtime.run().
+HCX_BATCH_M = 64
 _OUTPUT_PROJECTIONS: dict[str, tuple] = {}
 _MOE_RUNNERS: dict[str, Any] = {}
 _FUSED_MOE_BLOCKS: dict[str, Any] = {}
@@ -72,14 +70,22 @@ def can_defer_ll_allreduce(rows: int) -> bool:
     )
 
 
-# One exchange region per 8-row group (HCX_BATCH_M rows per launch).
+# Legacy 8-row group regions (H=2560, up to 5 groups = 40 rows) + dedicated
+# M<=8 and 9<=M<=64 4-page 0x7f7f-sentinel rings for H=2048 1-hop HCX.
 HCX_GROUPS = 5
-AR_BYTES = HCX_GROUPS * 4 * 80 * 256 * 8
-LORA_BYTES = HCX_GROUPS * 8 * 336 * 8
-HB_BYTES = HCX_GROUPS * 8 * HD * 4
+AR_M8_SENT_BYTES = 524288
+AR_M64_SENT_BYTES = 4194304
+AR_BYTES = HCX_GROUPS * 4 * 80 * 256 * 8 + AR_M64_SENT_BYTES
+LORA_M8_SENT_BYTES = 32768
+LORA_M64_SENT_BYTES = 262144
+LORA_BYTES = HCX_GROUPS * 8 * 336 * 8 + LORA_M64_SENT_BYTES
+HB_M8_SENT_BYTES = 131072
+HB_M64_SENT_BYTES = 1048576
+HB_BYTES = HCX_GROUPS * 8 * HD * 4 + HB_M64_SENT_BYTES
 TOP1_ROWS = 64
 TOP1_BYTES = 2 * 2 * TOP1_ROWS * 16
-COL_AG_BYTES = 524800  # 2 * 4 * 65536 data + 512 flag bytes (aligned)
+COL_AG_SLOT_BYTES = 131072 * 4 + 4096  # 528384 B (512 KiB tagged + 4 KiB mr)
+COL_AG_BYTES = 2 * 4 * COL_AG_SLOT_BYTES + 512  # 4227584 B
 _LANE_R = [(L & 3) + (4 if L & 16 else 0) for L in range(32)]
 _LANE_Q = [(L >> 2) & 3 for L in range(32)]
 
@@ -469,7 +475,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             perm = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             gids = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             goff = torch.empty(num_slots + 1, dtype=torch.int32, device=x.device)
-            if m <= 16 and hasattr(
+            if m <= 64 and hasattr(
                 torch.ops._C, "qwen38_router_shared_up_plan_e256_sm70_out"
             ):
                 torch.ops._C.qwen38_router_shared_up_plan_e256_sm70_out(
@@ -520,7 +526,11 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     perm, gids, goff, topk_ids.view(-1)
                 )
             inter = x.new_empty((num_slots, 128))
-            w1_splitk = skinny_w1_splitk(m, 2048, scale_mode)
+            w1_splitk = (
+                skinny_w1_splitk(m, 2048, scale_mode)
+                if (m <= 8 or scale_mode == 2)
+                else 8
+            )
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
                 x,
                 w1,
@@ -538,7 +548,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             out = x.new_empty((m, 2048))
             direct_push_rt = getattr(moe_block, "_sm70_hcx_direct_push_rt", None)
             if (
-                1 <= m <= 8
+                1 <= m <= 64
                 and direct_push_rt is not None
                 and direct_push_rt.enabled
                 and hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_hcx_sm70")
@@ -653,7 +663,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 )
             return out
     if (
-        2 <= m <= HCX_BATCH_M
+        2 <= m <= 8
         and x.ndim == 2
         and x.shape[1] == HD
         and x.is_cuda
@@ -815,7 +825,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             return out
 
     # Fallback (M=1, M>8, or non-qualified shapes): return single-plane [M, HD].
-    if 2 <= m <= HCX_BATCH_M:
+    if 2 <= m <= 8:
         packed_shared_ok = shared_expert is not None and isinstance(
             getattr(
                 getattr(shared_expert, "gate_up_proj", None),
@@ -1164,15 +1174,19 @@ class Sm70HcxRuntime:
                 total, group=group, peer_ranks=peers
             )
             base = [pointers[r] for r in order]
+            ar_sent_bytes = AR_M8_SENT_BYTES + AR_M64_SENT_BYTES
+            lora_sent_bytes = LORA_M8_SENT_BYTES + LORA_M64_SENT_BYTES
+            hb_sent_bytes = HB_M8_SENT_BYTES + HB_M64_SENT_BYTES
             self.ar = [p if p else 0 for p in base]
-            self.ar_sentinel = [p + AR_BYTES - 524288 if p else 0 for p in base]
+            self.ar_sentinel = [p + AR_BYTES - ar_sent_bytes if p else 0 for p in base]
             self.lora = [p + AR_BYTES if p else 0 for p in base]
             self.lora_sentinel = [
-                p + AR_BYTES + LORA_BYTES - 32768 if p else 0 for p in base
+                p + AR_BYTES + LORA_BYTES - lora_sent_bytes if p else 0 for p in base
             ]
             self.hb = [p + AR_BYTES + LORA_BYTES if p else 0 for p in base]
             self.hb_sentinel = [
-                p + AR_BYTES + LORA_BYTES + HB_BYTES - 131072 if p else 0 for p in base
+                p + AR_BYTES + LORA_BYTES + HB_BYTES - hb_sent_bytes if p else 0
+                for p in base
             ]
             self.top1_buffers = [
                 p + AR_BYTES + LORA_BYTES + HB_BYTES if p else 0 for p in base
@@ -1183,19 +1197,23 @@ class Sm70HcxRuntime:
             ]
             if hasattr(torch.ops._C, "sm70_hcx_init_sentinel_ar"):
                 torch.ops._C.sm70_hcx_init_sentinel_ar(
-                    self.ar_sentinel[self.logical_rank], 524288
+                    self.ar_sentinel[self.logical_rank], ar_sent_bytes
                 )
                 torch.ops._C.sm70_hcx_init_sentinel_ar(
-                    self.lora_sentinel[self.logical_rank], 32768
+                    self.lora_sentinel[self.logical_rank], lora_sent_bytes
                 )
                 torch.ops._C.sm70_hcx_init_sentinel_ar(
-                    self.hb_sentinel[self.logical_rank], 131072
+                    self.hb_sentinel[self.logical_rank], hb_sent_bytes
                 )
             self.top1_seq = torch.zeros(1, device=device, dtype=torch.int32)
             self.col_ag_seq = torch.zeros(1, device=device, dtype=torch.int32)
-            self.xn = torch.zeros(HCX_BATCH_M, KD, device=device, dtype=torch.float16)
+            self.xn = torch.zeros(
+                HCX_GROUPS * 8, KD, device=device, dtype=torch.float16
+            )
             self.sq = torch.zeros(
-                HCX_GROUPS * 80 * 8 * 4, device=device, dtype=torch.float32
+                max(HCX_GROUPS * 80 * 8 * 4, 64 * 64 * 4),
+                device=device,
+                dtype=torch.float32,
             )
             self.dpart = torch.zeros(
                 HCX_GROUPS * 80 * 8 * 96 * 4, device=device, dtype=torch.float32
@@ -1203,7 +1221,8 @@ class Sm70HcxRuntime:
             # Legacy arrival/reset counters, local-schedule cumulative
             # counter/base, and H=2048 M=8 CTA-0 lora-ready release word.
             self.bar = torch.zeros(5, device=device, dtype=torch.int32)
-            self.seq = torch.zeros(1, device=device, dtype=torch.int32)
+            # seq[0]: M<=8 + legacy epoch; seq[1]: 9<=M<=64 bulk 1-hop epoch.
+            self.seq = torch.zeros(2, device=device, dtype=torch.int32)
             self._w2_prepushed_armed = False
             torch.accelerator.synchronize()
         dist.barrier(group=group)
@@ -1251,6 +1270,7 @@ class Sm70HcxRuntime:
         outputs=None,
     ):
         m = partial.shape[0]
+        hd = partial.shape[1]
         ox = ocodes = ohigh = oscale = None
         ofmt = -1
         if oproj is not None:
@@ -1259,11 +1279,53 @@ class Sm70HcxRuntime:
             ox = partial.reshape(-1)[: m * k].view(m, k)
         if outputs is None:
             hidden_out = torch.empty_like(hidden)
-            block = partial.new_empty((m, partial.shape[1]))
+            block = partial.new_empty((m, hd))
             injection_out = partial.new_empty((m, INJ))
         else:
             # Row slices of the caller's contiguous outputs.
             hidden_out, block, injection_out = outputs
+        max_chunk = 8 if hd == 2048 else HCX_GROUPS * 8
+        if m > max_chunk:
+            p_contig = partial if ox is not None else partial.contiguous()
+            h_contig = hidden.contiguous()
+            inj_contig = injection.contiguous()
+            for s in range(0, m, max_chunk):
+                e = min(s + max_chunk, m)
+                torch.ops._C.sm70_hcx_out(
+                    p_contig[s:e],
+                    None if secondary is None else secondary[s:e].contiguous(),
+                    h_contig[s:e],
+                    inj_contig[s:e],
+                    norm_weight,
+                    eps,
+                    packed_down,
+                    packed_up,
+                    hidden_out[s:e],
+                    block[s:e],
+                    injection_out[s:e],
+                    self.xn,
+                    self.sq,
+                    self.dpart,
+                    self.bar,
+                    self.seq,
+                    self.ar,
+                    self.lora,
+                    self.hb,
+                    self.logical_rank,
+                    None,
+                    int(self.full),
+                    None if ox is None else ox[s:e],
+                    ocodes,
+                    ohigh,
+                    oscale,
+                    ofmt,
+                    None,
+                    None,
+                    1e-6,
+                    None,
+                    self.local_schedule,
+                )
+            return hidden_out, block, injection_out
         snapshot = None
         if self.diagnostic and m == 5 and snapshot_name is not None:
             if oproj is not None:
@@ -1470,7 +1532,7 @@ def maybe_col_allgather(src: torch.Tensor) -> torch.Tensor | None:
         or src.ndim != 2
         or src.shape[0] < 1
         or src.shape[1] % 8 != 0
-        or src.numel() > 32768
+        or src.numel() > 131072
         or not hasattr(torch.ops._C, "sm70_hcx_col_allgather_out")
     ):
         return None
