@@ -4073,9 +4073,11 @@ constexpr int QLD = D + 8;
 constexpr int SLD = KT + 4;
 constexpr int OLD = D + 4;
 constexpr int kMaxHeads = 32;
+constexpr int kMaxReqs = 8;
 constexpr int kMaxSplits = 80;
+constexpr int kDefaultUnionStride = 4224;
 constexpr int kPreMetaCap =
-    64;  // tiles 1..8 per split (covers U <= 2880 @ S=40)
+    256;  // tiles 1..32 per split (covers U <= 1320 @ S=5, all U @ S>=20)
 
 struct Args {
   const half* q;
@@ -4090,17 +4092,17 @@ struct Args {
   const int32_t* lengths;
   half* out;
   const half* gate;
-  float* ws_o;   // [HQ][8][S][D] (FP16 storage)
-  float* ws_ml;  // [HQ][8][S][2]
+  float* ws_o;   // [B * HQ][8][S][D] (FP16 storage)
+  float* ws_ml;  // [B * HQ][8][S][2]
   int64_t sq_row, sq_head, sk_block, sk_tok, sv_block, sv_tok, so_row, so_head,
-      sg_row, sg_head;
-  int M, HQ, BS, num_blocks, table_width, S;
+      sg_row, sg_head, sbt_req, u_stride;
+  int M, B, M_per_req, HQ, BS, num_blocks, table_width, S;
   float scale_log2;
 };
 
-__device__ unsigned g_tc_done[kMaxHeads];
-__device__ unsigned g_tc_bar_arr[kMaxHeads];
-__device__ unsigned g_tc_bar_epoch[kMaxHeads];
+__device__ unsigned g_tc_done[kMaxReqs * kMaxHeads];
+__device__ unsigned g_tc_bar_arr[kMaxReqs * kMaxHeads];
+__device__ unsigned g_tc_bar_epoch[kMaxReqs * kMaxHeads];
 
 __device__ __forceinline__ int get_pos(const Args& a, int t) {
   if (a.pos64) {
@@ -4225,33 +4227,36 @@ struct __align__(16) SparseM8H1Smem {
   bool s_go;
 };
 
-// Shared-KV ALL-ROWS (M<=8) 1-head-per-CTA Volta HMMA block-sparse attention:
-//  - grid = dim3(HQ, S) with S=40 -> 160 CTAs = 2 CTAs/SM @ 50% carveout
-//    (64 KB L1 + 64 KB SMEM). Co-launches all 4 heads of each split so heads
-//    1..3 hit L2 on every K/V block while keeping Q 100% register-resident.
-//  - Overlapped prologue: issues tile-0 cold-HBM K+V loads immediately while
-//    loading Q, positions, and pre-resolving tiles 1..8 into SMEM (0 stall).
-//  - Pipelined K-before-V loads, empty-row softmax skip, l==0 ws_o skip,
-//    contiguous [qh][r][split][D] FP16 ws_o (640 KB), and cooperative 2-half
-//    float4 merge (or lock-free last-CTA fallback).
+// Shared-KV ALL-ROWS (M_per_req<=8, B=1..8) 1-head-per-CTA Volta HMMA
+// block-sparse attention:
+//  - grid = dim3(HQ, S, B) with HQ*S*B <= 160 -> 2 CTAs/SM @ 50% carveout
+//    (64 KB L1 + 64 KB SMEM). Co-launches all 4 heads of each request/split so
+//    heads 1..3 hit L2 on every K/V block while keeping Q 100% in registers.
 template <bool CoopMerge>
 __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   __shared__ SparseM8H1Smem sm;
 
   const int qh = blockIdx.x;
   const int split = blockIdx.y;
-  const int nt = a.M;
+  const int req = blockIdx.z;
+  const int nt = a.M_per_req;
+  const int req_row0 = req * nt;
+  const int head_group = req * a.HQ + qh;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int c8 = lane << 3;
 
-  const int U = __ldg(a.u_count);
-  const int seq_len = __ldg(a.lengths);
+  const int32_t* const u_blocks_req =
+      a.u_blocks + static_cast<int64_t>(req) * a.u_stride;
+  const uint8_t* const u_mask_req =
+      a.u_mask + static_cast<int64_t>(req) * a.u_stride;
+  const int U = __ldg(a.u_count + req);
+  const int seq_len = __ldg(a.lengths + req);
 
   if (U <= 0 || seq_len <= 0) {
     if (split == 0 && warp < nt) {
-      half* out_p = a.out + warp * a.so_row + qh * a.so_head + c8;
+      half* out_p = a.out + (req_row0 + warp) * a.so_row + qh * a.so_head + c8;
       if ((reinterpret_cast<uintptr_t>(out_p) & 15u) == 0) {
         *reinterpret_cast<uint4*>(out_p) = make_uint4(0, 0, 0, 0);
       } else {
@@ -4279,7 +4284,7 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   const int quad = (lane >> 2) & 3;
   const int in_quad = (lane & 3) | ((lane & 16) >> 2);
   const int d_off = warp * 32;
-  const int* bt = a.block_table;
+  const int* bt = a.block_table + static_cast<int64_t>(req) * a.sbt_req;
   const bool pow2_bs = (a.BS & (a.BS - 1)) == 0;
   const int bs_shift = __ffs(a.BS) - 1;
   const int bs_mask = a.BS - 1;
@@ -4329,8 +4334,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   uint8_t cur_msk = 0;
   int cur_page = -1;
   if (u0 + warp < u1) {
-    const int32_t blk = __ldg(a.u_blocks + u0 + warp);
-    const uint8_t msk = __ldg(a.u_mask + u0 + warp);
+    const int32_t blk = __ldg(u_blocks_req + u0 + warp);
+    const uint8_t msk = __ldg(u_mask_req + u0 + warp);
     const int page = resolve_page(blk);
     if (page >= 0) {
       cur_blk = blk;
@@ -4343,11 +4348,12 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   load_v(cur_blk, cur_page, rv_reg);
 
   // 2) While tile-0 K+V are in flight, load Q into registers, load causal
-  //    limits, and pre-resolve tiles 1..8 into SMEM.
+  //    limits, and pre-resolve tiles 1..32 into SMEM.
   uint4 q0 = make_uint4(0, 0, 0, 0), q1 = make_uint4(0, 0, 0, 0);
   uint4 q2 = make_uint4(0, 0, 0, 0), q3 = make_uint4(0, 0, 0, 0);
   if (in_quad < nt) {
-    const half* qp = a.q + in_quad * a.sq_row + qh * a.sq_head + d_off;
+    const half* qp =
+        a.q + (req_row0 + in_quad) * a.sq_row + qh * a.sq_head + d_off;
     if ((reinterpret_cast<uintptr_t>(qp) & 15u) == 0) {
       q0 = __ldg(reinterpret_cast<const uint4*>(qp + 0));
       q1 = __ldg(reinterpret_cast<const uint4*>(qp + 8));
@@ -4363,11 +4369,11 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       }
     }
   }
-  const int my_lim = (warp < nt) ? get_pos(a, warp) : -1;
+  const int my_lim = (warp < nt) ? get_pos(a, req_row0 + warp) : -1;
   if (use_pre && tid < kPreMetaCap) {
     if (tid < rem_u) {
-      const int32_t blk = __ldg(a.u_blocks + u0 + 8 + tid);
-      const uint8_t msk = __ldg(a.u_mask + u0 + 8 + tid);
+      const int32_t blk = __ldg(u_blocks_req + u0 + 8 + tid);
+      const uint8_t msk = __ldg(u_mask_req + u0 + 8 + tid);
       const int page = resolve_page(blk);
       if (page >= 0) {
         sm.pre_blk[tid] = blk;
@@ -4406,8 +4412,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     } else {
       const int u = u0 + rel_u;
       if (u < u1) {
-        const int32_t blk = __ldg(a.u_blocks + u);
-        const uint8_t msk = __ldg(a.u_mask + u);
+        const int32_t blk = __ldg(u_blocks_req + u);
+        const uint8_t msk = __ldg(u_mask_req + u);
         const int page = resolve_page(blk);
         if (page >= 0) {
           blk_out = blk;
@@ -4587,20 +4593,20 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       const float inv_l = (l_my > 0.f) ? (1.f / fmaxf(l_my, 1.0e-20f)) : 0.f;
       const float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
       const float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
-      write_gated_out4(a, warp, qh, c8, v0, inv_l);
-      write_gated_out4(a, warp, qh, c8 + 4, v1, inv_l);
+      write_gated_out4(a, req_row0 + warp, qh, c8, v0, inv_l);
+      write_gated_out4(a, req_row0 + warp, qh, c8 + 4, v1, inv_l);
     }
     return;
   }
 
-  // Write contiguous [qh][r][split][D] normalized FP16 split outputs (skip
-  // l==0).
+  // Write contiguous [head_group][r][split][D] normalized FP16 split outputs
+  // (skip l==0).
   constexpr int max_r = 8;
   half* ws_o_h = reinterpret_cast<half*>(a.ws_o);
   if (warp < nt) {
     if (lane == 0) {
       float2* bml = reinterpret_cast<float2*>(a.ws_ml) +
-                    (static_cast<int64_t>(qh) * max_r + warp) * a.S;
+                    (static_cast<int64_t>(head_group) * max_r + warp) * a.S;
       stcg_f2(bml + split, make_float2(m_my, l_my));
     }
     if (l_my > 0.f) {
@@ -4617,7 +4623,7 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
                                     *reinterpret_cast<const uint32_t*>(&h3));
       half* wo_row =
           ws_o_h +
-          ((static_cast<int64_t>(qh) * max_r + warp) * a.S + split) * D;
+          ((static_cast<int64_t>(head_group) * max_r + warp) * a.S + split) * D;
       stcg_u4(reinterpret_cast<uint4*>(wo_row + c8), pack);
     }
   }
@@ -4633,14 +4639,15 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
           "ld.acquire.gpu.global.u32 %0, [%2];\n\t"
           "atom.acq_rel.gpu.global.add.u32 %1, [%3], 1;"
           : "=r"(cur_ep), "=r"(prev)
-          : "l"(&g_tc_bar_epoch[qh]), "l"(&g_tc_bar_arr[qh])
+          : "l"(&g_tc_bar_epoch[head_group]), "l"(&g_tc_bar_arr[head_group])
           : "memory");
       if (prev == static_cast<unsigned>(active_splits - 1)) {
         asm volatile(
             "st.global.cg.u32 [%0], 0;\n\t"
             "st.release.gpu.global.u32 [%1], %2;"
             :
-            : "l"(&g_tc_bar_arr[qh]), "l"(&g_tc_bar_epoch[qh]), "r"(cur_ep + 1u)
+            : "l"(&g_tc_bar_arr[head_group]),
+              "l"(&g_tc_bar_epoch[head_group]), "r"(cur_ep + 1u)
             : "memory");
         sm.s_go = (split < merge_ctas);
       } else if (split < merge_ctas) {
@@ -4649,7 +4656,7 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
         do {
           asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                        : "=r"(ep_now)
-                       : "l"(&g_tc_bar_epoch[qh])
+                       : "l"(&g_tc_bar_epoch[head_group])
                        : "memory");
           if (clock64() - t_start > 4000000000LL) __trap();
         } while (ep_now == cur_ep);
@@ -4668,7 +4675,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       const int half_d = (job & 1) * 128;
       if (warp == 0) {
         const float2* bml = reinterpret_cast<const float2*>(a.ws_ml) +
-                            (static_cast<int64_t>(qh) * max_r + r) * a.S;
+                            (static_cast<int64_t>(head_group) * max_r + r) *
+                                a.S;
         float M = -1.0e30f;
         float2 ml_c[3];
 #pragma unroll
@@ -4706,8 +4714,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       __syncthreads();
 
       const uint4* row_u4 = reinterpret_cast<const uint4*>(
-          ws_o_h + (static_cast<int64_t>(qh) * max_r + r) * a.S * D + half_d +
-          col8);
+          ws_o_h + (static_cast<int64_t>(head_group) * max_r + r) * a.S * D +
+          half_d + col8);
       float acc[8] = {};
       for (int s = sg; s < active_splits; s += 16) {
         const float w = sm.cw[s];
@@ -4747,7 +4755,7 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
           sum.z += v.z;
           sum.w += v.w;
         }
-        write_gated_out4(a, r, qh, half_d + c4, sum, sm.c_inv_den);
+        write_gated_out4(a, req_row0 + r, qh, half_d + c4, sum, sm.c_inv_den);
       }
       if (job + merge_ctas < total_jobs) __syncthreads();
     }
@@ -4760,14 +4768,14 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     unsigned prev;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                  : "=r"(prev)
-                 : "l"(&g_tc_done[qh])
+                 : "l"(&g_tc_done[head_group])
                  : "memory");
     const bool last = (prev == static_cast<unsigned>(active_splits - 1));
     sm.s_go = last;
     if (last) {
       asm volatile("st.global.cg.u32 [%0], 0;"
                    :
-                   : "l"(&g_tc_done[qh])
+                   : "l"(&g_tc_done[head_group])
                    : "memory");
     }
   }
@@ -4776,7 +4784,7 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
 
   if (warp < nt) {
     const float2* bml = reinterpret_cast<const float2*>(a.ws_ml) +
-                        (static_cast<int64_t>(qh) * max_r + warp) * a.S;
+                        (static_cast<int64_t>(head_group) * max_r + warp) * a.S;
     float M = -1.0e30f;
     for (int s = lane; s < active_splits; s += 32) {
       const float2 ml = ldcg_f2(bml + s);
@@ -4798,7 +4806,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     const float inv_den = den > 0.f ? (1.f / fmaxf(den, 1.0e-20f)) : 0.f;
 
     const uint4* base_u4 = reinterpret_cast<const uint4*>(
-        ws_o_h + (static_cast<int64_t>(qh) * max_r + warp) * a.S * D + c8);
+        ws_o_h + (static_cast<int64_t>(head_group) * max_r + warp) * a.S * D +
+        c8);
     float4 acc0 = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 acc1 = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int s = 0; s < active_splits; ++s) {
@@ -4820,8 +4829,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       acc1.z = fmaf(w0, f3.x, acc1.z);
       acc1.w = fmaf(w0, f3.y, acc1.w);
     }
-    write_gated_out4(a, warp, qh, c8, acc0, inv_den);
-    write_gated_out4(a, warp, qh, c8 + 4, acc1, inv_den);
+    write_gated_out4(a, req_row0 + warp, qh, c8, acc0, inv_den);
+    write_gated_out4(a, req_row0 + warp, qh, c8 + 4, acc1, inv_den);
   }
 }
 
@@ -4835,10 +4844,13 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
   const c10::cuda::CUDAGuard guard(q.device());
   const int M = static_cast<int>(q.size(0));
   const int HQ = static_cast<int>(q.size(1));
+  const int B = static_cast<int>(block_table.dim() == 2 ? block_table.size(0)
+                                                        : 0);
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
-                  M >= 1 && M <= 8 && HQ >= 1 && HQ <= kMaxHeads &&
+                  B >= 1 && B <= kMaxReqs && M >= B && (M % B) == 0 &&
+                  (M / B) <= 8 && HQ >= 1 && HQ <= kMaxHeads &&
                   q.size(2) == D && q.stride(2) == 1,
-              "run_sparse_m8_w8 requires FP16 Q [1..8, 1..32, 256]");
+              "run_sparse_m8_w8 requires FP16 Q [B*M_req, 1..32, 256], B=1..8");
   TORCH_CHECK(
       k_cache.is_cuda() && v_cache.is_cuda() &&
           k_cache.scalar_type() == at::kHalf &&
@@ -4853,17 +4865,21 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
                   k_cache.stride(0) % 8 == 0 && k_cache.stride(1) % 8 == 0 &&
                   v_cache.stride(0) % 8 == 0 && v_cache.stride(1) % 8 == 0,
               "run_sparse_m8_w8 requires 16B aligned KV cache");
+  const int64_t u_stride =
+      (u_blocks.dim() == 2) ? u_blocks.size(1) : kDefaultUnionStride;
   TORCH_CHECK(u_blocks.is_cuda() && u_blocks.scalar_type() == at::kInt &&
                   u_blocks.is_contiguous() && u_mask.is_cuda() &&
                   u_mask.scalar_type() == at::kByte && u_mask.is_contiguous() &&
                   u_count.is_cuda() && u_count.scalar_type() == at::kInt &&
-                  u_count.is_contiguous() && u_count.numel() >= 1,
+                  u_count.is_contiguous() && u_count.numel() >= B &&
+                  (B == 1 ||
+                   (u_stride >= 1 && u_blocks.numel() >= B * u_stride &&
+                    u_mask.numel() >= B * u_stride)),
               "run_sparse_m8_w8 invalid block union inputs");
   TORCH_CHECK(block_table.is_cuda() && block_table.scalar_type() == at::kInt &&
-                  block_table.dim() == 2 && block_table.size(0) == 1 &&
-                  block_table.stride(1) == 1 && lengths.is_cuda() &&
-                  lengths.scalar_type() == at::kInt &&
-                  lengths.is_contiguous() && lengths.numel() >= 1 &&
+                  block_table.dim() == 2 && block_table.stride(1) == 1 &&
+                  lengths.is_cuda() && lengths.scalar_type() == at::kInt &&
+                  lengths.is_contiguous() && lengths.numel() >= B &&
                   positions.is_cuda() && positions.is_contiguous() &&
                   positions.numel() >= M &&
                   (positions.scalar_type() == at::kLong ||
@@ -4878,15 +4894,42 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
                 "run_sparse_m8_w8 invalid gate");
   }
   TORCH_CHECK(splits >= 1 && splits <= kMaxSplits, "run_sparse_m8_w8 splits");
+
+  static int max_tc_coop_ctas[16] = {};
+  const int dev = q.device().index();
+  if (dev >= 0 && dev < 16 && max_tc_coop_ctas[dev] == 0) {
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    // 28.3 KB SMEM -> at 50% carveout (64 KB SMEM / 64 KB L1), 2 CTAs/SM fit
+    // on V100 (160 resident CTAs = HQ * eff_splits * B single-wave!).
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    int ctas_per_sm = 1;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &ctas_per_sm, qsa_sparse_m8_h1_tc_kernel<true>, 256, 0);
+    max_tc_coop_ctas[dev] = std::max(1, ctas_per_sm) * sms;
+  }
+  const int coop_cap = (dev >= 0 && dev < 16) ? max_tc_coop_ctas[dev] : 80;
+  const int total_head_groups = B * HQ;
+  const int eff_splits =
+      (total_head_groups <= coop_cap)
+          ? std::min(static_cast<int>(splits),
+                     std::max(1, coop_cap / total_head_groups))
+          : static_cast<int>(splits);
+
   TORCH_CHECK(ws_o.is_cuda() &&
                   (ws_o.scalar_type() == at::kHalf ||
                    ws_o.scalar_type() == at::kFloat) &&
                   ws_o.is_contiguous() &&
                   ws_o.numel() * ws_o.element_size() >=
-                      static_cast<int64_t>(HQ) * splits * 8 * D * 2 &&
+                      static_cast<int64_t>(total_head_groups) * eff_splits * 8 *
+                          D * 2 &&
                   ws_ml.is_cuda() && ws_ml.scalar_type() == at::kFloat &&
                   ws_ml.is_contiguous() &&
-                  ws_ml.numel() >= static_cast<int64_t>(HQ) * 8 * splits * 2,
+                  ws_ml.numel() >=
+                      static_cast<int64_t>(total_head_groups) * 8 * eff_splits *
+                          2,
               "run_sparse_m8_w8 workspace too small");
 
   Args a{};
@@ -4921,45 +4964,26 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
     a.sg_row = gate->stride(0);
     a.sg_head = gate->stride(1);
   }
+  a.sbt_req = block_table.stride(0);
+  a.u_stride = u_stride;
   a.M = M;
+  a.B = B;
+  a.M_per_req = M / B;
   a.HQ = HQ;
   a.BS = static_cast<int>(k_cache.size(1));
   a.num_blocks = static_cast<int>(k_cache.size(0));
   a.table_width = static_cast<int>(block_table.size(1));
-  a.S = static_cast<int>(splits);
+  a.S = eff_splits;
   a.scale_log2 = (1.0f / sqrtf(static_cast<float>(D))) * 1.4426950408889634f;
 
-  static int max_tc_coop_ctas[16] = {};
-  const int dev = q.device().index();
-  if (dev >= 0 && dev < 16 && max_tc_coop_ctas[dev] == 0) {
-    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    // 27.3 KB SMEM -> at 50% carveout (64 KB SMEM / 64 KB L1), 2 CTAs/SM fit
-    // on V100 (160 resident CTAs = HQ=4 x S=40 single-wave co-residency!).
-    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true>,
-                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false>,
-                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-    int ctas_per_sm = 1;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &ctas_per_sm, qsa_sparse_m8_h1_tc_kernel<true>, 256, 0);
-    max_tc_coop_ctas[dev] = std::max(1, ctas_per_sm) * sms;
-  }
-  const int coop_cap = (dev >= 0 && dev < 16) ? max_tc_coop_ctas[dev] : 80;
-  // Clamp effective splits to fit single-wave cooperative merge when HQ <=
-  // coop_cap (e.g., HQ=4 on 80-SM V100 -> coop_cap=160 -> eff_splits<=40, HQ=6
-  // -> <=26).
-  const int eff_splits = (HQ <= coop_cap) ? std::min(static_cast<int>(splits),
-                                                     std::max(1, coop_cap / HQ))
-                                          : static_cast<int>(splits);
-  a.S = eff_splits;
-  const bool coop = (HQ * eff_splits <= coop_cap);
+  const bool coop = (total_head_groups * eff_splits <= coop_cap);
   auto stream = at::cuda::getCurrentCUDAStream();
   if (coop) {
     qsa_sparse_m8_h1_tc_kernel<true>
-        <<<dim3(HQ, eff_splits), 256, 0, stream>>>(a);
+        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
   } else {
     qsa_sparse_m8_h1_tc_kernel<false>
-        <<<dim3(HQ, eff_splits), 256, 0, stream>>>(a);
+        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

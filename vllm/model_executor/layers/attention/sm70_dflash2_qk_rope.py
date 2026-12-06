@@ -317,8 +317,28 @@ direct_register_custom_op(
     mutates_args=["q_out", "k_out"],
 )
 
-_PAGED_GQA_M8_MAX_GROUP_SPLITS = 1024
+_PAGED_GQA_M8_MAX_GROUP_SPLITS = 2048
 _PAGED_GQA_M8_WORKSPACE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+if hasattr(torch.ops._C, "sm70_dflash2_paged_gqa_m8_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash2_paged_gqa_m8_out")
+    def _sm70_dflash2_paged_gqa_m8_out_fake(
+        out: torch.Tensor,
+        q: torch.Tensor,
+        kc: torch.Tensor,
+        vc: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        ws_o: torch.Tensor,
+        ws_ml: torch.Tensor,
+        scale: float,
+        is_causal: bool,
+        window_left: int,
+        window_right: int,
+        splits: int,
+    ) -> None:
+        return None
 
 
 def warm_paged_gqa_m8_workspace(
@@ -386,12 +406,13 @@ def sm70_dflash2_paged_gqa_m8(
     seq_lens = getattr(attn_metadata, "seq_lens", None)
     block_table = getattr(attn_metadata, "block_table", None)
     num_seqs = int(seq_lens.shape[0]) if seq_lens is not None else 0
+    actual_toks = 8 * num_seqs
     if (
         hasattr(torch.ops._C, "sm70_dflash2_paged_gqa_m8_out")
         and num_seqs >= 1
         and int(getattr(attn_metadata, "max_query_len", 0)) == 8
-        and int(getattr(attn_metadata, "num_actual_tokens", 0)) == 8 * num_seqs
-        and q.shape[0] == 8 * num_seqs
+        and int(getattr(attn_metadata, "num_actual_tokens", 0)) == actual_toks
+        and q.shape[0] >= actual_toks
         and out.shape == q.shape
         and q.dtype == out.dtype == torch.float16
         and q.stride(1) == out.stride(1) == 1
@@ -432,9 +453,13 @@ def sm70_dflash2_paged_gqa_m8(
             and (vc.data_ptr() & 15) == 0
         ):
             ws_o, ws_ml = ws
+            q_active = q if q.shape[0] == actual_toks else q[:actual_toks]
+            out_active = out if out.shape[0] == actual_toks else out[:actual_toks]
+            if out.shape[0] > actual_toks:
+                out[actual_toks:].zero_()
             torch.ops._C.sm70_dflash2_paged_gqa_m8_out(
-                out,
-                q,
+                out_active,
+                q_active,
                 kc,
                 vc,
                 block_table[:num_seqs],
