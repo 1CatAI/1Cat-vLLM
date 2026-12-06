@@ -31,6 +31,13 @@ MAX_GRAPHS = 24
 # Capture allocates outside the budget. Reserve ~1.5 GiB headroom so C=8 graph
 # capture succeeds reliably on 32 GiB cards (both NVFP4 and FP8).
 CAPTURE_HEADROOM_BYTES = 3 << 29
+_REQ_PARAM_KEYS = ("temperature", "top_k", "top_p", "min_p", "seeds")
+_PEN_PARAM_KEYS = ("repetition_penalty", "frequency_penalty", "presence_penalty")
+_EXPECTED_CU_NP: dict[tuple[int, int], np.ndarray] = {
+    (reqs, rows_per_req): np.arange(reqs + 1, dtype=np.int32) * rows_per_req
+    for rows_per_req in SUPPORTED_ROWS_PER_REQUEST
+    for reqs in range(1, MAX_GRAPH_REQUESTS + 1)
+}
 
 
 @triton.jit
@@ -136,13 +143,18 @@ def _copy_dense_slot(
     source_pointer,
     destination,
     mapping,
+    guard_ptr,
     destination_stride: tl.constexpr,
     slot_size: tl.constexpr,
     block: tl.constexpr,
+    HAS_GUARD: tl.constexpr = False,
 ):
     # The source address is refreshed with the current request's inputs.
     # Only the reference branch reads dense proposals; compact rounds incur
     # no full-vocabulary copy, and inactive request slots are never copied.
+    if HAS_GUARD:  # noqa: SIM102
+        if tl.load(guard_ptr) == 0:
+            return
     source = tl.load(source_pointer).to(destination.dtype)
     request = tl.load(mapping + tl.program_id(0))
     offsets = tl.program_id(1) * block + tl.arange(0, block)
@@ -154,12 +166,134 @@ def _copy_dense_slot(
     )
 
 
-def _capture_headroom(device: torch.device) -> bool:
-    free, _ = torch.cuda.mem_get_info(device)
+@triton.jit
+def _prepare_predicated_ref_flags_kernel(
+    flags_ptr,
+    any_ref_ptr,
+    req_ref_i32_ptr,
+    row_certified_i32_ptr,
+    row_ref_bool_ptr,
+    counters_ptr,
+    NUM_REQS: tl.constexpr,
+    ROWS_PER_REQ: tl.constexpr,
+):
+    # Single-CTA reduction over <= 64 rows to populate predicated fallback
+    # masks for the plain CUDA graph (no CUDA conditional-graph node).
+    any_ref = tl.zeros((), dtype=tl.int32)
+    r_offs = tl.arange(0, ROWS_PER_REQ)
+    for req in tl.static_range(NUM_REQS):
+        base = req * ROWS_PER_REQ
+        row_flags = tl.load(flags_ptr + base + r_offs).to(tl.int32)
+        req_ref = (tl.sum(row_flags, axis=0) > 0).to(tl.int32)
+        tl.store(req_ref_i32_ptr + req, req_ref)
+        tl.store(row_certified_i32_ptr + base + r_offs, 1 - req_ref)
+        tl.store(row_ref_bool_ptr + base + r_offs, req_ref > 0)
+        any_ref = any_ref | req_ref
+    tl.store(any_ref_ptr, any_ref)
+    cur = tl.load(counters_ptr + any_ref)
+    tl.store(counters_ptr + any_ref, cur + 1)
+
+
+@triton.jit
+def _masked_temperature_kernel(
+    logits_ptr,
+    logits_stride,
+    expanded_idx_mapping_ptr,
+    temp_ptr,
+    row_ref_bool_ptr,
+    vocab_size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if tl.load(row_ref_bool_ptr + row) == 0:
+        return
+    req = tl.load(expanded_idx_mapping_ptr + row)
+    temp = tl.load(temp_ptr + req).to(tl.float32)
+    if temp == 0.0 or temp == 1.0:
+        return
+    block_idx = tl.program_id(1)
+    offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < vocab_size
+    logits = tl.load(logits_ptr + row * logits_stride + offsets, mask=mask)
+    tl.store(logits_ptr + row * logits_stride + offsets, logits / temp, mask=mask)
+
+
+def _resolve_predicated_plain_backend(model: Any, hidden: torch.Tensor):
+    """Return (lm_head_weight, valid_vocab, hcx_runtime, resolve_op) if supported."""
+    if not (
+        hasattr(torch.ops._C, "sm70_hcx_masked_allgather_f16_to_f32_out")
+        and hasattr(torch.ops._C, "sm70_fp16_masked_head_out")
+    ):
+        return None
+    try:
+        from vllm.models.qwen4_exp.nvidia.sm70_hcx import current_hcx_runtime
+
+        runtime = current_hcx_runtime()
+    except Exception:
+        runtime = None
+    if runtime is None or not runtime.enabled or not runtime.full:
+        return None
+    lm_model = getattr(model, "language_model", model)
+    lm_head = getattr(lm_model, "lm_head", None)
+    if lm_head is None:
+        return None
+    base_head = getattr(lm_head, "head", lm_head)
+    weight = getattr(base_head, "weight", None)
+    if (
+        weight is None
+        or not weight.is_cuda
+        or weight.dtype != torch.float16
+        or weight.ndim != 2
+        or weight.shape[1] not in (2048, 2560, 5120)
+        or weight.shape[0] % 32 != 0
+        or weight.shape[1] != hidden.shape[-1]
+    ):
+        return None
+    lp = getattr(lm_model, "logits_processor", None)
+    if lp is not None and (
+        getattr(lp, "scale", 1.0) != 1.0 or getattr(lp, "soft_cap", None) is not None
+    ):
+        return None
+    try:
+        import vllm._sm70_router_C  # noqa: F401
+
+        resolve_op = getattr(
+            getattr(torch.ops, "vllm_sm70_router", None),
+            "resolve_reference_rows_out",
+            None,
+        )
+    except Exception:
+        resolve_op = None
+    if resolve_op is None:
+        return None
+    valid_vocab = int(getattr(base_head, "org_vocab_size", weight.shape[0] * 4))
+    return weight, valid_vocab, runtime, resolve_op
+
+
+def _capture_headroom_bytes(requests: int, total_bytes: int, has_pools: bool) -> int:
+    # Shared graph pools size once at the largest captured batch; smaller
+    # batches (and C=1 on 16 GiB V100 with ~1.3 GiB free) need far less
+    # driver headroom than the 1.5 GiB reserve tuned for C=8 on 32 GiB cards.
+    if requests <= 1:
+        return 256 << 20
+    if has_pools and requests <= 4:
+        return 256 << 20
+    if requests <= 2:
+        return 384 << 20
+    if requests <= 4:
+        return 512 << 20
+    return CAPTURE_HEADROOM_BYTES if total_bytes >= (24 << 30) else (1024 << 20)
+
+
+def _capture_headroom(
+    device: torch.device, requests: int = MAX_GRAPH_REQUESTS, has_pools: bool = False
+) -> bool:
+    free, total = torch.cuda.mem_get_info(device)
     idle = torch.accelerator.memory_reserved(device) - (
         torch.accelerator.memory_allocated(device)
     )
-    return free + idle >= CAPTURE_HEADROOM_BYTES
+    need = _capture_headroom_bytes(requests, total, has_pools)
+    return free + idle >= need
 
 
 def _all_ranks_support(status: int) -> bool:
@@ -211,12 +345,14 @@ class _RejectionGraph:
         batch,
         sparse,
         penalties,
+        has_top_p: bool = True,
         rows_per_request: int = ROWS_PER_REQUEST,
     ):
         self.requests = batch.num_reqs
         self.rows_per_request = rows_per_request
-        # Penalties are a trace constant: graphs without them launch no kernel.
+        # Penalties and top_p presence are trace constants.
         self.penalties = penalties
+        self.has_top_p = has_top_p
         rows = self.requests * self.rows_per_request
         self.hidden = torch.empty_like(hidden)
         self.inputs = torch.empty_like(batch.input_ids[:rows])
@@ -258,8 +394,74 @@ class _RejectionGraph:
             (self.requests, self.rows_per_request), dtype=torch.int64
         )
         self.count = self.inputs.new_empty(self.requests, dtype=torch.int32)
+        self._out_ring = [torch.empty_like(self.output) for _ in range(4)]
+        self._cnt_ring = [torch.empty_like(self.count) for _ in range(4)]
+        self._ring_idx = 0
         self.counters = self.inputs.new_zeros(2, dtype=torch.int64)
         self.request_id: tuple[Any, ...] | None = None
+        self._predicated_backend = _resolve_predicated_plain_backend(model, hidden)
+        self.use_predicated_plain = self._predicated_backend is not None
+        if self.use_predicated_plain:
+            self.any_ref = self.inputs.new_zeros(1, dtype=torch.int32)
+            self.req_ref_i32 = self.inputs.new_zeros(self.requests, dtype=torch.int32)
+            self.row_certified_i32 = self.inputs.new_ones(rows, dtype=torch.int32)
+            self.row_ref_bool = self.inputs.new_zeros(rows, dtype=torch.bool)
+            self.expanded_topk = self.inputs.new_empty(rows, dtype=torch.int32)
+            self.expanded_topp = self.inputs.new_empty(rows, dtype=torch.float32)
+            weight, _, _, _ = self._predicated_backend
+            local_vocab = int(weight.shape[0])
+            full_vocab = local_vocab * 4
+            scratch = getattr(rejection, "_sm70_dflash2_predicated_scratch", None)
+            if (
+                scratch is None
+                or scratch[0].shape[0] < rows
+                or scratch[0].shape[1] != local_vocab
+            ):
+                local_buf = torch.empty(
+                    (rows, local_vocab), dtype=torch.float16, device=hidden.device
+                )
+                full_buf = torch.empty(
+                    (rows, full_vocab), dtype=torch.float32, device=hidden.device
+                )
+                scratch = (local_buf, full_buf)
+                rejection._sm70_dflash2_predicated_scratch = scratch
+            self._local_logits_f16 = scratch[0][:rows]
+            self._full_logits_f32 = scratch[1][:rows]
+        else:
+            self.any_ref = None
+            self.req_ref_i32 = None
+            self.row_certified_i32 = None
+            self.row_ref_bool = None
+            self.expanded_topk = None
+            self.expanded_topp = None
+            self._local_logits_f16 = None
+            self._full_logits_f32 = None
+        self._fused_lm_head = None
+        self._use_fused_tp4_merge_reject = False
+        if (
+            self.use_predicated_plain
+            and self.requests == 1
+            and self.rows_per_request == 8
+            and not self.penalties
+            and hasattr(torch.ops._C, "sm70_dflash2_tp4_merge_and_reject_out")
+            and int(self.sampler.sampling_states.vocab_size) < (1 << 24)
+            and self.sparse[0].ndim == 3
+            and self.sparse[0].shape[1] == 7
+            and 1 <= self.sparse[0].shape[2] <= 64
+            and self.sparse[0].dtype == torch.int64
+            and self.sparse[1].dtype == torch.float32
+            and self.inputs.dtype == torch.int32
+            and self.positions.dtype == torch.int64
+            and self.mapping.dtype == torch.int32
+        ):
+            lm_model = getattr(model, "language_model", model)
+            lm_head = getattr(lm_model, "lm_head", None)
+            if (
+                lm_head is not None
+                and hasattr(lm_head, "maybe_get_sm70_dflash2_top20")
+                and getattr(lm_head, "bias", None) is None
+            ):
+                self._fused_lm_head = lm_head
         # `reference` and `compact` are mutually exclusive conditional branches
         # attached to `prefix`, so they can safely share one branch pool.
         pools = getattr(rejection, "_sm70_dflash2_graph_pools", None)
@@ -270,9 +472,41 @@ class _RejectionGraph:
         self.ids: torch.Tensor | None = None
         self.values: torch.Tensor | None = None
         self.fallback: Any = None
-        self.prefix = torch.cuda.CUDAGraph(keep_graph=True)
-        self.reference = torch.cuda.CUDAGraph(keep_graph=True)
-        self.compact = torch.cuda.CUDAGraph(keep_graph=True)
+        self.prefix = torch.cuda.CUDAGraph(keep_graph=not self.use_predicated_plain)
+        self.reference = (
+            None if self.use_predicated_plain else torch.cuda.CUDAGraph(keep_graph=True)
+        )
+        self.compact = (
+            None if self.use_predicated_plain else torch.cuda.CUDAGraph(keep_graph=True)
+        )
+        self._has_cpp_prepare = hasattr(torch.ops._C, "sm70_sampler_graph_prepare_out")
+        self._has_cpp_copy_out = hasattr(torch.ops._C, "sm70_sampler_graph_copy_out")
+        self._logged = False
+        self._last_req_ids: list[str] | None = None
+        pc = self._parameter_copies
+        self._fused_params = all(k in pc for k in _REQ_PARAM_KEYS) and (
+            not self.penalties or all(k in pc for k in _PEN_PARAM_KEYS)
+        )
+        if self._fused_params:
+            self._src_temp, self._dst_temp = pc["temperature"]
+            self._src_topk, self._dst_topk = pc["top_k"]
+            self._src_topp, self._dst_topp = pc["top_p"]
+            self._src_minp, self._dst_minp = pc["min_p"]
+            self._src_seeds, self._dst_seeds = pc["seeds"]
+            if self.penalties:
+                self._src_rep, self._dst_rep = pc["repetition_penalty"]
+                self._src_freq, self._dst_freq = pc["frequency_penalty"]
+                self._src_pres, self._dst_pres = pc["presence_penalty"]
+            else:
+                self._src_rep = self._src_freq = self._src_pres = None
+                self._dst_rep = self._dst_freq = self._dst_pres = self.mapping
+        else:
+            self._src_temp = self._src_topk = self._src_topp = None
+            self._src_minp = self._src_seeds = None
+            self._src_rep = self._src_freq = self._src_pres = None
+            self._dst_temp = self._dst_topk = self._dst_topp = self.mapping
+            self._dst_minp = self._dst_seeds = self.mapping
+            self._dst_rep = self._dst_freq = self._dst_pres = self.mapping
         self.sampler.sampling_states.capture_mode = True
         self.prepare(hidden, batch, sparse)
 
@@ -284,92 +518,141 @@ class _RejectionGraph:
     def prepare(self, hidden, batch, sparse):
         # UVA pools rotate their GPU aliases. Refresh active request slots in
         # fixed graph-owned tensors inside _prepare_request (0 extra launches).
-        pc = self._parameter_copies
-        req_keys = ("temperature", "top_k", "top_p", "min_p", "seeds")
-        pen_keys = ("repetition_penalty", "frequency_penalty", "presence_penalty")
-        fused_params = all(k in pc for k in req_keys) and (
-            not self.penalties or all(k in pc for k in pen_keys)
-        )
+        fused_params = self._fused_params
         if not fused_params:
-            for name, (source, tensor) in pc.items():
-                if not self.penalties and name in pen_keys:
+            for name, (source, tensor) in self._parameter_copies.items():
+                if not self.penalties and name in _PEN_PARAM_KEYS:
                     continue
                 tensor.copy_(source.gpu)
         ids, values = sparse
         fixed_ids, fixed_values = self.sparse
-        _prepare_hidden[(triton.cdiv(hidden.numel(), 1024),)](
-            hidden,
-            self.hidden,
-            self.speculator.draft_logits,
-            self.dense_pointer,
-            hidden.numel(),
-            1024,
-            num_warps=4,
-        )
         dummy = self.mapping
         if fused_params:
-            s_temp, d_temp = pc["temperature"][0].gpu, pc["temperature"][1]
-            s_topk, d_topk = pc["top_k"][0].gpu, pc["top_k"][1]
-            s_topp, d_topp = pc["top_p"][0].gpu, pc["top_p"][1]
-            s_minp, d_minp = pc["min_p"][0].gpu, pc["min_p"][1]
-            s_seeds, d_seeds = pc["seeds"][0].gpu, pc["seeds"][1]
+            s_temp, d_temp = self._src_temp.gpu, self._dst_temp
+            s_topk, d_topk = self._src_topk.gpu, self._dst_topk
+            s_topp, d_topp = self._src_topp.gpu, self._dst_topp
+            s_minp, d_minp = self._src_minp.gpu, self._dst_minp
+            s_seeds, d_seeds = self._src_seeds.gpu, self._dst_seeds
             if self.penalties:
-                s_rep, d_rep = (
-                    pc["repetition_penalty"][0].gpu,
-                    pc["repetition_penalty"][1],
-                )
-                s_freq, d_freq = (
-                    pc["frequency_penalty"][0].gpu,
-                    pc["frequency_penalty"][1],
-                )
-                s_pres, d_pres = (
-                    pc["presence_penalty"][0].gpu,
-                    pc["presence_penalty"][1],
-                )
+                s_rep, d_rep = self._src_rep.gpu, self._dst_rep
+                s_freq, d_freq = self._src_freq.gpu, self._dst_freq
+                s_pres, d_pres = self._src_pres.gpu, self._dst_pres
             else:
                 s_rep = d_rep = s_freq = d_freq = s_pres = d_pres = dummy
         else:
             s_temp = d_temp = s_topk = d_topk = s_topp = d_topp = dummy
             s_minp = d_minp = s_seeds = d_seeds = dummy
             s_rep = d_rep = s_freq = d_freq = s_pres = d_pres = dummy
-        _prepare_request[(self.requests,)](
-            batch.input_ids,
-            self.inputs,
-            batch.positions,
-            self.positions,
-            batch.idx_mapping,
-            self.mapping,
-            self.expanded,
-            ids,
-            fixed_ids,
-            values,
-            fixed_values,
-            s_temp,
-            d_temp,
-            s_topk,
-            d_topk,
-            s_topp,
-            d_topp,
-            s_minp,
-            d_minp,
-            s_seeds,
-            d_seeds,
-            s_rep,
-            d_rep,
-            s_freq,
-            d_freq,
-            s_pres,
-            d_pres,
-            ids.shape[1] * ids.shape[2],
-            ids.stride(0),
-            fixed_ids.stride(0),
-            self.rows_per_request,
-            triton.next_power_of_2(ids.shape[1] * ids.shape[2]),
-            fused_params,
-            bool(fused_params and self.penalties),
-            num_warps=1,
-        )
-        # Dense proposals are accessed indirectly inside a conditional body.
+
+        if (
+            self._has_cpp_prepare
+            and batch.input_ids.dtype == torch.int32
+            and batch.positions.dtype == torch.int64
+            and ids.dtype == torch.int64
+            and values.dtype == torch.float32
+            and (hidden.numel() * hidden.element_size()) % 16 == 0
+        ):
+            torch.ops._C.sm70_sampler_graph_prepare_out(
+                hidden,
+                self.hidden,
+                self.speculator.draft_logits,
+                self.dense_pointer,
+                batch.input_ids,
+                self.inputs,
+                batch.positions,
+                self.positions,
+                batch.idx_mapping,
+                self.mapping,
+                self.expanded,
+                ids,
+                fixed_ids,
+                values,
+                fixed_values,
+                s_temp,
+                d_temp,
+                s_topk,
+                d_topk,
+                s_topp,
+                d_topp,
+                s_minp,
+                d_minp,
+                s_seeds,
+                d_seeds,
+                self.expanded_topk,
+                self.expanded_topp,
+                s_rep,
+                d_rep,
+                s_freq,
+                d_freq,
+                s_pres,
+                d_pres,
+                self.requests,
+                self.rows_per_request,
+                bool(fused_params),
+                bool(fused_params and self.penalties),
+            )
+            if not fused_params and self.expanded_topk is not None:
+                self.expanded_topk.copy_(
+                    self.sampler.sampling_states.top_k.gpu[self.expanded]
+                )
+                self.expanded_topp.copy_(
+                    self.sampler.sampling_states.top_p.gpu[self.expanded]
+                )
+        else:
+            _prepare_hidden[(triton.cdiv(hidden.numel(), 1024),)](
+                hidden,
+                self.hidden,
+                self.speculator.draft_logits,
+                self.dense_pointer,
+                hidden.numel(),
+                1024,
+                num_warps=4,
+            )
+            _prepare_request[(self.requests,)](
+                batch.input_ids,
+                self.inputs,
+                batch.positions,
+                self.positions,
+                batch.idx_mapping,
+                self.mapping,
+                self.expanded,
+                ids,
+                fixed_ids,
+                values,
+                fixed_values,
+                s_temp,
+                d_temp,
+                s_topk,
+                d_topk,
+                s_topp,
+                d_topp,
+                s_minp,
+                d_minp,
+                s_seeds,
+                d_seeds,
+                s_rep,
+                d_rep,
+                s_freq,
+                d_freq,
+                s_pres,
+                d_pres,
+                ids.shape[1] * ids.shape[2],
+                ids.stride(0),
+                fixed_ids.stride(0),
+                self.rows_per_request,
+                triton.next_power_of_2(ids.shape[1] * ids.shape[2]),
+                fused_params,
+                bool(fused_params and self.penalties),
+                num_warps=1,
+            )
+            if self.expanded_topk is not None:
+                self.expanded_topk.copy_(
+                    self.sampler.sampling_states.top_k.gpu[self.expanded]
+                )
+                self.expanded_topp.copy_(
+                    self.sampler.sampling_states.top_p.gpu[self.expanded]
+                )
+        # Dense proposals are accessed indirectly inside the graph body.
         # Record their consumer stream for replaced/eager tensor lifetimes.
         self.speculator.draft_logits.record_stream(torch.cuda.current_stream())
 
@@ -415,9 +698,11 @@ class _RejectionGraph:
             self.dense_pointer,
             self.draft_logits,
             self.mapping,
+            self.mapping,
             self.draft_logits.stride(0),
             slot_size,
             4096,
+            HAS_GUARD=False,
             num_warps=4,
         )
         logits = self.fallback()
@@ -433,7 +718,7 @@ class _RejectionGraph:
             self.inputs,
             self.local,
         )
-        output, count = rejection_sample(
+        rejection_sample(
             processed,
             self.draft_logits,
             self.inputs,
@@ -446,15 +731,15 @@ class _RejectionGraph:
             states.seeds.gpu,
             self.rejection.num_speculative_steps,
             use_fp64=sampler.use_fp64_gumbel,
+            out_sampled=self.output,
+            out_num_sampled=self.count,
         )
-        self.output.copy_(output)
-        self.count.copy_(count)
 
     def _compact(self):
         sampler = self.sampler
         states = sampler.sampling_states
         ids, values = self.sparse
-        output, count = dflash2_sparse_topk_rejection_sample(
+        dflash2_sparse_topk_rejection_sample(
             self.ids,
             self.values,
             ids,
@@ -469,14 +754,219 @@ class _RejectionGraph:
             self.rejection.num_speculative_steps,
             use_fp64=sampler.use_fp64_gumbel,
             target_top_k=20,
+            out_sampled=self.output,
+            out_num_sampled=self.count,
         )
-        self.output.copy_(output)
-        self.count.copy_(count)
+
+    def _probe_local_for_fused(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self._fused_lm_head is None:
+            return None
+        rev_fn = getattr(torch.ops._C, "sm70_fp16_head_vocab_revision", None)
+        can_defer = rev_fn is not None and int(rev_fn()) >= 4
+        bounded_ref = getattr(self._fused_lm_head, "_sm70_bounded_head_ref", None)
+        bounded = bounded_ref() if bounded_ref is not None else None
+        if can_defer and bounded is not None:
+            local_candidates = bounded.maybe_get_sm70_dflash2_top20(
+                self.hidden, 24, None, defer_sentinel=True
+            )
+        else:
+            local_candidates = self._fused_lm_head.maybe_get_sm70_dflash2_top20(
+                self.hidden, 24, None
+            )
+        if local_candidates is None:
+            return None
+        local_vals, local_ids = local_candidates
+        if (
+            local_vals.shape != (8, 24)
+            or local_ids.shape != (8, 24)
+            or local_vals.dtype != torch.float32
+            or local_ids.dtype != torch.int64
+        ):
+            return None
+        return local_vals.contiguous(), local_ids.contiguous()
+
+    def _run_fused_merge_and_reject(
+        self, local_vals: torch.Tensor, local_ids: torch.Tensor
+    ) -> None:
+        assert self._predicated_backend is not None
+        _, _, runtime, _ = self._predicated_backend
+        sampler = self.sampler
+        states = sampler.sampling_states
+        draft_ids, draft_logits = self.sparse
+        torch.ops._C.sm70_dflash2_tp4_merge_and_reject_out(
+            self.output,
+            self.count,
+            self.any_ref,
+            self.req_ref_i32,
+            self.row_certified_i32,
+            self.row_ref_bool,
+            self.counters,
+            local_vals,
+            local_ids,
+            draft_ids,
+            draft_logits,
+            self.inputs,
+            self.positions,
+            self.mapping,
+            states.temperature.gpu,
+            states.top_p.gpu,
+            states.seeds.gpu,
+            runtime.col_ag_buffers,
+            runtime.col_ag_seq,
+            runtime.logical_rank,
+            bool(sampler.use_fp64_gumbel),
+        )
+
+    def _prepare_predicated_flags(self):
+        _prepare_predicated_ref_flags_kernel[(1,)](
+            self.flags,
+            self.any_ref,
+            self.req_ref_i32,
+            self.row_certified_i32,
+            self.row_ref_bool,
+            self.counters,
+            NUM_REQS=self.requests,
+            ROWS_PER_REQ=self.rows_per_request,
+            num_warps=1,
+        )
+
+    def _dense_predicated(self):
+        """Predicated exact full-vocabulary fallback inside a plain CUDA graph.
+
+        Avoids CUDA 12.8 conditional graph nodes (which force an 8-kernel
+        submission stall across Volta SM70 graphs while in flight). Every
+        kernel exits on line 1 when no row needs reference fallback (~15 us).
+        """
+        assert self._predicated_backend is not None
+        weight, valid_vocab, runtime, resolve_op = self._predicated_backend
+        sampler = self.sampler
+        states = sampler.sampling_states
+        slot_size = self.draft_logits.shape[1] * self.draft_logits.shape[2]
+        _copy_dense_slot[(self.requests, triton.cdiv(slot_size, 4096))](
+            self.dense_pointer,
+            self.draft_logits,
+            self.mapping,
+            self.any_ref,
+            self.draft_logits.stride(0),
+            slot_size,
+            4096,
+            HAS_GUARD=True,
+            num_warps=4,
+        )
+        torch.ops._C.sm70_fp16_masked_head_out(
+            self._local_logits_f16,
+            self.hidden,
+            weight,
+            self.row_certified_i32,
+            True,
+        )
+        torch.ops._C.sm70_hcx_masked_allgather_f16_to_f32_out(
+            self._full_logits_f32,
+            self._local_logits_f16,
+            self.any_ref,
+            runtime.col_ag_buffers,
+            runtime.col_ag_seq,
+            runtime.logical_rank,
+            valid_vocab,
+        )
+        vocab_size = int(states.vocab_size)
+        logits = (
+            self._full_logits_f32
+            if self._full_logits_f32.shape[1] == vocab_size
+            else self._full_logits_f32[:, :vocab_size]
+        )
+        if self.penalties:
+            from vllm.v1.worker.gpu.sample.penalties import apply_penalties
+
+            pen = sampler.penalties_state
+            apply_penalties(
+                logits,
+                self.expanded,
+                self.inputs,
+                self.local,
+                pen.repetition_penalty.gpu,
+                pen.frequency_penalty.gpu,
+                pen.presence_penalty.gpu,
+                pen.prompt_bin_mask,
+                pen.output_bin_counts,
+                row_guard=self.row_ref_bool,
+            )
+        _masked_temperature_kernel[(logits.shape[0], triton.cdiv(vocab_size, 8192))](
+            logits,
+            logits.stride(0),
+            self.expanded,
+            states.temperature.gpu,
+            self.row_ref_bool,
+            vocab_size,
+            BLOCK_SIZE=8192,
+        )
+        resolve_op(
+            logits,
+            logits,
+            self.row_ref_bool,
+            self.expanded_topk,
+            self.expanded_topp,
+            float("-inf"),
+            True,
+            bool(self.has_top_p),
+        )
+        rejection_sample(
+            logits,
+            self.draft_logits,
+            self.inputs,
+            self.cu,
+            self.positions,
+            self.mapping,
+            self.expanded,
+            self.local,
+            states.temperature.gpu,
+            states.seeds.gpu,
+            self.rejection.num_speculative_steps,
+            use_fp64=sampler.use_fp64_gumbel,
+            row_guard=self.row_ref_bool,
+            req_guard=self.req_ref_i32,
+            out_sampled=self.output,
+            out_num_sampled=self.count,
+        )
 
     def capture(self):
         # Sampling is stateless in seed/position. Warmup writes only the private
         # outputs and does not advance request state or proposal random streams.
         pool_prefix, pool_branch = self.pools
+        if self.use_predicated_plain:
+            with graph_capture(device=self.hidden.device):
+                local_pair = self._probe_local_for_fused()
+                use_fused = _all_ranks_support(0 if local_pair is not None else 801)
+                if use_fused:
+                    assert local_pair is not None
+                    self._run_fused_merge_and_reject(*local_pair)
+                else:
+                    if not _all_ranks_support(0 if self._probe() else 801):
+                        self._clear_transient()
+                        return False
+                    self._prepare_predicated_flags()
+                    self._compact()
+                self._use_fused_tp4_merge_reject = use_fused
+                self._dense_predicated()
+                self._clear_transient()
+                torch.accelerator.synchronize(self.hidden.device)
+                torch.accelerator.empty_cache()
+                with torch.cuda.graph(self.prefix, pool=pool_prefix):
+                    if use_fused:
+                        local_pair = self._probe_local_for_fused()
+                        assert local_pair is not None
+                        self._run_fused_merge_and_reject(*local_pair)
+                    else:
+                        self._probe()
+                        self._prepare_predicated_flags()
+                        self._compact()
+                    self._dense_predicated()
+                self._clear_transient()
+            self.counters.zero_()
+            return True
+
         with graph_capture(device=self.hidden.device):
             if not _all_ranks_support(0 if self._probe() else 801):
                 self._clear_transient()
@@ -493,10 +983,20 @@ class _RejectionGraph:
             with torch.cuda.graph(self.compact, pool=pool_branch):
                 self._compact()
             self._clear_transient()
+        assert (
+            self.prefix is not None
+            and self.reference is not None
+            and self.compact is not None
+        )
         status = torch.ops._C.sm70_sampler_graph_prepare_collective(
             self.flags, self.reference.raw_cuda_graph()
         )
         if not _all_ranks_support(status):
+            logger.warning(
+                "DFlash2 sampler graph prepare_collective failed (reqs=%d, status=%d)",
+                self.requests,
+                status,
+            )
             return False
         status = torch.ops._C.sm70_sampler_graph_attach_branch(
             self.flags,
@@ -506,24 +1006,48 @@ class _RejectionGraph:
             self.counters,
         )
         if not _all_ranks_support(status):
+            logger.warning(
+                "DFlash2 sampler graph attach_branch failed (reqs=%d, status=%d)",
+                self.requests,
+                status,
+            )
             return False
         status = 0
         try:
             self.prefix.instantiate()
         except RuntimeError as error:
-            logger.debug("CUDA rejected a DFlash2 sampler graph: %s", error)
+            logger.warning(
+                "CUDA rejected a DFlash2 sampler graph (reqs=%d): %s",
+                self.requests,
+                error,
+            )
             status = 801
         return _all_ranks_support(status)
 
     def replay(self, hidden, batch, sparse):
-        request_id = tuple(batch.req_ids)
-        if request_id != self.request_id:
+        req_ids = batch.req_ids
+        if req_ids != self._last_req_ids:
             self.counters.zero_()
-            self.request_id = request_id
+            self._last_req_ids = list(req_ids)
+            self.request_id = tuple(req_ids)
         self.prepare(hidden, batch, sparse)
         self.prefix.replay()
-        # AsyncOutput copies on another stream. Give it independent storage so
-        # the next graph replay cannot overwrite a still-pending output copy.
+        # AsyncOutput copies on another stream. Copy into a 4-slot pre-allocated
+        # output ring in a single 1-CTA kernel (zero allocations, zero Memcpy gap).
+        if self._has_cpp_copy_out:
+            slot = self._ring_idx
+            self._ring_idx = (slot + 1) & 3
+            out_ids = self._out_ring[slot]
+            out_cnt = self._cnt_ring[slot]
+            torch.ops._C.sm70_sampler_graph_copy_out(
+                out_ids, out_cnt, self.output, self.count
+            )
+            return SamplerOutput(
+                sampled_token_ids=out_ids,
+                num_sampled=out_cnt,
+                logprobs_tensors=None,
+                num_nans=None,
+            )
         return SamplerOutput(
             sampled_token_ids=self.output.clone(),
             num_sampled=self.count.clone(),
@@ -544,56 +1068,79 @@ def try_graph_rejection(
 ) -> SamplerOutput | None:
     """Caller has checked the positive-temperature compact sampling contract."""
     rows_per_req = int(rejection.num_speculative_steps) + 1
+    num_reqs = getattr(batch, "num_reqs", 0)
+    rows = num_reqs * rows_per_req
     if (
         rows_per_req not in SUPPORTED_ROWS_PER_REQUEST
-        or not 1 <= getattr(batch, "num_reqs", 0) <= MAX_GRAPH_REQUESTS
-        or batch.num_tokens != batch.num_reqs * rows_per_req
-        or hidden.shape[0] != batch.num_reqs * rows_per_req
-        or not np.array_equal(
-            batch.cu_num_logits_np,
-            np.arange(batch.num_reqs + 1) * rows_per_req,
-        )
-        or get_tensor_model_parallel_world_size() != 4
+        or not 1 <= num_reqs <= MAX_GRAPH_REQUESTS
+        or batch.num_tokens != rows
+        or hidden.shape[0] != rows
+    ):
+        return None
+    cu_np = batch.cu_num_logits_np
+    if num_reqs == 1:
+        if cu_np.shape[0] != 2 or int(cu_np[0]) != 0 or int(cu_np[1]) != rows_per_req:
+            return None
+    elif not np.array_equal(cu_np, _EXPECTED_CU_NP[(num_reqs, rows_per_req)]):
+        return None
+    if (
+        get_tensor_model_parallel_world_size() != 4
         or not hasattr(model, "get_topk_tokens_and_logits_with_fallback")
         or not hasattr(torch.ops._C, "sm70_sampler_graph_prepare_collective")
         or rejection.sampler.sampling_states.vocab_size < 32768
-        or not all(
-            t.is_contiguous() for t in (hidden, speculator.draft_logits, *sparse)
+        or not (
+            hidden.is_contiguous()
+            and speculator.draft_logits.is_contiguous()
+            and sparse[0].is_contiguous()
+            and sparse[1].is_contiguous()
         )
         or sparse[0].stride(0) != sparse[1].stride(0)
     ):
         return None
-    rows = batch.num_reqs * rows_per_req
     states = rejection.sampler.sampling_states
     idx = batch.idx_mapping_np
-    penalties = bool(np.any(rejection.sampler.penalties_state.use_penalty[idx]))
+    if num_reqs == 1:
+        idx0 = int(idx[0])
+        penalties = bool(rejection.sampler.penalties_state.use_penalty[idx0])
+        has_top_p = float(states.top_p.np[idx0]) != 1.0
+    else:
+        penalties = bool(np.any(rejection.sampler.penalties_state.use_penalty[idx]))
+        has_top_p = bool(np.any(states.top_p.np[idx] != 1.0))
     # CPU dispatch choices are trace constants; numeric parameters and request
     # slots remain live GPU inputs. Private input storage makes cache decisions
     # independent of the allocator and the target graph's output lifetime.
-    tensors = (
-        hidden,
-        batch.input_ids[:rows],
-        batch.positions[:rows],
-        speculator.draft_logits,
-        *sparse,
-    )
+    input_ids_rows = batch.input_ids[:rows]
+    positions_rows = batch.positions[:rows]
+    draft_logits = speculator.draft_logits
+    sp0, sp1 = sparse
     key = (
         id(model),
         id(speculator),
         hidden.dtype,
-        bool(np.any(states.top_p.np[idx] != 1.0)),
+        has_top_p,
         rejection.sampler.use_fp64_gumbel,
         penalties,
-        tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in tensors),
+        (
+            (hidden.dtype, hidden.shape, hidden.stride()),
+            (input_ids_rows.dtype, input_ids_rows.shape, input_ids_rows.stride()),
+            (positions_rows.dtype, positions_rows.shape, positions_rows.stride()),
+            (draft_logits.dtype, draft_logits.shape, draft_logits.stride()),
+            (sp0.dtype, sp0.shape, sp0.stride()),
+            (sp1.dtype, sp1.shape, sp1.stride()),
+        ),
     )
     graphs = getattr(rejection, "_sm70_dflash2_rejection_graphs", None)
     if graphs is None:
         graphs = rejection._sm70_dflash2_rejection_graphs = {}
-    if key not in graphs:
+    graph = graphs.get(key, False)
+    if graph is False:
         if len(graphs) >= MAX_GRAPHS:
             # Bound graph storage for unexpected shape/contract combinations.
             return None
-        if not _all_ranks_support(0 if _capture_headroom(hidden.device) else 801):
+        has_pools = getattr(rejection, "_sm70_dflash2_graph_pools", None) is not None
+        if not _all_ranks_support(
+            0 if _capture_headroom(hidden.device, num_reqs, has_pools) else 801
+        ):
             graphs[key] = None
             return None
         candidate = _RejectionGraph(
@@ -604,16 +1151,25 @@ def try_graph_rejection(
             batch,
             sparse,
             penalties,
+            has_top_p=has_top_p,
             rows_per_request=rows_per_req,
         )
-        graphs[key] = candidate if candidate.capture() else None
-    graph = graphs[key]
+        graph = candidate if candidate.capture() else None
+        graphs[key] = graph
     if graph is None or pre_capture_only:
         return None
     rejection.sm70_dflash2_reference_counts = graph.counters
-    logger.info_once(
-        "DFlash2 compact/reference rejection uses device-side graph dispatch."
-    )
+    if not graph._logged:
+        graph._logged = True
+        if graph.use_predicated_plain:
+            logger.info_once(
+                "DFlash2 compact/reference rejection uses predicated plain CUDA graph "
+                "(zero conditional nodes)."
+            )
+        else:
+            logger.info_once(
+                "DFlash2 compact/reference rejection uses device-side graph dispatch."
+            )
     return graph.replay(hidden, batch, sparse)
 
 
@@ -739,3 +1295,12 @@ def pre_capture_dflash2_sampler_graphs(
         penalties.use_penalty[:max_reqs] = saved_use_pen
         torch.accelerator.synchronize(device)
         torch.accelerator.empty_cache()
+        graphs = getattr(rejection, "_sm70_dflash2_rejection_graphs", None) or {}
+        captured = sum(1 for g in graphs.values() if g is not None)
+        free_mib = torch.cuda.mem_get_info(device)[0] >> 20
+        logger.info(
+            "SM70 DFlash2 sampler graphs pre-captured: %d/%d (driver_free=%d MiB)",
+            captured,
+            len(graphs),
+            free_mib,
+        )

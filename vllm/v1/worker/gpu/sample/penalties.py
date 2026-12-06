@@ -120,9 +120,14 @@ def _penalties_kernel(
     output_bin_counts_ptr,
     output_bin_counts_stride,
     vocab_size,
+    row_guard_ptr,
     BLOCK_SIZE: tl.constexpr,
+    HAS_GUARD: tl.constexpr = False,
 ):
     token_idx = tl.program_id(0)
+    if HAS_GUARD:  # noqa: SIM102
+        if tl.load(row_guard_ptr + token_idx) == 0:
+            return
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
     rep_penalty = tl.load(repetition_penalty_ptr + req_state_idx)
     freq_penalty = tl.load(frequency_penalty_ptr + req_state_idx)
@@ -195,6 +200,7 @@ def apply_penalties(
     presence_penalty: torch.Tensor,
     prompt_bin_mask: torch.Tensor,
     output_bin_counts: torch.Tensor,
+    row_guard: torch.Tensor | None = None,
 ) -> None:
     num_tokens, vocab_size = logits.shape
     BLOCK_SIZE = 8192
@@ -213,7 +219,9 @@ def apply_penalties(
         output_bin_counts,
         output_bin_counts.stride(0),
         vocab_size,
+        row_guard if row_guard is not None else expanded_idx_mapping,
         BLOCK_SIZE=BLOCK_SIZE,
+        HAS_GUARD=row_guard is not None,
     )
 
 

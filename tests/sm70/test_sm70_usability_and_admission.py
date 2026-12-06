@@ -605,3 +605,84 @@ def test_preflight_admission_qwen4_ple_offload_modes_on_32gb_host(
         run_sm70_preflight_admission(
             args_ram, model_cfg, hardware=hw_32g, mode="enforce"
         )
+
+
+def test_auto_profile_qwen4_35b_dflash2_zero_config_16gb_and_32gb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    monkeypatch.delenv("CUDA_DISABLE_PERF_BOOST", raising=False)
+    draft_dir = tmp_path / "Qwen4-35B-A3B-DFlash2"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text(
+        json.dumps({"architectures": ["DFlash2DraftModel"]}), encoding="utf-8"
+    )
+
+    def _make_qwen4_cfg():
+        return SimpleNamespace(
+            model="/models/Qwen4-35B-A3B-NVFP4",
+            architectures=["Qwen4MoeForConditionalGeneration"],
+            is_moe=True,
+            max_model_len=1048576,
+            hf_text_config=SimpleNamespace(
+                model_type="qwen4_moe_text",
+                hidden_size=2048,
+                hc_count=4,
+                hc_lowrank=256,
+                layer_types=["linear_attention", "full_attention"],
+            ),
+        )
+
+    # 4x16GB multimodal zero-config: caps max_model_len to 131072 and enables
+    # sharded context_fc + sharded selector codebook + 1024-token blocks.
+    args_16g = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+    )
+    cfg_16g = _make_qwen4_cfg()
+    hw_16g = _make_hw(gpu_count=4, vram_gib=16.0, interconnect="nvlink")
+    hw_16g.driver_version = "580.178.04"
+    rep_16g = resolve_sm70_auto_profile(
+        args_16g,
+        cfg_16g,
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=hw_16g,
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "4"],
+    )
+    assert rep_16g.enabled is True
+    assert args_16g.max_model_len == 131072
+    assert cfg_16g.max_model_len == 131072
+    assert args_16g.block_size == 1024
+    assert args_16g.mamba_block_size == 1024
+    assert args_16g.gpu_memory_utilization == 0.88
+    assert args_16g.speculative_config["method"] == "dflash"
+    assert args_16g.speculative_config["num_speculative_tokens"] == 7
+    assert args_16g.speculative_config["draft_sample_method"] == "probabilistic"
+    assert args_16g.speculative_config["kv_cache_dtype"] == "float16"
+    assert args_16g.speculative_config["sm70_dflash2"]["sharded_context_fc"] is True
+    assert (
+        args_16g.speculative_config["sm70_dflash2"]["sharded_selector_codebook"] is True
+    )
+    assert args_16g.kernel_config.qsa_dense_short_context is True
+    assert os.environ.get("OMP_NUM_THREADS") == "1"
+    assert os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
+    assert os.environ.get("CUDA_DISABLE_PERF_BOOST") is None
+
+    # 4x32GB DFlash2 zero-config: caps default max_model_len to 262144.
+    args_32g = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+    )
+    cfg_32g = _make_qwen4_cfg()
+    resolve_sm70_auto_profile(
+        args_32g,
+        cfg_32g,
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=_make_hw(gpu_count=4, vram_gib=32.0, interconnect="nvlink"),
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "4"],
+    )
+    assert args_32g.max_model_len == 262144
+    assert cfg_32g.max_model_len == 262144

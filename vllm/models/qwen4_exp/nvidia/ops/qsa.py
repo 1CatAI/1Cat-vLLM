@@ -3251,6 +3251,181 @@ _SM70_QSA_GPU_INT8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = 
 _SM70_QSA_GPU_FP16_OP = None
 _SM70_QSA_GPU_FP16_PROBED = False
 _SM70_QSA_GPU_FP16_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_SM70_QSA_SPARSE_M8_OP = None
+_SM70_QSA_SPARSE_M8_PROBED = False
+_SM70_QSA_SPARSE_M8_SPLITS = 40
+_SM70_QSA_SPARSE_M8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_sm70_qsa_sparse_m8_op():
+    global _SM70_QSA_SPARSE_M8_OP, _SM70_QSA_SPARSE_M8_PROBED
+    if _SM70_QSA_SPARSE_M8_PROBED:
+        return _SM70_QSA_SPARSE_M8_OP
+    _SM70_QSA_SPARSE_M8_PROBED = True
+    if not current_platform.is_device_capability(70):
+        return None
+    try:
+        import importlib
+
+        importlib.import_module("vllm._sm70_qsa_device_C")
+        ns = getattr(torch.ops, "vllm_sm70_qsa_device", None)
+        op = getattr(ns, "run_sparse_m8_w8", None)
+        if op is not None:
+            try:
+
+                @torch.library.register_fake("vllm_sm70_qsa_device::run_sparse_m8_w8")
+                def _fake_sparse_m8_w8(
+                    q,
+                    k_cache,
+                    v_cache,
+                    u_blocks,
+                    u_mask,
+                    u_count,
+                    block_table,
+                    positions,
+                    lengths,
+                    out,
+                    gate,
+                    ws_o,
+                    ws_ml,
+                    splits=40,
+                ):
+                    return None
+            except Exception:
+                pass
+        _SM70_QSA_SPARSE_M8_OP = op
+    except Exception:
+        _SM70_QSA_SPARSE_M8_OP = None
+    return _SM70_QSA_SPARSE_M8_OP
+
+
+def sm70_qsa_sparse_m8_supported(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_positions: torch.Tensor | None,
+    sequence_lengths: torch.Tensor | None,
+) -> bool:
+    if _get_sm70_qsa_sparse_m8_op() is None:
+        return False
+    return bool(
+        q.is_cuda
+        and q.ndim == 3
+        and 1 <= q.shape[0] <= 8
+        and 1 <= q.shape[1] <= 32
+        and q.shape[2] == 256
+        and q.dtype == torch.float16
+        and q.stride(2) == 1
+        and k_cache.ndim == 4
+        and v_cache.shape == k_cache.shape
+        and k_cache.shape[2] == 1
+        and k_cache.shape[3] == 256
+        and k_cache.dtype == torch.float16
+        and v_cache.dtype == torch.float16
+        and k_cache.shape[1] % 4 == 0
+        and k_cache.stride(3) == 1
+        and v_cache.stride(3) == 1
+        and k_cache.data_ptr() % 16 == 0
+        and v_cache.data_ptr() % 16 == 0
+        and k_cache.stride(0) % 8 == 0
+        and k_cache.stride(1) % 8 == 0
+        and v_cache.stride(0) % 8 == 0
+        and v_cache.stride(1) % 8 == 0
+        and block_table.ndim == 2
+        and block_table.shape[0] == 1
+        and block_table.dtype == torch.int32
+        and block_table.stride(1) == 1
+        and query_positions is not None
+        and sequence_lengths is not None
+    )
+
+
+def qsa_sparse_m8_w8_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    u_blocks: torch.Tensor,
+    u_mask: torch.Tensor,
+    u_count: torch.Tensor,
+    block_table: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    out: torch.Tensor,
+    output_gate: torch.Tensor | None = None,
+) -> bool:
+    op = _get_sm70_qsa_sparse_m8_op()
+    if op is None or not sm70_qsa_sparse_m8_supported(
+        q, k_cache, v_cache, block_table, query_positions, sequence_lengths
+    ):
+        return False
+    if out.shape != q.shape or out.dtype != torch.float16 or out.stride(2) != 1:
+        return False
+    output_gate_view = (
+        None
+        if output_gate is None
+        else (output_gate if output_gate.shape == q.shape else output_gate.view_as(q))
+    )
+    if output_gate_view is not None and (
+        output_gate_view.dtype != torch.float16 or output_gate_view.stride(2) != 1
+    ):
+        return False
+    pos = (
+        query_positions
+        if query_positions.dtype in (torch.int64, torch.int32)
+        and query_positions.is_contiguous()
+        else query_positions.to(torch.int64).contiguous()
+    )
+    lens = (
+        sequence_lengths
+        if sequence_lengths.dtype == torch.int32 and sequence_lengths.is_contiguous()
+        else sequence_lengths.to(torch.int32).contiguous()
+    )
+    hq = q.shape[1]
+    splits = _SM70_QSA_SPARSE_M8_SPLITS
+    stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
+    ws_key = (q.device, hq, splits, stream_id)
+    cache = workspace_cache("qsa_sparse_m8", _SM70_QSA_SPARSE_M8_WORKSPACES)
+    ws = cache.get(ws_key)
+    if ws is None:
+        ws = (
+            torch.empty(
+                hq * splits * 8 * 256,
+                dtype=torch.float16,
+                device=q.device,
+            ),
+            torch.empty(
+                hq * 8 * splits * 2,
+                dtype=torch.float32,
+                device=q.device,
+            ),
+        )
+        cache[ws_key] = ws
+    retain_for_capture(cache, ws, q)
+    ws_o, ws_ml = ws
+    op(
+        q,
+        k_cache,
+        v_cache,
+        u_blocks,
+        u_mask,
+        u_count,
+        block_table,
+        pos,
+        lens,
+        out,
+        output_gate_view,
+        ws_o,
+        ws_ml,
+        splits,
+    )
+    logger.info_once(
+        "Using SM70 QSA shared-KV all-heads Tensor-Core sparse attention "
+        "(M=%d, HQ=%d).",
+        q.shape[0],
+        hq,
+    )
+    return True
 
 
 def _get_sm70_qsa_gpu_kv_fp16_op():
@@ -3576,7 +3751,11 @@ def qsa_sparse_paged_attention(
             raise ValueError(
                 "QSA DCP must apply its gate after merging partial outputs"
             )
-    output_gate_view = output_gate.view_as(q) if output_gate is not None else None
+    output_gate_view = (
+        None
+        if output_gate is None
+        else (output_gate if output_gate.shape == q.shape else output_gate.view_as(q))
+    )
     if output_gate_view is not None:
         if output_gate_view.dtype != q.dtype or output_gate_view.device != q.device:
             raise ValueError("QSA output gate must match the query dtype and device")
@@ -3996,6 +4175,8 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_mqa_paged",
     "qsa_select_paged_tokens",
+    "qsa_sparse_m8_w8_attention",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
+    "sm70_qsa_sparse_m8_supported",
 ]

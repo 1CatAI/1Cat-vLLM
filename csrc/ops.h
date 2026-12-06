@@ -269,6 +269,13 @@ void fp8_qpn8_hc_dispatch_sm70_out(
     int64_t dense_weight_ptr, torch::Tensor xn, torch::Tensor down_codes,
     torch::Tensor down_scales, torch::Tensor up_codes, torch::Tensor up_scales);
 
+std::vector<torch::Tensor> int4_qpn4_prepare_sm70(torch::Tensor qweight,
+                                                  torch::Tensor scales);
+
+void int4_qpn4_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
+                             torch::Tensor codes, torch::Tensor group_scales,
+                             int64_t split_k);
+
 std::vector<torch::Tensor> nvfp4_qpn4_prepare_sm70(torch::Tensor qweight,
                                                    torch::Tensor scales);
 
@@ -1168,6 +1175,19 @@ void sm70_hcx_out(
     int64_t ofmt, std::optional<torch::Tensor> gz,
     std::optional<torch::Tensor> gw, double geps,
     std::optional<torch::Tensor> gscr, bool local_schedule);
+
+void sm70_hcx_init_sentinel_ar(int64_t ar_ptr, int64_t num_bytes);
+
+void sm70_hcx_h2048_1hop_out(
+    torch::Tensor p0, std::optional<torch::Tensor> p1, torch::Tensor res,
+    torch::Tensor inj, torch::Tensor nw, double eps, torch::Tensor wd_q8,
+    torch::Tensor wd_sc, torch::Tensor wu_q8, torch::Tensor wu_sc,
+    torch::Tensor res_out, torch::Tensor blk_out, torch::Tensor inj_out,
+    torch::Tensor sq, torch::Tensor dpart, torch::Tensor bar, torch::Tensor seq,
+    std::vector<int64_t> ar, std::vector<int64_t> lora, std::vector<int64_t> hb,
+    int64_t rank, std::optional<torch::Tensor> ox,
+    std::optional<torch::Tensor> ocodes, std::optional<torch::Tensor> oscale,
+    int64_t ofmt, bool ar_prepushed);
 
 void sm70_dmv13_out(torch::Tensor x, std::vector<torch::Tensor> codes,
                     std::vector<torch::Tensor> high,

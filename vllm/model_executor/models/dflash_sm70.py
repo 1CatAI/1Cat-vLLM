@@ -19,6 +19,49 @@ from vllm.triton_utils import tl, triton
 DFLASH_SM70_GATE_UP_INPUT_SCALE = 32.0
 DFLASH_SM70_WIDE_OUTPUT_SCALE = 256.0
 
+if hasattr(torch.ops._C, "sm70_dflash_rmsnorm_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_rmsnorm_out")
+    def _sm70_dflash_rmsnorm_out_fake(
+        output, residual_output, x, residual, weight, eps, residual_scale, has_residual
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash_silu_and_mul_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_silu_and_mul_out")
+    def _sm70_dflash_silu_and_mul_out_fake(
+        output, output_scales, gate_up, gate_up_scale
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash_layered_rmsnorm_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_layered_rmsnorm_out")
+    def _sm70_dflash_layered_rmsnorm_out_fake(output, input, weight, eps):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash_grouped_conv_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_grouped_conv_out")
+    def _sm70_dflash_grouped_conv_out_fake(
+        out,
+        hidden_states,
+        delta,
+        base,
+        block_size,
+        num_groups,
+        group_size,
+        taps,
+        output_scale,
+        in_row_scales,
+        in_residual_scale,
+    ):
+        return None
+
 
 @triton.jit
 def _round_fp32_to_bf16_rne(value):
@@ -208,6 +251,15 @@ def dflash_silu_and_mul_sm70(
         device=gate_up.device,
     )
     output_scales = torch.empty(n_rows, dtype=torch.float32, device=gate_up.device)
+    if (
+        n_cols % 8 == 0
+        and n_cols <= 8192
+        and hasattr(torch.ops._C, "sm70_dflash_silu_and_mul_out")
+    ):
+        torch.ops._C.sm70_dflash_silu_and_mul_out(
+            output, output_scales, gate_up, float(gate_up_scale)
+        )
+        return output, output_scales
     block_size = triton.next_power_of_2(n_cols)
     _dflash_silu_and_mul_sm70_kernel[(n_rows,)](
         output,
@@ -308,6 +360,9 @@ def dflash_layered_rms_norm_sm70(
     n_rows = input_.numel() // n_cols
     rows_per_layer = n_rows // num_layers
     output = torch.empty_like(input_)
+    if n_cols == 128 and hasattr(torch.ops._C, "sm70_dflash_layered_rmsnorm_out"):
+        torch.ops._C.sm70_dflash_layered_rmsnorm_out(output, input_, weight, float(eps))
+        return output
     vec_size = 8
     while n_cols % vec_size:
         vec_size //= 2
@@ -382,23 +437,41 @@ class DFlashSM70RMSNorm(nn.Module):
         output = torch.empty_like(x)
         has_residual = residual is not None
         residual_output = (
-            torch.empty_like(x, dtype=torch.float32) if has_residual else output
+            torch.empty_like(x, dtype=torch.float32)
+            if has_residual
+            else x.new_empty((0,), dtype=torch.float32)
         )
         residual_ptr = residual if residual is not None else x
-        block_size = triton.next_power_of_2(self.hidden_size)
-        _dflash_rmsnorm_sm70_kernel[(n_rows,)](
-            output,
-            residual_output,
-            x,
-            residual_ptr,
-            self.weight,
-            n_cols=self.hidden_size,
-            eps=self.variance_epsilon,
-            residual_scale=self.residual_scale,
-            HAS_RESIDUAL=has_residual,
-            BLOCK_SIZE=block_size,
-            num_warps=_num_warps(self.hidden_size),
-        )
+        if (
+            self.hidden_size % 8 == 0
+            and self.hidden_size <= 6144
+            and hasattr(torch.ops._C, "sm70_dflash_rmsnorm_out")
+        ):
+            torch.ops._C.sm70_dflash_rmsnorm_out(
+                output,
+                residual_output,
+                x,
+                residual_ptr,
+                self.weight,
+                float(self.variance_epsilon),
+                float(self.residual_scale),
+                has_residual,
+            )
+        else:
+            block_size = triton.next_power_of_2(self.hidden_size)
+            _dflash_rmsnorm_sm70_kernel[(n_rows,)](
+                output,
+                residual_output,
+                x,
+                residual_ptr,
+                self.weight,
+                n_cols=self.hidden_size,
+                eps=self.variance_epsilon,
+                residual_scale=self.residual_scale,
+                HAS_RESIDUAL=has_residual,
+                BLOCK_SIZE=block_size,
+                num_warps=_num_warps(self.hidden_size),
+            )
         if has_residual:
             return output, residual_output
         return output

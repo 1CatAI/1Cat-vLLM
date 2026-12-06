@@ -332,6 +332,7 @@ class QSAIndexer(nn.Module):
                     else None
                 ),
                 q_positions=q_positions_override,
+                skip_q=not select,
             )
         else:
             # Unfused reference path
@@ -421,6 +422,84 @@ class QSAIndexer(nn.Module):
             seq_lens_cpu_upper_bound=compressed_metadata.seq_lens_cpu_upper_bound,
             q_already_folded8=q_already_folded8,
         )
+
+    def select_from_prepared_q(
+        self,
+        q: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        allow_direct_union: bool = False,
+    ) -> tuple[
+        torch.Tensor | None,
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    ]:
+        """Run compressed-key scoring + Top-K after pre-indexer already prepared `q`."""
+        metadata = self._metadata()
+        if metadata is None:
+            out.fill_(-1)
+            return out, None
+        _, compressed_metadata = metadata
+        compressed_key_cache = self.compressed_key_cache.kv_cache
+        num_tokens = q.shape[0]
+        if (
+            allow_direct_union
+            and self.shared_key_scoring
+            and self.token_topk == 2048
+            and self.compress_ratio == 4
+            and compressed_metadata.block_table.shape[0] == 1
+            and 1 <= num_tokens <= 8
+        ):
+            import math
+
+            from .ops.qsa_shared_key import maybe_shared_key_topk_union
+
+            capacity_columns = (
+                compressed_metadata.block_table.shape[1] * compressed_key_cache.shape[1]
+            )
+            bounded_columns = capacity_columns
+            if (
+                compressed_metadata.max_seq_len is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                live_bound = max(
+                    self.token_topk // self.compress_ratio,
+                    (compressed_metadata.max_seq_len + self.compress_ratio - 1)
+                    // self.compress_ratio,
+                )
+                bounded_columns = min(capacity_columns, ((live_bound + 3) // 4) * 4)
+            union = maybe_shared_key_topk_union(
+                q,
+                compressed_key_cache,
+                compressed_metadata.block_table,
+                compressed_metadata.token_to_req[:num_tokens],
+                compressed_metadata.logical_positions[:num_tokens],
+                compressed_metadata.seq_lens,
+                self.compress_ratio,
+                bounded_columns,
+                math.sqrt(q.shape[2]),
+            )
+            if union is not None:
+                return None, union
+
+        from .ops.qsa import qsa_select_paged_tokens
+
+        selected = qsa_select_paged_tokens(
+            q,
+            compressed_key_cache,
+            compressed_metadata.block_table,
+            compressed_metadata.token_to_req[:num_tokens],
+            compressed_metadata.logical_positions[:num_tokens],
+            compressed_metadata.seq_lens,
+            self.token_topk,
+            self.compress_ratio,
+            out,
+            query_start_loc_cpu=compressed_metadata.query_start_loc_cpu,
+            shared_key_scoring=self.shared_key_scoring,
+            max_seq_len=compressed_metadata.max_seq_len,
+            tp_group=self.prefill_tp_group,
+            seq_lens_cpu_upper_bound=compressed_metadata.seq_lens_cpu_upper_bound,
+        )
+        return selected, None
 
     def write_and_select_rows(
         self,

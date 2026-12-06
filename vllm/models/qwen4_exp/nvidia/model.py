@@ -3,7 +3,6 @@
 """Inference-only Qwen4Exp model."""
 
 import copy
-import os
 from collections.abc import Iterable
 from itertools import islice
 from typing import Any
@@ -729,6 +728,7 @@ def enable_sm70_hcx(
             logger.info_once("SM70 HCX not admitted: %s.", status["reason"])
             return False
     previous_moe = False
+    prev_layer = None
     for layer in layers:
         attention = (
             layer.linear_attn.out_proj
@@ -797,6 +797,12 @@ def enable_sm70_hcx(
             layer.attn_hyper_connection.enable_partial_inputs(
                 prefix + ".attn", None if layer.ple is not None else runtime
             )
+            if (
+                layer.ple is None
+                and prev_layer is not None
+                and getattr(layer.attn_hyper_connection, "_hcx_1hop", None) is not None
+            ):
+                prev_layer.mlp._sm70_hcx_direct_push_rt = runtime
             status["prepared_modules"] += 1
         layer.attn_hyper_connection._defer_ag_peers_min_m = 12288
         layer.mlp_hyper_connection.enable_partial_inputs(prefix + ".mlp", runtime)
@@ -805,9 +811,15 @@ def enable_sm70_hcx(
         )
         status["prepared_modules"] += 1
         previous_moe = isinstance(layer.mlp, Qwen4ExpSparseMoeBlock)
+        prev_layer = layer
     if previous_moe and model.hyper_connection_mixer is not None:
         model.hyper_connection_mixer._hcx_moe_payload = True
-        model.hyper_connection_mixer.enable_partial_inputs("final")
+        model.hyper_connection_mixer.enable_partial_inputs("final", runtime)
+        if (
+            prev_layer is not None
+            and getattr(model.hyper_connection_mixer, "_hcx_1hop", None) is not None
+        ):
+            prev_layer.mlp._sm70_hcx_direct_push_rt = runtime
     status.update(enabled=True, reason=None)
     logger.info_once("SM70 HCX loaded operator capability: %s.", str(status))
     return True
@@ -1310,13 +1322,8 @@ class Qwen4ExpModel(nn.Module):
         else:
             self._mtp_hidden_buffer = None
         self.aux_hidden_state_layers: tuple[int, ...] = ()
-        self._aux_tap_mode: str = (
-            os.environ.get("VLLM_QWEN4_DFLASH_TAP_MODE", "block_input").strip().lower()
-            or "block_input"
-        )
-        self._aux_layer_offset: int = int(
-            os.environ.get("VLLM_QWEN4_DFLASH_LAYER_OFFSET", "0").strip() or "0"
-        )
+        self._aux_tap_mode: str = "block_input"
+        self._aux_layer_offset: int = 0
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

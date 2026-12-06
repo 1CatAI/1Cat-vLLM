@@ -56,18 +56,21 @@ def _dispatch(
     rows = x.shape[0]
     output = x.new_empty((rows, weight.shape[0]))
     if _fp8_rows(rows):
-        # The M=17..32 kernels take split 12 or 16; chunk M=40..64 into <=32 rows.
-        for start in range(0, rows, 32):
-            end = min(start + 32, rows)
+        # M=17..32 native two-phase requires multiples of 8 (or split 12/16);
+        # chunk non-multiple-of-8 M>16 into <=16 rows which support any M=1..16.
+        step = 32 if (rows % 8 == 0) else 16
+        for start in range(0, rows, step):
+            end = min(start + step, rows)
             chunk_rows = end - start
             chunk_split = 16 if (chunk_rows > 16 and split < 12) else split
+            nacc = 1 if chunk_rows <= 8 else 2
             ops.fp8_qpn8_gemm_sm70_out(
                 output[start:end],
                 x[start:end],
                 codes,
                 scales,
                 chunk_split,
-                2,
+                nacc,
                 True,
                 False,
             )
@@ -129,6 +132,14 @@ def prepare_dflash2_fp8_m8(layer: torch.nn.Module) -> bool:
     layer.register_buffer("_sm70_dflash2_fp8_codes", codes, persistent=False)
     layer.register_buffer("_sm70_dflash2_fp8_scales", packed_scales, persistent=False)
     layer._sm70_dflash2_fp8_split = split
+    try:
+        from vllm.model_executor.models.qwen3_dflash import (
+            _get_lossless_scaled_fp8_scales,
+        )
+
+        _get_lossless_scaled_fp8_scales(layer._sm70_dflash2_fp8_scales, 256.0)
+    except Exception:
+        pass
     logger.info_once("SM70 DFlash2 channel-FP8 M8 decoder projections prepared.")
     return True
 

@@ -10,6 +10,7 @@ environment variable.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -252,6 +253,11 @@ def resolve_sm70_auto_profile(
     ):
         _apply("attention_backend", "FLASH_ATTN_V100")
 
+    # Prevent OpenMP thread storms across TP workers and keep GPU enumeration
+    # aligned with PCI BDF / NVLink topology without requiring shell exports.
+    _set_env_default("OMP_NUM_THREADS", "1", report)
+    _set_env_default("CUDA_DEVICE_ORDER", "PCI_BUS_ID", report)
+
     if tp > 1 and _cpu_supports_mwaitx():
         # Only auto-enable VLLM_USE_SPINLOOP_EXT on AMD CPUs with mwaitx.
         # On Intel CPUs without mwaitx, the spinloop extension falls back to a
@@ -259,15 +265,10 @@ def resolve_sm70_auto_profile(
         # WorkerAsyncOutputCopy under async_scheduling (#852).
         _set_env_default("VLLM_USE_SPINLOOP_EXT", "1", report)
 
-    # Align with 1Cat Studio V100 idle-power saving: on driver >= 580, heuristic
-    # perf boost drops idle V100 clocks to 135 MHz (~42W) with zero load penalty.
-    if hw.driver_version:
-        try:
-            major = int(hw.driver_version.split(".", 1)[0])
-        except ValueError:
-            major = 0
-        if major >= 580:
-            _set_env_default("CUDA_DISABLE_PERF_BOOST", "1", report)
+    # Note: CUDA_DISABLE_PERF_BOOST=1 is intentionally NOT auto-set on SM70,
+    # because under bursty CUDA-graph speculative decode on driver >= 580 it
+    # holds V100 SM clocks throttled at 975-1140 MHz (+40-65% round latency).
+    # Users wanting idle power saving can export CUDA_DISABLE_PERF_BOOST=1.
 
     # Interconnect compatibility guard: PCIe-only hosts without NVLink/P2P must
     # not attempt NVLink-only low-latency P2P push/allreduce paths.
@@ -686,6 +687,36 @@ def resolve_sm70_auto_profile(
             "dflash",
             "dflash2",
         )
+        if is_compact_qwen4_32gb and (
+            "max_model_len" not in explicit_flags
+            and getattr(engine_args, "max_model_len", None) is None
+        ):
+            # Qwen4-35B-A3B config.json declares max_position_embeddings=1048576 (1M).
+            # On 4x16 GiB V100, total KV pool is ~245K-314K tokens, so an unbounded
+            # 1M default fails KV admission unless capped automatically. On 4x32 GiB
+            # with DFlash2, cap default to 256K to avoid 1M draft RoPE table bloat.
+            _default_mml: int | None = None
+            if vram_tier == "16gb":
+                _default_mml = (
+                    262144
+                    if getattr(engine_args, "language_model_only", False)
+                    else 131072
+                )
+            elif vram_tier == "32gb" and is_dflash_spec:
+                _default_mml = 262144
+            if (
+                _default_mml is not None
+                and int(getattr(model_config, "max_model_len", 0) or 0) > _default_mml
+            ):
+                _apply("max_model_len", _default_mml)
+                with contextlib.suppress(AttributeError):
+                    model_config.max_model_len = _default_mml
+                if vram_tier == "16gb":
+                    report.degradations.append(
+                        f"vram_16gb: bounded default max_model_len={_default_mml} "
+                        "to fit 16 GiB KV pool (override via --max-model-len)"
+                    )
+
         if is_compact_qwen4_32gb and is_dflash_spec and isinstance(spec_cfg_cur, dict):
             # Verified lossless + VRAM-safe defaults for Qwen4-35B-A3B + DFlash2
             # on 4x16 GiB V100: sharded selector codebook saves ~191 MiB/GPU while
@@ -710,7 +741,7 @@ def resolve_sm70_auto_profile(
                 dflash2_opts = {}
                 spec_cfg_cur["sm70_dflash2"] = dflash2_opts
             if isinstance(dflash2_opts, dict):
-                _use_sharded_ctx_fc = vram_tier == "32gb"
+                _use_sharded_ctx_fc = vram_tier in ("16gb", "32gb")
                 _use_sharded_codebook = vram_tier in ("16gb", "32gb")
                 for k, v in (
                     ("qpn8_rerank", False),
@@ -722,6 +753,7 @@ def resolve_sm70_auto_profile(
                         report.applied_defaults[
                             f"speculative_config.sm70_dflash2.{k}"
                         ] = v
+            _apply_kc("qsa_dense_short_context", True, False)
         if vram_tier == "32gb" and tp in (2, 4) and not is_dflash_spec:
             # Lossless on target verification (full 248K FP16 head); trims
             # draft-only QPN8 lm_head GEMM. For Qwen4 tiktoken.model, Chinese

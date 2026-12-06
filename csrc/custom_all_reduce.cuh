@@ -942,106 +942,204 @@ DINLINE P sm70_push_reduce_partition(P (&values)[4], int owner) {
   }
 }
 
+DINLINE char* sm70_push_pick_ptr(const RankData& rd, int r) {
+  return const_cast<char*>(reinterpret_cast<const char*>(
+      (r == 0)
+          ? rd.ptrs[0]
+          : ((r == 1) ? rd.ptrs[1] : ((r == 2) ? rd.ptrs[2] : rd.ptrs[3]))));
+}
+
+DINLINE bool sm70_push_has_sentinel_u4(uint4 b) {
+  constexpr uint32_t s = 0x7f7f7f7fu;
+  return (__vcmpeq2(b.x, s) | __vcmpeq2(b.y, s) | __vcmpeq2(b.z, s) |
+          __vcmpeq2(b.w, s)) != 0u;
+}
+
+DINLINE uint32_t sm70_push_escape_u32(uint32_t w) {
+  if ((w & 0xffffu) == kSm70Tp4PushAllreduceSentinel)
+    w = (w & 0xffff0000u) | 0x7e00u;
+  if ((w >> 16) == kSm70Tp4PushAllreduceSentinel)
+    w = (w & 0x0000ffffu) | 0x7e000000u;
+  return w;
+}
+
+DINLINE uint4 sm70_push_escape_u4(uint4 b) {
+  if (__builtin_expect(sm70_push_has_sentinel_u4(b), 0)) {
+    b.x = sm70_push_escape_u32(b.x);
+    b.y = sm70_push_escape_u32(b.y);
+    b.z = sm70_push_escape_u32(b.z);
+    b.w = sm70_push_escape_u32(b.w);
+  }
+  return b;
+}
+
+DINLINE uint4 sm70_push_ld_vol_u4(const uint4* p) {
+  uint4 b;
+  asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+               : "l"(p));
+  return b;
+}
+
+DINLINE void sm70_push_st_vol_u4(uint4* p, uint4 b) {
+  asm volatile("st.volatile.global.v4.b32 [%4], {%0, %1, %2, %3};"
+               :
+               : "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w), "l"(p));
+}
+
+DINLINE uint32_t sm70_push_sum4_h2_exact(uint32_t w0, uint32_t w1, uint32_t w2,
+                                         uint32_t w3) {
+  const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&w0));
+  const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&w1));
+  const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&w2));
+  const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&w3));
+  const half2 h = __float22half2_rn(make_float2(((f0.x + f1.x) + f2.x) + f3.x,
+                                                ((f0.y + f1.y) + f2.y) + f3.y));
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+DINLINE uint4 sm70_push_reduce4_u4_exact(uint4 r0, uint4 r1, uint4 r2,
+                                         uint4 r3) {
+  return make_uint4(sm70_push_sum4_h2_exact(r0.x, r1.x, r2.x, r3.x),
+                    sm70_push_sum4_h2_exact(r0.y, r1.y, r2.y, r3.y),
+                    sm70_push_sum4_h2_exact(r0.z, r1.z, r2.z, r3.z),
+                    sm70_push_sum4_h2_exact(r0.w, r1.w, r2.w, r3.w));
+}
+
 template <int ngpus, bool RotatedOrder = false>
-__global__ void __launch_bounds__(1024, 1)
+__global__ void __launch_bounds__(256, 4)
     sm70_cross_device_reduce_1stage_push(RankData push_buffers,
                                          const half* __restrict__ input,
                                          half* __restrict__ output, int rank,
                                          int packed_size) {
   static_assert(ngpus == kSm70Tp4PushAllreduceWorldSize);
+  static_assert(kSm70Tp4PushAllreduceThreads == 128 &&
+                kSm70Tp4PushAllreduceEpochs == 2);
   using P = typename packed_t<half>::P;
-  using A = typename packed_t<half>::A;
 
-  auto* local_storage =
-      const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
-  auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
+  char* const local_storage = sm70_push_pick_ptr(push_buffers, rank);
+  auto* const local_epochs = reinterpret_cast<uint32_t*>(local_storage);
   constexpr int packed_stride = kSm70Tp4PushAllreduceMaxBytes / sizeof(P);
+  const int p0 = rank ^ 1, p1 = rank ^ 2, p2 = rank ^ 3;
+  char* const b_p0 =
+      sm70_push_pick_ptr(push_buffers, p0) + kSm70Tp4PushAllreduceSignalBytes;
+  char* const b_p1 =
+      sm70_push_pick_ptr(push_buffers, p1) + kSm70Tp4PushAllreduceSignalBytes;
+  char* const b_p2 =
+      sm70_push_pick_ptr(push_buffers, p2) + kSm70Tp4PushAllreduceSignalBytes;
+  char* const l_base = local_storage + kSm70Tp4PushAllreduceSignalBytes;
+  const uint4 empty =
+      make_uint4(0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu);
+
   const int first_offset = blockIdx.x * blockDim.x + threadIdx.x;
+  const int grid_stride = gridDim.x * blockDim.x;
+  uint32_t last_epoch = 0;
 
-  for (int offset = first_offset; offset < packed_size;
-       offset += gridDim.x * blockDim.x) {
-    const int tile = offset / kSm70Tp4PushAllreduceThreads;
+  for (int offset = first_offset; offset < packed_size; offset += grid_stride) {
+    const int tile = offset >> 7;
     const uint32_t epoch = local_epochs[tile];
-    const int epoch_offset = epoch * ngpus * packed_stride;
-    P value = reinterpret_cast<const P*>(input)[offset];
-#pragma unroll
-    for (int element = 0; element < P::size; ++element) {
-      sm70_push_escape_sentinel(value.data[element]);
-    }
+    last_epoch = epoch;
+    const size_t ep_bytes =
+        static_cast<size_t>(epoch * ngpus * packed_stride) * sizeof(P);
+    const size_t own_off =
+        ep_bytes + static_cast<size_t>(rank * packed_stride) * sizeof(P);
+    const uint4 val_u4 = sm70_push_escape_u4(
+        __ldg(reinterpret_cast<const uint4*>(input) + offset));
+    sm70_push_st_vol_u4(reinterpret_cast<uint4*>(b_p0 + own_off) + offset,
+                        val_u4);
+    sm70_push_st_vol_u4(reinterpret_cast<uint4*>(b_p1 + own_off) + offset,
+                        val_u4);
+    sm70_push_st_vol_u4(reinterpret_cast<uint4*>(b_p2 + own_off) + offset,
+                        val_u4);
 
-    P peer_values[ngpus];
-    peer_values[rank] = value;
+    uint4* const src_p0 =
+        reinterpret_cast<uint4*>(l_base + ep_bytes +
+                                 static_cast<size_t>(p0 * packed_stride) *
+                                     sizeof(P)) +
+        offset;
+    uint4* const src_p1 =
+        reinterpret_cast<uint4*>(l_base + ep_bytes +
+                                 static_cast<size_t>(p1 * packed_stride) *
+                                     sizeof(P)) +
+        offset;
+    uint4* const src_p2 =
+        reinterpret_cast<uint4*>(l_base + ep_bytes +
+                                 static_cast<size_t>(p2 * packed_stride) *
+                                     sizeof(P)) +
+        offset;
 
-#pragma unroll
-    for (int destination_rank = 0; destination_rank < ngpus;
-         ++destination_rank) {
-      if (destination_rank == rank) continue;
-      auto* destination_base = const_cast<char*>(
-          reinterpret_cast<const char*>(push_buffers.ptrs[destination_rank]));
-      void* destination = destination_base + kSm70Tp4PushAllreduceSignalBytes +
-                          (epoch_offset + rank * packed_stride) * sizeof(P);
-      sm70_push_store_volatile_16b(value, destination, offset);
-    }
-
-    unsigned done_mask = (1u << rank);
-    constexpr unsigned all_done_mask = (1u << ngpus) - 1u;
-    while (done_mask != all_done_mask) {
-#pragma unroll
-      for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
-        if (done_mask & (1u << source_rank)) continue;
-        const void* source =
-            local_storage + kSm70Tp4PushAllreduceSignalBytes +
-            (epoch_offset + source_rank * packed_stride) * sizeof(P);
-        P v;
-        sm70_push_load_volatile_16b(v, source, offset);
-        bool has_sentinel = false;
-#pragma unroll
-        for (int element = 0; element < P::size; ++element) {
-          has_sentinel |= sm70_push_is_sentinel(v.data[element]);
+    uint4 pv0, pv1, pv2;
+    unsigned done = 0u;
+    while (done != 7u) {
+      if ((done & 1u) == 0u) {
+        pv0 = sm70_push_ld_vol_u4(src_p0);
+        if (!sm70_push_has_sentinel_u4(pv0)) {
+          sm70_push_st_vol_u4(src_p0, empty);
+          done |= 1u;
         }
-        if (!has_sentinel) {
-          peer_values[source_rank] = v;
-          done_mask |= (1u << source_rank);
+      }
+      if ((done & 2u) == 0u) {
+        pv1 = sm70_push_ld_vol_u4(src_p1);
+        if (!sm70_push_has_sentinel_u4(pv1)) {
+          sm70_push_st_vol_u4(src_p1, empty);
+          done |= 2u;
+        }
+      }
+      if ((done & 4u) == 0u) {
+        pv2 = sm70_push_ld_vol_u4(src_p2);
+        if (!sm70_push_has_sentinel_u4(pv2)) {
+          sm70_push_st_vol_u4(src_p2, empty);
+          done |= 4u;
         }
       }
     }
 
-    P reduced;
+    // Pure-register XOR inverse permutation -> canonical (r0, r1, r2, r3)
+    // eliminates the 96-byte per-thread local-memory stack spill completely.
+    const bool r_bit0 = (rank & 1) != 0;
+    const bool r_bit1 = (rank & 2) != 0;
+    const uint4 a0 = r_bit0 ? pv0 : val_u4;
+    const uint4 a1 = r_bit0 ? val_u4 : pv0;
+    const uint4 a2 = r_bit0 ? pv2 : pv1;
+    const uint4 a3 = r_bit0 ? pv1 : pv2;
+    const uint4 r0 = r_bit1 ? a2 : a0;
+    const uint4 r1 = r_bit1 ? a3 : a1;
+    const uint4 r2 = r_bit1 ? a0 : a2;
+    const uint4 r3 = r_bit1 ? a1 : a3;
+
+    uint4 reduced;
     if constexpr (RotatedOrder) {
-      // The old two-stage path starts each output partition at its owner rank.
-      // Match that FP32 addition order, including cancellation and signed zero.
       const int partition = offset / (packed_size / ngpus);
       const int owner = partition < ngpus ? partition : ngpus - 1;
-      static_assert(ngpus == 4);
-      reduced = sm70_push_reduce_partition<P, A>(peer_values, owner);
+      switch (owner) {
+        case 1:
+          reduced = sm70_push_reduce4_u4_exact(r1, r2, r3, r0);
+          break;
+        case 2:
+          reduced = sm70_push_reduce4_u4_exact(r2, r3, r0, r1);
+          break;
+        case 3:
+          reduced = sm70_push_reduce4_u4_exact(r3, r0, r1, r2);
+          break;
+        default:
+          reduced = sm70_push_reduce4_u4_exact(r0, r1, r2, r3);
+          break;
+      }
     } else {
-      reduced = sm70_push_reduce<P, ngpus, A>(peer_values);
+      reduced = sm70_push_reduce4_u4_exact(r0, r1, r2, r3);
     }
-    reinterpret_cast<P*>(output)[offset] = reduced;
-
-    P empty;
-#pragma unroll
-    for (int element = 0; element < P::size; ++element) {
-      *reinterpret_cast<uint16_t*>(&empty.data[element]) =
-          kSm70Tp4PushAllreduceSentinel;
-    }
-#pragma unroll
-    for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
-      if (source_rank == rank) continue;
-      void* source = local_storage + kSm70Tp4PushAllreduceSignalBytes +
-                     (epoch_offset + source_rank * packed_stride) * sizeof(P);
-      sm70_push_store_volatile_16b(empty, source, offset);
-    }
+    reinterpret_cast<uint4*>(output)[offset] = reduced;
   }
 
   __syncthreads();
-  if ((threadIdx.x % kSm70Tp4PushAllreduceThreads) == 0 &&
-      first_offset < packed_size) {
-    for (int offset = first_offset; offset < packed_size;
-         offset += gridDim.x * blockDim.x) {
-      const int tile = offset / kSm70Tp4PushAllreduceThreads;
-      local_epochs[tile] =
-          (local_epochs[tile] + 1) % kSm70Tp4PushAllreduceEpochs;
+  if ((threadIdx.x & 127) == 0 && first_offset < packed_size) {
+    if (first_offset + grid_stride >= packed_size) {
+      local_epochs[first_offset >> 7] = last_epoch ^ 1u;
+    } else {
+      for (int offset = first_offset; offset < packed_size;
+           offset += grid_stride) {
+        local_epochs[offset >> 7] ^= 1u;
+      }
     }
   }
 }

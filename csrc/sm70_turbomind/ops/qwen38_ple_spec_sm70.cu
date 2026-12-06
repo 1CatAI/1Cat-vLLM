@@ -237,20 +237,27 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_tp4_kernel(
   const unsigned page = next_seq & 1u;
   const size_t page_off =
       static_cast<size_t>(page) * kPlePageRows * kPleLLRowWords;
-  for (int i = 0; i < 4; ++i) {
-    if (pr.ll[i]) pr.ll[i] += page_off;
+  __shared__ uint32_t* s_ll[4];
+  if (tid < 4) {
+    uint32_t* p =
+        (tid == 0)
+            ? pr.ll[0]
+            : ((tid == 1) ? pr.ll[1] : ((tid == 2) ? pr.ll[2] : pr.ll[3]));
+    s_ll[tid] = p ? (p + page_off) : nullptr;
   }
+  __syncthreads();
 
   const unsigned dirty = ple_ld_vol(dirty_m + page);
   if (static_cast<int>(dirty) > total_m) {
     const int clear_rows = min(kPlePageRows, static_cast<int>(dirty)) - total_m;
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t* const ll_self = s_ll[rk];
     for (int idx = tid; idx < clear_rows * 32; idx += 128) {
       const int row = total_m + (idx >> 5);
       const int sub = idx & 31;
       const int src_rk = sub >> 3;
       const int c4 = (sub & 7) * 4;
-      *reinterpret_cast<uint4*>(pr.ll[rk] +
+      *reinterpret_cast<uint4*>(ll_self +
                                 static_cast<size_t>(row) * kPleLLRowWords +
                                 ple_gcol_base(src_rk, tile) + c4) = zero4;
     }
@@ -266,14 +273,6 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_tp4_kernel(
   const int quad = (lane >> 2) & 3;
   const int col = quad * 8 + r;
   const half* w = packed_kv + static_cast<size_t>(tile) * 1024 * 32;
-  uint4 wlo[16], whi[16];
-#pragma unroll
-  for (int g = 0; g < 16; ++g) {
-    const int kg = warp * 16 + g;
-    wlo[g] = __ldg(reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8));
-    whi[g] =
-        __ldg(reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8));
-  }
 
   __shared__ __align__(16) half emb_s[8][1032];
   __shared__ float red[4][8][32];
@@ -282,7 +281,11 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_tp4_kernel(
   const int groups_m = (total_m + 7) / 8;
   const uint32_t tag = ple_tag_of(next_seq);
   const int p1 = rk ^ 1, p2 = rk ^ 2, p3 = rk ^ 3;
-  const bool full_mesh = (pr.ll[p3] != nullptr);
+  uint32_t* const ll_rk = s_ll[rk];
+  uint32_t* const ll_p1 = s_ll[p1];
+  uint32_t* const ll_p2 = s_ll[p2];
+  uint32_t* const ll_p3 = s_ll[p3];
+  const bool full_mesh = (ll_p3 != nullptr);
   const int gbase = ple_gcol_base(rk, tile);
 
   for (int grp = 0; grp < groups_m; ++grp) {
@@ -293,18 +296,35 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_tp4_kernel(
     __syncthreads();
 
     float acc[8] = {};
-#pragma unroll
+    const int kg0 = warp * 16;
+    uint4 wlo =
+        __ldcs(reinterpret_cast<const uint4*>(w + (kg0 * 64 + col) * 8));
+    uint4 whi =
+        __ldcs(reinterpret_cast<const uint4*>(w + (kg0 * 64 + 32 + col) * 8));
+#pragma unroll 2
     for (int g = 0; g < 16; ++g) {
-      const int k = (warp * 16 + g) * 16;
+      const int k = (kg0 + g) * 16;
+      uint4 wlo_n, whi_n;
+      if (g < 15) {
+        const int nkg = kg0 + g + 1;
+        wlo_n =
+            __ldcs(reinterpret_cast<const uint4*>(w + (nkg * 64 + col) * 8));
+        whi_n = __ldcs(
+            reinterpret_cast<const uint4*>(w + (nkg * 64 + 32 + col) * 8));
+      }
       uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
       if (r < gm) {
         a = *reinterpret_cast<const uint4*>(&emb_s[r][k]);
         b = *reinterpret_cast<const uint4*>(&emb_s[r][k + 8]);
       }
-      ple_mma(acc, a.x, a.y, wlo[g].x, wlo[g].y);
-      ple_mma(acc, a.z, a.w, wlo[g].z, wlo[g].w);
-      ple_mma(acc, b.x, b.y, whi[g].x, whi[g].y);
-      ple_mma(acc, b.z, b.w, whi[g].z, whi[g].w);
+      ple_mma(acc, a.x, a.y, wlo.x, wlo.y);
+      ple_mma(acc, a.z, a.w, wlo.z, wlo.w);
+      ple_mma(acc, b.x, b.y, whi.x, whi.y);
+      ple_mma(acc, b.z, b.w, whi.z, whi.w);
+      if (g < 15) {
+        wlo = wlo_n;
+        whi = whi_n;
+      }
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
@@ -327,10 +347,10 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_tp4_kernel(
       const uint4 pkt = *reinterpret_cast<const uint4*>(&tout[rr][c4]);
       const size_t dst_off =
           static_cast<size_t>(first_row + rr) * kPleLLRowWords + gbase + c4;
-      ple_st_vol4(pr.ll[rk] + dst_off, pkt);
-      ple_st_vol4(pr.ll[p1] + dst_off, pkt);
-      ple_st_vol4(pr.ll[p2] + dst_off, pkt);
-      if (full_mesh) ple_st_vol4(pr.ll[p3] + dst_off, pkt);
+      ple_st_vol4(ll_rk + dst_off, pkt);
+      ple_st_vol4(ll_p1 + dst_off, pkt);
+      ple_st_vol4(ll_p2 + dst_off, pkt);
+      if (full_mesh) ple_st_vol4(ll_p3 + dst_off, pkt);
     }
   }
 
@@ -341,7 +361,7 @@ __global__ __launch_bounds__(128, 4) void ple_kv_proj_tp4_kernel(
       const int c4 = (idx & 7) * 4;
       const size_t off =
           static_cast<size_t>(row) * kPleLLRowWords + p1_base + c4;
-      ple_st_vol4(pr.ll[p2] + off, ple_poll4(pr.ll[rk] + off, tag));
+      ple_st_vol4(ll_p2 + off, ple_poll4(ll_rk + off, tag));
     }
   }
   __threadfence();
@@ -391,111 +411,58 @@ __global__ __launch_bounds__(
   __shared__ __align__(16) half emb_s[8][EmbDim + 8];
   __shared__ float red[kWarps][8][32];
 
-  if constexpr (EmbDim == 2048) {
-    // Stream double-buffered 16-elem weight slices per warp (zero register
-    // spill).
-    const int groups_m = (total_m + 7) / 8;
-    for (int grp = 0; grp < groups_m; ++grp) {
-      const int first_row = grp * 8;
-      const int gm = min(8, total_m - first_row);
-      if (grp > 0) __syncthreads();
-      load_ple_emb_group<IsFp8Bytes, EmbDim>(emb_s, emb_ptr, scale, first_row,
-                                             gm);
-      __syncthreads();
+  // Stream double-buffered 16-elem weight slices per warp (zero register spill,
+  // STACK:0 for both EmbDim==1024 and EmbDim==2048).
+  const int groups_m = (total_m + 7) / 8;
+  for (int grp = 0; grp < groups_m; ++grp) {
+    const int first_row = grp * 8;
+    const int gm = min(8, total_m - first_row);
+    if (grp > 0) __syncthreads();
+    load_ple_emb_group<IsFp8Bytes, EmbDim>(emb_s, emb_ptr, scale, first_row,
+                                           gm);
+    __syncthreads();
 
-      float acc[8] = {};
-      const int k0 = warp * 256;
-      uint4 wlo = __ldg(reinterpret_cast<const uint4*>(wrow + k0));
-      uint4 whi = __ldg(reinterpret_cast<const uint4*>(wrow + k0 + 8));
-#pragma unroll
-      for (int g = 0; g < 16; ++g) {
-        const int k = k0 + g * 16;
-        uint4 wlo_n, whi_n;
-        if (g < 15) {
-          wlo_n = __ldg(reinterpret_cast<const uint4*>(wrow + k + 16));
-          whi_n = __ldg(reinterpret_cast<const uint4*>(wrow + k + 24));
-        }
-        uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
-        if (r < gm) {
-          a = *reinterpret_cast<const uint4*>(&emb_s[r][k]);
-          b = *reinterpret_cast<const uint4*>(&emb_s[r][k + 8]);
-        }
-        ple_mma(acc, a.x, a.y, wlo.x, wlo.y);
-        ple_mma(acc, a.z, a.w, wlo.z, wlo.w);
-        ple_mma(acc, b.x, b.y, whi.x, whi.y);
-        ple_mma(acc, b.z, b.w, whi.z, whi.w);
-        if (g < 15) {
-          wlo = wlo_n;
-          whi = whi_n;
-        }
-      }
-#pragma unroll
-      for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
-      __syncthreads();
-      if (warp == 0) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          float sum = 0.0f;
-#pragma unroll
-          for (int w = 0; w < kWarps; ++w) sum += red[w][i][lane];
-          const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-          const int cc = local_tile * 32 + quad * 8 +
-                         ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-          if (rr < gm) {
-            out_base[static_cast<size_t>(first_row + rr) * out_stride + cc] =
-                __float2half_rn(sum);
-          }
-        }
-      }
-    }
-  } else {
-    uint4 wlo[16], whi[16];
-#pragma unroll
+    float acc[8] = {};
+    const int k0 = warp * 256;
+    uint4 wlo = __ldcs(reinterpret_cast<const uint4*>(wrow + k0));
+    uint4 whi = __ldcs(reinterpret_cast<const uint4*>(wrow + k0 + 8));
+#pragma unroll 2
     for (int g = 0; g < 16; ++g) {
-      const int k = (warp * 16 + g) * 16;
-      wlo[g] = __ldg(reinterpret_cast<const uint4*>(wrow + k));
-      whi[g] = __ldg(reinterpret_cast<const uint4*>(wrow + k + 8));
-    }
-
-    const int groups_m = (total_m + 7) / 8;
-    for (int grp = 0; grp < groups_m; ++grp) {
-      const int first_row = grp * 8;
-      const int gm = min(8, total_m - first_row);
-      if (grp > 0) __syncthreads();
-      load_ple_emb_group<IsFp8Bytes, EmbDim>(emb_s, emb_ptr, scale, first_row,
-                                             gm);
-      __syncthreads();
-
-      float acc[8] = {};
-#pragma unroll
-      for (int g = 0; g < 16; ++g) {
-        const int k = (warp * 16 + g) * 16;
-        uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
-        if (r < gm) {
-          a = *reinterpret_cast<const uint4*>(&emb_s[r][k]);
-          b = *reinterpret_cast<const uint4*>(&emb_s[r][k + 8]);
-        }
-        ple_mma(acc, a.x, a.y, wlo[g].x, wlo[g].y);
-        ple_mma(acc, a.z, a.w, wlo[g].z, wlo[g].w);
-        ple_mma(acc, b.x, b.y, whi[g].x, whi[g].y);
-        ple_mma(acc, b.z, b.w, whi[g].z, whi[g].w);
+      const int k = k0 + g * 16;
+      uint4 wlo_n, whi_n;
+      if (g < 15) {
+        wlo_n = __ldcs(reinterpret_cast<const uint4*>(wrow + k + 16));
+        whi_n = __ldcs(reinterpret_cast<const uint4*>(wrow + k + 24));
       }
+      uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
+      if (r < gm) {
+        a = *reinterpret_cast<const uint4*>(&emb_s[r][k]);
+        b = *reinterpret_cast<const uint4*>(&emb_s[r][k + 8]);
+      }
+      ple_mma(acc, a.x, a.y, wlo.x, wlo.y);
+      ple_mma(acc, a.z, a.w, wlo.z, wlo.w);
+      ple_mma(acc, b.x, b.y, whi.x, whi.y);
+      ple_mma(acc, b.z, b.w, whi.z, whi.w);
+      if (g < 15) {
+        wlo = wlo_n;
+        whi = whi_n;
+      }
+    }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
-      __syncthreads();
-      if (warp == 0) {
+    for (int i = 0; i < 8; ++i) red[warp][i][lane] = acc[i];
+    __syncthreads();
+    if (warp == 0) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          float sum = 0.0f;
+      for (int i = 0; i < 8; ++i) {
+        float sum = 0.0f;
 #pragma unroll
-          for (int w = 0; w < kWarps; ++w) sum += red[w][i][lane];
-          const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-          const int cc = local_tile * 32 + quad * 8 +
-                         ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-          if (rr < gm) {
-            out_base[static_cast<size_t>(first_row + rr) * out_stride + cc] =
-                __float2half_rn(sum);
-          }
+        for (int w = 0; w < kWarps; ++w) sum += red[w][i][lane];
+        const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int cc = local_tile * 32 + quad * 8 +
+                       ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+        if (rr < gm) {
+          out_base[static_cast<size_t>(first_row + rr) * out_stride + cc] =
+              __float2half_rn(sum);
         }
       }
     }
@@ -1061,8 +1028,126 @@ void ple_gate_norm(torch::Tensor gated_value_out, torch::Tensor normalized_out,
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+__device__ __forceinline__ float ple_e4m3fn_u8_to_f32(uint8_t raw) {
+  const uint32_t sign = static_cast<uint32_t>(raw & 0x80u) << 24;
+  const uint32_t exp = (raw >> 3) & 0x0Fu;
+  const uint32_t mant = raw & 0x07u;
+  if (exp == 0x0Fu && mant == 0x07u) {
+    return __uint_as_float(0x7fc00000u);
+  }
+  if (exp == 0u) {
+    if (mant == 0u) return __uint_as_float(sign);
+    const float sub = static_cast<float>(mant) * 0.001953125f;
+    return __uint_as_float(sign | __float_as_uint(sub));
+  }
+  return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+// Low-CTA (1 CTA per 16 rows = 8 CTAs for M=8) coalesced 16B PCIe pinned-host
+// FP8 E4M3FN gather + dequant + optional TP-mask zeroing. Avoids stealing all
+// 80 SMs from Layer 0 when overlapping on aux_stream and skips 75% of PCIe
+// reads on TP=4 when rows are masked out.
+__global__ void ple_gather_pinned_fp8_kernel(
+    const uint8_t* __restrict__ host_weight,
+    const int64_t* __restrict__ flat_ids,
+    const uint8_t* __restrict__ input_mask, const float* __restrict__ scale_f32,
+    const half* __restrict__ scale_f16, half* __restrict__ out_flat,
+    int num_rows, int emb_dim, int tpr_shift) {
+  __shared__ half s_lut[256];
+  const float scale =
+      scale_f32 ? __ldg(scale_f32) : __half2float(__ldg(scale_f16));
+  s_lut[threadIdx.x] = __float2half_rn(
+      ple_e4m3fn_u8_to_f32(static_cast<uint8_t>(threadIdx.x)) * scale);
+  s_lut[threadIdx.x + 128] = __float2half_rn(
+      ple_e4m3fn_u8_to_f32(static_cast<uint8_t>(threadIdx.x + 128)) * scale);
+  __syncthreads();
+
+  const int rows_per_cta = 128 >> tpr_shift;
+  const int local_row = threadIdx.x >> tpr_shift;
+  const int vec_idx = threadIdx.x & ((1 << tpr_shift) - 1);
+  const int row = blockIdx.x * rows_per_cta + local_row;
+  if (row >= num_rows) return;
+
+  uint4* const out_u4 =
+      reinterpret_cast<uint4*>(out_flat + static_cast<size_t>(row) * emb_dim) +
+      vec_idx * 2;
+  if (input_mask != nullptr && __ldg(input_mask + row) != 0) {
+    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    out_u4[0] = z;
+    out_u4[1] = z;
+    return;
+  }
+
+  const int64_t local_idx = __ldg(flat_ids + row);
+  const uint4 raw16 = *reinterpret_cast<const uint4*>(
+      host_weight + static_cast<size_t>(local_idx) * emb_dim + vec_idx * 16);
+  const uint32_t words[4] = {raw16.x, raw16.y, raw16.z, raw16.w};
+  half out_h[16];
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint32_t v = words[w];
+    out_h[w * 4 + 0] = s_lut[v & 0xFFu];
+    out_h[w * 4 + 1] = s_lut[(v >> 8) & 0xFFu];
+    out_h[w * 4 + 2] = s_lut[(v >> 16) & 0xFFu];
+    out_h[w * 4 + 3] = s_lut[(v >> 24) & 0xFFu];
+  }
+  out_u4[0] = *reinterpret_cast<const uint4*>(&out_h[0]);
+  out_u4[1] = *reinterpret_cast<const uint4*>(&out_h[8]);
+}
+
+void ple_gather_pinned_fp8(int64_t host_ptr, torch::Tensor flat_ids,
+                           std::optional<torch::Tensor> input_mask,
+                           torch::Tensor weight_scale, torch::Tensor out_flat) {
+  const c10::cuda::CUDAGuard device_guard(out_flat.device());
+  TORCH_CHECK(host_ptr != 0, "Invalid PLE pinned host pointer");
+  TORCH_CHECK(out_flat.is_cuda() && out_flat.scalar_type() == at::kHalf &&
+                  out_flat.is_contiguous() && out_flat.dim() == 2,
+              "out_flat must be contiguous 2D CUDA FP16");
+  TORCH_CHECK(flat_ids.is_cuda() && flat_ids.scalar_type() == at::kLong &&
+                  flat_ids.is_contiguous() && flat_ids.dim() == 1,
+              "flat_ids must be contiguous 1D CUDA int64");
+  const int num_rows = static_cast<int>(flat_ids.size(0));
+  const int emb_dim = static_cast<int>(out_flat.size(1));
+  TORCH_CHECK(
+      out_flat.size(0) == num_rows && emb_dim > 0 && (emb_dim % 16) == 0,
+      "Invalid PLE gather shape");
+  const int threads_per_row = emb_dim >> 4;
+  TORCH_CHECK(threads_per_row <= 128 && (128 % threads_per_row) == 0,
+              "Unsupported PLE emb_dim for 128-thread gather");
+  const uint8_t* mask_ptr = nullptr;
+  if (input_mask.has_value()) {
+    TORCH_CHECK(
+        input_mask->is_cuda() && input_mask->scalar_type() == at::kBool &&
+            input_mask->is_contiguous() && input_mask->numel() == num_rows,
+        "Invalid PLE input_mask");
+    mask_ptr = reinterpret_cast<const uint8_t*>(input_mask->data_ptr<bool>());
+  }
+  const float* sc_f32 = weight_scale.scalar_type() == at::kFloat
+                            ? weight_scale.data_ptr<float>()
+                            : nullptr;
+  const half* sc_f16 =
+      weight_scale.scalar_type() == at::kHalf
+          ? reinterpret_cast<const half*>(weight_scale.data_ptr())
+          : nullptr;
+  TORCH_CHECK(sc_f32 != nullptr || sc_f16 != nullptr,
+              "PLE weight_scale must be float32 or float16");
+  const int rows_per_cta = 128 / threads_per_row;
+  const int grid = (num_rows + rows_per_cta - 1) / rows_per_cta;
+  if (grid <= 0) return;
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  ple_gather_pinned_fp8_kernel<<<grid, 128, 0, stream>>>(
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(host_ptr)),
+      flat_ids.data_ptr<int64_t>(), mask_ptr, sc_f32, sc_f16,
+      reinterpret_cast<half*>(out_flat.data_ptr()), num_rows, emb_dim,
+      __builtin_ctz(threads_per_row));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 TORCH_LIBRARY_FRAGMENT(_C, m) {
+  m.def(
+      "qwen38_ple_gather_pinned_fp8_sm70_out(int host_ptr, Tensor flat_ids, "
+      "Tensor? input_mask, Tensor weight_scale, Tensor(a!) out_flat) -> ()");
   m.def(
       "qwen38_ple_spec_sm70_out(Tensor(a!) output, Tensor(b!) state, Tensor x, "
       "Tensor weight, Tensor ids, Tensor starts, Tensor accepted) -> ()");
@@ -1085,6 +1170,7 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "Tensor norm_conv_w, float eps) -> ()");
 }
 TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+  m.impl("qwen38_ple_gather_pinned_fp8_sm70_out", &ple_gather_pinned_fp8);
   m.impl("qwen38_ple_spec_sm70_out", &ple_spec_conv);
   m.impl("qwen38_ple_spec_add_sm70_out", &ple_spec_conv_add);
   m.impl("qwen38_ple_kv_proj_tp4_sm70_out", &ple_kv_proj_tp4);

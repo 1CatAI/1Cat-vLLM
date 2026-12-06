@@ -79,6 +79,7 @@ LORA_BYTES = HCX_GROUPS * 8 * 336 * 8
 HB_BYTES = HCX_GROUPS * 8 * HD * 4
 TOP1_ROWS = 64
 TOP1_BYTES = 2 * 2 * TOP1_ROWS * 16
+COL_AG_BYTES = 524800  # 2 * 4 * 65536 data + 512 flag bytes (aligned)
 _LANE_R = [(L & 3) + (4 if L & 16 else 0) for L in range(32)]
 _LANE_Q = [(L >> 2) & 3 for L in range(32)]
 
@@ -451,6 +452,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 g1_t = layer.w13_qpn8_dummy_g
                 g2_t = layer.w2_qpn8_dummy_g
                 scale_mode = 2
+                w13_scale_mode = 2
             else:
                 assert fused_experts is not None
                 scales = fused_experts._get_scale_caches()
@@ -459,6 +461,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 g1_t = scales.g1_t
                 g2_t = scales.g2_t
                 scale_mode = fused_experts._scale_mode
+                w13_scale_mode = getattr(fused_experts, "_w13_scale_mode", scale_mode)
             num_slots = m * 8
             router_logits = x.new_empty((m, 256))
             shared_act = x.new_empty((m, 128))
@@ -530,10 +533,45 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 inter,
                 m,
                 w1_splitk,
-                scale_mode,
+                w13_scale_mode,
             )
             out = x.new_empty((m, 2048))
-            if m <= 64 and hasattr(
+            direct_push_rt = getattr(moe_block, "_sm70_hcx_direct_push_rt", None)
+            if (
+                1 <= m <= 8
+                and direct_push_rt is not None
+                and direct_push_rt.enabled
+                and hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_hcx_sm70")
+            ):
+                rk = direct_push_rt.logical_rank
+                ar_s = direct_push_rt.ar_sentinel
+                torch.ops._C.skinny_moe_qpn_w2_reduce_shared_hcx_sm70(
+                    out,
+                    inter,
+                    w2,
+                    w2_scales,
+                    g2_t,
+                    topk_weights,
+                    perm,
+                    gids,
+                    goff,
+                    x,
+                    shared_act,
+                    down_w,
+                    gate_w,
+                    scale_mode,
+                    ar_s[rk ^ 1],
+                    ar_s[rk ^ 2],
+                    ar_s[rk ^ 3],
+                    direct_push_rt.seq,
+                    rk,
+                )
+                direct_push_rt._w2_prepushed_armed = True
+                logger.info_once(
+                    "SM70 Tier-7b W2->HCX direct NVLink ar push enabled (mode=%d).",
+                    scale_mode,
+                )
+            elif m <= 64 and hasattr(
                 torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_sm70"
             ):
                 torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
@@ -896,6 +934,57 @@ def pack_up(w: torch.Tensor, rank: int) -> torch.Tensor:
     return w[row, k].contiguous()
 
 
+def pack_down_1hop_fp16(
+    w: torch.Tensor, rank: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack sharded [272, 8192] HC down+inj weights in exact original FP16.
+
+    Layout matches 16-warp hcx_kernel_h2048_m8_1hop_w16<..., FP16_W=true>:
+    ``wd_fp16`` has shape ``[64 CTAs, 8 dw, 4 step8, 32 lanes, 8 halves]``
+    (1.00 MiB/rank) and ``inj_w`` has shape ``[64 CTAs, 4 streams, 32 cols]``
+    (16 KiB/rank), zero quantization.
+    """
+    assert w.dtype == torch.float16 and w.shape == (272, 8192)
+    dev = w.device
+    col_of_lane = torch.tensor(
+        [q * 8 + r for q, r in zip(_LANE_Q, _LANE_R)], dtype=torch.long, device=dev
+    )
+    cols = w[rank * 64 : (rank + 1) * 64]
+    # [2 tile_d, 32 cols, 2 kh, 2 shalf, 64 CTAs, 4 step8, 8 k] ->
+    # [64 CTAs, 8 dw (2 tile_d * 2 kh * 2 shalf), 4 step8, 32 lanes, 8 k]
+    wd_fp16 = (
+        cols.view(2, 32, 2, 2, 64, 4, 8)
+        .permute(4, 0, 2, 3, 5, 1, 6)
+        .reshape(64, 8, 4, 32, 8)[:, :, :, col_of_lane, :]
+        .contiguous()
+    )
+    inj_w = w[256 + rank].view(4, 64, 32).permute(1, 0, 2).contiguous()
+    return wd_fp16, inj_w
+
+
+def pack_up_1hop_fp16(w: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack interleaved sharded [8192, 256] HC up weights in exact original FP16.
+
+    Layout matches 16-warp hcx_kernel_h2048_m8_1hop_w16<..., FP16_W=true>:
+    ``wu_fp16`` has shape ``[64 CTAs, 8 wu_idx, 4 step8, 32 lanes, 8 halves]``
+    (1.00 MiB/rank), zero quantization.
+    """
+    assert w.dtype == torch.float16 and w.shape == (8192, 256)
+    dev = w.device
+    col_of_lane = torch.tensor(
+        [q * 8 + r for q, r in zip(_LANE_Q, _LANE_R)], dtype=torch.long, device=dev
+    )
+    # w: [4 streams, 64 CTAs, 4 ranks, 8 cols, 8 wu_idx, 4 step8, 8 k]
+    wu_fp16 = (
+        w.view(4, 64, 4, 8, 8, 4, 8)[:, :, rank, :, :, :, :]
+        .permute(1, 3, 4, 0, 2, 5)
+        .reshape(64, 8, 4, 32, 8)[:, :, :, col_of_lane, :]
+        .contiguous()
+    )
+    wu_empty = torch.empty(0, dtype=torch.float16, device=dev)
+    return wu_fp16, wu_empty
+
+
 _OPROJ_TYPES = {8: 4, 12: 0, 13: 1, 14: 2}  # Q8_0, Q4_K, Q5_K, Q6_K -> dmv13
 
 
@@ -1069,19 +1158,41 @@ class Sm70HcxRuntime:
         if not all(admitted):
             self.reason = "direct_cuda_peer_access_unavailable"
             return
-        total = AR_BYTES + LORA_BYTES + HB_BYTES + TOP1_BYTES
+        total = AR_BYTES + LORA_BYTES + HB_BYTES + TOP1_BYTES + COL_AG_BYTES
         with torch.accelerator.device_index(local):
             pointers = CustomAllreduce.create_shared_buffer(
                 total, group=group, peer_ranks=peers
             )
             base = [pointers[r] for r in order]
             self.ar = [p if p else 0 for p in base]
+            self.ar_sentinel = [p + AR_BYTES - 524288 if p else 0 for p in base]
             self.lora = [p + AR_BYTES if p else 0 for p in base]
+            self.lora_sentinel = [
+                p + AR_BYTES + LORA_BYTES - 32768 if p else 0 for p in base
+            ]
             self.hb = [p + AR_BYTES + LORA_BYTES if p else 0 for p in base]
+            self.hb_sentinel = [
+                p + AR_BYTES + LORA_BYTES + HB_BYTES - 131072 if p else 0 for p in base
+            ]
             self.top1_buffers = [
                 p + AR_BYTES + LORA_BYTES + HB_BYTES if p else 0 for p in base
             ]
+            self.col_ag_buffers = [
+                p + AR_BYTES + LORA_BYTES + HB_BYTES + TOP1_BYTES if p else 0
+                for p in base
+            ]
+            if hasattr(torch.ops._C, "sm70_hcx_init_sentinel_ar"):
+                torch.ops._C.sm70_hcx_init_sentinel_ar(
+                    self.ar_sentinel[self.logical_rank], 524288
+                )
+                torch.ops._C.sm70_hcx_init_sentinel_ar(
+                    self.lora_sentinel[self.logical_rank], 32768
+                )
+                torch.ops._C.sm70_hcx_init_sentinel_ar(
+                    self.hb_sentinel[self.logical_rank], 131072
+                )
             self.top1_seq = torch.zeros(1, device=device, dtype=torch.int32)
+            self.col_ag_seq = torch.zeros(1, device=device, dtype=torch.int32)
             self.xn = torch.zeros(HCX_BATCH_M, KD, device=device, dtype=torch.float16)
             self.sq = torch.zeros(
                 HCX_GROUPS * 80 * 8 * 4, device=device, dtype=torch.float32
@@ -1093,6 +1204,7 @@ class Sm70HcxRuntime:
             # counter/base, and H=2048 M=8 CTA-0 lora-ready release word.
             self.bar = torch.zeros(5, device=device, dtype=torch.int32)
             self.seq = torch.zeros(1, device=device, dtype=torch.int32)
+            self._w2_prepushed_armed = False
             torch.accelerator.synchronize()
         dist.barrier(group=group)
         logger.info_once(
@@ -1104,6 +1216,11 @@ class Sm70HcxRuntime:
     @property
     def enabled(self) -> bool:
         return self.reason is None
+
+    def consume_w2_prepushed(self) -> bool:
+        armed = bool(getattr(self, "_w2_prepushed_armed", False))
+        self._w2_prepushed_armed = False
+        return armed
 
     def top1(self, pairs: torch.Tensor) -> torch.Tensor | None:
         """Global argmax ids from TP-local FP32 (value, id) pairs, or None."""
@@ -1207,6 +1324,62 @@ class Sm70HcxRuntime:
                 snapshot[key].copy_(value)
         return hidden_out, block, injection_out
 
+    def run_1hop(
+        self,
+        partial,
+        hidden,
+        injection,
+        norm_weight,
+        eps,
+        packed_1hop,
+        oproj=None,
+        secondary=None,
+        outputs=None,
+        ar_prepushed=False,
+    ):
+        m = partial.shape[0]
+        ox = ocodes = oscale = None
+        ofmt = -1
+        if oproj is not None:
+            k, ocodes, _ohigh, oscale, ofmt = oproj
+            ox = partial.reshape(-1)[: m * k].view(m, k)
+        if outputs is None:
+            hidden_out = torch.empty_like(hidden)
+            block = partial.new_empty((m, partial.shape[1]))
+            injection_out = partial.new_empty((m, INJ))
+        else:
+            hidden_out, block, injection_out = outputs
+        wd_q8, wd_sc, wu_q8, wu_sc = packed_1hop
+        torch.ops._C.sm70_hcx_h2048_1hop_out(
+            partial if ox is not None else partial.contiguous(),
+            secondary,
+            hidden.contiguous(),
+            injection.contiguous(),
+            norm_weight,
+            eps,
+            wd_q8,
+            wd_sc,
+            wu_q8,
+            wu_sc,
+            hidden_out,
+            block,
+            injection_out,
+            self.sq,
+            self.dpart,
+            self.bar,
+            self.seq,
+            self.ar_sentinel,
+            self.lora_sentinel,
+            self.hb_sentinel,
+            self.logical_rank,
+            ox,
+            ocodes,
+            oscale,
+            ofmt,
+            ar_prepushed,
+        )
+        return hidden_out, block, injection_out
+
 
 _RUNTIME: Sm70HcxRuntime | None = None
 
@@ -1244,3 +1417,67 @@ def maybe_top1_exchange(local_pair):
     if tokens is not None:
         logger.info_once("SM70 two-hop top1 exchange enabled.")
     return tokens
+
+
+if hasattr(torch.ops._C, "sm70_hcx_col_allgather_out"):
+
+    @torch.library.register_fake("_C::sm70_hcx_col_allgather_out")
+    def _sm70_hcx_col_allgather_out_fake(out, src, buffers, seq, rank):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_hcx_masked_allgather_f16_to_f32_out"):
+
+    @torch.library.register_fake("_C::sm70_hcx_masked_allgather_f16_to_f32_out")
+    def _sm70_hcx_masked_allgather_f16_to_f32_out_fake(
+        out_f32, src_f16, guard_i32, buffers, seq, rank, valid_vocab
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash_ar_conv_rmsnorm_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_ar_conv_rmsnorm_out")
+    def _sm70_dflash_ar_conv_rmsnorm_out_fake(
+        out_norm,
+        out_res,
+        partial,
+        delta,
+        base,
+        residual,
+        norm_weight,
+        in_row_scales,
+        inv_in_res_scale,
+        residual_scale,
+        eps,
+        block_size,
+        buffers,
+        seq,
+        rank,
+    ):
+        return None
+
+
+def maybe_col_allgather(src: torch.Tensor) -> torch.Tensor | None:
+    """1-stage NVLink TP4 column AllGather [M, C] -> [M, 4*C] for FP16."""
+    runtime = current_hcx_runtime()
+    if (
+        runtime is None
+        or not runtime.enabled
+        or not runtime.full
+        or not src.is_cuda
+        or src.dtype != torch.float16
+        or src.ndim != 2
+        or src.shape[0] < 1
+        or src.shape[1] % 8 != 0
+        or src.numel() > 32768
+        or not hasattr(torch.ops._C, "sm70_hcx_col_allgather_out")
+    ):
+        return None
+    src_c = src.contiguous()
+    out = src_c.new_empty((src_c.shape[0], src_c.shape[1] * 4))
+    torch.ops._C.sm70_hcx_col_allgather_out(
+        out, src_c, runtime.col_ag_buffers, runtime.col_ag_seq, runtime.logical_rank
+    )
+    logger.info_once("SM70 NVLink P2P column AllGather enabled.")
+    return out
