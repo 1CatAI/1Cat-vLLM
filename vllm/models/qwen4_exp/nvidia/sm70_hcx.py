@@ -26,16 +26,28 @@ logger = init_logger(__name__)
 
 HD, KD, LORA, INJ = 2560, 10240, 320, 4
 HCX_MAX_M = 64
-# Producers hand over TP partials for decode/verification batches up to M <= 64.
-# H=2048 full-mesh uses a single-launch bulk 1-hop HCX kernel across 1 <= M <= 64;
-# H=2560 legacy paths slice batches above MAX_M=40 cleanly inside runtime.run().
-HCX_BATCH_M = 64
+# Default batch cutoff for legacy 8-row group-loop HCX (e.g. H=2560).
+# H=2048 full-mesh 1-hop uses a dedicated single-launch bulk kernel up to M=64.
+HCX_BATCH_M = 8
+HCX_H2048_1HOP_BATCH_M = 64
+_H2048_1HOP_DEVICES: set[int] = set()
 _OUTPUT_PROJECTIONS: dict[str, tuple] = {}
 _MOE_RUNNERS: dict[str, Any] = {}
 _FUSED_MOE_BLOCKS: dict[str, Any] = {}
 _PREFILL_SEQUENCE_PARALLEL: ContextVar[bool] = ContextVar(
     "qwen4_exp_hc_prefill_sequence_parallel", default=False
 )
+
+
+def register_h2048_1hop_device(device: torch.device) -> None:
+    if device.type == "cuda" and device.index is not None:
+        _H2048_1HOP_DEVICES.add(int(device.index))
+
+
+def hcx_batch_m_for(width: int, tensor: torch.Tensor) -> int:
+    if width == 2048 and tensor.is_cuda and tensor.device.index in _H2048_1HOP_DEVICES:
+        return HCX_H2048_1HOP_BATCH_M
+    return HCX_BATCH_M
 
 
 @contextmanager
@@ -62,9 +74,9 @@ def get_ll_allreduce_comm():
     return comm if comm is not None and getattr(comm, "can_allreduce", False) else None
 
 
-def can_defer_ll_allreduce(rows: int) -> bool:
+def can_defer_ll_allreduce(rows: int, batch_m: int = HCX_BATCH_M) -> bool:
     return (
-        HCX_BATCH_M < rows <= 64
+        batch_m < rows <= 64
         and not hc_prefill_sequence_parallel_active()
         and get_ll_allreduce_comm() is not None
     )
@@ -122,7 +134,8 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
     entry = _OUTPUT_PROJECTIONS[name]
     layer, defer = entry[0], entry[1]
     prefill_only = entry[2] if len(entry) > 2 else False
-    if not prefill_only and 0 < x.shape[0] <= HCX_BATCH_M and defer:
+    batch_m = hcx_batch_m_for(layer.output_size, x)
+    if not prefill_only and 0 < x.shape[0] <= batch_m and defer:
         out = x.new_empty((x.shape[0], layer.output_size))
         out.reshape(-1)[: x.numel()].copy_(x.reshape(-1))
         return out
@@ -176,7 +189,7 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
                 return out_slice
     needs_allreduce = not hc_prefill_sequence_parallel_active() and (
         prefill_only
-        or (x.shape[0] > HCX_BATCH_M and not can_defer_ll_allreduce(x.shape[0]))
+        or (x.shape[0] > batch_m and not can_defer_ll_allreduce(x.shape[0], batch_m))
     )
     if (
         not needs_allreduce
@@ -200,24 +213,9 @@ def _output_projection(x: torch.Tensor, name: str) -> torch.Tensor:
             and x.is_contiguous()
         ):
             out = x.new_empty((rows, 2048))
-            if rows <= 40:
-                torch.ops._C.fp8_qpn8_dispatch_sm70_out(
-                    out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
-                )
-            else:
-                for start in range(0, rows, 32):
-                    end = min(start + 32, rows)
-                    torch.ops._C.fp8_qpn8_dispatch_sm70_out(
-                        out[start:end],
-                        0,
-                        x[start:end],
-                        out_qpn8_codes,
-                        out_qpn8_scales,
-                        16,
-                        2,
-                        False,
-                        False,
-                    )
+            torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+                out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
+            )
             return out
     projected, _ = layer(x)
     if needs_allreduce:
@@ -237,12 +235,13 @@ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> Non
     layer, defer = entry[0], entry[1]
     prefill_only = entry[2] if len(entry) > 2 else False
     rows = x.shape[0]
-    if not prefill_only and 0 < rows <= HCX_BATCH_M and defer:
+    batch_m = hcx_batch_m_for(layer.output_size, x)
+    if not prefill_only and 0 < rows <= batch_m and defer:
         if out.data_ptr() != x.data_ptr() or not x.is_contiguous():
             out.reshape(-1)[: x.numel()].copy_(x.reshape(-1))
         return
     needs_allreduce = not hc_prefill_sequence_parallel_active() and (
-        prefill_only or (rows > HCX_BATCH_M and not can_defer_ll_allreduce(rows))
+        prefill_only or (rows > batch_m and not can_defer_ll_allreduce(rows, batch_m))
     )
     from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 
@@ -268,24 +267,9 @@ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> Non
             and x.is_contiguous()
             and out.is_contiguous()
         ):
-            if rows <= 40:
-                torch.ops._C.fp8_qpn8_dispatch_sm70_out(
-                    out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
-                )
-            else:
-                for start in range(0, rows, 32):
-                    end = min(start + 32, rows)
-                    torch.ops._C.fp8_qpn8_dispatch_sm70_out(
-                        out[start:end],
-                        0,
-                        x[start:end],
-                        out_qpn8_codes,
-                        out_qpn8_scales,
-                        16,
-                        2,
-                        False,
-                        False,
-                    )
+            torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+                out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
+            )
             return
         _qwen38_sm70_fp16_gemv_into(
             out,
@@ -307,10 +291,11 @@ def _moe_output(
     shared: torch.Tensor | None, fused: torch.Tensor, name: str, trunc_size: int
 ) -> torch.Tensor:
     rows = fused.shape[0]
+    batch_m = hcx_batch_m_for(trunc_size, fused)
     if (
-        0 < rows <= HCX_BATCH_M
+        0 < rows <= batch_m
         or hc_prefill_sequence_parallel_active()
-        or can_defer_ll_allreduce(rows)
+        or can_defer_ll_allreduce(rows, batch_m)
     ):
         # An owned payload makes both contributions explicit to the compiler
         # and graph allocator. Hidden references to producer temporaries are
@@ -547,8 +532,13 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             )
             out = x.new_empty((m, 2048))
             direct_push_rt = getattr(moe_block, "_sm70_hcx_direct_push_rt", None)
+            max_direct_m = (
+                HCX_H2048_1HOP_BATCH_M
+                if getattr(direct_push_rt, "h2048_1hop_active", False)
+                else HCX_BATCH_M
+            )
             if (
-                1 <= m <= 64
+                1 <= m <= max_direct_m
                 and direct_push_rt is not None
                 and direct_push_rt.enabled
                 and hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_hcx_sm70")
@@ -661,6 +651,13 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     "SM70 Tier-4 fused H=2048 MoE decode enabled "
                     "(6-launch M<=8 / 8-launch M<=64, zero-cat single-plane LL)."
                 )
+            batch_m = hcx_batch_m_for(2048, x)
+            if (
+                m > batch_m
+                and not hc_prefill_sequence_parallel_active()
+                and not can_defer_ll_allreduce(m, batch_m)
+            ):
+                out = moe_block.experts.runner._maybe_reduce_final_output(out, 2048)
             return out
     if (
         2 <= m <= 8
@@ -850,10 +847,11 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
     else:
         router_logits, _ = moe_block.gate(x)
     shared, fused, hidden_dim = runner._forward_outputs(x, router_logits)
+    batch_m = hcx_batch_m_for(hidden_dim, x)
     if (
-        0 < m <= HCX_BATCH_M
+        0 < m <= batch_m
         or hc_prefill_sequence_parallel_active()
-        or can_defer_ll_allreduce(m)
+        or can_defer_ll_allreduce(m, batch_m)
     ):
         first = fused[..., :hidden_dim]
         return first if shared is None else (first + shared[..., :hidden_dim])

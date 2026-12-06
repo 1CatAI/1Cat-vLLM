@@ -3223,13 +3223,14 @@ def qwen4_exp_qsa_with_output(
             raise RuntimeError(f"{layer_name} missing sm70_hcx_projection_name")
         val_width = layer.num_heads * layer.head_dim
         from .sm70_hcx import (
-            HCX_BATCH_M,
             _output_projection_out,
+            hcx_batch_m_for,
             is_output_projection_deferred,
         )
 
+        batch_m = hcx_batch_m_for(output.shape[1], output)
         if (
-            0 < rows <= HCX_BATCH_M
+            0 < rows <= batch_m
             and output.is_contiguous()
             and output.numel() >= rows * val_width
             and is_output_projection_deferred(hcx_projection)
