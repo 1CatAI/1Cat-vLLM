@@ -7,6 +7,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
+from vllm.utils.platform_utils import is_pin_memory_available
 
 
 class InputBuffers:
@@ -22,13 +23,123 @@ class InputBuffers:
 
         self.input_ids = torch.zeros(max_num_tokens, dtype=torch.int32, device=device)
         self.positions = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
-        self.query_start_loc = torch.zeros(
-            max_num_reqs + 1, dtype=torch.int32, device=device
+        # Pack query_start_loc, idx_mapping, and cu_num_logits into one
+        # contiguous device buffer fed by an 8-slot pinned CPU staging ring so
+        # prepare_inputs issues 1 async HtoD copy instead of 3 unpinned copies.
+        qsl_len = max_num_reqs + 1
+        packed_len = qsl_len + max_num_reqs + qsl_len
+        self._packed_meta_gpu = torch.zeros(
+            packed_len, dtype=torch.int32, device=device
         )
+        self.query_start_loc = self._packed_meta_gpu[:qsl_len]
+        self.idx_mapping = self._packed_meta_gpu[qsl_len : qsl_len + max_num_reqs]
+        self.cu_num_logits = self._packed_meta_gpu[qsl_len + max_num_reqs :]
+        use_pin = device.type == "cuda" and is_pin_memory_available()
+        self._packed_meta_cpu_ring = [
+            torch.empty(packed_len, dtype=torch.int32, pin_memory=use_pin)
+            for _ in range(8)
+        ]
+        self._packed_meta_cpu_np = [t.numpy() for t in self._packed_meta_cpu_ring]
+        self._packed_meta_ring_idx = 0
+        self._packed_meta_valid = False
+        self._packed_meta_last_num_reqs = -1
+        self._packed_meta_last_qsl_obj: np.ndarray | None = None
+        self._packed_meta_last_cu_obj: np.ndarray | None = None
+        self._packed_meta_last_idx_bytes: bytes = b""
+        self._packed_meta_last_qsl_bytes: bytes = b""
+        self._packed_meta_last_cu_bytes: bytes = b""
+
         self.seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        # Pre-allocated buffer for per-step num_rejected output.
+        self.num_rejected = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         # DCP: per-request local seq_lens buffer
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
+        )
+        max_logits = max(max_num_tokens, max_num_reqs * 32)
+        self.expanded_idx_mapping = torch.zeros(
+            max_logits, dtype=torch.int32, device=device
+        )
+        self.expanded_local_pos = torch.zeros(
+            max_logits, dtype=torch.int32, device=device
+        )
+        self.zero_local_pos = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self.logits_indices = torch.zeros(max_logits, dtype=torch.int64, device=device)
+
+    def invalidate_packed_meta_cache(self) -> None:
+        self._packed_meta_valid = False
+
+    def ensure_logits_capacity(self, total_num_logits: int) -> None:
+        if total_num_logits <= self.logits_indices.shape[0]:
+            return
+        cap = max(total_num_logits, self.logits_indices.shape[0] * 2)
+        self.expanded_idx_mapping = torch.zeros(
+            cap, dtype=torch.int32, device=self.device
+        )
+        self.expanded_local_pos = torch.zeros(
+            cap, dtype=torch.int32, device=self.device
+        )
+        self.logits_indices = torch.zeros(cap, dtype=torch.int64, device=self.device)
+
+    def copy_packed_metadata_to_gpu(
+        self,
+        query_start_loc_full_np: np.ndarray,
+        idx_mapping_np: np.ndarray,
+        cu_num_logits_np: np.ndarray,
+        num_reqs_padded: int,
+        *,
+        immutable_meta: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        num_reqs = idx_mapping_np.shape[0]
+        idx_bytes = idx_mapping_np.tobytes()
+        qsl_ro = immutable_meta or not query_start_loc_full_np.flags.writeable
+        cu_ro = immutable_meta or not cu_num_logits_np.flags.writeable
+        if (
+            self._packed_meta_valid
+            and num_reqs == self._packed_meta_last_num_reqs
+            and idx_bytes == self._packed_meta_last_idx_bytes
+        ):
+            qsl_same = (
+                qsl_ro and query_start_loc_full_np is self._packed_meta_last_qsl_obj
+            ) or (query_start_loc_full_np.tobytes() == self._packed_meta_last_qsl_bytes)
+            if qsl_same:
+                cu_same = (
+                    cu_ro and cu_num_logits_np is self._packed_meta_last_cu_obj
+                ) or (cu_num_logits_np.tobytes() == self._packed_meta_last_cu_bytes)
+                if cu_same:
+                    return (
+                        self.query_start_loc[: num_reqs_padded + 1],
+                        self.idx_mapping[:num_reqs],
+                        self.cu_num_logits[: num_reqs + 1],
+                    )
+
+        qsl_len = self.max_num_reqs + 1
+        slot = self._packed_meta_ring_idx & 7
+        self._packed_meta_ring_idx = slot + 1
+        stage_cpu = self._packed_meta_cpu_ring[slot]
+        stage_np = self._packed_meta_cpu_np[slot]
+
+        cu_offset = qsl_len + self.max_num_reqs
+        total_copy_len = cu_offset + num_reqs + 1
+        stage_np[:qsl_len] = query_start_loc_full_np
+        stage_np[qsl_len : qsl_len + num_reqs] = idx_mapping_np
+        stage_np[cu_offset:total_copy_len] = cu_num_logits_np
+        self._packed_meta_gpu[:total_copy_len].copy_(
+            stage_cpu[:total_copy_len], non_blocking=True
+        )
+        self._packed_meta_valid = True
+        self._packed_meta_last_num_reqs = num_reqs
+        self._packed_meta_last_idx_bytes = idx_bytes
+        self._packed_meta_last_qsl_obj = query_start_loc_full_np if qsl_ro else None
+        self._packed_meta_last_cu_obj = cu_num_logits_np if cu_ro else None
+        self._packed_meta_last_qsl_bytes = query_start_loc_full_np.tobytes()
+        self._packed_meta_last_cu_bytes = cu_num_logits_np.tobytes()
+        return (
+            self.query_start_loc[: num_reqs_padded + 1],
+            self.idx_mapping[:num_reqs],
+            self.cu_num_logits[: num_reqs + 1],
         )
 
 
@@ -97,6 +208,8 @@ class InputBatch:
     is_incomplete_prefilling_np: np.ndarray | None = None
     # Dummy profiling and graph-capture inputs must never write KV slots.
     is_dummy_batch: bool = False
+    # True when logits_indices == [0, 1, ..., num_tokens - 1] (zero-copy slice).
+    logits_indices_is_identity: bool = False
 
     @classmethod
     def make_dummy(
@@ -128,6 +241,7 @@ class InputBatch:
         query_start_loc_np = np.empty(num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1:])
+        input_buffers.invalidate_packed_meta_cache()
         input_buffers.query_start_loc[:1] = 0
         torch.cumsum(
             seq_lens, dim=0, out=input_buffers.query_start_loc[1 : num_reqs + 1]
@@ -424,9 +538,18 @@ def get_num_sampled_and_rejected(
     cu_num_logits: torch.Tensor,
     idx_mapping: torch.Tensor,
     prefill_len: torch.Tensor,
+    out_num_rejected: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_reqs = idx_mapping.shape[0]
-    num_rejected = torch.empty_like(num_sampled)
+    if (
+        out_num_rejected is not None
+        and out_num_rejected.shape[0] >= num_reqs
+        and out_num_rejected.dtype == num_sampled.dtype
+        and out_num_rejected.device == num_sampled.device
+    ):
+        num_rejected = out_num_rejected[:num_reqs]
+    else:
+        num_rejected = torch.empty_like(num_sampled)
     _get_num_sampled_and_rejected_kernel[(num_reqs,)](
         num_sampled,
         num_rejected,
@@ -453,6 +576,10 @@ def _post_update_kernel(
     all_token_ids_ptr,
     all_token_ids_stride,
     total_len_ptr,
+    num_accepted_out_ptr,
+    replay_accepted_out_ptr,
+    cu_num_logits_ptr,
+    COMPUTE_NUM_REJECTED: tl.constexpr = False,
 ):
     req_id = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
@@ -461,6 +588,20 @@ def _post_update_kernel(
 
     total_len = tl.load(total_len_ptr + req_state_idx)
     num_sampled = tl.load(num_sampled_ptr + req_id)
+    if COMPUTE_NUM_REJECTED:
+        logits_start = tl.load(cu_num_logits_ptr + req_id)
+        logits_end = tl.load(cu_num_logits_ptr + req_id + 1)
+        num_rejected = (logits_end - logits_start) - num_sampled
+        tl.store(num_rejected_ptr + req_id, num_rejected)
+    else:
+        num_rejected = tl.load(num_rejected_ptr + req_id)
+
+    if num_accepted_out_ptr is not None:
+        accepted_val = tl.maximum(num_sampled, 1)
+        tl.store(num_accepted_out_ptr + req_state_idx, accepted_val)
+        if replay_accepted_out_ptr is not None:
+            tl.store(replay_accepted_out_ptr + req_state_idx, accepted_val)
+
     if num_sampled > 0:
         token_id = tl.load(
             sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1
@@ -490,7 +631,6 @@ def _post_update_kernel(
         query_start = tl.load(query_start_loc_ptr + req_id)
         query_end = tl.load(query_start_loc_ptr + req_id + 1)
         query_len = query_end - query_start
-    num_rejected = tl.load(num_rejected_ptr + req_id)
 
     computed_delta = query_len - num_rejected
     if computed_delta != 0:
@@ -519,8 +659,14 @@ def post_update(
     all_token_ids: torch.Tensor,
     # [max_num_reqs]
     total_len: torch.Tensor,
+    # Optional fused Mamba / GDN replay accepted-count outputs.
+    num_accepted_out: torch.Tensor | None = None,
+    replay_accepted_out: torch.Tensor | None = None,
+    # Optional fused num_rejected computation for non-prefilling batches.
+    cu_num_logits: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
+    compute_num_rejected = cu_num_logits is not None
     _post_update_kernel[(num_reqs,)](
         idx_mapping,
         num_computed_tokens,
@@ -535,6 +681,10 @@ def post_update(
         all_token_ids,
         all_token_ids.stride(0),
         total_len,
+        num_accepted_out,
+        replay_accepted_out,
+        cu_num_logits if compute_num_rejected else num_rejected,
+        COMPUTE_NUM_REJECTED=compute_num_rejected,
         num_warps=1,
     )
 
@@ -610,3 +760,153 @@ def expand_idx_mapping(
         BLOCK_SIZE=triton.next_power_of_2(max_expand_len),
     )
     return expanded_idx_mapping, expanded_local_pos
+
+
+@triton.jit
+def _prepare_batch_inputs_fused_kernel(
+    pos_ptr,
+    seq_lens_ptr,
+    input_ids_ptr,
+    logits_indices_ptr,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    idx_mapping_ptr,
+    query_start_loc_ptr,
+    cu_num_logits_ptr,
+    num_computed_tokens_ptr,
+    last_sampled_tokens_ptr,
+    prefill_len_ptr,
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    max_num_reqs,
+    POS_BLOCK_SIZE: tl.constexpr,
+    LOGITS_BLOCK_SIZE: tl.constexpr,
+    EXPAND_MAPPING: tl.constexpr,
+):
+    batch_idx = tl.program_id(0)
+    num_reqs = tl.num_programs(0) - 1
+    if batch_idx == num_reqs:
+        for i in tl.range(num_reqs, max_num_reqs, POS_BLOCK_SIZE):
+            block = i + tl.arange(0, POS_BLOCK_SIZE)
+            mask = block < max_num_reqs
+            tl.store(seq_lens_ptr + block, 0, mask=mask)
+        return
+
+    req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
+    num_computed_tokens = tl.load(num_computed_tokens_ptr + req_state_idx)
+
+    start = tl.load(query_start_loc_ptr + batch_idx)
+    end = tl.load(query_start_loc_ptr + batch_idx + 1)
+    query_len = end - start
+
+    seq_len = num_computed_tokens + query_len
+    tl.store(seq_lens_ptr + batch_idx, seq_len)
+
+    for i in tl.range(0, query_len, POS_BLOCK_SIZE):
+        block = i + tl.arange(0, POS_BLOCK_SIZE)
+        mask = block < query_len
+        pos = (num_computed_tokens + block).to(tl.int64)
+        tl.store(pos_ptr + start + block, pos, mask=mask)
+
+    cu_start = tl.load(cu_num_logits_ptr + batch_idx)
+    cu_end = tl.load(cu_num_logits_ptr + batch_idx + 1)
+    num_logits = cu_end - cu_start
+
+    l_block = tl.arange(0, LOGITS_BLOCK_SIZE)
+    l_mask = l_block < num_logits
+    if EXPAND_MAPPING:
+        tl.store(
+            expanded_idx_mapping_ptr + cu_start + l_block,
+            req_state_idx,
+            mask=l_mask,
+        )
+        tl.store(
+            expanded_local_pos_ptr + cu_start + l_block,
+            l_block,
+            mask=l_mask,
+        )
+
+    logits_start = end - num_logits
+    tl.store(
+        logits_indices_ptr + cu_start + l_block,
+        (logits_start + l_block).to(tl.int64),
+        mask=l_mask,
+    )
+
+    prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+    if seq_len <= prefill_len:
+        return
+
+    last_token_id = tl.load(last_sampled_tokens_ptr + req_state_idx)
+    tl.store(input_ids_ptr + logits_start, last_token_id)
+
+    num_draft_tokens = num_logits - 1
+    if num_draft_tokens > 0:
+        d_mask = l_block < num_draft_tokens
+        draft_toks = tl.load(
+            draft_tokens_ptr + req_state_idx * draft_tokens_stride + l_block,
+            mask=d_mask,
+        )
+        tl.store(
+            input_ids_ptr + end - num_draft_tokens + l_block,
+            draft_toks,
+            mask=d_mask,
+        )
+
+
+def prepare_batch_inputs_fused(
+    input_buffers: InputBuffers,
+    idx_mapping: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+    prefill_len: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    total_num_logits: int,
+    max_query_len: int,
+    has_draft_tokens: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_reqs = idx_mapping.shape[0]
+    input_buffers.ensure_logits_capacity(total_num_logits)
+    logits_indices = input_buffers.logits_indices[:total_num_logits]
+    if has_draft_tokens:
+        expanded_idx_mapping = input_buffers.expanded_idx_mapping[:total_num_logits]
+        expanded_local_pos = input_buffers.expanded_local_pos[:total_num_logits]
+    else:
+        expanded_idx_mapping = idx_mapping
+        expanded_local_pos = input_buffers.zero_local_pos[:num_reqs]
+
+    num_speculative_steps = draft_tokens.shape[-1]
+    logits_block_size = triton.next_power_of_2(max(num_speculative_steps + 1, 1))
+    if max_query_len <= 128 and input_buffers.max_num_reqs <= 128:
+        pos_block_size = triton.next_power_of_2(
+            max(max_query_len, input_buffers.max_num_reqs, 32)
+        )
+        num_warps = 1
+    else:
+        pos_block_size = 1024
+        num_warps = 4
+
+    _prepare_batch_inputs_fused_kernel[(num_reqs + 1,)](
+        input_buffers.positions,
+        input_buffers.seq_lens,
+        input_buffers.input_ids,
+        logits_indices,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        idx_mapping,
+        query_start_loc,
+        cu_num_logits,
+        num_computed_tokens,
+        last_sampled_tokens,
+        prefill_len,
+        draft_tokens,
+        draft_tokens.stride(0),
+        input_buffers.seq_lens.shape[0],
+        POS_BLOCK_SIZE=pos_block_size,
+        LOGITS_BLOCK_SIZE=logits_block_size,
+        EXPAND_MAPPING=has_draft_tokens,
+        num_warps=num_warps,
+    )
+    return expanded_idx_mapping, expanded_local_pos, logits_indices

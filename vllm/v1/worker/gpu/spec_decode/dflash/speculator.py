@@ -54,12 +54,14 @@ def _is_context_only_prefill(input_batch: InputBatch) -> bool:
 
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
+    uses_independent_draft_attn_groups = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
         # Multimodal inputs not currently supported.
         self.supports_mm_inputs = False
+        self._wrote_req_state_draft_tokens = False
 
         # A lookup-augmented DFlash2 proposal may be wider than the checkpoint
         # block. The model still emits only its trained block; lookup fills the
@@ -601,6 +603,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         all_token_ids_cpu: np.ndarray | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
+        self._wrote_req_state_draft_tokens = False
         num_target_tokens = input_batch.num_tokens
         num_query_tokens = num_reqs * self.num_query_per_req
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
@@ -849,6 +852,12 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self._debug_proposal_stage("query and selector end")
         self._apply_ngram_assist(num_reqs)
+        if (
+            not dummy_run
+            and getattr(self, "_generates_req_state_draft_tokens", False)
+            and getattr(self, "_ngram_num_hits", 0) == 0
+        ):
+            self._wrote_req_state_draft_tokens = True
         self._debug_dump_real_proposal(
             input_batch,
             last_hidden_states,

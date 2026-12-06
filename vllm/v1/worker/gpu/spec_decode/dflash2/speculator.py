@@ -19,7 +19,10 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
-from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
+    DFlashSpeculator,
+    prepare_dflash_inputs,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash2.lookup import (
     _point_mass_draft_logits_kernel,
     fuse_draft,
@@ -493,8 +496,31 @@ def _advance_lookup_controller(
     return want, want_streak, sticky_remaining, long_active
 
 
+@triton.jit
+def _scatter_draft_to_req_states_kernel(
+    dst_ptr,
+    dst_stride,
+    sample_idx_mapping_ptr,
+    sample_idx_stride,
+    src_ptr,
+    src_stride,
+    num_steps,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req_state_idx = tl.load(sample_idx_mapping_ptr + row * sample_idx_stride)
+    if req_state_idx < 0:
+        return
+    offs = tl.arange(0, BLOCK_SIZE)
+    mask = offs < num_steps
+    vals = tl.load(src_ptr + row * src_stride + offs, mask=mask)
+    tl.store(dst_ptr + req_state_idx * dst_stride + offs, vals, mask=mask)
+
+
 class DFlash2Speculator(DFlashSpeculator):
     _speculator_name = "DFlash2"
+    _cached_candidate_scores: torch.Tensor | None = None
+    _sparse_target_fn: Any = None
 
     def try_sample_target(
         self,
@@ -506,10 +532,33 @@ class DFlash2Speculator(DFlashSpeculator):
         *,
         allow_graph=True,
     ):
-        # Lazy feature import avoids a speculator/provider initialization cycle.
-        from .sparse_rejection import try_dflash2_sparse_target_rejection
+        # Fast O(1) bailout for greedy / grammar / non-probabilistic batches
+        # before invoking the full sparse-rejection contract check.
+        if (
+            grammar_output is not None
+            or input_batch.has_structured_output_reqs
+            or self.draft_logits is None
+            or self._cached_candidate_scores is None
+            or input_batch.num_reqs < 1
+        ):
+            return None
+        idx_np = input_batch.idx_mapping_np
+        if (
+            float(
+                rejection_sampler.sampler.sampling_states.temperature.np[int(idx_np[0])]
+            )
+            <= 0.0
+        ):
+            return None
+        fn = self._sparse_target_fn
+        if fn is None:
+            # Lazy feature import avoids a speculator/provider initialization cycle.
+            from .sparse_rejection import try_dflash2_sparse_target_rejection
 
-        return try_dflash2_sparse_target_rejection(
+            fn = try_dflash2_sparse_target_rejection
+            self._sparse_target_fn = fn
+
+        return fn(
             model,
             self,
             rejection_sampler,
@@ -527,12 +576,33 @@ class DFlash2Speculator(DFlashSpeculator):
         self._sm70_dflash2_policy.resolve(qualified=False)
         self._diagnostics = bind_diagnostics(vllm_config)
         self._trace = self._diagnostics.sampling
+        self._sparse_target_fn = None
         self._context_kv_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._context_compute_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._context_compute_direct_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._context_store_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._context_store_and_meta_graphs: dict[
+            tuple[int, int], torch.cuda.CUDAGraph
+        ] = {}
+        self._query_fullgraph_descs: dict[tuple[int, int], Any] = {}
+        self._builders_with_active_parts: list[Any] = []
+        self._flash_v100_routing: Any = None
         self._context_projected_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._context_target_positions: torch.Tensor | None = None
         self._context_aux_buf: torch.Tensor | None = None
+        self._target_cg_positions: torch.Tensor | None = None
+        self._target_cg_hidden_states: torch.Tensor | None = None
+        self._target_cg_aux_hidden_states: list[torch.Tensor] | None = None
+        self._target_cg_positions_ptr: int = 0
+        self._target_cg_hidden_ptr: int = 0
+        self._target_cg_aux_ptrs: tuple[int, ...] = ()
+        self._mirrored_penalties_np: np.ndarray | None = None
+        self._last_penalty_gpu_refs: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self._direct_context_logged = False
+        self._context_pipeline_logged = False
+        self._generates_req_state_draft_tokens = False
         self._prepared_context_batch: InputBatch | None = None
         self._draft_metadata_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self._last_active_parts: dict[int, int] = {}
@@ -807,9 +877,35 @@ class DFlash2Speculator(DFlashSpeculator):
         """Expose the request token history used by the device lookup."""
         self._req_states = req_states
 
+    def set_target_cudagraph_buffers(
+        self,
+        positions: torch.Tensor | None,
+        hidden_states: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        """Bind target FULL CUDAGraph output buffers for zero-copy context graphs."""
+        self._target_cg_positions = positions
+        self._target_cg_hidden_states = hidden_states
+        self._target_cg_aux_hidden_states = (
+            list(aux_hidden_states) if aux_hidden_states else None
+        )
+        self._target_cg_positions_ptr = (
+            int(positions.data_ptr()) if positions is not None else 0
+        )
+        self._target_cg_hidden_ptr = (
+            int(hidden_states.data_ptr()) if hidden_states is not None else 0
+        )
+        self._target_cg_aux_ptrs = (
+            tuple(int(h.data_ptr()) for h in aux_hidden_states)
+            if aux_hidden_states
+            else ()
+        )
+
     def set_penalties_state(self, penalties_state) -> None:
         """Expose target sampling penalties so probabilistic proposals stay aligned."""
         self._penalties_state = penalties_state
+        self._mirrored_penalties_np = None
+        self._last_penalty_gpu_refs = None
         self._refresh_penalties()
 
     def _refresh_penalties(self) -> None:
@@ -817,18 +913,62 @@ class DFlash2Speculator(DFlashSpeculator):
         penalties = self._penalties_state
         if self.draft_logits is None or penalties is None:
             return
+        rep_src = penalties.repetition_penalty
+        freq_src = penalties.frequency_penalty
+        pres_src = penalties.presence_penalty
+        rep_gpu = rep_src.gpu
+        freq_gpu = freq_src.gpu
+        pres_gpu = pres_src.gpu
+        rep_pool = getattr(rep_src, "pool", None)
+        freq_pool = getattr(freq_src, "pool", None)
+        pres_pool = getattr(pres_src, "pool", None)
+        has_pools = (
+            rep_pool is not None and freq_pool is not None and pres_pool is not None
+        )
+        # UvaBackedTensor.copy_to_uva() produces a new slice object on every
+        # penalty write; holding strong refs guarantees identity cannot alias
+        # until an actual penalty update occurs.
+        last_refs = self._last_penalty_gpu_refs
+        if (
+            has_pools
+            and last_refs is not None
+            and rep_gpu is last_refs[0]
+            and freq_gpu is last_refs[1]
+            and pres_gpu is last_refs[2]
+        ):
+            return
         n = min(
             int(self._repetition_penalty.numel()),
-            int(penalties.repetition_penalty.gpu.numel()),
+            int(rep_gpu.numel()),
         )
         if n <= 0:
             return
-        if self.device.type == "cuda" and penalties.repetition_penalty.gpu.is_cuda:
+        shadow = getattr(self, "_mirrored_penalties_np", None)
+        live_arrays: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        if has_pools:
+            assert (
+                rep_pool is not None and freq_pool is not None and pres_pool is not None
+            )
+            rep_np = rep_pool._uva_bufs[rep_pool._curr].np[:n]
+            freq_np = freq_pool._uva_bufs[freq_pool._curr].np[:n]
+            pres_np = pres_pool._uva_bufs[pres_pool._curr].np[:n]
+            if (
+                shadow is not None
+                and shadow.shape == (3, n)
+                and np.array_equal(rep_np, shadow[0])
+                and np.array_equal(freq_np, shadow[1])
+                and np.array_equal(pres_np, shadow[2])
+            ):
+                self._last_penalty_gpu_refs = (rep_gpu, freq_gpu, pres_gpu)
+                return
+            live_arrays = (rep_np, freq_np, pres_np)
+
+        if self.device.type == "cuda" and rep_gpu.is_cuda:
             block = triton.next_power_of_2(min(max(n, 32), 1024))
             _refresh_dflash_penalties_kernel[(triton.cdiv(n, block),)](
-                penalties.repetition_penalty.gpu,
-                penalties.frequency_penalty.gpu,
-                penalties.presence_penalty.gpu,
+                rep_gpu,
+                freq_gpu,
+                pres_gpu,
                 self._repetition_penalty,
                 self._frequency_penalty,
                 self._presence_penalty,
@@ -837,15 +977,18 @@ class DFlash2Speculator(DFlashSpeculator):
                 num_warps=1 if block <= 128 else 4,
             )
         else:
-            self._repetition_penalty[:n].copy_(
-                penalties.repetition_penalty.gpu[:n], non_blocking=True
-            )
-            self._frequency_penalty[:n].copy_(
-                penalties.frequency_penalty.gpu[:n], non_blocking=True
-            )
-            self._presence_penalty[:n].copy_(
-                penalties.presence_penalty.gpu[:n], non_blocking=True
-            )
+            self._repetition_penalty[:n].copy_(rep_gpu[:n], non_blocking=True)
+            self._frequency_penalty[:n].copy_(freq_gpu[:n], non_blocking=True)
+            self._presence_penalty[:n].copy_(pres_gpu[:n], non_blocking=True)
+
+        if live_arrays is not None:
+            if shadow is None or shadow.shape != (3, n):
+                shadow = np.empty((3, n), dtype=np.float32)
+                self._mirrored_penalties_np = shadow
+            shadow[0] = live_arrays[0]
+            shadow[1] = live_arrays[1]
+            shadow[2] = live_arrays[2]
+            self._last_penalty_gpu_refs = (rep_gpu, freq_gpu, pres_gpu)
 
     def _reset_lookup_controller(self, req_key: tuple[int, ...]) -> None:
         self._lookup_controller_req_key = req_key
@@ -1090,6 +1233,60 @@ class DFlash2Speculator(DFlashSpeculator):
             self._context_compute_graphs[num_tokens] = compute
             self._context_store_graphs[num_tokens] = write
             self._context_projected_kv[num_tokens] = (all_k, all_v)
+            cg_pos = self._target_cg_positions
+            cg_aux = self._target_cg_aux_hidden_states
+            cg_hid = self._target_cg_hidden_states
+            can_capture_direct = (
+                cg_pos is not None
+                and cg_pos.shape[0] >= num_tokens
+                and (
+                    (
+                        self._context_aux_buf is not None
+                        and cg_aux is not None
+                        and len(cg_aux) > 0
+                        and all(h.shape[0] >= num_tokens for h in cg_aux)
+                    )
+                    or (
+                        self._context_aux_buf is None
+                        and cg_hid is not None
+                        and cg_hid.shape[0] >= num_tokens
+                    )
+                )
+            )
+            if can_capture_direct:
+                assert cg_pos is not None
+                compute_direct = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(compute_direct, pool=context_pool):
+                    if self._context_aux_buf is not None:
+                        assert cg_aux is not None
+                        torch.cat(
+                            [h[:num_tokens] for h in cg_aux],
+                            dim=-1,
+                            out=self._context_aux_buf[:num_tokens],
+                        )
+                        combined = self.model.combine_hidden_states(
+                            self._context_aux_buf[:num_tokens]
+                        )
+                        self.hidden_states[:num_tokens].copy_(combined)
+                    else:
+                        assert cg_hid is not None
+                        self.hidden_states[:num_tokens].copy_(cg_hid[:num_tokens])
+                    compute_fn = self.model.model.compute_context_kv
+                    if "out_k" in compute_fn.__code__.co_varnames:
+                        compute_fn(
+                            self.hidden_states[:num_tokens],
+                            cg_pos[:num_tokens],
+                            out_k=all_k,
+                            out_v=all_v,
+                        )
+                    else:
+                        d_k, d_v = compute_fn(
+                            self.hidden_states[:num_tokens],
+                            cg_pos[:num_tokens],
+                        )
+                        all_k.copy_(d_k)
+                        all_v.copy_(d_v)
+                self._context_compute_direct_graphs[num_tokens] = compute_direct
         logger.info(
             "SM70 DFlash2 context KV CUDA graphs captured for token counts %s; "
             "pre-sampling projection=%s.",
@@ -1140,6 +1337,26 @@ class DFlash2Speculator(DFlashSpeculator):
         if not builders:
             return
         self._draft_metadata_builders = builders
+        self._builders_with_active_parts = [
+            builder
+            for _gid, builder in builders
+            if getattr(builder, "_decode_active_num_partitions", None) is not None
+        ]
+        if self._builders_with_active_parts:
+            from vllm.v1.attention.backends.flash_v100 import routing as _routing
+
+            self._flash_v100_routing = _routing
+        self._query_fullgraph_descs.clear()
+        if self.query_cudagraph_manager is not None:
+            for desc in self.query_cudagraph_manager.graphs:
+                if (
+                    desc.cg_mode == CUDAGraphMode.FULL
+                    and desc.num_reqs is not None
+                    and desc.uniform_token_count == self.num_query_per_req
+                    and desc.num_tokens == desc.num_reqs * self.num_query_per_req
+                    and desc.attention_context_bucket is None
+                ):
+                    self._query_fullgraph_descs[desc.num_reqs, desc.num_tokens] = desc
         for num_reqs, num_tokens in reversed(shapes):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
@@ -1167,31 +1384,81 @@ class DFlash2Speculator(DFlashSpeculator):
                             real_num_query_tokens=num_tokens,
                         )
             self._draft_metadata_graphs[num_reqs, num_tokens] = graph
+            projected = self._context_projected_kv.get(num_tokens)
+            if projected is not None:
+                all_k, all_v = projected
+                slots = (
+                    [
+                        self._context_slot_mappings[i][:num_tokens]
+                        for i in self._layer_group_idx
+                    ]
+                    if self._layer_group_idx is not None
+                    else self._context_slot_mappings[0][:num_tokens]
+                )
+                combined = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(combined, pool=pool):
+                    self.model.model.store_context_kv(all_k, all_v, slots)
+                    for gid, builder in builders:
+                        bt = self.block_tables.input_block_tables[gid][:num_reqs]
+                        sl = self.input_buffers.seq_lens[:num_reqs]
+                        qsl = self.input_buffers.query_start_loc[: num_reqs + 1]
+                        builder.copy_dflash_graph_metadata(bt, sl, qsl)
+                        if (
+                            has_causal
+                            and builder.metadata_workspace.smallq.block_table
+                            is not None
+                            and builder.metadata_workspace.smallq.seq_lens is not None
+                            and builder.metadata_workspace.smallq.query_start_loc
+                            is not None
+                        ):
+                            sm70_prepare_smallq_decode_metadata(
+                                builder.metadata_workspace.smallq.block_table,
+                                builder.metadata_workspace.smallq.seq_lens,
+                                builder.metadata_workspace.smallq.query_start_loc,
+                                bt,
+                                sl,
+                                qsl,
+                                num_reqs=num_reqs,
+                                num_query_tokens=num_tokens,
+                                real_num_query_tokens=num_tokens,
+                            )
+                self._context_store_and_meta_graphs[num_reqs, num_tokens] = combined
         logger.info(
-            "SM70 DFlash2 paged graph metadata refresh captured (causal=%s): %s.",
+            "SM70 DFlash2 paged graph metadata refresh captured "
+            "(causal=%s, fused=%d): %s.",
             has_causal,
+            len(self._context_store_and_meta_graphs),
             shapes,
         )
+
+    def _sync_draft_active_partitions(self) -> None:
+        builders = self._builders_with_active_parts
+        if not builders:
+            return
+        routing = self._flash_v100_routing
+        if routing is None:
+            from vllm.v1.attention.backends.flash_v100 import routing as _routing
+
+            routing = _routing
+            self._flash_v100_routing = routing
+        hint = max(1, int(getattr(self, "draft_max_seq_len", 1) or 1))
+        for builder in builders:
+            active_parts = builder._decode_active_num_partitions
+            ps = routing.decode_partition_size_for_metadata(
+                hint, policy=builder._graph_policy
+            )
+            parts = max(1, (hint + ps - 1) // ps)
+            key = id(active_parts)
+            if self._last_active_parts.get(key) != parts:
+                active_parts.fill_(parts)
+                self._last_active_parts[key] = parts
 
     def _refresh_draft_graph_metadata(self, num_reqs: int, num_tokens: int) -> bool:
         graph = self._draft_metadata_graphs.get((num_reqs, num_tokens))
         if graph is None:
             return False
         # Keep dynamic partition count synchronized with current max_seq_len if used.
-        for _gid, builder in getattr(self, "_draft_metadata_builders", ()):
-            active_parts = getattr(builder, "_decode_active_num_partitions", None)
-            if active_parts is not None:
-                from vllm.v1.attention.backends.flash_v100 import routing as _routing
-
-                hint = max(1, int(getattr(self, "draft_max_seq_len", 1) or 1))
-                ps = _routing.decode_partition_size_for_metadata(
-                    hint, policy=builder._graph_policy
-                )
-                parts = max(1, (hint + ps - 1) // ps)
-                key = id(active_parts)
-                if self._last_active_parts.get(key) != parts:
-                    active_parts.fill_(parts)
-                    self._last_active_parts[key] = parts
+        self._sync_draft_active_partitions()
         # prepare_dflash_inputs refreshes real rows and zeroes padded seq_lens.
         # Copy the entire captured batch so shrinking batches cannot retain
         # another request's metadata from a previous replay.
@@ -1207,15 +1474,60 @@ class DFlash2Speculator(DFlashSpeculator):
         self._prepared_context_batch = None
         num_tokens = input_batch.num_tokens
         graph = self._context_compute_graphs.get(num_tokens)
+        num_reqs = input_batch.num_reqs
+        nq = self.num_query_per_req
         if (
             graph is None
-            or input_batch.num_reqs * self.num_query_per_req != num_tokens
-            or input_batch.num_draft_tokens
-            != input_batch.num_reqs * (self.num_query_per_req - 1)
-            or np.any(input_batch.is_prefilling_np)
-            or np.any(input_batch.num_scheduled_tokens != self.num_query_per_req)
+            or num_reqs * nq != num_tokens
+            or input_batch.num_draft_tokens != num_reqs * (nq - 1)
         ):
             return
+        if num_reqs == 1:
+            if (
+                input_batch.is_prefilling_np[0]
+                or int(input_batch.num_scheduled_tokens[0]) != nq
+            ):
+                return
+        elif np.any(input_batch.is_prefilling_np) or np.any(
+            input_batch.num_scheduled_tokens != nq
+        ):
+            return
+        direct_graph = self._context_compute_direct_graphs.get(num_tokens)
+        if (
+            direct_graph is not None
+            and int(input_batch.positions.data_ptr()) == self._target_cg_positions_ptr
+        ):
+            if self._context_aux_buf is not None:
+                if (
+                    aux_hidden_states
+                    and len(aux_hidden_states) == len(self._target_cg_aux_ptrs)
+                    and all(
+                        int(h.data_ptr()) == ptr
+                        for h, ptr in zip(aux_hidden_states, self._target_cg_aux_ptrs)
+                    )
+                ):
+                    direct_graph.replay()
+                    self._prepared_context_batch = input_batch
+                    if not self._direct_context_logged:
+                        self._direct_context_logged = True
+                        logger.info_once(
+                            "Using SM70 DFlash2 direct context pipeline "
+                            "before target sampling."
+                        )
+                    return
+            elif not aux_hidden_states and (
+                int(hidden_states.data_ptr()) == self._target_cg_hidden_ptr
+            ):
+                direct_graph.replay()
+                self._prepared_context_batch = input_batch
+                if not self._direct_context_logged:
+                    self._direct_context_logged = True
+                    logger.info_once(
+                        "Using SM70 DFlash2 direct context pipeline "
+                        "before target sampling."
+                    )
+                return
+
         if self._context_aux_buf is not None:
             if not aux_hidden_states:
                 return
@@ -1236,7 +1548,134 @@ class DFlash2Speculator(DFlashSpeculator):
         # after sampling does prepare_dflash_inputs mark rejected KV slots PAD.
         graph.replay()
         self._prepared_context_batch = input_batch
-        logger.info_once("Using SM70 DFlash2 context pipeline before target sampling.")
+        if not self._context_pipeline_logged:
+            self._context_pipeline_logged = True
+            logger.info_once(
+                "Using SM70 DFlash2 context pipeline before target sampling."
+            )
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        num_tokens_across_dp: torch.Tensor | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        output_copy_event: torch.cuda.Event | None = None,
+        sampled_token_ids_cpu: np.ndarray | None = None,
+        num_sampled_tokens_cpu: np.ndarray | None = None,
+        all_token_ids_cpu: np.ndarray | None = None,
+    ) -> torch.Tensor:
+        num_reqs = input_batch.num_reqs
+        num_query_tokens = num_reqs * self.num_query_per_req
+        key = (num_reqs, num_query_tokens)
+        combined_graph = (
+            self._context_store_and_meta_graphs.get(key)
+            if self._prepared_context_batch is input_batch
+            and not dummy_run
+            and not is_profile
+            and self.dp_size == 1
+            and self._ngram_assist is None
+            and not self._lookup_enabled
+            and not getattr(self, "_debug_proposal_stages", False)
+            and not getattr(self, "_debug_tensor_dump_dir", "")
+            and not self._trace.value("alignment")
+            else None
+        )
+        query_desc = (
+            self._query_fullgraph_descs.get(key) if combined_graph is not None else None
+        )
+        if combined_graph is not None and query_desc is not None:
+            self._wrote_req_state_draft_tokens = False
+            self._prepared_context_batch = None
+            self._debug_real_proposal = True
+            ub = input_batch.seq_lens_cpu_upper_bound
+            if num_reqs == 1:
+                max_seq_len = int(ub[0].item())
+            else:
+                max_seq_len = int(max(ub[:num_reqs].tolist()))
+            self.draft_max_seq_len = min(
+                max_seq_len + self.num_query_per_req, self.max_model_len
+            )
+            self._refresh_penalties()
+            query_slot_mappings = self._require_query_slot_mappings()
+            bt = self.block_tables
+            for i, gid in enumerate(self.draft_kv_cache_group_ids):
+                group_dcp = bt._dcp_sharded[gid]
+                group_cp_size = bt.cp_size if group_dcp else 1
+                group_cp_rank = bt.cp_rank if group_dcp else 0
+                prepare_dflash_inputs(
+                    self.input_buffers,
+                    query_slot_mappings[gid],
+                    self.context_positions,
+                    self._context_slot_mappings[i],
+                    self.sample_indices,
+                    self.sample_pos,
+                    self.sample_idx_mapping,
+                    self.temperature,
+                    self.seeds,
+                    input_batch,
+                    num_sampled,
+                    num_rejected,
+                    last_sampled,
+                    next_prefill_tokens,
+                    temperature,
+                    seeds,
+                    bt.input_block_tables[gid],
+                    bt.kernel_block_sizes[gid],
+                    group_cp_rank,
+                    group_cp_size,
+                    bt.cp_interleave,
+                    self.parallel_drafting_token_id,
+                    self.num_query_per_req,
+                    self.draft_block,
+                    self.max_num_reqs,
+                    self.max_num_tokens,
+                    self.max_model_len,
+                    self.sample_from_anchor,
+                )
+            self._sync_draft_active_partitions()
+            combined_graph.replay()
+            assert self.query_cudagraph_manager is not None
+            self.query_cudagraph_manager.run_fullgraph(query_desc)
+            if self._generates_req_state_draft_tokens:
+                self._wrote_req_state_draft_tokens = True
+            return self.draft_tokens[:num_reqs]
+
+        return super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            num_tokens_across_dp=num_tokens_across_dp,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            output_copy_event=output_copy_event,
+            sampled_token_ids_cpu=sampled_token_ids_cpu,
+            num_sampled_tokens_cpu=num_sampled_tokens_cpu,
+            all_token_ids_cpu=all_token_ids_cpu,
+        )
 
     def _get_prepared_context_hidden(
         self, input_batch: InputBatch
@@ -1306,6 +1745,14 @@ class DFlash2Speculator(DFlashSpeculator):
             out_counts_ptr = self._selector_path_state
             out_counts_stride = 0
             vocab_size = 0
+        tokens_out = (
+            self.draft_tokens
+            if (
+                self.draft_tokens.shape[1] == self.draft_block
+                and self.draft_tokens.is_contiguous()
+            )
+            else self._selector_tokens
+        )
         _selector_walk_kernel[(num_reqs,)](
             scores,
             candidate_ids,
@@ -1313,7 +1760,7 @@ class DFlash2Speculator(DFlashSpeculator):
             self.sample_idx_mapping,
             self.temperature,
             self.seeds,
-            self._selector_tokens,
+            tokens_out,
             self._selector_scores,
             self._selector_path_state,
             num_steps=self.draft_block,
@@ -1343,7 +1790,7 @@ class DFlash2Speculator(DFlashSpeculator):
                 self.sample_idx_mapping,
                 self.temperature,
                 self.seeds,
-                self._selector_tokens,
+                tokens_out,
                 self._selector_scores,
                 self._selector_path_state,
                 num_steps=self.draft_block,
@@ -1638,9 +2085,13 @@ class DFlash2Speculator(DFlashSpeculator):
             self._alignment_unary_logits[:num_reqs].copy_(unary_logits)
             self._alignment_lattice_scores[:num_reqs].copy_(scores)
         self._sample_path(candidate_ids, scores, num_reqs)
-        self.draft_tokens[:num_reqs, : self.draft_block].copy_(
-            self._selector_tokens[:num_reqs]
-        )
+        if (
+            self.draft_tokens.shape[1] != self.draft_block
+            or not self.draft_tokens.is_contiguous()
+        ):
+            self.draft_tokens[:num_reqs, : self.draft_block].copy_(
+                self._selector_tokens[:num_reqs]
+            )
         if (
             getattr(self, "_debug_proposal_stages", False)
             and getattr(self, "_debug_real_proposal", False)
@@ -1684,3 +2135,27 @@ class DFlash2Speculator(DFlashSpeculator):
         if self.draft_logits is not None:
             self._cache_draft_logits(candidate_ids, num_sample)
         self._apply_lookup(num_reqs)
+        req_states = getattr(self, "_req_states", None)
+        req_draft_tokens = (
+            getattr(req_states, "draft_tokens", None)
+            if req_states is not None
+            else None
+        )
+        if (
+            req_draft_tokens is not None
+            and req_draft_tokens.is_cuda
+            and req_draft_tokens.shape[1] >= self.num_speculative_steps
+            and self.num_speculative_steps > 0
+        ):
+            _scatter_draft_to_req_states_kernel[(num_reqs,)](
+                req_draft_tokens,
+                req_draft_tokens.stride(0),
+                self.sample_idx_mapping,
+                self.draft_block,
+                self.draft_tokens,
+                self.draft_tokens.stride(0),
+                self.num_speculative_steps,
+                BLOCK_SIZE=triton.next_power_of_2(max(self.num_speculative_steps, 1)),
+                num_warps=1,
+            )
+            self._generates_req_state_draft_tokens = True

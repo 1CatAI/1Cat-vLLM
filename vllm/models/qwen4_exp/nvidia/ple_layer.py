@@ -3711,6 +3711,61 @@ def qwen4_exp_ple_kv_gate_norm(
         emb_fp16 = layer._dequantize_embeddings(local_emb, hidden_states.dtype)
     else:
         emb_fp16 = layer._dequantize_embeddings(embeddings, hidden_states.dtype)
+    if (
+        not hc_sequence_parallel
+        and total_hd == 8192
+        and hd == 2048
+        and emb_dim == 2048
+        and emb_fp16.dtype == torch.float16
+        and emb_fp16.is_contiguous()
+        and isinstance(kw, torch.Tensor)
+        and isinstance(vw, torch.Tensor)
+        and kw.shape == (8192, 2048)
+        and vw.shape == (2048, 2048)
+        and getattr(layer.key_proj, "bias", None) is None
+        and getattr(layer.value_proj, "bias", None) is None
+        and hasattr(torch.ops._C, "sm70_dflash2_fp16_m8_out")
+    ):
+        from .sm70_hcx import current_hcx_runtime, maybe_col_allgather
+
+        rt = current_hcx_runtime()
+        if rt is not None and rt.enabled and rt.full:
+            sharded_m8 = getattr(layer, "_sm70_ple_tp4_fp16_m8", None)
+            if sharded_m8 is None and not torch.cuda.is_current_stream_capturing():
+                from vllm.model_executor.layers.quantization.sm70_dflash2_fp16 import (
+                    pack_dflash2_fp16_m8_weight,
+                )
+
+                rk = rt.logical_rank
+                kp = pack_dflash2_fp16_m8_weight(
+                    kw.detach()[rk * 2048 : (rk + 1) * 2048].contiguous()
+                )
+                vp = pack_dflash2_fp16_m8_weight(
+                    vw.detach()[rk * 512 : (rk + 1) * 512].contiguous()
+                )
+                if kp is not None and vp is not None:
+                    sharded_m8 = (kp[0], kp[1], vp[0], vp[1])
+                    layer._sm70_ple_tp4_fp16_m8 = sharded_m8
+                    logger.info_once(
+                        "SM70 Qwen4 TP4-sharded FP16 M8 PLE KV enabled "
+                        "(4x less HBM2 traffic, lossless FP16)."
+                    )
+            if sharded_m8 is not None and 1 <= m <= 8:
+                k_packed, (k_tile, k_warps), v_packed, (v_tile, v_warps) = sharded_m8
+                key_local = emb_fp16.new_empty((m, 2048))
+                torch.ops._C.sm70_dflash2_fp16_m8_out(
+                    key_local, emb_fp16, k_packed, k_tile, k_warps
+                )
+                key = maybe_col_allgather(key_local)
+                val_local = emb_fp16.new_empty((m, 512))
+                torch.ops._C.sm70_dflash2_fp16_m8_out(
+                    val_local, emb_fp16, v_packed, v_tile, v_warps
+                )
+                value = maybe_col_allgather(val_local)
+                if key is not None and value is not None:
+                    return _ple_gate_norm_or_eager(
+                        layer, hidden_states, key, value, sm70_ok
+                    )
     key, _ = layer.key_proj(emb_fp16)
     value, _ = layer.value_proj(emb_fp16)
     return _ple_gate_norm_or_eager(layer, hidden_states, key, value, sm70_ok)
@@ -4127,22 +4182,39 @@ def qwen4_exp_ple_prefetch_start(
                 table.shard_indices.added_vocab_start_index,
                 table.shard_indices.added_vocab_end_index,
             )
-        flat_ids = masked_input.long().reshape(-1)
+        flat_ids = masked_input.long().reshape(-1).contiguous()
         out_flat = out_slice.view(-1, table.embedding_dim)
-        block_d = triton.next_power_of_2(table.embedding_dim)
-        _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
-            host_ptr,
-            flat_ids,
-            table.weight_scale,
-            out_flat,
-            embedding_dim=table.embedding_dim,
-            BLOCK_D=block_d,
-            num_warps=4,
+        flat_mask = (
+            input_mask.reshape(-1).contiguous() if input_mask is not None else None
         )
-        if input_mask is not None:
-            out_slice.view(m, ple_emb.ngram_heads, table.embedding_dim).masked_fill_(
-                input_mask.unsqueeze(-1), 0
+        if (
+            hasattr(torch.ops._C, "qwen38_ple_gather_pinned_fp8_sm70_out")
+            and table.embedding_dim % 16 == 0
+            and 128 % (table.embedding_dim // 16) == 0
+            and int(host_ptr) % 16 == 0
+        ):
+            torch.ops._C.qwen38_ple_gather_pinned_fp8_sm70_out(
+                int(host_ptr),
+                flat_ids,
+                flat_mask,
+                table.weight_scale,
+                out_flat,
             )
+        else:
+            block_d = triton.next_power_of_2(table.embedding_dim)
+            _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
+                host_ptr,
+                flat_ids,
+                table.weight_scale,
+                out_flat,
+                embedding_dim=table.embedding_dim,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            if input_mask is not None:
+                out_slice.view(
+                    m, ple_emb.ngram_heads, table.embedding_dim
+                ).masked_fill_(input_mask.unsqueeze(-1), 0)
         state["ev_done"].record(aux_stream)
     state["active"] = True
     logger.info_once(

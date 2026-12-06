@@ -13,7 +13,6 @@ shared by the generic cache-layout planner.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from functools import cache
 from typing import ClassVar
@@ -201,6 +200,7 @@ def _metadata_launch_pdl() -> bool:
         "max_num_work",
         "num_search_steps",
         "work_search_steps",
+        "bt_rows",
     ]
 )
 def _build_qsa_metadata_kernel(
@@ -208,130 +208,184 @@ def _build_qsa_metadata_kernel(
     seq_lens_ptr,
     common_slot_mapping_ptr,
     block_table_ptr,
+    raw_block_table_ptr,
     token_to_req_ptr,
     logical_positions_ptr,
     slot_mapping_ptr,
     k_work_metadata_ptr,
     block_table_stride_0: tl.constexpr,
     block_table_stride_1: tl.constexpr,
+    raw_block_table_stride_0: tl.constexpr,
+    raw_block_table_stride_1: tl.constexpr,
     num_reqs,
     num_mapped_tokens,
     num_tokens,
     max_num_work,
     num_search_steps,
     work_search_steps,
+    bt_rows,
     storage_block_size: tl.constexpr,
     compress_ratio: tl.constexpr,
     circular_buffer_size: tl.constexpr,
     num_block_table_columns: tl.constexpr,
+    BT_EXPANSION: tl.constexpr,
     IGNORE_COMMON_SLOT_MASK: tl.constexpr,
     MAP_PLAIN_SLOT: tl.constexpr,
     launch_pdl: tl.constexpr,
     TOKEN_BLOCK_SIZE: tl.constexpr,
     REQUEST_SCAN_SIZE: tl.constexpr,
     WORK_BLOCK_SIZE: tl.constexpr,
+    BT_BLOCK_SIZE: tl.constexpr,
 ):
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
 
     pid = tl.program_id(0)
-    token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
-    store_mask = token_idx < num_tokens
-    mapped = token_idx < num_mapped_tokens
-    search_token_idx = tl.minimum(token_idx, num_mapped_tokens - 1)
-    request_idx = tl.zeros((TOKEN_BLOCK_SIZE,), tl.int32)
-    # Find the last query start at or before each token. The dynamic loop avoids
-    # compiling a kernel variant for every ceil(log2(num_reqs)).
-    for step in tl.range(0, num_search_steps):
-        candidate = request_idx + (1 << (num_search_steps - step - 1))
-        valid_candidate = candidate < num_reqs
-        candidate_start = tl.load(
-            query_start_loc_ptr + candidate,
-            mask=valid_candidate,
-            other=num_mapped_tokens + 1,
-        )
-        advance = valid_candidate & (candidate_start <= search_token_idx)
-        request_idx = tl.where(advance, candidate, request_idx)
-    query_start = tl.load(query_start_loc_ptr + request_idx, mask=mapped, other=0)
-    query_end = tl.load(query_start_loc_ptr + request_idx + 1, mask=mapped, other=0)
-    seq_len = tl.load(seq_lens_ptr + request_idx, mask=mapped, other=0)
-    logical_position = seq_len - (query_end - query_start) + token_idx - query_start
-    logical_position = tl.where(mapped, logical_position, -1)
-    tl.store(
-        token_to_req_ptr + token_idx,
-        tl.where(mapped, request_idx, 0),
-        mask=store_mask,
-    )
-    tl.store(
-        logical_positions_ptr + token_idx,
-        logical_position,
-        mask=store_mask,
-    )
 
-    # circular_buffer_size is constexpr, so each builder instance compiles out
-    # the other QSA cache owner's slot-mapping rule.
-    if circular_buffer_size > 0:
-        valid = (
-            mapped
-            & (logical_position >= 0)
-            & (token_idx + circular_buffer_size >= query_end)
-            & (num_block_table_columns > 0)
-        )
-        physical_block = tl.load(
-            block_table_ptr + request_idx * block_table_stride_0,
-            mask=valid,
-            other=-1,
-        )
-        valid &= physical_block >= 0
-        slot = physical_block * circular_buffer_size + (
-            logical_position % circular_buffer_size
-        )
-    elif MAP_PLAIN_SLOT:
-        logical_block = tl.maximum(logical_position, 0) // storage_block_size
-        valid = (
-            mapped & (logical_position >= 0) & (logical_block < num_block_table_columns)
-        )
-        physical_block = tl.load(
-            block_table_ptr
-            + request_idx * block_table_stride_0
-            + logical_block * block_table_stride_1,
-            mask=valid,
-            other=-1,
-        )
-        valid &= physical_block >= 0
-        slot = physical_block * storage_block_size + (
-            logical_position % storage_block_size
-        )
-    elif compress_ratio != 1:
-        compressed_position = tl.maximum(logical_position, 0) // compress_ratio
-        logical_block = compressed_position // storage_block_size
-        valid = (
-            mapped
-            & (logical_position >= 0)
-            & ((logical_position + 1) % compress_ratio == 0)
-            & (logical_block < num_block_table_columns)
-        )
-        physical_block = tl.load(
-            block_table_ptr
-            + request_idx * block_table_stride_0
-            + logical_block * block_table_stride_1,
-            mask=valid,
-            other=-1,
-        )
-        valid &= physical_block >= 0
-        if not IGNORE_COMMON_SLOT_MASK:
-            valid &= (
-                tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
+    # Fuse canonical block-table downsampling into the metadata kernel so we
+    # avoid a separate torch.div launch before QSA metadata construction.
+    if BT_EXPANSION > 1 and num_block_table_columns > 0:
+        bt_total = bt_rows * num_block_table_columns
+        bt_idx = pid * BT_BLOCK_SIZE + tl.arange(0, BT_BLOCK_SIZE)
+        bt_mask = bt_idx < bt_total
+        if pid * BT_BLOCK_SIZE < bt_total:
+            bt_row = bt_idx // num_block_table_columns
+            bt_col = bt_idx % num_block_table_columns
+            raw_val = tl.load(
+                raw_block_table_ptr
+                + bt_row * raw_block_table_stride_0
+                + (bt_col * BT_EXPANSION) * raw_block_table_stride_1,
+                mask=bt_mask,
+                other=0,
             )
-        slot = physical_block * storage_block_size + (
-            compressed_position % storage_block_size
-        )
-    if (circular_buffer_size > 0) or (compress_ratio != 1) or MAP_PLAIN_SLOT:
+            canon_val = tl.where(
+                raw_val >= 0,
+                raw_val // BT_EXPANSION,
+                (raw_val - BT_EXPANSION + 1) // BT_EXPANSION,
+            )
+            tl.store(
+                block_table_ptr
+                + bt_row * block_table_stride_0
+                + bt_col * block_table_stride_1,
+                canon_val,
+                mask=bt_mask,
+            )
+
+    if pid * TOKEN_BLOCK_SIZE < num_tokens:
+        token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
+        store_mask = token_idx < num_tokens
+        mapped = token_idx < num_mapped_tokens
+        search_token_idx = tl.minimum(token_idx, num_mapped_tokens - 1)
+        request_idx = tl.zeros((TOKEN_BLOCK_SIZE,), tl.int32)
+        # Find the last query start at or before each token. The dynamic loop
+        # avoids compiling a kernel variant for every ceil(log2(num_reqs)).
+        for step in tl.range(0, num_search_steps):
+            candidate = request_idx + (1 << (num_search_steps - step - 1))
+            valid_candidate = candidate < num_reqs
+            candidate_start = tl.load(
+                query_start_loc_ptr + candidate,
+                mask=valid_candidate,
+                other=num_mapped_tokens + 1,
+            )
+            advance = valid_candidate & (candidate_start <= search_token_idx)
+            request_idx = tl.where(advance, candidate, request_idx)
+        query_start = tl.load(query_start_loc_ptr + request_idx, mask=mapped, other=0)
+        query_end = tl.load(query_start_loc_ptr + request_idx + 1, mask=mapped, other=0)
+        seq_len = tl.load(seq_lens_ptr + request_idx, mask=mapped, other=0)
+        logical_position = seq_len - (query_end - query_start) + token_idx - query_start
+        logical_position = tl.where(mapped, logical_position, -1)
         tl.store(
-            slot_mapping_ptr + token_idx,
-            tl.where(valid, slot, -1),
+            token_to_req_ptr + token_idx,
+            tl.where(mapped, request_idx, 0),
             mask=store_mask,
         )
+        tl.store(
+            logical_positions_ptr + token_idx,
+            logical_position,
+            mask=store_mask,
+        )
+
+        # circular_buffer_size is constexpr, so each builder instance compiles
+        # out the other QSA cache owner's slot-mapping rule.
+        if circular_buffer_size > 0:
+            valid = (
+                mapped
+                & (logical_position >= 0)
+                & (token_idx + circular_buffer_size >= query_end)
+                & (num_block_table_columns > 0)
+            )
+            physical_block = tl.load(
+                block_table_ptr + request_idx * block_table_stride_0,
+                mask=valid,
+                other=-1,
+            )
+            valid &= physical_block >= 0
+            slot = physical_block * circular_buffer_size + (
+                logical_position % circular_buffer_size
+            )
+        elif MAP_PLAIN_SLOT:
+            logical_block = tl.maximum(logical_position, 0) // storage_block_size
+            valid = (
+                mapped
+                & (logical_position >= 0)
+                & (logical_block < num_block_table_columns)
+            )
+            physical_block = tl.load(
+                block_table_ptr
+                + request_idx * block_table_stride_0
+                + logical_block * block_table_stride_1,
+                mask=valid,
+                other=-1,
+            )
+            valid &= physical_block >= 0
+            slot = physical_block * storage_block_size + (
+                logical_position % storage_block_size
+            )
+        elif compress_ratio != 1:
+            compressed_position = tl.maximum(logical_position, 0) // compress_ratio
+            logical_block = compressed_position // storage_block_size
+            valid = (
+                mapped
+                & (logical_position >= 0)
+                & ((logical_position + 1) % compress_ratio == 0)
+                & (logical_block < num_block_table_columns)
+            )
+            if BT_EXPANSION > 1:
+                raw_physical_block = tl.load(
+                    raw_block_table_ptr
+                    + request_idx * raw_block_table_stride_0
+                    + (logical_block * BT_EXPANSION) * raw_block_table_stride_1,
+                    mask=valid,
+                    other=-1,
+                )
+                physical_block = tl.where(
+                    raw_physical_block >= 0,
+                    raw_physical_block // BT_EXPANSION,
+                    (raw_physical_block - BT_EXPANSION + 1) // BT_EXPANSION,
+                )
+            else:
+                physical_block = tl.load(
+                    block_table_ptr
+                    + request_idx * block_table_stride_0
+                    + logical_block * block_table_stride_1,
+                    mask=valid,
+                    other=-1,
+                )
+            valid &= physical_block >= 0
+            if not IGNORE_COMMON_SLOT_MASK:
+                valid &= (
+                    tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1)
+                    >= 0
+                )
+            slot = physical_block * storage_block_size + (
+                compressed_position % storage_block_size
+            )
+        if (circular_buffer_size > 0) or (compress_ratio != 1) or MAP_PLAIN_SLOT:
+            tl.store(
+                slot_mapping_ptr + token_idx,
+                tl.where(valid, slot, -1),
+                mask=store_mask,
+            )
     work_tile_start = pid * WORK_BLOCK_SIZE
     has_work_tile = work_tile_start < max_num_work
     if k_work_metadata_ptr is not None and has_work_tile:
@@ -407,13 +461,18 @@ def build_qsa_metadata_triton(
     request_capacity: int | None = None,
     ignore_common_slot_mask: bool = False,
     map_plain_slot: bool = False,
+    block_table_override: torch.Tensor | None = None,
+    raw_block_table: torch.Tensor | None = None,
+    bt_expansion: int = 1,
+    request_scan_size: int | None = None,
+    launch_pdl: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build QSA side-cache and optional pre-indexer work metadata."""
     num_tokens = common_attn_metadata.num_actual_tokens
     # Graph padding can extend query offsets beyond the token metadata views.
-    num_mapped_tokens = min(
-        int(common_attn_metadata.query_start_loc_cpu[-1]), num_tokens
-    )
+    qsl_cpu = common_attn_metadata.query_start_loc_cpu
+    qsl_last = int(qsl_cpu.numpy()[-1]) if not qsl_cpu.is_cuda else int(qsl_cpu[-1])
+    num_mapped_tokens = qsl_last if qsl_last < num_tokens else num_tokens
     token_to_req = token_to_req_buffer[:num_tokens]
     logical_positions = logical_positions_buffer[:num_tokens]
     slot_mapping = slot_mapping_buffer[:num_tokens]
@@ -421,54 +480,70 @@ def build_qsa_metadata_triton(
     assert num_reqs > 0
 
     if k_work_metadata_buffer is not None:
-        if request_capacity is None:
-            request_capacity = num_reqs
-        assert request_capacity >= num_reqs
-        # Pad for tl.arange while keeping the scan width stable across live batches.
-        request_scan_size = 1 << int(math.ceil(math.log2(request_capacity)))
+        if request_scan_size is None:
+            if request_capacity is None:
+                request_capacity = num_reqs
+            assert request_capacity >= num_reqs
+            # Pad for tl.arange while keeping the scan width stable across live batches.
+            request_scan_size = 1 << (request_capacity - 1).bit_length()
         max_num_work = k_work_metadata_buffer.shape[0]
     else:
         request_scan_size = 1
         max_num_work = 0
 
-    if num_tokens == 0 and k_work_metadata_buffer is None:
+    if num_tokens == 0 and k_work_metadata_buffer is None and bt_expansion <= 1:
         return token_to_req, logical_positions, slot_mapping
 
-    block_table = common_attn_metadata.block_table_tensor
-    num_search_steps = int(math.ceil(math.log2(num_reqs)))
-    work_search_steps = int(math.ceil(math.log2(num_reqs)))
-    # The same grid covers token tiles and, for the compressed cache, work tiles.
+    block_table = (
+        common_attn_metadata.block_table_tensor
+        if block_table_override is None
+        else block_table_override
+    )
+    raw_bt = block_table if raw_block_table is None else raw_block_table
+    bt_rows = block_table.shape[0] if bt_expansion > 1 else 0
+    num_bt_blocks = cdiv(bt_rows * block_table.shape[1], 256) if bt_expansion > 1 else 0
+    num_search_steps = (num_reqs - 1).bit_length()
+    work_search_steps = num_search_steps
+    # The same grid covers token tiles, work tiles, and optional block-table
+    # canonicalization tiles.
     num_token_blocks = cdiv(num_tokens, 128)
     num_work_blocks = (
         cdiv(max_num_work, 256) if k_work_metadata_buffer is not None else 0
     )
-    _build_qsa_metadata_kernel[(max(num_token_blocks, num_work_blocks, 1),)](
+    grid_blocks = max(num_token_blocks, num_work_blocks, num_bt_blocks, 1)
+    _build_qsa_metadata_kernel[(grid_blocks,)](
         common_attn_metadata.query_start_loc,
         common_attn_metadata.seq_lens,
         common_attn_metadata.slot_mapping,
         block_table,
+        raw_bt,
         token_to_req,
         logical_positions,
         slot_mapping,
         k_work_metadata_buffer,
         block_table.stride(0),
         block_table.stride(1),
+        raw_bt.stride(0),
+        raw_bt.stride(1),
         num_reqs,
         num_mapped_tokens,
         num_tokens,
         max_num_work,
         num_search_steps,
         work_search_steps,
+        bt_rows,
         storage_block_size,
         compress_ratio,
         circular_buffer_size,
         block_table.shape[1],
+        BT_EXPANSION=bt_expansion,
         IGNORE_COMMON_SLOT_MASK=ignore_common_slot_mask,
         MAP_PLAIN_SLOT=map_plain_slot,
-        launch_pdl=_metadata_launch_pdl(),
+        launch_pdl=_metadata_launch_pdl() if launch_pdl is None else launch_pdl,
         TOKEN_BLOCK_SIZE=128,
         REQUEST_SCAN_SIZE=request_scan_size,
         WORK_BLOCK_SIZE=256,
+        BT_BLOCK_SIZE=256,
         num_warps=4,
     )
     if circular_buffer_size == 0 and compress_ratio == 1 and not map_plain_slot:
@@ -489,8 +564,25 @@ def _build_qsa_metadata_torch(
     request_capacity: int | None = None,
     ignore_common_slot_mask: bool = False,
     map_plain_slot: bool = False,
+    block_table_override: torch.Tensor | None = None,
+    raw_block_table: torch.Tensor | None = None,
+    bt_expansion: int = 1,
+    request_scan_size: int | None = None,
+    launch_pdl: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    del request_capacity
+    del request_capacity, request_scan_size, launch_pdl
+    block_table = (
+        common_attn_metadata.block_table_tensor
+        if block_table_override is None
+        else block_table_override
+    )
+    if bt_expansion > 1 and raw_block_table is not None:
+        torch.div(
+            raw_block_table[:, ::bt_expansion],
+            bt_expansion,
+            rounding_mode="floor",
+            out=block_table,
+        )
     num_tokens = common_attn_metadata.num_actual_tokens
     # Graph padding can extend query offsets beyond the token metadata views.
     num_mapped_tokens = min(
@@ -513,7 +605,7 @@ def _build_qsa_metadata_torch(
         logical_positions[num_mapped_tokens:].fill_(-1)
     if circular_buffer_size > 0:
         slot_mapping = circular_qsa_slot_mapping(
-            common_attn_metadata.block_table_tensor,
+            block_table,
             token_to_req,
             logical_positions,
             circular_buffer_size,
@@ -524,7 +616,7 @@ def _build_qsa_metadata_torch(
         slot_mapping = slot_mapping_buffer[:num_tokens]
         slot_mapping.copy_(
             _logical_to_physical_qsa_slots(
-                common_attn_metadata.block_table_tensor,
+                block_table,
                 token_to_req,
                 logical_positions,
                 storage_block_size,
@@ -534,7 +626,7 @@ def _build_qsa_metadata_torch(
         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
     else:
         slot_mapping = compressed_qsa_slot_mapping(
-            common_attn_metadata.block_table_tensor,
+            block_table,
             token_to_req,
             logical_positions,
             storage_block_size,
@@ -596,8 +688,15 @@ def _host_max_seq_len(common_attn_metadata) -> int | None:
     upper bound is the tight one when it is available.
     """
     bound = common_attn_metadata.seq_lens_cpu_upper_bound
-    if bound is None or not bound.numel():
+    if bound is None:
         return None
+    n = bound.numel()
+    if n == 0:
+        return None
+    if n == 1:
+        return int(bound.item())
+    if n <= 32 and not bound.is_cuda:
+        return int(max(bound.tolist()))
     return int(bound.max())
 
 
@@ -682,7 +781,20 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             self.block_table_buffer = torch.empty(
                 (0, 0), dtype=torch.int32, device=device
             )
-        if not self.is_circular_buffer and self.compress_ratio != 1:
+        self._has_block_table_buffer = bool(self.block_table_buffer.numel())
+        self._build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        self._circular_buffer_size = (
+            self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+        )
+        self._request_scan_size = (
+            1 << (max_requests - 1).bit_length()
+            if self._build_k_work and max_requests > 0
+            else 1
+        )
+        self._launch_pdl = _metadata_launch_pdl()
+        self._cached_bt_expansion_key: tuple[int, bool, bool, int] | None = None
+        self._cached_bt_expansion: int = 1
+        if self._build_k_work:
             max_k_work = (
                 max_tokens + (self.compress_ratio - 1) * max_requests
             ) // self.compress_ratio
@@ -693,6 +805,66 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             self.k_work_metadata_buffer = torch.empty(
                 0, 2, dtype=torch.int32, device=device
             )
+
+    def _resolve_canonical_block_table(
+        self, block_table: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Resolve canonical block-table view and virtual expansion factor."""
+        if not self._has_block_table_buffer:
+            return block_table, block_table, 1
+        # A mixed target/draft KV group can expose scheduler-level physical
+        # IDs directly, even when a layer's own kernel block is narrower.
+        # The buffer was sized for the maximum number of physical pages.
+        bt_buf = self.block_table_buffer
+        if block_table.shape[1] <= bt_buf.shape[1]:
+            return block_table, block_table, 1
+        kernel_block_size = getattr(
+            self, "kernel_block_size", self.kv_cache_spec.block_size
+        )
+        exp_key = (
+            kernel_block_size,
+            bool(self.kv_cache_spec.dcp_sharded),
+            bool(self.reads_sharded_group),
+            self.dcp_world_size,
+        )
+        if self._cached_bt_expansion_key == exp_key:
+            expansion = self._cached_bt_expansion
+        else:
+            group_block_size = self.kv_cache_spec.block_size
+            # The common block table enumerates the kernel blocks this rank owns.
+            # When the group's main K/V is DCP-sharded those entries count local
+            # tokens, while a QSA side page declares the global span it covers
+            # (see qsa_dcp_block_geometry). Convert that span back to local tokens
+            # before deriving the virtual expansion. This applies to a replicated
+            # selector sharing a sharded main owner's table just as much as to a
+            # sharded page: both read the same local table. The replicated MTP
+            # draft keeps its QSA caches replicated but reads that same table.
+            table_counts_local_tokens = (
+                self.kv_cache_spec.dcp_sharded or self.reads_sharded_group
+            )
+            if table_counts_local_tokens and self.dcp_world_size > 1:
+                if group_block_size % self.dcp_world_size:
+                    raise RuntimeError("QSA replicated page must cover whole DCP group")
+                group_block_size //= self.dcp_world_size
+            if group_block_size % kernel_block_size:
+                raise RuntimeError(
+                    "QSA scheduler block size must be divisible by the KV-group "
+                    "kernel block size"
+                )
+            expansion = group_block_size // kernel_block_size
+            self._cached_bt_expansion_key = exp_key
+            self._cached_bt_expansion = expansion
+        if expansion == 1:
+            return block_table, block_table, 1
+        rows = block_table.shape[0]
+        # The final physical page can be only partly represented when the
+        # maximum sequence length is not a multiple of the virtual expansion.
+        # Its first kernel entry still names the physical QSA page.
+        columns = (block_table.shape[1] + expansion - 1) // expansion
+        if rows > bt_buf.shape[0] or columns > bt_buf.shape[1]:
+            raise RuntimeError("QSA canonical block-table buffer is too small")
+        canonical = bt_buf[:rows, :columns]
+        return canonical, block_table, expansion
 
     def _canonical_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
         """Return physical QSA page IDs in a pointer-stable buffer.
@@ -705,59 +877,16 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         98-row page, so it must consume one canonical page ID rather than the
         expanded main-attention entries.
         """
-
-        if not self.block_table_buffer.numel():
-            return block_table
-        # A mixed target/draft KV group can expose scheduler-level physical
-        # IDs directly, even when a layer's own kernel block is narrower.
-        # The buffer was sized for the maximum number of physical pages.
-        if block_table.shape[1] <= self.block_table_buffer.shape[1]:
-            return block_table
-        kernel_block_size = getattr(
-            self, "kernel_block_size", self.kv_cache_spec.block_size
+        canonical, raw_block_table, expansion = self._resolve_canonical_block_table(
+            block_table
         )
-        group_block_size = self.kv_cache_spec.block_size
-        # The common block table enumerates the kernel blocks this rank owns.
-        # When the group's main K/V is DCP-sharded those entries count local
-        # tokens, while a QSA side page declares the global span it covers
-        # (see qsa_dcp_block_geometry). Convert that span back to local tokens
-        # before deriving the virtual expansion. This applies to a replicated
-        # selector sharing a sharded main owner's table just as much as to a
-        # sharded page: both read the same local table. The replicated MTP
-        # draft keeps its QSA caches replicated but reads that same table.
-        table_counts_local_tokens = (
-            self.kv_cache_spec.dcp_sharded or self.reads_sharded_group
-        )
-        if table_counts_local_tokens and self.dcp_world_size > 1:
-            if group_block_size % self.dcp_world_size:
-                raise RuntimeError("QSA replicated page must cover whole DCP group")
-            group_block_size //= self.dcp_world_size
-        if group_block_size % kernel_block_size:
-            raise RuntimeError(
-                "QSA scheduler block size must be divisible by the KV-group "
-                "kernel block size"
+        if expansion > 1:
+            torch.div(
+                raw_block_table[:, ::expansion],
+                expansion,
+                rounding_mode="floor",
+                out=canonical,
             )
-        expansion = group_block_size // kernel_block_size
-        if expansion == 1:
-            return block_table
-        rows = block_table.shape[0]
-        # The final physical page can be only partly represented when the
-        # maximum sequence length is not a multiple of the virtual expansion.
-        # Its first kernel entry still names the physical QSA page.
-        columns = (block_table.shape[1] + expansion - 1) // expansion
-        if (
-            rows > self.block_table_buffer.shape[0]
-            or columns > (self.block_table_buffer.shape[1])
-        ):
-            raise RuntimeError("QSA canonical block-table buffer is too small")
-        canonical = self.block_table_buffer[:rows, :columns]
-        expanded_first = block_table[:, ::expansion]
-        torch.div(
-            expanded_first,
-            expansion,
-            rounding_mode="floor",
-            out=canonical,
-        )
         return canonical
 
     def build(
@@ -768,10 +897,10 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
     ) -> QSAForwardMetadata:
         del common_prefix_len, fast_build
         num_tokens = common_attn_metadata.num_actual_tokens
-        block_table = self._canonical_block_table(
-            common_attn_metadata.block_table_tensor
+        block_table, raw_block_table, bt_expansion = (
+            self._resolve_canonical_block_table(common_attn_metadata.block_table_tensor)
         )
-        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        build_k_work = self._build_k_work
         k_work_metadata = self.k_work_metadata_buffer
         request_capacity = None
         if build_k_work:
@@ -781,25 +910,58 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
                 num_tokens + (self.compress_ratio - 1) * num_requests
             ) // self.compress_ratio
             k_work_metadata = self.k_work_metadata_buffer[:max_num_work]
-        token_to_req, logical_positions, slot_mapping = build_qsa_metadata(
-            common_attn_metadata.replace(block_table_tensor=block_table),
-            self.token_to_req_buffer,
-            self.logical_positions_buffer,
-            self.slot_mapping_buffer,
-            storage_block_size=self.storage_block_size,
-            compress_ratio=self.compress_ratio,
-            circular_buffer_size=(
-                self.kv_cache_spec.block_size if self.is_circular_buffer else 0
-            ),
-            k_work_metadata_buffer=k_work_metadata if build_k_work else None,
-            request_capacity=request_capacity,
-            # The common slot map follows sharded main K/V ownership. A
-            # replicated selector, including the draft's, still writes every
-            # selected group boundary.
-            ignore_common_slot_mask=(
-                build_k_work and self.reads_sharded_group and self.dcp_world_size > 1
-            ),
+        ignore_mask = (
+            build_k_work and self.reads_sharded_group and self.dcp_world_size > 1
         )
+        if (
+            build_qsa_metadata is build_qsa_metadata_triton
+            and common_attn_metadata.query_start_loc.is_cuda
+        ):
+            token_to_req, logical_positions, slot_mapping = build_qsa_metadata_triton(
+                common_attn_metadata,
+                self.token_to_req_buffer,
+                self.logical_positions_buffer,
+                self.slot_mapping_buffer,
+                storage_block_size=self.storage_block_size,
+                compress_ratio=self.compress_ratio,
+                circular_buffer_size=self._circular_buffer_size,
+                k_work_metadata_buffer=k_work_metadata if build_k_work else None,
+                request_capacity=request_capacity,
+                ignore_common_slot_mask=ignore_mask,
+                block_table_override=block_table,
+                raw_block_table=raw_block_table if bt_expansion > 1 else None,
+                bt_expansion=bt_expansion,
+                request_scan_size=self._request_scan_size if build_k_work else None,
+                launch_pdl=self._launch_pdl,
+            )
+        else:
+            if bt_expansion > 1:
+                torch.div(
+                    raw_block_table[:, ::bt_expansion],
+                    bt_expansion,
+                    rounding_mode="floor",
+                    out=block_table,
+                )
+            meta_for_build = (
+                common_attn_metadata
+                if block_table is common_attn_metadata.block_table_tensor
+                else common_attn_metadata.replace(block_table_tensor=block_table)
+            )
+            token_to_req, logical_positions, slot_mapping = build_qsa_metadata(
+                meta_for_build,
+                self.token_to_req_buffer,
+                self.logical_positions_buffer,
+                self.slot_mapping_buffer,
+                storage_block_size=self.storage_block_size,
+                compress_ratio=self.compress_ratio,
+                circular_buffer_size=self._circular_buffer_size,
+                k_work_metadata_buffer=k_work_metadata if build_k_work else None,
+                request_capacity=request_capacity,
+                # The common slot map follows sharded main K/V ownership. A
+                # replicated selector, including the draft's, still writes every
+                # selected group boundary.
+                ignore_common_slot_mask=ignore_mask,
+            )
         if common_attn_metadata.is_dummy_batch and (
             self.is_circular_buffer or self.compress_ratio != 1
         ):

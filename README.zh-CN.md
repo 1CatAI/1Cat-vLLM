@@ -150,7 +150,7 @@
 
 - [什么机器能跑多快](#hardware-speed) · [演示视频](#demo) · [DeepSeek-V4.1-Flash 单柜方案](#deepseek-rack)
 - [v1.6.0 · 千问 4 在 V100 上的性能](#qwen4)
-  - [1.6.0 更新内容](#whats-new-160) · [并发测速 C1–C8](#qwen4-concurrency) · [TP1 / TP2 / TP4 扩展](#qwen4-tp) · [适配与无损验收](#qwen4-adapt)
+    - [1.6.0 更新内容](#whats-new-160) · [并发测速 C1–C8](#qwen4-concurrency) · [TP1 / TP2 / TP4 扩展](#qwen4-tp) · [适配与无损验收](#qwen4-adapt)
 - [快速开始](#quick-start)
 - [关于项目](#about)
 - [性能优先与 v1.5.3 数据](#perf-153)
@@ -1533,10 +1533,23 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
 
 ## Qwen4-35B-A3B-NVFP4 + DFlash2-7（极限速度）
 
-DFlash2 草稿 7 token（block = 8），4×16GB 与 4×32GB V100 均适用。发布测试中 **C=1 达 568 tok/s，C=8 达 990 tok/s**。
+DFlash2 草稿 7 token（block = 8）无需配置任何环境变量，即可在原频 4×16GB 与 4×32GB V100 上开箱即用：短上下文单轮验证延迟低至 **5.2–5.3 ms/轮**（代码/长文 **730–910+ tok/s**，峰值 **1,300+ tok/s**），8K–26K 长上下文稳态 **6.1 ms/轮**（**600–655 tok/s**），C=8 并发达 **990+ tok/s**。
 
 ```bash
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+# 零配置极简启动（自动适配 4×16GB / 4×32GB 显存容量、1024 分块、FLASH_ATTN_V100、
+# 概率采样 DFlash2-7、前缀缓存、自动工具调用与思考模式解析）
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --spec-model /models/Qwen4-35B-A3B-DFlash2 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+```
+
+<details>
+<summary>展开查看等价显式参数（4×32GB 256K 配置）</summary>
+
+```bash
 vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
   --tensor-parallel-size 4 \
@@ -1545,8 +1558,9 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --max-num-seqs 8 \
   --max-num-batched-tokens 8192 \
   --attention-backend FLASH_ATTN_V100 \
-  --block-size 2048 \
-  --mamba-block-size 2048 \
+  --block-size 1024 \
+  --mamba-block-size 1024 \
+  --gpu-memory-utilization 0.88 \
   --enable-prefix-caching \
   --partial-prefix-cache \
   --enable-prompt-tokens-details \
@@ -1554,10 +1568,12 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3 \
   --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
-  --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "auto", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
+  --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "float16", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code
 ```
+
+</details>
 
 ## 使用 Docker 运行千问 4
 

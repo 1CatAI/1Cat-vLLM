@@ -2,9 +2,44 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused QSA pre-indexer kernel for Qwen4Exp."""
 
+import contextlib
+
 import torch
 
 from vllm.triton_utils import tl, triton
+
+with contextlib.suppress(Exception):
+    import vllm._C  # noqa: F401
+
+if hasattr(torch.ops._C, "qsa_pre_indexer_sm70_out"):
+
+    @torch.library.register_fake("_C::qsa_pre_indexer_sm70_out")
+    def _qsa_pre_indexer_sm70_out_fake(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        positions: torch.Tensor,
+        q_positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        q_out: torch.Tensor,
+        state_cache: torch.Tensor,
+        state_slots: torch.Tensor,
+        state_block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        logical_positions: torch.Tensor,
+        compressed_cache: torch.Tensor,
+        compressed_slots: torch.Tensor,
+        k_work_metadata: torch.Tensor,
+        compress_ratio: int,
+        mrope_h: int,
+        mrope_w: int,
+        is_k_mrope: bool,
+        cache_has_rope_pos: bool,
+        skip_q: bool,
+    ) -> None:
+        return None
 
 
 @triton.jit
@@ -441,6 +476,7 @@ def qsa_pre_indexer(
     mrope_section: tuple[int, int, int] | None,
     rope_pos_offset: int | None,
     q_positions: torch.Tensor | None = None,
+    skip_q: bool = False,
 ) -> None:
     """Normalize Q, compress K, then update the circular raw state."""
     num_tokens = k.shape[0]
@@ -481,15 +517,60 @@ def qsa_pre_indexer(
     section = mrope_section if mrope_section is not None else (0, 0, 0)
     assert len(section) == 3
 
+    if (
+        head_dim == 128
+        and num_q_heads <= 8
+        and num_tokens <= 64
+        and q_num_tokens <= 64
+        and q.dtype == torch.float16
+        and q_norm_weight.dtype == torch.float16
+        and k_norm_weight.dtype == torch.float16
+        and q_norm_weight.is_contiguous()
+        and k_norm_weight.is_contiguous()
+        and k_work_metadata.is_contiguous()
+        and cos_sin_cache.dtype in (torch.float16, torch.float32)
+        and hasattr(torch.ops._C, "qsa_pre_indexer_sm70_out")
+    ):
+        torch.ops._C.qsa_pre_indexer_sm70_out(
+            q,
+            k,
+            positions,
+            q_pos,
+            cos_sin_cache,
+            q_norm_weight,
+            k_norm_weight,
+            float(eps),
+            q_out,
+            state_cache,
+            state_slots,
+            state_block_table,
+            query_start_loc,
+            logical_positions,
+            compressed_cache,
+            compressed_slots,
+            k_work_metadata,
+            int(compress_ratio),
+            int(section[1]),
+            int(section[2]),
+            bool(is_k_mrope),
+            bool(cache_has_rope_pos),
+            bool(skip_q),
+        )
+        return
+
     if q_num_tokens <= 4096:
         TILE_T_Q, TILE_H_Q = 2, 2
     else:
         TILE_T_Q, TILE_H_Q = 2, 4
     num_k_work = k_work_metadata.shape[0]
     num_q_work = (
-        triton.cdiv(q_num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
-        if q_num_tokens > 0
-        else 0
+        0
+        if skip_q
+        else (
+            triton.cdiv(q_num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
+            if q_num_tokens > 0
+            else 0
+        )
     )
     _qsa_pre_indexer_kernel[(num_k_work + num_q_work,)](
         q,

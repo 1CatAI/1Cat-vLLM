@@ -120,6 +120,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       ", Tensor? oscale, int ofmt, Tensor? gz, Tensor? gw, float geps, Tensor"
       "(i!)? gscr, bool local_schedule=False) -> ()");
   ops.impl("sm70_hcx_out", torch::kCUDA, &sm70_hcx_out);
+  ops.def("sm70_hcx_init_sentinel_ar(int ar_ptr, int num_bytes) -> ()",
+          &sm70_hcx_init_sentinel_ar);
+  ops.def(
+      "sm70_hcx_h2048_1hop_out(Tensor p0, Tensor? p1, Tensor res, Tensor inj, "
+      "Tensor nw, float eps, Tensor wd_q8, Tensor wd_sc, Tensor wu_q8, "
+      "Tensor wu_sc, Tensor(a!) res_out, Tensor(b!) blk_out, "
+      "Tensor(c!) inj_out, Tensor(d!) sq, Tensor(e!) dpart, Tensor(f!) bar, "
+      "Tensor(g!) seq, int[] ar, int[] lora, int[] hb, int rank, Tensor? ox, "
+      "Tensor? ocodes, Tensor? oscale, int ofmt, bool ar_prepushed=False) -> "
+      "()");
+  ops.impl("sm70_hcx_h2048_1hop_out", torch::kCUDA, &sm70_hcx_h2048_1hop_out);
   ops.def(
       "sm70_dmv13_out(Tensor x, Tensor[] codes, Tensor[] high, Tensor[] scale, "
       "Tensor(a!)[] out, int[] fmt, int[] n, int K, int split, int warps, "
@@ -739,7 +750,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("sm70_fp16_masked_head_out", torch::kCUDA,
            &sm70_fp16_masked_head_out);
   ops.def("sm70_fp16_head_vocab_revision() -> int",
-          []() -> int64_t { return 3; });
+          []() -> int64_t { return 5; });
 
   ops.def(
       "fp8_qpn8_prepare_sm70(Tensor qweight, Tensor scales, str? "
@@ -830,6 +841,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor up_scales, str? native_policy=None ) -> ()");
   ops.impl("fp8_qpn8_hc_dispatch_sm70_out", torch::kCUDA,
            vllm::sm70::with_policy(&fp8_qpn8_hc_dispatch_sm70_out));
+
+  ops.def(
+      "int4_qpn4_prepare_sm70(Tensor qweight, Tensor scales, str? "
+      "native_policy=None ) -> Tensor[]");
+  ops.impl("int4_qpn4_prepare_sm70", torch::kCUDA,
+           vllm::sm70::with_policy(&int4_qpn4_prepare_sm70));
+
+  ops.def(
+      "int4_qpn4_gemm_sm70_out(Tensor(a!) out, Tensor input, Tensor codes, "
+      "Tensor group_scales, int split_k, str? native_policy=None ) -> ()");
+  ops.impl("int4_qpn4_gemm_sm70_out", torch::kCUDA,
+           vllm::sm70::with_policy(&int4_qpn4_gemm_sm70_out));
 
   ops.def(
       "nvfp4_qpn4_prepare_sm70(Tensor qweight, Tensor scales, str? "

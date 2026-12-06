@@ -185,7 +185,8 @@ def _compact_target_reference_rows_kernel(
     near_cutoff = (
         tl.sum(((tl.abs(before - top_p) <= margin) & (col < width)).to(tl.int32), 0) > 0
     )
-    underflow = tl.sum(((probabilities == 0) & keep).to(tl.int32), 0) > 0
+    in_nucleus = keep & ((top_p >= 1.0) | (before < top_p))
+    underflow = tl.sum(((probabilities == 0) & in_nucleus).to(tl.int32), 0) > 0
     has_nan = tl.sum(((values != values) & (col < width)).to(tl.int32), 0) > 0
     bad_first = (first != first) | (tl.abs(first) == float("inf"))
     reference = (
@@ -289,7 +290,8 @@ def _compact_target_reference_rows(
         before = probs.cumsum(axis=-1) - probs
         margin = 8 * probe.shape[1] * np.finfo(np.float32).eps
         near_cutoff = (np.abs(before - top_p) <= margin).any(axis=-1)
-        underflow = ((probs == 0) & keep_k).any(axis=-1)
+        in_nucleus = keep_k & ((top_p >= 1.0) | (before < top_p))
+        underflow = ((probs == 0) & in_nucleus).any(axis=-1)
         return (
             truncated
             | ~np.isfinite(logits[:, 0])

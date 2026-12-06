@@ -150,7 +150,7 @@ One 18U rack holds four Dell PowerEdge C4140 nodes: 16× V100-SXM2 32GB (512 GB 
 
 - [What hardware runs how fast](#hardware-speed) · [Demo videos](#demo) · [DeepSeek-V4.1-Flash single-rack solution](#deepseek-rack)
 - [v1.6.0 · Qwen4-35B-A3B-NVFP4 on V100](#qwen4)
-  - [What's new in 1.6.0](#whats-new-160) · [Concurrency C1–C8](#qwen4-concurrency) · [TP1 / TP2 / TP4 scaling](#qwen4-tp) · [Adaptation and lossless gates](#qwen4-adapt)
+    - [What's new in 1.6.0](#whats-new-160) · [Concurrency C1–C8](#qwen4-concurrency) · [TP1 / TP2 / TP4 scaling](#qwen4-tp) · [Adaptation and lossless gates](#qwen4-adapt)
 - [Quick Start](#quick-start)
 - [About the Project](#about)
 - [Performance and v1.5.3 benchmarks](#perf-153)
@@ -1535,10 +1535,23 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
 
 ## Qwen4-35B-A3B-NVFP4 + DFlash2-7 (Maximum Speed)
 
-DFlash2 with seven draft tokens (block = 8) works on both 4×16GB and 4×32GB V100s. It reached **568 tok/s at C=1** and **990 tok/s at C=8** in the release tests.
+DFlash2 with seven draft tokens (block = 8) works out of the box on both 4×16GB and 4×32GB V100s at stock clocks, reaching **5.2–5.3 ms/round** (`730–910+ tok/s`, peak `1,300+ tok/s`) on short contexts, **6.1 ms/round** (`600–655 tok/s`) at 8K–26K contexts, and **990+ tok/s at C=8**—with zero manual environment variables required.
 
 ```bash
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+# Zero-config launch (auto-tunes 4×16GB / 4×32GB KV budget, 1024-token blocks,
+# FLASH_ATTN_V100, probabilistic DFlash2-7, prefix cache, tool & reasoning parsers)
+vllm serve /models/Qwen4-35B-A3B-NVFP4 \
+  --spec-model /models/Qwen4-35B-A3B-DFlash2 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+```
+
+<details>
+<summary>Explicit equivalent flags (4×32GB 256K profile)</summary>
+
+```bash
 vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
   --tensor-parallel-size 4 \
@@ -1547,8 +1560,9 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --max-num-seqs 8 \
   --max-num-batched-tokens 8192 \
   --attention-backend FLASH_ATTN_V100 \
-  --block-size 2048 \
-  --mamba-block-size 2048 \
+  --block-size 1024 \
+  --mamba-block-size 1024 \
+  --gpu-memory-utilization 0.88 \
   --enable-prefix-caching \
   --partial-prefix-cache \
   --enable-prompt-tokens-details \
@@ -1556,10 +1570,12 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3 \
   --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
-  --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "auto", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
+  --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "float16", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code
 ```
+
+</details>
 
 ## Qwen4 with Docker
 

@@ -701,6 +701,14 @@ class ModelCudaGraphManager(CudaGraphManager):
             and 0 < cpu_upper_bounds.numel() <= desc.num_reqs
             and 0 < int(cpu_upper_bounds.max()) <= short.attention_context_bucket
         ):
+            logger.info_once(
+                "QSA short-context graph replay selected: requests=%d "
+                "query_rows=%d bound=%d.",
+                desc.num_reqs,
+                desc.uniform_token_count,
+                short.attention_context_bucket,
+                scope="process",
+            )
             return short
         variant = self._long_attention_graphs.get(desc)
         if variant is None or variant not in self.graphs:

@@ -174,7 +174,7 @@ int64_t sm70_sampler_graph_prepare_collective(torch::Tensor flags,
       }
     }
   }
-  std::set<std::pair<cudaGraphNode_t, cudaGraphNode_t> > edges;
+  std::set<std::pair<cudaGraphNode_t, cudaGraphNode_t>> edges;
   for (const auto& bridge : bridges) {
     for (auto before : bridge.before) {
       if (auto event = find_event(before)) before = event->before[0];
@@ -286,4 +286,225 @@ int64_t sm70_sampler_graph_attach_branch(
       &child, branch_params.conditional.phGraph_out[1], nullptr, 0, compact);
   return static_cast<int64_t>(status);
 #endif
+}
+
+namespace {
+
+struct SamplerPrepareArgs {
+  const uint4* hidden_src;
+  uint4* hidden_dst;
+  int hidden_u4;
+  int n_hid_ctas;
+  int64_t dense_addr;
+  int64_t* dense_ptr_out;
+
+  const int32_t* inputs_src;
+  int32_t* inputs_dst;
+  const int64_t* pos_src;
+  int64_t* pos_dst;
+  const int32_t* src_mapping;
+  int32_t* dst_mapping;
+  int32_t* expanded;
+
+  const int64_t* ids_src;
+  int64_t* ids_dst;
+  const float* vals_src;
+  float* vals_dst;
+  int64_t src_sparse_stride;
+  int64_t dst_sparse_stride;
+  int sparse_size;
+  int rows_per_req;
+
+  const float* src_temp;
+  float* dst_temp;
+  const int32_t* src_topk;
+  int32_t* dst_topk;
+  const float* src_topp;
+  float* dst_topp;
+  const float* src_minp;
+  float* dst_minp;
+  const int64_t* src_seeds;
+  int64_t* dst_seeds;
+  int32_t* expanded_topk;
+  float* expanded_topp;
+
+  const float* src_rep;
+  float* dst_rep;
+  const float* src_freq;
+  float* dst_freq;
+  const float* src_pres;
+  float* dst_pres;
+  bool copy_params;
+  bool copy_penalties;
+};
+
+__global__ void __launch_bounds__(128)
+    sampler_graph_prepare_kernel(SamplerPrepareArgs a) {
+  const int bid = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (bid < a.n_hid_ctas) {
+    const int stride = a.n_hid_ctas * 128;
+    for (int i = bid * 128 + tid; i < a.hidden_u4; i += stride) {
+      a.hidden_dst[i] = __ldg(a.hidden_src + i);
+    }
+    if (bid == 0 && tid == 0) {
+      a.dense_ptr_out[0] = a.dense_addr;
+    }
+    return;
+  }
+
+  const int index = bid - a.n_hid_ctas;
+  const int32_t request = a.src_mapping[index];
+  const int first = index * a.rows_per_req;
+  const int64_t src_sp_off =
+      static_cast<int64_t>(request) * a.src_sparse_stride;
+  const int64_t dst_sp_off =
+      static_cast<int64_t>(request) * a.dst_sparse_stride;
+  for (int i = tid; i < a.sparse_size; i += 128) {
+    a.ids_dst[dst_sp_off + i] = a.ids_src[src_sp_off + i];
+    a.vals_dst[dst_sp_off + i] = a.vals_src[src_sp_off + i];
+  }
+  __shared__ int32_t s_topk;
+  __shared__ float s_topp;
+  if (tid < 32) {
+    if (a.copy_params) {
+      if (tid == 0) a.dst_temp[request] = a.src_temp[request];
+      if (tid == 1) {
+        const int32_t v = a.src_topk[request];
+        a.dst_topk[request] = v;
+        s_topk = v;
+      }
+      if (tid == 2) {
+        const float v = a.src_topp[request];
+        a.dst_topp[request] = v;
+        s_topp = v;
+      }
+      if (tid == 3) a.dst_minp[request] = a.src_minp[request];
+      if (tid == 4) a.dst_seeds[request] = a.src_seeds[request];
+      if (a.copy_penalties) {
+        if (tid == 5) a.dst_rep[request] = a.src_rep[request];
+        if (tid == 6) a.dst_freq[request] = a.src_freq[request];
+        if (tid == 7) a.dst_pres[request] = a.src_pres[request];
+      }
+    }
+    if (tid == 0) {
+      a.dst_mapping[index] = request;
+    }
+  }
+  if (a.expanded_topk != nullptr) __syncthreads();
+  if (tid < a.rows_per_req) {
+    a.expanded[first + tid] = request;
+    a.inputs_dst[first + tid] = a.inputs_src[first + tid];
+    a.pos_dst[first + tid] = a.pos_src[first + tid];
+    if (a.expanded_topk != nullptr) {
+      a.expanded_topk[first + tid] = s_topk;
+      a.expanded_topp[first + tid] = s_topp;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(64)
+    sampler_graph_copy_out_kernel(int64_t* __restrict__ dst_ids,
+                                  int32_t* __restrict__ dst_cnt,
+                                  const int64_t* __restrict__ src_ids,
+                                  const int32_t* __restrict__ src_cnt,
+                                  int n_ids, int n_cnt) {
+  const int tid = threadIdx.x;
+  for (int i = tid; i < n_ids; i += 64) {
+    dst_ids[i] = src_ids[i];
+  }
+  if (tid < n_cnt) {
+    dst_cnt[tid] = src_cnt[tid];
+  }
+}
+
+}  // namespace
+
+void sm70_sampler_graph_prepare_out(
+    torch::Tensor hidden, torch::Tensor fixed_hidden,
+    torch::Tensor dense_logits, torch::Tensor dense_pointer,
+    torch::Tensor inputs, torch::Tensor fixed_inputs, torch::Tensor positions,
+    torch::Tensor fixed_positions, torch::Tensor source_mapping,
+    torch::Tensor mapping, torch::Tensor expanded, torch::Tensor ids,
+    torch::Tensor fixed_ids, torch::Tensor values, torch::Tensor fixed_values,
+    torch::Tensor src_temp, torch::Tensor dst_temp, torch::Tensor src_topk,
+    torch::Tensor dst_topk, torch::Tensor src_topp, torch::Tensor dst_topp,
+    torch::Tensor src_minp, torch::Tensor dst_minp, torch::Tensor src_seeds,
+    torch::Tensor dst_seeds, std::optional<torch::Tensor> expanded_topk,
+    std::optional<torch::Tensor> expanded_topp, torch::Tensor src_rep,
+    torch::Tensor dst_rep, torch::Tensor src_freq, torch::Tensor dst_freq,
+    torch::Tensor src_pres, torch::Tensor dst_pres, int64_t requests,
+    int64_t rows_per_req, bool copy_params, bool copy_penalties) {
+  const at::cuda::OptionalCUDAGuard guard(device_of(hidden));
+  const int64_t hidden_bytes = hidden.numel() * hidden.element_size();
+  TORCH_CHECK(hidden.is_contiguous() && fixed_hidden.is_contiguous() &&
+                  (hidden_bytes % 16 == 0) &&
+                  inputs.scalar_type() == torch::kInt32 &&
+                  positions.scalar_type() == torch::kInt64 &&
+                  ids.scalar_type() == torch::kInt64 &&
+                  values.scalar_type() == torch::kFloat32,
+              "sm70_sampler_graph_prepare_out: invalid tensor contract");
+  SamplerPrepareArgs a{};
+  a.hidden_src = reinterpret_cast<const uint4*>(hidden.data_ptr());
+  a.hidden_dst = reinterpret_cast<uint4*>(fixed_hidden.data_ptr());
+  a.hidden_u4 = static_cast<int>(hidden_bytes / 16);
+  a.n_hid_ctas = (a.hidden_u4 + 127) / 128;
+  if (a.n_hid_ctas > 32) a.n_hid_ctas = 32;
+  if (a.n_hid_ctas < 1) a.n_hid_ctas = 1;
+  a.dense_addr = reinterpret_cast<int64_t>(dense_logits.data_ptr());
+  a.dense_ptr_out = dense_pointer.data_ptr<int64_t>();
+  a.inputs_src = inputs.data_ptr<int32_t>();
+  a.inputs_dst = fixed_inputs.data_ptr<int32_t>();
+  a.pos_src = positions.data_ptr<int64_t>();
+  a.pos_dst = fixed_positions.data_ptr<int64_t>();
+  a.src_mapping = source_mapping.data_ptr<int32_t>();
+  a.dst_mapping = mapping.data_ptr<int32_t>();
+  a.expanded = expanded.data_ptr<int32_t>();
+  a.ids_src = ids.data_ptr<int64_t>();
+  a.ids_dst = fixed_ids.data_ptr<int64_t>();
+  a.vals_src = values.data_ptr<float>();
+  a.vals_dst = fixed_values.data_ptr<float>();
+  a.src_sparse_stride = ids.stride(0);
+  a.dst_sparse_stride = fixed_ids.stride(0);
+  a.sparse_size = static_cast<int>(ids.size(1) * ids.size(2));
+  a.rows_per_req = static_cast<int>(rows_per_req);
+  a.src_temp = copy_params ? src_temp.data_ptr<float>() : nullptr;
+  a.dst_temp = copy_params ? dst_temp.data_ptr<float>() : nullptr;
+  a.src_topk = copy_params ? src_topk.data_ptr<int32_t>() : nullptr;
+  a.dst_topk = copy_params ? dst_topk.data_ptr<int32_t>() : nullptr;
+  a.src_topp = copy_params ? src_topp.data_ptr<float>() : nullptr;
+  a.dst_topp = copy_params ? dst_topp.data_ptr<float>() : nullptr;
+  a.src_minp = copy_params ? src_minp.data_ptr<float>() : nullptr;
+  a.dst_minp = copy_params ? dst_minp.data_ptr<float>() : nullptr;
+  a.src_seeds = copy_params ? src_seeds.data_ptr<int64_t>() : nullptr;
+  a.dst_seeds = copy_params ? dst_seeds.data_ptr<int64_t>() : nullptr;
+  a.expanded_topk = (copy_params && expanded_topk.has_value())
+                        ? expanded_topk->data_ptr<int32_t>()
+                        : nullptr;
+  a.expanded_topp = (copy_params && expanded_topp.has_value())
+                        ? expanded_topp->data_ptr<float>()
+                        : nullptr;
+  a.src_rep = copy_penalties ? src_rep.data_ptr<float>() : nullptr;
+  a.dst_rep = copy_penalties ? dst_rep.data_ptr<float>() : nullptr;
+  a.src_freq = copy_penalties ? src_freq.data_ptr<float>() : nullptr;
+  a.dst_freq = copy_penalties ? dst_freq.data_ptr<float>() : nullptr;
+  a.src_pres = copy_penalties ? src_pres.data_ptr<float>() : nullptr;
+  a.dst_pres = copy_penalties ? dst_pres.data_ptr<float>() : nullptr;
+  a.copy_params = copy_params;
+  a.copy_penalties = copy_penalties;
+
+  const int grid = a.n_hid_ctas + static_cast<int>(requests);
+  sampler_graph_prepare_kernel<<<grid, 128, 0,
+                                 at::cuda::getCurrentCUDAStream()>>>(a);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void sm70_sampler_graph_copy_out(torch::Tensor dst_ids, torch::Tensor dst_cnt,
+                                 torch::Tensor src_ids, torch::Tensor src_cnt) {
+  const at::cuda::OptionalCUDAGuard guard(device_of(src_ids));
+  sampler_graph_copy_out_kernel<<<1, 64, 0, at::cuda::getCurrentCUDAStream()>>>(
+      dst_ids.data_ptr<int64_t>(), dst_cnt.data_ptr<int32_t>(),
+      src_ids.data_ptr<int64_t>(), src_cnt.data_ptr<int32_t>(),
+      static_cast<int>(src_ids.numel()), static_cast<int>(src_cnt.numel()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

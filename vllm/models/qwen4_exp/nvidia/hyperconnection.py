@@ -367,14 +367,46 @@ class GatedResidual(nn.Module):
         self._partial_inputs = True
         self._hcx_name = name
         _PARTIAL_MODULES[name] = self
-        if runtime is not None and self.use_combine:
-            from .sm70_hcx import pack_down, pack_up
+        if runtime is not None:
+            from .sm70_hcx import (
+                pack_down,
+                pack_down_1hop_fp16,
+                pack_up,
+                pack_up_1hop_fp16,
+            )
 
-            down = self.input_mix_weight_down_block_inject.weight
+            down = (
+                self.input_mix_weight_down_block_inject.weight
+                if self.use_combine
+                else self.input_mix_weight_down.weight
+            )
             up = self.input_mix_weight_up.weight
-            if down.dtype == torch.float16 and tuple(down.shape) in (
-                (336, 10240),
-                (272, 8192),
+            is_h2048_down = down.dtype == torch.float16 and (
+                (self.use_combine and tuple(down.shape) == (272, 8192))
+                or (not self.use_combine and tuple(down.shape) == (256, 8192))
+            )
+            use_1hop = (
+                is_h2048_down
+                and getattr(runtime, "full", False)
+                and getattr(runtime, "local_schedule", False)
+                and not getattr(runtime, "diagnostic", False)
+                and hasattr(torch.ops._C, "sm70_hcx_h2048_1hop_out")
+            )
+            if use_1hop:
+                self._hcx = runtime
+                device = self.hc_norm.weight.device
+                down_dev = down.data.to(device)
+                if not self.use_combine:
+                    down_dev = torch.nn.functional.pad(down_dev, (0, 0, 0, 16))
+                wd_fp16, inj_w = pack_down_1hop_fp16(down_dev, runtime.logical_rank)
+                wu_fp16, wu_empty = pack_up_1hop_fp16(
+                    up.data.to(device), runtime.logical_rank
+                )
+                self._hcx_1hop = (wd_fp16, inj_w, wu_fp16, wu_empty)
+            elif (
+                self.use_combine
+                and down.dtype == torch.float16
+                and tuple(down.shape) in ((336, 10240), (272, 8192))
             ):
                 self._hcx = runtime
                 device = self.hc_norm.weight.device
@@ -607,7 +639,21 @@ def _hcx_combine_and_mix(
     oproj = getattr(module, "_hcx_oproj", None)
     block_output, secondary = module._partial_pair(block_output, hidden_states.shape[0])
     rows = block_output.shape[0]
+    ar_prepushed = runtime.consume_w2_prepushed() if runtime is not None else False
     if runtime is not None and 0 < rows <= HCX_BATCH_M:
+        packed_1hop = getattr(module, "_hcx_1hop", None)
+        if packed_1hop is not None:
+            return runtime.run_1hop(
+                block_output,
+                hidden_states,
+                injection,
+                module.hc_norm.weight,
+                module.config.rms_norm_eps,
+                packed_1hop,
+                None if oproj is None else oproj[1:],
+                secondary=secondary,
+                ar_prepushed=bool(ar_prepushed and oproj is None and secondary is None),
+            )
         # One launch; the kernel walks 8-row groups for concurrent batches.
         diagnostic = (
             {"snapshot_name": name} if getattr(runtime, "diagnostic", False) else {}
@@ -709,8 +755,25 @@ def _hcx_final_mix(
     name: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     module = _PARTIAL_MODULES[name]
+    runtime = getattr(module, "_hcx", None)
     first, second = module._partial_pair(block_output, hidden_states.shape[0])
     rows = first.shape[0]
+    ar_prepushed = runtime.consume_w2_prepushed() if runtime is not None else False
+    if runtime is not None and 0 < rows <= HCX_BATCH_M:
+        packed_1hop = getattr(module, "_hcx_1hop", None)
+        if packed_1hop is not None:
+            hidden, block, _ = runtime.run_1hop(
+                first,
+                hidden_states,
+                injection,
+                module.hc_norm.weight,
+                module.config.rms_norm_eps,
+                packed_1hop,
+                None,
+                secondary=second,
+                ar_prepushed=bool(ar_prepushed and second is None),
+            )
+            return hidden, block
     if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
         comm = get_ll_allreduce_comm()
         if comm is not None:
@@ -743,7 +806,21 @@ def _hcx_combine_and_mix_pair(
     module = _PARTIAL_MODULES[name]
     runtime = getattr(module, "_hcx", None)
     rows = first.shape[0]
+    if runtime is not None:
+        runtime.consume_w2_prepushed()
     if runtime is not None and 0 < rows <= HCX_BATCH_M:
+        packed_1hop = getattr(module, "_hcx_1hop", None)
+        if packed_1hop is not None:
+            return runtime.run_1hop(
+                first,
+                hidden_states,
+                injection,
+                module.hc_norm.weight,
+                module.config.rms_norm_eps,
+                packed_1hop,
+                None,
+                secondary=second,
+            )
         diagnostic = (
             {"snapshot_name": name} if getattr(runtime, "diagnostic", False) else {}
         )
@@ -828,7 +905,24 @@ def _hcx_final_mix_pair(
     name: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     module = _PARTIAL_MODULES[name]
+    runtime = getattr(module, "_hcx", None)
     rows = first.shape[0]
+    if runtime is not None:
+        runtime.consume_w2_prepushed()
+    if runtime is not None and 0 < rows <= HCX_BATCH_M:
+        packed_1hop = getattr(module, "_hcx_1hop", None)
+        if packed_1hop is not None:
+            hidden, block, _ = runtime.run_1hop(
+                first,
+                hidden_states,
+                injection,
+                module.hc_norm.weight,
+                module.config.rms_norm_eps,
+                packed_1hop,
+                None,
+                secondary=second,
+            )
+            return hidden, block
     if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
         comm = get_ll_allreduce_comm()
         if comm is not None:
