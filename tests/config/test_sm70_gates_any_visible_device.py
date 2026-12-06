@@ -10,6 +10,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.config.sm70_device_fakes import (
+    SM70,
+    SM75,
+    SM80,
+)
+from tests.config.sm70_device_fakes import (
+    fake_cuda_platform as _fake_platform,
+)
+from tests.config.sm70_device_fakes import (
+    placement_config as _placement_config,
+)
 from vllm import platforms
 from vllm.config import (
     CacheConfig,
@@ -19,10 +30,8 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.vllm import apply_prefix_anchored_swa_constraints
-
-SM70 = (7, 0)
-SM75 = (7, 5)
-SM80 = (8, 0)
+from vllm.platforms.interface import DeviceCapability
+from vllm.platforms.runtime_defaults import participating_cuda_device_ids
 
 # The unconditional part of the SM70 Flash-V100 baseline defaults.
 BASELINE_ENV = (
@@ -35,35 +44,6 @@ BASELINE_ENV = (
     "VLLM_SM70_GEMMA_RMS_NORM_COMPILE_NATIVE",
     "VLLM_SM70_GDN_DECODE_FLASHQLA",
 )
-
-
-def _fake_platform(capabilities: list[tuple[int, int]], is_cuda: bool = True):
-    return SimpleNamespace(
-        is_cuda=lambda: is_cuda,
-        device_count=lambda: len(capabilities),
-        is_device_capability=lambda capability, device_id=0: (
-            capabilities[device_id] == capability
-        ),
-    )
-
-
-def _placement_config(world_size=1, **overrides):
-    values = dict(
-        distributed_executor_backend="mp" if world_size > 1 else "uni",
-        data_parallel_backend="mp",
-        world_size=world_size,
-        local_world_size=world_size,
-        nnodes_within_dp=1,
-        data_parallel_rank_local=0,
-        data_parallel_index=0,
-        tensor_parallel_size=1,
-        pipeline_parallel_size=world_size,
-    )
-    values.update(overrides)
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(**values),
-        device_config=SimpleNamespace(device=torch.device("cuda")),
-    )
 
 
 @pytest.mark.parametrize(
@@ -149,6 +129,11 @@ def _patch_visible_devices(monkeypatch, capabilities: list[tuple[int, int]]):
         "is_device_capability",
         lambda capability, device_id=0: capabilities[device_id] == capability,
     )
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=None: DeviceCapability(*capabilities[device_id or 0]),
+    )
     assert current_platform.device_count() == len(capabilities)
     assert current_platform.is_device_capability((7, 0)) is (capabilities[0] == (7, 0))
 
@@ -216,17 +201,19 @@ def test_sm70_baseline_defaults_follow_any_visible_device(
     ],
 )
 def test_participation_matches_executor_assignment(monkeypatch, overrides, expected):
-    from vllm.config.vllm import _participating_cuda_device_ids
-
     monkeypatch.setenv("LOCAL_RANK", "3")
     monkeypatch.setattr(platforms, "current_platform", _fake_platform([SM75] * 4))
-    assert _participating_cuda_device_ids(_placement_config(**overrides)) == expected
+    cfg = _placement_config(**overrides)
+    assert (
+        participating_cuda_device_ids(cfg.parallel_config, cfg.device_config.device)
+        == expected
+    )
 
 
 def test_explicit_uniproc_device_is_preserved(monkeypatch):
-    from vllm.config.vllm import _participating_cuda_device_ids
-
     monkeypatch.setattr(platforms, "current_platform", _fake_platform([SM75, SM70]))
     cfg = _placement_config()
     cfg.device_config.device = torch.device("cuda:1")
-    assert _participating_cuda_device_ids(cfg) == (1,)
+    assert participating_cuda_device_ids(
+        cfg.parallel_config, cfg.device_config.device
+    ) == (1,)

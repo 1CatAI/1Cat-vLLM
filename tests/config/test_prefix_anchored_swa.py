@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import vllm.platforms as platforms
+from tests.config.sm70_device_fakes import fake_cuda_platform
 from vllm.config.attention import AttentionConfig
 from vllm.config.vllm import apply_prefix_anchored_swa_constraints
 from vllm.model_executor.layers.attention.attention import Attention
@@ -47,15 +48,7 @@ def _config(window: int = 128) -> SimpleNamespace:
 
 @pytest.fixture
 def sm70_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        platforms,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: True,
-            device_count=lambda: 1,
-            is_device_capability=lambda capability, device_id=0: capability == (7, 0),
-        ),
-    )
+    monkeypatch.setattr(platforms, "current_platform", fake_cuda_platform([(7, 0)]))
 
 
 def test_engine_contract_is_model_identity_independent(sm70_platform: None):
@@ -119,15 +112,7 @@ def test_engine_contract_rejects_unsupported_runtime_combinations(
 
 
 def test_engine_contract_rejects_non_sm70(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(
-        platforms,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: True,
-            device_count=lambda: 1,
-            is_device_capability=lambda capability, device_id=0: False,
-        ),
-    )
+    monkeypatch.setattr(platforms, "current_platform", fake_cuda_platform([(7, 5)]))
 
     with pytest.raises(ValueError, match="SM70 GPU"):
         apply_prefix_anchored_swa_constraints(_config())

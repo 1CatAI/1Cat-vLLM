@@ -14,6 +14,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from vllm.platforms.runtime_defaults import ProfileDevices
+
 ROOT = Path(__file__).resolve().parents[2]
 COMPILE_POLICY = "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH"
 DECODE_POLICY = "VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE"
@@ -106,8 +108,21 @@ def policy(policy_module, monkeypatch):
         lambda cfg: True,
         raising=False,
     )
+    # The policy code is exec'd into this module, so it looks up
+    # profile_devices and min_participating_device_bytes here; the original
+    # functions would resolve participating_capabilities through the globals of
+    # vllm.platforms.runtime_defaults instead, where this patch does not reach.
     monkeypatch.setattr(
-        policy_module, "_participating_cuda_device_ids", lambda cfg: (0,), raising=False
+        policy_module,
+        "profile_devices",
+        lambda parallel_config, device: ProfileDevices(True, True, True),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        policy_module,
+        "min_participating_device_bytes",
+        lambda parallel_config, device: None,
+        raising=False,
     )
     policy_module.logger.reset_mock()
     return policy_module
@@ -128,6 +143,7 @@ def _config(**overrides: object) -> SimpleNamespace:
         model_config=None,
         speculative_config=None,
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        device_config=SimpleNamespace(device=None),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(backend=None),
         scheduler_config=SimpleNamespace(max_num_seqs=10, max_num_batched_tokens=2048),
