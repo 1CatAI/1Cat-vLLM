@@ -969,36 +969,19 @@ def _qwen38_sm70_fp16_gdn_input(
             x.new_empty((rows, n)) for n in (qkv_width, z_width, heads, heads)
         )
         empty = x.new_empty((0,))
-        if rows <= 40:
-            torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-                qkv,
-                z,
-                b,
-                a,
-                empty,
-                empty,
-                0,
-                x,
-                packed_qkvz,
-                packed_ba,
-                ba_weight,
-            )
-        else:
-            for start in range(0, rows, 32):
-                end = min(start + 32, rows)
-                torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-                    qkv[start:end],
-                    z[start:end],
-                    b[start:end],
-                    a[start:end],
-                    empty,
-                    empty,
-                    0,
-                    x[start:end],
-                    packed_qkvz,
-                    packed_ba,
-                    ba_weight,
-                )
+        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+            qkv,
+            z,
+            b,
+            a,
+            empty,
+            empty,
+            0,
+            x,
+            packed_qkvz,
+            packed_ba,
+            ba_weight,
+        )
         logger.info_once(
             "SM70 Qwen4 H=2048 GDN K=128 signed-INT8 QPN8 + exact FP16 b/a "
             "fused decode enabled (M<=64)."
@@ -1115,36 +1098,19 @@ def _qwen38_sm70_fp16_qsa_input(
         empty_ba = x2.new_empty((rows, 0))
         empty_ba_w = x2.new_empty((0, 2048))
         empty = x2.new_empty((0,))
-        if rows <= 40:
-            torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-                qkv,
-                idx_qk,
-                empty_ba,
-                empty_ba,
-                empty,
-                empty,
-                0,
-                x2,
-                packed_qkv,
-                packed_idx,
-                empty_ba_w,
-            )
-        else:
-            for start in range(0, rows, 32):
-                end = min(start + 32, rows)
-                torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-                    qkv[start:end],
-                    idx_qk[start:end],
-                    empty_ba[start:end],
-                    empty_ba[start:end],
-                    empty,
-                    empty,
-                    0,
-                    x2[start:end],
-                    packed_qkv,
-                    packed_idx,
-                    empty_ba_w,
-                )
+        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+            qkv,
+            idx_qk,
+            empty_ba,
+            empty_ba,
+            empty,
+            empty,
+            0,
+            x2,
+            packed_qkv,
+            packed_idx,
+            empty_ba_w,
+        )
         logger.info_once(
             "SM70 Qwen4 H=2048 QSA K=128 signed-INT8 QPN8 fused decode enabled (M<=64)."
         )

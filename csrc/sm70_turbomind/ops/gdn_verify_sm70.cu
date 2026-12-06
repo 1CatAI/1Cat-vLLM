@@ -265,7 +265,7 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 4 : 2)) void gdn_verify(
     P p, const TA* __restrict__ A_log, const TD* __restrict__ dt_bias) {
   constexpr int CTA_ROWS = WARPS * ROWS;
   constexpr bool USE_2STEP_16LANE =
-      REPLAY && (WARPS == 8) && (ROWS == 2) && (TT == 8) && FusedConv;
+      REPLAY && FusedNorm && (WARPS == 8) && (ROWS == 2) && (TT == 8);
   if constexpr (USE_2STEP_16LANE) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -381,111 +381,129 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 4 : 2)) void gdn_verify(
     bool conv_ok = false;
 
     if (Tc > 0) {
-      const int acc_off = __ldg(p.conv_acc + n) - 1;
-      conv_ok = (acc_off >= 0 && (acc_off + 2) < p.conv_state_len &&
-                 (2 + Tc) <= p.conv_state_len);
-      const bool w_vec4 = (p.conv_w_cs == 1) && ((p.conv_w_rs & 3) == 0) &&
-                          ((reinterpret_cast<uintptr_t>(p.conv_w) & 7u) == 0);
       const bool is_k = tid >= KD;
       const int c_local = tid & (KD - 1);
       const int qk_ch = (is_k ? p.H * KD : 0) + h * KD + c_local;
-      if (warp < Tc && lane < CTA_ROWS) {
-        const half vxt =
-            __ldg(p.qkv + static_cast<long long>(bos + warp) * p.qkv_stride +
-                  cta_vo + lane);
-        if (conv_ok)
-          smem.vseq[3 + warp][lane] = vxt;
-        else
-          smem.v[warp][lane] = __half2float(vxt);
-      }
-      if (conv_ok && warp < 4 && lane >= 16) {
-        const int v_mc = lane - 16;
-        const int v_ch = cta_vo + v_mc;
-        if (warp < 3) {
-          const half* vst_r = p.conv_state +
-                              static_cast<long long>(slot0) * p.conv_st_seq_s +
-                              static_cast<long long>(v_ch) * p.conv_st_dim_s;
-          smem.vseq[warp][v_mc] = vst_r[(acc_off + warp) * p.conv_st_tok_s];
-        } else {
-          const half* vwb =
-              p.conv_w + static_cast<long long>(v_ch) * p.conv_w_rs;
-          if (w_vec4) {
-            const uint2 vw4 = __ldg(reinterpret_cast<const uint2*>(vwb));
-            const half* vwh = reinterpret_cast<const half*>(&vw4);
-            smem.vw[0][v_mc] = vwh[0];
-            smem.vw[1][v_mc] = vwh[1];
-            smem.vw[2][v_mc] = vwh[2];
-            smem.vw[3][v_mc] = vwh[3];
+      if constexpr (FusedConv) {
+        const int acc_off = __ldg(p.conv_acc + n) - 1;
+        conv_ok = (acc_off >= 0 && (acc_off + 2) < p.conv_state_len &&
+                   (2 + Tc) <= p.conv_state_len);
+        const bool w_vec4 = (p.conv_w_cs == 1) && ((p.conv_w_rs & 3) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(p.conv_w) & 7u) == 0);
+        if (warp < Tc && lane < CTA_ROWS) {
+          const half vxt =
+              __ldg(p.qkv + static_cast<long long>(bos + warp) * p.qkv_stride +
+                    cta_vo + lane);
+          if (conv_ok)
+            smem.vseq[3 + warp][lane] = vxt;
+          else
+            smem.v[warp][lane] = __half2float(vxt);
+        }
+        if (conv_ok && warp < 4 && lane >= 16) {
+          const int v_mc = lane - 16;
+          const int v_ch = cta_vo + v_mc;
+          if (warp < 3) {
+            const half* vst_r =
+                p.conv_state + static_cast<long long>(slot0) * p.conv_st_seq_s +
+                static_cast<long long>(v_ch) * p.conv_st_dim_s;
+            smem.vseq[warp][v_mc] = vst_r[(acc_off + warp) * p.conv_st_tok_s];
           } else {
-            smem.vw[0][v_mc] = __ldg(vwb + 0 * p.conv_w_cs);
-            smem.vw[1][v_mc] = __ldg(vwb + 1 * p.conv_w_cs);
-            smem.vw[2][v_mc] = __ldg(vwb + 2 * p.conv_w_cs);
-            smem.vw[3][v_mc] = __ldg(vwb + 3 * p.conv_w_cs);
+            const half* vwb =
+                p.conv_w + static_cast<long long>(v_ch) * p.conv_w_rs;
+            if (w_vec4) {
+              const uint2 vw4 = __ldg(reinterpret_cast<const uint2*>(vwb));
+              const half* vwh = reinterpret_cast<const half*>(&vw4);
+              smem.vw[0][v_mc] = vwh[0];
+              smem.vw[1][v_mc] = vwh[1];
+              smem.vw[2][v_mc] = vwh[2];
+              smem.vw[3][v_mc] = vwh[3];
+            } else {
+              smem.vw[0][v_mc] = __ldg(vwb + 0 * p.conv_w_cs);
+              smem.vw[1][v_mc] = __ldg(vwb + 1 * p.conv_w_cs);
+              smem.vw[2][v_mc] = __ldg(vwb + 2 * p.conv_w_cs);
+              smem.vw[3][v_mc] = __ldg(vwb + 3 * p.conv_w_cs);
+            }
           }
         }
-      }
-      if (conv_ok) {
-        qk_st_base = p.conv_state +
-                     static_cast<long long>(slot0) * p.conv_st_seq_s +
-                     static_cast<long long>(qk_ch) * p.conv_st_dim_s;
-        const half c0 = qk_st_base[(acc_off + 0) * p.conv_st_tok_s];
-        const half c1 = qk_st_base[(acc_off + 1) * p.conv_st_tok_s];
-        const half c2 = qk_st_base[(acc_off + 2) * p.conv_st_tok_s];
-        qk_col12 = __halves2half2(c1, c2);
-        const half* wb = p.conv_w + static_cast<long long>(qk_ch) * p.conv_w_rs;
-        half2 w01, w23;
-        if (w_vec4) {
-          const uint2 w4 = __ldg(reinterpret_cast<const uint2*>(wb));
-          w01 = *reinterpret_cast<const half2*>(&w4.x);
-          w23 = *reinterpret_cast<const half2*>(&w4.y);
+        if (conv_ok) {
+          qk_st_base = p.conv_state +
+                       static_cast<long long>(slot0) * p.conv_st_seq_s +
+                       static_cast<long long>(qk_ch) * p.conv_st_dim_s;
+          const half c0 = qk_st_base[(acc_off + 0) * p.conv_st_tok_s];
+          const half c1 = qk_st_base[(acc_off + 1) * p.conv_st_tok_s];
+          const half c2 = qk_st_base[(acc_off + 2) * p.conv_st_tok_s];
+          qk_col12 = __halves2half2(c1, c2);
+          const half* wb =
+              p.conv_w + static_cast<long long>(qk_ch) * p.conv_w_rs;
+          half2 w01, w23;
+          if (w_vec4) {
+            const uint2 w4 = __ldg(reinterpret_cast<const uint2*>(wb));
+            w01 = *reinterpret_cast<const half2*>(&w4.x);
+            w23 = *reinterpret_cast<const half2*>(&w4.y);
+          } else {
+            w01 = __halves2half2(__ldg(wb + 0 * p.conv_w_cs),
+                                 __ldg(wb + 1 * p.conv_w_cs));
+            w23 = __halves2half2(__ldg(wb + 2 * p.conv_w_cs),
+                                 __ldg(wb + 3 * p.conv_w_cs));
+          }
+          float* dst_row = is_k ? &smem.k[0][c_local] : &smem.q[0][c_local];
+          const half* qkv_col =
+              p.qkv + static_cast<long long>(bos) * p.qkv_stride + qk_ch;
+          const half r0 = (0 < Tc) ? __ldg(qkv_col + 0LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          const half r1 = (1 < Tc) ? __ldg(qkv_col + 1LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          const half r2 = (2 < Tc) ? __ldg(qkv_col + 2LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          const half r3 = (3 < Tc) ? __ldg(qkv_col + 3LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          const half r4 = (4 < Tc) ? __ldg(qkv_col + 4LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          const half r5 = (5 < Tc) ? __ldg(qkv_col + 5LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          const half r6 = (6 < Tc) ? __ldg(qkv_col + 6LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          const half r7 = (7 < Tc) ? __ldg(qkv_col + 7LL * p.qkv_stride)
+                                   : __float2half(0.f);
+          qk_r01 = __halves2half2(r0, r1);
+          qk_r23 = __halves2half2(r2, r3);
+          qk_r45 = __halves2half2(r4, r5);
+          qk_r67 = __halves2half2(r6, r7);
+          const float a0 = conv4_dot_h2(c0, c1, c2, r0, w01, w23);
+          const float a1 = conv4_dot_h2(c1, c2, r0, r1, w01, w23);
+          const float a2 = conv4_dot_h2(c2, r0, r1, r2, w01, w23);
+          const float a3 = conv4_dot_h2(r0, r1, r2, r3, w01, w23);
+          if (0 < Tc) dst_row[0 * KD] = silu_h16_f(a0);
+          if (1 < Tc) dst_row[1 * KD] = silu_h16_f(a1);
+          if (2 < Tc) dst_row[2 * KD] = silu_h16_f(a2);
+          if (3 < Tc) dst_row[3 * KD] = silu_h16_f(a3);
+          if (Tc > 4) {
+            const float a4 = conv4_dot_h2(r1, r2, r3, r4, w01, w23);
+            const float a5 = conv4_dot_h2(r2, r3, r4, r5, w01, w23);
+            const float a6 = conv4_dot_h2(r3, r4, r5, r6, w01, w23);
+            const float a7 = conv4_dot_h2(r4, r5, r6, r7, w01, w23);
+            if (4 < Tc) dst_row[4 * KD] = silu_h16_f(a4);
+            if (5 < Tc) dst_row[5 * KD] = silu_h16_f(a5);
+            if (6 < Tc) dst_row[6 * KD] = silu_h16_f(a6);
+            if (7 < Tc) dst_row[7 * KD] = silu_h16_f(a7);
+          }
         } else {
-          w01 = __halves2half2(__ldg(wb + 0 * p.conv_w_cs),
-                               __ldg(wb + 1 * p.conv_w_cs));
-          w23 = __halves2half2(__ldg(wb + 2 * p.conv_w_cs),
-                               __ldg(wb + 3 * p.conv_w_cs));
-        }
-        float* dst_row = is_k ? &smem.k[0][c_local] : &smem.q[0][c_local];
-        const half* qkv_col =
-            p.qkv + static_cast<long long>(bos) * p.qkv_stride + qk_ch;
-        const half r0 =
-            (0 < Tc) ? __ldg(qkv_col + 0LL * p.qkv_stride) : __float2half(0.f);
-        const half r1 =
-            (1 < Tc) ? __ldg(qkv_col + 1LL * p.qkv_stride) : __float2half(0.f);
-        const half r2 =
-            (2 < Tc) ? __ldg(qkv_col + 2LL * p.qkv_stride) : __float2half(0.f);
-        const half r3 =
-            (3 < Tc) ? __ldg(qkv_col + 3LL * p.qkv_stride) : __float2half(0.f);
-        const half r4 =
-            (4 < Tc) ? __ldg(qkv_col + 4LL * p.qkv_stride) : __float2half(0.f);
-        const half r5 =
-            (5 < Tc) ? __ldg(qkv_col + 5LL * p.qkv_stride) : __float2half(0.f);
-        const half r6 =
-            (6 < Tc) ? __ldg(qkv_col + 6LL * p.qkv_stride) : __float2half(0.f);
-        const half r7 =
-            (7 < Tc) ? __ldg(qkv_col + 7LL * p.qkv_stride) : __float2half(0.f);
-        qk_r01 = __halves2half2(r0, r1);
-        qk_r23 = __halves2half2(r2, r3);
-        qk_r45 = __halves2half2(r4, r5);
-        qk_r67 = __halves2half2(r6, r7);
-        const float a0 = conv4_dot_h2(c0, c1, c2, r0, w01, w23);
-        const float a1 = conv4_dot_h2(c1, c2, r0, r1, w01, w23);
-        const float a2 = conv4_dot_h2(c2, r0, r1, r2, w01, w23);
-        const float a3 = conv4_dot_h2(r0, r1, r2, r3, w01, w23);
-        if (0 < Tc) dst_row[0 * KD] = silu_h16_f(a0);
-        if (1 < Tc) dst_row[1 * KD] = silu_h16_f(a1);
-        if (2 < Tc) dst_row[2 * KD] = silu_h16_f(a2);
-        if (3 < Tc) dst_row[3 * KD] = silu_h16_f(a3);
-        if (Tc > 4) {
-          const float a4 = conv4_dot_h2(r1, r2, r3, r4, w01, w23);
-          const float a5 = conv4_dot_h2(r2, r3, r4, r5, w01, w23);
-          const float a6 = conv4_dot_h2(r3, r4, r5, r6, w01, w23);
-          const float a7 = conv4_dot_h2(r4, r5, r6, r7, w01, w23);
-          if (4 < Tc) dst_row[4 * KD] = silu_h16_f(a4);
-          if (5 < Tc) dst_row[5 * KD] = silu_h16_f(a5);
-          if (6 < Tc) dst_row[6 * KD] = silu_h16_f(a6);
-          if (7 < Tc) dst_row[7 * KD] = silu_h16_f(a7);
+          for (int t = 0; t < Tc; ++t) {
+            const float vf = __half2float(
+                __ldg(p.qkv + static_cast<long long>(bos + t) * p.qkv_stride +
+                      qk_ch));
+            if (is_k)
+              smem.k[t][c_local] = vf;
+            else
+              smem.q[t][c_local] = vf;
+          }
         }
       } else {
+        if (warp < Tc && lane < CTA_ROWS) {
+          smem.v[warp][lane] = __half2float(
+              __ldg(p.qkv + static_cast<long long>(bos + warp) * p.qkv_stride +
+                    cta_vo + lane));
+        }
         for (int t = 0; t < Tc; ++t) {
           const float vf = __half2float(__ldg(
               p.qkv + static_cast<long long>(bos + t) * p.qkv_stride + qk_ch));
@@ -497,23 +515,29 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 4 : 2)) void gdn_verify(
       }
       __syncthreads();
 
-      if (conv_ok && tid == 0) {
-        const unsigned total_h_ctas =
-            gridDim.x * static_cast<unsigned>(gqa_ratio);
-        const unsigned key_idx = static_cast<unsigned>(n * p.H + h);
-        const unsigned prev = atomicAdd(&g_gdn_verify_conv_done[key_idx], 1u);
-        is_last_conv = (prev == total_h_ctas - 1u);
-        if (is_last_conv) g_gdn_verify_conv_done[key_idx] = 0u;
+      if constexpr (FusedConv) {
+        if (conv_ok && tid == 0) {
+          const unsigned total_h_ctas =
+              gridDim.x * static_cast<unsigned>(gqa_ratio);
+          const unsigned key_idx = static_cast<unsigned>(n * p.H + h);
+          const unsigned prev = atomicAdd(&g_gdn_verify_conv_done[key_idx], 1u);
+          is_last_conv = (prev == total_h_ctas - 1u);
+          if (is_last_conv) g_gdn_verify_conv_done[key_idx] = 0u;
+        }
       }
 
       if (warp < Tc) {
-        if (conv_ok && lane < CTA_ROWS) {
-          const half2 vw01 = __halves2half2(smem.vw[0][lane], smem.vw[1][lane]);
-          const half2 vw23 = __halves2half2(smem.vw[2][lane], smem.vw[3][lane]);
-          smem.v[warp][lane] = silu_h16_f(
-              conv4_dot_h2(smem.vseq[warp + 0][lane], smem.vseq[warp + 1][lane],
-                           smem.vseq[warp + 2][lane], smem.vseq[warp + 3][lane],
-                           vw01, vw23));
+        if constexpr (FusedConv) {
+          if (conv_ok && lane < CTA_ROWS) {
+            const half2 vw01 =
+                __halves2half2(smem.vw[0][lane], smem.vw[1][lane]);
+            const half2 vw23 =
+                __halves2half2(smem.vw[2][lane], smem.vw[3][lane]);
+            smem.v[warp][lane] = silu_h16_f(conv4_dot_h2(
+                smem.vseq[warp + 0][lane], smem.vseq[warp + 1][lane],
+                smem.vseq[warp + 2][lane], smem.vseq[warp + 3][lane], vw01,
+                vw23));
+          }
         }
         const float4 q4 =
             *reinterpret_cast<const float4*>(&smem.q[warp][lane * 4]);
@@ -832,51 +856,54 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 4 : 2)) void gdn_verify(
               smem.gb[warp]);
         }
       }
-      if (conv_ok) {
-        if (warp < Tc && lane < CTA_ROWS) {
-          half* vst = p.conv_state +
-                      static_cast<long long>(slot0) * p.conv_st_seq_s +
-                      static_cast<long long>(cta_vo + lane) * p.conv_st_dim_s;
-          vst[(2 + warp) * p.conv_st_tok_s] = smem.vseq[warp + 3][lane];
-          if (warp == 0) {
-            vst[0 * p.conv_st_tok_s] = smem.vseq[1][lane];
-            vst[1 * p.conv_st_tok_s] = smem.vseq[2][lane];
+      if constexpr (FusedConv) {
+        if (conv_ok) {
+          if (warp < Tc && lane < CTA_ROWS) {
+            half* vst = p.conv_state +
+                        static_cast<long long>(slot0) * p.conv_st_seq_s +
+                        static_cast<long long>(cta_vo + lane) * p.conv_st_dim_s;
+            vst[(2 + warp) * p.conv_st_tok_s] = smem.vseq[warp + 3][lane];
+            if (warp == 0) {
+              vst[0 * p.conv_st_tok_s] = smem.vseq[1][lane];
+              vst[1 * p.conv_st_tok_s] = smem.vseq[2][lane];
+            }
           }
-        }
-        if (is_last_conv) {
-          auto st_qk = [&](int p2, half2 r2) {
-            const int t0 = p2 * 2;
+          if (is_last_conv) {
+            auto st_qk = [&](int p2, half2 r2) {
+              const int t0 = p2 * 2;
+              if (p.conv_st_tok_s == 1 &&
+                  ((reinterpret_cast<uintptr_t>(qk_st_base) & 3u) == 0)) {
+                if (t0 + 1 < Tc)
+                  *reinterpret_cast<half2*>(qk_st_base + 2 + t0) = r2;
+                else if (t0 < Tc)
+                  qk_st_base[2 + t0] = __low2half(r2);
+              } else {
+                if (t0 < Tc)
+                  qk_st_base[(2 + t0) * p.conv_st_tok_s] = __low2half(r2);
+                if (t0 + 1 < Tc)
+                  qk_st_base[(3 + t0) * p.conv_st_tok_s] = __high2half(r2);
+              }
+            };
             if (p.conv_st_tok_s == 1 &&
                 ((reinterpret_cast<uintptr_t>(qk_st_base) & 3u) == 0)) {
-              if (t0 + 1 < Tc)
-                *reinterpret_cast<half2*>(qk_st_base + 2 + t0) = r2;
-              else if (t0 < Tc)
-                qk_st_base[2 + t0] = __low2half(r2);
+              *reinterpret_cast<half2*>(qk_st_base + 0) = qk_col12;
             } else {
-              if (t0 < Tc)
-                qk_st_base[(2 + t0) * p.conv_st_tok_s] = __low2half(r2);
-              if (t0 + 1 < Tc)
-                qk_st_base[(3 + t0) * p.conv_st_tok_s] = __high2half(r2);
+              qk_st_base[0 * p.conv_st_tok_s] = __low2half(qk_col12);
+              qk_st_base[1 * p.conv_st_tok_s] = __high2half(qk_col12);
             }
-          };
-          if (p.conv_st_tok_s == 1 &&
-              ((reinterpret_cast<uintptr_t>(qk_st_base) & 3u) == 0)) {
-            *reinterpret_cast<half2*>(qk_st_base + 0) = qk_col12;
-          } else {
-            qk_st_base[0 * p.conv_st_tok_s] = __low2half(qk_col12);
-            qk_st_base[1 * p.conv_st_tok_s] = __high2half(qk_col12);
+            st_qk(0, qk_r01);
+            st_qk(1, qk_r23);
+            st_qk(2, qk_r45);
+            st_qk(3, qk_r67);
           }
-          st_qk(0, qk_r01);
-          st_qk(1, qk_r23);
-          st_qk(2, qk_r45);
-          st_qk(3, qk_r67);
         }
       }
     }
     if (!p.rmap) round_done(p);
     return;
   } else {
-    constexpr bool USE_4STEP = REPLAY && (WARPS == 8) && (ROWS <= 2);
+    constexpr bool USE_4STEP =
+        REPLAY && FusedNorm && (WARPS == 8) && (ROWS <= 2);
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
     const int n = blockIdx.y / p.HV, hv = blockIdx.y % p.HV,
@@ -2111,13 +2138,11 @@ static void sm70_gdn_verify_impl(
   };
   switch (cfg) {
     case 1:
-      if (N == 1 && HV <= 8) {
-        // 1-wave 64 CTAs on 80-SM Volta (R=2, REG=64, STACK=0): eliminates the
-        // 2-wave stall of R=1 (128 CTAs) and halves duplicate Q/K conv1d+norm
-        // and cross-CTA norm/conv atomic contention.
-        go(std::pair<std::integral_constant<int, 8>,
-                     std::integral_constant<int, 2>>{});
-      } else if (N == 1 && HV >= 12) {
+      if (HV <= 8 || (N == 1 && HV >= 12)) {
+        // R=2, REG=64, STACK=0 (2-4 CTAs/SM = 160-320 CTAs/wave on 80-SM Volta,
+        // USE_2STEP_16LANE = true): 1-wave 64 CTAs at B=1, 1-wave 128 CTAs at
+        // B=2, and full 2-step 16-lane WY recurrence across B=1..8 without
+        // dropping to the 1-CTA/SM 1-step serial R=4 fallback.
         go(std::pair<std::integral_constant<int, 8>,
                      std::integral_constant<int, 2>>{});
       } else {
