@@ -3724,7 +3724,7 @@ def qwen4_exp_ple_kv_gate_norm(
         and vw.shape == (2048, 2048)
         and getattr(layer.key_proj, "bias", None) is None
         and getattr(layer.value_proj, "bias", None) is None
-        and hasattr(torch.ops._C, "sm70_dflash2_fp16_m8_out")
+        and hasattr(torch.ops._C, "sm70_dflash2_fp16_dispatch_out")
     ):
         from .sm70_hcx import current_hcx_runtime, maybe_col_allgather
 
@@ -3737,29 +3737,41 @@ def qwen4_exp_ple_kv_gate_norm(
                 )
 
                 rk = rt.logical_rank
-                kp = pack_dflash2_fp16_m8_weight(
-                    kw.detach()[rk * 2048 : (rk + 1) * 2048].contiguous()
-                )
-                vp = pack_dflash2_fp16_m8_weight(
-                    vw.detach()[rk * 512 : (rk + 1) * 512].contiguous()
-                )
+                kw_local = kw.detach()[rk * 2048 : (rk + 1) * 2048].contiguous()
+                vw_local = vw.detach()[rk * 512 : (rk + 1) * 512].contiguous()
+                kp = pack_dflash2_fp16_m8_weight(kw_local)
+                vp = pack_dflash2_fp16_m8_weight(vw_local)
                 if kp is not None and vp is not None:
-                    sharded_m8 = (kp[0], kp[1], vp[0], vp[1])
+                    sharded_m8 = (kp[0], kp[1], kw_local, vp[0], vp[1], vw_local)
                     layer._sm70_ple_tp4_fp16_m8 = sharded_m8
                     logger.info_once(
-                        "SM70 Qwen4 TP4-sharded FP16 M8 PLE KV enabled "
+                        "SM70 Qwen4 TP4-sharded FP16 M<=64 PLE KV enabled "
                         "(4x less HBM2 traffic, lossless FP16)."
                     )
-            if sharded_m8 is not None and 1 <= m <= 8:
-                k_packed, (k_tile, k_warps), v_packed, (v_tile, v_warps) = sharded_m8
+            if sharded_m8 is not None and 1 <= m <= 64:
+                (
+                    k_packed,
+                    (k_tile, k_warps),
+                    kw_local,
+                    v_packed,
+                    (v_tile, v_warps),
+                    vw_local,
+                ) = sharded_m8
                 key_local = emb_fp16.new_empty((m, 2048))
-                torch.ops._C.sm70_dflash2_fp16_m8_out(
-                    key_local, emb_fp16, k_packed, k_tile, k_warps
+                torch.ops._C.sm70_dflash2_fp16_dispatch_out(
+                    key_local, emb_fp16, k_packed, kw_local, k_tile, k_warps
                 )
                 key = maybe_col_allgather(key_local)
+                if key is None and m > 16:
+                    chunks = [
+                        maybe_col_allgather(key_local[s : min(s + 16, m)])
+                        for s in range(0, m, 16)
+                    ]
+                    if all(c is not None for c in chunks):
+                        key = torch.cat(chunks, dim=0)
                 val_local = emb_fp16.new_empty((m, 512))
-                torch.ops._C.sm70_dflash2_fp16_m8_out(
-                    val_local, emb_fp16, v_packed, v_tile, v_warps
+                torch.ops._C.sm70_dflash2_fp16_dispatch_out(
+                    val_local, emb_fp16, v_packed, vw_local, v_tile, v_warps
                 )
                 value = maybe_col_allgather(val_local)
                 if key is not None and value is not None:

@@ -49,8 +49,12 @@ def test_fp16_m8_replays_live_inputs(n: int, k: int, input_scale: float) -> None
         oracle = F.linear(x.float(), original.float())
         torch.testing.assert_close(output.float(), oracle, atol=2e-3, rtol=2e-3)
         assert torch.isfinite(output).all()
-    # Larger batches and strided/3D operands retain the existing GEMM route.
-    assert apply_dflash2_fp16_m8(layer, x.repeat(4, 1), None) is None
+    # Multi-batch M <= 64 uses SM70 WMMA split-K; > 64 and strided/3D fall back.
+    out_32 = apply_dflash2_fp16_m8(layer, x.repeat(4, 1), None)
+    assert out_32 is not None and out_32.shape == (32, n)
+    oracle_32 = F.linear(x.repeat(4, 1).float(), original.float())
+    torch.testing.assert_close(out_32.float(), oracle_32, atol=2e-3, rtol=2e-3)
+    assert apply_dflash2_fp16_m8(layer, x.repeat(9, 1), None) is None
     assert apply_dflash2_fp16_m8(layer, x.T.contiguous().T, None) is None
     assert apply_dflash2_fp16_m8(layer, x.unsqueeze(0), None) is None
     assert apply_dflash2_fp16_m8(layer, x, torch.zeros(n, device=x.device)) is None
@@ -80,7 +84,7 @@ def test_dynamic_prefill_trace_retains_m8_decode_dispatch():
     for rows in [12, 8, 7, 32, 8, 128]:
         x = torch.randn(rows, 5120, device="cuda", dtype=torch.float16) * 0.1
         actual = compiled(x)
-        if rows == 8:
+        if rows <= 8:
             expected = torch.empty_like(actual)
             tile, warps = layer._sm70_dflash2_fp16_geometry
             torch.ops._C.sm70_dflash2_fp16_m8_out(
@@ -90,9 +94,13 @@ def test_dynamic_prefill_trace_retains_m8_decode_dispatch():
                 tile,
                 warps,
             )
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        elif rows <= 64:
+            oracle = F.linear(x.float(), layer.weight.float())
+            torch.testing.assert_close(actual.float(), oracle, atol=2e-3, rtol=2e-3)
         else:
             expected = F.linear(x, layer.weight)
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
     assert len(compilations) == 1
     x = torch.randn(8, 5120, device="cuda", dtype=torch.float16) * 0.1
     graph = torch.cuda.CUDAGraph()
