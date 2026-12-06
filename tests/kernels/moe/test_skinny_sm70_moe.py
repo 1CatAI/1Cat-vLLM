@@ -480,11 +480,9 @@ def test_qpn_gemm_matches_the_dequantized_weights(device, m):
     torch.testing.assert_close(out.float().cpu(), reference, rtol=2e-2, atol=2e-3)
 
 
-@pytest.mark.parametrize("tokens", [5, 40])
-@pytest.mark.parametrize("cols", [256, 320, 4096])
-def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device, order, cols, tokens):
+def _check_moe_qpn_mxfp4(device, order, rows, cols, tokens, splitk):
     generator = torch.Generator().manual_seed(1)
-    experts, rows = 2, 64
+    experts = 2
     codes = torch.randint(0, 256, (experts, rows, cols // 2), generator=generator)
     codes = codes.to(torch.uint8)
     scales = (
@@ -526,13 +524,31 @@ def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device, order, cols, t
             out,
             False,
             tokens,
-            grouped_splitk(cols, order),
+            splitk,
             1,
             order,
         )
         torch.testing.assert_close(
             out.float().cpu(), reference[e], rtol=2e-2, atol=2e-2
         )
+
+
+@pytest.mark.parametrize("tokens", [5, 40])
+@pytest.mark.parametrize("cols", [256, 320, 4096])
+def test_moe_qpn_mxfp4_mode_matches_the_checkpoint_scales(device, order, cols, tokens):
+    _check_moe_qpn_mxfp4(device, order, 64, cols, tokens, grouped_splitk(cols, order))
+
+
+@pytest.mark.parametrize("tokens", [5, 40])
+@pytest.mark.parametrize("splitk, cols", [(4, 256), (8, 256), (10, 320), (16, 256)])
+def test_moe_qpn_takes_one_column_tile_when_n_is_not_a_multiple_of_64(
+    device, order, splitk, cols, tokens
+):
+    # Loading admits N % 32; a CTA's two column tiles need N % 64, so N = 96
+    # has to fall back to one tile instead of failing at the launch.
+    if order == QpnFragmentOrder.M16N8K8 and splitk not in (4, 8):
+        pytest.skip("the m16n8k8 kernel instantiates split-K 4 and 8")
+    _check_moe_qpn_mxfp4(device, order, 96, cols, tokens, splitk)
 
 
 def _nvfp4_moe(generator, num_experts, hidden_size, intermediate):

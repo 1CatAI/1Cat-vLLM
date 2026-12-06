@@ -2872,29 +2872,36 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
   // 2026-10-21: RTX 8000 and V100, DSv4, GLM-5.3 and Flash-Next expert
   // shapes); four tiles gained at most 4 % in prefill and lost 3-5 % in
   // decode. The m8n8k4 split-K 1, 2 and 4 kernels (Qwen4 shapes, tuned on
-  // V100 before the sweep) keep one tile per CTA.
+  // V100 before the sweep) keep one tile per CTA. The load contract is
+  // N % 32, so a matrix with N % 64 == 32 takes one tile per CTA everywhere.
   constexpr int kColumnTiles = 2;
   const bool two_tiles_fit = N % (32 * kColumnTiles) == 0;
-  const dim3 grid((unsigned)(N / (32 * kColumnTiles)),
-                  (unsigned)std::min(S, E));
   auto stream = at::cuda::getCurrentCUDAStream();
   // Experts average more than one 8-row tile in prefill chunks.
   const bool prefill = (S + E - 1) / E > 8;
 
   if (fragment_order == ORDER_M16N8K8) {
-    TORCH_CHECK(two_tiles_fit, "m16n8k8 MoE needs N % 64");
     // RTX 8000: four 8-row tiles per weight decode in prefill cut the GEMMs
     // to 0.59-0.68 of the m8n8k4 kernel on the same card; decode (one row
     // tile) stays at parity. Deeper load rings measured slower.
-#define LAUNCH_MOE_M16N8K8_R(SPv, SMv, RBv)                                 \
-  skinny_nvfp4_moe_m16n8k8<SPv, SMv, RBv, kColumnTiles>                     \
-      <<<grid, dim3(32 * SPv), 0, stream>>>(                                \
+#define LAUNCH_MOE_M16N8K8_N(SPv, SMv, RBv, NTv)                            \
+  skinny_nvfp4_moe_m16n8k8<SPv, SMv, RBv, NTv>                              \
+      <<<dim3((unsigned)(N / (32 * NTv)), (unsigned)std::min(S, E)),        \
+         dim3(32 * SPv), 0, stream>>>(                                      \
           qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),          \
           gscales.data_ptr<float>(),                                        \
           reinterpret_cast<const half*>(x.data_ptr<at::Half>()),            \
           reinterpret_cast<half*>(y_slots.data_ptr<at::Half>()),            \
           perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(), \
           (int)N, (int)K, (int)topk, x_slot_major ? 1 : 0)
+
+#define LAUNCH_MOE_M16N8K8_R(SPv, SMv, RBv)              \
+  do {                                                   \
+    if (two_tiles_fit)                                   \
+      LAUNCH_MOE_M16N8K8_N(SPv, SMv, RBv, kColumnTiles); \
+    else                                                 \
+      LAUNCH_MOE_M16N8K8_N(SPv, SMv, RBv, 1);            \
+  } while (0)
 
 #define LAUNCH_MOE_M16N8K8_S(SPv, SMv)   \
   do {                                   \
@@ -2927,6 +2934,7 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
 #undef LAUNCH_MOE_M16N8K8
 #undef LAUNCH_MOE_M16N8K8_S
 #undef LAUNCH_MOE_M16N8K8_R
+#undef LAUNCH_MOE_M16N8K8_N
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -2959,6 +2967,14 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
       LAUNCH_MOE_QPN_S(SPv, SCALE_MXFP4_E8M0_32, NTv); \
     else                                               \
       LAUNCH_MOE_QPN_S(SPv, SCALE_NVFP4_FP8_16, NTv);  \
+  } while (0)
+
+#define LAUNCH_MOE_QPN_TILES(SPv)        \
+  do {                                   \
+    if (two_tiles_fit)                   \
+      LAUNCH_MOE_QPN(SPv, kColumnTiles); \
+    else                                 \
+      LAUNCH_MOE_QPN(SPv, 1);            \
   } while (0)
 
   switch (splitk) {
@@ -2997,25 +3013,23 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
       LAUNCH_MOE_QPN(4, 1);
       break;
     case 8:
-      TORCH_CHECK(two_tiles_fit, "m8n8k4 MoE at splitk 8 needs N % 64");
-      LAUNCH_MOE_QPN(8, kColumnTiles);
+      LAUNCH_MOE_QPN_TILES(8);
       break;
     // SPLITK 10 serves K = 320 (K/16 = 20 = 10 slices of one 2-group chunk),
     // e.g. a 640-wide expert intermediate split over TP2, which 8 and 16
     // cannot divide.
     case 10:
-      TORCH_CHECK(two_tiles_fit, "m8n8k4 MoE at splitk 10 needs N % 64");
-      LAUNCH_MOE_QPN(10, kColumnTiles);
+      LAUNCH_MOE_QPN_TILES(10);
       break;
     case 16:
-      TORCH_CHECK(two_tiles_fit, "m8n8k4 MoE at splitk 16 needs N % 64");
-      LAUNCH_MOE_QPN(16, kColumnTiles);
+      LAUNCH_MOE_QPN_TILES(16);
       break;
     // SPLITK 32 would need more than the 48 KiB of static shared memory for
     // the per-warp activation stage plus the split-K reduction.
     default:
       TORCH_CHECK(false, "m8n8k4 MoE splitk in {1, 2, 4, 8, 10, 16}");
   }
+#undef LAUNCH_MOE_QPN_TILES
 #undef LAUNCH_MOE_QPN
 #undef LAUNCH_MOE_QPN_S
 #undef LAUNCH_MOE_QPN_R
