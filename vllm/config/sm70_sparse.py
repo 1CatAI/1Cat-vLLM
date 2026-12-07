@@ -77,7 +77,7 @@ class Sm70SparseConfig(DeferredExecutionPolicy):
     """Retain the M5/M10 sparse top-k compaction route."""
     qsa_score_tile_mb: int | None = None
     """Score workspace budget; retain the qualified 64 MiB default."""
-    qsa_prefill_tp_rows: bool = False
+    qsa_prefill_tp_rows: bool | None = None
     """Partition eligible replicated QSA prefill scoring across four TP ranks."""
     qsa_dcp_grouped_page4: bool = False
     """Opt in to grouped page4 DCP partial attention; retains FP16 partial rounding."""

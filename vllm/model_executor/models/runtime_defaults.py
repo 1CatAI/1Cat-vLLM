@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
+    from vllm.config.execution_policy_base import ExecutionPolicy
 
 from typing import Any
 
@@ -21,6 +22,15 @@ from vllm.config.sm70_dflash2 import (
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def _enable_prefill_default(policy: ExecutionPolicy, field: str) -> None:
+    if getattr(policy, field) is None:
+        setattr(policy, field, True)
+        policy.sources[field] = "default:model.prefill"
+    else:
+        policy.sources.setdefault(field, "typed")
+
 
 _SM70_DFLASH2_VERIFIER_DEFAULTS = SM70_DFLASH2_VERIFIER_DEFAULTS
 
@@ -432,22 +442,13 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
             )
         ):
             layers = cfg.kernel_config.layer_execution
-            if layers.sources.get("ple_prefill_conv") != "typed":
-                layers.ple_prefill_conv = True
-                layers.sources["ple_prefill_conv"] = "default:model.prefill"
+            _enable_prefill_default(layers, "ple_prefill_conv")
             if cfg.parallel_config.tensor_parallel_size in (2, 4):
-                if layers.sources.get("hc_prefill_sequence_parallel") != "typed":
-                    layers.hc_prefill_sequence_parallel = True
-                    layers.sources["hc_prefill_sequence_parallel"] = (
-                        "default:model.prefill"
-                    )
-                if layers.sources.get("hc_prefill_peer_norm") != "typed":
-                    layers.hc_prefill_peer_norm = True
-                    layers.sources["hc_prefill_peer_norm"] = "default:model.prefill"
-                sparse = cfg.kernel_config.sm70_sparse
-                if sparse.sources.get("qsa_prefill_tp_rows") != "typed":
-                    sparse.qsa_prefill_tp_rows = True
-                    sparse.sources["qsa_prefill_tp_rows"] = "default:model.prefill"
+                _enable_prefill_default(layers, "hc_prefill_sequence_parallel")
+                _enable_prefill_default(layers, "hc_prefill_peer_norm")
+                _enable_prefill_default(
+                    cfg.kernel_config.sm70_sparse, "qsa_prefill_tp_rows"
+                )
         if (
             defaults.value("VLLM_FLASH_V100_BFLA_PREFILL")
             and cfg.model_config is not None

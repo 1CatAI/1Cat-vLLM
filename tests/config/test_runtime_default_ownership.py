@@ -506,6 +506,30 @@ def test_sm70_qwen4_fp8_prefill_defaults_enabled(monkeypatch, quant):
     assert cfg.kernel_config.sm70_sparse.qsa_prefill_tp_rows is True
 
 
+def test_sm70_qwen4_prefill_defaults_keep_explicit_false(monkeypatch):
+    cfg = engine(tp=4)
+    cfg.model_config.quantization = "fp8"
+    cfg.kernel_config = KernelConfig(
+        layer_execution={
+            "ple_prefill_conv": False,
+            "hc_prefill_sequence_parallel": False,
+            "hc_prefill_peer_norm": False,
+        },
+        sm70_sparse={"qsa_prefill_tp_rows": False},
+    )
+    for _ in range(2):
+        apply(cfg, monkeypatch)
+        layers = cfg.kernel_config.layer_execution
+        for owner, field in (
+            (layers, "ple_prefill_conv"),
+            (layers, "hc_prefill_sequence_parallel"),
+            (layers, "hc_prefill_peer_norm"),
+            (cfg.kernel_config.sm70_sparse, "qsa_prefill_tp_rows"),
+        ):
+            assert getattr(owner, field) is False
+            assert owner.sources[field] == "typed"
+
+
 def test_sm70_qwen4_full_pinned_ple_disables_offload_worker(monkeypatch, tmp_path):
     import json
 
