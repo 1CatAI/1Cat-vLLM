@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     nvfp4_skinny_scale_reason,
     qpn_prepack,
     rebase_e8m0_for_fp16,
+    skinny_w1_splitk,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
@@ -438,22 +439,27 @@ def _nvfp4_moe(generator, num_experts, hidden_size, intermediate):
     return torch.stack(w13), torch.stack(s13), torch.stack(w2), torch.stack(s2), g1, g2
 
 
-def _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids):
+def _reference_moe(
+    x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids, swiglu_limit=None
+):
     out = torch.zeros(x.size(0), w2.size(1))
     for t in range(x.size(0)):
         for j in range(topk_ids.size(1)):
             e = int(topk_ids[t, j])
             h = x[t].float() @ _nvfp4_weight(w13[e], s13[e], float(g1[e])).T
             gate, up = h.chunk(2)
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
             h = torch.nn.functional.silu(gate) * up
             y = h @ _nvfp4_weight(w2[e], s2[e], float(g2[e])).T
             out[t] += float(topk_weights[t, j]) * y
     return out
 
 
-def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
+def _skinny_experts(device, w13, s13, w2, s2, g1, g2, gemm1_clamp_limit=None):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
-    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=gemm1_clamp_limit)
     experts._scale_mode = 0
     experts._w1_block_scales = s13
     experts._w2_block_scales = s2
@@ -523,6 +529,350 @@ def test_both_serving_paths_match_the_reference(device, path, num_tokens):
     torch.testing.assert_close(
         output.float().cpu(), reference, rtol=0, atol=3e-3 * scale
     )
+
+
+def _mxfp4_moe(generator, num_experts, hidden_size, intermediate):
+    """MXFP4 experts: E8M0 bytes per 32 codes, and the same scales as fp8 per 16."""
+    w13 = torch.randint(
+        0, 256, (num_experts, 2 * intermediate, hidden_size // 2), generator=generator
+    ).to(torch.uint8)
+    w2 = torch.randint(
+        0, 256, (num_experts, hidden_size, intermediate // 2), generator=generator
+    ).to(torch.uint8)
+    e13 = torch.randint(
+        120,
+        124,
+        (num_experts, 2 * intermediate, hidden_size // 32),
+        generator=generator,
+    ).to(torch.uint8)
+    e2 = torch.randint(
+        120, 124, (num_experts, hidden_size, intermediate // 32), generator=generator
+    ).to(torch.uint8)
+
+    def as_fp8_per_16(e8m0):
+        fp8 = _pow2(e8m0).repeat_interleave(2, -1).to(torch.float8_e4m3fn)
+        return fp8.view(torch.uint8)
+
+    ones = torch.ones(num_experts)
+    return w13, e13, as_fp8_per_16(e13), w2, e2, as_fp8_per_16(e2), ones, ones
+
+
+def _swiglu_limit_case(
+    device,
+    num_tokens,
+    fmt,
+    *,
+    num_experts=8,
+    # The vec4 w13 kernel reads its K groups in pairs per split: hidden 512
+    # gives split-K 16 two 16-code groups each (hidden 256 would give one).
+    hidden_size=512,
+    intermediate=128,
+    top_k=3,
+    small_w13_global_scale=False,
+):
+    """A layer whose gemm1_clamp_limit cuts a real share of the gate/up values.
+
+    The experts go through process_weights_after_loading, so the kernels read
+    the layout of a served layer: NVFP4 in the vec4 w13 layout (w13 scale
+    mode 3, GLM-5.3-Flash), MXFP4 in E8M0 mode 1 (DeepSeek-V4).
+    """
+    generator = torch.Generator().manual_seed(4)
+    if fmt == "nvfp4":
+        w13, s13, w2, s2, g1, g2 = _nvfp4_moe(
+            generator, num_experts, hidden_size, intermediate
+        )
+        ref_s13, ref_s2 = s13, s2
+        experts_cls, w13_scale_mode = Nvfp4SkinnySm70Experts, 3
+    else:
+        w13, s13, ref_s13, w2, s2, ref_s2, g1, g2 = _mxfp4_moe(
+            generator, num_experts, hidden_size, intermediate
+        )
+        experts_cls, w13_scale_mode = Mxfp4SkinnySm70Experts, 1
+    if small_w13_global_scale:
+        # At most 0.015 the fused kernel folds the fp8 scale bias into the
+        # global factor (fold256), a branch of its own.
+        g1 = g1 * 0.05
+    x = torch.randn(num_tokens, hidden_size, generator=generator).to(torch.float16)
+    x = x * 0.1
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, generator=generator)[:top_k] for _ in x]
+    )
+    topk_weights = torch.rand(num_tokens, top_k, generator=generator)
+    gate_up = torch.stack(
+        [
+            x[t].float() @ _nvfp4_weight(w13[e], ref_s13[e], float(g1[e])).T
+            for t in range(num_tokens)
+            for e in topk_ids[t].tolist()
+        ]
+    )
+    # Half the largest magnitude: the limit cuts a real share of the values.
+    limit = 0.5 * gate_up.abs().max().item()
+    weights = (w13, ref_s13, w2, ref_s2, g1, g2, topk_weights, topk_ids)
+    reference = _reference_moe(x, *weights, swiglu_limit=limit)
+    unclamped = _reference_moe(x, *weights)
+    assert (unclamped - reference).abs().max().item() > 3e-2 * (
+        reference.abs().max().item()
+    )
+
+    w13_d, s13_d, w2_d, s2_d = (t.to(device) for t in (w13, s13, w2, s2))
+    experts = _experts_with_rasters(experts_cls, s13_d, s2_d)
+    experts._scale_mode = 0
+    layer = SimpleNamespace(
+        w13_weight=SimpleNamespace(data=w13_d),
+        w2_weight=SimpleNamespace(data=w2_d),
+    )
+    experts.process_weights_after_loading(layer)
+    assert experts._w13_scale_mode == w13_scale_mode
+    experts.quant_config = SimpleNamespace(
+        gemm1_clamp_limit=limit, g1_alphas=g1.to(device), g2_alphas=g2.to(device)
+    )
+    experts._scale_caches = None
+    args = dict(
+        hidden_states=x.to(device),
+        w1=w13_d,
+        w2=w2_d,
+        topk_weights=topk_weights.to(device),
+        topk_ids=topk_ids.to(device),
+        activation=MoEActivation.SILU,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    return experts, args, reference, num_experts
+
+
+_W13_SILU = "skinny_moe_qpn_w13_silu_sm70"
+_PREFILL = "skinny_moe_qpn_prefill_sm70"
+
+
+def _record_kernel_calls(monkeypatch, *names, run=True):
+    """Replace torch.ops._C kernels by recorders; run=True still calls them."""
+    calls = []
+    for name in names:
+        real = getattr(torch.ops._C, name) if run else None
+
+        def call(*args, _name=name, _real=real):
+            calls.append((_name, args))
+            if _real is not None:
+                _real(*args)
+
+        monkeypatch.setattr(torch.ops._C, name, call, raising=False)
+    return calls
+
+
+def _swiglu_limits(calls):
+    # Both kernels take the limit as their last argument. The type keeps an
+    # older last argument (scale_mode 0, scale_0125 False) from passing as 0.0.
+    return [(name, type(args[-1]), args[-1]) for name, args in calls]
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("path", ["grouped", "dispatch"])
+@pytest.mark.parametrize("num_tokens", [1, 6, 40, 96])
+def test_skinny_paths_apply_the_swiglu_limit(
+    monkeypatch, device, fmt, path, num_tokens
+):
+    # DeepSeek-V4 (MXFP4) and GLM-5.3-Flash (NVFP4) set gemm1_clamp_limit
+    # (their swiglu_limit, 10.0) in the quant config. The grouped path takes
+    # the fused w13 + SiLU kernel up to 256 tokens a chunk, and at any size in
+    # the vec4 w13 layout (split-K 16 for hidden 512); from 64 tokens on the
+    # dispatch takes the prefill kernel. Both must apply the limit themselves.
+    experts, args, reference, num_experts = _swiglu_limit_case(device, num_tokens, fmt)
+    calls = _record_kernel_calls(monkeypatch, _W13_SILU, _PREFILL)
+    output = torch.empty(
+        num_tokens, reference.size(1), dtype=torch.float16, device=device
+    )
+    if path == "grouped":
+        experts._apply_grouped(output=output, **args)
+    else:
+        experts.apply(
+            output=output,
+            **args,
+            global_num_experts=num_experts,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=None,
+            workspace2=None,
+            expert_tokens_meta=None,
+        )
+    limit = experts.quant_config.gemm1_clamp_limit
+    kernel = _PREFILL if path == "dispatch" and num_tokens >= 64 else _W13_SILU
+    assert _swiglu_limits(calls) == [(kernel, float, limit)]
+    scale = reference.abs().max().item()
+    torch.testing.assert_close(
+        output.float().cpu(), reference, rtol=0, atol=3e-3 * scale
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,small_w13_global_scale,w1_splitk",
+    [
+        # hidden 2048, top-8, up to 8 tokens, split-K 8: the K=2048 kernel of
+        # the vec4 layout; up to 128 CTAs (4 x 8) one launch bound, above
+        # (4 x 64) the other; with a global scale <= 0.015 its fold256
+        # branch, where 6 tokens over 8 experts fill both row halves.
+        (6, 8, True, 8),
+        (8, 64, True, 8),
+        (6, 8, False, 8),
+        # 9 to 64 tokens with split-K 8 take the multi-row instance (#1751):
+        # with fold256, 16 rows per weight read (12 and 40 rows per expert
+        # over 8 experts fill both row halves, 40 over three blocks; 12
+        # tokens over 64 experts hold at most 8 rows per expert and take
+        # the fold256 shortcut, not the multi-row path), without it the
+        # general K=2048 epilogue.
+        (12, 8, True, 8),
+        (12, 64, True, 8),
+        (40, 8, True, 8),
+        (12, 8, False, 8),
+        # 13 to 28 tokens take split-K 4, the two-buffer epilogue.
+        (16, 8, False, 4),
+    ],
+)
+def test_qwen4_shape_fused_kernel_applies_the_swiglu_limit(
+    monkeypatch, device, num_tokens, num_experts, small_w13_global_scale, w1_splitk
+):
+    # The Qwen4-35B shape (hidden 2048, intermediate 128, top-8) selects
+    # instances of the fused w13 + SiLU kernel of their own; any NVFP4 layer
+    # of that shape with a limit runs them.
+    hidden_size = 2048
+    assert skinny_w1_splitk(num_tokens, hidden_size) == w1_splitk
+    experts, args, reference, _ = _swiglu_limit_case(
+        device,
+        num_tokens,
+        "nvfp4",
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        top_k=8,
+        small_w13_global_scale=small_w13_global_scale,
+    )
+    if small_w13_global_scale:
+        assert experts.quant_config.g1_alphas.abs().max().item() <= 0.015
+    calls = _record_kernel_calls(monkeypatch, _W13_SILU, _PREFILL)
+    output = torch.empty(
+        num_tokens, reference.size(1), dtype=torch.float16, device=device
+    )
+    experts._apply_grouped(output=output, **args)
+    limit = experts.quant_config.gemm1_clamp_limit
+    assert _swiglu_limits(calls) == [(_W13_SILU, float, limit)]
+    scale = reference.abs().max().item()
+    torch.testing.assert_close(
+        output.float().cpu(), reference, rtol=0, atol=3e-3 * scale
+    )
+
+
+def _shared_prefill_inputs(num_tokens, shared_output):
+    # A runner and shared output that let the prefill kernel take the layer
+    # (case B: routed + shared in its epilogue, no shared gate).
+    layer = torch.nn.Module()
+    layer.runner = SimpleNamespace(
+        routed_scaling_factor=1.0,
+        _fused_output_is_reduced=False,
+        routed_output_transform=None,
+    )
+    shared_experts = SimpleNamespace(_output=[shared_output], _output_idx=0)
+    return layer, shared_experts
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
+def test_prefill_with_shared_applies_the_swiglu_limit(monkeypatch, device, fmt):
+    # The prefill kernel with the fused shared-expert add must apply the
+    # limit to the routed experts and add the shared output unchanged.
+    num_tokens = 96
+    experts, args, reference, _ = _swiglu_limit_case(device, num_tokens, fmt)
+    generator = torch.Generator().manual_seed(5)
+    shared = torch.randn(num_tokens, reference.size(1), generator=generator)
+    shared = (shared * reference.abs().max().item()).to(torch.float16)
+    layer, shared_experts = _shared_prefill_inputs(num_tokens, shared.to(device))
+    calls = _record_kernel_calls(monkeypatch, _W13_SILU, _PREFILL)
+    result = experts.maybe_apply_prefill_with_shared(
+        layer=layer, shared_experts=shared_experts, **args
+    )
+    limit = experts.quant_config.gemm1_clamp_limit
+    assert _swiglu_limits(calls) == [(_PREFILL, float, limit)]
+    expected = reference + shared.float()
+    torch.testing.assert_close(
+        result.float().cpu(),
+        expected,
+        rtol=0,
+        atol=3e-3 * expected.abs().max().item(),
+    )
+
+
+@pytest.mark.parametrize("gemm1_clamp_limit,expected", [(None, 0.0), (7.0, 7.0)])
+@pytest.mark.parametrize(
+    "path,num_tokens,kernel",
+    [
+        ("grouped", 6, _W13_SILU),
+        ("grouped", 96, _W13_SILU),
+        ("dispatch", 96, _PREFILL),
+        ("shared", 96, _PREFILL),
+    ],
+)
+def test_swiglu_kernels_receive_the_layer_limit(
+    monkeypatch, path, num_tokens, kernel, gemm1_clamp_limit, expected
+):
+    # Without a GPU: every path hands the layer's gemm1_clamp_limit to the
+    # kernel with the built-in SwiGLU, and 0.0 (no limit) when there is none.
+    num_experts, hidden, inter, top_k = 8, 256, 128, 3
+    calls = _record_kernel_calls(
+        monkeypatch, _W13_SILU, _PREFILL, "skinny_moe_qpn_sm70", run=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    w13 = torch.zeros(num_experts, 2 * inter, hidden // 2, dtype=torch.uint8)
+    s13 = torch.zeros(num_experts, 2 * inter, hidden // 16, dtype=torch.uint8)
+    w2 = torch.zeros(num_experts, hidden, inter // 2, dtype=torch.uint8)
+    s2 = torch.zeros(num_experts, hidden, inter // 16, dtype=torch.uint8)
+    g = torch.ones(num_experts)
+    experts = _skinny_experts(
+        "cpu", w13, s13, w2, s2, g, g, gemm1_clamp_limit=gemm1_clamp_limit
+    )
+    # The vec4 w13 layout a served NVFP4 layer of this shape gets.
+    experts._w13_scale_mode = 3
+    args = dict(
+        hidden_states=torch.zeros(num_tokens, hidden, dtype=torch.float16),
+        w1=w13,
+        w2=w2,
+        topk_weights=torch.ones(num_tokens, top_k),
+        topk_ids=torch.arange(num_tokens * top_k).view(-1, top_k) % num_experts,
+        activation=MoEActivation.SILU,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    output = torch.empty(num_tokens, hidden, dtype=torch.float16)
+    if path == "grouped":
+        experts._apply_grouped(output=output, **args)
+    elif path == "dispatch":
+        experts.apply(
+            output=output,
+            **args,
+            global_num_experts=num_experts,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=None,
+            workspace2=None,
+            expert_tokens_meta=None,
+        )
+    else:
+        layer, shared_experts = _shared_prefill_inputs(num_tokens, output)
+        assert (
+            experts.maybe_apply_prefill_with_shared(
+                layer=layer, shared_experts=shared_experts, **args
+            )
+            is not None
+        )
+    swiglu_calls = [call for call in calls if call[0] != "skinny_moe_qpn_sm70"]
+    assert _swiglu_limits(swiglu_calls) == [(kernel, float, expected)]
+
+
+@pytest.mark.parametrize("name", [_W13_SILU, _PREFILL])
+def test_swiglu_kernel_schemas_default_to_no_limit(name):
+    # Callers without a limit (Qwen4 HCX, the FP8 skinny MoE) keep their
+    # calls: the new argument comes last and defaults to 0.0, no limit.
+    if not hasattr(torch.ops._C, name):
+        pytest.skip(f"{name} is not built")
+    arguments = getattr(torch.ops._C, name).default._schema.arguments
+    assert arguments[-1].name == "swiglu_limit"
+    assert str(arguments[-1].type) == "float"
+    assert arguments[-1].default_value == 0.0
 
 
 def test_large_mxfp4_dispatch_matches_reference(device):
@@ -720,3 +1070,106 @@ def test_fp8_block128_k2048_w13_silu_and_w2_fused_accuracy(device, tokens):
     w2_rel = (out.float() - out_ref).norm().item() / (out_ref.norm().item() + 1e-8)
     assert w13_rel < 2e-3
     assert w2_rel < 2e-3
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        # Block-FP8 K=2048 kernel up to 8 tokens (#1752): up to 128 CTAs
+        # (4 tokens) one launch bound, above it the other; 8 rows on an
+        # expert reach the epilogue of rows 4 to 7.
+        4,
+        8,
+        # 9 to 64 tokens: its multi-row instance, 16 rows per weight read on
+        # the experts every token takes, the up-to-8-row epilogues on the
+        # others.
+        16,
+        40,
+        64,
+    ],
+)
+def test_fp8_block128_k2048_w13_silu_applies_the_swiglu_limit(device, tokens):
+    # The fused w13 + SiLU kernel must apply the limit in the instances
+    # #1752 adds for block-FP8 weights of the Qwen4 TP4 shape too.
+    if not (
+        hasattr(torch.ops._C, "fp8_moe_qpn8_prepack_sm70")
+        and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
+    ):
+        pytest.skip("SM70 FP8 skinny W13 op unavailable")
+    import vllm._sm70_router_C  # noqa: F401
+
+    generator = torch.Generator().manual_seed(23 + tokens)
+    num_experts, hidden, inter, top_k = 256, 2048, 128, 8
+    w13_fp8 = (
+        torch.randn((num_experts, 2 * inter, hidden), generator=generator) * 0.05
+    ).to(torch.float8_e4m3fn)
+    w13_scale = (
+        torch.rand(
+            (num_experts, (2 * inter) // 128, hidden // 128), generator=generator
+        )
+        * 0.5
+        + 0.25
+    )
+    x = (torch.randn((tokens, hidden), generator=generator) * 0.5).to(torch.float16)
+    # Experts 0-3 take every token (more than 8 rows from 9 tokens on),
+    # experts 4-7 the first 6 (rows 4 and 5 of the up-to-8-row epilogue),
+    # the remaining tokens 4 distinct experts out of 8-255.
+    topk_ids = torch.stack(
+        [
+            torch.cat(
+                [
+                    torch.arange(4),
+                    torch.arange(4, 8)
+                    if m < 6
+                    else 8 + torch.randperm(num_experts - 8, generator=generator)[:4],
+                ]
+            )
+            for m in range(tokens)
+        ]
+    ).to(torch.int32)
+
+    w13_ref = w13_fp8.float() * w13_scale.repeat_interleave(
+        128, dim=1
+    ).repeat_interleave(128, dim=2)
+    gate_up = torch.stack(
+        [x[m].float() @ w13_ref[int(e)].T for m in range(tokens) for e in topk_ids[m]]
+    )
+    gate, up = gate_up.chunk(2, dim=-1)
+    # Half the largest magnitude: the limit cuts a real share of the values.
+    limit = 0.5 * gate_up.abs().max().item()
+    reference = torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(
+        min=-limit, max=limit
+    )
+    unclamped = torch.nn.functional.silu(gate) * up
+    assert (unclamped - reference).norm() > 3e-2 * reference.norm()
+
+    slots = tokens * top_k
+    perm = torch.empty(slots, dtype=torch.int32, device=device)
+    gids = torch.empty(slots, dtype=torch.int32, device=device)
+    goff = torch.empty(slots + 1, dtype=torch.int32, device=device)
+    torch.ops.vllm_sm70_router.plan_skinny_routes_e256(
+        perm, gids, goff, topk_ids.to(device).view(-1)
+    )
+    w13_q = torch.ops._C.fp8_moe_qpn8_prepack_sm70(
+        w13_fp8.to(device).contiguous().view(torch.uint8)
+    )
+    w13_s = (w13_scale * 256.0).half().to(device).contiguous()
+    dummy_g = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    inter_out = torch.empty((slots, inter), dtype=torch.float16, device=device)
+    torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
+        x.to(device),
+        w13_q,
+        w13_s,
+        dummy_g,
+        perm,
+        gids,
+        goff,
+        top_k,
+        inter_out,
+        tokens,
+        skinny_w1_splitk(tokens, hidden, 2),
+        2,
+        limit,
+    )
+    error = (inter_out.float().cpu() - reference).norm() / reference.norm()
+    assert error < 2e-3

@@ -703,6 +703,16 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 apply_router_weight_on_input,
             )
 
+    def _swiglu_limit(self) -> float:
+        """The layer's gemm1_clamp_limit for the kernels with a built-in SwiGLU.
+
+        The fused w13 + SiLU kernel and the prefill kernel apply it as
+        swiglu_limit_func does; 0.0 means no limit (DeepSeek-V4 and GLM-5.3
+        set 10.0).
+        """
+        limit = self.quant_config.gemm1_clamp_limit
+        return 0.0 if limit is None else float(limit)
+
     def maybe_apply_prefill_with_shared(
         self,
         layer: torch.nn.Module,
@@ -995,6 +1005,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             sh_c,
             gl_c,
             scale_0125,
+            self._swiglu_limit(),
         )
         if not out_is_contig:
             output.copy_(out_c)
@@ -1108,6 +1119,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 num_tokens,
                 w1_splitk,
                 getattr(self, "_w13_scale_mode", self._scale_mode),
+                self._swiglu_limit(),
             )
         else:
             y13 = torch.empty(

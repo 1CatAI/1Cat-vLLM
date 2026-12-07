@@ -196,7 +196,8 @@ def select_nvfp4_moe_backend(
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
-        # Applies the clamp through the inherited TritonExperts.activation().
+        # Applies the clamp inside its fused w13 + SiLU and prefill kernels and,
+        # on the unfused path, through the inherited TritonExperts.activation().
         NvFp4MoeBackend.SM70_SKINNY,
     }
 
