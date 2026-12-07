@@ -510,7 +510,7 @@ def _check_reclaimed_hcx_page(rank, rendezvous, result):
 
 @pytest.mark.skipif(
     torch.accelerator.device_count() < 4
-    or not current_platform.is_device_capability(70),
+    or not all(current_platform.is_device_capability(70, i) for i in range(4)),
     reason="requires four SM70 GPUs",
 )
 def test_hcx_small_batch_reclaims_all_peer_rows(tmp_path):
