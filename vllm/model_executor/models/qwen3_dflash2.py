@@ -336,7 +336,14 @@ def _dflash_ar_conv_rmsnorm_op(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, h = partial.shape
     if (
-        8 <= m <= 64
+        h == 2048
+        and partial.is_cuda
+        and partial.dtype == torch.float16
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        _get_dflash2_tp4_ar_ipc(partial.device)
+    if (
+        16 <= m <= 64
         and (m % 8 == 0)
         and h == 2048
         and taps == 2

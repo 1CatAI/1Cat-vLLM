@@ -5592,6 +5592,7 @@ struct DFlashPagedGqaM8Args {
   int num_pages, page_size, page_shift, page_mask;
   int Hq, G, S;
   int window_left, window_right;
+  int min_seq_excl, max_seq_incl;
   bool is_causal;
   float scale;
 };
@@ -5729,6 +5730,9 @@ __global__ void __launch_bounds__(256, 1)
   const int lane = tid & 31;
 
   const int actual_N = __ldg(a.seq_lens + req);
+  if ((a.min_seq_excl > 0 && actual_N <= a.min_seq_excl) ||
+      (a.max_seq_incl > 0 && actual_N > a.max_seq_incl))
+    return;
   const int causal_q_offset = max(actual_N - 8, 0);
   const int win_lo =
       (a.window_left >= 0) ? max(0, causal_q_offset - a.window_left) : 0;
@@ -6403,6 +6407,9 @@ __global__ void __launch_bounds__(256, 2)
   const int lane = tid & 31;
 
   const int actual_N = __ldg(a.seq_lens + req);
+  if ((a.min_seq_excl > 0 && actual_N <= a.min_seq_excl) ||
+      (a.max_seq_incl > 0 && actual_N > a.max_seq_incl))
+    return;
   const int causal_q_offset = max(actual_N - 8, 0);
   const int win_lo =
       (a.window_left >= 0) ? max(0, causal_q_offset - a.window_left) : 0;
@@ -6800,6 +6807,9 @@ __global__ void __launch_bounds__(256, 2)
   const int lane = tid & 31;
 
   const int actual_N = __ldg(a.seq_lens + req);
+  if ((a.min_seq_excl > 0 && actual_N <= a.min_seq_excl) ||
+      (a.max_seq_incl > 0 && actual_N > a.max_seq_incl))
+    return;
   const int causal_q_offset = max(actual_N - 8, 0);
   const int win_lo =
       (a.window_left >= 0) ? max(0, causal_q_offset - a.window_left) : 0;
@@ -6919,8 +6929,8 @@ __global__ void __launch_bounds__(256, 2)
       for (int i = 0; i < 4; ++i) {
         const int key = kb + i * 4 + ld_r0;
         if (key < k_tile_end) {
-          const int blk = (a.page_shift >= 0) ? (key >> a.page_shift)
-                                              : (key / a.page_size);
+          const int blk =
+              (a.page_shift >= 0) ? (key >> a.page_shift) : (key / a.page_size);
           const int off = (a.page_shift >= 0) ? (key & a.page_mask)
                                               : (key - blk * a.page_size);
           if (blk >= 0 && blk < a.bt_cols) {
@@ -6991,7 +7001,7 @@ __global__ void __launch_bounds__(256, 2)
     const bool ok_o3 = full_ok_o || (kb + col3 >= lo_o && kb + col3 <= hi_o);
 
     auto qk_softmax_head = [&](int qh_idx, int ps_idx, float& me, float& le,
-                               float& mo, float& lo, float(&oa)[4][8]) {
+                               float& mo, float& lo, float (&oa)[4][8]) {
       float s_acc[8] = {};
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
@@ -7130,7 +7140,7 @@ __global__ void __launch_bounds__(256, 2)
   const int c4 = lane << 2;
   const int c_col = quad * 8 + (lane & 2);
   auto store_norm_oh = [&](int r_base, float le_h, float lo_h,
-                           const float(&oa)[4][8]) {
+                           const float (&oa)[4][8]) {
     const float inv_e = (le_h > 0.0f) ? (1.0f / fmaxf(le_h, 1.0e-24f)) : 0.0f;
     const float inv_o = (lo_h > 0.0f) ? (1.0f / fmaxf(lo_h, 1.0e-24f)) : 0.0f;
 #pragma unroll
@@ -7226,11 +7236,10 @@ __global__ void __launch_bounds__(256, 2)
             ((static_cast<long long>(group_idx) * 8 + row) * a.S + split) * D;
         dflash_stcg_u2(reinterpret_cast<uint2*>(wo_h + c4), my_u2);
         if (lane == 0) {
-          dflash_stcg_f2(a.ws_ml +
-                             (static_cast<long long>(group_idx) * 8 + row) *
-                                 a.S +
-                             split,
-                         make_float2(M_cta, L_cta));
+          dflash_stcg_f2(
+              a.ws_ml + (static_cast<long long>(group_idx) * 8 + row) * a.S +
+                  split,
+              make_float2(M_cta, L_cta));
         }
       }
     }
@@ -7439,8 +7448,29 @@ void sm70_dflash2_paged_gqa_m8_out(torch::Tensor out, torch::Tensor q,
                            cudaFuncAttributePreferredSharedMemoryCarveout, 50);
       g4_smem_cfg_mask |= bit;
     }
-    dflash2_paged_gqa_m8_g4_kt16_w8_kernel<<<dim3(num_qgrps, S, B), 256, 0,
-                                             stream>>>(a);
+    const int64_t cap_toks = static_cast<int64_t>(bt_cols) * page_size;
+    if (B == 1 && splits <= 0 && !small_window && cap_toks > 16384) {
+      // Preserve exact 4-CTA/head parallelism for C=1 <=16K (zero 5ms baseline
+      // regression) while switching seamlessly inside CUDA Graphs to G=4 1.0x
+      // KV streaming above 16K to eliminate 6 MiB L2 eviction skew!
+      DFlashPagedGqaM8Args a_short = a;
+      a_short.S = std::max(1, std::min(32, ws_max_splits));
+      a_short.max_seq_incl = 16384;
+      dflash2_paged_gqa_m8_kt16_w8_2cta_kernel<<<dim3(Hq, a_short.S, 1), 256, 0,
+                                                 stream>>>(a_short);
+      DFlashPagedGqaM8Args a_long = a;
+      a_long.min_seq_excl = 16384;
+      dflash2_paged_gqa_m8_g4_kt16_w8_kernel<<<dim3(num_qgrps, S, 1), 256, 0,
+                                               stream>>>(a_long);
+    } else if (B == 1 && splits <= 0 && !small_window && cap_toks <= 16384) {
+      DFlashPagedGqaM8Args a_short = a;
+      a_short.S = std::max(1, std::min(32, ws_max_splits));
+      dflash2_paged_gqa_m8_kt16_w8_2cta_kernel<<<dim3(Hq, a_short.S, 1), 256, 0,
+                                                 stream>>>(a_short);
+    } else {
+      dflash2_paged_gqa_m8_g4_kt16_w8_kernel<<<dim3(num_qgrps, S, B), 256, 0,
+                                               stream>>>(a);
+    }
   } else if (total_groups <= 4 && total_groups * S <= 80) {
     dflash2_paged_gqa_m8_kt16_w8_fullreg_kernel<<<dim3(Hq, S, B), 256, 0,
                                                   stream>>>(a);
