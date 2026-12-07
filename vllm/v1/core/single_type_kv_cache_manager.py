@@ -1666,6 +1666,7 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         retention_interval: int | None = None,
         replay_boundaries: Sequence[int] = (),
+        computed_horizon: int | None = None,
     ) -> None:
         # Under GDN/Mamba align + speculative replay (num_speculative_blocks == 0),
         # a speculative verify round ending exactly on a Mamba block boundary
@@ -1680,6 +1681,9 @@ class MambaManager(SingleTypeKVCacheManager):
             and self.num_speculative_blocks == 0
             and num_tokens > request.num_prompt_tokens
             and num_tokens % self.block_size == 0
+            # A hybrid coordinator rounds the cacheable range down to the
+            # joint alignment. A later step can already be past that range.
+            and (computed_horizon is None or computed_horizon == num_tokens)
         ):
             num_tokens -= 1
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
