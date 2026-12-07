@@ -362,7 +362,7 @@ void skinny_moe_qpn_prefill_sm70(
     torch::Tensor ws_accum_f32, int64_t scale_mode,
     std::optional<torch::Tensor> shared_out = std::nullopt,
     std::optional<torch::Tensor> shared_gate_logits = std::nullopt,
-    bool scale_0125 = false);
+    bool scale_0125 = false, double swiglu_limit = 0.0);
 
 void nvfp4_qpn2_gated_sm70_out(torch::Tensor out, torch::Tensor input,
                                torch::Tensor codes, torch::Tensor scales,
