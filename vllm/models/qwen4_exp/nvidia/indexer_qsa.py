@@ -15,6 +15,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
@@ -26,6 +27,18 @@ from ..common.qsa_cache import (
     canonical_qsa_rope_positions,
 )
 from .ops.qsa_pre_indexer import qsa_pre_indexer
+
+
+def _unfused_gemma_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, epsilon: float
+) -> torch.Tensor:
+    if x.is_cuda and current_platform.is_device_capability(
+        70, device_id=x.device.index or 0
+    ):
+        return GemmaRMSNorm._forward_static_no_residual(weight, epsilon, x)
+    from flashinfer.norm import gemma_rmsnorm
+
+    return gemma_rmsnorm(x, weight, epsilon)
 
 
 def apply_qsa_rope(
@@ -336,10 +349,8 @@ class QSAIndexer(nn.Module):
             )
         else:
             # Unfused reference path
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
+            q = _unfused_gemma_rmsnorm(
                 q.reshape(-1, self.index_head_dim),
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
@@ -368,7 +379,7 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
+            compressed_keys = _unfused_gemma_rmsnorm(
                 pooled.reshape(-1, self.index_head_dim),
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,
@@ -574,10 +585,8 @@ class QSAIndexer(nn.Module):
                 ),
             )
         else:
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
+            q = _unfused_gemma_rmsnorm(
                 q.reshape(-1, self.index_head_dim),
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
@@ -606,7 +615,7 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
+            compressed_keys = _unfused_gemma_rmsnorm(
                 pooled.reshape(-1, self.index_head_dim),
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,

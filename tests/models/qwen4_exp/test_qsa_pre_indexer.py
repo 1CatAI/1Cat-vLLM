@@ -10,7 +10,10 @@ from vllm.models.qwen4_exp.common.qsa_cache import (
     circular_qsa_slot_mapping,
     compressed_qsa_slot_mapping,
 )
-from vllm.models.qwen4_exp.nvidia.indexer_qsa import apply_qsa_rope
+from vllm.models.qwen4_exp.nvidia.indexer_qsa import (
+    _unfused_gemma_rmsnorm,
+    apply_qsa_rope,
+)
 from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
@@ -49,6 +52,17 @@ def _gemma_rmsnorm(
         input_float.square().mean(dim=-1, keepdim=True) + eps
     )
     return (normalized * (1.0 + weight.float())).to(input_.dtype)
+
+
+def test_unfused_indexer_norm_on_volta():
+    if not current_platform.is_device_capability(70):
+        pytest.skip("Volta indexer fallback")
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(7, 256, generator=gen, device="cuda", dtype=torch.float16)
+    x = x[:, :128]
+    w = torch.linspace(-0.9, 1.1, 128, device=x.device, dtype=x.dtype)
+    expected = _gemma_rmsnorm(x, w, 1e-6)
+    torch.testing.assert_close(_unfused_gemma_rmsnorm(x, w, 1e-6), expected)
 
 
 def _make_block_table(block_counts):
