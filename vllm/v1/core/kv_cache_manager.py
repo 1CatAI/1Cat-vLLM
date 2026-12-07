@@ -486,6 +486,30 @@ class KVCacheManager:
         request.partial_prefix_entry = entry
         return tuple(blocks), boundary
 
+    def _touch_passed_partial_entries(self, request: Request, hit_length: int) -> None:
+        """Refresh the entries at the request's own boundaries it resumed past.
+
+        A lookup refreshes only the entry it resumes from. Later turns of a
+        conversation resume past the end of its system prompt (at a block
+        boundary or a deeper entry), so the entry there aged from the moment
+        it was made and was evicted while the conversation was running; the
+        next conversation behind the same system prompt computed it again.
+        """
+        cache = self.partial_cache
+        if cache is None or not cache.entries or not hit_length:
+            return
+        hashed = len(request.block_hashes) * self.hash_block_size
+        for b in request.prefix_cache_boundaries:
+            if (
+                b <= hit_length
+                and b % self.partial_block_size
+                and b // self.partial_block_size * self.partial_block_size <= hashed
+            ):
+                cache.touch(self._partial_key(request, b))
+        if request.partial_prefix_entry is not None:
+            # The entry the request resumes from stays the most recent one.
+            cache.touch(request.partial_prefix_entry.key)
+
     def _can_allocate(self, demand: dict[int, int]) -> bool:
         # Partition quotas alone pass whenever the pool is not partitioned;
         # an empty pool must skip optional copies, not raise (#1483).
@@ -979,6 +1003,7 @@ class KVCacheManager:
         )
         if partial is not None:
             computed_blocks, num_new_computed_tokens = partial
+        self._touch_passed_partial_entries(request, num_new_computed_tokens)
 
         if self.log_stats:
             assert self.prefix_cache_stats is not None
