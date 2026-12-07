@@ -113,6 +113,7 @@ class SingleTypeKVCacheManager(ABC):
         # value keeps a Mamba state every that many tokens, which a sliding
         # window must also keep its run for.
         self.retention_interval: int | None = None
+        self._window_checkpoints: dict[str, tuple[int, ...]] = {}
 
     def take_pending_boundary_state_offloads(
         self,
@@ -374,6 +375,22 @@ class SingleTypeKVCacheManager(ABC):
                 future cache hit.
         """
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
+        if (
+            self.reuse_window is not None
+            and self.retention_interval is not None
+            and request.request_id not in self._window_checkpoints
+        ):
+            # At the first cache write this is the prefix borrowed at admission.
+            # A later write advances num_cached_block past the borrowed state.
+            alignment = alignment_tokens or self.alignment_tokens or self.block_size
+            candidates = (
+                num_cached_blocks * self.block_size,
+                request.shared_prefix_boundary // alignment * alignment,
+                *getattr(request, "prefix_cache_boundaries", ()),
+            )
+            self._window_checkpoints[request.request_id] = tuple(
+                b for b in candidates if b > 0 and b % alignment == 0
+            )
         num_full_blocks = self.num_hashed_full_blocks(request, num_tokens)
 
         if num_cached_blocks >= num_full_blocks:
@@ -436,6 +453,7 @@ class SingleTypeKVCacheManager(ABC):
 
         self.block_pool.free_blocks(ordered_blocks)
         self.num_cached_block.pop(request_id, None)
+        self._window_checkpoints.pop(request_id, None)
 
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
@@ -552,16 +570,17 @@ class SingleTypeKVCacheManager(ABC):
             # the real-held SWA capacity used by admission and pool sizing.
             self.block_pool.free_blocks(replay)
 
-    def _cached_windows(self, num_prompt_tokens: int | None) -> list[tuple[int, int]]:
+    def _cached_windows(
+        self, num_prompt_tokens: int | None, checkpoints: Sequence[int] = ()
+    ) -> list[tuple[int, int]]:
         """Block ranges a later prompt can resume from.
 
         A hit ends on an ``alignment_tokens`` boundary and, for a sliding
         window, consults only the blocks ``reachable_block_mask`` caches there:
         the ``need``-wide run ending at that boundary, shifted by one when
-        EAGLE peeks past it. Two kinds of boundary can serve a hit: the last
-        one of the prompt, which a repeat looks up, and each Mamba state a
-        positive ``retention_interval`` keeps, which a prompt sharing only an
-        earlier part resumes from. Once outside the live attention window,
+        EAGLE peeks past it. A future request can reuse the prompt tail, an
+        interval checkpoint, a borrowed prefix, or a shared/message boundary
+        retained by the recurrent cache. Once outside the live attention window,
         these blocks retain normal cache priority; all other expired blocks
         are reused first. This preserves the bounded SWA admission reservation.
         """
@@ -581,7 +600,9 @@ class SingleTypeKVCacheManager(ABC):
                 num_prompt_tokens - 1 - (self.block_size if self.use_eagle else 0)
             )
             last = max(0, last_match // alignment) * alignment
-        boundaries = {last} if last > 0 else set()
+        boundaries = set(checkpoints)
+        if last > 0:
+            boundaries.add(last)
         if self.retention_interval:
             boundaries.update(
                 range(self.retention_interval, last, self.retention_interval)
@@ -648,7 +669,9 @@ class SingleTypeKVCacheManager(ABC):
         # are the cached windows a later prompt resumes from (the last
         # alignment boundary and retained Mamba checkpoints): they keep normal
         # cache priority while remaining evictable.
-        hold = self._cached_windows(num_prompt_tokens)
+        hold = self._cached_windows(
+            num_prompt_tokens, self._window_checkpoints.get(request_id, ())
+        )
         # `num_skipped_tokens` may include tokens that haven't been allocated yet
         # (e.g., when the attention window moves into the external computed tokens
         # range); `_remove_blocks_in_range` caps to the number of blocks that
