@@ -8,6 +8,7 @@ import math
 import os
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -16,14 +17,25 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--model", default="qwen4-35b-a3b")
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--trials", type=int, default=1)
+    parser.add_argument(
+        "--logprobs",
+        action="store_true",
+        help="Check token probabilities on short prompts.",
+    )
+    parser.add_argument(
+        "--cold-prefixes",
+        action="store_true",
+        help="Give each request a unique cache salt to exercise uncached prefills.",
+    )
     parser.add_argument(
         "--long-context",
         action="store_true",
         help="Also check the 28K and 56K FP8 regressions with greedy logprobs.",
     )
     args = parser.parse_args()
-    if args.concurrency < 1:
-        parser.error("--concurrency must be positive")
+    if min(args.concurrency, args.trials) < 1:
+        parser.error("--concurrency and --trials must be positive")
 
     def send(prompt, expected, *, logprobs=False):
         headers = {"Content-Type": "application/json"}
@@ -39,6 +51,8 @@ def main():
         )
         if logprobs:
             body.update(logprobs=True, top_logprobs=3)
+        if args.cold_prefixes:
+            body["cache_salt"] = uuid.uuid4().hex
         req = urllib.request.Request(
             args.base_url.rstrip("/") + "/v1/chat/completions",
             data=json.dumps(body).encode(),
@@ -62,28 +76,35 @@ def main():
             finite = bool(tokens) and all(
                 math.isfinite(token["logprob"]) for token in tokens
             )
-        return dict(
+        row = dict(
+            request_id=answer["id"],
             expected=expected,
             actual=text,
             prompt_tokens=answer["usage"]["prompt_tokens"],
+            cached_tokens=answer["usage"].get("prompt_cache_hit_tokens"),
             finish_reason=choice["finish_reason"],
             passed=text.strip() == expected
             and choice["finish_reason"] == "stop"
             and finite,
         )
+        if logprobs and not row["passed"]:
+            row["first_tokens"] = [
+                (entry["token"], entry["logprob"]) for entry in tokens[:5]
+            ]
+        return row
 
     def check(index):
         expected = str(73519246 + index)
         prompt = (
-            "Records are indexed in acquisition order. " * (44 + index)
+            "Records are indexed in acquisition order. " * (44 + index % 12)
             + "\nThe sample number is "
             + expected
             + ". Return only the sample number."
         )
-        return send(prompt, expected)
+        return send(prompt, expected, logprobs=args.logprobs)
 
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        rows = list(pool.map(check, range(12)))
+        rows = list(pool.map(check, range(12 * args.trials)))
     if args.long_context:
         filler = (
             "In distributed systems engineering, latency tail bounds and "
