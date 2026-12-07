@@ -1740,14 +1740,17 @@ class Qwen4ExpForCausalLM(
             and not is_offload_process()
             and current_platform.is_device_capability(70)
             and self.model_config.dtype == torch.float16
-            and self.model_config.quantization
-            in (
-                "compressed-tensors",
-                "fp8",
-                "gguf",
-                "modelopt",
-                "modelopt_fp4",
-                "modelopt_mixed",
+            and (
+                self.model_config.quantization
+                in (
+                    "compressed-tensors",
+                    "fp8",
+                    "gguf",
+                    "modelopt",
+                    "modelopt_fp4",
+                    "modelopt_mixed",
+                )
+                or self.quant_config is not None
             )
             and not self.vllm_config.kernel_config.sm70_hcx_diagnostics
             and self.vllm_config.lora_config is None

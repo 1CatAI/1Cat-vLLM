@@ -108,6 +108,7 @@ A registered storage descriptor does not establish native support.
 | FP8_E4M3 | fp8_e4m3 / fp8, fp8_e4m3 | torch.uint8 / torch.float8_e4m3fn | True | [vllm/v1/attention/kv_codecs.py](../../../vllm/v1/attention/kv_codecs.py#L59) |
 | FP8_E5M2 | fp8_e5m2 / fp8_e5m2 | torch.uint8 / torch.float8_e5m2 | True | [vllm/v1/attention/kv_codecs.py](../../../vllm/v1/attention/kv_codecs.py#L66) |
 | INT8_PER_TOKEN_HEAD | int8_per_token_head / int8, int8_per_token_head | torch.int8 / torch.int8 | True | [vllm/v1/attention/kv_codecs.py](../../../vllm/v1/attention/kv_codecs.py#L69) |
+| NVFP4_PLANAR | nvfp4 / nvfp4, nvfp4_planar | torch.uint8 / torch.uint8 | True | [vllm/v1/attention/kv_codecs.py](../../../vllm/v1/attention/kv_codecs.py#L76) |
 
 ## Attention route declarations
 

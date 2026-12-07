@@ -998,6 +998,7 @@ class QSAStateBackend(AttentionBackend):
         "fp8_e4m3",
         "int8",
         "int8_per_token_head",
+        "nvfp4",
     ]
 
     @staticmethod

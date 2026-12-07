@@ -963,9 +963,9 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
           ? (ws_umask + static_cast<size_t>(req) * kL2UmaskWords)
           : nullptr;
   int32_t* const req_u_blocks =
-      (u_blocks != nullptr)
-          ? (u_blocks + static_cast<size_t>(req) * static_cast<size_t>(u_stride))
-          : nullptr;
+      (u_blocks != nullptr) ? (u_blocks + static_cast<size_t>(req) *
+                                              static_cast<size_t>(u_stride))
+                            : nullptr;
   uint8_t* const req_u_mask =
       (u_mask != nullptr)
           ? (u_mask + static_cast<size_t>(req) * static_cast<size_t>(u_stride))
@@ -1066,10 +1066,9 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
     // Fall through to Step 7 direct union handoff.
   } else {
     const float* row_scores =
-        PackedScores
-            ? (scores + static_cast<int64_t>(req_first) * columns +
-               static_cast<int64_t>(r_loc) * score_stride)
-            : (scores + static_cast<int64_t>(row) * columns);
+        PackedScores ? (scores + static_cast<int64_t>(req_first) * columns +
+                        static_cast<int64_t>(r_loc) * score_stride)
+                     : (scores + static_cast<int64_t>(row) * columns);
     const bool aligned4 =
         ((reinterpret_cast<uintptr_t>(row_scores) & 15u) == 0u);
     const bool reg_cache_1pass =
@@ -1866,8 +1865,7 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
         for (int r = 0; r < 8; ++r) {
           const uint32_t v =
               (r < m_req && w < max_words)
-                  ? ldcg_u32(
-                        &req_umask[static_cast<size_t>(r) * max_words + w])
+                  ? ldcg_u32(&req_umask[static_cast<size_t>(r) * max_words + w])
                   : 0u;
           rb[r] = v;
           any |= v;
@@ -1897,7 +1895,8 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
     }
   } else {
     // > 256K context fallback: per-request 3-level parallel Merge-Path Dedup.
-    // Request `req` has m_req >= 2 finished rows -> >= 16384 disjoint tie slots.
+    // Request `req` has m_req >= 2 finished rows -> >= 16384 disjoint tie
+    // slots.
     constexpr uint32_t kSlotStride = 513u;
     const size_t req_tie_off =
         static_cast<size_t>(req_first) * static_cast<size_t>(kMaxTieCap);
@@ -2100,7 +2099,8 @@ void mqa_topk_impl(torch::Tensor output, torch::Tensor scores,
     output.fill_(-1);
     visible.zero_();
     if (u_count_ptr != nullptr) {
-      cudaMemsetAsync(u_count_ptr, 0, static_cast<size_t>(nreq) * sizeof(int32_t),
+      cudaMemsetAsync(u_count_ptr, 0,
+                      static_cast<size_t>(nreq) * sizeof(int32_t),
                       at::cuda::getCurrentCUDAStream());
     }
     return;
@@ -2232,8 +2232,7 @@ void mqa_topk_union_out(
   TORCH_CHECK(
       u_stride >= kMaxUnionBlocks && ws_umask.device() == q.device() &&
           ws_umask.is_contiguous() && ws_umask.scalar_type() == at::kInt &&
-          ws_umask.numel() >=
-              static_cast<int64_t>(nreq) * kL2UmaskWords &&
+          ws_umask.numel() >= static_cast<int64_t>(nreq) * kL2UmaskWords &&
           u_blocks.device() == q.device() && u_blocks.is_contiguous() &&
           u_blocks.scalar_type() == at::kInt &&
           u_blocks.numel() >= static_cast<int64_t>(nreq) * u_stride &&
@@ -2991,6 +2990,287 @@ void pre_indexer_and_prep_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// ============================================================================
+// Pure-integer SM70 E4M3 / E2M1 codecs & Vectorized FP8 Indexer Gather
+// (Eliminates 25-op __nv_fp8_e4m3 software library routine & SM100-only PTX)
+// ============================================================================
+
+__device__ __forceinline__ uint8_t fp32_to_e4m3_rne_sm70(float v) {
+  uint32_t bits = __float_as_uint(v);
+  const uint32_t sign = (bits >> 24) & 0x80u;
+  const uint32_t abs_bits = bits & 0x7fffffffu;
+  if (abs_bits > 0x7f800000u) return static_cast<uint8_t>(sign | 0x7fu);
+  if (abs_bits >= 0x43e00000u) return static_cast<uint8_t>(sign | 0x7eu);
+  // Half of min E4M3 subnormal (2^-9) is 2^-10 (0x3a800000); RNE tie to 0
+  // (even) -> <= 2^-10 is 0
+  if (abs_bits <= 0x3a800000u) return static_cast<uint8_t>(sign);
+  if (abs_bits < 0x3c800000u) {
+    // Subnormal E4M3: value / 2^-9 with exact RNE
+    const int shift = 126 - static_cast<int>(abs_bits >> 23);  // 6..9
+    const uint32_t mant24 = (abs_bits & 0x7fffffu) | 0x800000u;
+    const uint32_t lsb = (mant24 >> (15 + shift)) & 1u;
+    const uint32_t round_bias = (1u << (14 + shift)) - 1u + lsb;
+    const uint32_t sub = (mant24 + round_bias) >> (15 + shift);
+    return static_cast<uint8_t>(sign | (sub & 0xffu));
+  }
+  const int exp_e4 = static_cast<int>(abs_bits >> 23) - 120;  // bias 127 -> 7
+  const uint32_t mant = abs_bits & 0x7fffffu;
+  const uint32_t lsb = (mant >> 20) & 1u;
+  const uint32_t rounded = mant + 0x7ffffu + lsb;
+  uint32_t e_out = static_cast<uint32_t>(exp_e4) + (rounded >> 23);
+  uint32_t m_out = (rounded >> 20) & 0x7u;
+  if (e_out > 15u || (e_out == 15u && m_out == 7u)) {
+    return static_cast<uint8_t>(sign | 0x7eu);
+  }
+  return static_cast<uint8_t>(sign | (e_out << 3) | m_out);
+}
+
+__device__ __forceinline__ float e4m3_to_fp32_sm70(uint8_t code) {
+  const uint32_t mag = code & 0x7fu;
+  if (mag == 0x7fu) return 0.0f;
+  // Bitwise E4M3 (bias 7) -> FP16 (bias 15) shifts exponent by -8 (2^-8):
+  // multiplying by 256.0f (2^+8) restores exact normal & subnormal E4M3 values!
+  const uint16_t hbits =
+      static_cast<uint16_t>(((code & 0x80u) << 8) | (mag << 7));
+  return __half2float(__ushort_as_half(hbits)) * 256.0f;
+}
+
+__device__ __forceinline__ uint32_t
+pack_fp32x8_to_e2m1_rne_sm70(const float (&vals)[8], float inv_scale) {
+  uint32_t packed = 0u;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float x = vals[i] * inv_scale;
+    const uint32_t sign = (__float_as_uint(x) >> 28) & 0x8u;
+    const float ax = fabsf(x);
+    uint32_t mag;
+    if (ax <= 1.75f) {
+      if (ax < 0.75f) {
+        mag = (ax > 0.25f) ? 1u : 0u;
+      } else {
+        mag = (ax > 1.25f) ? 3u : 2u;
+      }
+    } else {
+      if (ax <= 2.50f) {
+        mag = 4u;
+      } else if (ax < 3.50f) {
+        mag = 5u;
+      } else {
+        mag = (ax > 5.00f) ? 7u : 6u;
+      }
+    }
+    const uint32_t nib = (mag == 0u) ? 0u : (sign | mag);
+    const int shift = ((i >> 1) * 4) + ((i & 1) * 16);
+    packed |= (nib << shift);
+  }
+  return packed;
+}
+
+__global__ __launch_bounds__(128, 4) void gather_fp8_indexer_keys_sm70_kernel(
+    const uint8_t* __restrict__ k_cache,     // [num_pages, page_size, 1, 128]
+    const int32_t* __restrict__ page_table,  // [page_table_width]
+    half* __restrict__ keys_out,             // [columns, 128]
+    uint8_t* __restrict__ valid_out,         // [columns]
+    int64_t sb_page, int64_t sb_tok, int num_pages, int page_size,
+    int page_table_width, int columns, float k_scale_x256) {
+  const int col = blockIdx.x * 8 + (threadIdx.x >> 4);
+  const int sub16 = threadIdx.x & 15;
+  if (col >= columns) return;
+
+  const int lpage = col / page_size;
+  const int poff = col % page_size;
+  int ppage = -1;
+  if (lpage < page_table_width) {
+    ppage = __ldg(page_table + lpage);
+  }
+  const bool ok = (ppage >= 0 && ppage < num_pages);
+  if (sub16 == 0) {
+    valid_out[col] = ok ? uint8_t{1} : uint8_t{0};
+  }
+  uint4 out_u4 = make_uint4(0, 0, 0, 0);
+  if (ok) {
+    const uint64_t raw8 = __ldg(reinterpret_cast<const uint64_t*>(
+        k_cache + static_cast<int64_t>(ppage) * sb_page +
+        static_cast<int64_t>(poff) * sb_tok + sub16 * 8));
+    half* h = reinterpret_cast<half*>(&out_u4);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t c = (raw8 >> (j * 8)) & 0xffu;
+      const uint32_t mag = c & 0x7fu;
+      const uint16_t hbits =
+          (mag == 0x7fu)
+              ? uint16_t{0}
+              : static_cast<uint16_t>(((c & 0x80u) << 8) | (mag << 7));
+      h[j] =
+          __float2half_rn(__half2float(__ushort_as_half(hbits)) * k_scale_x256);
+    }
+  }
+  *reinterpret_cast<uint4*>(keys_out + static_cast<int64_t>(col) * 128 +
+                            sub16 * 8) = out_u4;
+}
+
+void gather_fp8_indexer_keys_sm70_out(torch::Tensor k_cache,
+                                      torch::Tensor page_table_row,
+                                      torch::Tensor keys_fp16_out,
+                                      torch::Tensor valid_out, double k_scale) {
+  const c10::cuda::CUDAGuard guard(k_cache.device());
+  const int columns = static_cast<int>(keys_fp16_out.size(0));
+  if (columns <= 0) return;
+  TORCH_CHECK(k_cache.is_cuda() && k_cache.dim() == 4 &&
+              k_cache.size(3) == 128);
+  TORCH_CHECK(keys_fp16_out.dtype() == torch::kHalf &&
+              keys_fp16_out.is_contiguous() && keys_fp16_out.size(1) == 128);
+  TORCH_CHECK(valid_out.dtype() == torch::kUInt8 && valid_out.is_contiguous());
+  const float k_scale_x256 = static_cast<float>(k_scale * 256.0);
+  const int grid = (columns + 7) / 8;
+  gather_fp8_indexer_keys_sm70_kernel<<<grid, 128, 0,
+                                        at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint8_t*>(k_cache.data_ptr()),
+      page_table_row.data_ptr<int32_t>(),
+      reinterpret_cast<half*>(keys_fp16_out.data_ptr<at::Half>()),
+      valid_out.data_ptr<uint8_t>(), k_cache.stride(0), k_cache.stride(1),
+      static_cast<int>(k_cache.size(0)), static_cast<int>(k_cache.size(1)),
+      static_cast<int>(page_table_row.size(0)), columns, k_scale_x256);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ __launch_bounds__(128, 4) void store_fp8_indexer_rows_sm70_kernel(
+    uint8_t* __restrict__ dst_u8, const int64_t* __restrict__ slots_i64,
+    const int32_t* __restrict__ slots_i32, const half* __restrict__ src_fp16,
+    int64_t sb_blk, int64_t sb_tok, int64_t src_st0, int block_size,
+    int num_rows, float inv_scale) {
+  const int row = blockIdx.x * 8 + (threadIdx.x >> 4);
+  const int sub16 = threadIdx.x & 15;
+  if (row >= num_rows) return;
+  const int64_t slot =
+      slots_i64 ? slots_i64[row] : static_cast<int64_t>(slots_i32[row]);
+  if (slot < 0) return;
+  const int64_t blk = slot / block_size;
+  const int64_t off = slot % block_size;
+  const uint4 in_u4 = __ldg(reinterpret_cast<const uint4*>(
+      src_fp16 + static_cast<int64_t>(row) * src_st0 + sub16 * 8));
+  const half* h = reinterpret_cast<const half*>(&in_u4);
+  uint64_t packed8 = 0u;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const uint8_t c = fp32_to_e4m3_rne_sm70(__half2float(h[j]) * inv_scale);
+    packed8 |= (static_cast<uint64_t>(c) << (j * 8));
+  }
+  *reinterpret_cast<uint64_t*>(dst_u8 + blk * sb_blk + off * sb_tok +
+                               sub16 * 8) = packed8;
+}
+
+void store_fp8_indexer_rows_sm70_out(torch::Tensor dst_u8,
+                                     torch::Tensor slot_mapping,
+                                     torch::Tensor src_fp16, double inv_scale) {
+  const c10::cuda::CUDAGuard guard(src_fp16.device());
+  const int num_rows = static_cast<int>(slot_mapping.size(0));
+  if (num_rows <= 0) return;
+  const auto src2d = src_fp16.reshape({src_fp16.size(0), 128});
+  const bool is_i64 = slot_mapping.dtype() == torch::kInt64;
+  store_fp8_indexer_rows_sm70_kernel<<<(num_rows + 7) / 8, 128, 0,
+                                       at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<uint8_t*>(dst_u8.data_ptr()),
+      is_i64 ? slot_mapping.data_ptr<int64_t>() : nullptr,
+      is_i64 ? nullptr : slot_mapping.data_ptr<int32_t>(),
+      reinterpret_cast<const half*>(src2d.data_ptr<at::Half>()),
+      dst_u8.stride(0), dst_u8.stride(1), src2d.stride(0),
+      static_cast<int>(dst_u8.size(1)), num_rows,
+      static_cast<float>(inv_scale));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__
+__launch_bounds__(128, 4) void quantize_cache_planar_nvfp4_sm70_kernel(
+    const half* __restrict__ key, const half* __restrict__ value,
+    uint8_t* __restrict__ key_data, uint8_t* __restrict__ val_data,
+    uint8_t* __restrict__ k_scale_cache, uint8_t* __restrict__ v_scale_cache,
+    const int64_t* __restrict__ slots_i64,
+    const int32_t* __restrict__ slots_i32, int64_t k_st0, int64_t k_st1,
+    int64_t v_st0, int64_t v_st1, int64_t data_sb, int64_t data_st,
+    int64_t data_sh, int64_t scale_sb, int64_t scale_st, int64_t scale_sh,
+    int num_tokens, int num_kv_heads, int block_size, float inv_k_gs,
+    float inv_v_gs, float k_gs, float v_gs) {
+  const int vec_id = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int total_vecs = num_tokens * num_kv_heads;
+  if (vec_id >= total_vecs) return;
+
+  const int tok = vec_id / num_kv_heads;
+  const int h = vec_id % num_kv_heads;
+  const int64_t slot =
+      slots_i64 ? slots_i64[tok] : static_cast<int64_t>(slots_i32[tok]);
+  if (slot < 0) return;
+
+  const int64_t blk = slot / block_size;
+  const int64_t off = slot % block_size;
+  const int grp16 = lane >> 1;
+
+#pragma unroll
+  for (int kv = 0; kv < 2; ++kv) {
+    const half* src = (kv == 0) ? (key + tok * k_st0 + h * k_st1 + lane * 8)
+                                : (value + tok * v_st0 + h * v_st1 + lane * 8);
+    const float inv_gs = (kv == 0) ? inv_k_gs : inv_v_gs;
+    const float gs = (kv == 0) ? k_gs : v_gs;
+    uint8_t* d_dst = ((kv == 0) ? key_data : val_data) + blk * data_sb +
+                     off * data_st + h * data_sh;
+    uint8_t* s_dst = ((kv == 0) ? k_scale_cache : v_scale_cache) +
+                     blk * scale_sb + off * scale_st + h * scale_sh;
+
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src));
+    const half* xh = reinterpret_cast<const half*>(&raw);
+    float xf[8];
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      xf[j] = __half2float(xh[j]);
+      amax = fmaxf(amax, fabsf(xf[j]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const uint8_t sf_e4m3 =
+        fp32_to_e4m3_rne_sm70(amax * (1.0f / 6.0f) * inv_gs);
+    const float deq_sf = e4m3_to_fp32_sm70(sf_e4m3) * gs;
+    const float inv_deq = (deq_sf > 0.0f) ? __fdividef(1.0f, deq_sf) : 0.0f;
+
+    const uint32_t packed8 = pack_fp32x8_to_e2m1_rne_sm70(xf, inv_deq);
+    reinterpret_cast<uint32_t*>(d_dst)[lane] = packed8;
+    if ((lane & 1) == 0) {
+      s_dst[grp16] = sf_e4m3;
+    }
+  }
+}
+
+void quantize_cache_planar_nvfp4_sm70_out(
+    torch::Tensor key, torch::Tensor value, torch::Tensor key_data,
+    torch::Tensor val_data, torch::Tensor k_scale_cache,
+    torch::Tensor v_scale_cache, torch::Tensor slot_mapping,
+    double k_global_scale, double v_global_scale) {
+  const c10::cuda::CUDAGuard guard(key.device());
+  const int num_tokens = static_cast<int>(slot_mapping.size(0));
+  if (num_tokens <= 0) return;
+  TORCH_CHECK(key.dtype() == torch::kHalf && value.dtype() == torch::kHalf &&
+              key.size(2) == 256 && value.size(2) == 256);
+  const int num_kv_heads = static_cast<int>(key.size(1));
+  const int total_vecs = num_tokens * num_kv_heads;
+  const bool is_i64 = slot_mapping.dtype() == torch::kInt64;
+  const float k_gs = static_cast<float>(k_global_scale);
+  const float v_gs = static_cast<float>(v_global_scale);
+  quantize_cache_planar_nvfp4_sm70_kernel<<<(total_vecs + 3) / 4, 128, 0,
+                                            at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const half*>(key.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(value.data_ptr<at::Half>()),
+      key_data.data_ptr<uint8_t>(), val_data.data_ptr<uint8_t>(),
+      k_scale_cache.data_ptr<uint8_t>(), v_scale_cache.data_ptr<uint8_t>(),
+      is_i64 ? slot_mapping.data_ptr<int64_t>() : nullptr,
+      is_i64 ? nullptr : slot_mapping.data_ptr<int32_t>(), key.stride(0),
+      key.stride(1), value.stride(0), value.stride(1), key_data.stride(0),
+      key_data.stride(1), key_data.stride(2), k_scale_cache.stride(0),
+      k_scale_cache.stride(1), k_scale_cache.stride(2), num_tokens,
+      num_kv_heads, static_cast<int>(key_data.size(1)), 1.0f / k_gs,
+      1.0f / v_gs, k_gs, v_gs);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace qpi_fused
 
 }  // namespace
@@ -3033,5 +3313,22 @@ TORCH_LIBRARY(vllm_sm70_qsa_indexer, m) {
       "bool is_k_mrope, bool cache_has_rope_pos, bool skip_idx_q) -> ()");
   m.impl("pre_indexer_and_prep", torch::kCUDA,
          &qpi_fused::pre_indexer_and_prep_out);
+  m.def(
+      "gather_fp8_indexer_keys_sm70(Tensor k_cache, Tensor page_table_row, "
+      "Tensor(a!) keys_fp16_out, Tensor(b!) valid_out, float k_scale) -> ()");
+  m.impl("gather_fp8_indexer_keys_sm70", torch::kCUDA,
+         &qpi_fused::gather_fp8_indexer_keys_sm70_out);
+  m.def(
+      "quantize_cache_planar_nvfp4_sm70(Tensor key, Tensor value, "
+      "Tensor(a!) key_data, Tensor(b!) val_data, Tensor(c!) k_scale_cache, "
+      "Tensor(d!) v_scale_cache, Tensor slot_mapping, float k_global_scale, "
+      "float v_global_scale) -> ()");
+  m.impl("quantize_cache_planar_nvfp4_sm70", torch::kCUDA,
+         &qpi_fused::quantize_cache_planar_nvfp4_sm70_out);
+  m.def(
+      "store_fp8_indexer_rows_sm70(Tensor(a!) dst_u8, Tensor slot_mapping, "
+      "Tensor src_fp16, float inv_scale) -> ()");
+  m.impl("store_fp8_indexer_rows_sm70", torch::kCUDA,
+         &qpi_fused::store_fp8_indexer_rows_sm70_out);
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

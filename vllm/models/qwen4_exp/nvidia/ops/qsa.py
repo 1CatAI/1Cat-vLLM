@@ -160,6 +160,23 @@ def _flash_v100_page4_device_supported(device_index: int) -> bool:
     return False
 
 
+@triton.jit
+def _e4m3_codes_to_fp16(codes):
+    """Decode E4M3 indexer codes to FP16 without hardware FP8 support."""
+    raw = codes.to(tl.int32)
+    sign = (raw >> 7) & 1
+    mag = raw & 0x7F
+    exp = mag >> 3
+    mant = mag & 0x7
+    normal = tl.math.exp2((exp - 7).to(tl.float32)) * (
+        1.0 + mant.to(tl.float32) * 0.125
+    )
+    value = tl.where(exp == 0, mant.to(tl.float32) * 0.001953125, normal)
+    value = tl.where(mag == 0x7F, 0.0, value)
+    value = tl.where(sign == 1, -value, value)
+    return value.to(tl.float16)
+
+
 @triton.jit(do_not_specialize=["num_requests"])
 def _qsa_mqa_paged_kernel(
     q_ptr,
@@ -195,6 +212,7 @@ def _qsa_mqa_paged_kernel(
     MAX_N: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     ORDERED_HEAD_SUM: tl.constexpr = False,
+    FP8_CACHE: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
@@ -245,15 +263,29 @@ def _qsa_mqa_paged_kernel(
         page_valid = live & (physical_page >= 0) & (physical_page < num_pages)
         # physical_page * block stride can overflow int32 for large caches.
         safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
+        key_offsets = (
             k_cache_ptr
             + safe_physical_page[:, None] * stride_cache_block
             + page_offset[:, None] * stride_cache_token
-            + dims[None, :] * stride_cache_dim,
-            mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
-            eviction_policy="evict_first",
+            + dims[None, :] * stride_cache_dim
         )
+        key_mask = page_valid[:, None] & (dims[None, :] < HEAD_DIM)
+        if FP8_CACHE:
+            keys = _e4m3_codes_to_fp16(
+                tl.load(
+                    key_offsets,
+                    mask=key_mask,
+                    other=0,
+                    eviction_policy="evict_first",
+                )
+            )
+        else:
+            keys = tl.load(
+                key_offsets,
+                mask=key_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.where(heads[None, :] < NUM_HEADS, tl.maximum(scores, 0.0), 0.0)
         if ORDERED_HEAD_SUM:
@@ -1295,6 +1327,10 @@ def qsa_mqa_paged(
     score_divisor = math.sqrt(q.shape[2]) if score_scale is None else score_scale
     if score_divisor <= 0:
         raise ValueError("QSA score scale must be positive")
+    # An E4M3 indexer cache has no hardware FP8 dot on SM70; decode in-kernel.
+    fp8_cache = k_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+    if fp8_cache:
+        k_cache = k_cache.view(torch.uint8)
 
     capacity = page_table.shape[1] * k_cache.shape[1]
     columns = capacity if num_columns is None else num_columns
@@ -1367,6 +1403,7 @@ def qsa_mqa_paged(
             MAX_N=MAX_N,
             COMPRESS_RATIO=compress_ratio,
             num_warps=2,
+            FP8_CACHE=fp8_cache,
         )
 
     try:
@@ -1389,11 +1426,11 @@ def _qsa_indexer_cublas_shape_supported(
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
 ) -> bool:
-    """Whether the exact Qwen3.8 single-request index shape can use cuBLAS."""
+    """Whether the exact Qwen3.8/Qwen4 single-request index shape can use cuBLAS."""
 
     return (
         q.dtype == torch.float16
-        and k_cache.dtype == torch.float16
+        and k_cache.dtype in (torch.float16, torch.uint8, torch.float8_e4m3fn)
         and q.ndim == 3
         and q.shape[1:] == (4, 128)
         and k_cache.ndim == 4
@@ -1467,12 +1504,25 @@ def _qsa_gather_single_request_keys(
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
     columns: int,
+    indexer_k_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     keys = torch.empty(
-        (columns, k_cache.shape[3]), dtype=k_cache.dtype, device=k_cache.device
+        (columns, k_cache.shape[3]), dtype=torch.float16, device=k_cache.device
     )
     valid = torch.empty(columns, dtype=torch.uint8, device=k_cache.device)
     if columns:
+        if k_cache.dtype in (torch.uint8, torch.float8_e4m3fn):
+            from .qsa_shared_key import load_operator
+
+            load_operator()
+            torch.ops.vllm_sm70_qsa_indexer.gather_fp8_indexer_keys_sm70(
+                k_cache.view(torch.uint8),
+                page_table[0],
+                keys,
+                valid,
+                float(indexer_k_scale),
+            )
+            return keys, valid
         _qsa_gather_single_request_keys_kernel[(columns,)](
             k_cache,
             page_table[0],
@@ -1499,11 +1549,15 @@ def _qsa_mqa_cublas(
     keys: torch.Tensor,
     key_valid: torch.Tensor,
     visible: torch.Tensor,
+    row_max_visible_bound: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score one request with Volta Tensor Cores and a fused QSA epilogue."""
+    """Score one request with Volta Tensor Cores and causal upper-triangle pruning."""
 
     rows, num_heads, head_dim = q.shape
     columns = keys.shape[0]
+    if row_max_visible_bound is not None and row_max_visible_bound < columns:
+        columns = max(4, ((row_max_visible_bound + 3) // 4) * 4)
+        columns = min(columns, keys.shape[0])
     logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
     if not rows or not columns:
         return logits, visible
@@ -1634,6 +1688,51 @@ def _qsa_indexer_request_segments(
     return segments
 
 
+_FP16_INDEXER_SCRATCH: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _fp16_indexer_cache_subset(
+    k_cache: torch.Tensor, page_table: torch.Tensor, columns: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP16 copy of the indexer-cache pages a fused scorer reads.
+
+    The fused shared-key kernels index ``cache[page_table[req, blk]]`` for
+    columns below ``columns``, so only the first ``ceil(columns / page_size)``
+    blocks of each request row are needed. Gathering those pages and remapping
+    the table keeps the copy proportional to the live window instead of the
+    whole cache, and every shape stays static so the route remains CUDA-graph
+    capturable.
+    """
+    page_size = int(k_cache.shape[1])
+    blocks_needed = min(
+        int(page_table.shape[1]), (columns + page_size - 1) // page_size
+    )
+    if blocks_needed <= 0:
+        return k_cache, page_table
+    ids = page_table[:, :blocks_needed].reshape(-1)
+    n_pages = int(ids.numel())
+    key = (page_table.device, n_pages, page_size, int(k_cache.shape[3]))
+    cached = _FP16_INDEXER_SCRATCH.get(key)
+    if cached is None:
+        # One buffer per shape, reused by every layer and every step: the
+        # fused kernel consumes the copy immediately, and a per-call
+        # allocation would add a graph-pool copy per attention layer.
+        subset = torch.empty(
+            (n_pages, page_size, int(k_cache.shape[2]), int(k_cache.shape[3])),
+            dtype=torch.float16,
+            device=k_cache.device,
+        )
+        remapped = torch.arange(n_pages, device=page_table.device, dtype=torch.int32)
+        cached = (subset, remapped)
+        _FP16_INDEXER_SCRATCH[key] = cached
+    subset, remapped = cached
+    # index_select is not implemented for every float8 storage view, so gather
+    # through the uint8 bytes, reinterpret and convert into the cached buffer.
+    gathered = k_cache.view(torch.uint8).index_select(0, ids).view(k_cache.dtype)
+    subset.copy_(gathered)
+    return subset, remapped.view_as(page_table[:, :blocks_needed])
+
+
 def _qsa_select_by_request(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1649,6 +1748,7 @@ def _qsa_select_by_request(
     max_seq_len: int | None = None,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     tp_group=None,
+    indexer_k_scale: float = 1.0,
 ) -> bool:
     """Select a multi-request batch one long request at a time.
 
@@ -1715,6 +1815,7 @@ def _qsa_select_by_request(
                 out[start:end],
                 shared_key_scoring=shared_key_scoring,
                 max_seq_len=seg_max_seq_len,
+                indexer_k_scale=indexer_k_scale,
             )
         else:
             req_max_seq_len = (
@@ -1735,6 +1836,7 @@ def _qsa_select_by_request(
                 shared_key_scoring=shared_key_scoring,
                 max_seq_len=req_max_seq_len,
                 tp_group=tp_group,
+                indexer_k_scale=indexer_k_scale,
             )
     return True
 
@@ -1755,6 +1857,7 @@ def qsa_select_paged_tokens(
     tp_group=None,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     q_already_folded8: bool = False,
+    indexer_k_scale: float = 1.0,
 ) -> torch.Tensor:
     """Score, select, and expand QSA indices without host synchronization.
 
@@ -1789,6 +1892,7 @@ def qsa_select_paged_tokens(
             max_seq_len=max_seq_len,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             tp_group=tp_group,
+            indexer_k_scale=indexer_k_scale,
         )
     ):
         return out
@@ -1843,7 +1947,7 @@ def qsa_select_paged_tokens(
             # every bounded logits chunk below. Generic, short-work and
             # multi-request batches keep the paged Triton fallback.
             contiguous_keys, key_valid = _qsa_gather_single_request_keys(
-                k_cache, page_table, score_columns
+                k_cache, page_table, score_columns, indexer_k_scale=indexer_k_scale
             )
         else:
             score_columns = bounded_columns
@@ -1951,10 +2055,21 @@ def qsa_select_paged_tokens(
         ):
             from .qsa_shared_key import maybe_shared_key_topk
 
+            # The fused scorer reads an FP16 indexer cache. With FP8 storage
+            # (the promoted configuration) materialize the pages it actually
+            # reads, compacted so the table stays fixed-shape and capture-safe.
+            # Only the ranking matters here, so the FP8 dequant scale is
+            # irrelevant: a uniform positive scale preserves the top-k order.
+            fused_cache = k_cache
+            fused_table = page_table
+            if k_cache.dtype != torch.float16:
+                fused_cache, fused_table = _fp16_indexer_cache_subset(
+                    k_cache, page_table, score_columns
+                )
             fused_done = maybe_shared_key_topk(
                 q[row_slice],
-                k_cache,
-                page_table,
+                fused_cache,
+                fused_table,
                 token_to_req[row_slice],
                 query_positions[row_slice],
                 sequence_lengths,
@@ -1966,11 +2081,20 @@ def qsa_select_paged_tokens(
         if not fused_done:
             if contiguous_keys is not None and key_valid is not None:
                 assert all_visible is not None
+                # Host-sync-free causal upper-triangle bound for single-request prefill:
+                # row_end in an unfolded monotonically ordered chunk cannot see past
+                # score_columns - (rows - row_end) // compress_ratio!
+                row_vis_bound = (
+                    score_columns - max(0, (rows - row_end) // compress_ratio)
+                    if (not tp_folded8 and not tp_folded4)
+                    else None
+                )
                 logits, visible_blocks = _qsa_mqa_cublas(
                     q[row_slice],
                     contiguous_keys,
                     key_valid,
                     all_visible[row_slice],
+                    row_max_visible_bound=row_vis_bound,
                 )
             else:
                 logits, visible_blocks = qsa_mqa_paged(
@@ -3361,7 +3485,67 @@ def qsa_sparse_m8_w8_attention(
     sequence_lengths: torch.Tensor,
     out: torch.Tensor,
     output_gate: torch.Tensor | None = None,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
+    k_global_scale: float = 1.0,
+    v_global_scale: float = 1.0,
 ) -> bool:
+    if (
+        k_scale_cache is not None
+        and v_scale_cache is not None
+        and k_cache.dtype == torch.uint8
+        and k_cache.shape[-1] == 128
+    ):
+        import importlib
+
+        importlib.import_module("vllm._sm70_qsa_device_C")
+        nv4_op = getattr(torch.ops.vllm_sm70_qsa_device, "run_sparse_m8_w8_nvfp4", None)
+        if nv4_op is None:
+            return False
+        b_reqs = int(block_table.shape[0])
+        hq = int(q.shape[1])
+        splits = 40
+        ws_key = (
+            q.device,
+            b_reqs,
+            hq,
+            splits,
+            int(torch.cuda.current_stream(q.device).cuda_stream),
+        )
+        cache = workspace_cache("qsa_sparse_m8_nvfp4", _SM70_QSA_GPU_FP16_WORKSPACES)
+        ws = cache.get(ws_key)
+        if ws is None:
+            ws = (
+                torch.empty(
+                    b_reqs * hq * 8 * splits * 256, dtype=torch.float16, device=q.device
+                ),
+                torch.empty(
+                    b_reqs * hq * 8 * splits * 2, dtype=torch.float32, device=q.device
+                ),
+            )
+            cache[ws_key] = ws
+        retain_for_capture(cache, ws, q)
+        nv4_op(
+            q,
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            u_blocks,
+            u_mask,
+            u_count,
+            block_table,
+            query_positions,
+            sequence_lengths,
+            out,
+            output_gate,
+            ws[0],
+            ws[1],
+            float(k_global_scale),
+            float(v_global_scale),
+            splits,
+        )
+        return True
     op = _get_sm70_qsa_sparse_m8_op()
     if op is None or not sm70_qsa_sparse_m8_supported(
         q, k_cache, v_cache, block_table, query_positions, sequence_lengths
@@ -3397,9 +3581,9 @@ def qsa_sparse_m8_w8_attention(
         max(1, _SM70_QSA_SPARSE_M8_CTA_BUDGET // total_groups),
     )
     stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
-    ws_key = (q.device, total_groups, splits, stream_id)
+    m8_ws_key = (q.device, total_groups, splits, stream_id)
     cache = workspace_cache("qsa_sparse_m8", _SM70_QSA_SPARSE_M8_WORKSPACES)
-    ws = cache.get(ws_key)
+    ws = cache.get(m8_ws_key)
     if ws is None:
         ws = (
             torch.empty(
@@ -3413,7 +3597,7 @@ def qsa_sparse_m8_w8_attention(
                 device=q.device,
             ),
         )
-        cache[ws_key] = ws
+        cache[m8_ws_key] = ws
     retain_for_capture(cache, ws, q)
     ws_o, ws_ml = ws
     op(
@@ -3714,7 +3898,8 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+    expected_k_dim = 128 if kv_cache_dtype == "nvfp4" else q.shape[2]
+    if k_cache.shape[3] != expected_k_dim or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
@@ -3722,7 +3907,15 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention requires FP16 or BF16 queries")
     kv_e4m3 = kv_cache_dtype in ("fp8", "fp8_e4m3")
     kv_int8_pth = kv_cache_dtype in ("int8", "int8_per_token_head")
-    if kv_e4m3:
+    kv_nvfp4 = kv_cache_dtype == "nvfp4"
+    if kv_nvfp4:
+        if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
+            raise ValueError("QSA NVFP4 planar K/V data must use uint8 storage")
+        if k_scale_cache is None or v_scale_cache is None:
+            raise ValueError("QSA NVFP4 planar K/V caches require group scale views")
+        if k_cache.shape[3] != 128 or k_scale_cache.shape[3] != 16:
+            raise ValueError("QSA NVFP4 planar K/V requires 128B data + 16B scale")
+    elif kv_e4m3:
         if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
             raise ValueError("QSA E4M3 K/V caches must use uint8 storage")
         if not math.isfinite(k_scale) or not math.isfinite(v_scale):
@@ -3778,6 +3971,103 @@ def qsa_sparse_paged_attention(
             raise ValueError("QSA output gate must be contiguous in head dimension")
     if not q.shape[0]:
         return out
+
+    if (
+        kv_nvfp4
+        and lse is None
+        and query_positions is not None
+        and sequence_lengths is not None
+        and q.dtype == torch.float16
+        and out.dtype == torch.float16
+        and q.shape[2] == 256
+    ):
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+        kv_heads = k_cache.shape[2]
+        group_heads = q.shape[1] // kv_heads
+        if (
+            group_heads in (4, 8)
+            and has_sm70_flashnext_prefill_ops()
+            and hasattr(
+                torch.ops.vllm_sm70_fn_prefill, "qsa_sparse_page4_fwd_d256_nvfp4_sm70"
+            )
+            and hasattr(torch.ops.vllm_sm70_fn_prefill, "qsa_sparse_page4_plan_sm70")
+        ):
+            q_group = 16 if group_heads == 4 else 8
+            m_orig = q.shape[0]
+            pad_m = ((m_orig + q_group - 1) // q_group) * q_group
+            q_in = (
+                q
+                if pad_m == m_orig
+                else torch.nn.functional.pad(q, (0, 0, 0, 0, 0, pad_m - m_orig))
+            )
+            idx_in = (
+                logical_indices
+                if pad_m == m_orig
+                else torch.nn.functional.pad(
+                    logical_indices, (0, 0, 0, pad_m - m_orig), value=-1
+                )
+            )
+            req_in = (
+                token_to_req
+                if pad_m == m_orig
+                else torch.nn.functional.pad(token_to_req, (0, pad_m - m_orig), value=0)
+            )
+            pos_in = (
+                query_positions
+                if pad_m == m_orig
+                else torch.nn.functional.pad(
+                    query_positions, (0, pad_m - m_orig), value=0
+                )
+            )
+            out_buf = out if pad_m == m_orig else torch.empty_like(q_in)
+            num_groups = pad_m // q_group
+            pages_per_blk = k_cache.shape[1] // 4
+            max_ctx_tokens = (
+                int(max_seq_len)
+                if max_seq_len is not None and max_seq_len > 0
+                else int(block_table.shape[1]) * int(k_cache.shape[1])
+            )
+            use_small_hash = bool(q_group == 16 and max_ctx_tokens <= 14336)
+            out_pages = 4096 if (q_group == 8 or use_small_hash) else 8192
+            pages, masks, g_lens = _qsa_native_g4g8_plan_workspace(
+                num_groups, q.device, q_group=q_group, max_pages=out_pages
+            )
+            torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_plan_sm70(
+                idx_in,
+                block_table,
+                req_in,
+                pos_in,
+                sequence_lengths,
+                pages,
+                masks,
+                g_lens,
+                int(k_cache.shape[1]),
+                int(pages_per_blk),
+                int(k_cache.shape[0]),
+                int(q_group),
+                use_small_hash,
+            )
+            assert k_scale_cache is not None and v_scale_cache is not None
+            torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_nvfp4_sm70(
+                out_buf,
+                q_in,
+                k_cache,
+                v_cache,
+                k_scale_cache,
+                v_scale_cache,
+                pages,
+                masks,
+                g_lens,
+                float(k_scale),
+                float(v_scale),
+                float(q.shape[2] ** -0.5),
+            )
+            if pad_m != m_orig:
+                out.copy_(out_buf[:m_orig])
+            if output_gate_view is not None:
+                _qsa_output_gate(out, output_gate_view)
+            return out
 
     if kv_int8_pth and _try_sm70_qsa_gpu_kv_int8(
         q,
