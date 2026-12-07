@@ -162,7 +162,13 @@ def _compute_block_stats_kernel(
             )
 
 
-@triton.jit(do_not_specialize_on_alignment=["cu_num_logits_ptr", "idx_mapping_ptr", "req_guard_ptr"])  # fmt: skip # noqa: E501
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "cu_num_logits_ptr",
+        "idx_mapping_ptr",
+        "req_guard_ptr",
+    ]
+)
 def _rejection_kernel(
     # [num_reqs, num_speculative_steps + 1]
     sampled_ptr,

@@ -160,7 +160,16 @@ def _flash_v100_page4_device_supported(device_index: int) -> bool:
     return False
 
 
-@triton.jit(do_not_specialize=["num_requests"], do_not_specialize_on_alignment=["query_positions_ptr", "sequence_lengths_ptr", "stride_logits_row", "num_rows", "num_columns"])  # fmt: skip # noqa: E501
+@triton.jit(
+    do_not_specialize=["num_requests"],
+    do_not_specialize_on_alignment=[
+        "query_positions_ptr",
+        "sequence_lengths_ptr",
+        "stride_logits_row",
+        "num_rows",
+        "num_columns",
+    ],
+)
 def _qsa_mqa_paged_kernel(
     q_ptr,
     k_cache_ptr,
@@ -284,7 +293,13 @@ def _qsa_mqa_paged_kernel(
         )
 
 
-@triton.jit(do_not_specialize_on_alignment=["query_positions_ptr", "sequence_lengths_ptr", "rows"])  # fmt: skip # noqa: E501
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "query_positions_ptr",
+        "sequence_lengths_ptr",
+        "rows",
+    ]
+)
 def _qsa_visible_blocks_kernel(
     token_to_req_ptr,
     query_positions_ptr,
@@ -402,7 +417,14 @@ def _qsa_relu_headsum_visible_kernel(
     )
 
 
-@triton.jit(do_not_specialize_on_alignment=["query_positions_ptr", "sequence_lengths_ptr", "output_ptr", "rows"])  # fmt: skip # noqa: E501
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "query_positions_ptr",
+        "sequence_lengths_ptr",
+        "output_ptr",
+        "rows",
+    ]
+)
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,

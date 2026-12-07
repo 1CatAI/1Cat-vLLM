@@ -105,7 +105,9 @@ class PenaltiesState:
         )
 
 
-@triton.jit(do_not_specialize_on_alignment=["expanded_idx_mapping_ptr", "row_guard_ptr"])  # fmt: skip # noqa: E501
+@triton.jit(
+    do_not_specialize_on_alignment=["expanded_idx_mapping_ptr", "row_guard_ptr"]
+)
 def _penalties_kernel(
     logits_ptr,
     logits_stride,
