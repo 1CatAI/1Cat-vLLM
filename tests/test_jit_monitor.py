@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import regex as re
 
 from vllm.triton_utils import jit_monitor
 
@@ -34,6 +35,30 @@ def _patch_triton_knobs(fake_knobs):
     """Context manager that makes ``from triton import knobs`` return *fake_knobs*."""
     fake_triton = SimpleNamespace(knobs=fake_knobs)
     return mock.patch.dict(sys.modules, {"triton": fake_triton})
+
+
+def _make_fake_knobs_with_listener(*, listener=None):
+    """Fake ``triton.knobs`` of a Triton that reports every compilation."""
+    fake = _make_fake_knobs()
+    fake.compilation = SimpleNamespace(listener=listener)
+    return fake
+
+
+def _compilation(name, seconds, *, cache_hit):
+    """What ``triton.compile`` passes to the listener when it returns."""
+    return dict(
+        src=SimpleNamespace(name=name),
+        metadata={},
+        metadata_group={},
+        # Triton's CompileTimes counts in microseconds.
+        times=SimpleNamespace(total=int(seconds * 1_000_000)),
+        cache_hit=cache_hit,
+    )
+
+
+def _logged(mock_log):
+    """The formatted lines of a patched ``logger.warning``."""
+    return [call.args[0] % call.args[1:] for call in mock_log.call_args_list]
 
 
 # ------------------------------------------------------------------
@@ -161,6 +186,74 @@ class TestJitHook:
         )
         assert result is None
 
+    def test_hook_used_when_triton_has_no_listener(self):
+        # A Triton whose compilation knobs do not have the listener yet.
+        fake = _make_fake_knobs()
+        fake.compilation = SimpleNamespace()
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+        assert fake.runtime.jit_post_compile_hook is not None
+        assert not hasattr(fake.compilation, "listener")
+
+
+class TestBuildListener:
+    """Triton tells the listener whether a kernel was built or found on disk."""
+
+    def test_cache_hit_logs_nothing(self):
+        fake = _make_fake_knobs_with_listener()
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+
+        with mock.patch.object(jit_monitor.logger, "warning") as m:
+            fake.compilation.listener(**_compilation("k", 0.01, cache_hit=True))
+
+        m.assert_not_called()
+        # The post-compile hook cannot tell a hit from a build: not used here.
+        assert fake.runtime.jit_post_compile_hook is None
+
+    def test_build_logs_one_line_with_name_and_seconds(self):
+        fake = _make_fake_knobs_with_listener()
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+
+        with mock.patch.object(jit_monitor.logger, "warning") as m:
+            fake.compilation.listener(
+                **_compilation("test_kernel", 1.25, cache_hit=False)
+            )
+
+        (line,) = _logged(m)
+        assert "Triton kernel JIT compilation during inference" in line
+        assert "test_kernel" in line
+        assert "1.25 s" in line
+
+    def test_same_kernel_built_twice_logs_twice(self):
+        fake = _make_fake_knobs_with_listener()
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+
+        with mock.patch.object(jit_monitor.logger, "warning") as m:
+            # Another specialization of one kernel is another build.
+            fake.compilation.listener(**_compilation("k", 0.5, cache_hit=False))
+            fake.compilation.listener(**_compilation("k", 2.0, cache_hit=False))
+
+        first, second = _logged(m)
+        assert "k took 0.50 s" in first
+        assert "k took 2.00 s" in second
+
+    def test_listener_chains_existing_listener(self):
+        existing = mock.MagicMock()
+        fake = _make_fake_knobs_with_listener(listener=existing)
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+        assert fake.compilation.listener is not existing
+
+        hit = _compilation("k", 0.01, cache_hit=True)
+        build = _compilation("k", 0.5, cache_hit=False)
+        fake.compilation.listener(**hit)
+        fake.compilation.listener(**build)
+
+        assert existing.call_args_list == [mock.call(**hit), mock.call(**build)]
+
 
 class TestNoTritonFallback:
     def test_activate_without_triton(self):
@@ -228,7 +321,9 @@ class TestTritonJitHookIntegration:
             _run_add_kernel(1024)
         w.assert_not_called()
 
-    def test_warning_on_new_constexpr(self):
+    def test_warning_on_new_constexpr(self, monkeypatch, tmp_path):
+        # An empty cache directory: a kernel found on disk is not a build.
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
         _run_add_kernel(1024, block=256)
 
         jit_monitor.activate()
@@ -238,3 +333,50 @@ class TestTritonJitHookIntegration:
         w.assert_called()
         msg = w.call_args[0][0] % w.call_args[0][1:]
         assert "_add_kernel" in msg
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Requires Triton")
+class TestTritonBuildListenerIntegration:
+    """Real Triton compiler and cache directory; nothing is launched (no GPU)."""
+
+    def test_one_line_per_build_and_none_for_a_kernel_on_disk(
+        self, monkeypatch, tmp_path
+    ):
+        pytest.importorskip("triton.backends.nvidia.compiler")
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource
+
+        if not hasattr(triton.knobs.compilation, "listener"):
+            pytest.skip("this Triton has no compilation listener")
+
+        def compile_add_kernel(block):
+            source = ASTSource(
+                fn=_add_kernel,
+                signature={
+                    "x_ptr": "*fp32",
+                    "y_ptr": "*fp32",
+                    "out_ptr": "*fp32",
+                    "n": "i32",
+                    "BLOCK": "constexpr",
+                },
+                constexprs={"BLOCK": block},
+            )
+            triton.compile(source, target=GPUTarget("cuda", 70, 32))
+
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+        with (
+            triton.knobs.compilation.scope(),
+            triton.knobs.runtime.scope(),
+            triton.knobs.autotuning.scope(),
+        ):
+            triton.knobs.compilation.listener = None
+            jit_monitor.activate()
+            with mock.patch.object(jit_monitor.logger, "warning") as w:
+                compile_add_kernel(256)  # built
+                compile_add_kernel(256)  # found in the cache directory
+                compile_add_kernel(512)  # the same kernel, built for another BLOCK
+
+        lines = _logged(w)
+        assert len(lines) == 2, lines
+        for line in lines:
+            assert re.search(r"_add_kernel took \d+\.\d\d s", line), line
