@@ -667,3 +667,129 @@ def test_split_mtp_flat_prefill_cap_replays_the_recorded_schedule(
 ):
     scheduler, _ = _block_1024_scheduler(monkeypatch, tmp_path, flat_cap)
     assert _replay(scheduler, _ARRIVALS, _REPLAY_STEPS) == schedule
+
+
+# Prompt tokens of the twelve prompts of
+# benchmarks/check_qwen4_prefill_output.py (thinking off) under
+# Qwen4-35B-A3B's chat template, and of the generation prompt each ends with.
+_EXTRACTION_PROMPTS = tuple(352 + 7 * index for index in range(12))
+_GENERATION_PROMPT = 5
+
+
+def _short_prompt_schedule(
+    monkeypatch, model, flat_cap, prompts, in_flight, message_boundary
+):
+    """What every step schedules for cold short prompts beside three decoders.
+
+    The prompts are sent `in_flight` at a time and one that ends is replaced
+    in the next step, as a pool of clients does. With `message_boundary` a
+    prompt's first chunk ends where its generation prompt begins, rounded down
+    to 64 tokens: the boundary a chat request stores, at which the
+    recurrent-state split stops for the partial prefix cache.
+    """
+    monkeypatch.setenv("VLLM_SM70_PHASE_SEPARATION", "0")
+    scheduler = create_scheduler(
+        model=model,
+        max_num_seqs=8,
+        max_num_batched_tokens=8192,
+        max_model_len=8192,
+        num_blocks=64,
+        block_size=1024,
+        async_scheduling=True,
+        skip_tokenizer_init=True,
+        split_mtp_phase_pure=True,
+        split_mtp_prefill_cap=2048,
+        split_mtp_flat_prefill_cap=flat_cap,
+    )
+    if message_boundary:
+
+        def split(request, num_new_tokens, *computed):
+            start = request.num_computed_tokens + sum(computed)
+            boundary = (request.num_prompt_tokens - _GENERATION_PROMPT) // 64 * 64
+            if start < boundary:
+                return min(num_new_tokens, boundary - start)
+            return num_new_tokens
+
+        scheduler.need_mamba_block_aligned_split = True
+        monkeypatch.setattr(scheduler, "_mamba_block_aligned_split", split)
+    residents = create_requests(
+        3, num_tokens=16, max_tokens=4096, req_ids=["res1", "res2", "res3"]
+    )
+    for resident in residents:
+        scheduler.add_request(resident)
+    _finish_step(scheduler, scheduler.schedule())
+    assert all(resident.num_output_tokens == 1 for resident in residents)
+    queue = [
+        create_requests(1, num_tokens=tokens, max_tokens=8, req_ids=[f"p{index}"])[0]
+        for index, tokens in enumerate(prompts)
+    ]
+    running: list = []
+    steps: list[str] = []
+    while queue or running:
+        while queue and len(running) < in_flight:
+            running.append(queue.pop(0))
+            scheduler.add_request(running[-1])
+        step = scheduler.schedule()
+        steps.append(
+            "+".join(f"{rid}={n}" for rid, n in step.num_scheduled_tokens.items())
+        )
+        _finish_step(scheduler, step)
+        running = [request for request in running if not request.is_finished()]
+    return steps
+
+
+@pytest.mark.parametrize(
+    "in_flight,message_boundary,first_steps",
+    [
+        (1, True, ["p0=320", "p0=32"]),
+        (4, True, ["p0=320+p1=320+p2=320+p3=320", "p0=32+p1=39+p2=46+p3=53"]),
+        (1, False, ["p0=352"]),
+        (4, False, ["p0=352+p1=359+p2=366+p3=373"]),
+    ],
+)
+def test_split_mtp_flat_prefill_cap_leaves_short_prompts_beside_decoders_alone(
+    monkeypatch, local_model_config, in_flight, message_boundary, first_steps
+):
+    # Up to four prompts of 352 to 429 tokens ask for at most 1716 tokens in a
+    # step, below the stepped cap and the flat one. What a step leaves of one
+    # is a short tail under both (512 tokens at 2048 as at 3072), the burst
+    # target is 1024 under both, and such a prompt never reaches the context
+    # where the stepped cap steps down. A flat cap of three blocks therefore
+    # changes no step of theirs: not what a request gets, not which requests
+    # share a prefill step, not the decode steps between.
+    prompts = _EXTRACTION_PROMPTS * 3
+    stepped, flat = (
+        _short_prompt_schedule(
+            monkeypatch,
+            local_model_config,
+            flat_cap,
+            prompts,
+            in_flight,
+            message_boundary,
+        )
+        for flat_cap in (0, 3072)
+    )
+    assert stepped[: len(first_steps)] == first_steps
+    # Every prompt was prefilled whole and decoded to its eight answer tokens.
+    assert sum(
+        int(row.split("=")[1])
+        for step in stepped
+        for row in step.split("+")
+        if row.startswith("p")
+    ) == sum(prompts) + 7 * len(prompts)
+    assert flat == stepped
+
+
+def test_split_mtp_flat_prefill_cap_parts_from_the_stepped_cap_above_2048_tokens(
+    monkeypatch, local_model_config
+):
+    # Where the two do part: five 429-token prompts in one step ask for 2145
+    # tokens. The stepped cap cuts the fifth at 332, three blocks hold all.
+    stepped, flat = (
+        _short_prompt_schedule(
+            monkeypatch, local_model_config, flat_cap, (429,) * 5, 5, False
+        )
+        for flat_cap in (0, 3072)
+    )
+    assert stepped[:2] == ["p0=429+p1=429+p2=429+p3=429+p4=332", "p4=97"]
+    assert flat[0] == "p0=429+p1=429+p2=429+p3=429+p4=429"
