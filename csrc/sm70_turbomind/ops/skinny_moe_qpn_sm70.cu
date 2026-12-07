@@ -5613,7 +5613,14 @@ void skinny_moe_qpn_prefill_sm70(
   TORCH_CHECK(K % 32 == 0 && inter % 32 == 0,
               "skinny_moe_qpn_prefill_sm70 requires K%32==0 and inter%32==0");
   const int g1_stride = (g1.dim() == 2 && g1.size(1) == 2) ? 2 : 1;
-  const int64_t max_tiles = (S + kQpnPfTileM - 1) / kQpnPfTileM + E;
+  // The schedule emits ceil(count_e / kQpnPfTileM) tiles per expert, so the
+  // total never exceeds S / kQpnPfTileM + (number of non-empty experts), and
+  // at most min(E, S) experts can be non-empty. Sizing the grids by the old
+  // "+E" bound launched ~6x more CTAs than exist at decode row counts
+  // (S=40 slots -> 257 tiles vs <=41), and the surplus CTAs only spin up to
+  // read num_tiles and exit. Prefill is unaffected: there min(E, S) == E.
+  const int64_t max_tiles =
+      (S + kQpnPfTileM - 1) / kQpnPfTileM + std::min<int64_t>(E, S);
   const int64_t n_slices = (K + 127) / 128;
   TORCH_CHECK(ws_counts.numel() >= E && ws_offsets.numel() >= E + 1 &&
               ws_cursors.numel() >= E && ws_sorted_tok.numel() >= S &&
