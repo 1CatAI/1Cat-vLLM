@@ -408,7 +408,15 @@ class KVCacheManager:
             for b in request.prefix_cache_boundaries
             if start < b < end
             and b % self.partial_block_size
-            and not (coalesce_gen_tail and end - b < 80)
+            and not (
+                coalesce_gen_tail
+                and end - b < 80
+                # Only when the prompt's last block boundary, where the tail
+                # checkpoint is kept, is not past ``b``: a checkpoint past
+                # ``b`` is no use to a request that shares the prompt only up
+                # to ``b``.
+                and (end - 1) // self.partial_block_size == b // self.partial_block_size
+            )
             and b // self.partial_block_size * self.partial_block_size <= hashed
             and not self.partial_cache.contains(self._partial_key(request, b))
         )
