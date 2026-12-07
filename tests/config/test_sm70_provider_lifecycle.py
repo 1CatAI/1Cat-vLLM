@@ -168,6 +168,10 @@ def test_sampler_captures_policy_before_later_environment_changes(monkeypatch):
     assert sampler._layer_policy.value("chunked_topk20_chunks") == 8
     # A rejected dtype/shape never parses the chunk count or invokes a native op.
     metadata = NS(
+        no_penalties=True,
+        bad_words_token_ids={},
+        allowed_token_ids_mask=None,
+        logitsprocs=None,
         max_num_logprobs=None,
         logprob_token_ids=None,
         all_random=True,
