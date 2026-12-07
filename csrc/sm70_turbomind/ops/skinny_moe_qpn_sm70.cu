@@ -4688,7 +4688,8 @@ __global__ void __launch_bounds__(256, 3) qpn_pf_w2_noatomic_kernel(
     const float* __restrict__ gscales, const half* __restrict__ act_sorted,
     half* __restrict__ y_slots, const int* __restrict__ tile_exp,
     const int* __restrict__ tile_start, const int* __restrict__ tile_count,
-    const int* __restrict__ num_tiles, int N, int K) {
+    const int* __restrict__ num_tiles, int N, int K, int n_blk_base,
+    int y_stride) {
   constexpr int BM = 64;
   constexpr int BK = 32;
   constexpr int MB = 2;
@@ -4696,7 +4697,8 @@ __global__ void __launch_bounds__(256, 3) qpn_pf_w2_noatomic_kernel(
 
   const int t_idx = blockIdx.x;
   if (t_idx >= *num_tiles) return;
-  const int n_blk = blockIdx.y;
+  const int local_n_blk = blockIdx.y;
+  const int n_blk = n_blk_base + local_n_blk;
   const int e = tile_exp[t_idx];
   const int m_start = tile_start[t_idx];
   const int rows = tile_count[t_idx];
@@ -4921,41 +4923,45 @@ __global__ void __launch_bounds__(256, 3) qpn_pf_w2_noatomic_kernel(
   __syncthreads();
 
   const int base_col = n_blk * 128;
+  const int y_base_col = local_n_blk * 128;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int vid = tid + i * 256;  // 0..1023 = 64 rows x 16 uint4s
     const int orow = vid >> 4;
     const int ocol8 = (vid & 15) * 8;
     if (orow < rows && base_col + ocol8 < N) {
-      *reinterpret_cast<uint4*>(
-          y_slots + static_cast<size_t>(m_start + orow) * N + base_col +
-          ocol8) = *reinterpret_cast<const uint4*>(&smem.s_out[orow][ocol8]);
+      *reinterpret_cast<uint4*>(y_slots +
+                                static_cast<size_t>(m_start + orow) * y_stride +
+                                y_base_col + ocol8) =
+          *reinterpret_cast<const uint4*>(&smem.s_out[orow][ocol8]);
     }
   }
 }
 
 #undef SKINNY_MMA_8N8K4
 
-// 100%-coalesced HBM2-peak weighted topk reduction: 1 CTA per token (256
-// threads x uint4 = 2048 cols in 1 pass, zero atomics, FP32 accumulation!).
-// Optionally fuses + shared_out * sigmoid(shared_gate_logits), scales by 0.125f
-// for direct TP4 RS IPC prestaging, and zero-fills padded tail rows
-// [M..padded).
+// 100%-coalesced HBM2-peak weighted topk reduction: 1 CTA per token, supports
+// K-slice strip-tiling so y_slots stays <= 64 MiB even at M=8192+ (zero
+// atomics, FP32 accumulation!). Optionally fuses + shared_out *
+// sigmoid(shared_gate_logits), scales by 0.125f for direct TP4 RS IPC
+// prestaging, and zero-fills padded tail rows [M..padded).
 __global__ __launch_bounds__(256, 4) void qpn_pf_reduce_topk_f16_kernel(
     const half* __restrict__ y_slots, const int* __restrict__ inv_perm,
     const float* __restrict__ topk_weights, half* __restrict__ output,
     const half* __restrict__ shared_out,
     const half* __restrict__ shared_gate_logits, int M, int padded_rows, int N,
-    int topk, bool scale_0125) {
+    int topk, bool scale_0125, int col_offset, int strip_cols, int y_stride) {
   __shared__ int s_pos[16];
   __shared__ float s_wt[16];
   __shared__ float s_sg;
   const int tid = threadIdx.x;
+  const int col_step = blockDim.x * 8;
   for (int m = blockIdx.x; m < padded_rows; m += gridDim.x) {
     if (m >= M) {
       const uint4 z = make_uint4(0, 0, 0, 0);
-      for (int c8 = tid * 8; c8 < N; c8 += 256 * 8) {
-        *reinterpret_cast<uint4*>(output + static_cast<size_t>(m) * N + c8) = z;
+      for (int c8 = tid * 8; c8 < strip_cols; c8 += col_step) {
+        *reinterpret_cast<uint4*>(output + static_cast<size_t>(m) * N +
+                                  col_offset + c8) = z;
       }
       continue;
     }
@@ -4978,14 +4984,15 @@ __global__ __launch_bounds__(256, 4) void qpn_pf_reduce_topk_f16_kernel(
     }
     __syncthreads();
     const float sg = s_sg;
-    for (int c8 = tid * 8; c8 < N; c8 += 256 * 8) {
+    for (int c8 = tid * 8; c8 < strip_cols; c8 += col_step) {
+      const int g_col = col_offset + c8;
       float acc[8] = {};
       for (int k = 0; k < topk; ++k) {
         const int pos = s_pos[k];
         if (pos >= 0) {
           const float wt = s_wt[k];
           const uint4 yv = __ldg(reinterpret_cast<const uint4*>(
-              y_slots + static_cast<size_t>(pos) * N + c8));
+              y_slots + static_cast<size_t>(pos) * y_stride + c8));
           const half* yh = reinterpret_cast<const half*>(&yv);
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
@@ -4995,7 +5002,7 @@ __global__ __launch_bounds__(256, 4) void qpn_pf_reduce_topk_f16_kernel(
       }
       if (shared_out != nullptr) {
         const uint4 sv = __ldg(reinterpret_cast<const uint4*>(
-            shared_out + static_cast<size_t>(m) * N + c8));
+            shared_out + static_cast<size_t>(m) * N + g_col));
         const half* sh = reinterpret_cast<const half*>(&sv);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -5014,7 +5021,7 @@ __global__ __launch_bounds__(256, 4) void qpn_pf_reduce_topk_f16_kernel(
       oh[1] = __floats2half2_rn(acc[2], acc[3]);
       oh[2] = __floats2half2_rn(acc[4], acc[5]);
       oh[3] = __floats2half2_rn(acc[6], acc[7]);
-      *reinterpret_cast<uint4*>(output + static_cast<size_t>(m) * N + c8) =
+      *reinterpret_cast<uint4*>(output + static_cast<size_t>(m) * N + g_col) =
           out4;
     }
     __syncthreads();
@@ -5189,16 +5196,19 @@ void skinny_moe_qpn_prefill_sm70(
       ws_cursors.data_ptr<int>(), ws_tile_exp.data_ptr<int>(),
       ws_tile_start.data_ptr<int>(), ws_tile_count.data_ptr<int>(),
       ws_num_tiles.data_ptr<int>(), static_cast<int>(E));
-  const bool use_noatomic =
-      (topk <= 16) &&
-      (static_cast<int64_t>(S) * K * static_cast<int64_t>(sizeof(half)) <=
-       64LL * 1024 * 1024) &&
-      (std::getenv("QPN_PF_FORCE_ATOMIC") == nullptr);
+  const int64_t slice_bytes =
+      static_cast<int64_t>(S) * 128 * static_cast<int64_t>(sizeof(half));
+  const int64_t max_strip_slices =
+      (slice_bytes > 0) ? ((128LL * 1024 * 1024) / slice_bytes) : 0;
+  const int64_t strip_slices = std::min<int64_t>(n_slices, max_strip_slices);
+  const bool use_noatomic = (topk <= 16) && (strip_slices >= 1) &&
+                            (std::getenv("QPN_PF_FORCE_ATOMIC") == nullptr);
   torch::Tensor inv_perm;
   torch::Tensor y_slots;
   if (use_noatomic) {
     inv_perm = torch::empty({S}, ws_sorted_tok.options());
-    y_slots = torch::empty({S, K}, x.options());
+    y_slots = torch::empty({S, std::min<int64_t>(strip_slices * 128, K)},
+                           x.options());
   }
   int* inv_perm_ptr = use_noatomic ? inv_perm.data_ptr<int>() : nullptr;
 
@@ -5283,37 +5293,52 @@ void skinny_moe_qpn_prefill_sm70(
   }
 #undef LAUNCH_QPN_PF_W13
 
-  const dim3 grid_w2(static_cast<unsigned>(max_tiles),
-                     static_cast<unsigned>(n_slices));
   if (use_noatomic) {
-    // 3a. Zero-atomic coalesced W2 -> y_slots[S, K] + peak-BW weighted reduce
-#define LAUNCH_QPN_PF_W2_NA(MODE_V)                                      \
-  qpn_pf_w2_noatomic_kernel<MODE_V><<<grid_w2, 256, 0, stream>>>(        \
-      w2_codes.data_ptr<uint8_t>(), w2_scales_ptr, g2.data_ptr<float>(), \
-      reinterpret_cast<const half*>(ws_act.data_ptr<at::Half>()),        \
-      reinterpret_cast<half*>(y_slots.data_ptr<at::Half>()),             \
-      ws_tile_exp.data_ptr<int>(), ws_tile_start.data_ptr<int>(),        \
-      ws_tile_count.data_ptr<int>(), ws_num_tiles.data_ptr<int>(),       \
-      static_cast<int>(K), static_cast<int>(inter))
-
-    if (scale_mode == SCALE_FP8_BLOCK_128) {
-      LAUNCH_QPN_PF_W2_NA(SCALE_FP8_BLOCK_128);
-    } else if (scale_mode == SCALE_MXFP4_E8M0_32) {
-      LAUNCH_QPN_PF_W2_NA(SCALE_MXFP4_E8M0_32);
-    } else {
-      LAUNCH_QPN_PF_W2_NA(SCALE_NVFP4_FP8_16);
-    }
-#undef LAUNCH_QPN_PF_W2_NA
-
+    // 3a. Zero-atomic strip-tiled coalesced W2 -> y_slots[S, strip_cols] +
+    // peak-BW weighted reduce (y_slots stays <= 64 MiB for any M up to 16K!)
     const int red_ctas =
         static_cast<int>(std::min<int64_t>(padded_rows, 32768));
-    qpn_pf_reduce_topk_f16_kernel<<<red_ctas, 256, 0, stream>>>(
-        reinterpret_cast<const half*>(y_slots.data_ptr<at::Half>()),
-        inv_perm_ptr, topk_weights.data_ptr<float>(),
-        reinterpret_cast<half*>(output.data_ptr<at::Half>()), shared_ptr,
-        gate_ptr, static_cast<int>(M), static_cast<int>(padded_rows),
-        static_cast<int>(K), static_cast<int>(topk), scale_0125);
+    for (int64_t s0 = 0; s0 < n_slices; s0 += strip_slices) {
+      const int64_t cur_slices = std::min<int64_t>(strip_slices, n_slices - s0);
+      const int64_t col_offset = s0 * 128;
+      const int64_t strip_cols =
+          std::min<int64_t>(cur_slices * 128, K - col_offset);
+      const int64_t y_stride = strip_cols;
+      const dim3 grid_strip(static_cast<unsigned>(max_tiles),
+                            static_cast<unsigned>(cur_slices));
+#define LAUNCH_QPN_PF_W2_NA(MODE_V)                                       \
+  qpn_pf_w2_noatomic_kernel<MODE_V><<<grid_strip, 256, 0, stream>>>(      \
+      w2_codes.data_ptr<uint8_t>(), w2_scales_ptr, g2.data_ptr<float>(),  \
+      reinterpret_cast<const half*>(ws_act.data_ptr<at::Half>()),         \
+      reinterpret_cast<half*>(y_slots.data_ptr<at::Half>()),              \
+      ws_tile_exp.data_ptr<int>(), ws_tile_start.data_ptr<int>(),         \
+      ws_tile_count.data_ptr<int>(), ws_num_tiles.data_ptr<int>(),        \
+      static_cast<int>(K), static_cast<int>(inter), static_cast<int>(s0), \
+      static_cast<int>(y_stride))
+
+      if (scale_mode == SCALE_FP8_BLOCK_128) {
+        LAUNCH_QPN_PF_W2_NA(SCALE_FP8_BLOCK_128);
+      } else if (scale_mode == SCALE_MXFP4_E8M0_32) {
+        LAUNCH_QPN_PF_W2_NA(SCALE_MXFP4_E8M0_32);
+      } else {
+        LAUNCH_QPN_PF_W2_NA(SCALE_NVFP4_FP8_16);
+      }
+#undef LAUNCH_QPN_PF_W2_NA
+
+      const int red_threads = std::min<int>(
+          256, std::max<int>(32, static_cast<int>(strip_cols / 8)));
+      qpn_pf_reduce_topk_f16_kernel<<<red_ctas, red_threads, 0, stream>>>(
+          reinterpret_cast<const half*>(y_slots.data_ptr<at::Half>()),
+          inv_perm_ptr, topk_weights.data_ptr<float>(),
+          reinterpret_cast<half*>(output.data_ptr<at::Half>()), shared_ptr,
+          gate_ptr, static_cast<int>(M), static_cast<int>(padded_rows),
+          static_cast<int>(K), static_cast<int>(topk), scale_0125,
+          static_cast<int>(col_offset), static_cast<int>(strip_cols),
+          static_cast<int>(y_stride));
+    }
   } else {
+    const dim3 grid_w2(static_cast<unsigned>(max_tiles),
+                       static_cast<unsigned>(n_slices));
     // 3b. L2-slice FP32 atomicAdd fallback (very large M or topk > 16)
     C10_CUDA_CHECK(cudaMemsetAsync(
         ws_accum_f32.data_ptr<float>(), 0,

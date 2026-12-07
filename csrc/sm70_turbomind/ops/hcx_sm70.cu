@@ -4641,12 +4641,12 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
         sh.s3.s_hb[warp][h8] =
             escape_sentinel_u16_1hop(__half_as_ushort(out_h));
       }
-    }
-    __syncthreads();
-    if (warp < 3 && lane < chunk_rows) {
-      uint4* const dst = (warp == 0) ? hb_p1 : ((warp == 1) ? hb_p2 : hb_p3);
-      st_vol4(dst + r_base + lane,
-              reinterpret_cast<const uint4*>(&sh.s3.s_hb[0][0])[lane]);
+      __syncwarp();
+      if (lane < 3) {
+        uint4* const dst = (lane == 0) ? hb_p1 : ((lane == 1) ? hb_p2 : hb_p3);
+        st_vol4(dst + m_out,
+                *reinterpret_cast<const uint4*>(&sh.s3.s_hb[warp][0]));
+      }
     }
   }
 

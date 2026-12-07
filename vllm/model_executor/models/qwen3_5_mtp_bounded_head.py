@@ -546,8 +546,10 @@ def _proposal(
     assert 32 <= vocab <= 2147483647
     coarse = torch.empty(rows, vocab, device=x.device, dtype=torch.float16)
     is_row_group_int8 = scales.ndim == 2 and scales.size(0) > 1
+    chunk_step = 64 if (is_row_group_int8 and x.size(1) == 2048) else 40
     if (
         41 <= rows <= 64
+        and not is_row_group_int8
         and not native_policy
         and x.is_cuda
         and x.dtype == torch.float16
@@ -559,8 +561,8 @@ def _proposal(
     ):
         torch.ops._C.sm70_qpn8_m64_gemm_out(coarse, x.contiguous(), codes, scales)
     else:
-        for start in range(0, rows, 40):
-            stop = min(start + 40, rows)
+        for start in range(0, rows, chunk_step):
+            stop = min(start + chunk_step, rows)
             chunk_rows = stop - start
             prefetch = (
                 not is_row_group_int8
@@ -1097,7 +1099,10 @@ class MTPBoundedTargetHead(nn.Module):
         from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
         from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
 
-        if rows <= 40:
+        is_row_group_int8_k2048 = (
+            x_2d.size(1) == 2048 and self.scales.ndim == 2 and self.scales.size(0) > 1
+        )
+        if rows <= 40 or (rows <= 64 and is_row_group_int8_k2048):
             coarse = torch.empty((rows, vocab), device=x_2d.device, dtype=torch.float16)
             split_k = 8 if rows <= 8 else 16
             nacc = 1 if rows <= 8 else 2

@@ -13,8 +13,6 @@ storage. The normal sharded HC stages handle all unqualified inputs.
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch.distributed as dist
 
@@ -155,12 +153,12 @@ class HcPrefillPeerRuntime:
         self.hc_hidden_size = 4 * self.hidden_size
         self.sharded_weights = bool(sharded_weights)
         self.nccl = group.device_communicator.pynccl_comm
-        self._async_pull_enabled = os.getenv("FN_HC_ASYNC_PULL", "1") != "0"
-        self._pull_ctas_h2048 = int(os.getenv("FN_HC_PULL_CTAS_H2048", "18"))
-        self._pull_ctas_h2560 = int(os.getenv("FN_HC_PULL_CTAS", "60"))
-        self._async_w_enabled = os.getenv("FN_HC_ASYNC_W", "1") != "0"
-        self._fused_down_enabled = os.getenv("FN_HC_FUSED_DOWN", "0") != "0"
-        self._fused_up_enabled = os.getenv("FN_HC_FUSED_UP", "0") != "0"
+        self._async_pull_enabled = True
+        self._pull_ctas_h2048 = 18
+        self._pull_ctas_h2560 = 60
+        self._async_w_enabled = True
+        self._fused_down_enabled = False
+        self._fused_up_enabled = False
 
         # Check whether direct lockless 4-GPU NVLink P2P kernels are available.
         local_dev = device.index or 0

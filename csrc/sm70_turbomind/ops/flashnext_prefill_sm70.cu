@@ -12595,8 +12595,11 @@ __global__ __launch_bounds__(256, 2) void hc_up_all4_gate_mix_h2048_kernel(
     unsigned* __restrict__ ep_ptr, int64_t bank_elems,
     const half* __restrict__ x, const half* __restrict__ lora,
     const half* __restrict__ full_up, int my_rank, int local_rows) {
-  const int c_blk = blockIdx.x;  // 0..63 -> 32 cols each = 2048 cols
-  const int m_start = blockIdx.y * 64;
+  // Swizzled grid: blockIdx.x iterates over M-tiles, blockIdx.y over 64 col
+  // tiles so all M-tiles sharing a col tile run concurrently and reuse the
+  // same 64 KiB full_up slice out of L2 cache!
+  const int m_start = blockIdx.x * 64;
+  const int c_blk = blockIdx.y;  // 0..63 -> 32 cols each = 2048 cols
   const int m_count = max(0, min(64, local_rows - m_start));
   const int slot = TO_IPC ? static_cast<int>(*ep_ptr & 1u) : 0;
 
@@ -12779,7 +12782,7 @@ static void ensure_hc_up_all4_h2048_configured(int cur_dev) {
         hc_up_all4_gate_mix_h2048_kernel<true, false, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        hc_up_all4_gate_mix_h2048_kernel<true, true, true>,
+        hc_up_all4_gate_mix_h2048_kernel<true, false, true>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     configured_h2048_all4[cur_dev] = true;
   }
@@ -12794,7 +12797,7 @@ void hc_up_gate_mix_h2048_out(torch::Tensor block_out, torch::Tensor x,
   auto stream = at::cuda::getCurrentCUDAStream();
   PeerPtrs4 dummy_sync{{0, 0, 0, 0}};
   hc_up_all4_gate_mix_h2048_kernel<false, false, false>
-      <<<dim3(64, (rows + 63) / 64), 256, 0, stream>>>(
+      <<<dim3((rows + 63) / 64, 64), 256, 0, stream>>>(
           reinterpret_cast<half*>(block_out.data_ptr()), dummy_sync, nullptr, 0,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
@@ -12821,7 +12824,7 @@ void hc_p2p_up_gate_mix_h2048_allgather_out(
   unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
   const int rk = static_cast<int>(my_rank);
   hc_up_all4_gate_mix_h2048_kernel<true, false, false>
-      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
+      <<<dim3((local_rows + 63) / 64, 64), 256, 0, stream>>>(
           reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
@@ -12850,12 +12853,16 @@ void hc_p2p_up_gate_mix_h2048_local_only_out(
                        static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
   unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
   const int rk = static_cast<int>(my_rank);
-  hc_up_all4_gate_mix_h2048_kernel<true, true, true>
-      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
+  // Launch without INLINE_SIGNAL so 1,792 CTAs do not hammer NVLink with
+  // per-CTA __threadfence_system() + done_cnt atomicAdd (STACK:0!), then emit
+  // one single 1-CTA signal kernel (~2 us).
+  hc_up_all4_gate_mix_h2048_kernel<true, false, true>
+      <<<dim3((local_rows + 63) / 64, 64), 256, 0, stream>>>(
           reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
           reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
+  hc_p2p_signal_only_kernel<<<1, 32, 0, stream>>>(sync_ptrs, ep_ptr, rk);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -12876,12 +12883,13 @@ void hc_p2p_up_gate_mix_h2048_peers_pull_out(
                        static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
   unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
   const int rk = static_cast<int>(my_rank);
-  hc_up_all4_gate_mix_h2048_kernel<true, true, true>
-      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
+  hc_up_all4_gate_mix_h2048_kernel<true, false, true>
+      <<<dim3((local_rows + 63) / 64, 64), 256, 0, stream>>>(
           reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
           reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
+  hc_p2p_signal_only_kernel<<<1, 32, 0, stream>>>(sync_ptrs, ep_ptr, rk);
   hc_p2p_gather_peers_only_kernel<2048>
       <<<240, 256, 0, stream>>>(ag_ptrs, sync_ptrs.p[rk], ep_ptr, bank_elems,
                                 rk, local_rows, static_cast<int>(out_rows));
@@ -12912,8 +12920,8 @@ __global__ __launch_bounds__(256) void hc_unpack_to_slot_h2048_kernel(
     if (pack_mode == 0) {
       if (v < kDownVecs) {
         const int r72 = v >> 10;
-        dst_down[v] = (r72 < down_rows) ? __ldg(down_src + v)
-                                        : make_uint4(0, 0, 0, 0);
+        dst_down[v] =
+            (r72 < down_rows) ? __ldg(down_src + v) : make_uint4(0, 0, 0, 0);
       } else {
         dst_up[v - kDownVecs] = __ldg(up_src + (v - kDownVecs));
       }
@@ -12980,8 +12988,8 @@ __global__ __launch_bounds__(256) void hc_unpack_to_slot_h2048_kernel(
   }
 }
 
-__global__ __launch_bounds__(256, 3) void
-hc_p2p_gather_weights_striped_h2048_kernel(
+__global__
+__launch_bounds__(256, 3) void hc_p2p_gather_weights_striped_h2048_kernel(
     PeerPtrs4 w_ptrs, const unsigned* __restrict__ ep_ptr, int fixed_slot,
     int local_ctas, int my_rank, int r0, int r1, int r2, int r3,
     uint4* __restrict__ full_down, uint4* __restrict__ full_up) {
@@ -15873,6 +15881,477 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
   }
 }
 
+// High-throughput BN=64 16-warp Split-D SM70 HMMA QSA sparse page4 kernel:
+// 512 threads = 16 warps (1 CTA/SM, 100% Volta occupancy, 93,952 B <= 96 KiB).
+// Splits D=256 across d_half=0 (warps 0..7, D=0..127) and d_half=1 (warps
+// 8..15, D=128..255), cutting per-warp O accumulators in half (32 vs 64 regs),
+// doubling BN from 32 -> 64 (2x Q SMEM reuse, 2x fewer softmax/O-rescales, 4x
+// fewer __syncthreads() per 64 keys), and issuing 32-thread 512B coalesced K/V
+// loads with pre-decoded page metadata.
+template <int G>
+struct SmemQsaPage4Bn64 {
+  using MaskT = std::conditional_t<G == 4, uint64_t, uint32_t>;
+  alignas(16) half Q[64][264];   // 33,792 B
+  alignas(16) uint4 KV[64][32];  // 32,768 B (XOR-swizzled: 0-conflict QK & PV!)
+  alignas(16) float S_lo[64][64];  // 16,384 B
+  alignas(16) half P[64][72];      //  9,216 B
+  alignas(16) float alpha[64];     //    256 B
+  alignas(16) MaskT masks[2][16];  //  128 / 256 B
+  alignas(16) int32_t pb[2][16];   //    128 B
+  alignas(16) int32_t sub[2][16];  //    128 B
+};  // <= 92,928 B <= 98,304 B (96 KiB)
+
+// Bijective 8-way XOR bank swizzle on uint4 column index (0..31):
+// bit 2 flips on (row & 1) -> zero bank conflicts in PV across tv=0..3;
+// bits 0..1 xor with ((row >> 1) & 3) -> zero bank conflicts in QK across
+// row=0..31!
+__device__ __forceinline__ int qsa_kv_swz_u4(int row, int col_u4) {
+  return col_u4 ^ (((row & 1) << 2) | ((row >> 1) & 3));
+}
+
+template <int G>
+__global__ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_kernel(
+    const half* __restrict__ q, const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache, half* __restrict__ out,
+    const int32_t* __restrict__ group_pages,
+    const void* __restrict__ token_masks_void,
+    const int32_t* __restrict__ group_seq_lens, int num_kv_heads, int max_pages,
+    int ppb_shift, int ppb_mask, int64_t k_sb, int64_t k_st, int64_t k_sh,
+    int64_t v_sb, int64_t v_st, int64_t v_sh, float log2_scale) {
+  constexpr int kQGroup = 64 / G;  // 8 for G=8, 16 for G=4
+  constexpr int kThreads = 512;
+  using SmemT = SmemQsaPage4Bn64<G>;
+  using MaskT = typename SmemT::MaskT;
+
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  auto& smem = *reinterpret_cast<SmemT*>(smem_raw);
+
+  const int group_idx = blockIdx.x;
+  const int kv_h = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;  // 0..15
+  const int d_half = wid >> 3;
+  const int d_base = d_half * 128;
+  const int q_w = wid & 7;
+
+  const int seq_len_tokens = group_seq_lens[group_idx];
+  const int num_pages = min((seq_len_tokens + 3) >> 2, max_pages);
+  const int total_q_heads = num_kv_heads * G;
+  const int q_tok_base = group_idx * kQGroup;
+  const int q_head_base = kv_h * G;
+
+  // Load Q[64][256] (2048 uint4s / 512 threads = 4 uint4s/thread, coalesced)
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int vid = tid + i * kThreads;
+    const int qr = vid >> 5;
+    const int dc8 = (vid & 31) * 8;
+    const int q_loc = (G == 8) ? (qr >> 3) : (qr >> 2);
+    const int h_loc = (G == 8) ? (qr & 7) : (qr & 3);
+    const int64_t q_off =
+        (static_cast<int64_t>(q_tok_base + q_loc) * total_q_heads +
+         (q_head_base + h_loc)) *
+            256 +
+        dc8;
+    *reinterpret_cast<uint4*>(&smem.Q[qr][dc8]) =
+        __ldg(reinterpret_cast<const uint4*>(q + q_off));
+  }
+
+  const int32_t* g_pages_row =
+      group_pages + static_cast<int64_t>(group_idx) * max_pages;
+  const MaskT* g_masks_row = reinterpret_cast<const MaskT*>(token_masks_void) +
+                             static_cast<int64_t>(group_idx) * max_pages;
+  const half* k_head_base = k_cache + static_cast<int64_t>(kv_h) * k_sh;
+  const half* v_head_base = v_cache + static_cast<int64_t>(kv_h) * v_sh;
+
+  auto decode_pages = [&](int buf_idx, int page_base) {
+    if (tid < 16) {
+      const int pi = page_base + tid;
+      if (pi < num_pages) {
+        const MaskT mk = __ldg(g_masks_row + pi);
+        smem.masks[buf_idx][tid] = mk;
+        if (mk != static_cast<MaskT>(0)) {
+          const int mb = __ldg(g_pages_row + pi);
+          smem.pb[buf_idx][tid] = mb >> ppb_shift;
+          smem.sub[buf_idx][tid] = (mb & ppb_mask) << 2;
+        } else {
+          smem.pb[buf_idx][tid] = -1;
+          smem.sub[buf_idx][tid] = 0;
+        }
+      } else {
+        smem.masks[buf_idx][tid] = static_cast<MaskT>(0);
+        smem.pb[buf_idx][tid] = -1;
+        smem.sub[buf_idx][tid] = 0;
+      }
+    }
+  };
+
+  auto prefetch_full_kv = [&](const half* base, int64_t sb, int64_t st,
+                              int buf_idx, uint4(&r4)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int vid = tid + i * kThreads;
+      const int tok64 = vid >> 5;
+      const int dc8 = (vid & 31) * 8;
+      const int p_loc = tok64 >> 2;
+      const int pb = smem.pb[buf_idx][p_loc];
+      uint4 val = make_uint4(0, 0, 0, 0);
+      if (pb >= 0) {
+        const int sub_t = smem.sub[buf_idx][p_loc] | (tok64 & 3);
+        val = __ldg(reinterpret_cast<const uint4*>(
+            base + static_cast<int64_t>(pb) * sb +
+            static_cast<int64_t>(sub_t) * st + dc8));
+      }
+      r4[i] = val;
+    }
+  };
+
+  auto store_full_kv = [&](const uint4(&r4)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int vid = tid + i * kThreads;
+      const int tok64 = vid >> 5;
+      const int col_u4 = vid & 31;
+      smem.KV[tok64][qsa_kv_swz_u4(tok64, col_u4)] = r4[i];
+    }
+  };
+
+  uint4 kv_r[4];
+  if (num_pages > 0) {
+    decode_pages(0, 0);
+  }
+  __syncthreads();
+  if (num_pages > 0) {
+    prefetch_full_kv(k_head_base, k_sb, k_st, 0, kv_r);
+    store_full_kv(kv_r);
+  }
+  __syncthreads();
+
+  const int mma_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3;
+  const int r0 = (lane & 1) + ((lane & 16) ? 4 : 0);
+  const int r2 = r0 + 2;
+  const int c_lo = quad * 8 + (lane & 2);
+  const int c_hi = c_lo + 4;
+  const int p_lo = c_lo >> 2;
+  const int p_hi = c_hi >> 2;
+  const int b_lo = c_lo & 3;
+  const int q_loc_w = (G == 8) ? q_w : (q_w * 2 + (lane >> 4));
+  const int qr_w = q_w * 8 + mma_row;
+  const int kn_w0 = quad * 8 + mma_row;
+  const int kn_w1 = 32 + kn_w0;
+  const int vk = lane & 3;
+  const int vn_u4 = quad;                 // 0..3 within 32-half db block
+  const int vn_u2 = (lane & 16) ? 1 : 0;  // low or high uint2 inside uint4
+  const int d_u4_base = d_half * 16;
+  const int row0_g = q_w * 8 + r0;
+  const int row2_g = q_w * 8 + r2;
+
+  float rmax0 = -1e30f, rmax2 = -1e30f;
+  float rsum0 = 0.0f, rsum2 = 0.0f;
+  float O[4][8] = {};
+
+  for (int page_base = 0; page_base < num_pages; page_base += 16) {
+    const int cur = (page_base >> 4) & 1;
+    const int nxt = cur ^ 1;
+    const int next_pb = page_base + 16;
+
+    uint32_t wmask = 0u;
+    if constexpr (G == 8) {
+#pragma unroll
+      for (int p = 0; p < 16; ++p) {
+        wmask |= static_cast<uint32_t>(smem.masks[cur][p] >> (q_w * 4)) & 0xFu;
+      }
+    } else {
+#pragma unroll
+      for (int p = 0; p < 16; ++p) {
+        wmask |= static_cast<uint32_t>(smem.masks[cur][p] >> (q_w * 8)) & 0xFFu;
+      }
+    }
+    const bool warp_active = (wmask != 0u);
+
+    // Stage 1: Prefetch V[64][256] overlapped with 16-warp Split-D QK MMA
+    prefetch_full_kv(v_head_base, v_sb, v_st, cur, kv_r);
+    float s0[8] = {};
+    float s1[8] = {};
+    if (warp_active) {
+#pragma unroll 4
+      for (int k_u4 = 0; k_u4 < 16; ++k_u4) {
+        const int c_u4 = d_u4_base + k_u4;
+        const uint4 qa =
+            *reinterpret_cast<const uint4*>(&smem.Q[qr_w][c_u4 * 8]);
+        const uint4 kb0 = smem.KV[kn_w0][qsa_kv_swz_u4(kn_w0, c_u4)];
+        const uint4 kb1 = smem.KV[kn_w1][qsa_kv_swz_u4(kn_w1, c_u4)];
+        FN_MMA_884_RC(s0, qa.x, qa.y, kb0.x, kb0.y);
+        FN_MMA_884_RC(s1, qa.x, qa.y, kb1.x, kb1.y);
+        FN_MMA_884_RC(s0, qa.z, qa.w, kb0.z, kb0.w);
+        FN_MMA_884_RC(s1, qa.z, qa.w, kb1.z, kb1.w);
+      }
+      if (d_half == 0) {
+        *reinterpret_cast<float2*>(&smem.S_lo[row0_g][c_lo]) =
+            make_float2(s0[0], s0[1]);
+        *reinterpret_cast<float2*>(&smem.S_lo[row0_g][c_hi]) =
+            make_float2(s0[4], s0[5]);
+        *reinterpret_cast<float2*>(&smem.S_lo[row2_g][c_lo]) =
+            make_float2(s0[2], s0[3]);
+        *reinterpret_cast<float2*>(&smem.S_lo[row2_g][c_hi]) =
+            make_float2(s0[6], s0[7]);
+        *reinterpret_cast<float2*>(&smem.S_lo[row0_g][32 + c_lo]) =
+            make_float2(s1[0], s1[1]);
+        *reinterpret_cast<float2*>(&smem.S_lo[row0_g][32 + c_hi]) =
+            make_float2(s1[4], s1[5]);
+        *reinterpret_cast<float2*>(&smem.S_lo[row2_g][32 + c_lo]) =
+            make_float2(s1[2], s1[3]);
+        *reinterpret_cast<float2*>(&smem.S_lo[row2_g][32 + c_hi]) =
+            make_float2(s1[6], s1[7]);
+      }
+    }
+    if (next_pb < num_pages) {
+      decode_pages(nxt, next_pb);
+    }
+    __syncthreads();
+
+    // Stage 2: Commit V[64][256] into KV + d_half=1 computes 64-key softmax
+    // In-place s0/s1 update keeps register count <= 128 with STACK:0!
+    store_full_kv(kv_r);
+    if (d_half == 1 && warp_active) {
+      const uint32_t m0_lo =
+          static_cast<uint32_t>(smem.masks[cur][p_lo] >> (q_loc_w * 4)) & 0xFu;
+      const uint32_t m0_hi =
+          static_cast<uint32_t>(smem.masks[cur][p_hi] >> (q_loc_w * 4)) & 0xFu;
+      const uint32_t m1_lo =
+          static_cast<uint32_t>(smem.masks[cur][p_lo + 8] >> (q_loc_w * 4)) &
+          0xFu;
+      const uint32_t m1_hi =
+          static_cast<uint32_t>(smem.masks[cur][p_hi + 8] >> (q_loc_w * 4)) &
+          0xFu;
+
+      const uint32_t vmask =
+          (((m0_lo >> b_lo) & 3u) << 0) | (((m0_hi >> b_lo) & 3u) << 2) |
+          (((m1_lo >> b_lo) & 3u) << 4) | (((m1_hi >> b_lo) & 3u) << 6);
+
+      float2 lo = *reinterpret_cast<const float2*>(&smem.S_lo[row0_g][c_lo]);
+      s0[0] = (vmask & 1u) ? ((s0[0] + lo.x) * log2_scale) : -1e30f;
+      s0[1] = (vmask & 2u) ? ((s0[1] + lo.y) * log2_scale) : -1e30f;
+      lo = *reinterpret_cast<const float2*>(&smem.S_lo[row0_g][c_hi]);
+      s0[4] = (vmask & 4u) ? ((s0[4] + lo.x) * log2_scale) : -1e30f;
+      s0[5] = (vmask & 8u) ? ((s0[5] + lo.y) * log2_scale) : -1e30f;
+      lo = *reinterpret_cast<const float2*>(&smem.S_lo[row2_g][c_lo]);
+      s0[2] = (vmask & 1u) ? ((s0[2] + lo.x) * log2_scale) : -1e30f;
+      s0[3] = (vmask & 2u) ? ((s0[3] + lo.y) * log2_scale) : -1e30f;
+      lo = *reinterpret_cast<const float2*>(&smem.S_lo[row2_g][c_hi]);
+      s0[6] = (vmask & 4u) ? ((s0[6] + lo.x) * log2_scale) : -1e30f;
+      s0[7] = (vmask & 8u) ? ((s0[7] + lo.y) * log2_scale) : -1e30f;
+
+      lo = *reinterpret_cast<const float2*>(&smem.S_lo[row0_g][32 + c_lo]);
+      s1[0] = (vmask & 16u) ? ((s1[0] + lo.x) * log2_scale) : -1e30f;
+      s1[1] = (vmask & 32u) ? ((s1[1] + lo.y) * log2_scale) : -1e30f;
+      lo = *reinterpret_cast<const float2*>(&smem.S_lo[row0_g][32 + c_hi]);
+      s1[4] = (vmask & 64u) ? ((s1[4] + lo.x) * log2_scale) : -1e30f;
+      s1[5] = (vmask & 128u) ? ((s1[5] + lo.y) * log2_scale) : -1e30f;
+      lo = *reinterpret_cast<const float2*>(&smem.S_lo[row2_g][32 + c_lo]);
+      s1[2] = (vmask & 16u) ? ((s1[2] + lo.x) * log2_scale) : -1e30f;
+      s1[3] = (vmask & 32u) ? ((s1[3] + lo.y) * log2_scale) : -1e30f;
+      lo = *reinterpret_cast<const float2*>(&smem.S_lo[row2_g][32 + c_hi]);
+      s1[6] = (vmask & 64u) ? ((s1[6] + lo.x) * log2_scale) : -1e30f;
+      s1[7] = (vmask & 128u) ? ((s1[7] + lo.y) * log2_scale) : -1e30f;
+
+      float cur_m0 = fmaxf(fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s0[4], s0[5])),
+                           fmaxf(fmaxf(s1[0], s1[1]), fmaxf(s1[4], s1[5])));
+      float cur_m2 = fmaxf(fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s0[6], s0[7])),
+                           fmaxf(fmaxf(s1[2], s1[3]), fmaxf(s1[6], s1[7])));
+      cur_m0 = fmaxf(cur_m0, __shfl_xor_sync(0xffffffffu, cur_m0, 2));
+      cur_m0 = fmaxf(cur_m0, __shfl_xor_sync(0xffffffffu, cur_m0, 4));
+      cur_m0 = fmaxf(cur_m0, __shfl_xor_sync(0xffffffffu, cur_m0, 8));
+      cur_m2 = fmaxf(cur_m2, __shfl_xor_sync(0xffffffffu, cur_m2, 2));
+      cur_m2 = fmaxf(cur_m2, __shfl_xor_sync(0xffffffffu, cur_m2, 4));
+      cur_m2 = fmaxf(cur_m2, __shfl_xor_sync(0xffffffffu, cur_m2, 8));
+
+      const bool has0 = (cur_m0 > -1e29f);
+      const bool has2 = (cur_m2 > -1e29f);
+      const float new_m0 = has0 ? fmaxf(rmax0, cur_m0) : rmax0;
+      const float new_m2 = has2 ? fmaxf(rmax2, cur_m2) : rmax2;
+      const float alpha0 =
+          (has0 && rmax0 > -1e29f) ? fast_exp2(rmax0 - new_m0) : 1.0f;
+      const float alpha2 =
+          (has2 && rmax2 > -1e29f) ? fast_exp2(rmax2 - new_m2) : 1.0f;
+
+      if (quad == 0 && (lane & 2) == 0) {
+        smem.alpha[row0_g] = alpha0;
+        smem.alpha[row2_g] = alpha2;
+      }
+
+      float sum0 = 0.0f;
+      float sum2 = 0.0f;
+      {
+        const float p0 =
+            ((vmask & 1u) && has0) ? fast_exp2(s0[0] - new_m0) : 0.0f;
+        const float p1 =
+            ((vmask & 2u) && has0) ? fast_exp2(s0[1] - new_m0) : 0.0f;
+        const float p4 =
+            ((vmask & 4u) && has0) ? fast_exp2(s0[4] - new_m0) : 0.0f;
+        const float p5 =
+            ((vmask & 8u) && has0) ? fast_exp2(s0[5] - new_m0) : 0.0f;
+        *reinterpret_cast<half2*>(&smem.P[row0_g][c_lo]) =
+            __floats2half2_rn(p0, p1);
+        *reinterpret_cast<half2*>(&smem.P[row0_g][c_hi]) =
+            __floats2half2_rn(p4, p5);
+        sum0 += (p0 + p1) + (p4 + p5);
+      }
+      {
+        const float p2 =
+            ((vmask & 1u) && has2) ? fast_exp2(s0[2] - new_m2) : 0.0f;
+        const float p3 =
+            ((vmask & 2u) && has2) ? fast_exp2(s0[3] - new_m2) : 0.0f;
+        const float p6 =
+            ((vmask & 4u) && has2) ? fast_exp2(s0[6] - new_m2) : 0.0f;
+        const float p7 =
+            ((vmask & 8u) && has2) ? fast_exp2(s0[7] - new_m2) : 0.0f;
+        *reinterpret_cast<half2*>(&smem.P[row2_g][c_lo]) =
+            __floats2half2_rn(p2, p3);
+        *reinterpret_cast<half2*>(&smem.P[row2_g][c_hi]) =
+            __floats2half2_rn(p6, p7);
+        sum2 += (p2 + p3) + (p6 + p7);
+      }
+      {
+        const float p0 =
+            ((vmask & 16u) && has0) ? fast_exp2(s1[0] - new_m0) : 0.0f;
+        const float p1 =
+            ((vmask & 32u) && has0) ? fast_exp2(s1[1] - new_m0) : 0.0f;
+        const float p4 =
+            ((vmask & 64u) && has0) ? fast_exp2(s1[4] - new_m0) : 0.0f;
+        const float p5 =
+            ((vmask & 128u) && has0) ? fast_exp2(s1[5] - new_m0) : 0.0f;
+        *reinterpret_cast<half2*>(&smem.P[row0_g][32 + c_lo]) =
+            __floats2half2_rn(p0, p1);
+        *reinterpret_cast<half2*>(&smem.P[row0_g][32 + c_hi]) =
+            __floats2half2_rn(p4, p5);
+        sum0 += (p0 + p1) + (p4 + p5);
+      }
+      {
+        const float p2 =
+            ((vmask & 16u) && has2) ? fast_exp2(s1[2] - new_m2) : 0.0f;
+        const float p3 =
+            ((vmask & 32u) && has2) ? fast_exp2(s1[3] - new_m2) : 0.0f;
+        const float p6 =
+            ((vmask & 64u) && has2) ? fast_exp2(s1[6] - new_m2) : 0.0f;
+        const float p7 =
+            ((vmask & 128u) && has2) ? fast_exp2(s1[7] - new_m2) : 0.0f;
+        *reinterpret_cast<half2*>(&smem.P[row2_g][32 + c_lo]) =
+            __floats2half2_rn(p2, p3);
+        *reinterpret_cast<half2*>(&smem.P[row2_g][32 + c_hi]) =
+            __floats2half2_rn(p6, p7);
+        sum2 += (p2 + p3) + (p6 + p7);
+      }
+
+      sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+      sum0 += __shfl_xor_sync(0xffffffffu, sum0, 4);
+      sum0 += __shfl_xor_sync(0xffffffffu, sum0, 8);
+      sum2 += __shfl_xor_sync(0xffffffffu, sum2, 2);
+      sum2 += __shfl_xor_sync(0xffffffffu, sum2, 4);
+      sum2 += __shfl_xor_sync(0xffffffffu, sum2, 8);
+
+      rsum0 = rsum0 * alpha0 + sum0;
+      rsum2 = rsum2 * alpha2 + sum2;
+      rmax0 = new_m0;
+      rmax2 = new_m2;
+
+      if (alpha0 != 1.0f || alpha2 != 1.0f) {
+#pragma unroll
+        for (int db = 0; db < 4; ++db) {
+          O[db][0] *= alpha0;
+          O[db][1] *= alpha0;
+          O[db][4] *= alpha0;
+          O[db][5] *= alpha0;
+          O[db][2] *= alpha2;
+          O[db][3] *= alpha2;
+          O[db][6] *= alpha2;
+          O[db][7] *= alpha2;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Stage 3: Prefetch NEXT K[64][256] overlapped with 16-warp Split-D PV MMA
+    if (next_pb < num_pages) {
+      prefetch_full_kv(k_head_base, k_sb, k_st, nxt, kv_r);
+    }
+    if (warp_active) {
+      if (d_half == 0) {
+        const float alpha0 = smem.alpha[row0_g];
+        const float alpha2 = smem.alpha[row2_g];
+        if (alpha0 != 1.0f || alpha2 != 1.0f) {
+#pragma unroll
+          for (int db = 0; db < 4; ++db) {
+            O[db][0] *= alpha0;
+            O[db][1] *= alpha0;
+            O[db][4] *= alpha0;
+            O[db][5] *= alpha0;
+            O[db][2] *= alpha2;
+            O[db][3] *= alpha2;
+            O[db][6] *= alpha2;
+            O[db][7] *= alpha2;
+          }
+        }
+      }
+#pragma unroll 4
+      for (int k = 0; k < 64; k += 4) {
+        const uint2 pa =
+            *reinterpret_cast<const uint2*>(&smem.P[q_w * 8 + mma_row][k]);
+        const int tv = k + vk;
+#pragma unroll
+        for (int db = 0; db < 4; ++db) {
+          const int col_u4 = qsa_kv_swz_u4(tv, d_u4_base + db * 4 + vn_u4);
+          const uint2 vb =
+              reinterpret_cast<const uint2*>(&smem.KV[tv][col_u4])[vn_u2];
+          FN_MMA_884_RR(O[db], pa.x, pa.y, vb.x, vb.y);
+        }
+      }
+    }
+    if (next_pb < num_pages) {
+      __syncthreads();
+      store_full_kv(kv_r);
+      __syncthreads();
+    }
+  }
+
+  if (d_half == 1 && quad == 0 && (lane & 2) == 0) {
+    smem.alpha[row0_g] = (rsum0 > 0.0f) ? (1.0f / rsum0) : 0.0f;
+    smem.alpha[row2_g] = (rsum2 > 0.0f) ? (1.0f / rsum2) : 0.0f;
+  }
+  __syncthreads();
+
+  const float inv0 = smem.alpha[row0_g];
+  const float inv2 = smem.alpha[row2_g];
+  const int h0 = (G == 8) ? r0 : (r0 & 3);
+  const int h2 = (G == 8) ? r2 : (r2 & 3);
+  half* out0 = out +
+               (static_cast<int64_t>(q_tok_base + q_loc_w) * total_q_heads +
+                (q_head_base + h0)) *
+                   256 +
+               d_base;
+  half* out2 = out +
+               (static_cast<int64_t>(q_tok_base + q_loc_w) * total_q_heads +
+                (q_head_base + h2)) *
+                   256 +
+               d_base;
+
+#pragma unroll
+  for (int db = 0; db < 4; ++db) {
+    const int d_lo = db * 32 + c_lo;
+    const int d_hi = db * 32 + c_hi;
+    *reinterpret_cast<half2*>(out0 + d_lo) =
+        __floats2half2_rn(O[db][0] * inv0, O[db][1] * inv0);
+    *reinterpret_cast<half2*>(out0 + d_hi) =
+        __floats2half2_rn(O[db][4] * inv0, O[db][5] * inv0);
+    *reinterpret_cast<half2*>(out2 + d_lo) =
+        __floats2half2_rn(O[db][2] * inv2, O[db][3] * inv2);
+    *reinterpret_cast<half2*>(out2 + d_hi) =
+        __floats2half2_rn(O[db][6] * inv2, O[db][7] * inv2);
+  }
+}
+
 void qsa_sparse_page4_fwd_d256_sm70_out(
     torch::Tensor out, torch::Tensor q, torch::Tensor k_cache,
     torch::Tensor v_cache, torch::Tensor group_pages, torch::Tensor token_masks,
@@ -15926,20 +16405,20 @@ void qsa_sparse_page4_fwd_d256_sm70_out(
   const dim3 grid(static_cast<unsigned>(num_groups),
                   static_cast<unsigned>(num_kv_heads));
 
+  const int cur_dev = q.device().index();
   if (G == 8) {
-    constexpr size_t smem_bytes =
-        (64 * 264 + 32 * 136 + 64 * 40) * sizeof(half) + 8 * sizeof(uint32_t);
-    static bool attr_g8 = false;
-    if (!attr_g8) {
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_2cta_kernel<8>,
+    constexpr size_t smem_bytes = sizeof(SmemQsaPage4Bn64<8>);
+    static bool attr_g8[16] = {};
+    if (cur_dev >= 0 && cur_dev < 16 && !attr_g8[cur_dev]) {
+      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_kernel<8>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize,
                            smem_bytes);
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_2cta_kernel<8>,
+      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_kernel<8>,
                            cudaFuncAttributePreferredSharedMemoryCarveout,
                            cudaSharedmemCarveoutMaxShared);
-      attr_g8 = true;
+      attr_g8[cur_dev] = true;
     }
-    qsa_sparse_page4_fwd_d256_2cta_kernel<8><<<grid, 256, smem_bytes, stream>>>(
+    qsa_sparse_page4_fwd_d256_bn64_kernel<8><<<grid, 512, smem_bytes, stream>>>(
         reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
         reinterpret_cast<const half*>(k_cache.data_ptr<at::Half>()),
         reinterpret_cast<const half*>(v_cache.data_ptr<at::Half>()),
@@ -15950,19 +16429,18 @@ void qsa_sparse_page4_fwd_d256_sm70_out(
         k_cache.stride(2), v_cache.stride(0), v_cache.stride(1),
         v_cache.stride(2), log2_scale);
   } else if (q_group == 16) {
-    constexpr size_t smem_bytes =
-        (64 * 264 + 32 * 136 + 64 * 40) * sizeof(half) + 8 * sizeof(uint64_t);
-    static bool attr_q16 = false;
-    if (!attr_q16) {
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_2cta_kernel<4>,
+    constexpr size_t smem_bytes = sizeof(SmemQsaPage4Bn64<4>);
+    static bool attr_q16[16] = {};
+    if (cur_dev >= 0 && cur_dev < 16 && !attr_q16[cur_dev]) {
+      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_kernel<4>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize,
                            smem_bytes);
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_2cta_kernel<4>,
+      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_kernel<4>,
                            cudaFuncAttributePreferredSharedMemoryCarveout,
                            cudaSharedmemCarveoutMaxShared);
-      attr_q16 = true;
+      attr_q16[cur_dev] = true;
     }
-    qsa_sparse_page4_fwd_d256_2cta_kernel<4><<<grid, 256, smem_bytes, stream>>>(
+    qsa_sparse_page4_fwd_d256_bn64_kernel<4><<<grid, 512, smem_bytes, stream>>>(
         reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
         reinterpret_cast<const half*>(k_cache.data_ptr<at::Half>()),
         reinterpret_cast<const half*>(v_cache.data_ptr<at::Half>()),
