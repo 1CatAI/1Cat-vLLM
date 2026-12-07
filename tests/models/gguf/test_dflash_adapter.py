@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import LoadConfig
 from vllm.model_executor.model_loader.gguf_adapters import get_gguf_adapter
 from vllm.model_executor.model_loader.gguf_adapters.dflash import DFlashAdapter
 from vllm.transformers_utils.gguf_config import (
@@ -207,6 +208,8 @@ def test_gguf_loader_honors_draft_model_config(monkeypatch):
         quant_config=SimpleNamespace(unquantized_modules=[]),
     )
     loader = GGUFModelLoader.__new__(GGUFModelLoader)
+    # __new__ skips __init__; load_model reads load_config for the engram check.
+    loader.load_config = LoadConfig()
     monkeypatch.setattr(loader, "_prepare_weights", lambda *_: "draft.gguf")
     monkeypatch.setattr(loader, "_get_gguf_weights_map", lambda *_: {})
     monkeypatch.setattr(loader, "_get_all_gguf_files", lambda *_: [])

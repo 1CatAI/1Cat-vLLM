@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from vllm.config import LoadConfig
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.gguf import GGUFConfig, GGUFLinearMethod
 from vllm.model_executor.layers.quantization.gguf_layout import GGUFHeadTilingLayout
@@ -210,6 +211,8 @@ def test_flashnext_loader_configures_embedding_and_floating_modules(
     )
     adapter = Qwen4ExpAdapter(hf_config, tp_size=4)
     loader = gguf_loader.GGUFModelLoader.__new__(gguf_loader.GGUFModelLoader)
+    # __new__ skips __init__; load_model reads load_config for the engram check.
+    loader.load_config = LoadConfig()
     loader._native_adapter = adapter
     loader._native_tensors = {"output.weight": SimpleNamespace()}
     types = {
