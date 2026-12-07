@@ -231,6 +231,7 @@ def test_capture_enables_ipc_guard_only_when_expandable_segments_are_disabled(
 ) -> None:
     communicator = object.__new__(custom_all_reduce.CustomAllreduce)
     communicator.disabled = False
+    communicator._ptr = 0
     communicator._IS_CAPTURING = False
     guard_states: list[bool] = []
     monkeypatch.setattr(communicator, "register_graph_buffers", lambda: None)
@@ -294,6 +295,8 @@ def _capturing_communicator(
     communicator.disabled = False
     communicator._ptr = 0
     communicator.world_size = 4
+    communicator.tp2_push_buffer_ptrs = None
+    communicator.tp8_hierarchical = False
     communicator.fully_connected = True
     communicator._IS_CAPTURING = True
     communicator._capture_ipc_guard = ipc_guard

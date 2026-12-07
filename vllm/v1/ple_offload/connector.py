@@ -18,6 +18,9 @@ from cuda.bindings import driver as cuda_driver
 
 from vllm.config import VllmConfig
 from vllm.config.execution_policy import ple_policy
+from vllm.distributed.device_communicators.custom_all_reduce import (
+    _disable_expandable_segments_for_cuda_ipc,
+)
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.host_result import (
@@ -106,7 +109,12 @@ class PleOffloadConnector:
         self.dp_rank = get_dp_group().rank_in_group
         self.tp_rank = get_tp_group().rank_in_group
         self._ple_policy = ple_policy(vllm_config)
-        self._layers = self._setup_layers(vllm_config, model)
+        # The legacy transport exports both the result and semaphore tensors.
+        # Allocate them before the caller's expandable allocator is restored.
+        with _disable_expandable_segments_for_cuda_ipc(
+            device.type == "cuda", purpose="PLE shared output allocation"
+        ):
+            self._layers = self._setup_layers(vllm_config, model)
         self._all_pinned_decode = bool(self._layers) and all(
             getattr(layer, "_pinned_decode", False) for layer in self._layers.values()
         )
