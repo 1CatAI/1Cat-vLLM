@@ -162,7 +162,7 @@ def _compute_block_stats_kernel(
             )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["cu_num_logits_ptr", "idx_mapping_ptr", "req_guard_ptr"])  # fmt: skip # noqa: E501
 def _rejection_kernel(
     # [num_reqs, num_speculative_steps + 1]
     sampled_ptr,
@@ -317,7 +317,7 @@ def _rejection_kernel(
     tl.store(draft_rejected_logsumexp_ptr + req_idx, draft_lse)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["cu_num_logits_ptr", "req_guard_ptr"])
 def _resample_kernel(
     # [num_reqs, num_blocks]
     resampled_local_argmax_ptr,
@@ -452,7 +452,7 @@ def _resample_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["cu_num_logits_ptr", "req_guard_ptr"])
 def _insert_resampled_kernel(
     # [num_reqs, num_speculative_steps + 1]
     sampled_ptr,

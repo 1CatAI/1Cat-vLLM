@@ -289,7 +289,7 @@ def _hc_gate_mix_local_kernel(
     tl.store(y_ptr + row * stride_y + offs, acc, mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["rows"])
 def _hc_assemble_kernel(
     src_ptr,
     dst_ptr,

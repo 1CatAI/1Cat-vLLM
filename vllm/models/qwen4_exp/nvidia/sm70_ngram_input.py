@@ -7,7 +7,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["mapping"])
 def _prepare_ngram(
     context,
     query_out,
