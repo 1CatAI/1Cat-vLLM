@@ -567,6 +567,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             block_input = block_input[: positions.shape[-1]]
         if aux_out is not None and aux_tap_mode != "mlp_input":
             if aux_tap_mode == "block_input":
+                if hc_sequence_parallel:
+                    from .sm70_hc_prefill_peer import hc_sequence_snapshot
+
+                    # Subsequent layers reuse the peer gather bank. Consume the
+                    # owned copy here as well so the copy precedes that reuse.
+                    block_input = hc_sequence_snapshot(block_input)
                 aux_out.append(block_input)
             else:
                 if aux_tap_mode == "hc_sum":
@@ -636,6 +642,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if hc_sequence_parallel:
             block_input = block_input[: positions.shape[-1]]
         if aux_out is not None and aux_tap_mode == "mlp_input":
+            if hc_sequence_parallel:
+                from .sm70_hc_prefill_peer import hc_sequence_snapshot
+
+                block_input = hc_sequence_snapshot(block_input)
             aux_out.append(block_input)
         mlp_out = (
             self.mlp.forward_partials(

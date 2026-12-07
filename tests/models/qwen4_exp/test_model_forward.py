@@ -72,6 +72,53 @@ def test_hc_sequence_prefill_entry_boundaries(monkeypatch, rows, expected):
     assert not select(owner, ids, None, None, {})
 
 
+@pytest.mark.parametrize("tap, expected", [("block_input", 3), ("mlp_input", 7)])
+def test_prefill_auxiliary_tap_survives_peer_bank_reuse(monkeypatch, tap, expected):
+    from vllm.models.qwen4_exp.nvidia import sm70_hc_prefill_peer as peer
+
+    bank = torch.zeros(4, 8)
+    pending: list[int] = []
+
+    def project(hidden, value):
+        pending[:] = [value]
+        return hidden, bank, torch.zeros_like(hidden)
+
+    owner = SimpleNamespace(wait_ag_peers_ready=lambda: bank.fill_(pending.pop()))
+    monkeypatch.setattr(
+        peer, "current_runtime_resources", lambda: {"hc_prefill_peer": owner}
+    )
+    monkeypatch.setattr(peer, "hc_sequence_snapshot", peer._snapshot_sequence_rows)
+    layer = SimpleNamespace(
+        ple=None,
+        layer_type="full_attention",
+        attn_hyper_connection=SimpleNamespace(
+            sequence_parallel_mix=lambda hidden: project(hidden, 3)
+        ),
+        self_attn=lambda hidden_states, **kwargs: hidden_states,
+        mlp_hyper_connection=SimpleNamespace(
+            sequence_parallel_combine_and_mix=lambda hidden, *args: project(hidden, 7)
+        ),
+        mlp=nn.Identity(),
+    )
+    snapshots: list[torch.Tensor] = []
+    Qwen4ExpDecoderLayer.forward(
+        layer,
+        bank.clone(),
+        None,
+        None,
+        torch.arange(3),
+        input_ids=None,
+        query_start_loc=None,
+        ngram_context=None,
+        hc_sequence_parallel=True,
+        aux_out=snapshots,
+        aux_tap_mode=tap,
+    )
+    bank.fill_(99)
+    assert len(snapshots) == 1
+    torch.testing.assert_close(snapshots[0], torch.full((3, 8), float(expected)))
+
+
 def test_hc_prefill_keeps_moe_planes_for_the_row_owner(monkeypatch):
     from vllm.compilation import sm70_decode_graph
 
