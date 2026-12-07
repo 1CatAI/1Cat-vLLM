@@ -73,8 +73,22 @@ INT8_PER_TOKEN_HEAD = KVCodec(
     torch.int8,
     quantized=True,
 )
+NVFP4_PLANAR = KVCodec(
+    "nvfp4",
+    ("nvfp4", "nvfp4_planar"),
+    torch.uint8,
+    torch.uint8,
+    quantized=True,
+)
 
-KV_CODECS: tuple[KVCodec, ...] = (FP16, BF16, FP8_E4M3, FP8_E5M2, INT8_PER_TOKEN_HEAD)
+KV_CODECS: tuple[KVCodec, ...] = (
+    FP16,
+    BF16,
+    FP8_E4M3,
+    FP8_E5M2,
+    INT8_PER_TOKEN_HEAD,
+    NVFP4_PLANAR,
+)
 _BY_ALIAS = {alias: codec for codec in KV_CODECS for alias in codec.aliases}
 
 
@@ -254,3 +268,70 @@ def per_token_head_scales_for_kv_views(
         storage_offset=(v_base_bytes + payload_bytes) // scale_bytes + kv_lo,
     )
     return k_scales, v_scales
+
+
+def nvfp4_planar_padded_head_size(head_size: int) -> int:
+    """Return per-token carrier byte width (D/2 packed E2M1 + D/16 E4M3 scales)."""
+    if head_size <= 0 or head_size % 16 != 0:
+        raise ValueError(
+            f"NVFP4 KV cache requires head_size % 16 == 0, got {head_size}"
+        )
+    return (head_size // 2) + (head_size // 16)
+
+
+def split_planar_nvfp4_kv_cache(
+    kv_cache: torch.Tensor,
+    head_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return block-planar (key_data, value_data, k_scale, v_scale) uint8 views.
+
+    Within each physical ``(block, kv_half)`` slice of a 5D uint8 carrier
+    ``(num_blocks, 2, block_size, nkv, D//2 + D//16)``, places all packed E2M1
+    payload bytes ``(block_size, nkv, D//2)`` contiguously first (128-byte aligned
+    per token for D=256) and all linear E4M3 group scales ``(block_size, nkv, D//16)``
+    immediately after (16-byte aligned per token for D=256), with NO SM100 V-scale
+    swizzle. This enables single-instruction ``LDG.E.128`` vectorized reads on SM70
+    while keeping every physical page self-contained for prefix caching and DCP.
+    """
+    if kv_cache.ndim != 5 or kv_cache.dtype != torch.uint8:
+        raise ValueError(
+            f"Expected 5D uint8 NVFP4 KV cache, got {kv_cache.dtype} "
+            f"{tuple(kv_cache.shape)}"
+        )
+    if kv_cache.shape[1] == 2:
+        num_blocks, _, block_size, num_kv_heads, padded_dim = kv_cache.shape
+        block_stride = kv_cache.stride(0)
+        kv_half_stride = kv_cache.stride(1)
+    elif kv_cache.shape[0] == 2:
+        _, num_blocks, block_size, num_kv_heads, padded_dim = kv_cache.shape
+        kv_half_stride = kv_cache.stride(0)
+        block_stride = kv_cache.stride(1)
+    else:
+        raise ValueError(
+            f"Expected K/V axis of size 2 at dim 0 or 1, got {tuple(kv_cache.shape)}"
+        )
+    data_dim = head_size // 2
+    scale_dim = head_size // 16
+    if padded_dim != data_dim + scale_dim:
+        raise ValueError(
+            f"Expected NVFP4 carrier dim {data_dim + scale_dim}, got {padded_dim}"
+        )
+    base_off = kv_cache.storage_offset()
+    payload_bytes = block_size * num_kv_heads * data_dim
+    if (base_off % 16) != 0 or (block_stride % 16) != 0 or (kv_half_stride % 16) != 0:
+        raise ValueError("NVFP4 planar KV cache storage must be 16-byte aligned")
+
+    storage = kv_cache.untyped_storage()
+    raw_u8 = torch.empty(0, dtype=torch.uint8, device=kv_cache.device).set_(storage)
+    data_shape = (num_blocks, block_size, num_kv_heads, data_dim)
+    data_strides = (block_stride, num_kv_heads * data_dim, data_dim, 1)
+    scale_shape = (num_blocks, block_size, num_kv_heads, scale_dim)
+    scale_strides = (block_stride, num_kv_heads * scale_dim, scale_dim, 1)
+
+    key_data = raw_u8.as_strided(data_shape, data_strides, base_off)
+    val_data = raw_u8.as_strided(data_shape, data_strides, base_off + kv_half_stride)
+    k_scale = raw_u8.as_strided(scale_shape, scale_strides, base_off + payload_bytes)
+    v_scale = raw_u8.as_strided(
+        scale_shape, scale_strides, base_off + kv_half_stride + payload_bytes
+    )
+    return key_data, val_data, k_scale, v_scale

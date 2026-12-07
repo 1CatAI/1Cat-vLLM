@@ -412,6 +412,7 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
         "fp8_e4m3",
         "int8",
         "int8_per_token_head",
+        "nvfp4",
     ]
 
     @staticmethod
@@ -424,6 +425,16 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
     ) -> tuple[int, ...]:
         if block_size % 16 != 0:
             raise ValueError("Block size must be a multiple of 16.")
+        if cache_dtype_str == "nvfp4":
+            from vllm.v1.attention.kv_codecs import nvfp4_planar_padded_head_size
+
+            return (
+                num_blocks,
+                2,
+                block_size,
+                num_kv_heads,
+                nvfp4_planar_padded_head_size(head_size),
+            )
         padded_head_size = head_size
         if kv_cache_uses_per_token_head_scales(cache_dtype_str):
             cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_dtype_str]
@@ -483,10 +494,15 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             "fp8_e4m3",
             "int8",
             "int8_per_token_head",
+            "nvfp4",
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires FP16/BF16, E4M3, or INT8 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, E4M3, INT8, or NVFP4 main KV cache"
             )
+        self._nvfp4_cache_key: tuple[int, int] | None = None
+        self._nvfp4_views: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
         self.supports_quant_query_input = False
         self._pth_cache_key: tuple[int, int] | None = None
         self._pth_views: (
@@ -504,6 +520,17 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             self._pth_cache_key = key
         return self._pth_views
 
+    def _get_nvfp4_views(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.v1.attention.kv_codecs import split_planar_nvfp4_kv_cache
+
+        key = (kv_cache.untyped_storage().data_ptr(), kv_cache.storage_offset())
+        if self._nvfp4_cache_key != key or self._nvfp4_views is None:
+            self._nvfp4_views = split_planar_nvfp4_kv_cache(kv_cache, self.head_size)
+            self._nvfp4_cache_key = key
+        return self._nvfp4_views
+
     def do_kv_cache_update(
         self,
         layer: torch.nn.Module,
@@ -512,6 +539,17 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.kv_cache_dtype == "nvfp4":
+            from .ops.qsa_shared_key import load_operator
+
+            load_operator()
+            kd, vd, ks, vs = self._get_nvfp4_views(kv_cache)
+            k_gs = float(getattr(layer, "_k_scale_float", 1.0))
+            v_gs = float(getattr(layer, "_v_scale_float", 1.0))
+            torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+                key, value, kd, vd, ks, vs, slot_mapping, k_gs, v_gs
+            )
+            return
         if self.kv_cache_dtype in ("int8", "int8_per_token_head"):
             from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
                 triton_reshape_and_cache_flash_per_token_head_quant,
@@ -577,7 +615,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             or (
                 not getattr(layer, "qsa_dcp_sharded", False)
                 and self.kv_cache_dtype
-                in ("auto", "float16", "int8", "int8_per_token_head")
+                in ("auto", "float16", "int8", "int8_per_token_head", "nvfp4")
             )
         )
         if num_tokens and writes_all_active_rows:
@@ -616,7 +654,15 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             )
             return output
         k_scale_cache = v_scale_cache = None
-        if self.kv_cache_dtype in ("int8", "int8_per_token_head"):
+        if self.kv_cache_dtype == "nvfp4":
+            key_cache, value_cache, k_scale_cache, v_scale_cache = (
+                self._get_nvfp4_views(kv_cache)
+            )
+            key_cache = canonicalize_singleton_dim_strides(key_cache)
+            value_cache = canonicalize_singleton_dim_strides(value_cache)
+            k_scale_cache = canonicalize_singleton_dim_strides(k_scale_cache)
+            v_scale_cache = canonicalize_singleton_dim_strides(v_scale_cache)
+        elif self.kv_cache_dtype in ("int8", "int8_per_token_head"):
             key_cache, value_cache, k_scale_cache, v_scale_cache = self._get_pth_views(
                 kv_cache
             )
@@ -630,9 +676,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             value_cache = canonicalize_singleton_dim_strides(value_cache)
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise NotImplementedError("Qwen4Exp QSA requires FP16/BF16 queries")
-        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+        if self.kv_cache_dtype in ("fp8", "fp8_e4m3", "nvfp4"):
             if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
-                raise RuntimeError("Qwen4Exp QSA E4M3 cache must use uint8 storage")
+                raise RuntimeError(
+                    "Qwen4Exp QSA E4M3/NVFP4 cache must use uint8 storage"
+                )
         elif self.kv_cache_dtype in ("int8", "int8_per_token_head"):
             if key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
                 raise RuntimeError("Qwen4Exp QSA INT8 cache must use int8 storage")
@@ -726,6 +774,10 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 sequence_lengths,
                 output[:num_tokens],
                 output_gate[:num_tokens] if output_gate is not None else None,
+                k_scale_cache=k_scale_cache,
+                v_scale_cache=v_scale_cache,
+                k_global_scale=float(getattr(layer, "_k_scale_float", 1.0)),
+                v_global_scale=float(getattr(layer, "_v_scale_float", 1.0)),
             ):
                 raise RuntimeError(
                     "SM70 QSA block-union sparse attention rejected an admitted batch"
@@ -973,9 +1025,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8_e4m3",
             "int8",
             "int8_per_token_head",
+            "nvfp4",
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires FP16/BF16, E4M3, or INT8 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, E4M3, INT8, or NVFP4 main KV cache"
             )
         _verify_e4m3_kv_requirements(vllm_config, model_config, cache_config)
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
@@ -1148,6 +1201,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8_e4m3",
             "int8",
             "int8_per_token_head",
+            "nvfp4",
         ) and (self.kv_cache_torch_dtype != model_config.dtype):
             raise NotImplementedError(
                 "Qwen4Exp QSA main cache dtype must match the model dtype"

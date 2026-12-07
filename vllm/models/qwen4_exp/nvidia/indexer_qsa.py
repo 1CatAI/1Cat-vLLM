@@ -119,11 +119,14 @@ class QSAIndexer(nn.Module):
         self.token_topk = int(config.indexer_budget)
         self.compress_ratio = int(config.indexer_compress_ratio)
         self.rotary_emb = rotary_emb
-        self.use_fused_pre_indexer = _supports_fused_pre_indexer(
-            rotary_emb,
-            self.index_head_dim,
-            self.index_kv_heads,
-            self.compress_ratio,
+        self.use_fused_pre_indexer = (
+            _supports_fused_pre_indexer(
+                rotary_emb,
+                self.index_head_dim,
+                self.index_kv_heads,
+                self.compress_ratio,
+            )
+            and vllm_config.cache_config.cache_dtype != "nvfp4"
         )
         self.prefix = prefix
         # MTP step 0 selects the target-aligned rows; later steps reuse them
@@ -169,9 +172,19 @@ class QSAIndexer(nn.Module):
             compress_ratio=self.compress_ratio,
             vllm_config=vllm_config,
         )
+        from vllm import envs as _envs
+
+        _idx_fp8_env = _envs.VLLM_QSA_INDEXER_DTYPE
+        _use_fp8_indexer = _idx_fp8_env in ("fp8", "fp8_e4m3") or (
+            _idx_fp8_env == "" and cache_config.cache_dtype == "nvfp4"
+        )
+        self.indexer_cache_dtype = (
+            torch.float8_e4m3fn if _use_fp8_indexer else vllm_config.model_config.dtype
+        )
+        self.indexer_k_scale = float(_envs.VLLM_QSA_INDEXER_K_SCALE)
         self.compressed_key_cache = QSACompressedKeyCache(
             head_size=self.index_head_dim,
-            dtype=vllm_config.model_config.dtype,
+            dtype=self.indexer_cache_dtype,
             compress_ratio=self.compress_ratio,
             prefix=f"{cache_prefix}compressed_key_cache",
             cache_config=cache_config,
@@ -336,13 +349,13 @@ class QSAIndexer(nn.Module):
             )
         else:
             # Unfused reference path
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
-                q.reshape(-1, self.index_head_dim),
+            # FlashInfer's gemma_rmsnorm JITs sm75+ kernels; use the equivalent
+            # GemmaRMSNorm torch reference so the unfused path runs on SM70.
+            q = GemmaRMSNorm._forward_static_no_residual(
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
+                q.reshape(-1, self.index_head_dim),
             ).reshape_as(q)
             q = apply_qsa_rope(self.rotary_emb, positions, q)
 
@@ -368,10 +381,10 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
-                pooled.reshape(-1, self.index_head_dim),
+            compressed_keys = GemmaRMSNorm._forward_static_no_residual(
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,
+                pooled.reshape(-1, self.index_head_dim),
             ).reshape(-1, 1, self.index_head_dim)
             if getattr(self.rotary_emb, "mrope_section", None):
                 first_positions = first_positions.transpose(0, 1)
@@ -382,11 +395,22 @@ class QSAIndexer(nn.Module):
                 first_positions,
                 compressed_keys,
             )
-            qsa_store_cache_rows(
-                compressed_key_cache,
-                compressed_metadata.slot_mapping,
-                compressed_keys,
-            )
+            if compressed_key_cache.dtype in (torch.uint8, torch.float8_e4m3fn):
+                from .ops.qsa_shared_key import load_operator
+
+                load_operator()
+                torch.ops.vllm_sm70_qsa_indexer.store_fp8_indexer_rows_sm70(
+                    compressed_key_cache.view(torch.uint8),
+                    compressed_metadata.slot_mapping,
+                    compressed_keys,
+                    1.0 / self.indexer_k_scale,
+                )
+            else:
+                qsa_store_cache_rows(
+                    compressed_key_cache,
+                    compressed_metadata.slot_mapping,
+                    compressed_keys,
+                )
             qsa_store_cache_rows(
                 raw_key_cache,
                 raw_metadata.slot_mapping,
@@ -421,6 +445,7 @@ class QSAIndexer(nn.Module):
             tp_group=self.prefill_tp_group,
             seq_lens_cpu_upper_bound=compressed_metadata.seq_lens_cpu_upper_bound,
             q_already_folded8=q_already_folded8,
+            indexer_k_scale=self.indexer_k_scale,
         )
 
     def select_from_prepared_q(
@@ -501,6 +526,7 @@ class QSAIndexer(nn.Module):
             max_seq_len=compressed_metadata.max_seq_len,
             tp_group=self.prefill_tp_group,
             seq_lens_cpu_upper_bound=compressed_metadata.seq_lens_cpu_upper_bound,
+            indexer_k_scale=self.indexer_k_scale,
         )
         return selected, None
 
@@ -574,13 +600,13 @@ class QSAIndexer(nn.Module):
                 ),
             )
         else:
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
-                q.reshape(-1, self.index_head_dim),
+            # FlashInfer's gemma_rmsnorm JITs sm75+ kernels; use the equivalent
+            # GemmaRMSNorm torch reference so the unfused path runs on SM70.
+            q = GemmaRMSNorm._forward_static_no_residual(
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
+                q.reshape(-1, self.index_head_dim),
             ).reshape_as(q)
             q = apply_qsa_rope(self.rotary_emb, positions, q)
 
@@ -606,10 +632,10 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
-                pooled.reshape(-1, self.index_head_dim),
+            compressed_keys = GemmaRMSNorm._forward_static_no_residual(
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,
+                pooled.reshape(-1, self.index_head_dim),
             ).reshape(-1, 1, self.index_head_dim)
             if getattr(self.rotary_emb, "mrope_section", None):
                 first_positions = first_positions.transpose(0, 1)
@@ -620,11 +646,22 @@ class QSAIndexer(nn.Module):
                 first_positions,
                 compressed_keys,
             )
-            qsa_store_cache_rows(
-                compressed_key_cache,
-                compressed_metadata.slot_mapping,
-                compressed_keys,
-            )
+            if compressed_key_cache.dtype in (torch.uint8, torch.float8_e4m3fn):
+                from .ops.qsa_shared_key import load_operator
+
+                load_operator()
+                torch.ops.vllm_sm70_qsa_indexer.store_fp8_indexer_rows_sm70(
+                    compressed_key_cache.view(torch.uint8),
+                    compressed_metadata.slot_mapping,
+                    compressed_keys,
+                    1.0 / self.indexer_k_scale,
+                )
+            else:
+                qsa_store_cache_rows(
+                    compressed_key_cache,
+                    compressed_metadata.slot_mapping,
+                    compressed_keys,
+                )
             qsa_store_cache_rows(
                 raw_key_cache,
                 raw_metadata.slot_mapping,
@@ -659,6 +696,7 @@ class QSAIndexer(nn.Module):
             max_seq_len=compressed_metadata.max_seq_len,
             tp_group=None,
             seq_lens_cpu_upper_bound=compressed_metadata.seq_lens_cpu_upper_bound,
+            indexer_k_scale=self.indexer_k_scale,
         )
 
 

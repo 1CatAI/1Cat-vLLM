@@ -26,15 +26,34 @@ __device__ __forceinline__ uint32_t ordered_float_bits(float value) {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
+constexpr int kPrefillCoarseBins = 512;
+constexpr uint32_t kPrefillZeroOrderedKey = 0x80000000u;
+constexpr uint32_t kPrefillZeroBin = 32u;
+constexpr int kPrefillSmemTieCap = 3072;
+
+__device__ __forceinline__ uint32_t prefill_coarse_bin(uint32_t key) {
+  if (key < 0x80000000u) return key >> 26;
+  if (key == 0x80000000u) return 32u;
+  if (key < 0xba800000u) return 33u + ((key - 0x80000000u) >> 25);
+  if (key < 0xc7000000u) return 63u + ((key - 0xba800000u) >> 19);
+  return 463u + ((key - 0xc7000000u) >> 25);
+}
+
 template <int TopK>
 struct LexicographicTopKShared {
   using BlockScan = cub::BlockScan<uint64_t, kLexicographicTopKThreads>;
 
+  uint32_t coarse_hist[kPrefillCoarseBins];
   uint32_t histogram[kLexicographicTopKBins];
+  uint32_t tie_keys[kPrefillSmemTieCap];
+  int32_t greater_indices[TopK];
+  int32_t tie_indices[kPrefillSmemTieCap];
   typename BlockScan::TempStorage scan;
   uint32_t prefix;
   uint32_t pivot;
   uint32_t remaining;
+  uint32_t pivot_bin;
+  uint32_t pivot_bin_count;
   uint32_t greater_seen;
   uint32_t equal_seen;
   uint32_t chunk_greater_base;
@@ -130,54 +149,211 @@ __device__ __forceinline__ void qsa_lexicographic_topk_body(
     return;
   }
 
-  if (tx == 0) {
-    shared.prefix = 0;
-    shared.remaining = TopK;
+  // Fast 2-pass SM70 prefill path:
+  // 1) Build 512-bin monotone coarse histogram while skipping SMEM atomicAdd
+  //    on ReLU-zero scores (0x80000000u -> bin 32, >70% of QSA scores), then
+  //    reconstruct bin 32 bit-identically in thread 0.
+  // 2) If the selected coarse pivot bin fits in SMEM (<= 3072 ties), stream
+  //    HBM once more to emit strictly-greater blocks and compact only pivot-bin
+  //    candidates into SMEM, finishing the exact 32-bit radix refinement purely
+  //    in shared memory (2 HBM passes total instead of 5, zero 0-bin
+  //    collisions).
+  for (uint32_t b = tx; b < kPrefillCoarseBins;
+       b += kLexicographicTopKThreads) {
+    shared.coarse_hist[b] = 0;
   }
   __syncthreads();
 
-  // Select the exact k-th score with four byte-wide radix passes. The prior
-  // implementation also radix-selected the 32-bit index tie-break, requiring
-  // eight full scans. We only need the score pivot: the final increasing-index
-  // compaction can admit exactly `remaining` values from the pivot bucket.
-#pragma unroll
-  for (int pass = 0; pass < 4; ++pass) {
-    for (uint32_t bin = tx; bin < kLexicographicTopKBins;
-         bin += kLexicographicTopKThreads) {
-      shared.histogram[bin] = 0;
+  for (uint32_t index = tx; index < length;
+       index += kLexicographicTopKThreads) {
+    const uint32_t key = ordered_float_bits(row_logits[index]);
+    if (key != kPrefillZeroOrderedKey) {
+      atomicAdd(&shared.coarse_hist[prefill_coarse_bin(key)], 1u);
     }
-    __syncthreads();
+  }
+  __syncthreads();
 
-    const int shift = 24 - pass * 8;
-    const uint32_t prefix = shared.prefix;
-    const uint32_t prefix_mask = pass == 0 ? 0 : (~uint32_t{0} << (shift + 8));
-    for (uint32_t index = tx; index < length;
-         index += kLexicographicTopKThreads) {
-      const uint32_t key = ordered_float_bits(row_logits[index]);
-      if ((key & prefix_mask) == prefix) {
-        atomicAdd(&shared.histogram[(key >> shift) & 0xffu], 1u);
+  if (tx == 0) {
+    uint32_t non_zero_total = 0;
+    for (int b = 0; b < kPrefillCoarseBins; ++b) {
+      if (b != static_cast<int>(kPrefillZeroBin)) {
+        non_zero_total += shared.coarse_hist[b];
       }
     }
-    __syncthreads();
+    shared.coarse_hist[kPrefillZeroBin] = length - non_zero_total;
+    uint32_t rem = TopK;
+    uint32_t chosen_bin = 0;
+    uint32_t chosen_cnt = 0;
+    for (int b = kPrefillCoarseBins - 1; b >= 0; --b) {
+      const uint32_t cnt = shared.coarse_hist[b];
+      if (rem > cnt) {
+        rem -= cnt;
+      } else {
+        chosen_bin = static_cast<uint32_t>(b);
+        chosen_cnt = cnt;
+        break;
+      }
+    }
+    shared.pivot_bin = chosen_bin;
+    shared.pivot_bin_count = chosen_cnt;
+    shared.remaining = rem;
+    shared.prefix = 0;
+    shared.greater_seen = 0;
+    shared.equal_seen = 0;
+  }
+  __syncthreads();
 
+  if (shared.pivot_bin == kPrefillZeroBin) {
+    shared.pivot = kPrefillZeroOrderedKey;
+  } else if (shared.pivot_bin_count <= kPrefillSmemTieCap) {
+    using BlockScan = typename LexicographicTopKShared<TopK>::BlockScan;
+    const uint32_t pbin = shared.pivot_bin;
+    for (uint32_t base = 0; base < length; base += kLexicographicTopKThreads) {
+      const uint32_t index = base + tx;
+      const uint32_t key =
+          index < length ? ordered_float_bits(row_logits[index]) : 0u;
+      const uint32_t cbin = index < length ? prefill_coarse_bin(key) : 0u;
+      const uint32_t is_gt = (index < length && cbin > pbin) ? 1u : 0u;
+      const uint32_t is_tie = (index < length && cbin == pbin) ? 1u : 0u;
+      const uint64_t packed = (static_cast<uint64_t>(is_gt) << 32) | is_tie;
+      uint64_t prefix_c = 0, agg_c = 0;
+      BlockScan(shared.scan).ExclusiveSum(packed, prefix_c, agg_c);
+      __syncthreads();
+      if (tx == 0) {
+        shared.chunk_greater_base = shared.greater_seen;
+        shared.chunk_equal_base = shared.equal_seen;
+        shared.greater_seen += static_cast<uint32_t>(agg_c >> 32);
+        shared.equal_seen += static_cast<uint32_t>(agg_c);
+      }
+      __syncthreads();
+      if (is_gt) {
+        const uint32_t pos =
+            shared.chunk_greater_base + static_cast<uint32_t>(prefix_c >> 32);
+        shared.greater_indices[pos] = static_cast<int32_t>(index);
+      } else if (is_tie) {
+        const uint32_t eq_pos =
+            shared.chunk_equal_base + static_cast<uint32_t>(prefix_c);
+        shared.tie_keys[eq_pos] = key;
+        shared.tie_indices[eq_pos] = static_cast<int32_t>(index);
+      }
+      __syncthreads();
+    }
+
+    const uint32_t n_ties = shared.equal_seen;
     if (tx == 0) {
-      uint32_t remaining = shared.remaining;
-      for (int bin = kLexicographicTopKBins - 1; bin >= 0; --bin) {
-        const uint32_t count = shared.histogram[bin];
-        if (remaining > count) {
-          remaining -= count;
-        } else {
-          shared.prefix |= static_cast<uint32_t>(bin) << shift;
-          shared.remaining = remaining;
-          break;
+      shared.prefix = 0;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+      for (uint32_t bin = tx; bin < kLexicographicTopKBins;
+           bin += kLexicographicTopKThreads) {
+        shared.histogram[bin] = 0;
+      }
+      __syncthreads();
+      const int shift = 24 - pass * 8;
+      const uint32_t prefix = shared.prefix;
+      const uint32_t prefix_mask =
+          pass == 0 ? 0 : (~uint32_t{0} << (shift + 8));
+      for (uint32_t i = tx; i < n_ties; i += kLexicographicTopKThreads) {
+        const uint32_t key = shared.tie_keys[i];
+        if ((key & prefix_mask) == prefix) {
+          atomicAdd(&shared.histogram[(key >> shift) & 0xffu], 1u);
         }
       }
+      __syncthreads();
+      if (tx == 0) {
+        uint32_t rem = shared.remaining;
+        for (int bin = kLexicographicTopKBins - 1; bin >= 0; --bin) {
+          const uint32_t count = shared.histogram[bin];
+          if (rem > count) {
+            rem -= count;
+          } else {
+            shared.prefix |= static_cast<uint32_t>(bin) << shift;
+            shared.remaining = rem;
+            break;
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (tx == 0) {
+      shared.pivot = shared.prefix;
+      uint32_t eq_budget = shared.remaining;
+      uint32_t greater_pos = 0;
+      uint32_t tie_pos = 0;
+      uint32_t out_pos = 0;
+      while (greater_pos < shared.greater_seen || tie_pos < n_ties) {
+        const bool take_greater =
+            greater_pos < shared.greater_seen &&
+            (tie_pos >= n_ties ||
+             shared.greater_indices[greater_pos] < shared.tie_indices[tie_pos]);
+        if (take_greater) {
+          row_output[out_pos++] = shared.greater_indices[greater_pos++];
+          continue;
+        }
+        const uint32_t key = shared.tie_keys[tie_pos];
+        if (key > shared.pivot || (key == shared.pivot && eq_budget > 0)) {
+          row_output[out_pos++] = shared.tie_indices[tie_pos];
+          if (key == shared.pivot) --eq_budget;
+        }
+        ++tie_pos;
+      }
     }
     __syncthreads();
+    return;
+  } else {
+    if (tx == 0) {
+      shared.prefix = 0;
+      shared.remaining = TopK;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+      for (uint32_t bin = tx; bin < kLexicographicTopKBins;
+           bin += kLexicographicTopKThreads) {
+        shared.histogram[bin] = 0;
+      }
+      __syncthreads();
+
+      const int shift = 24 - pass * 8;
+      const uint32_t prefix = shared.prefix;
+      const uint32_t prefix_mask =
+          pass == 0 ? 0 : (~uint32_t{0} << (shift + 8));
+      for (uint32_t index = tx; index < length;
+           index += kLexicographicTopKThreads) {
+        const uint32_t key = ordered_float_bits(row_logits[index]);
+        if (key == kPrefillZeroOrderedKey && pass == 0) continue;
+        if ((key & prefix_mask) == prefix) {
+          atomicAdd(&shared.histogram[(key >> shift) & 0xffu], 1u);
+        }
+      }
+      __syncthreads();
+
+      if (tx == 0) {
+        if (pass == 0) {
+          shared.histogram[0x80u] += shared.coarse_hist[kPrefillZeroBin];
+        }
+        uint32_t remaining = shared.remaining;
+        for (int bin = kLexicographicTopKBins - 1; bin >= 0; --bin) {
+          const uint32_t count = shared.histogram[bin];
+          if (remaining > count) {
+            remaining -= count;
+          } else {
+            shared.prefix |= static_cast<uint32_t>(bin) << shift;
+            shared.remaining = remaining;
+            break;
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (tx == 0) {
+      shared.pivot = shared.prefix;
+    }
   }
 
   if (tx == 0) {
-    shared.pivot = shared.prefix;
     shared.greater_seen = 0;
     shared.equal_seen = 0;
   }

@@ -4096,9 +4096,50 @@ struct Args {
   float* ws_ml;  // [B * HQ][8][S][2]
   int64_t sq_row, sq_head, sk_block, sk_tok, sv_block, sv_tok, so_row, so_head,
       sg_row, sg_head, sbt_req, u_stride;
+  const uint8_t* kd_u8;
+  const uint8_t* vd_u8;
+  const uint8_t* ks_u8;
+  const uint8_t* vs_u8;
+  int64_t sks_block, sks_tok, svs_block, svs_tok;
+  float k_gs_x256, v_gs_x256, v_out_scale;
   int M, B, M_per_req, HQ, BS, num_blocks, table_width, S;
   float scale_log2;
 };
+
+__device__ __forceinline__ uint4 decode_e2m1x8_kv_u4(uint32_t packed,
+                                                     uint8_t sc_code,
+                                                     float gs_x256) {
+  const unsigned mag = sc_code & 0x7fu;
+  half sc_h = __ushort_as_half(0x0000U);
+  if (mag != 0x7fu) {
+    const unsigned short bits =
+        static_cast<unsigned short>(((sc_code & 0x80u) << 8u) | (mag << 7u));
+    const half prep =
+        __float2half_rn(__half2float(__ushort_as_half(bits)) * gs_x256);
+    unsigned short pbits = __half_as_ushort(prep);
+    unsigned short pmag = pbits & 0x7fffu;
+    if (pmag <= 0x7c00u) {
+      if (pmag > 0x53ffu) pmag = 0x53ffu;
+      sc_h = __hmul(__ushort_as_half(
+                        static_cast<unsigned short>((pbits & 0x8000u) | pmag)),
+                    __ushort_as_half(0x6400U));
+    }
+  }
+  const half2 scale = __half2half2(sc_h);
+  constexpr unsigned sign = 0x80008000u, em = 0x0e000e00u;
+  const unsigned v0 = ((packed << 12) & sign) | ((packed << 9) & em);
+  const unsigned v1 = ((packed << 8) & sign) | ((packed << 5) & em);
+  const unsigned v2 = ((packed << 4) & sign) | ((packed << 1) & em);
+  const unsigned v3 = (packed & sign) | ((packed >> 3) & em);
+  const half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&v0), scale);
+  const half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&v1), scale);
+  const half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&v2), scale);
+  const half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&v3), scale);
+  return make_uint4(*reinterpret_cast<const unsigned*>(&h0),
+                    *reinterpret_cast<const unsigned*>(&h1),
+                    *reinterpret_cast<const unsigned*>(&h2),
+                    *reinterpret_cast<const unsigned*>(&h3));
+}
 
 __device__ unsigned g_tc_done[kMaxReqs * kMaxHeads];
 __device__ unsigned g_tc_bar_arr[kMaxReqs * kMaxHeads];
@@ -4232,7 +4273,7 @@ struct __align__(16) SparseM8H1Smem {
 //  - grid = dim3(HQ, S, B) with HQ*S*B <= 160 -> 2 CTAs/SM @ 50% carveout
 //    (64 KB L1 + 64 KB SMEM). Co-launches all 4 heads of each request/split so
 //    heads 1..3 hit L2 on every K/V block while keeping Q 100% in registers.
-template <bool CoopMerge>
+template <bool CoopMerge, bool IsNvFp4 = false>
 __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   __shared__ SparseM8H1Smem sm;
 
@@ -4301,11 +4342,27 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     if (page >= 0) {
       const int tok0 = blk * 4;
       const int off0 = pow2_bs ? (tok0 & bs_mask) : (tok0 % a.BS);
-      const half* kp0 = a.kc + static_cast<int64_t>(page) * a.sk_block +
-                        static_cast<int64_t>(off0) * a.sk_tok + c8;
+      if constexpr (IsNvFp4) {
+        const uint8_t* dp0 = a.kd_u8 + static_cast<int64_t>(page) * a.sk_block +
+                             static_cast<int64_t>(off0) * a.sk_tok +
+                             (lane << 2);
+        const uint8_t* sp0 =
+            a.ks_u8 + static_cast<int64_t>(page) * a.sks_block +
+            static_cast<int64_t>(off0) * a.sks_tok + (lane >> 1);
 #pragma unroll
-      for (int sub = 0; sub < 4; ++sub) {
-        rk[sub] = __ldg(reinterpret_cast<const uint4*>(kp0 + sub * a.sk_tok));
+        for (int sub = 0; sub < 4; ++sub) {
+          const uint32_t pk =
+              __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sk_tok));
+          const uint8_t sc = __ldg(sp0 + sub * a.sks_tok);
+          rk[sub] = decode_e2m1x8_kv_u4(pk, sc, a.k_gs_x256);
+        }
+      } else {
+        const half* kp0 = a.kc + static_cast<int64_t>(page) * a.sk_block +
+                          static_cast<int64_t>(off0) * a.sk_tok + c8;
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          rk[sub] = __ldg(reinterpret_cast<const uint4*>(kp0 + sub * a.sk_tok));
+        }
       }
     } else {
 #pragma unroll
@@ -4316,11 +4373,27 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     if (page >= 0) {
       const int tok0 = blk * 4;
       const int off0 = pow2_bs ? (tok0 & bs_mask) : (tok0 % a.BS);
-      const half* vp0 = a.vc + static_cast<int64_t>(page) * a.sv_block +
-                        static_cast<int64_t>(off0) * a.sv_tok + c8;
+      if constexpr (IsNvFp4) {
+        const uint8_t* dp0 = a.vd_u8 + static_cast<int64_t>(page) * a.sv_block +
+                             static_cast<int64_t>(off0) * a.sv_tok +
+                             (lane << 2);
+        const uint8_t* sp0 =
+            a.vs_u8 + static_cast<int64_t>(page) * a.svs_block +
+            static_cast<int64_t>(off0) * a.svs_tok + (lane >> 1);
 #pragma unroll
-      for (int sub = 0; sub < 4; ++sub) {
-        rv[sub] = __ldg(reinterpret_cast<const uint4*>(vp0 + sub * a.sv_tok));
+        for (int sub = 0; sub < 4; ++sub) {
+          const uint32_t pk =
+              __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sv_tok));
+          const uint8_t sc = __ldg(sp0 + sub * a.svs_tok);
+          rv[sub] = decode_e2m1x8_kv_u4(pk, sc, a.v_gs_x256);
+        }
+      } else {
+        const half* vp0 = a.vc + static_cast<int64_t>(page) * a.sv_block +
+                          static_cast<int64_t>(off0) * a.sv_tok + c8;
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          rv[sub] = __ldg(reinterpret_cast<const uint4*>(vp0 + sub * a.sv_tok));
+        }
       }
     } else {
 #pragma unroll
@@ -4646,8 +4719,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
             "st.global.cg.u32 [%0], 0;\n\t"
             "st.release.gpu.global.u32 [%1], %2;"
             :
-            : "l"(&g_tc_bar_arr[head_group]),
-              "l"(&g_tc_bar_epoch[head_group]), "r"(cur_ep + 1u)
+            : "l"(&g_tc_bar_arr[head_group]), "l"(&g_tc_bar_epoch[head_group]),
+              "r"(cur_ep + 1u)
             : "memory");
         sm.s_go = (split < merge_ctas);
       } else if (split < merge_ctas) {
@@ -4674,9 +4747,9 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       const int r = job >> 1;
       const int half_d = (job & 1) * 128;
       if (warp == 0) {
-        const float2* bml = reinterpret_cast<const float2*>(a.ws_ml) +
-                            (static_cast<int64_t>(head_group) * max_r + r) *
-                                a.S;
+        const float2* bml =
+            reinterpret_cast<const float2*>(a.ws_ml) +
+            (static_cast<int64_t>(head_group) * max_r + r) * a.S;
         float M = -1.0e30f;
         float2 ml_c[3];
 #pragma unroll
@@ -4708,7 +4781,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
           den += __shfl_xor_sync(0xffffffffu, den, o);
         }
         if (lane == 0) {
-          sm.c_inv_den = den > 0.f ? (1.f / fmaxf(den, 1.0e-20f)) : 0.f;
+          const float v_mul = IsNvFp4 ? 16.0f : 1.0f;
+          sm.c_inv_den = den > 0.f ? (v_mul / fmaxf(den, 1.0e-20f)) : 0.f;
         }
       }
       __syncthreads();
@@ -4803,7 +4877,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     for (int o = 16; o > 0; o >>= 1) {
       den += __shfl_xor_sync(0xffffffffu, den, o);
     }
-    const float inv_den = den > 0.f ? (1.f / fmaxf(den, 1.0e-20f)) : 0.f;
+    const float v_mul = IsNvFp4 ? 16.0f : 1.0f;
+    const float inv_den = den > 0.f ? (v_mul / fmaxf(den, 1.0e-20f)) : 0.f;
 
     const uint4* base_u4 = reinterpret_cast<const uint4*>(
         ws_o_h + (static_cast<int64_t>(head_group) * max_r + warp) * a.S * D +
@@ -4834,6 +4909,106 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   }
 }
 
+void run_sparse_m8_w8_nvfp4_out(
+    torch::Tensor q, torch::Tensor k_data, torch::Tensor v_data,
+    torch::Tensor k_scale, torch::Tensor v_scale, torch::Tensor u_blocks,
+    torch::Tensor u_mask, torch::Tensor u_count, torch::Tensor block_table,
+    torch::Tensor positions, torch::Tensor lengths, torch::Tensor out,
+    std::optional<torch::Tensor> gate, torch::Tensor ws_o, torch::Tensor ws_ml,
+    double k_global_scale, double v_global_scale, int64_t splits) {
+  const c10::cuda::CUDAGuard guard(q.device());
+  const int M = static_cast<int>(q.size(0));
+  const int HQ = static_cast<int>(q.size(1));
+  const int B = static_cast<int>(block_table.size(0));
+  TORCH_CHECK(k_data.scalar_type() == at::kByte &&
+              v_data.scalar_type() == at::kByte && k_data.size(2) == 1 &&
+              k_data.size(3) == 128 && k_scale.scalar_type() == at::kByte &&
+              k_scale.size(3) == 16);
+  const int64_t u_stride =
+      (u_blocks.dim() == 2) ? u_blocks.size(1) : kDefaultUnionStride;
+  static int max_nv4_coop_ctas[16] = {};
+  const int dev = q.device().index();
+  if (dev >= 0 && dev < 16 && max_nv4_coop_ctas[dev] == 0) {
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true, true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false, true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    int ctas_per_sm = 1;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &ctas_per_sm, qsa_sparse_m8_h1_tc_kernel<true, true>, 256, 0);
+    max_nv4_coop_ctas[dev] = std::max(1, ctas_per_sm) * sms;
+  }
+  const int coop_cap = (dev >= 0 && dev < 16) ? max_nv4_coop_ctas[dev] : 80;
+  const int total_head_groups = B * HQ;
+  const int eff_splits =
+      (total_head_groups <= coop_cap)
+          ? std::min(static_cast<int>(splits),
+                     std::max(1, coop_cap / total_head_groups))
+          : static_cast<int>(splits);
+
+  Args a{};
+  a.q = reinterpret_cast<const half*>(q.data_ptr());
+  a.kd_u8 = k_data.data_ptr<uint8_t>();
+  a.vd_u8 = v_data.data_ptr<uint8_t>();
+  a.ks_u8 = k_scale.data_ptr<uint8_t>();
+  a.vs_u8 = v_scale.data_ptr<uint8_t>();
+  a.u_blocks = u_blocks.data_ptr<int32_t>();
+  a.u_mask = u_mask.data_ptr<uint8_t>();
+  a.u_count = u_count.data_ptr<int32_t>();
+  a.block_table = block_table.data_ptr<int32_t>();
+  if (positions.scalar_type() == at::kLong) {
+    a.pos64 = positions.data_ptr<int64_t>();
+  } else {
+    a.pos32 = positions.data_ptr<int32_t>();
+  }
+  a.lengths = lengths.data_ptr<int32_t>();
+  a.out = reinterpret_cast<half*>(out.data_ptr());
+  a.gate = gate ? reinterpret_cast<const half*>(gate->data_ptr()) : nullptr;
+  a.ws_o = reinterpret_cast<float*>(ws_o.data_ptr());
+  a.ws_ml = ws_ml.data_ptr<float>();
+  a.sq_row = q.stride(0);
+  a.sq_head = q.stride(1);
+  a.sk_block = k_data.stride(0);
+  a.sk_tok = k_data.stride(1);
+  a.sv_block = v_data.stride(0);
+  a.sv_tok = v_data.stride(1);
+  a.sks_block = k_scale.stride(0);
+  a.sks_tok = k_scale.stride(1);
+  a.svs_block = v_scale.stride(0);
+  a.svs_tok = v_scale.stride(1);
+  a.so_row = out.stride(0);
+  a.so_head = out.stride(1);
+  if (gate) {
+    a.sg_row = gate->stride(0);
+    a.sg_head = gate->stride(1);
+  }
+  a.sbt_req = block_table.stride(0);
+  a.u_stride = u_stride;
+  a.M = M;
+  a.B = B;
+  a.M_per_req = M / B;
+  a.HQ = HQ;
+  a.BS = static_cast<int>(k_data.size(1));
+  a.num_blocks = static_cast<int>(k_data.size(0));
+  a.table_width = static_cast<int>(block_table.size(1));
+  a.S = eff_splits;
+  a.k_gs_x256 = static_cast<float>(k_global_scale * 256.0);
+  a.v_gs_x256 = static_cast<float>(v_global_scale * 256.0);
+  a.scale_log2 = (16.0f / sqrtf(static_cast<float>(D))) * 1.4426950408889634f;
+
+  const bool coop = (total_head_groups * eff_splits <= coop_cap);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (coop) {
+    qsa_sparse_m8_h1_tc_kernel<true, true>
+        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+  } else {
+    qsa_sparse_m8_h1_tc_kernel<false, true>
+        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
                           torch::Tensor v_cache, torch::Tensor u_blocks,
                           torch::Tensor u_mask, torch::Tensor u_count,
@@ -4844,8 +5019,8 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
   const c10::cuda::CUDAGuard guard(q.device());
   const int M = static_cast<int>(q.size(0));
   const int HQ = static_cast<int>(q.size(1));
-  const int B = static_cast<int>(block_table.dim() == 2 ? block_table.size(0)
-                                                        : 0);
+  const int B =
+      static_cast<int>(block_table.dim() == 2 ? block_table.size(0) : 0);
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
                   B >= 1 && B <= kMaxReqs && M >= B && (M % B) == 0 &&
                   (M / B) <= 8 && HQ >= 1 && HQ <= kMaxHeads &&
@@ -4867,15 +5042,15 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
               "run_sparse_m8_w8 requires 16B aligned KV cache");
   const int64_t u_stride =
       (u_blocks.dim() == 2) ? u_blocks.size(1) : kDefaultUnionStride;
-  TORCH_CHECK(u_blocks.is_cuda() && u_blocks.scalar_type() == at::kInt &&
-                  u_blocks.is_contiguous() && u_mask.is_cuda() &&
-                  u_mask.scalar_type() == at::kByte && u_mask.is_contiguous() &&
-                  u_count.is_cuda() && u_count.scalar_type() == at::kInt &&
-                  u_count.is_contiguous() && u_count.numel() >= B &&
-                  (B == 1 ||
-                   (u_stride >= 1 && u_blocks.numel() >= B * u_stride &&
-                    u_mask.numel() >= B * u_stride)),
-              "run_sparse_m8_w8 invalid block union inputs");
+  TORCH_CHECK(
+      u_blocks.is_cuda() && u_blocks.scalar_type() == at::kInt &&
+          u_blocks.is_contiguous() && u_mask.is_cuda() &&
+          u_mask.scalar_type() == at::kByte && u_mask.is_contiguous() &&
+          u_count.is_cuda() && u_count.scalar_type() == at::kInt &&
+          u_count.is_contiguous() && u_count.numel() >= B &&
+          (B == 1 || (u_stride >= 1 && u_blocks.numel() >= B * u_stride &&
+                      u_mask.numel() >= B * u_stride)),
+      "run_sparse_m8_w8 invalid block union inputs");
   TORCH_CHECK(block_table.is_cuda() && block_table.scalar_type() == at::kInt &&
                   block_table.dim() == 2 && block_table.stride(1) == 1 &&
                   lengths.is_cuda() && lengths.scalar_type() == at::kInt &&
@@ -4927,9 +5102,8 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
                           D * 2 &&
                   ws_ml.is_cuda() && ws_ml.scalar_type() == at::kFloat &&
                   ws_ml.is_contiguous() &&
-                  ws_ml.numel() >=
-                      static_cast<int64_t>(total_head_groups) * 8 * eff_splits *
-                          2,
+                  ws_ml.numel() >= static_cast<int64_t>(total_head_groups) * 8 *
+                                       eff_splits * 2,
               "run_sparse_m8_w8 workspace too small");
 
   Args a{};
@@ -5560,6 +5734,15 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
       "Tensor positions, Tensor lengths, Tensor(a!) out, Tensor? gate, "
       "Tensor(b!) ws_o, Tensor(c!) ws_ml, int splits=40) -> ()");
   m.impl("run_sparse_m8_w8", torch::kCUDA, &sparse_m8::run_sparse_m8_w8_out);
+  m.def(
+      "run_sparse_m8_w8_nvfp4(Tensor q, Tensor k_data, Tensor v_data, "
+      "Tensor k_scale, Tensor v_scale, Tensor u_blocks, Tensor u_mask, "
+      "Tensor u_count, Tensor block_table, Tensor positions, Tensor lengths, "
+      "Tensor(a!) out, Tensor? gate, Tensor(b!) ws_o, Tensor(c!) ws_ml, "
+      "float k_global_scale=1.0, float v_global_scale=1.0, int splits=40) -> "
+      "()");
+  m.impl("run_sparse_m8_w8_nvfp4", torch::kCUDA,
+         &sparse_m8::run_sparse_m8_w8_nvfp4_out);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

@@ -274,6 +274,8 @@ if TYPE_CHECKING:
     VLLM_SM70_AUTO_PROFILE: bool = True
     VLLM_SM70_ADMISSION_MODE: Literal["enforce", "warn", "off"] = "enforce"
     VLLM_SM70_UVA_EMBED_OFFLOAD: str = "auto"
+    VLLM_QSA_INDEXER_DTYPE: str = ""
+    VLLM_QSA_INDEXER_K_SCALE: float = 0.0625
     VLLM_1CAT_DISABLE_STUDIO: bool = False
     VLLM_SM70_QUANT_BACKEND: Literal["auto", "marlin", "turbomind"] = "auto"
     VLLM_SM70_AWQ_TURBOMIND: bool = True
@@ -3835,6 +3837,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="'enforce'",
         automatic_conditions=("SM70 CUDA device",),
         acceleration_paths=("SM70 preflight admission",),
+        user_visible=True,
+    ),
+    "VLLM_QSA_INDEXER_DTYPE": env_var(
+        lambda: os.getenv("VLLM_QSA_INDEXER_DTYPE", "").strip().lower(),
+        description=(
+            "Storage dtype for the Qwen4Exp QSA compressed indexer key cache "
+            "('fp8'/'fp8_e4m3' for E4M3, empty to follow the main KV "
+            "cache dtype). Only consulted on SM70 planar NVFP4 configurations."
+        ),
+        category="configuration",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 QSA FP8 indexer cache",),
+        user_visible=True,
+    ),
+    "VLLM_QSA_INDEXER_K_SCALE": env_var(
+        lambda: float(os.getenv("VLLM_QSA_INDEXER_K_SCALE", "0.0625")),
+        description=(
+            "Global dequantization scale of the E4M3 QSA compressed indexer "
+            "key cache; the stored codes are round-to-nearest of value/scale."
+        ),
+        category="configuration",
+        declared_default="0.0625",
+        effective_default="0.0625",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 QSA FP8 indexer cache",),
         user_visible=True,
     ),
     "VLLM_SM70_UVA_EMBED_OFFLOAD": env_var(
