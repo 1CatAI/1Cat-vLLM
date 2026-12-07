@@ -1688,6 +1688,51 @@ def _qsa_indexer_request_segments(
     return segments
 
 
+_FP16_INDEXER_SCRATCH: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _fp16_indexer_cache_subset(
+    k_cache: torch.Tensor, page_table: torch.Tensor, columns: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP16 copy of the indexer-cache pages a fused scorer reads.
+
+    The fused shared-key kernels index ``cache[page_table[req, blk]]`` for
+    columns below ``columns``, so only the first ``ceil(columns / page_size)``
+    blocks of each request row are needed. Gathering those pages and remapping
+    the table keeps the copy proportional to the live window instead of the
+    whole cache, and every shape stays static so the route remains CUDA-graph
+    capturable.
+    """
+    page_size = int(k_cache.shape[1])
+    blocks_needed = min(
+        int(page_table.shape[1]), (columns + page_size - 1) // page_size
+    )
+    if blocks_needed <= 0:
+        return k_cache, page_table
+    ids = page_table[:, :blocks_needed].reshape(-1)
+    n_pages = int(ids.numel())
+    key = (page_table.device, n_pages, page_size, int(k_cache.shape[3]))
+    cached = _FP16_INDEXER_SCRATCH.get(key)
+    if cached is None:
+        # One buffer per shape, reused by every layer and every step: the
+        # fused kernel consumes the copy immediately, and a per-call
+        # allocation would add a graph-pool copy per attention layer.
+        subset = torch.empty(
+            (n_pages, page_size, int(k_cache.shape[2]), int(k_cache.shape[3])),
+            dtype=torch.float16,
+            device=k_cache.device,
+        )
+        remapped = torch.arange(n_pages, device=page_table.device, dtype=torch.int32)
+        cached = (subset, remapped)
+        _FP16_INDEXER_SCRATCH[key] = cached
+    subset, remapped = cached
+    # index_select is not implemented for every float8 storage view, so gather
+    # through the uint8 bytes, reinterpret and convert into the cached buffer.
+    gathered = k_cache.view(torch.uint8).index_select(0, ids).view(k_cache.dtype)
+    subset.copy_(gathered)
+    return subset, remapped.view_as(page_table[:, :blocks_needed])
+
+
 def _qsa_select_by_request(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -2010,10 +2055,21 @@ def qsa_select_paged_tokens(
         ):
             from .qsa_shared_key import maybe_shared_key_topk
 
+            # The fused scorer reads an FP16 indexer cache. With FP8 storage
+            # (the promoted configuration) materialize the pages it actually
+            # reads, compacted so the table stays fixed-shape and capture-safe.
+            # Only the ranking matters here, so the FP8 dequant scale is
+            # irrelevant: a uniform positive scale preserves the top-k order.
+            fused_cache = k_cache
+            fused_table = page_table
+            if k_cache.dtype != torch.float16:
+                fused_cache, fused_table = _fp16_indexer_cache_subset(
+                    k_cache, page_table, score_columns
+                )
             fused_done = maybe_shared_key_topk(
                 q[row_slice],
-                k_cache,
-                page_table,
+                fused_cache,
+                fused_table,
                 token_to_req[row_slice],
                 query_positions[row_slice],
                 sequence_lengths,
