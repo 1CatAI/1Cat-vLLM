@@ -73,6 +73,23 @@ the same tag and tool call with the old gate and ended with `stop` with the
 repair. These probes establish a model-side source of spurious tags. They
 did not reproduce the customer's exact sequence of orphan closing tags.
 
+## Flash-Next MTP draft vocabulary
+
+The SM70 draft head uses a frequency ranking borrowed from the 27B model.
+Its first 65,536 entries omitted Flash-Next's `<|im_start|>`, `<tool_call>`
+and `</tool_call>`. The target can still emit these tokens, but the draft
+cannot propose them. With the 1.5.5 benchmark's eight concurrent 8K
+prompts, two 24,000-token fixed-length runs emitted 8,279 and 9,630
+`<|im_start|>` tokens after the first end marker. The benchmark requests
+`ignore_eos`. Decode throughput on this workload is sensitive to the
+draft's coverage of tokens encountered after a normal chat would stop.
+
+The default bundled ranking now reserves the tokenizer's 33 added tokens
+before taking the remaining most frequent entries. The total draft budget
+stays at 65,536 rows, distributed evenly across TP ranks. Explicit ranking
+files retain their caller-supplied order. This change applies to draft
+proposals; the target verifier still scores its full vocabulary.
+
 ## Status and ownership
 
 - Status: source bring-up, pinned-host PLE, native Qwen4Exp MTP, and

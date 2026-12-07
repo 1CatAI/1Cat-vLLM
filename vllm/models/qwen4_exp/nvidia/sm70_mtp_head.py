@@ -7,6 +7,8 @@ draft batches read the channel-QPN8 pack; full logits and compact top1 use the
 same view so numerical probes observe the actual candidate distribution.
 """
 
+from pathlib import Path
+
 import torch
 from torch import nn
 
@@ -21,6 +23,9 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
+# The Flash-Next and Qwen4 tokenizers place their 33 added tokens here.
+_ADDED_TOKEN_IDS = range(248044, 248077)
+
 
 def _load_hot_ranking_any(ranking_path: str) -> torch.Tensor | None:
     if ranking_path.endswith(".pt"):
@@ -31,6 +36,24 @@ def _load_hot_ranking_any(ranking_path: str) -> torch.Tensor | None:
             return payload.to(torch.int64)
         return None
     return _load_hot_ranking(ranking_path)
+
+
+def _default_flash_next_hot_ranking(world: int) -> torch.Tensor | None:
+    asset = (
+        Path(__file__).resolve().parents[3]
+        / "assets"
+        / f"sm70_mtp_dynamic_vocab_qwen36_27b_tp{world}.pt"
+    )
+    if not asset.is_file():
+        return None
+    ranking = _load_hot_ranking_any(str(asset))
+    if ranking is None:
+        return None
+    # The bundled frequency ranking comes from 27B. Reserve Flash-Next's
+    # role and tool delimiters before truncating to the requested budget.
+    start, stop = _ADDED_TOKEN_IDS.start, _ADDED_TOKEN_IDS.stop
+    added = torch.arange(start, stop, dtype=ranking.dtype)
+    return torch.cat((added, ranking[(ranking < start) | (ranking >= stop)]))
 
 
 class MTPQPN8Head(nn.Module):
@@ -55,8 +78,6 @@ class MTPQPN8Head(nn.Module):
 
     def prepare_hot_vocabulary(self, count: int, ranking_path: str = "") -> None:
         """FR-Spec: keep a balanced share of the ``count`` hottest rows."""
-        from pathlib import Path
-
         import torch.distributed as dist
 
         from vllm.distributed import get_tp_group
@@ -72,25 +93,21 @@ class MTPQPN8Head(nn.Module):
             return
         count = min(count, rows * world)
         ranking: torch.Tensor | None = None
-        if not ranking_path:
-            default_asset = (
-                Path(__file__).resolve().parents[3]
-                / "assets"
-                / f"sm70_mtp_dynamic_vocab_qwen36_27b_tp{world}.pt"
-            )
-            if default_asset.is_file():
-                ranking_path = str(default_asset)
         if ranking_path == "qwen4_bpe_special":
             # Qwen4 tiktoken.model orders BPE ranks 0..248043 by merge frequency,
             # followed by all 33 special tokens at 248044..248076. Keep the top
             # (count - 33) BPE IDs plus all 33 special tokens.
-            special = torch.arange(248044, 248077, dtype=torch.int64)
+            special = torch.arange(
+                _ADDED_TOKEN_IDS.start, _ADDED_TOKEN_IDS.stop, dtype=torch.int64
+            )
             n_bpe = max(0, count - int(special.numel()))
             ranking = torch.cat([torch.arange(0, n_bpe, dtype=torch.int64), special])
         elif ranking_path:
             ranking = _load_hot_ranking_any(ranking_path)
-            if ranking is not None:
-                ranking = ranking[(ranking >= 0) & (ranking < 248320)]
+        else:
+            ranking = _default_flash_next_hot_ranking(world)
+        if ranking is not None:
+            ranking = ranking[(ranking >= 0) & (ranking < 248320)]
         if ranking is not None and ranking.numel() > 0:
             # Distribute ranked hot IDs evenly across TP ranks via round-robin
             # (instead of keeping owner-shard locality, which heavily skews
@@ -114,7 +131,7 @@ class MTPQPN8Head(nn.Module):
                 "%d rows per rank (%s).",
                 count,
                 ids.numel(),
-                ranking_path,
+                ranking_path or "bundled 27B ranking with Flash-Next control tokens",
             )
             return
         gathered = [torch.empty_like(local) for _ in range(world)]
