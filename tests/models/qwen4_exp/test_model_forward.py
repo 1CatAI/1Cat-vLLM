@@ -21,7 +21,10 @@ from vllm.models.qwen4_exp.nvidia.model import (
     [
         (0, False),
         (5, False),
-        (4095, False),
+        (319, False),
+        (320, True),
+        (321, True),
+        (4095, True),
         (4096, True),
         (4097, True),
         (4098, True),
@@ -53,6 +56,28 @@ def test_hc_sequence_prefill_entry_boundaries(monkeypatch, rows, expected):
     assert not select(owner, ids, None, None, {"deepstack_input_embeds": object()})
     owner._hc_prefill_sequence_qualified = False
     assert not select(owner, ids, None, None, {})
+
+
+def test_hc_prefill_keeps_moe_planes_for_the_row_owner(monkeypatch):
+    from vllm.compilation import sm70_decode_graph
+
+    hidden = torch.ones(320, 4)
+    routed, shared = hidden * 2, hidden * 3
+    block = SimpleNamespace(
+        _sm70_hcx_fused_moe_name="test",
+        is_sequence_parallel=False,
+        experts=SimpleNamespace(
+            is_internal_router=True,
+            forward_partials=lambda x, logits: (routed, shared),
+        ),
+    )
+    monkeypatch.setattr(
+        sm70_decode_graph, "use_sm70_decode_graph_semantics", lambda: True
+    )
+    first, second = qwen4_exp_model.Qwen4ExpSparseMoeBlock.forward_partials(
+        block, hidden, hc_sequence_parallel=True
+    )
+    assert first is routed and second is shared
 
 
 def test_hc_sequence_prefill_embedding_dtype_and_missing_context(monkeypatch):

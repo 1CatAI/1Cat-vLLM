@@ -336,11 +336,17 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         return super().forward(hidden_states)
 
     def forward_partials(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, *, hc_sequence_parallel: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Leave large HC-prefill contributions separate until the row owner."""
         fused_name = getattr(self, "_sm70_hcx_fused_moe_name", None)
-        if fused_name is not None and not self.is_sequence_parallel:
+        # The row owner consumes the routed and shared planes (or their
+        # prestaged IPC slot). The decode op returns a single summed plane.
+        if (
+            fused_name is not None
+            and not self.is_sequence_parallel
+            and not hc_sequence_parallel
+        ):
             from vllm.compilation.sm70_decode_graph import (
                 use_sm70_decode_graph_semantics,
             )
@@ -632,7 +638,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if aux_out is not None and aux_tap_mode == "mlp_input":
             aux_out.append(block_input)
         mlp_out = (
-            self.mlp.forward_partials(block_input)
+            self.mlp.forward_partials(
+                block_input, hc_sequence_parallel=hc_sequence_parallel
+            )
             if (
                 isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
                 and (
