@@ -8,12 +8,26 @@ import torch
 from torch import nn
 
 from vllm.models.qwen4_exp.nvidia import model as qwen4_exp_model
+from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpForCausalLM,
     Qwen4ExpModel,
     _Qwen4ExpPrefillSequenceModel,
 )
+
+
+@pytest.mark.parametrize("hidden,compiled_threshold", [(2048, 0), (2560, 2048)])
+def test_compiled_prefill_peer_rows_are_ready(hidden, compiled_threshold):
+    owner = SimpleNamespace(hidden_size=hidden, _defer_ag_peers_min_m=2048)
+
+    def project(x):
+        return x + GatedResidual._prefill_peer_pull_threshold(owner)
+
+    x = torch.tensor(1)
+    assert project(x).item() == 2049
+    compiled = torch.compile(project, backend="eager", fullgraph=True)
+    assert compiled(x).item() == 1 + compiled_threshold
 
 
 @pytest.mark.parametrize(
