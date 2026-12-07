@@ -189,6 +189,8 @@ def check_wheel(path: Path, *, inspect_dynamic: bool = True) -> None:
             pure = PurePosixPath(member)
             if pure.is_absolute() or ".." in pure.parts:
                 errors.append(f"unsafe wheel member: {member}")
+            if "__pycache__" in pure.parts or pure.suffix in {".pyc", ".pyo"}:
+                raise ArtifactError(f"build-host Python bytecode in wheel: {member}")
 
         for description, pattern in REQUIRED_MEMBERS:
             if not any(pattern.fullmatch(member) for member in members):

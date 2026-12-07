@@ -73,6 +73,14 @@ def test_missing_companion_extension_fails_closed(tmp_path: Path, missing: str) 
         check_wheel(wheel, inspect_dynamic=False)
 
 
+@pytest.mark.parametrize("member", ["vllm/__pycache__/mod.cpython-312.pyc", "mod.pyc"])
+def test_build_host_bytecode_is_rejected(tmp_path: Path, member: str) -> None:
+    wheel = tmp_path / "stale-bytecode.whl"
+    write_wheel(wheel, [*REQUIRED_MEMBERS, member])
+    with pytest.raises(ArtifactError, match="build-host Python bytecode"):
+        check_wheel(wheel, inspect_dynamic=False)
+
+
 def test_launcher_is_required(tmp_path: Path) -> None:
     wheel = tmp_path / "without-launcher.whl"
     write_wheel(
