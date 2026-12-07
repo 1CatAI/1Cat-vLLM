@@ -385,8 +385,8 @@ class Scheduler(SchedulerInterface):
             self.mixed_prefill_budget.block_size = self.mamba_state_block_size
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
-        # model's prefill into one-state-block forwards. Mixed alignments still
-        # use dense admission in MambaManager, so keep their dense scheduling.
+        # model's prefill into one-state-block forwards. A joint cache boundary
+        # can hold a recurrent state when it aligns with that state's grid.
         coordinator = self.kv_cache_manager.coordinator
         self.mamba_state_retention_interval = (
             self.cache_config.prefix_cache_retention_interval
@@ -713,14 +713,12 @@ class Scheduler(SchedulerInterface):
         if retention_interval is None:
             retained_boundaries = [(start // block_size + 1) * block_size]
         else:
+            coordinator = self.kv_cache_manager.coordinator
+            replay_alignment = getattr(coordinator, "lcm_block_size", block_size)
             retained_boundaries = (
                 []
                 if skip_tail
-                else list(
-                    self.kv_cache_manager.coordinator.get_replay_boundaries(
-                        request, block_size
-                    )
-                )
+                else list(coordinator.get_replay_boundaries(request, replay_alignment))
             )
             if retention_interval:
                 retained_boundaries.append(
