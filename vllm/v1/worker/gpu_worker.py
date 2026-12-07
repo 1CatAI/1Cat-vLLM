@@ -555,29 +555,27 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
 
-            is_sm70 = current_platform.is_device_capability(70)
-            if is_sm70 and current_platform.is_cuda():
-                from vllm.triton_utils import set_worker_triton_cache_dir
+            if current_platform.is_device_capability(70):
+                if current_platform.is_cuda():
+                    from vllm.triton_utils import set_worker_triton_cache_dir
 
-                set_worker_triton_cache_dir(envs.VLLM_CACHE_ROOT)
+                    set_worker_triton_cache_dir(envs.VLLM_CACHE_ROOT)
 
-            # Set a conservative anti-fragmentation allocator default on SM70
-            # (16/32 GB V100) when the user did not configure one explicitly.
-            if (
-                is_sm70
-                and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
-                and not os.environ.get("PYTORCH_ALLOC_CONF")
-            ):
-                set_allocator_settings = getattr(
-                    torch._C, "_accelerator_setAllocatorSettings", None
-                )
-                if set_allocator_settings is not None:
-                    default_conf = (
-                        "max_split_size_mb:128,garbage_collection_threshold:0.8"
+                # Set a conservative anti-fragmentation allocator default on SM70
+                # (16/32 GB V100) when the user did not configure one explicitly.
+                if not os.environ.get("PYTORCH_CUDA_ALLOC_CONF") and not os.environ.get(
+                    "PYTORCH_ALLOC_CONF"
+                ):
+                    set_allocator_settings = getattr(
+                        torch._C, "_accelerator_setAllocatorSettings", None
                     )
-                    os.environ["PYTORCH_ALLOC_CONF"] = default_conf
-                    with suppress(Exception):
-                        set_allocator_settings(default_conf)
+                    if set_allocator_settings is not None:
+                        default_conf = (
+                            "max_split_size_mb:128,garbage_collection_threshold:0.8"
+                        )
+                        os.environ["PYTORCH_ALLOC_CONF"] = default_conf
+                        with suppress(Exception):
+                            set_allocator_settings(default_conf)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
