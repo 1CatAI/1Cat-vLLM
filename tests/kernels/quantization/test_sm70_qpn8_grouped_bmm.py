@@ -35,6 +35,11 @@ BLOCK = 128
 # DeepSeek-V4-Flash wo_a (one stage, no TP): 8 groups of 1024 rows over K = 4096.
 PRODUCTION = (8, 1024, 4096)
 SMALL = (2, 256, 512)
+# K = 1024 = split_k 8 * 128: every warp's K slice is one scale block, so the
+# kernel applies the block scale once after the reduction (hoist_block) instead
+# of on every decoded weight. With split_k 16 this shape scales inside the
+# loop, and the other shapes never reach the hoisted branch.
+HOISTED_SCALE = (2, 256, 1024)
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +121,7 @@ def _layer(weight, scales, groups):
     return layer
 
 
-@pytest.mark.parametrize("shape", [SMALL, PRODUCTION])
+@pytest.mark.parametrize("shape", [SMALL, HOISTED_SCALE, PRODUCTION])
 @pytest.mark.parametrize("split_k", [8, 16])
 @pytest.mark.parametrize("rows", range(1, 9))
 @torch.no_grad()
