@@ -75,6 +75,26 @@ def test_eviction_releases_block_references():
     assert pool.get_num_free_blocks() == free_before
 
 
+def test_eviction_takes_hit_entries_first_once_they_hold_half_the_cache():
+    pool = BlockPool(num_gpu_blocks=17, enable_caching=True, hash_block_size=4)
+    cache = PartialPrefixCache(block_pool=pool, max_blocks=8)
+
+    def key(i):
+        return (None, (i,), None, 0, ())
+
+    # Four turns, each hit once by the turn after it and never again.
+    for i in range(4):
+        cache.insert(_entry(pool, key(i), 1, ready_step=0))
+        assert cache.lookup(None, [i], 0, 1, None, 0, current_step=1) is not None
+    # Two new turns. Each has to stay until its own next turn, so the oldest
+    # hit entries go, not the entry that was inserted just before.
+    cache.insert(_entry(pool, key(10), 1, ready_step=0))
+    cache.insert(_entry(pool, key(11), 1, ready_step=0))
+    assert cache.contains(key(10)) and cache.contains(key(11))
+    assert not cache.contains(key(0)) and not cache.contains(key(1))
+    assert cache.num_blocks == 8
+
+
 def _request(boundaries):
     return Request(
         request_id="r",
@@ -508,6 +528,81 @@ def test_partial_prefix_hit_reclaims_older_lru_entry_under_tight_pool():
     assert hit_tokens == 64
     assert len(cm.partial_cache.entries) == 1
     cm.block_pool.free_blocks(held)
+
+
+def test_resuming_past_a_boundary_keeps_its_entry_recent():
+    import torch
+
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    full = FullAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=4, dtype=torch.float16
+    )
+    mamba = MambaSpec(
+        block_size=256,
+        shapes=((4,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    # 32 blocks: the partial cache holds 8, which is four 2-block entries.
+    config = KVCacheConfig(
+        32, [], [KVCacheGroupSpec(["qsa"], full), KVCacheGroupSpec(["gdn"], mamba)]
+    )
+    cm = KVCacheManager(config, 1024, 256, partial_prefix_cache=True)
+    cache = cm.partial_cache
+    assert cache is not None and cache.max_blocks == 8
+
+    def _new(request_id, tokens, boundaries):
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(
+                max_tokens=4, extra_args={"prefix_cache_boundaries": boundaries}
+            ),
+            pooling_params=None,
+            block_hasher=lambda _req: [],
+        )
+
+    def _run(request_id, tokens, boundaries):
+        req = _new(request_id, tokens, boundaries)
+        done = 0
+        for stop in [*boundaries, len(tokens)]:
+            cm.new_step_starts()
+            cm.take_block_copies_with_groups()
+            assert cm.allocate_slots(req, stop - done) is not None
+            req.num_computed_tokens = done = stop
+        cm.free(req)
+        for _ in range(4):
+            cm.new_step_starts()
+            cm.take_block_copies_with_groups()
+
+    system = list(range(1000, 1064))
+    turn = system + list(range(2000, 2130))
+    # Conversation A leaves entries at the end of its system prompt (64) and of
+    # its first turn (192). Another request follows.
+    _run("a1", turn, [64, 192])
+    _run("x0", list(range(3000, 3080)), [64])
+    # A's second turn resumes from 192, past the end of the system prompt.
+    _, hit_tokens = cm.get_computed_blocks(
+        _new("a2", turn[:192] + list(range(4000, 4040)), [64, 192])
+    )
+    assert hit_tokens == 192
+    # Two more requests fill the cache. The oldest unused entry is the one of
+    # x0, not the system prompt that A has just resumed past.
+    _run("x1", list(range(5000, 5080)), [64])
+    _run("x2", list(range(6000, 6080)), [64])
+    assert cache.num_blocks == 8
+    # Conversation B behind the same system prompt still resumes at its end.
+    _, hit_tokens = cm.get_computed_blocks(
+        _new("b1", system + list(range(7000, 7030)), [64])
+    )
+    assert hit_tokens == 64
 
 
 def test_assistant_reasoning_cache_restores_omitted_reasoning_across_turns():
