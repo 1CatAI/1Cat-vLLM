@@ -145,6 +145,30 @@ def test_chat_boundaries_skip_prompts_that_do_not_match():
     assert _PrefixCacheBoundaries()(tokenizer, request, [1, 2, 3], None, {}) == []
 
 
+def test_prefix_probes_omit_an_unset_chat_template_for_native_tokenizers():
+    class NativeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            if "chat_template" in kwargs:
+                raise TypeError(
+                    "unsupported apply_chat_template argument: chat_template"
+                )
+            return _Tokenizer().apply_chat_template(messages, **kwargs)
+
+    tokenizer = NativeTokenizer()
+    messages = [
+        {"role": "system", "content": "inventory " * 75},
+        {"role": "user", "content": "Return only RED."},
+    ]
+    prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+    boundaries = _PrefixCacheBoundaries()(
+        tokenizer, SimpleNamespace(messages=messages, tools=None), prompt, None, {}
+    )
+    assert boundaries == [
+        len(tokenizer.apply_chat_template(messages[:1])),
+        len(tokenizer.apply_chat_template(messages)),
+    ]
+
+
 def _image(identifier, offset, length):
     return SimpleNamespace(
         identifier=identifier,

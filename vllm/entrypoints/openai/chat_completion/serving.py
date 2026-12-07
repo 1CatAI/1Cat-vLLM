@@ -198,12 +198,13 @@ class _PrefixCacheBoundaries:
         kwargs = _PrefixCacheBoundaries._normalize_kwargs(
             tokenizer, chat_template, kwargs
         )
+        if chat_template is not None:
+            kwargs["chat_template"] = chat_template
         try:
             return _token_list(
                 tokenizer.apply_chat_template(
                     messages,
                     tools=tools,
-                    chat_template=chat_template,
                     add_generation_prompt=generation,
                     tokenize=True,
                     **kwargs,
