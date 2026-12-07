@@ -246,7 +246,7 @@ class StagedWriteTensor:
         self._staged_write_cu_lens.clear()
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["output_stride"])
 def _apply_write_kernel(
     output_ptr,
     output_stride,

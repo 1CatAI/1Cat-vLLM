@@ -18,7 +18,7 @@ _TL_RAND_MIN = tl.constexpr(4.6566127342e-10) if HAS_TRITON else 4.6566127342e-1
 _DRAFT_NOISE_SALT = tl.constexpr(1 << 30) if HAS_TRITON else (1 << 30)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["expanded_idx_mapping_ptr"])
 def _temperature_kernel(
     logits_ptr,
     logits_stride,
@@ -179,7 +179,7 @@ def gumbel_block_argmax(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["expanded_idx_mapping_ptr"])
 def _gumbel_sample_kernel(
     local_argmax_ptr,
     local_argmax_stride,

@@ -5,7 +5,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["expanded_idx_mapping_ptr"])
 def _min_p_kernel(
     logits_ptr,
     logits_stride,

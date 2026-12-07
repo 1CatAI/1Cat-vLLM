@@ -22,7 +22,7 @@ from vllm.v1.attention.backends.flash_v100.spec.metadata_contracts import (
 logger = init_logger("vllm.v1.attention.backends.flash_attn_v100")
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["num_query_tokens", "real_num_query_tokens"])  # fmt: skip # noqa: E501
 def _sm70_prepare_smallq_decode_metadata_kernel(
     out_block_table_ptr,
     out_seq_lens_ptr,
