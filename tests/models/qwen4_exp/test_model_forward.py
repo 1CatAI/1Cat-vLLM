@@ -262,11 +262,12 @@ def test_qsa_model_shares_one_topk_indices_buffer(monkeypatch) -> None:
         parallel_config=SimpleNamespace(
             eplb_config=SimpleNamespace(num_redundant_experts=0),
             decode_context_parallel_size=1,
+            dcp_comm_backend="ag_rs",
             tensor_parallel_size=4,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         cache_config=SimpleNamespace(cache_dtype="float16"),
-        compilation_config=SimpleNamespace(mode=0),
+        compilation_config=SimpleNamespace(mode=0, cudagraph_capture_sizes=[]),
         speculative_config=None,
     )
 
@@ -288,7 +289,7 @@ def test_qsa_model_shares_one_topk_indices_buffer(monkeypatch) -> None:
         layer for layer in dcp_model.layers if layer.layer_type == "full_attention"
     ]
     assert dcp_model.dcp_local_indices_buffer.shape == (16, 11)
-    assert dcp_model.dcp_partial_output_buffer.shape == (16, 4, 16)
+    assert dcp_model.dcp_partial_output_buffer.shape == (128, 4, 16)
     assert dcp_model.dcp_partial_lse_buffer.shape == (16, 4)
     assert all(
         layer.dcp_local_indices_buffer is dcp_model.dcp_local_indices_buffer
