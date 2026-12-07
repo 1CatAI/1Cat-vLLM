@@ -22,6 +22,7 @@ import regex as re
 
 REQUIRED_MEMBERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("vllm main extension", re.compile(r"^vllm/_C(?:\.abi3|\.cpython-[^/]+)\.so$")),
+    ("vllm MoE extension", re.compile(r"^vllm/_moe_C(?:\.abi3|\.cpython-[^/]+)\.so$")),
     (
         "vllm stable libtorch extension",
         re.compile(r"^vllm/_C_stable_libtorch(?:\.abi3|\.cpython-[^/]+)\.so$"),
@@ -41,6 +42,21 @@ REQUIRED_MEMBERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "SM70 Flash-Next prefill extension",
         re.compile(r"^vllm/_sm70_flashnext_prefill_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
+    ),
+    (
+        "SM70 27B prefill extension",
+        re.compile(r"^vllm/_sm70_27b_prefill_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
+    ),
+    (
+        "Flash-Next release launcher",
+        re.compile(r"^[^/]+\.data/scripts/serve_flash_next_nvfp4_v100\.sh$"),
+    ),
+    *(
+        (
+            f"Flash-Next TP{tp} draft vocabulary",
+            re.compile(rf"^vllm/assets/sm70_mtp_dynamic_vocab_qwen36_27b_tp{tp}\.pt$"),
+        )
+        for tp in (2, 4)
     ),
     (
         "SM70 H3 W8A16 extension",
