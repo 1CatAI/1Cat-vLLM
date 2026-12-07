@@ -1483,6 +1483,8 @@ def update_eagle_draft_inputs(
 
 
 # Prompt-lookup drafts beside MTP (opt-in: VLLM_SM70_MTP_PROMPT_LOOKUP=1).
-from vllm.v1.worker.gpu.spec_decode import mtp_prompt_lookup as _mtp_prompt_lookup  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode import (  # noqa: E402
+    mtp_prompt_lookup as _mtp_prompt_lookup,
+)
 
 _mtp_prompt_lookup.install(EagleSpeculator)

@@ -27,6 +27,7 @@ first token is MTP's first draft), "always", or "host" (pace the host only).
 from __future__ import annotations
 
 import os
+from typing import Any
 
 import numpy as np
 import torch
@@ -43,7 +44,7 @@ _LOG_EVERY = int(os.environ.get("VLLM_SM70_MTP_PROMPT_LOOKUP_LOG", "0"))
 _CHUNK = 4096
 _MASK = (1 << 64) - 1
 _MUL = 1000003
-_SLOTS: dict[int, "_Hist"] = {}
+_SLOTS: dict[int, _Hist] = {}
 _GEN = [0]
 
 
@@ -133,7 +134,7 @@ class _State:
         self.ar_w = torch.arange(self.w, device=device)
         self.ar_k = torch.arange(self.k, device=device)
         self.hits = torch.zeros((), dtype=torch.int64, device=device)
-        self.pending = None
+        self.pending: tuple[Any, Any, Any, Any, list[int]] | None = None
         self.rounds = 0
         self.offered = 0
         self.rows = 0
@@ -265,6 +266,7 @@ def install(cls) -> None:
         slot = self.req_id_to_index.get(req_id)
         if slot is not None:
             _SLOTS.pop(slot, None)
+        assert original_remove is not None
         return original_remove(self, req_id, *args, **kwargs)
 
     def propose(
@@ -300,9 +302,9 @@ def install(cls) -> None:
             state = self._prompt_lookup_state = _State(self)
         return state.step(input_batch, num_sampled, last_sampled, kwargs, drafts)
 
-    RequestState.add_request = add_request
+    RequestState.add_request = add_request  # type: ignore[method-assign]
     if original_remove is not None:
-        RequestState.remove_request = remove_request
+        RequestState.remove_request = remove_request  # type: ignore[method-assign]
     cls.propose = propose
     cls.requires_host_token_state = True
     cls._prompt_lookup = True

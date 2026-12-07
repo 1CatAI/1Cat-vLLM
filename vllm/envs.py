@@ -11181,9 +11181,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_SM70_MTP_PROMPT_LOOKUP_MIN": env_var(
         lambda: os.getenv("VLLM_SM70_MTP_PROMPT_LOOKUP_MIN", "3"),
-        description=(
-            "Prompt lookup: shortest n-gram match (tokens) that may draft."
-        ),
+        description=("Prompt lookup: shortest n-gram match (tokens) that may draft."),
         category="tuning",
         declared_default="'3'",
         effective_default="'3'",
