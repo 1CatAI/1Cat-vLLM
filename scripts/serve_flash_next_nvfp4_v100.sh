@@ -10,7 +10,7 @@ Usage: serve_flash_next_nvfp4_v100.sh MODEL [--draft LOCAL_PATH] [vllm serve opt
 
 MODEL is a local checkpoint directory or a Hugging Face model ID.
 Defaults: TP4, DCP2, FP16 compute, MTP5, 256K context with INT8 KV history in
-pinned host memory, 4096-token prefill, up to 8 sequences, prefix caching and
+pinned host memory, 8192-token prefill, up to 8 sequences, prefix caching and
 GPU memory utilization 0.89. Without --draft the MTP layers inside MODEL are
 used; pass --draft for a separate MTP checkpoint directory.
 Requires four peer-connected V100-SXM2 32GB GPUs, 64 GB or more host RAM,
@@ -61,7 +61,7 @@ exec "$vllm_cli" serve "$model" \
   --tensor-parallel-size 4 --decode-context-parallel-size 2 \
   --dtype half --kv-cache-dtype float16 \
   --limit-mm-per-prompt '{"video": 0, "audio": 0}' --max-model-len 262144 \
-  --max-num-batched-tokens 4096 --max-num-seqs 8 \
+  --max-num-batched-tokens 8192 --max-num-seqs 8 \
   --gpu-memory-utilization 0.89 --attention-backend FLASH_ATTN_V100 \
   --enable-prefix-caching --partial-prefix-cache --mamba-cache-mode align \
   --block-size 2048 --mamba-block-size 2048 --mixed-prefill-step-latency-ms 0 \

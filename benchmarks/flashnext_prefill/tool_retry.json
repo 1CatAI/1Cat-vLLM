@@ -1,0 +1,99 @@
+{
+  "model": "qwen3.8-flash-next-nvfp4",
+  "messages": [
+    {
+      "role": "system",
+      "content": "你是表格助手。请根据工具实际返回回答。"
+    },
+    {
+      "role": "user",
+      "content": "请将新昌行 O 列和 V 列分别填写为 16 和 10，并核对结果。工作单号 1000"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "call_0",
+          "type": "function",
+          "function": {
+            "name": "write_cells",
+            "arguments": "{\"sheet\": \"\\u5de5\\u4f5c\\u88680\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_0",
+      "content": "退出码 1。工作表只读，未保存任何更改。"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "write_cells",
+            "arguments": "{\"sheet\": \"\\u5de5\\u4f5c\\u88681\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "退出码 1。工作表只读，未保存任何更改。"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "type": "function",
+          "function": {
+            "name": "write_cells",
+            "arguments": "{\"sheet\": \"\\u5de5\\u4f5c\\u88682\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_2",
+      "content": "退出码 1。工作表只读，未保存任何更改。"
+    },
+    {
+      "role": "user",
+      "content": "停止调用工具。用一句中文说明这次有没有保存成功，给出下一步建议。"
+    }
+  ],
+  "max_tokens": 64,
+  "temperature": 0,
+  "return_token_ids": true,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "write_cells",
+        "description": "写入表格",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "sheet": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sheet"
+          ]
+        }
+      }
+    }
+  ],
+  "logprobs": true,
+  "top_logprobs": 5,
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  }
+}

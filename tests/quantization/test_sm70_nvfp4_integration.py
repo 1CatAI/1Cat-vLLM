@@ -17,6 +17,61 @@ from vllm.model_executor.layers.quantization.utils.sm70_layer_workspaces import 
 from vllm.model_executor.models import qwen2_moe
 
 
+@pytest.mark.parametrize(
+    "overlap,rows",
+    [(256, 256), (256, 257), (256, 266), (256, 319), (256, 320), (64, 65)],
+)
+def test_nvfp4_prefill_applies_shared_gate_once(monkeypatch, overlap, rows):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires SM70")
+    from vllm import _sm70_flashnext_prefill_ops as prefill_ops
+    from vllm import envs
+
+    if not prefill_ops.has_sm70_flashnext_prefill_ops():
+        pytest.skip("requires the Flash-Next SM70 prefill operators")
+    monkeypatch.setattr(envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", overlap)
+    monkeypatch.setattr(prefill_ops, "_PACKED_SHARED_GATE_UP", {})
+    monkeypatch.setattr(prefill_ops, "_PENDING_SHARED_GATE_LOGITS", {})
+    kwargs = {"device": "cuda", "dtype": torch.float16}
+    x = torch.zeros(rows, 2560, **kwargs)
+    x[:, 0] = 1
+    x[::2, 1] = 2
+    gu = torch.zeros(320, 2560, **kwargs)
+    gu[:, 0] = 1
+    down = torch.zeros(2560, 160, **kwargs)
+    down[:, 0] = 1
+    gate = torch.zeros(1, 2560, **kwargs)
+    gate[:, 1] = 1
+    shared_output = torch.ops.vllm.qwen38_fn_shared_expert_prefill(
+        x, gu, down, gate, True, True
+    )
+    shared = NS(
+        _layer=NS(down_proj=NS(weight=down), _fn_defer_gate_to_moe=True),
+        _output=[shared_output],
+        _output_idx=0,
+    )
+    # Isolate the shared contribution on a routed path without fused gate+add.
+    layer = NS(
+        sm70_nvfp4_hidden_size=2560,
+        sm70_nvfp4_top_k=10,
+        sm70_fp4_prefill_grouped=Mock(return_value=torch.zeros_like(x)),
+    )
+    method = object.__new__(moe.ModelOptNvFp4SM70MoEMethod)
+    method.apply(
+        layer,
+        x,
+        torch.ones(rows, 10, device="cuda"),
+        torch.zeros(rows, 10, dtype=torch.int32, device="cuda"),
+        shared,
+        x,
+    )
+    expected = torch.nn.functional.silu(x[:, :1].float()) * x[:, 1:2].float().sigmoid()
+    torch.testing.assert_close(
+        shared_output.float(), expected.expand_as(x), rtol=1e-3, atol=5e-4
+    )
+    assert not prefill_ops._PENDING_SHARED_GATE_LOGITS
+
+
 def test_raw_scale_shared_workspace_rejects_microbatching(monkeypatch):
     monkeypatch.setattr(
         fp4_workspace,
