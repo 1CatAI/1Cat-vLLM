@@ -1531,16 +1531,28 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
 | 并发与投机解码 | `max_num_seqs=8` · `max_num_batched_tokens=8192` · MTP k=4 | 单路 315 tok/s，8 并发稳态 1,042 tok/s；可切换为下方 DFlash2-7 |
 | 上下文与 KV 容量 | `max_model_len=1,048,576` · KV FP16 · Mamba SSM FP32 | 4×32GB 实测 GPU KV 1,654,375 token（1M 的 1.58×，262K 的 6.3×） |
 
-## Qwen4-35B-A3B-NVFP4 + DFlash2-7（极限速度）
+## Qwen4-35B-A3B-NVFP4 / FP8 + DFlash2-7（极限速度）
 
-DFlash2 草稿 7 token（block = 8）无需配置任何环境变量，即可在原频 4×16GB 与 4×32GB V100 上开箱即用：短上下文单轮验证延迟低至 **5.2–5.3 ms/轮**（代码/长文 **730–910+ tok/s**，峰值 **1,300+ tok/s**），8K–26K 长上下文稳态 **6.1 ms/轮**（**600–655 tok/s**），C=8 并发达 **990+ tok/s**。
+DFlash2 草稿 7 token（block = 8）无需配置任何环境变量，即可在原频 4×16GB 与 4×32GB V100 上开箱即用：
+
+- **NVFP4（4×16GB 原频 877 MHz）**：短上下文 **`5.23 ms/轮`**（`786–855 tok/s`），`16K` 冷预填 **`15.6K HTTP tok/s`**（GPU 分块 `20K+ tok/s`），`100K` 长上下文 **`6.46 ms/轮`**（`657 tok/s`），稳态并发 **C=2 `8.86 ms`（`839 tok/s`） / C=4 `12.67 ms`（`1,309 tok/s`） / C=8 `19.99 ms`（`1,601 tok/s`）**。
+- **FP8（4×32GB）**：基于 `FAST_K2048_FP8` 与 `w2_fused_1k/m64` 零溢出内核（达 90%+ HBM2 带宽），与 NVFP4 全档位拉齐无断档（4×32GB 1107 MHz 实测：C=1 **`5.22 ms/轮`** / `800 tok/s`，C=2 **`8.79 ms`** / `893 tok/s`，C=4 **`13.01 ms`** / `1,191 tok/s`，C=8 **`20.24 ms`** / `1,516 tok/s`，60K 长文 **`6.22 ms/轮`**）。
 
 ```bash
 # 零配置极简启动（自动适配 4×16GB / 4×32GB 显存容量、1024 分块、FLASH_ATTN_V100、
 # 概率采样 DFlash2-7、前缀缓存、自动工具调用与思考模式解析）
+# NVFP4（4×16GB / 4×32GB 均适用）：
 vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --spec-model /models/Qwen4-35B-A3B-DFlash2 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+
+# 原生 FP8（推荐 4×32GB，权重约 12.4 GiB/卡，同样零环境变量开箱即用）：
+vllm serve /models/Qwen4-35B-A3B-FP8 \
+  --spec-model /models/Qwen4-35B-A3B-DFlash2 \
+  --served-model-name Qwen4-35B-A3B-FP8 \
   --tensor-parallel-size 4 \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code

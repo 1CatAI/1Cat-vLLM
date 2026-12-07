@@ -599,3 +599,124 @@ def test_large_mxfp4_dispatch_matches_reference(device):
         rtol=0,
         atol=3e-3 * reference.abs().max().item(),
     )
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 16, 32, 64])
+def test_fp8_block128_k2048_w13_silu_and_w2_fused_accuracy(device, tokens):
+    """Verify FAST_K2048_FP8 W13 + w2_fused_1k/w2_fused_m64 on Qwen4 TP4 shape."""
+    if not (
+        hasattr(torch.ops._C, "fp8_moe_qpn8_prepack_sm70")
+        and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
+        and hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_sm70")
+    ):
+        pytest.skip("SM70 FP8 skinny W13/W2 ops unavailable")
+    import vllm._sm70_router_C  # noqa: F401
+
+    torch.manual_seed(17 + tokens)
+    num_experts, hidden, inter, top_k = 256, 2048, 128, 8
+    w13_fp8 = (torch.randn((num_experts, 2 * inter, hidden), device=device) * 0.05).to(
+        torch.float8_e4m3fn
+    )
+    w2_fp8 = (torch.randn((num_experts, hidden, inter), device=device) * 0.05).to(
+        torch.float8_e4m3fn
+    )
+    w13_scale = (
+        torch.rand((num_experts, (2 * inter) // 128, hidden // 128), device=device)
+        * 0.5
+        + 0.25
+    ).float()
+    w2_scale = (
+        torch.rand((num_experts, hidden // 128, inter // 128), device=device) * 0.5
+        + 0.25
+    ).float()
+
+    w13_q = torch.ops._C.fp8_moe_qpn8_prepack_sm70(
+        w13_fp8.contiguous().view(torch.uint8)
+    )
+    w2_q = torch.ops._C.fp8_moe_qpn8_prepack_sm70(w2_fp8.contiguous().view(torch.uint8))
+    w13_s = (w13_scale * 256.0).half().contiguous()
+    w2_s = (w2_scale * 256.0).half().contiguous()
+    dummy_g = torch.ones((num_experts,), dtype=torch.float32, device=device)
+
+    x = (
+        torch.randn((tokens, hidden), dtype=torch.float16, device=device) * 0.5
+    ).contiguous()
+    sh_act = (
+        torch.randn((tokens, inter), dtype=torch.float16, device=device) * 0.5
+    ).contiguous()
+    sh_down_w = (
+        torch.randn((hidden, inter), dtype=torch.float16, device=device) * 0.03
+    ).contiguous()
+    sh_gate_w = (
+        torch.randn((hidden,), dtype=torch.float16, device=device) * 0.03
+    ).contiguous()
+
+    # Skewed routing forces cnt > 16 on hot experts for tokens >= 32.
+    probs = 1.0 / (
+        torch.arange(1, num_experts + 1, device=device, dtype=torch.float32) ** 0.9
+    )
+    probs = probs / probs.sum()
+    topk_ids = torch.stack(
+        [torch.multinomial(probs, top_k, replacement=False) for _ in range(tokens)]
+    ).to(torch.int32)
+    topk_weights = (
+        torch.softmax(torch.randn((tokens, top_k), device=device), dim=-1)
+        .float()
+        .contiguous()
+    )
+
+    slots = tokens * top_k
+    perm = torch.empty(slots, dtype=torch.int32, device=device)
+    gids = torch.empty(slots, dtype=torch.int32, device=device)
+    goff = torch.empty(slots + 1, dtype=torch.int32, device=device)
+    torch.ops.vllm_sm70_router.plan_skinny_routes_e256(
+        perm, gids, goff, topk_ids.view(-1)
+    )
+
+    inter_out = torch.empty((slots, inter), dtype=torch.float16, device=device)
+    torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
+        x, w13_q, w13_s, dummy_g, perm, gids, goff, top_k, inter_out, tokens, 8, 2
+    )
+    out = torch.empty((tokens, hidden), dtype=torch.float16, device=device)
+    torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
+        out,
+        inter_out,
+        w2_q,
+        w2_s,
+        dummy_g,
+        topk_weights,
+        perm,
+        gids,
+        goff,
+        x,
+        sh_act,
+        sh_down_w,
+        sh_gate_w,
+        2,
+    )
+
+    w13_ref = w13_fp8.float() * w13_scale.repeat_interleave(
+        128, dim=1
+    ).repeat_interleave(128, dim=2)
+    w2_ref = w2_fp8.float() * w2_scale.repeat_interleave(128, dim=1).repeat_interleave(
+        128, dim=2
+    )
+    xf = x.float()
+    inter_ref = torch.zeros((slots, inter), dtype=torch.float32, device=device)
+    out_ref = (sh_act.float() @ sh_down_w.float().T) * torch.sigmoid(
+        xf @ sh_gate_w.float()
+    ).unsqueeze(-1)
+    for m in range(tokens):
+        for k in range(top_k):
+            e = int(topk_ids[m, k].item())
+            sl = m * top_k + k
+            gu = xf[m] @ w13_ref[e].T
+            inter_ref[sl] = torch.nn.functional.silu(gu[:inter]) * gu[inter:]
+            out_ref[m] += (inter_out[sl].float() @ w2_ref[e].T) * topk_weights[m, k]
+
+    w13_rel = (inter_out.float() - inter_ref).norm().item() / (
+        inter_ref.norm().item() + 1e-8
+    )
+    w2_rel = (out.float() - out_ref).norm().item() / (out_ref.norm().item() + 1e-8)
+    assert w13_rel < 2e-3
+    assert w2_rel < 2e-3

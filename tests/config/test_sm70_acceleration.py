@@ -495,3 +495,16 @@ def test_report_never_evaluates_legacy_getters(config, monkeypatch):
         envs, "__getattr__", Mock(side_effect=AssertionError("report env attribute"))
     )
     assert acc.build_report(config) == expected
+
+
+def test_batch_gemm_default_is_ok_on_16gb_sm70(config, monkeypatch):
+    from vllm.config import sm70_runtime
+
+    monkeypatch.setattr(
+        sm70_runtime, "_min_participating_device_bytes", lambda _cfg: 16 * 2**30
+    )
+    config.kernel_config.layer_execution.batch_gemm_layouts = False
+    report = acc.log_and_validate(config)
+    assert report["paths"]["batch_gemm"]["enabled"] is True
+    assert report["paths"]["batch_gemm"]["reason"] is None
+    assert not report["expected_failures"]
