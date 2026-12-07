@@ -588,6 +588,10 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
             "paths": {},
         }
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.config.sm70_runtime import (
+        _SM70_BATCH_LAYOUT_MIN_DEVICE_BYTES,
+        _min_participating_device_bytes,
+    )
     from vllm.config.vllm import (
         _SM70_BATCH_GEMM_DEFAULTS,
         _SM70_DFLASH2_VERIFIER_DEFAULTS,
@@ -756,9 +760,19 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         else f"contract_mismatch:tensor_parallel_size={tp}≠4",
         tp=tp,
     )
+    batch_gemm_defaults = dict(_SM70_BATCH_GEMM_DEFAULTS)
+    try:
+        min_device_bytes = _min_participating_device_bytes(cfg)
+    except Exception:
+        min_device_bytes = None
+    if (
+        min_device_bytes is not None
+        and min_device_bytes < _SM70_BATCH_LAYOUT_MIN_DEVICE_BYTES
+    ):
+        batch_gemm_defaults["VLLM_SM70_BATCH_GEMM_LAYOUTS"] = "0"
     for name, defaults, reason in (
         ("dflash2_verifier", _SM70_DFLASH2_VERIFIER_DEFAULTS, _dflash_reason(cfg)),
-        ("batch_gemm", _SM70_BATCH_GEMM_DEFAULTS, None),
+        ("batch_gemm", batch_gemm_defaults, None),
     ):
         if name == "dflash2_verifier":
             from vllm.config.sm70_dflash2 import (

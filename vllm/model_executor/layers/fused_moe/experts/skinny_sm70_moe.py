@@ -347,9 +347,9 @@ def skinny_w1_splitk(num_tokens: int, hidden_dim: int, scale_mode: int = 0) -> i
         # Empirically tuned on SM70 (V100) for Qwen4-35B-A3B (E=256, K=2048,
         # N_half=128, topk=8) across DFlash2-7 decode widths M=8,16,24,32,48,64.
         if scale_mode == 2:
-            # Block-128x128 FP8: sk=16 at M<=12 (-2.7us),
-            # sk=8 at M>=13 (-11.5us at M=16).
-            return 16 if num_tokens <= 12 else 8
+            # Block-128x128 FP8: FAST_K2048_FP8 splitk=8 (8 KB SMEM, 3-4 CTAs/SM,
+            # software-prefetched uint4 + 16-row reuse) wins across M=1..64.
+            return 8
         if 6 <= num_tokens <= 12:
             return 8
         if 13 <= num_tokens <= 28:
@@ -991,7 +991,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             ws["num_tiles"],
             ws_act,
             ws["accum_f32"],
-            self._w13_scale_mode,
+            getattr(self, "_w13_scale_mode", self._scale_mode),
             sh_c,
             gl_c,
             scale_0125,
@@ -1107,7 +1107,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 inter,
                 num_tokens,
                 w1_splitk,
-                self._w13_scale_mode,
+                getattr(self, "_w13_scale_mode", self._scale_mode),
             )
         else:
             y13 = torch.empty(

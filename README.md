@@ -1533,16 +1533,28 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
 | Concurrency and speculation | `max_num_seqs=8` · `max_num_batched_tokens=8192` · MTP k=4 | 315 tok/s single request, 1,042 tok/s steady at C=8; switch to DFlash2-7 below |
 | Context and KV | `max_model_len=1,048,576` · KV FP16 · Mamba SSM FP32 | 1,654,375 GPU KV tokens on 4×32GB (1.58× of 1M, 6.3× of 262K) |
 
-## Qwen4-35B-A3B-NVFP4 + DFlash2-7 (Maximum Speed)
+## Qwen4-35B-A3B-NVFP4 / FP8 + DFlash2-7 (Maximum Speed)
 
-DFlash2 with seven draft tokens (block = 8) works out of the box on both 4×16GB and 4×32GB V100s at stock clocks, reaching **5.2–5.3 ms/round** (`730–910+ tok/s`, peak `1,300+ tok/s`) on short contexts, **6.1 ms/round** (`600–655 tok/s`) at 8K–26K contexts, and **990+ tok/s at C=8**—with zero manual environment variables required.
+DFlash2 with seven draft tokens (block = 8) works out of the box on both 4×16GB and 4×32GB V100s with zero manual environment variables:
+
+- **NVFP4 (4×16GB, stock 877 MHz)**: **`5.23 ms/round`** (`786–855 tok/s`) on short contexts, **`15.6K HTTP tok/s`** cold `16K` prefill (`20K+ GPU tok/s` chunk), **`6.46 ms/round`** (`657 tok/s`) at `100K` context, and steady concurrency **C=2 `8.86 ms` (`839 tok/s`) / C=4 `12.67 ms` (`1,309 tok/s`) / C=8 `19.99 ms` (`1,601 tok/s`)**.
+- **FP8 (4×32GB)**: Powered by zero-spill `FAST_K2048_FP8` and `w2_fused_1k/m64` kernels (90%+ HBM2 roofline) with near-parity to NVFP4 across all concurrencies (4×32GB @ 1107 MHz: C=1 **`5.22 ms/round`** / `800 tok/s`, C=2 **`8.79 ms`** / `893 tok/s`, C=4 **`13.01 ms`** / `1,191 tok/s`, C=8 **`20.24 ms`** / `1,516 tok/s`, 60K context **`6.22 ms/round`**).
 
 ```bash
 # Zero-config launch (auto-tunes 4×16GB / 4×32GB KV budget, 1024-token blocks,
 # FLASH_ATTN_V100, probabilistic DFlash2-7, prefix cache, tool & reasoning parsers)
+# NVFP4 (4×16GB or 4×32GB):
 vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --spec-model /models/Qwen4-35B-A3B-DFlash2 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 --port 8000 \
+  --trust-remote-code
+
+# Native FP8 (recommended on 4×32GB, ~12.4 GiB weights/rank, same zero-config UX):
+vllm serve /models/Qwen4-35B-A3B-FP8 \
+  --spec-model /models/Qwen4-35B-A3B-DFlash2 \
+  --served-model-name Qwen4-35B-A3B-FP8 \
   --tensor-parallel-size 4 \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code

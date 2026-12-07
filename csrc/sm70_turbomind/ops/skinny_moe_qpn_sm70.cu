@@ -784,11 +784,14 @@ __global__ void __launch_bounds__(
   constexpr int MMAX = 8;
   constexpr bool FAST_K2048_VEC4 =
       K2048_SPEC && (SPLITK == 8) && (SCALE_MODE == SCALE_NVFP4_FP8_16_VEC4);
+  constexpr bool FAST_K2048_FP8 =
+      K2048_SPEC && (SPLITK == 8) && (SCALE_MODE == SCALE_FP8_BLOCK_128);
   constexpr bool DUAL_CS =
       (SPLITK <= 8) && !(SPLITK == 8 && SCALE_MODE == SCALE_NVFP4_FP8_16_VEC4);
-  __shared__ std::conditional_t<FAST_K2048_VEC4, W13K2048Vec4Smem,
-                                W13GeneralSmem<SPLITK, DUAL_CS>>
-      smem_storage;
+  __shared__
+      std::conditional_t<FAST_K2048_VEC4 || FAST_K2048_FP8, W13K2048Vec4Smem,
+                         W13GeneralSmem<SPLITK, DUAL_CS>>
+          smem_storage;
 
   if constexpr (FAST_K2048_VEC4) {
     auto& cs = smem_storage.cs;
@@ -1216,6 +1219,344 @@ __global__ void __launch_bounds__(
                 __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
           }
         }
+      }
+    }
+  } else if constexpr (FAST_K2048_FP8) {
+    // Specialized K=2048, N_half=128, SPLITK=8, topk=8 block-128 FP8 path:
+    // uses 8 KB W13K2048Vec4Smem, ping-pong uint4 loads (half the live weight
+    // regs -> STACK: 0), and 16-row weight reuse for C=2..8 hot experts.
+    auto& cs = smem_storage.cs;
+    const int grp = blockIdx.y;
+    const int beg = __ldg(goff + grp);
+    const int cnt = __ldg(goff + grp + 1) - beg;
+    if (cnt <= 0) return;
+    const int e = __ldg(gids + grp);
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int qp = (lane >> 2) & 3;
+    const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const uint4* cb_g = reinterpret_cast<const uint4*>(qcodes) +
+                        (((size_t)e * 8 + blockIdx.x) * 128 + warp * 16) * 32 +
+                        lane;
+    const uint4* cb_u =
+        reinterpret_cast<const uint4*>(qcodes) +
+        (((size_t)e * 8 + blockIdx.x + 4) * 128 + warp * 16) * 32 + lane;
+    const half* scales_fp8 = reinterpret_cast<const half*>(qscales);
+    const half sg0_h = __ldg(scales_fp8 + (size_t)e * 32 + warp * 2);
+    const half sg1_h = __ldg(scales_fp8 + (size_t)e * 32 + warp * 2 + 1);
+    const half su0_h = __ldg(scales_fp8 + (size_t)e * 32 + 16 + warp * 2);
+    const half su1_h = __ldg(scales_fp8 + (size_t)e * 32 + 16 + warp * 2 + 1);
+
+    const int swz = (lane & 1) << 2;
+    const int col0 = qp * 8 + (((lane >> 1) & 1) << 1);
+    const int c0_swz = col0 ^ swz;
+    const int c4_swz = (col0 + 4) ^ swz;
+
+    if (!MULTI_ROW_SPEC || __builtin_expect(cnt <= 8, 1)) {
+      int tok_r;
+      {
+        const int s_init = (lane < cnt) ? __ldg(perm + beg + lane) : 0;
+        const int slot0 = __shfl_sync(0xffffffffu, s_init, 0);
+        const int slot_r = __shfl_sync(0xffffffffu, s_init, r);
+        tok_r = ((r < cnt) ? slot_r : slot0) >> 3;
+      }
+      const uint4* xr4 =
+          reinterpret_cast<const uint4*>(x + (size_t)tok_r * 2048 + warp * 256);
+
+      float cg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      float cu[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+      // Ping-pong prefetch: only 8 weight regs (qg + qu) live at once ->
+      // STACK:0
+      uint4 qg = __ldcs(cb_g);
+      uint4 qu = __ldcs(cb_u);
+
+      // First K=128 block (g=0..7): accumulate unscaled, apply FP32 scale once.
+#pragma unroll
+      for (int step = 0; step < 8; ++step) {
+        const uint4 a0 = __ldg(xr4 + step * 2 + 0);
+        const uint4 a1 = __ldg(xr4 + step * 2 + 1);
+        half2 bw[4];
+        const unsigned* B = reinterpret_cast<const unsigned*>(bw);
+        fp8x8_to_half2x4(make_uint2(qg.x, qg.y), bw);
+        SKINNY_MMA_8N8K4(cg, a0.x, a0.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cg, a0.z, a0.w, B[2], B[3]);
+        fp8x8_to_half2x4(make_uint2(qg.z, qg.w), bw);
+        SKINNY_MMA_8N8K4(cg, a1.x, a1.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cg, a1.z, a1.w, B[2], B[3]);
+        qg = __ldcs(cb_g + (size_t)(step + 1) * 32);
+
+        fp8x8_to_half2x4(make_uint2(qu.x, qu.y), bw);
+        SKINNY_MMA_8N8K4(cu, a0.x, a0.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cu, a0.z, a0.w, B[2], B[3]);
+        fp8x8_to_half2x4(make_uint2(qu.z, qu.w), bw);
+        SKINNY_MMA_8N8K4(cu, a1.x, a1.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cu, a1.z, a1.w, B[2], B[3]);
+        qu = __ldcs(cb_u + (size_t)(step + 1) * 32);
+      }
+      const float sc_g0 = __half2float(sg0_h);
+      const float sc_u0 = __half2float(su0_h);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        cg[i] *= sc_g0;
+        cu[i] *= sc_u0;
+      }
+
+      // Second K=128 block (g=8..15): fold FP16 scale into dequant (0 extra
+      // acc).
+      const half2 scg1 = __halves2half2(sg1_h, sg1_h);
+      const half2 scu1 = __halves2half2(su1_h, su1_h);
+#pragma unroll
+      for (int step = 8; step < 16; ++step) {
+        const uint4 a0 = __ldg(xr4 + step * 2 + 0);
+        const uint4 a1 = __ldg(xr4 + step * 2 + 1);
+        half2 bw[4];
+        const unsigned* B = reinterpret_cast<const unsigned*>(bw);
+        fp8x8_to_half2x4_scaled(make_uint2(qg.x, qg.y), scg1, bw);
+        SKINNY_MMA_8N8K4(cg, a0.x, a0.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cg, a0.z, a0.w, B[2], B[3]);
+        fp8x8_to_half2x4_scaled(make_uint2(qg.z, qg.w), scg1, bw);
+        SKINNY_MMA_8N8K4(cg, a1.x, a1.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cg, a1.z, a1.w, B[2], B[3]);
+        if (step + 1 < 16) {
+          qg = __ldcs(cb_g + (size_t)(step + 1) * 32);
+        }
+
+        fp8x8_to_half2x4_scaled(make_uint2(qu.x, qu.y), scu1, bw);
+        SKINNY_MMA_8N8K4(cu, a0.x, a0.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cu, a0.z, a0.w, B[2], B[3]);
+        fp8x8_to_half2x4_scaled(make_uint2(qu.z, qu.w), scu1, bw);
+        SKINNY_MMA_8N8K4(cu, a1.x, a1.y, B[0], B[1]);
+        SKINNY_MMA_8N8K4(cu, a1.z, a1.w, B[2], B[3]);
+        if (step + 1 < 16) {
+          qu = __ldcs(cb_u + (size_t)(step + 1) * 32);
+        }
+      }
+
+      if (lane < 16) {
+        const int r0 = lane & 1, r2 = r0 + 2;
+        *reinterpret_cast<float2*>(&cs[warp][r0 * 32 + c0_swz]) =
+            make_float2(cg[0], cg[1]);
+        *reinterpret_cast<float2*>(&cs[warp][r0 * 32 + c4_swz]) =
+            make_float2(cg[4], cg[5]);
+        *reinterpret_cast<float2*>(&cs[warp][r2 * 32 + c0_swz]) =
+            make_float2(cg[2], cg[3]);
+        *reinterpret_cast<float2*>(&cs[warp][r2 * 32 + c4_swz]) =
+            make_float2(cg[6], cg[7]);
+        *reinterpret_cast<float2*>(&cs[warp][128 + r0 * 32 + c0_swz]) =
+            make_float2(cu[0], cu[1]);
+        *reinterpret_cast<float2*>(&cs[warp][128 + r0 * 32 + c4_swz]) =
+            make_float2(cu[4], cu[5]);
+        *reinterpret_cast<float2*>(&cs[warp][128 + r2 * 32 + c0_swz]) =
+            make_float2(cu[2], cu[3]);
+        *reinterpret_cast<float2*>(&cs[warp][128 + r2 * 32 + c4_swz]) =
+            make_float2(cu[6], cu[7]);
+      }
+      __syncthreads();
+      const int beg_e = ld_nc_s32_nocse(goff + blockIdx.y);
+      const int cnt_e = ld_nc_s32_nocse(goff + blockIdx.y + 1) - beg_e;
+      if (tid < 128) {
+        const int row = warp;
+        if (row < cnt_e) {
+          const int out_slot = __ldg(perm + beg_e + row);
+          const int idx_g = row * 32 + (lane ^ ((row & 1) << 2));
+          float vg = 0.f, vu = 0.f;
+#pragma unroll
+          for (int w = 0; w < 8; ++w) {
+            vg += cs[w][idx_g];
+            vu += cs[w][128 + idx_g];
+          }
+          const float gf = __half2float(__float2half_rn(vg));
+          const float uf = __half2float(__float2half_rn(vu));
+          inter_slots[(size_t)out_slot * N_half + (size_t)blockIdx.x * 32 +
+                      lane] =
+              __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
+        }
+      }
+      if (cnt_e > 4) {
+        __syncthreads();
+        if (lane >= 16) {
+          const int r0 = lane & 1, r2 = r0 + 2;
+          *reinterpret_cast<float2*>(&cs[warp][r0 * 32 + c0_swz]) =
+              make_float2(cg[0], cg[1]);
+          *reinterpret_cast<float2*>(&cs[warp][r0 * 32 + c4_swz]) =
+              make_float2(cg[4], cg[5]);
+          *reinterpret_cast<float2*>(&cs[warp][r2 * 32 + c0_swz]) =
+              make_float2(cg[2], cg[3]);
+          *reinterpret_cast<float2*>(&cs[warp][r2 * 32 + c4_swz]) =
+              make_float2(cg[6], cg[7]);
+          *reinterpret_cast<float2*>(&cs[warp][128 + r0 * 32 + c0_swz]) =
+              make_float2(cu[0], cu[1]);
+          *reinterpret_cast<float2*>(&cs[warp][128 + r0 * 32 + c4_swz]) =
+              make_float2(cu[4], cu[5]);
+          *reinterpret_cast<float2*>(&cs[warp][128 + r2 * 32 + c0_swz]) =
+              make_float2(cu[2], cu[3]);
+          *reinterpret_cast<float2*>(&cs[warp][128 + r2 * 32 + c4_swz]) =
+              make_float2(cu[6], cu[7]);
+        }
+        __syncthreads();
+        if (tid < 128) {
+          const int row = 4 + warp;
+          if (row < cnt_e) {
+            const int out_slot = __ldg(perm + beg_e + row);
+            const int idx_g = warp * 32 + (lane ^ ((warp & 1) << 2));
+            float vg = 0.f, vu = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+              vg += cs[w][idx_g];
+              vu += cs[w][128 + idx_g];
+            }
+            const float gf = __half2float(__float2half_rn(vg));
+            const float uf = __half2float(__float2half_rn(vu));
+            inter_slots[(size_t)out_slot * N_half + (size_t)blockIdx.x * 32 +
+                        lane] =
+                __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
+          }
+        }
+      }
+      return;
+    }
+
+    if constexpr (MULTI_ROW_SPEC) {
+      // Multi-row path (cnt > 8, topk == 8): 16 rows per weight read with
+      // single-buffer weight loads (4 weight regs live -> STACK: 0).
+      const half2 scg0 = __halves2half2(sg0_h, sg0_h);
+      const half2 scu0 = __halves2half2(su0_h, su0_h);
+      const half2 scg1 = __halves2half2(sg1_h, sg1_h);
+      const half2 scu1 = __halves2half2(su1_h, su1_h);
+      const bool cache_w = (cnt > 16);
+#pragma unroll 1
+      for (int base = 0; base < cnt; base += 16) {
+        if (base > 0) __syncthreads();
+        const int rem = cnt - base;
+        const int rows0 = min(8, rem);
+        const int rows1 = (rem > 8) ? min(8, rem - 8) : 0;
+        const int s_lo = (lane < rows0) ? __ldg(perm + beg + base + lane) : 0;
+        const int slot0_lo = __shfl_sync(0xffffffffu, s_lo, 0);
+        const int slot_r_lo = __shfl_sync(0xffffffffu, s_lo, r);
+        const int tok0 = ((r < rows0) ? slot_r_lo : slot0_lo) >> 3;
+        const uint4* xr0 = reinterpret_cast<const uint4*>(
+            x + (size_t)tok0 * 2048 + warp * 256);
+
+        float cg0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float cu0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float cg1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float cu1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        int s_hi = 0;
+        const uint4* xr1 = xr0;
+        if (rows1 > 0) {
+          s_hi = (lane < rows1) ? __ldg(perm + beg + base + 8 + lane) : 0;
+          const int slot0_hi = __shfl_sync(0xffffffffu, s_hi, 0);
+          const int slot_r_hi = __shfl_sync(0xffffffffu, s_hi, r);
+          const int tok1 = ((r < rows1) ? slot_r_hi : slot0_hi) >> 3;
+          xr1 = reinterpret_cast<const uint4*>(x + (size_t)tok1 * 2048 +
+                                               warp * 256);
+        }
+
+#pragma unroll 1
+        for (int step = 0; step < 16; ++step) {
+          const half2 scg = (step < 8) ? scg0 : scg1;
+          const half2 scu = (step < 8) ? scu0 : scu1;
+          const uint4 qg = cache_w ? __ldg(cb_g + (size_t)step * 32)
+                                   : __ldcs(cb_g + (size_t)step * 32);
+          half2 bw[4];
+          const unsigned* B = reinterpret_cast<const unsigned*>(bw);
+          {
+            const uint4 a0 = __ldg(xr0 + step * 2 + 0);
+            fp8x8_to_half2x4_scaled(make_uint2(qg.x, qg.y), scg, bw);
+            SKINNY_MMA_8N8K4(cg0, a0.x, a0.y, B[0], B[1]);
+            SKINNY_MMA_8N8K4(cg0, a0.z, a0.w, B[2], B[3]);
+            if (rows1 > 0) {
+              const uint4 b0 = __ldg(xr1 + step * 2 + 0);
+              SKINNY_MMA_8N8K4(cg1, b0.x, b0.y, B[0], B[1]);
+              SKINNY_MMA_8N8K4(cg1, b0.z, b0.w, B[2], B[3]);
+            }
+          }
+          {
+            const uint4 a1 = __ldg(xr0 + step * 2 + 1);
+            fp8x8_to_half2x4_scaled(make_uint2(qg.z, qg.w), scg, bw);
+            SKINNY_MMA_8N8K4(cg0, a1.x, a1.y, B[0], B[1]);
+            SKINNY_MMA_8N8K4(cg0, a1.z, a1.w, B[2], B[3]);
+            if (rows1 > 0) {
+              const uint4 b1 = __ldg(xr1 + step * 2 + 1);
+              SKINNY_MMA_8N8K4(cg1, b1.x, b1.y, B[0], B[1]);
+              SKINNY_MMA_8N8K4(cg1, b1.z, b1.w, B[2], B[3]);
+            }
+          }
+          const uint4 qu = cache_w ? __ldg(cb_u + (size_t)step * 32)
+                                   : __ldcs(cb_u + (size_t)step * 32);
+          {
+            const uint4 a0 = __ldg(xr0 + step * 2 + 0);
+            fp8x8_to_half2x4_scaled(make_uint2(qu.x, qu.y), scu, bw);
+            SKINNY_MMA_8N8K4(cu0, a0.x, a0.y, B[0], B[1]);
+            SKINNY_MMA_8N8K4(cu0, a0.z, a0.w, B[2], B[3]);
+            if (rows1 > 0) {
+              const uint4 b0 = __ldg(xr1 + step * 2 + 0);
+              SKINNY_MMA_8N8K4(cu1, b0.x, b0.y, B[0], B[1]);
+              SKINNY_MMA_8N8K4(cu1, b0.z, b0.w, B[2], B[3]);
+            }
+          }
+          {
+            const uint4 a1 = __ldg(xr0 + step * 2 + 1);
+            fp8x8_to_half2x4_scaled(make_uint2(qu.z, qu.w), scu, bw);
+            SKINNY_MMA_8N8K4(cu0, a1.x, a1.y, B[0], B[1]);
+            SKINNY_MMA_8N8K4(cu0, a1.z, a1.w, B[2], B[3]);
+            if (rows1 > 0) {
+              const uint4 b1 = __ldg(xr1 + step * 2 + 1);
+              SKINNY_MMA_8N8K4(cu1, b1.x, b1.y, B[0], B[1]);
+              SKINNY_MMA_8N8K4(cu1, b1.z, b1.w, B[2], B[3]);
+            }
+          }
+        }
+
+        auto flush_block = [&](const float (&cg)[8], const float (&cu)[8],
+                               int blk_rows, int s_vec) {
+#pragma unroll 1
+          for (int p = 0; p < blk_rows; p += 4) {
+            __syncthreads();
+            if ((lane >= 16) == (p >= 4)) {
+              const int r0 = lane & 1, r2 = r0 + 2;
+              *reinterpret_cast<float2*>(&cs[warp][r0 * 32 + c0_swz]) =
+                  make_float2(cg[0], cg[1]);
+              *reinterpret_cast<float2*>(&cs[warp][r0 * 32 + c4_swz]) =
+                  make_float2(cg[4], cg[5]);
+              *reinterpret_cast<float2*>(&cs[warp][r2 * 32 + c0_swz]) =
+                  make_float2(cg[2], cg[3]);
+              *reinterpret_cast<float2*>(&cs[warp][r2 * 32 + c4_swz]) =
+                  make_float2(cg[6], cg[7]);
+              *reinterpret_cast<float2*>(&cs[warp][128 + r0 * 32 + c0_swz]) =
+                  make_float2(cu[0], cu[1]);
+              *reinterpret_cast<float2*>(&cs[warp][128 + r0 * 32 + c4_swz]) =
+                  make_float2(cu[4], cu[5]);
+              *reinterpret_cast<float2*>(&cs[warp][128 + r2 * 32 + c0_swz]) =
+                  make_float2(cu[2], cu[3]);
+              *reinterpret_cast<float2*>(&cs[warp][128 + r2 * 32 + c4_swz]) =
+                  make_float2(cu[6], cu[7]);
+            }
+            __syncthreads();
+            if (tid < 128) {
+              const int row = p + warp;
+              const int out_slot = __shfl_sync(0xffffffffu, s_vec, row);
+              if (row < blk_rows) {
+                const int idx_g = warp * 32 + (lane ^ ((warp & 1) << 2));
+                float vg = 0.f, vu = 0.f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                  vg += cs[w][idx_g];
+                  vu += cs[w][128 + idx_g];
+                }
+                const float gf = __half2float(__float2half_rn(vg));
+                const float uf = __half2float(__float2half_rn(vu));
+                inter_slots[(size_t)out_slot * N_half +
+                            (size_t)blockIdx.x * 32 + lane] =
+                    __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
+              }
+            }
+          }
+        };
+        flush_block(cg0, cu0, rows0, s_lo);
+        if (rows1 > 0) flush_block(cg1, cu1, rows1, s_hi);
       }
     }
   } else {
@@ -2210,16 +2551,26 @@ __global__ void __launch_bounds__(128, 8) skinny_nvfp4_moe_qpn_w2_fused_1k(
     my_inc = 1u;
   } else {
     const int kW2Sp = static_cast<int>(gridDim.y) - 1;
+    const half* scales_fp8 = reinterpret_cast<const half*>(qscales);
     for (int grp = static_cast<int>(blockIdx.y) - 1; grp < num_slots;
          grp += kW2Sp) {
       const int beg = __ldg(goff + grp);
       const int cnt = __ldg(goff + grp + 1) - beg;
       if (cnt <= 0) break;
       const int e = __ldg(gids + grp);
-      const float gscale_f = __ldg(gscales + e);
-      const bool fold256 = (fabsf(gscale_f) < 0.015f);
+      const float gscale_f =
+          (SCALE_MODE == SCALE_FP8_BLOCK_128) ? 1.f : __ldg(gscales + e);
+      const bool fold256 =
+          (SCALE_MODE != SCALE_FP8_BLOCK_128) && (fabsf(gscale_f) < 0.015f);
       const half2 gm2 =
-          __float2half2_rn(gscale_f * (fold256 ? 4194304.f : 16384.f));
+          (SCALE_MODE == SCALE_FP8_BLOCK_128)
+              ? __float2half2_rn(1.f)
+              : __float2half2_rn(gscale_f * (fold256 ? 4194304.f : 16384.f));
+      float fp8_sc_f = 1.f;
+      if constexpr (SCALE_MODE == SCALE_FP8_BLOCK_128) {
+        fp8_sc_f =
+            __half2float(__ldg(scales_fp8 + (size_t)e * 16 + (tile >> 2)));
+      }
 
       // T <= 8 with unique top-k experts per token guarantees cnt <= 8.
       const int rows = cnt;
@@ -2229,7 +2580,34 @@ __global__ void __launch_bounds__(128, 8) skinny_nvfp4_moe_qpn_w2_fused_1k(
           inter + (size_t)((r < rows) ? my_slot : slot0) * kInter);
       float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-      if constexpr (SCALE_MODE == SCALE_NVFP4_FP8_16_VEC4) {
+      if constexpr (SCALE_MODE == SCALE_FP8_BLOCK_128) {
+        const uint4* cb_fp8 = reinterpret_cast<const uint4*>(qcodes) +
+                              ((size_t)e * kNTiles + tile) * 8 * 32 + lane;
+        uint4 q0 = __ldcs(cb_fp8);
+        uint4 q1 = __ldcs(cb_fp8 + 32);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+          const uint4 q = q0;
+          q0 = q1;
+          if (g + 2 < 8) {
+            q1 = __ldcs(cb_fp8 + (size_t)(g + 2) * 32);
+          }
+          half2 bq[4];
+          const unsigned* B = reinterpret_cast<const unsigned*>(bq);
+          {
+            const uint4 a01 = __ldg(xr4 + g * 2 + 0);
+            fp8x8_to_half2x4(make_uint2(q.x, q.y), bq);
+            SKINNY_MMA_8N8K4(c, a01.x, a01.y, B[0], B[1]);
+            SKINNY_MMA_8N8K4(c, a01.z, a01.w, B[2], B[3]);
+          }
+          {
+            const uint4 a23 = __ldg(xr4 + g * 2 + 1);
+            fp8x8_to_half2x4(make_uint2(q.z, q.w), bq);
+            SKINNY_MMA_8N8K4(c, a23.x, a23.y, B[0], B[1]);
+            SKINNY_MMA_8N8K4(c, a23.z, a23.w, B[2], B[3]);
+          }
+        }
+      } else if constexpr (SCALE_MODE == SCALE_NVFP4_FP8_16_VEC4) {
         const uint4* cb_v4 = reinterpret_cast<const uint4*>(qcodes) +
                              ((size_t)e * kNTiles + tile) * 4 * 32 + lane;
         const uint32_t* sb_v4 = reinterpret_cast<const uint32_t*>(qscales) +
@@ -2290,17 +2668,32 @@ __global__ void __launch_bounds__(128, 8) skinny_nvfp4_moe_qpn_w2_fused_1k(
       const int row0 = ((lane & 16) ? 4 : 0) | (lane & 1);
       const int row2 = row0 | 2;
       const int cc = qp * 8 + (((lane >> 1) & 1) << 1);
-      if (row0 < rows) {
-        *reinterpret_cast<half2*>(&s_y[warp][row0][cc]) =
-            __floats2half2_rn(c[0], c[1]);
-        *reinterpret_cast<half2*>(&s_y[warp][row0][cc + 4]) =
-            __floats2half2_rn(c[4], c[5]);
-      }
-      if (row2 < rows) {
-        *reinterpret_cast<half2*>(&s_y[warp][row2][cc]) =
-            __floats2half2_rn(c[2], c[3]);
-        *reinterpret_cast<half2*>(&s_y[warp][row2][cc + 4]) =
-            __floats2half2_rn(c[6], c[7]);
+      if constexpr (SCALE_MODE == SCALE_FP8_BLOCK_128) {
+        if (row0 < rows) {
+          *reinterpret_cast<half2*>(&s_y[warp][row0][cc]) =
+              __floats2half2_rn(c[0] * fp8_sc_f, c[1] * fp8_sc_f);
+          *reinterpret_cast<half2*>(&s_y[warp][row0][cc + 4]) =
+              __floats2half2_rn(c[4] * fp8_sc_f, c[5] * fp8_sc_f);
+        }
+        if (row2 < rows) {
+          *reinterpret_cast<half2*>(&s_y[warp][row2][cc]) =
+              __floats2half2_rn(c[2] * fp8_sc_f, c[3] * fp8_sc_f);
+          *reinterpret_cast<half2*>(&s_y[warp][row2][cc + 4]) =
+              __floats2half2_rn(c[6] * fp8_sc_f, c[7] * fp8_sc_f);
+        }
+      } else {
+        if (row0 < rows) {
+          *reinterpret_cast<half2*>(&s_y[warp][row0][cc]) =
+              __floats2half2_rn(c[0], c[1]);
+          *reinterpret_cast<half2*>(&s_y[warp][row0][cc + 4]) =
+              __floats2half2_rn(c[4], c[5]);
+        }
+        if (row2 < rows) {
+          *reinterpret_cast<half2*>(&s_y[warp][row2][cc]) =
+              __floats2half2_rn(c[2], c[3]);
+          *reinterpret_cast<half2*>(&s_y[warp][row2][cc + 4]) =
+              __floats2half2_rn(c[6], c[7]);
+        }
       }
       __syncwarp();
       // Full-sector 64B coalesced STG.128 writes (4 lanes = 2 full 32B L2
@@ -2593,21 +2986,27 @@ __global__ void __launch_bounds__(128, 6) skinny_moe_qpn_w2_fused_m64(
         if constexpr (SCALE_MODE == SCALE_FP8_BLOCK_128) {
           const uint4* cb_fp8 = reinterpret_cast<const uint4*>(qcodes) +
                                 ((size_t)e * kNTiles + tile) * 8 * 32 + lane;
+          uint4 q0 = reuse_l1 ? __ldg(cb_fp8) : __ldcs(cb_fp8);
+          uint4 q1 = reuse_l1 ? __ldg(cb_fp8 + 32) : __ldcs(cb_fp8 + 32);
 #pragma unroll
           for (int g = 0; g < 8; ++g) {
-            const uint4 q4 = reuse_l1 ? __ldg(cb_fp8 + (size_t)g * 32)
-                                      : __ldcs(cb_fp8 + (size_t)g * 32);
+            const uint4 q = q0;
+            q0 = q1;
+            if (g + 2 < 8) {
+              q1 = reuse_l1 ? __ldg(cb_fp8 + (size_t)(g + 2) * 32)
+                            : __ldcs(cb_fp8 + (size_t)(g + 2) * 32);
+            }
             half2 bq[4];
             const unsigned* B = reinterpret_cast<const unsigned*>(bq);
             {
               const uint4 a01 = __ldg(xr4 + g * 2 + 0);
-              fp8x8_to_half2x4(make_uint2(q4.x, q4.y), bq);
+              fp8x8_to_half2x4(make_uint2(q.x, q.y), bq);
               SKINNY_MMA_8N8K4(c, a01.x, a01.y, B[0], B[1]);
               SKINNY_MMA_8N8K4(c, a01.z, a01.w, B[2], B[3]);
             }
             {
               const uint4 a23 = __ldg(xr4 + g * 2 + 1);
-              fp8x8_to_half2x4(make_uint2(q4.z, q4.w), bq);
+              fp8x8_to_half2x4(make_uint2(q.z, q.w), bq);
               SKINNY_MMA_8N8K4(c, a23.x, a23.y, B[0], B[1]);
               SKINNY_MMA_8N8K4(c, a23.z, a23.w, B[2], B[3]);
             }
@@ -3432,9 +3831,36 @@ void skinny_moe_qpn_w13_silu_sm70(torch::Tensor x, torch::Tensor qcodes,
                 perm.data_ptr<int>(), gids.data_ptr<int>(),
                 goff.data_ptr<int>(), (int)N_half, (int)K, (int)topk);
       }
+    } else if (scale_mode == SCALE_FP8_BLOCK_128 && K == 2048 &&
+               N_half == 128 && topk == 8 && T <= 8) {
+      if (static_cast<size_t>(grid.x) * grid.y <= 128u) {
+        skinny_nvfp4_moe_qpn_w13_silu<8, SCALE_FP8_BLOCK_128, true, 3>
+            <<<grid, dim3(256), 0, stream>>>(
+                qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
+                reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+                reinterpret_cast<half*>(inter_slots.data_ptr<at::Half>()),
+                perm.data_ptr<int>(), gids.data_ptr<int>(),
+                goff.data_ptr<int>(), (int)N_half, (int)K, (int)topk);
+      } else {
+        skinny_nvfp4_moe_qpn_w13_silu<8, SCALE_FP8_BLOCK_128, true, 4>
+            <<<grid, dim3(256), 0, stream>>>(
+                qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
+                reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+                reinterpret_cast<half*>(inter_slots.data_ptr<at::Half>()),
+                perm.data_ptr<int>(), gids.data_ptr<int>(),
+                goff.data_ptr<int>(), (int)N_half, (int)K, (int)topk);
+      }
     } else if (K == 2048 && N_half == 128 && T <= 64) {
       if (scale_mode == SCALE_NVFP4_FP8_16_VEC4 && topk == 8) {
         skinny_nvfp4_moe_qpn_w13_silu<8, SCALE_NVFP4_FP8_16_VEC4, true, 3, true>
+            <<<grid, dim3(256), 0, stream>>>(
+                qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
+                reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+                reinterpret_cast<half*>(inter_slots.data_ptr<at::Half>()),
+                perm.data_ptr<int>(), gids.data_ptr<int>(),
+                goff.data_ptr<int>(), (int)N_half, (int)K, (int)topk);
+      } else if (scale_mode == SCALE_FP8_BLOCK_128 && topk == 8) {
+        skinny_nvfp4_moe_qpn_w13_silu<8, SCALE_FP8_BLOCK_128, true, 2, true>
             <<<grid, dim3(256), 0, stream>>>(
                 qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
                 reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
@@ -3552,11 +3978,24 @@ void skinny_moe_qpn_w2_reduce_shared_sm70(
   } while (0)
 
   if (T <= 8 && (scale_mode == SCALE_NVFP4_FP8_16 ||
-                 scale_mode == SCALE_NVFP4_FP8_16_VEC4)) {
+                 scale_mode == SCALE_NVFP4_FP8_16_VEC4 ||
+                 scale_mode == SCALE_FP8_BLOCK_128)) {
     const dim3 fused_grid(16u,
                           static_cast<unsigned>(std::min<int64_t>(S + 1, 40)));
     if (scale_mode == SCALE_NVFP4_FP8_16_VEC4) {
       skinny_nvfp4_moe_qpn_w2_fused_1k<SCALE_NVFP4_FP8_16_VEC4, false>
+          <<<fused_grid, 128, 0, stream>>>(
+              qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
+              reinterpret_cast<const half*>(inter.data_ptr<at::Half>()),
+              topk_weights.data_ptr<float>(), perm.data_ptr<int>(),
+              gids.data_ptr<int>(), goff.data_ptr<int>(),
+              reinterpret_cast<const half*>(hidden_x.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(shared_act.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(shared_down_w.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(shared_gate_w.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)T);
+    } else if (scale_mode == SCALE_FP8_BLOCK_128) {
+      skinny_nvfp4_moe_qpn_w2_fused_1k<SCALE_FP8_BLOCK_128, false>
           <<<fused_grid, 128, 0, stream>>>(
               qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
               reinterpret_cast<const half*>(inter.data_ptr<at::Half>()),
@@ -3689,11 +4128,24 @@ void skinny_moe_qpn_w2_reduce_shared_hcx_sm70(
           reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)T, ar1, ar2, \
           ar3, seq_ptr, (int)hcx_rank)
   if (scale_mode == SCALE_NVFP4_FP8_16_VEC4 ||
-      scale_mode == SCALE_NVFP4_FP8_16) {
+      scale_mode == SCALE_NVFP4_FP8_16 || scale_mode == SCALE_FP8_BLOCK_128) {
     const dim3 fused_grid(16u,
                           static_cast<unsigned>(std::min<int64_t>(S + 1, 40)));
     if (scale_mode == SCALE_NVFP4_FP8_16_VEC4) {
       skinny_nvfp4_moe_qpn_w2_fused_1k<SCALE_NVFP4_FP8_16_VEC4, true>
+          <<<fused_grid, 128, 0, stream>>>(
+              qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
+              reinterpret_cast<const half*>(inter.data_ptr<at::Half>()),
+              topk_weights.data_ptr<float>(), perm.data_ptr<int>(),
+              gids.data_ptr<int>(), goff.data_ptr<int>(),
+              reinterpret_cast<const half*>(hidden_x.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(shared_act.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(shared_down_w.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(shared_gate_w.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)T, ar1,
+              ar2, ar3, seq_ptr, (int)hcx_rank);
+    } else if (scale_mode == SCALE_FP8_BLOCK_128) {
+      skinny_nvfp4_moe_qpn_w2_fused_1k<SCALE_FP8_BLOCK_128, true>
           <<<fused_grid, 128, 0, stream>>>(
               qcodes.data_ptr<uint8_t>(), qscales_ptr, gscales_ptr,
               reinterpret_cast<const half*>(inter.data_ptr<at::Half>()),
@@ -3719,9 +4171,7 @@ void skinny_moe_qpn_w2_reduce_shared_hcx_sm70(
               reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)T, ar1,
               ar2, ar3, seq_ptr, (int)hcx_rank);
     }
-  } else if (scale_mode == SCALE_FP8_BLOCK_128)
-    LAUNCH_W2_RS_HCX(SCALE_FP8_BLOCK_128);
-  else
+  } else
     LAUNCH_W2_RS_HCX(SCALE_MXFP4_E8M0_32);
 #undef LAUNCH_W2_RS_HCX
   C10_CUDA_KERNEL_LAUNCH_CHECK();

@@ -12,6 +12,8 @@
 
 | 模型线 | 推荐权重 | 投机加速草稿模型 | 推荐配置 |
 | --- | --- | --- | --- |
+| **千问 4 主力 MoE（NVFP4）** | `Qwen4-35B-A3B-NVFP4` ([ModelScope 搜索](https://modelscope.cn/search?search=Qwen4-35B-A3B-NVFP4)) | `Qwen4-35B-A3B-DFlash2`（或免草稿内置 MTP4） | **4×V100-16GB** / 4×32GB（单卡 32GB 亦支持 TP1） |
+| **千问 4 原生 FP8 MoE** | `Qwen4-35B-A3B-FP8` ([ModelScope 搜索](https://modelscope.cn/search?search=Qwen4-35B-A3B-FP8)) | `Qwen4-35B-A3B-DFlash2`（或免草稿内置 MTP4） | **4×V100-32GB**（权重约 12.4 GiB/卡，256K–1M 上下文） |
 | **稠密长上下文旗舰** | `Qwen3.8-27B-NVFP4` ([ModelScope 搜索](https://modelscope.cn/search?search=Qwen3.8-27B-NVFP4)) | `incoai/Qwen3.8-27B-DFlash2` ([ModelScope](https://modelscope.cn/models/incoai/Qwen3.8-27B-DFlash2)) | 4×V100-32GB (或 2×32GB) |
 | **稠密 FP8** | `Qwen3.8-27B-FP8` ([ModelScope 搜索](https://modelscope.cn/search?search=Qwen3.8-27B-FP8)) | `incoai/Qwen3.8-27B-DFlash2` | 4×V100-32GB |
 | **大 MoE 旗舰** | `Qwen3.8-Flash-Next-NVFP4` ([ModelScope 搜索](https://modelscope.cn/search?search=Qwen3.8-Flash-Next-NVFP4)) | `Qwen3.8-Flash-Next-mtp` | 4×V100-32GB (或 4×16GB 紧凑档) |
@@ -22,27 +24,45 @@
 
 无需任何 `export VLLM_SM70_*=...`，无需手写 13 项 `--kernel-config`：
 
-### 1. Qwen3.8-27B-NVFP4 + DFlash2（4×V100）
+### 1. Qwen4-35B-A3B-NVFP4 / FP8 + DFlash2-7（推荐 · 极限速度）
+
+```bash
+# NVFP4（4×16GB 与 4×32GB 均开箱即用；FP8 请将模型目录换为 Qwen4-35B-A3B-FP8，推荐 4×32GB）
+vllm serve /path/to/Qwen4-35B-A3B-NVFP4 \
+  --spec-model /path/to/Qwen4-35B-A3B-DFlash2 \
+  -tp 4 \
+  --trust-remote-code
+```
+
+> 自动生效：`--dtype half`、`--attention-backend FLASH_ATTN_V100`、`--kv-cache-dtype float16`、`--mamba-ssm-cache-dtype float32`、`--block-size 1024`、`--max-num-batched-tokens 8192`、`--max-num-seqs 8`、`--enable-prefix-caching` + `--partial-prefix-cache`、`--enable-auto-tool-choice`（`qwen3_coder`）、`--reasoning-parser qwen3`、多模态不限图数、`DFlash2 k=7 (block=8)` 概率采样、4×16GB 自动限幅 `131072` / 4×32GB 自动 `262144`、`SM70 HCX` + `Skinny NVFP4/FP8 MoE` 全套加速。
+>
+> 若不挂载外部 DFlash2 草稿模型，直接省略 `--spec-model` 即可自动启用权重内置的 **原生 MTP4**（4×32GB 默认开放 1M 上下文）：
+>
+> ```bash
+> vllm serve /path/to/Qwen4-35B-A3B-FP8 -tp 4 --trust-remote-code
+> ```
+
+### 2. Qwen3.8-27B-NVFP4 + DFlash2（4×V100）
 
 ```bash
 vllm serve /path/to/Qwen3.8-27B-NVFP4 \
   -tp 4 \
-  --speculative-config '{"model":"/path/to/Qwen3.8-27B-DFlash2"}'
+  --spec-model /path/to/Qwen3.8-27B-DFlash2
 ```
 
 > 自动生效：`--dtype half`、`--attention-backend FLASH_ATTN_V100`、`--kv-cache-dtype int8_per_token_head`、`--enable-prefix-caching`、`--mamba-cache-mode align`、`--block-size 2048`、`--max-num-batched-tokens 4096`、`--reasoning-parser qwen3`、`DFlash2 k=7`、并发吐字优先相位分离与多卡 Spinloop。
 
-### 2. Qwen3.8-Flash-Next-NVFP4 + MTP5（4×V100）
+### 3. Qwen3.8-Flash-Next-NVFP4 + MTP5（4×V100）
 
 ```bash
 vllm serve /path/to/Qwen3.8-Flash-Next-NVFP4 \
   -tp 4 \
-  --speculative-config '{"model":"/path/to/Qwen3.8-Flash-Next-mtp"}'
+  --spec-model /path/to/Qwen3.8-Flash-Next-mtp
 ```
 
 > 自动生效：`qsa_host_kv=True`（按宿主机真实物理内存自动分档）、`sm70_hcx` + `sharded HC`、`DCP=2`、`kv_cache_dtype=float16`、`mamba_ssm_cache_dtype=float32`、`align` 前缀缓存、`spawn` 多进程、`MTP k=5 greedy`。
 
-### 3. 启动后访问入口
+### 4. 启动后访问入口
 
 - **1Cat Studio 官方控制台（自动随行绑定）**：`http://127.0.0.1:8088`（或访问 `http://127.0.0.1:8000/ui` 自动 307 跳转）
 - **OpenAI 兼容 API**：`http://127.0.0.1:8000/v1`
@@ -78,7 +98,7 @@ vllm serve /path/to/Qwen3.8-Flash-Next-NVFP4 \
 1. 先运行 nvidia-smi 与 free -h 确认 V100 卡数、单卡显存（16G/32G）及宿主机物理可用内存（不要计算 Swap），确认无残留占用显存的进程。
 2. 禁止自行添加 VLLM_SM70_*、VLLM_USE_SPINLOOP_EXT 等内部环境变量，也不要手写冗长的 --kernel-config；1Cat-vLLM 默认参数即为 SM70 满血最优。
 3. 使用最少参数启动服务，例如：
-   vllm serve <模型目录> -tp <卡数> --host 0.0.0.0 --port 8000 [--speculative-config '{"model":"<草稿模型目录>"}']
+   vllm serve <模型目录> -tp <卡数> --host 0.0.0.0 --port 8000 --trust-remote-code [--spec-model <草稿模型目录>]
    （若本机已安装 1Cat Studio 或设置了 ONECAT_STUDIO_PATH，会自动拉起 1Cat Studio 并绑定当前模型；纯 API 部署可加 --disable-studio。）
 4. 启动成功后检查日志中的 `1Cat-vLLM SM70 Ready` 摘要，并通过 `curl -s http://127.0.0.1:8000/v1/1cat/status` 确认 `acceleration.overall == "ok"` 与逐卡显存正常，然后把 OpenAI API 地址与 1Cat Studio 地址发给我。
 ```
