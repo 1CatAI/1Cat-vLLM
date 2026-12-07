@@ -475,3 +475,195 @@ def test_split_mtp_phase_pure_preserves_large_block_alignment_at_long_context(
     scheduler._split_mtp_decode_steps_due = 0
     p_dense_long = scheduler.schedule()
     assert p_dense_long.num_scheduled_tokens == {"long_64k": 512}
+
+
+def _block_1024_scheduler(monkeypatch, tmp_path, flat_cap, prompt_tokens=61440):
+    """One resident decoder and a waiting prompt on 1024-token blocks."""
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_type="llama",
+                architectures=["LlamaForCausalLM"],
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                vocab_size=128,
+                max_position_embeddings=65536,
+                torch_dtype="float16",
+            )
+        )
+    )
+    monkeypatch.setenv("VLLM_SM70_PHASE_SEPARATION", "0")
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        max_num_seqs=4,
+        max_num_batched_tokens=8192,
+        max_model_len=65536,
+        num_blocks=128,
+        block_size=1024,
+        async_scheduling=True,
+        skip_tokenizer_init=True,
+        split_mtp_phase_pure=True,
+        split_mtp_prefill_cap=2048,
+        split_mtp_flat_prefill_cap=flat_cap,
+    )
+    dec = create_requests(1, num_tokens=16, max_tokens=512, req_ids=["decode"])[0]
+    scheduler.add_request(dec)
+    _finish_step(scheduler, scheduler.schedule())
+    assert dec.num_output_tokens == 1
+    long_req = create_requests(
+        1, num_tokens=prompt_tokens, max_tokens=16, req_ids=["long"]
+    )[0]
+    scheduler.add_request(long_req)
+    return scheduler, long_req
+
+
+@pytest.mark.parametrize(
+    "flat_cap,chunks",
+    [
+        # The stepped cap: split_mtp_prefill_cap, then 1024 from 16K context.
+        (0, (2048, 1024, 1024)),
+        # A flat cap is the chunk at every context length.
+        (3072, (3072, 3072, 3072)),
+    ],
+)
+def test_split_mtp_flat_prefill_cap_holds_at_every_context_length(
+    monkeypatch, tmp_path, flat_cap, chunks
+):
+    scheduler, long_req = _block_1024_scheduler(monkeypatch, tmp_path, flat_cap)
+    for context, chunk in zip((0, 16384, 49152), chunks):
+        while long_req.num_computed_tokens < context:
+            _finish_step(scheduler, scheduler.schedule())
+        scheduler._split_mtp_decode_steps_due = 0
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"long": chunk}
+        # The decode rounds that follow a full chunk do not depend on its size.
+        assert scheduler._split_mtp_decode_steps_due == 8
+        _finish_step(scheduler, step)
+
+
+def test_split_mtp_flat_prefill_cap_is_bounded_by_the_step_budget(
+    monkeypatch, tmp_path
+):
+    scheduler, _ = _block_1024_scheduler(monkeypatch, tmp_path, 16384)
+    scheduler._split_mtp_decode_steps_due = 0
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 8192}
+
+
+def test_split_mtp_flat_prefill_cap_is_applied_before_the_state_block_split(
+    monkeypatch, tmp_path
+):
+    # The recurrent-state split ends a chunk at every retained boundary inside
+    # the budget it is given. A cap applied after it could step over one and
+    # lose that checkpoint, so the split must see the capped budget and its
+    # (shorter) answer must be what is scheduled.
+    scheduler, long_req = _block_1024_scheduler(monkeypatch, tmp_path, 3072)
+    budgets = []
+
+    def split(request, num_new_tokens, *args):
+        budgets.append(num_new_tokens)
+        return min(num_new_tokens, 2048)  # a retained boundary at 2048
+
+    scheduler.need_mamba_block_aligned_split = True
+    monkeypatch.setattr(scheduler, "_mamba_block_aligned_split", split)
+    scheduler._split_mtp_decode_steps_due = 0
+    step = scheduler.schedule()
+    assert budgets == [3072]
+    assert step.num_scheduled_tokens == {"long": 2048}
+
+
+@pytest.mark.parametrize(
+    "flat_cap,prompt_tokens,decode_rounds",
+    [
+        # Two decode rounds when the next chunk ends the prompt, eight when it
+        # does not: "the next chunk" is the stepped cap, or the flat one.
+        (0, 4096, 2),
+        (0, 4097, 8),
+        (3072, 6144, 2),
+        (3072, 6145, 8),
+    ],
+)
+def test_split_mtp_flat_prefill_cap_is_the_chunk_that_ends_a_prompt(
+    monkeypatch, tmp_path, flat_cap, prompt_tokens, decode_rounds
+):
+    scheduler, _ = _block_1024_scheduler(monkeypatch, tmp_path, flat_cap, prompt_tokens)
+    scheduler._split_mtp_decode_steps_due = 0
+    scheduler.schedule()
+    assert scheduler._split_mtp_decode_steps_due == decode_rounds
+
+
+def test_split_mtp_flat_prefill_cap_is_off_by_default(monkeypatch, tmp_path):
+    config = SchedulerConfig(
+        max_model_len=2048,
+        max_num_batched_tokens=64,
+        max_num_seqs=4,
+        is_encoder_decoder=False,
+    )
+    assert config.split_mtp_flat_prefill_cap == 0
+    scheduler, _ = _block_1024_scheduler(monkeypatch, tmp_path, 0)
+    assert scheduler._split_mtp_prefill_cap_is_flat is False
+    assert scheduler._split_mtp_concurrent_prefill_cap == 2048
+
+
+# Arrivals beside one resident decoder and a 60-block prompt ("long"), by the
+# scheduler step they come in at: (request, prompt tokens).
+_ARRIVALS = {3: [("short", 300)], 150: [("mid", 5000)]}
+_REPLAY_STEPS = 480
+# What 16d9cbf1c, the commit before the flat cap, schedules for them: recorded
+# there, step by step. "short" and "mid" wait for "long"; the order requests
+# are admitted in is not what a flat cap changes.
+_STEPPED_SCHEDULE = (
+    ["long=2048", *["decode=1"] * 8] * 8
+    + ["long=1024", *["decode=1"] * 8] * 41
+    + ["long=1024", *["decode=1"] * 2] * 2
+    + ["long=1024", *["decode=1+long=1"] * 3]
+    + ["short=300+mid=1748", *["decode=1+long=1+short=1"] * 7, "decode=1+long=1"]
+    + ["mid=2048", *["decode=1+long=1"] * 2]
+    + ["mid=1204", *["decode=1+long=1+mid=1"] * 2]
+    + ["decode=1+mid=1"] * 5
+    + ["decode=1"] * 9
+)
+# The same arrivals with a flat cap of three blocks: 20 prefill steps for
+# "long" where the stepped cap takes 52, by the same rules otherwise.
+_FLAT_SCHEDULE = (
+    ["long=3072", *["decode=1"] * 8] * 18
+    + ["long=3072", *["decode=1"] * 2]
+    + ["long=3072", *["decode=1+long=1"] * 3]
+    + ["short=300+mid=2772", *["decode=1+long=1+short=1"] * 2]
+    + ["mid=2228", *["decode=1+long=1+short=1+mid=1"] * 5]
+    + ["decode=1+long=1+mid=1"] * 2
+    + ["decode=1+long=1"] * 3
+    + ["decode=1"] * 297
+)
+
+
+def _replay(scheduler, arrivals, num_steps):
+    """What every step of an arrival script schedules, as `request=tokens`."""
+    steps = []
+    for index in range(num_steps):
+        for req_id, num_tokens in arrivals.get(index, ()):
+            scheduler.add_request(
+                create_requests(
+                    1, num_tokens=num_tokens, max_tokens=8, req_ids=[req_id]
+                )[0]
+            )
+        step = scheduler.schedule()
+        steps.append(
+            "+".join(f"{rid}={n}" for rid, n in step.num_scheduled_tokens.items())
+        )
+        _finish_step(scheduler, step)
+    return steps
+
+
+@pytest.mark.parametrize(
+    "flat_cap,schedule",
+    [(0, _STEPPED_SCHEDULE), (3072, _FLAT_SCHEDULE)],
+    ids=["stepped-as-16d9cbf1c", "flat-3072"],
+)
+def test_split_mtp_flat_prefill_cap_replays_the_recorded_schedule(
+    monkeypatch, tmp_path, flat_cap, schedule
+):
+    scheduler, _ = _block_1024_scheduler(monkeypatch, tmp_path, flat_cap)
+    assert _replay(scheduler, _ARRIVALS, _REPLAY_STEPS) == schedule
