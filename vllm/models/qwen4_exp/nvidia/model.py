@@ -1024,6 +1024,18 @@ def _enable_qwen4_prefill_sequence_partials(model: nn.Module) -> bool:
             layer.attn_hyper_connection._defer_ag_peers_min_m = 2048
         if isinstance(layer.mlp, Qwen4ExpSparseMoeBlock):
             layer.mlp.experts._hc_prefill_peer_consumer = True
+            if layer.mlp.shared_expert is not None:
+                from vllm._sm70_flashnext_prefill_ops import (
+                    has_sm70_flashnext_prefill_ops,
+                )
+
+                qm = getattr(layer.mlp.experts, "quant_method", None)
+                fe = getattr(getattr(qm, "moe_kernel", None), "fused_experts", None)
+                if (
+                    hasattr(fe, "maybe_apply_prefill_with_shared")
+                    and has_sm70_flashnext_prefill_ops()
+                ):
+                    layer.mlp.shared_expert._fn_defer_gate_to_moe = True
             if is_h2048:
                 layer.mlp_hyper_connection._defer_ag_peers_min_m = 2048
             previous_moe = True
@@ -1729,7 +1741,14 @@ class Qwen4ExpForCausalLM(
             and current_platform.is_device_capability(70)
             and self.model_config.dtype == torch.float16
             and self.model_config.quantization
-            in ("fp8", "gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
+            in (
+                "compressed-tensors",
+                "fp8",
+                "gguf",
+                "modelopt",
+                "modelopt_fp4",
+                "modelopt_mixed",
+            )
             and not self.vllm_config.kernel_config.sm70_hcx_diagnostics
             and self.vllm_config.lora_config is None
             and self.vllm_config.compilation_config.dynamic_shapes_config.type

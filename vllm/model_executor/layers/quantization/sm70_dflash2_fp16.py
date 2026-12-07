@@ -149,7 +149,7 @@ def apply_dflash2_fp16_m8(
         or not x.is_contiguous()
     ):
         return None
-    if not torch.compiler.is_compiling() and not (1 <= x.shape[0] <= 8):
+    if not torch.compiler.is_compiling() and not (1 <= x.shape[0] <= 64):
         return None
     output = x.new_empty((x.shape[0], layer.weight.shape[0]))
     tile, warps = layer._sm70_dflash2_fp16_geometry
@@ -254,4 +254,11 @@ if hasattr(torch.ops._C, "sm70_dflash2_store_context_kv_out"):
         kv_caches,
         slot_mappings,
     ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash2_fp16_wmma_scaled_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash2_fp16_wmma_scaled_out")
+    def _fake_wmma_scaled(output, input, weight, inv_input_scale) -> None:
         return None

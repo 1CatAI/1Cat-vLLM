@@ -56,6 +56,15 @@ def _dispatch(
     rows = x.shape[0]
     output = x.new_empty((rows, weight.shape[0]))
     if _fp8_rows(rows):
+        if (
+            rows > 32
+            and x.shape[1] >= 256
+            and x.shape[1] % 256 == 0
+            and weight.shape[0] % 32 == 0
+            and hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out")
+        ):
+            torch.ops._C.sm70_qpn8_m64_gemm_out(output, x, codes, scales)
+            return output
         # M=17..32 native two-phase requires multiples of 8 (or split 12/16);
         # chunk non-multiple-of-8 M>16 into <=16 rows which support any M=1..16.
         step = 32 if (rows % 8 == 0) else 16

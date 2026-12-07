@@ -55,7 +55,19 @@ from .sm70_fp16_hc import (
     maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine,
     sharded_hc_project,
 )
-from .sm70_hcx import HCX_BATCH_M, can_defer_ll_allreduce, get_ll_allreduce_comm
+from .sm70_hcx import (
+    HCX_BATCH_M,
+    HCX_H2048_1HOP_BATCH_M,
+    can_defer_ll_allreduce,
+    get_ll_allreduce_comm,
+    register_h2048_1hop_device,
+)
+
+
+def _module_hcx_batch_m(module: object) -> int:
+    if getattr(module, "_hcx_1hop", None) is not None:
+        return HCX_H2048_1HOP_BATCH_M
+    return HCX_BATCH_M
 
 
 def _qwen4_hc_project_h2048_fused(
@@ -394,7 +406,9 @@ class GatedResidual(nn.Module):
             )
             if use_1hop:
                 self._hcx = runtime
+                runtime.h2048_1hop_active = True
                 device = self.hc_norm.weight.device
+                register_h2048_1hop_device(device)
                 down_dev = down.data.to(device)
                 if not self.use_combine:
                     down_dev = torch.nn.functional.pad(down_dev, (0, 0, 0, 16))
@@ -531,7 +545,10 @@ class GatedResidual(nn.Module):
         if not getattr(self, "_partial_inputs", False):
             return block_output
         first, second = self._partial_pair(block_output, expected_rows)
-        if first.shape[0] > HCX_BATCH_M and not can_defer_ll_allreduce(first.shape[0]):
+        batch_m = _module_hcx_batch_m(self)
+        if first.shape[0] > batch_m and not can_defer_ll_allreduce(
+            first.shape[0], batch_m
+        ):
             return first
         if second is not None:
             from vllm.distributed import tensor_model_parallel_all_reduce_sum2
@@ -639,8 +656,9 @@ def _hcx_combine_and_mix(
     oproj = getattr(module, "_hcx_oproj", None)
     block_output, secondary = module._partial_pair(block_output, hidden_states.shape[0])
     rows = block_output.shape[0]
+    batch_m = _module_hcx_batch_m(module)
     ar_prepushed = runtime.consume_w2_prepushed() if runtime is not None else False
-    if runtime is not None and 0 < rows <= HCX_BATCH_M:
+    if runtime is not None and 0 < rows <= batch_m:
         packed_1hop = getattr(module, "_hcx_1hop", None)
         if packed_1hop is not None:
             return runtime.run_1hop(
@@ -670,7 +688,7 @@ def _hcx_combine_and_mix(
             secondary=secondary,
             **diagnostic,
         )
-    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
+    if 0 < rows <= batch_m or can_defer_ll_allreduce(rows, batch_m):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             combined = comm.allreduce_combine_norm(
@@ -688,14 +706,14 @@ def _hcx_combine_and_mix(
                 return hidden, block.contiguous(), inj.contiguous()
     from vllm.distributed import tensor_model_parallel_all_reduce
 
-    if oproj is not None and block_output.shape[0] <= HCX_BATCH_M:
+    if oproj is not None and block_output.shape[0] <= batch_m:
         # Deferred projection: the block output carries the contiguous o-proj input.
         layer, k = oproj[0], oproj[1]
         ox = block_output.reshape(-1)[: block_output.shape[0] * k].view(-1, k)
         block_output, _ = layer(ox.contiguous())
     reduced = block_output
-    if block_output.shape[0] <= HCX_BATCH_M or can_defer_ll_allreduce(
-        block_output.shape[0]
+    if block_output.shape[0] <= batch_m or can_defer_ll_allreduce(
+        block_output.shape[0], batch_m
     ):
         if secondary is not None:
             from vllm.distributed import tensor_model_parallel_all_reduce_sum2
@@ -733,7 +751,8 @@ def _hcx_combine(
     module = _PARTIAL_MODULES[name]
     first, second = module._partial_pair(block_output, hidden_states.shape[0])
     rows = first.shape[0]
-    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
+    batch_m = _module_hcx_batch_m(module)
+    if 0 < rows <= batch_m or can_defer_ll_allreduce(rows, batch_m):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             out = comm.allreduce_combine(
@@ -758,8 +777,9 @@ def _hcx_final_mix(
     runtime = getattr(module, "_hcx", None)
     first, second = module._partial_pair(block_output, hidden_states.shape[0])
     rows = first.shape[0]
+    batch_m = _module_hcx_batch_m(module)
     ar_prepushed = runtime.consume_w2_prepushed() if runtime is not None else False
-    if runtime is not None and 0 < rows <= HCX_BATCH_M:
+    if runtime is not None and 0 < rows <= batch_m:
         packed_1hop = getattr(module, "_hcx_1hop", None)
         if packed_1hop is not None:
             hidden, block, _ = runtime.run_1hop(
@@ -774,7 +794,7 @@ def _hcx_final_mix(
                 ar_prepushed=bool(ar_prepushed and second is None),
             )
             return hidden, block
-    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
+    if 0 < rows <= batch_m or can_defer_ll_allreduce(rows, batch_m):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             combined = comm.allreduce_combine_norm(
@@ -806,9 +826,10 @@ def _hcx_combine_and_mix_pair(
     module = _PARTIAL_MODULES[name]
     runtime = getattr(module, "_hcx", None)
     rows = first.shape[0]
+    batch_m = _module_hcx_batch_m(module)
     if runtime is not None:
         runtime.consume_w2_prepushed()
-    if runtime is not None and 0 < rows <= HCX_BATCH_M:
+    if runtime is not None and 0 < rows <= batch_m:
         packed_1hop = getattr(module, "_hcx_1hop", None)
         if packed_1hop is not None:
             return runtime.run_1hop(
@@ -836,7 +857,7 @@ def _hcx_combine_and_mix_pair(
             secondary=second,
             **diagnostic,
         )
-    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
+    if 0 < rows <= batch_m or can_defer_ll_allreduce(rows, batch_m):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             combined = comm.allreduce_combine_norm(
@@ -880,7 +901,8 @@ def _hcx_combine_pair(
 ) -> torch.Tensor:
     module = _PARTIAL_MODULES[name]
     rows = first.shape[0]
-    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
+    batch_m = _module_hcx_batch_m(module)
+    if 0 < rows <= batch_m or can_defer_ll_allreduce(rows, batch_m):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             out = comm.allreduce_combine(
@@ -907,9 +929,10 @@ def _hcx_final_mix_pair(
     module = _PARTIAL_MODULES[name]
     runtime = getattr(module, "_hcx", None)
     rows = first.shape[0]
+    batch_m = _module_hcx_batch_m(module)
     if runtime is not None:
         runtime.consume_w2_prepushed()
-    if runtime is not None and 0 < rows <= HCX_BATCH_M:
+    if runtime is not None and 0 < rows <= batch_m:
         packed_1hop = getattr(module, "_hcx_1hop", None)
         if packed_1hop is not None:
             hidden, block, _ = runtime.run_1hop(
@@ -923,7 +946,7 @@ def _hcx_final_mix_pair(
                 secondary=second,
             )
             return hidden, block
-    if 0 < rows <= HCX_BATCH_M or can_defer_ll_allreduce(rows):
+    if 0 < rows <= batch_m or can_defer_ll_allreduce(rows, batch_m):
         comm = get_ll_allreduce_comm()
         if comm is not None:
             combined = comm.allreduce_combine_norm(

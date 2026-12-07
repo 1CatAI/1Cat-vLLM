@@ -285,7 +285,13 @@ class Inkling2DSparkSpeculator(DFlashSpeculator):
         self._cur_num_rejected = num_rejected
         self._cur_num_reqs = input_batch.num_reqs
 
-    def _combine_aux_hidden_states(self, aux_hidden_states: list[torch.Tensor]):
+    def _combine_aux_hidden_states(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        out: torch.Tensor | None = None,
+    ):
+        if out is not None:
+            return torch.cat(aux_hidden_states, dim=-1, out=out)
         return torch.cat(aux_hidden_states, dim=-1)
 
     def _precompute_context_kv(

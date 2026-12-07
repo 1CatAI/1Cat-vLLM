@@ -564,11 +564,25 @@ class DFlashSpeculator(DraftModelSpeculator):
     def _apply_ngram_assist(self, num_reqs: int) -> None:
         """Override model proposals for ngram-hit rows, if configured."""
 
-    def _combine_aux_hidden_states(self, aux_hidden_states: list[torch.Tensor]):
+    def _combine_aux_hidden_states(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        out: torch.Tensor | None = None,
+    ):
         combine_aux = getattr(self.model, "combine_aux_hidden_states", None)
         if combine_aux is not None:
+            if out is not None:
+                code = getattr(combine_aux, "__code__", None)
+                if code is not None and "out" in code.co_varnames:
+                    return combine_aux(aux_hidden_states, out=out)
             return combine_aux(aux_hidden_states)
-        return self.model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+        combined = torch.cat(aux_hidden_states, dim=-1)
+        combine_hidden = self.model.combine_hidden_states
+        if out is not None:
+            code = getattr(combine_hidden, "__code__", None)
+            if code is not None and "out" in code.co_varnames:
+                return combine_hidden(combined, out=out)
+        return combine_hidden(combined)
 
     @torch.inference_mode()
     def propose(
@@ -664,7 +678,17 @@ class DFlashSpeculator(DraftModelSpeculator):
                     aux_stats,
                 )
             with record_function_or_nullcontext("dflash: project target hidden"):
-                hidden_states = self._combine_aux_hidden_states(aux_hidden_states)
+                if num_target_tokens > 2048:
+                    aux_inputs = (
+                        aux_hidden_states
+                        if aux_hidden_states[0].shape[0] == num_target_tokens
+                        else [h[:num_target_tokens] for h in aux_hidden_states]
+                    )
+                    hidden_states = self._combine_aux_hidden_states(
+                        aux_inputs, out=self.hidden_states[:num_target_tokens]
+                    )
+                else:
+                    hidden_states = self._combine_aux_hidden_states(aux_hidden_states)
         else:
             hidden_states = last_hidden_states
         if hidden_states.data_ptr() != self.hidden_states.data_ptr():

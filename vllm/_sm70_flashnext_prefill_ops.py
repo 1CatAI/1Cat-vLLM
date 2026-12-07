@@ -739,4 +739,53 @@ def _ensure_dynamo_ops() -> None:
             _fn_gdn_input_prefill,
             fake_impl=_fn_gdn_input_prefill_fake,
         )
+    if hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_p2p_unpack_gather_weights_h2048"):
+
+        @torch.library.register_fake(
+            "vllm_sm70_fn_prefill::hc_p2p_unpack_gather_weights_h2048"
+        )
+        def _hc_p2p_unpack_gather_weights_h2048_fake(
+            full_down: torch.Tensor,
+            full_up: torch.Tensor,
+            down_shard: torch.Tensor,
+            up_shard: torch.Tensor,
+            pack_mode: int,
+            w0: int,
+            w1: int,
+            w2: int,
+            w3: int,
+            s0: int,
+            s1: int,
+            s2: int,
+            s3: int,
+            ep_state: torch.Tensor,
+            my_rank: int,
+            ord0: int,
+            ord1: int,
+            ord2: int,
+            ord3: int,
+            async_low_sm: bool = False,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_p2p_allgather_cols"):
+
+        @torch.library.register_fake("vllm_sm70_fn_prefill::hc_p2p_allgather_cols")
+        def _hc_p2p_allgather_cols_fake(
+            out: torch.Tensor,
+            src: torch.Tensor,
+            p0: int,
+            p1: int,
+            p2: int,
+            p3: int,
+            s0: int,
+            s1: int,
+            s2: int,
+            s3: int,
+            ep_state: torch.Tensor,
+            bank_bytes: int,
+            my_rank: int,
+        ) -> None:
+            return None
+
     _DYNAMO_OPS_REGISTERED = True

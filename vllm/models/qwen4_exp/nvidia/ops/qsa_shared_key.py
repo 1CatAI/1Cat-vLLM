@@ -19,6 +19,7 @@ _MAX_TIE_CAP = 8192
 _MAX_ROWS = 64
 _L2_UMASK_WORDS = 16384
 _MAX_UNION_BLOCKS = 4224
+_MAX_UNION_REQS = 8
 _STANDALONE_TOPK_WS: dict[torch.device, tuple[torch.Tensor, ...]] = {}
 _STANDALONE_UNION_WS: dict[torch.device, tuple[torch.Tensor, ...]] = {}
 
@@ -44,12 +45,24 @@ def _fused_topk_union_workspace(device: torch.device) -> tuple[torch.Tensor, ...
     ws = cache.get(device)
     if ws is None:
         ws = (
-            torch.zeros((_L2_UMASK_WORDS,), dtype=torch.int32, device=device),
-            torch.empty((_MAX_UNION_BLOCKS,), dtype=torch.int32, device=device),
-            torch.empty((_MAX_UNION_BLOCKS,), dtype=torch.uint8, device=device),
-            torch.empty((1,), dtype=torch.int32, device=device),
-            torch.zeros((4,), dtype=torch.int32, device=device),
-            torch.empty((8, _TOPK), dtype=torch.int32, device=device),
+            torch.zeros(
+                (_MAX_UNION_REQS * _L2_UMASK_WORDS,),
+                dtype=torch.int32,
+                device=device,
+            ),
+            torch.empty(
+                (_MAX_UNION_REQS, _MAX_UNION_BLOCKS),
+                dtype=torch.int32,
+                device=device,
+            ),
+            torch.empty(
+                (_MAX_UNION_REQS, _MAX_UNION_BLOCKS),
+                dtype=torch.uint8,
+                device=device,
+            ),
+            torch.empty((_MAX_UNION_REQS,), dtype=torch.int32, device=device),
+            torch.zeros((_MAX_UNION_REQS,), dtype=torch.int32, device=device),
+            torch.empty((_MAX_ROWS, _TOPK), dtype=torch.int32, device=device),
         )
         cache[device] = ws
     retain_for_capture(cache, ws, ws[0])
@@ -282,12 +295,15 @@ def maybe_shared_key_topk_union(
     columns,
     divisor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    nreq = int(table.shape[0]) if table.ndim == 2 else 0
+    m = int(q.shape[0]) if q.ndim == 3 else 0
     if (
         compress != 4
         or columns <= 0
-        or table.ndim != 2
-        or table.shape[0] != 1
-        or not (1 <= q.shape[0] <= 8)
+        or not (1 <= nreq <= _MAX_UNION_REQS)
+        or m < nreq
+        or (m % nreq) != 0
+        or (m // nreq) > 8
     ):
         return None
     reason = shared_key_reason(
@@ -308,10 +324,13 @@ def maybe_shared_key_topk_union(
         ws_union_meta,
         scratch_out,
     ) = _fused_topk_union_workspace(q.device)
-    scores = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
-    visible = torch.empty(2 * q.shape[0], dtype=torch.int32, device=q.device)
+    u_blocks_req = u_blocks[:nreq]
+    u_mask_req = u_mask[:nreq]
+    u_count_req = u_count[:nreq]
+    scores = torch.empty((m, columns), dtype=torch.float32, device=q.device)
+    visible = torch.empty(2 * m, dtype=torch.int32, device=q.device)
     torch.ops.vllm_sm70_qsa_indexer.run_topk_union(
-        scratch_out[: q.shape[0]],
+        scratch_out[:m],
         scores,
         visible,
         ws_hist,
@@ -320,9 +339,9 @@ def maybe_shared_key_topk_union(
         ws_tie_idx,
         ws_meta,
         ws_umask,
-        u_blocks,
-        u_mask,
-        u_count,
+        u_blocks_req,
+        u_mask_req,
+        u_count_req,
         ws_union_meta,
         q,
         cache,
@@ -334,10 +353,11 @@ def maybe_shared_key_topk_union(
         compress,
     )
     logger.info_once(
-        "Using SM70 QSA direct L2-bitmask block-union Top-512 for M=%d.",
-        q.shape[0],
+        "Using SM70 QSA direct L2-bitmask block-union Top-512 for M=%d (B=%d).",
+        m,
+        nreq,
     )
-    return u_blocks, u_mask, u_count
+    return u_blocks_req, u_mask_req, u_count_req
 
 
 def pre_indexer_and_prep_supported(

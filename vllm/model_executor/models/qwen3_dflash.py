@@ -118,6 +118,15 @@ def _dflash2_scaled_fp8_m8_dispatch(
         else:
             src_x = x_c / input_scale
             use_scales = scales
+        if (
+            rows > 32
+            and src_x.shape[1] >= 256
+            and src_x.shape[1] % 256 == 0
+            and weight.shape[0] % 32 == 0
+            and hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out")
+        ):
+            torch.ops._C.sm70_qpn8_m64_gemm_out(output, src_x, codes, use_scales)
+            return output
         step = 32
         for start in range(0, rows, step):
             end = min(start + step, rows)
@@ -843,7 +852,7 @@ class DFlashQwen3Model(nn.Module):
             and normed_context_states.ndim == 2
             and normed_context_states.dtype == torch.float16
             and normed_context_states.is_contiguous()
-            and 1 <= normed_context_states.shape[0] <= 8
+            and 1 <= normed_context_states.shape[0] <= 64
         ):
             all_kv_flat = normed_context_states.new_empty(
                 (normed_context_states.shape[0], self._fused_kv_weight.shape[0])
@@ -1299,32 +1308,75 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             return None
         return _dflash_context_projection_dtype(self.model.fc)
 
+    _AUX_PROJECTION_TILE_ROWS = 2048
+
     def combine_aux_hidden_states(
-        self, aux_hidden_states: list[torch.Tensor]
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         projection_dtype = self.get_aux_hidden_state_dtype()
+        first = aux_hidden_states[0]
+        if (
+            self.model.use_aux_hidden_state
+            and first.ndim == 2
+            and first.shape[0] > self._AUX_PROJECTION_TILE_ROWS
+            and not (first.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            num_rows = out.shape[0] if out is not None else first.shape[0]
+            if num_rows > self._AUX_PROJECTION_TILE_ROWS:
+                tile = self._AUX_PROJECTION_TILE_ROWS
+                total_aux_dim = sum(hidden.shape[-1] for hidden in aux_hidden_states)
+                strip_dtype = (
+                    projection_dtype if projection_dtype is not None else first.dtype
+                )
+                strip_buf = torch.empty(
+                    (tile, total_aux_dim), dtype=strip_dtype, device=first.device
+                )
+                if out is None:
+                    out_dtype = (
+                        _dflash_context_projection_dtype(self.model.fc) or strip_dtype
+                    )
+                    out = torch.empty(
+                        (num_rows, self.config.hidden_size),
+                        dtype=out_dtype,
+                        device=first.device,
+                    )
+                for start in range(0, num_rows, tile):
+                    end = min(start + tile, num_rows)
+                    cur_strip = strip_buf[: end - start]
+                    torch.cat(
+                        [hidden[start:end] for hidden in aux_hidden_states],
+                        dim=-1,
+                        out=cur_strip,
+                    )
+                    self.combine_hidden_states(cur_strip, out=out[start:end])
+                return out
+
         if projection_dtype is not None:
             # The projection already casts its concatenated input to this dtype.
             # Copy/cast directly into the final buffer to avoid keeping a full
             # FP32 concatenation alongside the FP16 projection input. The
             # projection's arithmetic stays unchanged.
             shape = (
-                *aux_hidden_states[0].shape[:-1],
+                *first.shape[:-1],
                 sum(hidden.shape[-1] for hidden in aux_hidden_states),
             )
-            combined = torch.empty(
-                shape, dtype=projection_dtype, device=aux_hidden_states[0].device
-            )
+            combined = torch.empty(shape, dtype=projection_dtype, device=first.device)
             torch.cat(aux_hidden_states, dim=-1, out=combined)
         else:
             combined = torch.cat(aux_hidden_states, dim=-1)
-        return self.combine_hidden_states(combined)
+        return self.combine_hidden_states(combined, out=out)
 
     def combine_hidden_states(
         self,
         hidden_states: torch.Tensor,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not self.model.use_aux_hidden_state:
+            if out is not None and out.data_ptr() != hidden_states.data_ptr():
+                out.copy_(hidden_states[: out.shape[0]])
+                return out
             return hidden_states
         needs_squeeze = hidden_states.dim() == 1
         if needs_squeeze:
@@ -1346,6 +1398,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         result = self.model.fc(hidden_states)
         if needs_squeeze:
             result = result.squeeze(0)
+        if out is not None:
+            out.copy_(result)
+            return out
         return result
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):

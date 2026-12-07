@@ -3254,6 +3254,8 @@ _SM70_QSA_GPU_FP16_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = 
 _SM70_QSA_SPARSE_M8_OP = None
 _SM70_QSA_SPARSE_M8_PROBED = False
 _SM70_QSA_SPARSE_M8_SPLITS = 40
+_SM70_QSA_SPARSE_M8_MAX_REQS = 8
+_SM70_QSA_SPARSE_M8_CTA_BUDGET = 160
 _SM70_QSA_SPARSE_M8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
@@ -3309,10 +3311,15 @@ def sm70_qsa_sparse_m8_supported(
 ) -> bool:
     if _get_sm70_qsa_sparse_m8_op() is None:
         return False
+    nreq = int(block_table.shape[0]) if block_table.ndim == 2 else 0
+    m_rows = int(q.shape[0]) if q.ndim == 3 else 0
     return bool(
         q.is_cuda
         and q.ndim == 3
-        and 1 <= q.shape[0] <= 8
+        and 1 <= nreq <= _SM70_QSA_SPARSE_M8_MAX_REQS
+        and m_rows >= nreq
+        and (m_rows % nreq) == 0
+        and 1 <= (m_rows // nreq) <= 8
         and 1 <= q.shape[1] <= 32
         and q.shape[2] == 256
         and q.dtype == torch.float16
@@ -3333,11 +3340,12 @@ def sm70_qsa_sparse_m8_supported(
         and v_cache.stride(0) % 8 == 0
         and v_cache.stride(1) % 8 == 0
         and block_table.ndim == 2
-        and block_table.shape[0] == 1
         and block_table.dtype == torch.int32
         and block_table.stride(1) == 1
         and query_positions is not None
+        and query_positions.numel() >= m_rows
         and sequence_lengths is not None
+        and sequence_lengths.numel() >= nreq
     )
 
 
@@ -3381,21 +3389,26 @@ def qsa_sparse_m8_w8_attention(
         if sequence_lengths.dtype == torch.int32 and sequence_lengths.is_contiguous()
         else sequence_lengths.to(torch.int32).contiguous()
     )
-    hq = q.shape[1]
-    splits = _SM70_QSA_SPARSE_M8_SPLITS
+    nreq = int(block_table.shape[0])
+    hq = int(q.shape[1])
+    total_groups = nreq * hq
+    splits = min(
+        _SM70_QSA_SPARSE_M8_SPLITS,
+        max(1, _SM70_QSA_SPARSE_M8_CTA_BUDGET // total_groups),
+    )
     stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
-    ws_key = (q.device, hq, splits, stream_id)
+    ws_key = (q.device, total_groups, splits, stream_id)
     cache = workspace_cache("qsa_sparse_m8", _SM70_QSA_SPARSE_M8_WORKSPACES)
     ws = cache.get(ws_key)
     if ws is None:
         ws = (
             torch.empty(
-                hq * splits * 8 * 256,
+                total_groups * splits * 8 * 256,
                 dtype=torch.float16,
                 device=q.device,
             ),
             torch.empty(
-                hq * 8 * splits * 2,
+                total_groups * 8 * splits * 2,
                 dtype=torch.float32,
                 device=q.device,
             ),
@@ -3421,9 +3434,11 @@ def qsa_sparse_m8_w8_attention(
     )
     logger.info_once(
         "Using SM70 QSA shared-KV all-heads Tensor-Core sparse attention "
-        "(M=%d, HQ=%d).",
+        "(M=%d, B=%d, HQ=%d, splits=%d).",
         q.shape[0],
+        nreq,
         hq,
+        splits,
     )
     return True
 

@@ -264,6 +264,61 @@ direct_register_custom_op(
 )
 
 
+_DF2_AR_DATA_BYTES = 4 * 4 * 64 * 2048 * 2  # 4,194,304 B
+_DF2_AR_CTRL_BYTES = 16384  # 16 KiB
+_DF2_AR_IPC_CACHE: dict[int, tuple[list[int], int] | None] = {}
+
+
+def _get_dflash2_tp4_ar_ipc(device: torch.device) -> tuple[list[int], int] | None:
+    dev_idx = -1 if device.index is None else int(device.index)
+    if dev_idx in _DF2_AR_IPC_CACHE:
+        return _DF2_AR_IPC_CACHE[dev_idx]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    if not (
+        hasattr(torch.ops._C, "sm70_dflash2_tp4_ar_conv_rmsnorm_out")
+        and hasattr(torch.ops._C, "sm70_dflash2_init_ipc_buffer")
+    ):
+        _DF2_AR_IPC_CACHE[dev_idx] = None
+        return None
+    try:
+        import torch.distributed as dist
+
+        from vllm.distributed import get_tp_group
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            CustomAllreduce,
+        )
+        from vllm.models.qwen4_exp.nvidia.sm70_hcx import get_hcx_runtime
+
+        runtime = get_hcx_runtime(device)
+        if runtime is None or not runtime.enabled or not runtime.full:
+            _DF2_AR_IPC_CACHE[dev_idx] = None
+            return None
+        group = get_tp_group().cpu_group
+        with torch.accelerator.device_index(dev_idx):
+            ptrs = CustomAllreduce.create_shared_buffer(
+                _DF2_AR_DATA_BYTES + _DF2_AR_CTRL_BYTES,
+                group=group,
+                peer_ranks={0, 1, 2, 3},
+            )
+            buffers = [int(p) if p else 0 for p in ptrs]
+            if not all(buffers):
+                _DF2_AR_IPC_CACHE[dev_idx] = None
+                return None
+            rk = int(runtime.logical_rank)
+            torch.ops._C.sm70_dflash2_init_ipc_buffer(
+                buffers[rk], _DF2_AR_DATA_BYTES, _DF2_AR_CTRL_BYTES
+            )
+            torch.accelerator.synchronize(device)
+        dist.barrier(group=group)
+        res = (buffers, rk)
+        _DF2_AR_IPC_CACHE[dev_idx] = res
+        return res
+    except Exception:
+        _DF2_AR_IPC_CACHE[dev_idx] = None
+        return None
+
+
 def _dflash_ar_conv_rmsnorm_op(
     partial: torch.Tensor,
     delta: torch.Tensor,
@@ -281,29 +336,41 @@ def _dflash_ar_conv_rmsnorm_op(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, h = partial.shape
     if (
-        m == 8
+        h == 2048
+        and partial.is_cuda
+        and partial.dtype == torch.float16
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        _get_dflash2_tp4_ar_ipc(partial.device)
+    if (
+        16 <= m <= 64
+        and (m % 8 == 0)
         and h == 2048
         and taps == 2
         and group_size == 16
+        and num_groups == 128
         and partial.is_cuda
         and partial.dtype == torch.float16
+        and delta.dtype == torch.float16
+        and base.dtype == torch.float16
+        and norm_weight.dtype == torch.float16
         and residual.dtype in (torch.float32, torch.float16)
-        and hasattr(torch.ops._C, "sm70_dflash_ar_conv_rmsnorm_out")
     ):
-        from vllm.models.qwen4_exp.nvidia.sm70_hcx import current_hcx_runtime
-
-        runtime = current_hcx_runtime()
-        if (
-            runtime is not None
-            and runtime.enabled
-            and runtime.full
-            and getattr(runtime, "df_ar_buffers", None)
-        ):
-            partial_c = partial.contiguous()
-            res_c = residual.contiguous()
+        ar_ipc = _DF2_AR_IPC_CACHE.get(
+            -1 if partial.device.index is None else int(partial.device.index)
+        )
+        if ar_ipc is not None:
+            buffers, rk = ar_ipc
+            partial_c = partial if partial.is_contiguous() else partial.contiguous()
+            res_c = residual if residual.is_contiguous() else residual.contiguous()
+            sc_c = (
+                in_row_scales.contiguous()
+                if in_row_scales is not None and not in_row_scales.is_contiguous()
+                else in_row_scales
+            )
             out_norm = partial_c.new_empty((m, h))
             out_res = partial_c.new_empty((m, h), dtype=torch.float32)
-            torch.ops._C.sm70_dflash_ar_conv_rmsnorm_out(
+            torch.ops._C.sm70_dflash2_tp4_ar_conv_rmsnorm_out(
                 out_norm,
                 out_res,
                 partial_c,
@@ -311,60 +378,32 @@ def _dflash_ar_conv_rmsnorm_op(
                 base,
                 res_c,
                 norm_weight,
-                in_row_scales,
+                sc_c,
                 float(1.0 / in_residual_scale),
                 float(residual_scale),
                 float(eps),
                 int(block_size),
-                runtime.df_ar_buffers,
-                runtime.col_ag_seq,
-                runtime.logical_rank,
+                buffers,
+                int(rk),
             )
             return out_norm, out_res
 
     reduced = tensor_model_parallel_all_reduce(partial)
-    conv_out = _dflash_grouped_conv_triton_op(
+    return _dflash_conv_rmsnorm_op(
         reduced,
         delta,
         base,
+        residual,
+        norm_weight,
         block_size,
         num_groups,
         group_size,
         taps,
-        1.0,
+        residual_scale,
+        eps,
         in_row_scales,
         in_residual_scale,
     )
-    out_norm = torch.empty_like(conv_out)
-    out_res = torch.empty_like(conv_out, dtype=torch.float32)
-    if h % 8 == 0 and h <= 6144 and hasattr(torch.ops._C, "sm70_dflash_rmsnorm_out"):
-        torch.ops._C.sm70_dflash_rmsnorm_out(
-            out_norm,
-            out_res,
-            conv_out.contiguous(),
-            residual.contiguous(),
-            norm_weight,
-            float(eps),
-            float(residual_scale),
-            True,
-        )
-    else:
-        from .dflash_sm70 import _dflash_rmsnorm_sm70_kernel, _num_warps
-
-        _dflash_rmsnorm_sm70_kernel[(m,)](
-            out_norm,
-            out_res,
-            conv_out.contiguous(),
-            residual.contiguous(),
-            norm_weight,
-            n_cols=h,
-            eps=eps,
-            residual_scale=residual_scale,
-            HAS_RESIDUAL=True,
-            BLOCK_SIZE=triton.next_power_of_2(h),
-            num_warps=_num_warps(h),
-        )
-    return out_norm, out_res
 
 
 def _dflash_ar_conv_rmsnorm_fake(
@@ -393,6 +432,28 @@ direct_register_custom_op(
     op_func=_dflash_ar_conv_rmsnorm_op,
     fake_impl=_dflash_ar_conv_rmsnorm_fake,
 )
+
+
+if hasattr(torch.ops._C, "sm70_dflash2_tp4_ar_conv_rmsnorm_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash2_tp4_ar_conv_rmsnorm_out")
+    def _sm70_dflash2_tp4_ar_conv_rmsnorm_out_fake(
+        out_norm,
+        out_res,
+        partial,
+        delta,
+        base,
+        residual,
+        norm_weight,
+        in_row_scales,
+        inv_in_res_scale,
+        residual_scale,
+        eps,
+        block_size,
+        buffers,
+        rank,
+    ):
+        return None
 
 
 if hasattr(torch.ops._C, "sm70_dflash_conv_rmsnorm_out"):
@@ -1035,7 +1096,27 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
                             conv.group_size,
                         )
 
-        self._sm70_fused_ar_conv_norm = False
+        self._sm70_fused_ar_conv_norm = bool(
+            self.use_sm70_bf16_emulation
+            and isinstance(self.mlp, DFlashSM70MLP)
+            and isinstance(self.post_attention_layernorm, DFlashSM70RMSNorm)
+            and config.hidden_size == 2048
+            and conv_block_size == 8
+            and self.attention_conv.taps == 2
+            and self.attention_conv.group_size == 16
+            and self.mlp_conv.taps == 2
+            and self.mlp_conv.group_size == 16
+            and get_tensor_model_parallel_world_size() == 4
+            and not envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(
+                70, device_id=torch.accelerator.current_device_index()
+            )
+            and _get_dflash2_tp4_ar_ipc(
+                torch.device("cuda", torch.accelerator.current_device_index())
+            )
+            is not None
+        )
         if self._sm70_fused_ar_conv_norm:
             self.self_attn.o_proj.reduce_results = False
             self.mlp.down_proj.reduce_results = False
@@ -1610,7 +1691,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 and normed_context_states.ndim == 2
                 and normed_context_states.dtype == torch.float16
                 and normed_context_states.is_contiguous()
-                and 1 <= num_ctx <= 8
+                and 1 <= num_ctx <= 64
             ):
                 all_kv_flat = normed_context_states.new_empty(
                     (num_ctx, self._fused_kv_weight.shape[0])
@@ -1789,7 +1870,10 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     model_cls = DFlash2Qwen3Model
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        from vllm.runtime_resources import runtime_resources_for
+
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._runtime_resources = runtime_resources_for(vllm_config)
         self._packed_topk_enabled = vllm_config.kernel_config.sm70_packed_topk_gather
         self._packed_topk_selections = (
             vllm_config.kernel_config.collective_kernel_selections
@@ -1806,24 +1890,81 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def combine_hidden_states(
         self,
         hidden_states: torch.Tensor,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not self.model.use_aux_hidden_state or not getattr(
             self.model.fc, "_sm70_p2p_col_gather", False
         ):
-            return super().combine_hidden_states(hidden_states)
+            return super().combine_hidden_states(hidden_states, out=out)
         needs_squeeze = hidden_states.dim() == 1
         if needs_squeeze:
             hidden_states = hidden_states.unsqueeze(0)
         if hidden_states.dtype != self.model.fc.weight.dtype:
             hidden_states = hidden_states.to(dtype=self.model.fc.weight.dtype)
         local_out = self.model.fc(hidden_states)
+        m, c = local_out.shape
+        target_2d = (
+            out.unsqueeze(0)
+            if (out is not None and needs_squeeze and out.ndim == 1)
+            else out
+        )
+        valid_target = (
+            target_2d
+            if (
+                target_2d is not None
+                and target_2d.shape == (m, c * 4)
+                and target_2d.dtype == local_out.dtype
+                and target_2d.device == local_out.device
+                and target_2d.is_contiguous()
+            )
+            else None
+        )
         from vllm.models.qwen4_exp.nvidia.sm70_hcx import maybe_col_allgather
 
-        result = maybe_col_allgather(local_out)
+        result = maybe_col_allgather(local_out, out=valid_target)
         if result is None:
-            result = tensor_model_parallel_all_gather(local_out, dim=-1)
+            resources = getattr(self, "_runtime_resources", None)
+            if resources is None:
+                from vllm.runtime_resources import current_runtime_resources
+
+                resources = current_runtime_resources()
+            peer_owner = (
+                resources.get("hc_prefill_peer") if resources is not None else None
+            )
+            local_c = local_out if local_out.is_contiguous() else local_out.contiguous()
+            if (
+                peer_owner is not None
+                and peer_owner.world_size == 4
+                and peer_owner.can_allgather_cols_ag(local_c)
+            ):
+                target = (
+                    valid_target
+                    if valid_target is not None
+                    else local_c.new_empty((m, c * 4))
+                )
+                result = peer_owner.allgather_cols_ag_into(target, local_c)
+            else:
+                from vllm.distributed.parallel_state import get_tp_group
+
+                group = get_tp_group()
+                w = group.world_size
+                if w == 1:
+                    result = local_c
+                else:
+                    gathered = group.all_gather(local_c, dim=0)
+                    target = (
+                        valid_target
+                        if valid_target is not None
+                        else local_c.new_empty((m, w * c))
+                    )
+                    target.view(m, w, c).copy_(gathered.view(w, m, c).transpose(0, 1))
+                    del gathered
+                    result = target
+        if target_2d is not None and result.data_ptr() != target_2d.data_ptr():
+            target_2d.copy_(result)
+            result = target_2d
         if needs_squeeze:
-            result = result.squeeze(0)
+            return out if out is not None else result.squeeze(0)
         return result
 
     def compute_candidates(

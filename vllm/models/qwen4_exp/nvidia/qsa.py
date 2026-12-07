@@ -2625,13 +2625,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     fused_dense_prep_done = True
 
                     allow_direct_union = False
+                    nreq = int(main_metadata.block_table.shape[0])
+                    max_q_len = int(getattr(main_metadata, "max_query_len", 0))
+                    uniform_verify_batch = (nreq == 1 and 1 <= num_tokens <= 8) or (
+                        2 <= nreq <= 8
+                        and 2 <= max_q_len <= 8
+                        and num_tokens == max_q_len * nreq
+                    )
                     if (
                         not self.host_kv_is_draft
                         and not getattr(self, "qsa_dcp_sharded", False)
                         and self.num_kv_heads == 1
-                        and 1 <= num_tokens <= 8
-                        and side_metadata.seq_lens.shape[0] == 1
-                        and main_metadata.block_table.shape[0] == 1
+                        and uniform_verify_batch
+                        and side_metadata.seq_lens.shape[0] == nreq
                         and self.indexer.compress_ratio == 4
                         and self.indexer.token_topk == 2048
                         and self._round_cost_selection is None
@@ -3217,13 +3223,14 @@ def qwen4_exp_qsa_with_output(
             raise RuntimeError(f"{layer_name} missing sm70_hcx_projection_name")
         val_width = layer.num_heads * layer.head_dim
         from .sm70_hcx import (
-            HCX_BATCH_M,
             _output_projection_out,
+            hcx_batch_m_for,
             is_output_projection_deferred,
         )
 
+        batch_m = hcx_batch_m_for(output.shape[1], output)
         if (
-            0 < rows <= HCX_BATCH_M
+            0 < rows <= batch_m
             and output.is_contiguous()
             and output.numel() >= rows * val_width
             and is_output_projection_deferred(hcx_projection)

@@ -494,9 +494,10 @@ def test_inactive_speculation_and_gated_norm_do_not_salt_other_engines(monkeypat
         reader.assert_not_called()
 
 
-def test_sm70_qwen4_fp8_prefill_defaults_enabled(monkeypatch):
+@pytest.mark.parametrize("quant", ["fp8", "compressed-tensors"])
+def test_sm70_qwen4_fp8_prefill_defaults_enabled(monkeypatch, quant):
     cfg = engine(tp=4, spec="dflash")
-    cfg.model_config.quantization = "fp8"
+    cfg.model_config.quantization = quant
     apply(cfg, monkeypatch)
     layers = cfg.kernel_config.layer_execution
     assert layers.ple_prefill_conv is True

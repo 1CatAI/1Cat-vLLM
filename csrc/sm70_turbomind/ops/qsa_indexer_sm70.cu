@@ -23,15 +23,18 @@ namespace {
 
 constexpr int kTopK = 512;
 constexpr int kHistBins = 512;
-constexpr int kSingleCTAMaxLen = 4096;
+constexpr uint32_t kZeroOrderedKey = 0x80000000u;
+constexpr uint32_t kZeroScoreBin = 32u;
+constexpr int kSingleCTAMaxLen = 1024;
 constexpr int kRegCacheMaxLen = 4096;
 constexpr int kSmemTieCap = 1024;
 constexpr int kMaxTieCap = 8192;
 constexpr int kBitsetMaxLen = 65536;  // 65536 bits = 8 KB SMEM (256K ctx)
 constexpr int kL2UmaskMaxLen =
-    65536;  // 8 rows x 2048 u32 = 64 KB L2 (256K ctx)
-constexpr int kL2UmaskWords = kL2UmaskMaxLen / 4;  // 16384 uint32_t
+    65536;  // 8 rows x 2048 u32 = 64 KB L2 per req (256K ctx)
+constexpr int kL2UmaskWords = kL2UmaskMaxLen / 4;  // 16384 uint32_t per req
 constexpr int kMaxUnionBlocks = 4224;              // >= 8 * (512 + 1)
+constexpr int kMaxUnionReqs = 8;
 constexpr int kTopKThreads = 256;
 
 #define QSA_MMA(C, A0, A1, B0, B1)                                  \
@@ -141,12 +144,7 @@ __global__ void __launch_bounds__(128, 2)
 
   const int max_end =
       static_cast<int>(min(len_blks, static_cast<long long>(columns)));
-  // Cap hist-mode CTAs to 80 per request (1 wave -> 2x fewer global hist
-  // atomics at 32K+ while keeping 160 CTAs for <=16K!).
-  const bool likely_hist = FusedHist && (ws_hist != nullptr) && (nreq == 1) &&
-                           (m <= 8) && (max_end > hist_min_len);
-  const int hist_cap = min(static_cast<int>(gridDim.x), 80);
-  if (likely_hist && static_cast<int>(blockIdx.x) >= hist_cap) return;
+  const int blk_step = static_cast<int>(gridDim.x);
 
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int quad = (lane >> 2) & 3;
@@ -188,33 +186,50 @@ __global__ void __launch_bounds__(128, 2)
     }
   }
 
+  // Separate SMEM Q (8.7 KiB) + packed u16 SMEM hist (8.0 KiB) + K (8.7 KiB)
+  // = 25.3 KiB/CTA -> 2 CTAs/SM (160 active CTAs) WITH SMEM-Q enabled!
   __shared__ int s_first, s_count, s_end;
   __shared__ int s_row_vis[64];
+  __shared__ uint32_t s_wsum[4];
   __shared__ __align__(16) half s_k[4][8][136];
-  __shared__ union {
-    half q[32][136];
-    uint32_t hist[FusedHist ? 8 : 1][FusedHist ? kHistBins : 1];
-  } s_qh;
+  __shared__ __align__(16) half s_q[32][136];
+  __shared__ __align__(16) uint32_t
+      s_hist_packed[FusedHist ? 8 : 1][FusedHist ? (kHistBins / 2) : 1];
 
-  // Speculatively init s_qh.q or s_qh.hist IN PARALLEL with warp 0 meta!
-  const bool spec_q = (!likely_hist) && fast_aligned && (nreq == 1) && (m <= 8);
+  // Speculatively init BOTH s_hist_packed AND s_q IN PARALLEL with warp 0 meta!
+  const int max_tiles_est = ((max_end + 31) / 32 + blk_step - 1) / blk_step;
+  const bool spec_hist = FusedHist && (ws_hist != nullptr) &&
+                         (max_end > hist_min_len) &&
+                         (max_tiles_est * 32 <= 65535);
   if constexpr (FusedHist) {
-    if (likely_hist) {
-      const int total_bins = m * kHistBins;
-      uint4* hv = reinterpret_cast<uint4*>(s_qh.hist);
-      for (int idx = threadIdx.x; idx < total_bins / 4; idx += 128) {
+    if (spec_hist) {
+      const int spec_rows = (nreq == 1 && m <= 8) ? m : 8;
+      const int total_u4 = spec_rows * (kHistBins / 8);
+      uint4* hv = reinterpret_cast<uint4*>(s_hist_packed);
+      for (int idx = threadIdx.x; idx < total_u4; idx += 128) {
         hv[idx] = make_uint4(0u, 0u, 0u, 0u);
       }
     }
   }
-  if (spec_q) {
-    const int total_q_vec = m * 4 * 16;
+  int spec_first = -1, spec_cnt = 0;
+  if (fast_aligned) {
+    if (nreq == 1 && m <= 8) {
+      spec_first = 0;
+      spec_cnt = m;
+    } else if (nreq > 1 && (m % nreq) == 0 && (m / nreq) <= 8) {
+      spec_cnt = m / nreq;
+      spec_first = req * spec_cnt;
+    }
+  }
+  if (spec_cnt > 0) {
+    const int total_q_vec = spec_cnt * 4 * 16;
     for (int idx = threadIdx.x; idx < total_q_vec; idx += 128) {
       const int qh_all = idx >> 4;
       const int v8 = (idx & 15) * 8;
       const half* query =
-          q + static_cast<int64_t>(qh_all >> 2) * sq0 + (qh_all & 3) * sq1 + v8;
-      *reinterpret_cast<uint4*>(&s_qh.q[qh_all][v8]) =
+          q + static_cast<int64_t>(spec_first + (qh_all >> 2)) * sq0 +
+          (qh_all & 3) * sq1 + v8;
+      *reinterpret_cast<uint4*>(&s_q[qh_all][v8]) =
           __ldg(reinterpret_cast<const uint4*>(query));
     }
   }
@@ -267,31 +282,30 @@ __global__ void __launch_bounds__(128, 2)
       s_end = my_end;
     }
   }
-  __syncthreads();  // Single prologue sync for meta + speculative Q/hist!
+  __syncthreads();  // Single prologue sync for meta + speculative Q & hist!
 
   const int first = s_first;
   const int count = s_count;
   const int end = s_end;
   if (!count || blockIdx.x * 32 >= end) return;
 
-  const bool use_smem_hist =
-      FusedHist && (ws_hist != nullptr) && (count <= 8) && (end > hist_min_len);
-  const bool use_smem_q = (!use_smem_hist) && fast_aligned && (count <= 8);
-  const int blk_step = likely_hist ? hist_cap : static_cast<int>(gridDim.x);
+  const int max_tiles_per_cta = ((end + 31) / 32 + blk_step - 1) / blk_step;
+  const bool use_smem_hist = FusedHist && (ws_hist != nullptr) &&
+                             (count <= 8) && (end > hist_min_len) &&
+                             (max_tiles_per_cta * 32 <= 65535);
+  const bool use_smem_q = fast_aligned && (count <= 8);
 
-  // Fallback init only when speculative init did not match (nreq>1 or
-  // first!=0).
   if constexpr (FusedHist) {
-    if (use_smem_hist && !likely_hist) {
-      const int total_bins = count * kHistBins;
-      uint4* hv = reinterpret_cast<uint4*>(s_qh.hist);
-      for (int idx = threadIdx.x; idx < total_bins / 4; idx += 128) {
+    if (use_smem_hist && !spec_hist) {
+      const int total_u4 = count * (kHistBins / 8);
+      uint4* hv = reinterpret_cast<uint4*>(s_hist_packed);
+      for (int idx = threadIdx.x; idx < total_u4; idx += 128) {
         hv[idx] = make_uint4(0u, 0u, 0u, 0u);
       }
       __syncthreads();
     }
   }
-  if (use_smem_q && !(spec_q && first == 0)) {
+  if (use_smem_q && !(first == spec_first && count <= spec_cnt)) {
     const int total_q_vec = count * 4 * 16;
     for (int idx = threadIdx.x; idx < total_q_vec; idx += 128) {
       const int qh_all = idx >> 4;
@@ -299,7 +313,7 @@ __global__ void __launch_bounds__(128, 2)
       const half* query = q +
                           static_cast<int64_t>(first + (qh_all >> 2)) * sq0 +
                           (qh_all & 3) * sq1 + v8;
-      *reinterpret_cast<uint4*>(&s_qh.q[qh_all][v8]) =
+      *reinterpret_cast<uint4*>(&s_q[qh_all][v8]) =
           __ldg(reinterpret_cast<const uint4*>(query));
     }
     __syncthreads();
@@ -314,9 +328,11 @@ __global__ void __launch_bounds__(128, 2)
     }
   }
 
-  const int score_stride = (PackedScores && nreq == 1)
-                               ? compute_packed_stride(end, columns)
-                               : columns;
+  const int req_row_base = (PackedScores && nreq > 1) ? (req * (m / nreq)) : 0;
+  float* const score_base =
+      scores + static_cast<int64_t>(req_row_base) * columns;
+  const int score_stride =
+      PackedScores ? compute_packed_stride(end, columns) : columns;
 
   auto load_tile_keys = [&](int bx, uint4 kv_out[4], int& valid_out) {
     const int col_k = bx * 32 + warp * 8 + key_sub;
@@ -382,8 +398,8 @@ __global__ void __launch_bounds__(128, 2)
               *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16 + 8]);
           uint4 lo = {}, hi = {};
           if (qrow < tm) {
-            lo = *reinterpret_cast<const uint4*>(&s_qh.q[qhead][g * 16]);
-            hi = *reinterpret_cast<const uint4*>(&s_qh.q[qhead][g * 16 + 8]);
+            lo = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16]);
+            hi = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16 + 8]);
           }
           QSA_MMA(acc, a.x, a.y, lo.x, lo.y);
           QSA_MMA(acc, a.z, a.w, lo.z, lo.w);
@@ -453,15 +469,22 @@ __global__ void __launch_bounds__(128, 2)
               __shfl_sync(0xffffffffu, static_cast<int>(key_valid), key_lane);
           if ((lane & 2) == 0 && local < tm && column < s_row_vis[row]) {
             const float score_val = valid ? sum / divisor : -CUDART_INF_F;
-            scores[static_cast<int64_t>(row) * score_stride + column] =
-                score_val;
+            score_base[static_cast<int64_t>(row - req_row_base) * score_stride +
+                       column] = score_val;
             if constexpr (FusedHist) {
               if (ws_hist != nullptr && s_row_vis[row] > hist_min_len) {
-                const uint32_t bin =
-                    coarse_bin_from_ordered(ordered_float_bits(score_val));
+                const uint32_t key = ordered_float_bits(score_val);
                 if (use_smem_hist) {
-                  atomicAdd(&s_qh.hist[local][bin], 1u);
+                  // ReLU zeroes map to kZeroOrderedKey (bin 32); skip the SMEM
+                  // atomicAdd bank-conflict storm and reconstruct bin 32
+                  // exactly in the CTA epilogue!
+                  if (key != kZeroOrderedKey) {
+                    const uint32_t bin = coarse_bin_from_ordered(key);
+                    atomicAdd(&s_hist_packed[local][bin >> 1],
+                              (bin & 1u) ? 0x00010000u : 1u);
+                  }
                 } else {
+                  const uint32_t bin = coarse_bin_from_ordered(key);
                   atomicAdd(
                       ws_hist + static_cast<int64_t>(row) * kHistBins + bin,
                       1u);
@@ -484,15 +507,47 @@ __global__ void __launch_bounds__(128, 2)
   if constexpr (FusedHist) {
     if (use_smem_hist) {
       __syncthreads();
+      const uint16_t* const hist16 =
+          reinterpret_cast<const uint16_t*>(s_hist_packed);
+      const int bx = static_cast<int>(blockIdx.x);
       for (int k = 0; k < count; ++k) {
-        const int r_loc = (k + blockIdx.x) % count;
+        const int r_loc = (k + bx) % count;
         const int row = first + r_loc;
-        if (s_row_vis[row] > hist_min_len) {
+        const int vis = s_row_vis[row];
+        if (vis > hist_min_len) {
           uint32_t* const dst = ws_hist + static_cast<int64_t>(row) * kHistBins;
-          for (int b = threadIdx.x; b < kHistBins; b += 128) {
-            const uint32_t c = s_qh.hist[r_loc][b];
+          uint32_t nz_sum = 0u;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int b = threadIdx.x + i * 128;
+            const uint32_t c = hist16[r_loc * kHistBins + b];
+            nz_sum += c;
             if (c) atomicAdd(dst + b, c);
           }
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            nz_sum += __shfl_down_sync(0xffffffffu, nz_sum, off);
+          }
+          if (lane == 0) s_wsum[warp] = nz_sum;
+          __syncthreads();
+          if (threadIdx.x == 0) {
+            const uint32_t total_nz =
+                s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
+            const int full_tiles = vis >> 5;
+            const int rem_cols = vis & 31;
+            uint32_t cta_cols = 0u;
+            if (bx < full_tiles) {
+              cta_cols = static_cast<uint32_t>(
+                  ((full_tiles - 1 - bx) / blk_step + 1) * 32);
+            }
+            if (rem_cols > 0 && full_tiles >= bx &&
+                ((full_tiles - bx) % blk_step) == 0) {
+              cta_cols += static_cast<uint32_t>(rem_cols);
+            }
+            const uint32_t zero_cnt = cta_cols - total_nz;
+            if (zero_cnt) atomicAdd(dst + kZeroScoreBin, zero_cnt);
+          }
+          if (k + 1 < count) __syncthreads();
         }
       }
     }
@@ -877,8 +932,9 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
     int32_t* __restrict__ ws_greater, uint32_t* __restrict__ ws_tie_keys,
     int32_t* __restrict__ ws_tie_idx, uint32_t* __restrict__ ws_meta,
     uint32_t* __restrict__ ws_umask, int columns, int hist_min_len, int m,
-    int32_t* __restrict__ u_blocks, uint8_t* __restrict__ u_mask,
-    int32_t* __restrict__ u_count, uint32_t* __restrict__ ws_union_meta) {
+    int nreq, int u_stride, int32_t* __restrict__ u_blocks,
+    uint8_t* __restrict__ u_mask, int32_t* __restrict__ u_count,
+    uint32_t* __restrict__ ws_union_meta) {
   const int part = blockIdx.x;
   const int parts = gridDim.x;
   const int row = blockIdx.y;
@@ -896,36 +952,59 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
     return;
   }
 
+  // Per-request geometry (supports batched B=1..8 uniform M_req=1..8 union).
+  const int m_req = (u_blocks != nullptr) ? (m / nreq) : m;
+  const int req = (u_blocks != nullptr) ? (row / m_req) : 0;
+  const int req_first = req * m_req;
+  const int r_loc = row - req_first;
+
+  uint32_t* const req_umask =
+      (ws_umask != nullptr)
+          ? (ws_umask + static_cast<size_t>(req) * kL2UmaskWords)
+          : nullptr;
+  int32_t* const req_u_blocks =
+      (u_blocks != nullptr)
+          ? (u_blocks + static_cast<size_t>(req) * static_cast<size_t>(u_stride))
+          : nullptr;
+  uint8_t* const req_u_mask =
+      (u_mask != nullptr)
+          ? (u_mask + static_cast<size_t>(req) * static_cast<size_t>(u_stride))
+          : nullptr;
+  int32_t* const req_u_count = (u_count != nullptr) ? (u_count + req) : nullptr;
+  uint32_t* const req_union_meta =
+      (ws_union_meta != nullptr) ? (ws_union_meta + req) : nullptr;
+
   // Compute packed score stride and direct L2 per-row bitset union mode.
   int32_t max_vis = 0;
   int32_t max_blk_plus1 = 0;
   const bool want_union_multi =
-      (u_blocks != nullptr && m > 1 && ws_umask != nullptr);
+      (req_u_blocks != nullptr && m_req > 1 && req_umask != nullptr);
   if constexpr (PackedScores) {
-    if (m <= 8) {
+    if (m_req <= 8) {
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
-        if (r < m) {
-          const int32_t vr = min(max(__ldg(&visible[r]), 0), columns);
+        if (r < m_req) {
+          const int32_t vr =
+              min(max(__ldg(&visible[req_first + r]), 0), columns);
           max_vis = max(max_vis, vr);
           if (want_union_multi) {
-            const int32_t tbr = __ldg(&visible[m + r]);
+            const int32_t tbr = __ldg(&visible[m + req_first + r]);
             max_blk_plus1 = max(max_blk_plus1, max(vr, tbr + 1));
           }
         }
       }
     } else {
-      for (int r = 0; r < m; ++r) {
-        const int32_t vr = min(max(__ldg(&visible[r]), 0), columns);
+      for (int r = 0; r < m_req; ++r) {
+        const int32_t vr = min(max(__ldg(&visible[req_first + r]), 0), columns);
         max_vis = max(max_vis, vr);
       }
     }
   } else if (want_union_multi) {
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-      if (r < m) {
-        const int32_t vr = min(max(__ldg(&visible[r]), 0), columns);
-        const int32_t tbr = __ldg(&visible[m + r]);
+      if (r < m_req) {
+        const int32_t vr = min(max(__ldg(&visible[req_first + r]), 0), columns);
+        const int32_t tbr = __ldg(&visible[m + req_first + r]);
         max_blk_plus1 = max(max_blk_plus1, max(vr, tbr + 1));
       }
     }
@@ -937,7 +1016,7 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
   const uint32_t max_words =
       use_l2_umask ? ((static_cast<uint32_t>(max_blk_plus1) + 31u) >> 5) : 0u;
   uint32_t* my_row_bits =
-      use_l2_umask ? (ws_umask + static_cast<size_t>(row) * max_words)
+      use_l2_umask ? (req_umask + static_cast<size_t>(r_loc) * max_words)
                    : nullptr;
 
   uint32_t* row_hist = ws_hist + static_cast<int64_t>(row) * kHistBins;
@@ -947,20 +1026,20 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
   __shared__ FastTopKShared s;
 
   if (length <= static_cast<uint32_t>(kTopK)) {
-    if (u_blocks != nullptr && m == 1) {
+    if (req_u_blocks != nullptr && m_req == 1) {
       for (uint32_t i = tx; i < length; i += kTopKThreads) {
-        u_blocks[i] = static_cast<int32_t>(i);
-        u_mask[i] = static_cast<uint8_t>(1u);
+        req_u_blocks[i] = static_cast<int32_t>(i);
+        req_u_mask[i] = static_cast<uint8_t>(1u);
       }
       if (tx == 0u) {
         int32_t tot = static_cast<int32_t>(length);
-        const int32_t tb0 = visible[1];
+        const int32_t tb0 = visible[m + row];
         if (tb0 >= 0) {
-          u_blocks[tot] = tb0;
-          u_mask[tot] = static_cast<uint8_t>(1u);
+          req_u_blocks[tot] = tb0;
+          req_u_mask[tot] = static_cast<uint8_t>(1u);
           ++tot;
         }
-        u_count[0] = tot;
+        req_u_count[0] = tot;
       }
       return;
     }
@@ -982,11 +1061,15 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
            i += kTopKThreads) {
         row_out[i] = i < length ? static_cast<int32_t>(i) : -1;
       }
-      if (u_blocks == nullptr) return;
+      if (req_u_blocks == nullptr) return;
     }
     // Fall through to Step 7 direct union handoff.
   } else {
-    const float* row_scores = scores + static_cast<int64_t>(row) * score_stride;
+    const float* row_scores =
+        PackedScores
+            ? (scores + static_cast<int64_t>(req_first) * columns +
+               static_cast<int64_t>(r_loc) * score_stride)
+            : (scores + static_cast<int64_t>(row) * columns);
     const bool aligned4 =
         ((reinterpret_cast<uintptr_t>(row_scores) & 15u) == 0u);
     const bool reg_cache_1pass =
@@ -1583,8 +1666,8 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
         }
       }
     } else {
-      const bool direct_m1_union = (u_blocks != nullptr && m == 1);
-      int32_t* dst_arr = direct_m1_union ? u_blocks : row_out;
+      const bool direct_m1_union = (req_u_blocks != nullptr && m_req == 1);
+      int32_t* dst_arr = direct_m1_union ? req_u_blocks : row_out;
       if (length <= static_cast<uint32_t>(kBitsetMaxLen)) {
         const int32_t i0 = s.selected[tx * 2u];
         const int32_t i1 = s.selected[tx * 2u + 1u];
@@ -1606,7 +1689,7 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
           while (w) {
             const int b = __ffs(w) - 1;
             dst_arr[off] = static_cast<int32_t>((tx << 5) | b);
-            if (direct_m1_union) u_mask[off] = static_cast<uint8_t>(1u);
+            if (direct_m1_union) req_u_mask[off] = static_cast<uint8_t>(1u);
             ++off;
             w &= w - 1u;
           }
@@ -1633,7 +1716,7 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
             while (w) {
               const int b = __ffs(w) - 1;
               dst_arr[off] = static_cast<int32_t>(base | b);
-              if (direct_m1_union) u_mask[off] = static_cast<uint8_t>(1u);
+              if (direct_m1_union) req_u_mask[off] = static_cast<uint8_t>(1u);
               ++off;
               w &= w - 1u;
             }
@@ -1658,19 +1741,19 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
         dst_arr[tx * 2u] = s.selected[tx * 2u];
         dst_arr[tx * 2u + 1u] = s.selected[tx * 2u + 1u];
         if (direct_m1_union) {
-          u_mask[tx * 2u] = static_cast<uint8_t>(1u);
-          u_mask[tx * 2u + 1u] = static_cast<uint8_t>(1u);
+          req_u_mask[tx * 2u] = static_cast<uint8_t>(1u);
+          req_u_mask[tx * 2u + 1u] = static_cast<uint8_t>(1u);
         }
       }
       if (direct_m1_union && tx == 0u) {
         int32_t tot = kTopK;
-        const int32_t tb0 = visible[1];
+        const int32_t tb0 = visible[m + row];
         if (tb0 >= 0) {
-          u_blocks[tot] = tb0;
-          u_mask[tot] = static_cast<uint8_t>(1u);
+          req_u_blocks[tot] = tb0;
+          req_u_mask[tot] = static_cast<uint8_t>(1u);
           ++tot;
         }
-        u_count[0] = tot;
+        req_u_count[0] = tot;
       }
     }
 
@@ -1683,17 +1766,17 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
       row_meta[tx] = 0u;
     }
 
-    if (u_blocks == nullptr || m == 1) return;
+    if (req_u_blocks == nullptr || m_req == 1) return;
   }
 
-  // Step 7: Last arriving row compacts ws_umask per-row bitsets (<= 256K ctx,
-  // dynamic 8/16/32-bit 1-iteration compaction up to 32K ctx, ZERO cleanup!)
-  // or runs 3-level parallel Merge-Path Dedup (> 256K ctx).
+  // Step 7: Last arriving row of request `req` compacts `req_umask` per-row
+  // bitsets (<= 256K ctx, dynamic 8/16/32-bit compaction, ZERO cleanup!) or
+  // runs per-request 3-level parallel Merge-Path Dedup (> 256K ctx).
   __syncthreads();
   if (tx == 0u) {
     __threadfence();
-    const uint32_t prev = atomicAdd(&ws_union_meta[0], 1u);
-    s.is_last = (prev == static_cast<uint32_t>(m - 1)) ? 1u : 0u;
+    const uint32_t prev = atomicAdd(&req_union_meta[0], 1u);
+    s.is_last = (prev == static_cast<uint32_t>(m_req - 1)) ? 1u : 0u;
   }
   __syncthreads();
   if (!s.is_last) return;
@@ -1701,8 +1784,8 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
   if (use_l2_umask) {
     if (max_blk_plus1 <= 0) {
       if (tx == 0u) {
-        u_count[0] = 0;
-        ws_union_meta[0] = 0u;
+        req_u_count[0] = 0;
+        req_union_meta[0] = 0u;
       }
       return;
     }
@@ -1712,13 +1795,13 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
       const uint32_t max_bytes =
           (static_cast<uint32_t>(max_blk_plus1) + 7u) >> 3;
       const size_t row_byte_stride = static_cast<size_t>(max_words) * 4u;
-      const uint8_t* rb_bytes = reinterpret_cast<const uint8_t*>(ws_umask);
+      const uint8_t* rb_bytes = reinterpret_cast<const uint8_t*>(req_umask);
       const uint32_t bi = tx;
       uint32_t rb[8], any = 0u;
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
         const uint32_t v =
-            (r < m && bi < max_bytes)
+            (r < m_req && bi < max_bytes)
                 ? static_cast<uint32_t>(ldcg_u8(
                       &rb_bytes[static_cast<size_t>(r) * row_byte_stride + bi]))
                 : 0u;
@@ -1736,8 +1819,8 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
         uint32_t msk = 0u;
 #pragma unroll
         for (int r = 0; r < 8; ++r) msk |= (((rb[r] >> bit) & 1u) << r);
-        u_blocks[dst] = base_b | bit;
-        u_mask[dst] = static_cast<uint8_t>(msk);
+        req_u_blocks[dst] = base_b | bit;
+        req_u_mask[dst] = static_cast<uint8_t>(msk);
         ++dst;
       }
       global_u = chunk_u;
@@ -1745,13 +1828,13 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
       // 16-bit/thread: 256 threads cover <= 4096 blocks (16K ctx) in 1 iter!
       const uint32_t max_h = (static_cast<uint32_t>(max_blk_plus1) + 15u) >> 4;
       const size_t row_h_stride = static_cast<size_t>(max_words) * 2u;
-      const uint16_t* rb_h = reinterpret_cast<const uint16_t*>(ws_umask);
+      const uint16_t* rb_h = reinterpret_cast<const uint16_t*>(req_umask);
       const uint32_t hi = tx;
       uint32_t rb[8], any = 0u;
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
         const uint32_t v =
-            (r < m && hi < max_h)
+            (r < m_req && hi < max_h)
                 ? static_cast<uint32_t>(ldcg_u16(
                       &rb_h[static_cast<size_t>(r) * row_h_stride + hi]))
                 : 0u;
@@ -1769,8 +1852,8 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
         uint32_t msk = 0u;
 #pragma unroll
         for (int r = 0; r < 8; ++r) msk |= (((rb[r] >> bit) & 1u) << r);
-        u_blocks[dst] = base_b | bit;
-        u_mask[dst] = static_cast<uint8_t>(msk);
+        req_u_blocks[dst] = base_b | bit;
+        req_u_mask[dst] = static_cast<uint8_t>(msk);
         ++dst;
       }
       global_u = chunk_u;
@@ -1782,8 +1865,9 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
           const uint32_t v =
-              (r < m && w < max_words)
-                  ? ldcg_u32(&ws_umask[static_cast<size_t>(r) * max_words + w])
+              (r < m_req && w < max_words)
+                  ? ldcg_u32(
+                        &req_umask[static_cast<size_t>(r) * max_words + w])
                   : 0u;
           rb[r] = v;
           any |= v;
@@ -1800,30 +1884,34 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
           uint32_t msk = 0u;
 #pragma unroll
           for (int r = 0; r < 8; ++r) msk |= (((rb[r] >> bit) & 1u) << r);
-          u_blocks[dst] = base_b | bit;
-          u_mask[dst] = static_cast<uint8_t>(msk);
+          req_u_blocks[dst] = base_b | bit;
+          req_u_mask[dst] = static_cast<uint8_t>(msk);
           ++dst;
         }
         global_u += chunk_u;
       }
     }
     if (tx == 0u) {
-      u_count[0] = static_cast<int32_t>(global_u);
-      ws_union_meta[0] = 0u;
+      req_u_count[0] = static_cast<int32_t>(global_u);
+      req_union_meta[0] = 0u;
     }
   } else {
-    // > 256K context fallback: exact 3-level parallel Merge-Path Dedup.
+    // > 256K context fallback: per-request 3-level parallel Merge-Path Dedup.
+    // Request `req` has m_req >= 2 finished rows -> >= 16384 disjoint tie slots.
     constexpr uint32_t kSlotStride = 513u;
-    int32_t* bufA_k = ws_tie_idx;
-    uint32_t* bufA_m = ws_tie_keys;
-    int32_t* bufB_k = ws_tie_idx + 8192;
-    uint32_t* bufB_m = ws_tie_keys + 8192;
+    const size_t req_tie_off =
+        static_cast<size_t>(req_first) * static_cast<size_t>(kMaxTieCap);
+    int32_t* bufA_k = ws_tie_idx + req_tie_off;
+    uint32_t* bufA_m = ws_tie_keys + req_tie_off;
+    int32_t* bufB_k = bufA_k + 8192;
+    uint32_t* bufB_m = bufA_m + 8192;
 
     if (tx < 8u) {
-      if (static_cast<int>(tx) < m) {
-        const int32_t vis_r = min(max(ldcg_s32(&visible[tx]), 0), columns);
+      if (static_cast<int>(tx) < m_req) {
+        const int r_abs = req_first + static_cast<int>(tx);
+        const int32_t vis_r = min(max(ldcg_s32(&visible[r_abs]), 0), columns);
         const int32_t k_r = min(vis_r, kTopK);
-        const int32_t tb_r = ldcg_s32(&visible[m + static_cast<int>(tx)]);
+        const int32_t tb_r = ldcg_s32(&visible[m + r_abs]);
         s.merge_lens[tx] = static_cast<uint32_t>(k_r + (tb_r >= 0 ? 1 : 0));
       } else {
         s.merge_lens[tx] = 0u;
@@ -1831,15 +1919,16 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
     }
     __syncthreads();
 
-    for (int r = 0; r < m; ++r) {
-      const int32_t vis_r = min(max(ldcg_s32(&visible[r]), 0), columns);
+    for (int r = 0; r < m_req; ++r) {
+      const int r_abs = req_first + r;
+      const int32_t vis_r = min(max(ldcg_s32(&visible[r_abs]), 0), columns);
       const uint32_t k_r = static_cast<uint32_t>(min(vis_r, kTopK));
-      const int32_t tb_r = ldcg_s32(&visible[m + r]);
+      const int32_t tb_r = ldcg_s32(&visible[m + r_abs]);
       int32_t* dst_k = bufA_k + static_cast<size_t>(r) * kSlotStride;
       uint32_t* dst_m = bufA_m + static_cast<size_t>(r) * kSlotStride;
       const uint32_t rb = 1u << r;
       for (uint32_t i = tx; i < k_r; i += kTopKThreads) {
-        dst_k[i] = ldcg_s32(&output[static_cast<size_t>(r) * kTopK + i]);
+        dst_k[i] = ldcg_s32(&output[static_cast<size_t>(r_abs) * kTopK + i]);
         dst_m[i] = rb;
       }
       if (tb_r >= 0 && tx == 0u) {
@@ -1855,11 +1944,11 @@ __global__ __launch_bounds__(kTopKThreads, 2) void qsa_multicta_topk_kernel(
                                             kSlotStride * 2u, bufA_k, bufA_m,
                                             kSlotStride * 4u);
     parallel_merge_dedup_level<1, uint8_t>(s, tx, bufA_k, bufA_m,
-                                           kSlotStride * 4u, u_blocks, u_mask,
-                                           kMaxUnionBlocks);
+                                           kSlotStride * 4u, req_u_blocks,
+                                           req_u_mask, kMaxUnionBlocks);
     if (tx == 0u) {
-      u_count[0] = static_cast<int32_t>(s.merge_lens[0]);
-      ws_union_meta[0] = 0u;
+      req_u_count[0] = static_cast<int32_t>(s.merge_lens[0]);
+      req_union_meta[0] = 0u;
     }
   }
 }
@@ -1874,8 +1963,8 @@ inline void compute_page_shift(int page_size, int& page_shift, int& page_mask) {
   }
 }
 
-constexpr int kMqaFusedCtaBudget = 160;  // 2 CTAs/SM x 80 SMs (hist caps to 80)
-constexpr int kTopkCtaBudget = 80;       // 1 wave on 80-SM V100 (10x8 for M=8)
+constexpr int kMqaFusedCtaBudget = 160;  // 2 CTAs/SM x 80 SMs
+constexpr int kTopkCtaBudget = 160;      // 2 CTAs/SM x 80 SMs (>=2 parts @ B=8)
 
 template <typename KernelFunc>
 inline void configure_50pct_smem_once(KernelFunc fn) {
@@ -1978,13 +2067,15 @@ void mqa_topk_impl(torch::Tensor output, torch::Tensor scores,
                    uint32_t* ws_umask_ptr, torch::Tensor q, torch::Tensor cache,
                    torch::Tensor table, torch::Tensor requests,
                    torch::Tensor positions, torch::Tensor lengths,
-                   double divisor, int64_t compress, int32_t* u_blocks_ptr,
-                   uint8_t* u_mask_ptr, int32_t* u_count_ptr,
-                   uint32_t* ws_union_meta_ptr, int32_t* tail_blks_ptr) {
+                   double divisor, int64_t compress, int u_stride,
+                   int32_t* u_blocks_ptr, uint8_t* u_mask_ptr,
+                   int32_t* u_count_ptr, uint32_t* ws_union_meta_ptr,
+                   int32_t* tail_blks_ptr) {
   const c10::cuda::CUDAGuard guard(q.device());
   validate_mqa_inputs(scores, visible, q, cache, table, requests, positions,
                       lengths, divisor, compress);
   const int m = q.size(0), columns = scores.size(1);
+  const int nreq = static_cast<int>(table.size(0));
   TORCH_CHECK(output.device() == q.device() && output.is_contiguous() &&
                   output.scalar_type() == at::kInt && output.dim() == 2 &&
                   output.size(0) == m && output.size(1) == kTopK,
@@ -2009,7 +2100,7 @@ void mqa_topk_impl(torch::Tensor output, torch::Tensor scores,
     output.fill_(-1);
     visible.zero_();
     if (u_count_ptr != nullptr) {
-      cudaMemsetAsync(u_count_ptr, 0, sizeof(int32_t),
+      cudaMemsetAsync(u_count_ptr, 0, static_cast<size_t>(nreq) * sizeof(int32_t),
                       at::cuda::getCurrentCUDAStream());
     }
     return;
@@ -2018,12 +2109,11 @@ void mqa_topk_impl(torch::Tensor output, torch::Tensor scores,
   auto stream = at::cuda::getCurrentCUDAStream();
   int page_shift = -1, page_mask = 0;
   compute_page_shift(cache.size(1), page_shift, page_mask);
-  const int nreq = static_cast<int>(table.size(0));
   const int total_col_tiles = (columns + 31) / 32;
   const int max_col_ctas = std::max(16, kMqaFusedCtaBudget / nreq);
   const dim3 score_grid(std::min(total_col_tiles, max_col_ctas), nreq);
   const int hist_min_len = kSingleCTAMaxLen;
-  const bool packed_scores = (nreq == 1);
+  const bool packed_scores = (nreq == 1) || (u_blocks_ptr != nullptr);
 
   uint32_t* hist_ptr = reinterpret_cast<uint32_t*>(ws_hist.data_ptr<int32_t>());
   int32_t* greater_ptr = ws_greater.data_ptr<int32_t>();
@@ -2032,7 +2122,7 @@ void mqa_topk_impl(torch::Tensor output, torch::Tensor scores,
   int32_t* tie_idx_ptr = ws_tie_idx.data_ptr<int32_t>();
   uint32_t* meta_ptr = reinterpret_cast<uint32_t*>(ws_meta.data_ptr<int32_t>());
 
-  const int max_parts_by_cols = std::max(1, (columns + 2047) / 2048);
+  const int max_parts_by_cols = std::max(1, (columns + 255) / 256);
   const int target_parts = std::max(1, kTopkCtaBudget / m);
   const int parts = std::min(max_parts_by_cols, std::min(target_parts, 32));
   const dim3 topk_grid(parts, m);
@@ -2064,11 +2154,12 @@ void mqa_topk_impl(torch::Tensor output, torch::Tensor scores,
           divisor, compress, hist_ptr, hist_min_len, tail_blks_ptr);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    configure_50pct_smem_once(qsa_multicta_topk_kernel<true>);
     qsa_multicta_topk_kernel<true><<<topk_grid, kTopKThreads, 0, stream>>>(
         scores.data_ptr<float>(), visible.data_ptr<int32_t>(),
         output.data_ptr<int32_t>(), hist_ptr, greater_ptr, tie_keys_ptr,
-        tie_idx_ptr, meta_ptr, ws_umask_ptr, columns, hist_min_len, m,
-        u_blocks_ptr, u_mask_ptr, u_count_ptr, ws_union_meta_ptr);
+        tie_idx_ptr, meta_ptr, ws_umask_ptr, columns, hist_min_len, m, nreq,
+        u_stride, u_blocks_ptr, u_mask_ptr, u_count_ptr, ws_union_meta_ptr);
   } else {
     if (positions.scalar_type() == at::kLong) {
       configure_50pct_smem_once(mqa_multiquery<int64_t, true, false>);
@@ -2096,11 +2187,12 @@ void mqa_topk_impl(torch::Tensor output, torch::Tensor scores,
           divisor, compress, hist_ptr, hist_min_len, tail_blks_ptr);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    configure_50pct_smem_once(qsa_multicta_topk_kernel<false>);
     qsa_multicta_topk_kernel<false><<<topk_grid, kTopKThreads, 0, stream>>>(
         scores.data_ptr<float>(), visible.data_ptr<int32_t>(),
         output.data_ptr<int32_t>(), hist_ptr, greater_ptr, tie_keys_ptr,
-        tie_idx_ptr, meta_ptr, ws_umask_ptr, columns, hist_min_len, m,
-        u_blocks_ptr, u_mask_ptr, u_count_ptr, ws_union_meta_ptr);
+        tie_idx_ptr, meta_ptr, ws_umask_ptr, columns, hist_min_len, m, nreq,
+        u_stride, u_blocks_ptr, u_mask_ptr, u_count_ptr, ws_union_meta_ptr);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2114,7 +2206,7 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
                   torch::Tensor lengths, double divisor, int64_t compress) {
   mqa_topk_impl(output, scores, visible, ws_hist, ws_greater, ws_tie_keys,
                 ws_tie_idx, ws_meta, nullptr, q, cache, table, requests,
-                positions, lengths, divisor, compress, nullptr, nullptr,
+                positions, lengths, divisor, compress, 0, nullptr, nullptr,
                 nullptr, nullptr, nullptr);
 }
 
@@ -2127,34 +2219,43 @@ void mqa_topk_union_out(
     torch::Tensor table, torch::Tensor requests, torch::Tensor positions,
     torch::Tensor lengths, double divisor, int64_t compress) {
   const int m = static_cast<int>(q.size(0));
-  TORCH_CHECK(table.size(0) == 1 && m >= 1 && m <= 8,
-              "run_topk_union requires single-request M1..8");
+  const int nreq = static_cast<int>(table.size(0));
+  TORCH_CHECK(nreq >= 1 && nreq <= kMaxUnionReqs && m >= nreq &&
+                  (m % nreq) == 0 && (m / nreq) <= 8,
+              "run_topk_union requires B=1..8 uniform M_req=1..8");
+  const int m_req = m / nreq;
+  const int u_stride = (u_blocks.dim() == 2)
+                           ? static_cast<int>(u_blocks.size(1))
+                           : kMaxUnionBlocks;
   TORCH_CHECK(visible.numel() >= 2 * m,
               "run_topk_union requires visible buffer of length >= 2*M");
   TORCH_CHECK(
-      ws_umask.device() == q.device() && ws_umask.is_contiguous() &&
-          ws_umask.scalar_type() == at::kInt &&
-          ws_umask.numel() >= kL2UmaskWords &&
+      u_stride >= kMaxUnionBlocks && ws_umask.device() == q.device() &&
+          ws_umask.is_contiguous() && ws_umask.scalar_type() == at::kInt &&
+          ws_umask.numel() >=
+              static_cast<int64_t>(nreq) * kL2UmaskWords &&
           u_blocks.device() == q.device() && u_blocks.is_contiguous() &&
           u_blocks.scalar_type() == at::kInt &&
-          u_blocks.numel() >= kMaxUnionBlocks &&
+          u_blocks.numel() >= static_cast<int64_t>(nreq) * u_stride &&
           u_mask.device() == q.device() && u_mask.is_contiguous() &&
           u_mask.scalar_type() == at::kByte &&
-          u_mask.numel() >= kMaxUnionBlocks && u_count.device() == q.device() &&
-          u_count.is_contiguous() && u_count.scalar_type() == at::kInt &&
-          u_count.numel() >= 1 && ws_union_meta.device() == q.device() &&
+          u_mask.numel() >= static_cast<int64_t>(nreq) * u_stride &&
+          u_count.device() == q.device() && u_count.is_contiguous() &&
+          u_count.scalar_type() == at::kInt && u_count.numel() >= nreq &&
+          ws_union_meta.device() == q.device() &&
           ws_union_meta.is_contiguous() &&
-          ws_union_meta.scalar_type() == at::kInt && ws_union_meta.numel() >= 1,
+          ws_union_meta.scalar_type() == at::kInt &&
+          ws_union_meta.numel() >= nreq,
       "run_topk_union output/workspace buffer mismatch");
-  TORCH_CHECK(
-      m == 1 || (ws_tie_keys.numel() >= 16384 && ws_tie_idx.numel() >= 16384),
-      "run_topk_union requires >= 16384 tie workspace elements for M>1");
+  TORCH_CHECK(m_req == 1 || (ws_tie_keys.numel() >= m * kMaxTieCap &&
+                             ws_tie_idx.numel() >= m * kMaxTieCap),
+              "run_topk_union requires >= M*8192 tie workspace elements");
   mqa_topk_impl(output, scores, visible, ws_hist, ws_greater, ws_tie_keys,
                 ws_tie_idx, ws_meta,
                 reinterpret_cast<uint32_t*>(ws_umask.data_ptr<int32_t>()), q,
                 cache, table, requests, positions, lengths, divisor, compress,
-                u_blocks.data_ptr<int32_t>(), u_mask.data_ptr<uint8_t>(),
-                u_count.data_ptr<int32_t>(),
+                u_stride, u_blocks.data_ptr<int32_t>(),
+                u_mask.data_ptr<uint8_t>(), u_count.data_ptr<int32_t>(),
                 reinterpret_cast<uint32_t*>(ws_union_meta.data_ptr<int32_t>()),
                 visible.data_ptr<int32_t>() + m);
 }
