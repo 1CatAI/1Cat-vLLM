@@ -433,9 +433,21 @@ class CudaGraphManager:
             for lower, upper in zip(sorted_padded, sorted_padded[1:]):
                 if upper - lower <= self.decode_query_len:
                     continue
-                for size in range(lower + 1, min(upper, 65)):
+                for size in range(lower + 1, min(upper, 128)):
+                    if size <= 64:
+                        first = size
+                    elif size % self.decode_query_len == 0:
+                        # Small prompts admitted next to running requests can
+                        # land between the 64- and 128-row capture buckets.
+                        first = max(lower + 1, size - self.decode_query_len + 1)
+                    else:
+                        continue
                     desc = BatchExecutionDescriptor(mixed_mode, size, None)
-                    self._candidates[size] = [*self._candidates[size], desc]
+                    for live_rows in range(first, size + 1):
+                        self._candidates[live_rows] = [
+                            *self._candidates[live_rows],
+                            desc,
+                        ]
                     descs_by_mode[mixed_mode].append(desc)
 
         for mode, descs in descs_by_mode.items():

@@ -54,7 +54,11 @@ def test_short_prefill_captures_preserve_decode_and_limit_mixed_padding():
         assert desc.cg_mode == CUDAGraphMode.PIECEWISE
         assert desc.num_tokens == expected
     assert manager.dispatch(1, 123, None).cg_mode == CUDAGraphMode.NONE
-    assert manager.dispatch(3, 120, None).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(3, 120, None).num_tokens == 120
+    for rows, padded in ((77, 80), (84, 88), (86, 88)):
+        desc = manager.dispatch(2, rows, None)
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE and desc.num_tokens == padded
+        assert manager.dispatch(1, rows, None).cg_mode == CUDAGraphMode.NONE
     assert manager.dispatch(5, 40, 8).cg_mode == CUDAGraphMode.FULL
     assert len(set(manager._capture_descs[CUDAGraphMode.PIECEWISE])) == len(
         manager._capture_descs[CUDAGraphMode.PIECEWISE]
