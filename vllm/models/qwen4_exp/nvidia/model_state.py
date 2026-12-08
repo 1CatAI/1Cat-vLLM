@@ -34,6 +34,21 @@ class Qwen4ExpModelState(MambaHybridModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         config = self.model_config.hf_text_config
+        spec = vllm_config.speculative_config
+        parallel = vllm_config.parallel_config
+        # On this TP4 target, padding a 36-row prefill to the 48-row verifier
+        # bucket changes the first greedy token even with graph replay disabled.
+        self.requires_exact_prefill_rows = (
+            spec is not None
+            and spec.method == "dflash"
+            and config.hidden_size == 2048
+            and self.model_config.dtype == torch.float16
+            and self.model_config.quantization == "modelopt_mixed"
+            and parallel.tensor_parallel_size == 4
+            and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+            and device.type == "cuda"
+            and current_platform.is_device_capability(70, device_id=device.index)
+        )
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
         # Host copies of each request's prefill tokens for early PLE requests.
         # all_token_ids is written by a GPU kernel, so its host view may still

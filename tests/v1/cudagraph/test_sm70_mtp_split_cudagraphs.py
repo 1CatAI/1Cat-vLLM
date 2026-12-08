@@ -9,7 +9,26 @@ import torch
 
 from vllm.config import AttentionConfig, CompilationConfig, CUDAGraphMode
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
+
+
+def test_exact_prefill_rows_preserve_decode_and_exact_graph_hits():
+    manager = object.__new__(CudaGraphManager)
+    manager._graphs_captured = True
+    piecewise = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 48, None)
+    decode = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 6, 8)
+    manager._candidates = [[decode, piecewise] for _ in range(49)]
+    assert manager.dispatch(1, 36, None) is piecewise
+    manager.requires_exact_prefill_rows = True
+    for reqs, rows in ((1, 36), (3, 47)):
+        assert manager.dispatch(reqs, rows, None) == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, rows, reqs
+        )
+    assert manager.dispatch(3, 48, None) is piecewise
+    assert manager.dispatch(5, 40, 8) is decode
 
 
 def _make_config(max_num_seqs: int, verifier_sizes: list[int]):
