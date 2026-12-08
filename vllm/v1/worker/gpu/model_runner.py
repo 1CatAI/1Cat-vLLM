@@ -3328,6 +3328,50 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return output_intermediate_tensors
         return None
 
+    def _copy_pp_prefill_mask(
+        self,
+        is_prefilling_np: np.ndarray,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Copy mixed-batch prefill mask via an 8-slot pinned H2D ring buffer.
+
+        Avoids a synchronous pageable H2D ``cudaMemcpy`` on the default stream
+        in non-last PP ``sample_tokens()``, which stalls PP0's host thread
+        behind the entire forward + ``ncclSend`` and breaks PP0/PP1 overlap
+        during mixed prefill + decode batches.
+        """
+        mask_np = np.asarray(is_prefilling_np, dtype=np.bool_)
+        n = int(mask_np.shape[0])
+        ring: tuple[torch.Tensor, torch.Tensor, int] | None = getattr(
+            self, "_pp_prefill_mask_ring", None
+        )
+        if ring is None or ring[0].shape[1] < n or ring[1].device != device:
+            cap = max(n, int(getattr(self, "max_num_reqs", n)))
+            ring = (
+                torch.empty(
+                    (8, cap),
+                    dtype=torch.bool,
+                    pin_memory=is_pin_memory_available(),
+                ),
+                torch.empty(
+                    (8, cap),
+                    dtype=torch.bool,
+                    device=device,
+                ),
+                0,
+            )
+            self._pp_prefill_mask_ring = ring
+        cpu_ring, gpu_ring, slot = ring
+        self._pp_prefill_mask_ring = (
+            cpu_ring,
+            gpu_ring,
+            (slot + 1) & 7,
+        )
+        cpu_ring[slot, :n].copy_(torch.from_numpy(mask_np))
+        prefill_mask = gpu_ring[slot, :n]
+        prefill_mask.copy_(cpu_ring[slot, :n], non_blocking=True)
+        return prefill_mask
+
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(
@@ -3364,10 +3408,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch.is_prefilling_np is not None
                     and not input_batch.is_prefilling_np.all()
                 ):
-                    prefill_mask = async_copy_to_gpu(
+                    prefill_mask = GPUModelRunner._copy_pp_prefill_mask(
+                        self,
                         input_batch.is_prefilling_np,
-                        device=input_batch.idx_mapping.device,
-                    ).to(torch.bool)
+                        input_batch.idx_mapping.device,
+                    )
                     pp_idx_mapping = torch.where(
                         prefill_mask, input_batch.idx_mapping, -1
                     )
