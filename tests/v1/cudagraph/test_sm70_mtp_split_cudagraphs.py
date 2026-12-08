@@ -31,6 +31,36 @@ def test_exact_prefill_rows_preserve_decode_and_exact_graph_hits():
     assert manager.dispatch(5, 40, 8) is decode
 
 
+def test_short_prefill_captures_preserve_decode_and_limit_mixed_padding():
+    manager = object.__new__(CudaGraphManager)
+    manager.requires_exact_prefill_rows = manager._compact_prefill_graphs = True
+    manager._graphs_captured = True
+    manager._capture_sizes = [8, 32, 48, 64, 128]
+    manager._capture_descs = {}
+    manager.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    manager.max_num_reqs = 8
+    manager.decode_query_lens = (8,)
+    manager.decode_query_len = 8
+    manager._sm70_dflash2_tail_graphs = manager._adaptive_mtp_tail_graphs = False
+    manager._init_candidates()
+    for reqs, rows, expected in (
+        (1, 36, 36),
+        (1, 41, 41),
+        (3, 40, 40),
+        (3, 41, 48),
+        (3, 123, 128),
+    ):
+        desc = manager.dispatch(reqs, rows, None)
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+        assert desc.num_tokens == expected
+    assert manager.dispatch(1, 123, None).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(3, 120, None).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(5, 40, 8).cg_mode == CUDAGraphMode.FULL
+    assert len(set(manager._capture_descs[CUDAGraphMode.PIECEWISE])) == len(
+        manager._capture_descs[CUDAGraphMode.PIECEWISE]
+    )
+
+
 def _make_config(max_num_seqs: int, verifier_sizes: list[int]):
     speculative_config = SimpleNamespace(
         method="mtp",

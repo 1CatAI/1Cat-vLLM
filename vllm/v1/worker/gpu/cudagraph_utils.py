@@ -206,6 +206,7 @@ def get_uniform_decode_token_count(
 
 class CudaGraphManager:
     requires_exact_prefill_rows = False
+    _compact_prefill_graphs = False
 
     def __init__(
         self,
@@ -426,6 +427,17 @@ class CudaGraphManager:
                 self._candidates[i] = descs_by_token_count[cg_size]
             current_range_start = cg_size + 1
 
+        if self._compact_prefill_graphs and mixed_mode == CUDAGraphMode.PIECEWISE:
+            # Fill wide holes in the short verifier ladder with prefill-only
+            # graphs. Keep the existing padded decode candidates first.
+            for lower, upper in zip(sorted_padded, sorted_padded[1:]):
+                if upper - lower <= self.decode_query_len:
+                    continue
+                for size in range(lower + 1, min(upper, 65)):
+                    desc = BatchExecutionDescriptor(mixed_mode, size, None)
+                    self._candidates[size] = [*self._candidates[size], desc]
+                    descs_by_mode[mixed_mode].append(desc)
+
         for mode, descs in descs_by_mode.items():
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
@@ -544,6 +556,11 @@ class CudaGraphManager:
                     and uniform_token_count is None
                     and desc.cg_mode == CUDAGraphMode.PIECEWISE
                     and desc.num_tokens != num_tokens
+                    and not (
+                        self._compact_prefill_graphs
+                        and num_reqs > 1
+                        and desc.num_tokens - num_tokens < self.decode_query_len
+                    )
                 ):
                     continue
                 if _is_compatible(desc, num_reqs, num_tokens, uniform_token_count):
@@ -593,8 +610,13 @@ class ModelCudaGraphManager(CudaGraphManager):
         *,
         requires_exact_prefill_rows: bool = False,
     ):
-        super().__init__(vllm_config, device, cudagraph_mode, decode_query_len)
         self.requires_exact_prefill_rows = requires_exact_prefill_rows
+        self._compact_prefill_graphs = (
+            requires_exact_prefill_rows
+            and decode_query_len == 8
+            and current_platform.get_device_total_memory(device.index or 0) >= 30 << 30
+        )
+        super().__init__(vllm_config, device, cudagraph_mode, decode_query_len)
         # Used for FULL CUDA graphs. PW CUDA graphs do not use these.
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
