@@ -555,10 +555,16 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
 
+            is_sm70 = current_platform.is_device_capability(70)
+            if is_sm70 and current_platform.is_cuda():
+                from vllm.triton_utils import set_worker_triton_cache_dir
+
+                set_worker_triton_cache_dir(envs.VLLM_CACHE_ROOT)
+
             # Set a conservative anti-fragmentation allocator default on SM70
             # (16/32 GB V100) when the user did not configure one explicitly.
             if (
-                current_platform.is_device_capability(70)
+                is_sm70
                 and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
                 and not os.environ.get("PYTORCH_ALLOC_CONF")
             ):
