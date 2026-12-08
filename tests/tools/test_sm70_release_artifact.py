@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import shutil
 import subprocess
 import zipfile
@@ -14,10 +15,16 @@ from tools.check_sm70_release_artifact import ArtifactError, check_wheel
 
 REQUIRED_MEMBERS = [
     "vllm/_C.abi3.so",
+    "vllm/_moe_C.abi3.so",
     "vllm/_C_stable_libtorch.abi3.so",
     "vllm/_sm70_sampler_C.abi3.so",
     "vllm/_sm70_exact_reduce_C.cpython-312-x86_64-linux-gnu.so",
     "vllm/_sm70_sparse_attention_C.cpython-312-x86_64-linux-gnu.so",
+    "vllm/_sm70_qsa_device_C.cpython-312-x86_64-linux-gnu.so",
+    "vllm/_sm70_qsa_indexer_C.cpython-312-x86_64-linux-gnu.so",
+    "vllm/_sm70_router_C.cpython-312-x86_64-linux-gnu.so",
+    "vllm/_sm70_flashnext_prefill_C.cpython-312-x86_64-linux-gnu.so",
+    "vllm/_sm70_27b_prefill_C.cpython-312-x86_64-linux-gnu.so",
     "vllm/_h3_w8a16_C.cpython-312-x86_64-linux-gnu.so",
     "vllm/_h3_flashinfer_C.cpython-312-x86_64-linux-gnu.so",
     "vllm/_h3_flashattn_C.cpython-312-x86_64-linux-gnu.so",
@@ -41,6 +48,72 @@ def write_wheel(path: Path, members: list[str]) -> None:
         )
 
 
+def test_boundary_opening_reproducer_is_valid_python() -> None:
+    root = Path(__file__).resolve().parents[2]
+    path = root / "benchmarks" / "boundary_opening.py"
+    source = path.read_text(encoding="utf-8")
+    compile(source, str(path), "exec")
+    assert "#1774" in source
+    assert "d = 1-7" in source or "d = 1–7" in source
+
+
+def test_cmake_volta_only_arch_list_builds_sm70_marlin() -> None:
+    cmake = (Path(__file__).resolve().parents[2] / "CMakeLists.txt").read_text()
+    assert "MARLIN_SM70_ARCHS AND NOT MARLIN_OTHER_ARCHS" in cmake
+    assert "MARLIN_MOE_SM70_ARCHS AND NOT MARLIN_MOE_OTHER_ARCHS" in cmake
+    assert "Build SM70 Marlin with TORCH_CUDA_ARCH_LIST=7.0" in cmake
+    dockerfile = (
+        Path(__file__).resolve().parents[2] / "docker" / "Dockerfile"
+    ).read_text()
+    assert "TORCH_CUDA_ARCH_LIST=7.0" in dockerfile
+    assert "VLLM_USE_PRECOMPILED extract has no SM70 .so" in dockerfile
+    build_sh = (
+        Path(__file__).resolve().parents[2]
+        / ".github"
+        / "workflows"
+        / "scripts"
+        / "build.sh"
+    ).read_text()
+    assert "TORCH_CUDA_ARCH_LIST=7.0" in build_sh
+    assert "Volta-only" in build_sh
+
+
+def test_extract_precompiled_keeps_qwen4_sm70_companions() -> None:
+    setup_py = Path(__file__).resolve().parents[2] / "setup.py"
+    source = setup_py.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and getattr(node.func, "id", None) == "CMakeExtension"
+        ):
+            continue
+        keywords = {k.arg: k.value for k in node.keywords}
+        declared = keywords.get("name")
+        module = declared.value if isinstance(declared, ast.Constant) else None
+        if isinstance(module, str) and module.startswith("vllm._sm70_"):
+            names.append(module)
+    for required in (
+        "vllm._sm70_qsa_device_C",
+        "vllm._sm70_qsa_indexer_C",
+        "vllm._sm70_router_C",
+        "vllm._sm70_27b_prefill_C",
+        "vllm._sm70_flashnext_prefill_C",
+    ):
+        assert required in names
+    start = source.index("sm70_ext_regex = re.compile(")
+    block = source[start : source.index("h3_ext_regex", start)]
+    for token in (
+        "qsa_device",
+        "qsa_indexer",
+        "router",
+        "flashnext_prefill",
+        "27b_prefill",
+    ):
+        assert token in block
+
+
 def test_complete_sm70_wheel_manifest_passes(tmp_path: Path) -> None:
     wheel = tmp_path / "complete.whl"
     write_wheel(wheel, REQUIRED_MEMBERS)
@@ -52,6 +125,9 @@ def test_complete_sm70_wheel_manifest_passes(tmp_path: Path) -> None:
     "missing",
     [
         "vllm/_sm70_sampler_C.abi3.so",
+        "vllm/_moe_C.abi3.so",
+        "vllm/_sm70_qsa_device_C.cpython-312-x86_64-linux-gnu.so",
+        "vllm/_sm70_27b_prefill_C.cpython-312-x86_64-linux-gnu.so",
         "flash_qla/ops/gated_delta_rule/chunk/sm70/flash_qla_sm70_gdn_strided.so",
     ],
 )
@@ -60,6 +136,14 @@ def test_missing_companion_extension_fails_closed(tmp_path: Path, missing: str) 
     write_wheel(wheel, [member for member in REQUIRED_MEMBERS if member != missing])
 
     with pytest.raises(ArtifactError, match="missing"):
+        check_wheel(wheel, inspect_dynamic=False)
+
+
+@pytest.mark.parametrize("member", ["vllm/__pycache__/mod.cpython-312.pyc", "mod.pyc"])
+def test_build_host_bytecode_is_rejected(tmp_path: Path, member: str) -> None:
+    wheel = tmp_path / "stale-bytecode.whl"
+    write_wheel(wheel, [*REQUIRED_MEMBERS, member])
+    with pytest.raises(ArtifactError, match="build-host Python bytecode"):
         check_wheel(wheel, inspect_dynamic=False)
 
 

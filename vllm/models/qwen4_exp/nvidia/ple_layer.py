@@ -3304,10 +3304,13 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
 
                 normalized = hc_sequence_allgather_rows(normalized, input_ids.shape[0])
-                conv_output = torch.ops.vllm.qwen4_exp_ple_short_conv_rows(
-                    normalized, self.prefix, get_tp_group().rank_in_group, tp_size
+                return torch.ops.vllm.qwen4_exp_ple_short_conv_rows(
+                    normalized,
+                    self.prefix,
+                    get_tp_group().rank_in_group,
+                    tp_size,
+                    gated_value,
                 )
-                return gated_value + conv_output
             torch.ops.vllm.qwen4_exp_ple_short_conv_add_inplace(
                 normalized,
                 gated_value,
@@ -3941,16 +3944,25 @@ def _ple_output_rows(result, start, rows):
 
 
 def qwen4_exp_ple_short_conv_rows(
-    inputs: torch.Tensor, layer_name: str, rank: int, parts: int
+    inputs: torch.Tensor,
+    layer_name: str,
+    rank: int,
+    parts: int,
+    gated_value: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if parts < 1 or not 0 <= rank < parts:
         raise ValueError("PLE output owner must be inside its partition range")
     rows = (inputs.shape[0] + parts - 1) // parts
     layer = get_forward_context().no_compile_layers[layer_name]
-    return layer._short_conv(inputs, output_start=rank * rows, output_rows=rows)
+    output = layer._short_conv(inputs, output_start=rank * rows, output_rows=rows)
+    # Finish the PLE residual at its model dtype before adding it to the
+    # decoder state. Inductor can otherwise fuse both additions in FP32.
+    return output if gated_value is None else gated_value + output
 
 
-def qwen4_exp_ple_short_conv_rows_fake(inputs, layer_name, rank, parts):
+def qwen4_exp_ple_short_conv_rows_fake(
+    inputs, layer_name, rank, parts, gated_value=None
+):
     if parts < 1 or not 0 <= rank < parts:
         raise ValueError("PLE output owner must be inside its partition range")
     return inputs.new_empty(((inputs.shape[0] + parts - 1) // parts, inputs.shape[1]))

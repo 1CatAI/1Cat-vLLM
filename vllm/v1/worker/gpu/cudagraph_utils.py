@@ -205,6 +205,8 @@ def get_uniform_decode_token_count(
 
 
 class CudaGraphManager:
+    requires_exact_prefill_rows = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -537,6 +539,13 @@ class CudaGraphManager:
         """Find matching cudagraph descriptor from priority-ordered candidates."""
         if self._graphs_captured and 0 < num_tokens < len(self._candidates):
             for desc in self._candidates[num_tokens]:
+                if (
+                    self.requires_exact_prefill_rows
+                    and uniform_token_count is None
+                    and desc.cg_mode == CUDAGraphMode.PIECEWISE
+                    and desc.num_tokens != num_tokens
+                ):
+                    continue
                 if _is_compatible(desc, num_reqs, num_tokens, uniform_token_count):
                     return desc
         return BatchExecutionDescriptor(
@@ -581,8 +590,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         device: torch.device,
         cudagraph_mode: CUDAGraphMode,
         decode_query_len: int,
+        *,
+        requires_exact_prefill_rows: bool = False,
     ):
         super().__init__(vllm_config, device, cudagraph_mode, decode_query_len)
+        self.requires_exact_prefill_rows = requires_exact_prefill_rows
         # Used for FULL CUDA graphs. PW CUDA graphs do not use these.
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []

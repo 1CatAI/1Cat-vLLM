@@ -3840,7 +3840,9 @@ __global__ __launch_bounds__(512,
         (warp == 8) ? ar_rk_p1 : ((warp == 9) ? ar_rk_p2 : ar_rk_p3);
     st_vol4(src + lane,
             make_uint4(0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu));
-  } else if (warp >= 11 && warp < 14 && lane < M) {
+  } else if (warp >= 11 && warp < 14 && lane < 8) {
+    // Reclaim the entire peer block page. Its previous and next batches can
+    // both be wider than the batch performing this two-epoch-ahead reset.
     const size_t hb_clr_off = static_cast<size_t>(clr_page4) * HB_PAGE_U4;
     const int clr_p = (warp == 11) ? p1 : ((warp == 12) ? p2 : p3);
     uint4* const hb_clr = a.hb[rk] + hb_clr_off + (clr_p * NC_T + i) * 8;

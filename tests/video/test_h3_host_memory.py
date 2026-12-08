@@ -324,8 +324,10 @@ def test_source_wheel_reuse_keeps_sm70_native_operators(
         names.append(module.removeprefix("vllm.") + suffix)
     assert {
         "_sm70_sampler_C.abi3.so",
+        "_sm70_qsa_device_C.cpython-312-x86_64-linux-gnu.so",
         "_sm70_qsa_indexer_C.cpython-312-x86_64-linux-gnu.so",
         "_sm70_router_C.cpython-312-x86_64-linux-gnu.so",
+        "_sm70_27b_prefill_C.cpython-312-x86_64-linux-gnu.so",
         "_h3_w8a16_C.cpython-312-x86_64-linux-gnu.so",
     } <= set(names)
     wheel = tmp_path / "native.whl"

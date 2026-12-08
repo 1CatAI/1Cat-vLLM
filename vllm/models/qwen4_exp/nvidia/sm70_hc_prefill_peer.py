@@ -1432,6 +1432,27 @@ direct_register_custom_op(
 hc_sequence_gather_into = torch.ops.vllm.qwen38_hc_sequence_gather_into
 
 
+def _snapshot_sequence_rows(block: torch.Tensor) -> torch.Tensor:
+    resources = current_runtime_resources()
+    owner = resources.get("hc_prefill_peer") if resources is not None else None
+    if owner is not None:
+        owner.wait_ag_peers_ready()
+    return block.clone()
+
+
+def _snapshot_sequence_rows_fake(block: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(block)
+
+
+direct_register_custom_op(
+    "qwen38_hc_sequence_snapshot",
+    _snapshot_sequence_rows,
+    mutates_args=[],
+    fake_impl=_snapshot_sequence_rows_fake,
+)
+hc_sequence_snapshot = torch.ops.vllm.qwen38_hc_sequence_snapshot
+
+
 def _allgather_sequence_rows(local: torch.Tensor, tokens: int) -> torch.Tensor:
     from vllm.distributed import get_tp_group
 

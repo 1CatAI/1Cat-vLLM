@@ -248,6 +248,9 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # Explicitly set the list to avoid issues with torch 2.2
 # See https://github.com/pytorch/pytorch/pull/123243
 # From versions.json: .torch.cuda_arch_list
+# Generic images start at 7.5. A V100/SM70 source or wheel build must pass
+# TORCH_CUDA_ARCH_LIST=7.0 so Marlin and the SM70 companion extensions are
+# compiled; otherwise the later VLLM_USE_PRECOMPILED extract has no SM70 .so.
 ARG torch_cuda_arch_list='7.5 8.0 8.6 8.9 9.0 10.0 11.0 12.0+PTX'
 ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
 #################### BUILD BASE IMAGE ####################

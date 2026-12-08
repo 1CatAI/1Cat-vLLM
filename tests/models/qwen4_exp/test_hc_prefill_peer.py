@@ -60,7 +60,14 @@ def test_gather_rows_into_rejects_invalid_capacity(monkeypatch):
 @pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize(
     "rows,accepted",
-    [(4095, False), (4096, True), (4097, True), (16384, True), (16385, False)],
+    [
+        (319, False),
+        (320, True),
+        (321, True),
+        (4096, True),
+        (16384, True),
+        (16385, False),
+    ],
 )
 def test_prefill_admission_preserves_mtp_precision_policy(
     monkeypatch, reduced, rows, accepted

@@ -256,6 +256,13 @@ class GatedResidual(nn.Module):
                 layer.weight._vllm_keep_on_cpu = True
                 layer._hc_cpu_staging = True
 
+    def _prefill_peer_pull_threshold(self) -> int:
+        # Compiled H2048 consumers can read the gathered rows directly. An
+        # eager-only wait in a projection fallback cannot order that read.
+        if self.hidden_size == 2048 and torch.compiler.is_compiling():
+            return 0
+        return int(getattr(self, "_defer_ag_peers_min_m", 0))
+
     def _project_h2048_fused(
         self, xn: torch.Tensor, *, p2p_allgather: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
@@ -303,7 +310,7 @@ class GatedResidual(nn.Module):
             and up_w.is_contiguous()
         ):
             return None
-        min_m = int(getattr(self, "_defer_ag_peers_min_m", 0))
+        min_m = self._prefill_peer_pull_threshold()
         block, injection = torch.ops.vllm.qwen4_hc_project_h2048_fused(
             xn,
             down_w,
@@ -431,7 +438,7 @@ class GatedResidual(nn.Module):
         if hasattr(self, "hc_shard_down"):
             from .sm70_fp16_hc import sharded_hc_project_sequence_rows
 
-            min_m = int(getattr(self, "_defer_ag_peers_min_m", 0))
+            min_m = self._prefill_peer_pull_threshold()
             block, injection = sharded_hc_project_sequence_rows(
                 normalized,
                 self.hc_shard_down,

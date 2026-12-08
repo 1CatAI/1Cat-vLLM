@@ -757,6 +757,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.device,
             cudagraph_mode,
             decode_query_len=self.decode_query_len,
+            requires_exact_prefill_rows=self.model_state.requires_exact_prefill_rows,
         )
         check_attention_cp_compatibility(self.vllm_config)
         if isinstance(self.speculator, DraftModelSpeculator):
@@ -2895,7 +2896,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile
+            or skip_compiled
+            or (
+                not dummy_run
+                and uniform_tok_count is None
+                and self.model_state.requires_uncaptured_prefill_continuation
+                and self.req_states.has_prefill_continuation(
+                    scheduler_output.num_scheduled_tokens
+                )
+            ),
         )
         if not dummy_run and batch_desc.cg_mode != CUDAGraphMode.NONE:
             self.mixed_prefill_timer.mark_cuda_graph()
