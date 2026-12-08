@@ -16,7 +16,10 @@ $python_executable -m pip install -r requirements/build/cuda.txt -r requirements
 
 # Limit the number of parallel jobs to avoid OOM
 export MAX_JOBS=1
-# Make sure release wheels are built for the following architectures
+# Generic CUDA wheels start at 7.5. SM70/V100 wheels must set
+# TORCH_CUDA_ARCH_LIST=7.0 (Volta-only) so Marlin and companion
+# extensions are compiled; adding 7.0 here would skip those SM70
+# Marlin targets in a mixed-arch build and bloat every CUDA wheel.
 export TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 8.9 9.0 10.0 12.0+PTX"
 
 bash tools/check_repo.sh

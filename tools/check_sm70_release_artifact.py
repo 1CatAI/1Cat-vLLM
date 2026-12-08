@@ -22,6 +22,7 @@ import regex as re
 
 REQUIRED_MEMBERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("vllm main extension", re.compile(r"^vllm/_C(?:\.abi3|\.cpython-[^/]+)\.so$")),
+    ("vllm MoE extension", re.compile(r"^vllm/_moe_C(?:\.abi3|\.cpython-[^/]+)\.so$")),
     (
         "vllm stable libtorch extension",
         re.compile(r"^vllm/_C_stable_libtorch(?:\.abi3|\.cpython-[^/]+)\.so$"),
@@ -39,8 +40,24 @@ REQUIRED_MEMBERS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"^vllm/_sm70_sparse_attention_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
     ),
     (
+        "SM70 QSA device extension",
+        re.compile(r"^vllm/_sm70_qsa_device_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
+    ),
+    (
+        "SM70 QSA indexer extension",
+        re.compile(r"^vllm/_sm70_qsa_indexer_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
+    ),
+    (
+        "SM70 router extension",
+        re.compile(r"^vllm/_sm70_router_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
+    ),
+    (
         "SM70 Flash-Next prefill extension",
         re.compile(r"^vllm/_sm70_flashnext_prefill_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
+    ),
+    (
+        "SM70 27B prefill extension",
+        re.compile(r"^vllm/_sm70_27b_prefill_C(?:\.abi3|\.cpython-[^/]+)\.so$"),
     ),
     (
         "SM70 H3 W8A16 extension",
@@ -173,6 +190,8 @@ def check_wheel(path: Path, *, inspect_dynamic: bool = True) -> None:
             pure = PurePosixPath(member)
             if pure.is_absolute() or ".." in pure.parts:
                 errors.append(f"unsafe wheel member: {member}")
+            if "__pycache__" in pure.parts or pure.suffix in {".pyc", ".pyo"}:
+                raise ArtifactError(f"build-host Python bytecode in wheel: {member}")
 
         for description, pattern in REQUIRED_MEMBERS:
             if not any(pattern.fullmatch(member) for member in members):
