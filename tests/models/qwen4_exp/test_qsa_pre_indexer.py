@@ -306,3 +306,35 @@ def test_qsa_fused_pre_indexer_matches_unfused(
     torch.testing.assert_close(
         fused_compressed, unfused_compressed, rtol=RTOL, atol=ATOL
     )
+
+
+def test_hc_row_prefill_prepares_packed_qkv_inside_attention(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.models.qwen4_exp.nvidia import qsa
+
+    layer = Mock(spec=qsa.Qwen4ExpQSAAttention)
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 8
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"attn": layer}),
+    )
+    packed = torch.randn(65, 48, dtype=torch.float16)
+    positions = torch.arange(len(packed))
+    side = torch.empty(65, 8)
+    out = torch.empty(65, 2, 8)
+    q, gate, k, v = packed.split([16, 16, 8, 8], dim=-1)
+    layer._project_qkv_gate.return_value = q, k, v, gate
+    qsa.qwen4_exp_qsa_with_output(
+        side, positions, packed, packed, packed, out, None, "attn", True
+    )
+    layer._project_qkv_gate.assert_called_once_with(packed, positions)
+    _, _, actual_q, actual_k, actual_v, actual_out, actual_gate = (
+        layer._run_qsa.call_args.args
+    )
+    torch.testing.assert_close(actual_q, q.view(65, 2, 8))
+    torch.testing.assert_close(actual_k, k.view(65, 1, 8))
+    torch.testing.assert_close(actual_v, v.view(65, 1, 8))
+    assert actual_out is out and actual_gate is gate

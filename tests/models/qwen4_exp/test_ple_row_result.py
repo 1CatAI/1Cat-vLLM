@@ -35,6 +35,19 @@ def test_owned_conv_result_preserves_input_and_initialized_padding(monkeypatch, 
         )
 
 
+def test_owned_ple_residual_rounds_before_decoder_add(monkeypatch):
+    gated = torch.ones((2, 4), dtype=torch.float16)
+    conv = torch.full_like(gated, 2**-11)
+    layer = NS(_short_conv=lambda x, **kwargs: conv)
+    monkeypatch.setattr(
+        ple, "get_forward_context", lambda: NS(no_compile_layers={"owner": layer})
+    )
+    ple_output = ple.qwen4_exp_ple_short_conv_rows(gated, "owner", 0, 1, gated)
+    decoder = -gated
+    assert torch.equal(decoder + ple_output, torch.zeros_like(gated))
+    assert torch.equal((decoder.float() + (gated.float() + conv)).half(), conv)
+
+
 @pytest.mark.parametrize("active", [0, 3, 5])
 @pytest.mark.parametrize("rank", range(4))
 def test_owned_conv_rows_keep_profile_padding_and_input(monkeypatch, active, rank):
