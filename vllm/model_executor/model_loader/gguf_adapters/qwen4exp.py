@@ -206,11 +206,18 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
                 constants["ngram_heads_offsets"][-1]
                 + constants["ngram_heads_vocab_sizes"][-1]
             )
-            padded = (count + 127) // 128 * 128
+            divisor = self.config.make_ngram_vocab_size_divisible_by
+            padded = (count + divisor - 1) // divisor * divisor
             row_dim = self.config.ple_embed_dim // (
                 (self.config.ngram_size - 1) * self.config.heads_per_ngram
             )
-            if list(tensor.shape) != [row_dim, padded]:
+            # The converter concatenates source shards including their trailing
+            # alignment rows. The hash offsets and sizes index only the prefix.
+            if (
+                len(tensor.shape) != 2
+                or tensor.shape[0] != row_dim
+                or tensor.shape[1] < padded
+            ):
                 raise ValueError("GGUF PLE table shape disagrees with hash metadata")
             # Preserve packed mmap storage; never copy/dequantize the full table.
             yield (
@@ -219,7 +226,7 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
             )
             yield (
                 name.removesuffix(".weight") + ".qweight",
-                torch.from_numpy(tensor.data),
+                torch.from_numpy(tensor.data[:padded]),
             )
             prefix = name.removesuffix(".ngram_embedding.weight")
             for constant, values in constants.items():

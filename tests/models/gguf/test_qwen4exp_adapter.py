@@ -65,6 +65,7 @@ def test_reject_invalid_flashnext_metadata(mutation, error):
 
 def small_config():
     return SimpleNamespace(
+        make_ngram_vocab_size_divisible_by=128,
         num_hidden_layers=2,
         num_nextn_predict_layers=0,
         linear_num_key_heads=2,
@@ -143,15 +144,16 @@ def test_indexer_split_projections_restore_dense_concatenation():
     assert torch.equal(weights[prefix + ".qweight"], expected)
 
 
-def test_ple_table_remains_packed_mmap_and_hash_constants_int64(tmp_path):
+@pytest.mark.parametrize("source_rows", [128, 512])
+def test_ple_table_remains_packed_mmap_and_hash_constants_int64(tmp_path, source_rows):
     path = tmp_path / "ple.bin"
-    data = np.memmap(path, mode="w+", dtype=np.uint8, shape=(128, 18))
+    data = np.memmap(path, mode="w+", dtype=np.uint8, shape=(source_rows, 18))
     data[:] = 0
     tensors = {
         "per_layer_token_embd.weight": SimpleNamespace(
             tensor_type=gguf.GGMLQuantizationType.IQ4_NL,
             data=data,
-            shape=[32, 128],
+            shape=[32, source_rows],
         )
     }
     adapter = Qwen4ExpAdapter(small_config())
@@ -165,6 +167,14 @@ def test_ple_table_remains_packed_mmap_and_hash_constants_int64(tmp_path):
     constants = weights[prefix + ".layer_multipliers"]
     assert constants.dtype == torch.int64
     assert constants[0].item() == 23703573157769
+
+
+@pytest.mark.parametrize("shape", [[32, 127], [64, 128]])
+def test_ple_rejects_short_storage_or_wrong_hash_row_width(shape):
+    adapter = Qwen4ExpAdapter(small_config())
+    tensors = {"per_layer_token_embd.weight": SimpleNamespace(shape=shape)}
+    with pytest.raises(ValueError, match="PLE table shape"):
+        list(adapter.weights(tensors, adapter.build_name_map(tensors), torch.float16))
 
 
 def test_stacked_experts_keep_independent_projection_type():
