@@ -265,7 +265,9 @@ class OpenAIServingChatBatch(OpenAIServingChat):
 
                 if reasoning_parser:
                     reasoning, content = reasoning_parser.extract_reasoning(
-                        output.text,
+                        reasoning_parser.prepare_first_output_text(
+                            output.text, output.token_ids
+                        ),
                         request=request,  # type: ignore[arg-type]
                     )
                     if not getattr(request, "include_reasoning", True):
