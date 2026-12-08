@@ -626,6 +626,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 hidden_states=block_input,
                 positions=positions,
                 output=None,
+                **(
+                    {"hc_sequence_parallel": True}
+                    if hc_sequence_parallel
+                    and isinstance(self.self_attn, Qwen4ExpQSAAttention)
+                    else {}
+                ),
             )
         else:
             raise ValueError("Invalid layer_type")
