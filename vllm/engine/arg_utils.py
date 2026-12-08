@@ -2024,8 +2024,17 @@ class EngineArgs:
             return
 
         if "use_local_argmax_reduction" not in self.speculative_config:
-            self.speculative_config["use_local_argmax_reduction"] = True
-            profile_updates.append("speculative_config.use_local_argmax_reduction=True")
+            from vllm.sm70_profiles.auto_profile import is_qwen4_moe_model
+
+            # Qwen4-MoE reuses the Qwen4ExpMTP drafter name, but the SM70
+            # greedy local-argmax default corrupted native MTP (#1741).
+            # Leave the key unset so SpeculativeConfig can decide; an
+            # explicit True/False in the user config is still honored.
+            if not is_qwen4_moe_model(model_config):
+                self.speculative_config["use_local_argmax_reduction"] = True
+                profile_updates.append(
+                    "speculative_config.use_local_argmax_reduction=True"
+                )
 
         if has_native_mtp and self.compilation_config.fast_moe_cold_start is None:
             # Native MTP layers are encoded explicitly by MoERunner and do not

@@ -103,6 +103,24 @@ def _is_inkling2_target(target_model_config: Any) -> bool:
     return any(str(a).startswith("Inkling2") for a in architectures)
 
 
+def _is_qwen4_moe_target(target_model_config: Any) -> bool:
+    if target_model_config is None:
+        return False
+    architectures = getattr(target_model_config, "architectures", None) or []
+    if any(
+        str(a)
+        in {
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+        for a in architectures
+    ):
+        return True
+    text = getattr(target_model_config, "hf_text_config", None)
+    model_type = str(getattr(text, "model_type", "") or "").lower()
+    return "qwen4_moe" in model_type
+
+
 def _is_inkling2_draft(hf_config: Any) -> bool:
     return getattr(hf_config, "model_type", None) == "inkling2_dspark"
 
@@ -283,7 +301,8 @@ class SpeculativeConfig:
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
     non-tree speculation. ``None`` automatically enables the SM70
-    FP16 Qwen4Exp TP4 MTP route with greedy drafts. Explicit booleans override
+    FP16 Qwen4Exp TP4 MTP route with greedy drafts. Qwen4Moe keeps
+    full-logits selection unless set explicitly. Explicit booleans override
     automatic selection; other routes retain full-logits selection."""
     disable_lookahead_block_hashes: bool = False
     """Disable lookahead block hashes for EAGLE-like speculative methods and
@@ -1320,6 +1339,7 @@ class SpeculativeConfig:
             and self.draft_parallel_config.tensor_parallel_size in (2, 4)
             and current_platform.is_cuda()
             and current_platform.is_device_capability((7, 0))
+            and not _is_qwen4_moe_target(self.target_model_config)
         )
 
     def _verify_dspark_final_stage_ownership(self) -> None:
