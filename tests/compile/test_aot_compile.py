@@ -1001,3 +1001,48 @@ def test_aot_counters_on_save_and_load(
         ),
     ):
         CompiledMod(vllm_config=vllm_config)(*args)
+
+
+@pytest.mark.skipif(not is_torch_equal_or_newer("2.10.0"), reason="requires torch 2.10")
+def test_aot_save_beside_a_writer_with_the_same_pid(
+    monkeypatch: pytest.MonkeyPatch, fresh_vllm_cache: str
+):
+    """Two engines in two containers that mount one cache directory have workers
+    with the same process id. A second writer that saves the same artifact while
+    the first is between writing its temporary file and renaming it must not
+    take that file away."""
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    disable_envs_cache()
+
+    args = (torch.randn(10, 10),)
+    vllm_config = make_vllm_config()
+    with (
+        use_vllm_config(vllm_config),
+        compilation_counter.expect(num_aot_artifacts_saved=1),
+    ):
+        mod = CompiledMod(vllm_config=vllm_config)
+        mod(*args)
+
+    artifact = mod._aot_compilation_path
+    assert os.path.isfile(artifact)
+    save = mod.aot_compiled_fn.save_compiled_function
+    other_writer_ran = []
+
+    def save_while_another_writer_saves(tmp_file: str) -> None:
+        save(tmp_file)
+        if not other_writer_ran:
+            other_writer_ran.append(True)
+            # same process id, same artifact, a whole save of its own
+            mod.save_aot_compiled_function()
+
+    monkeypatch.setattr(
+        mod.aot_compiled_fn, "save_compiled_function", save_while_another_writer_saves
+    )
+    with compilation_counter.expect(num_aot_artifacts_saved=2):
+        mod.save_aot_compiled_function()
+
+    assert other_writer_ran
+    assert os.path.isfile(artifact)
+    assert [
+        f for f in os.listdir(os.path.dirname(artifact)) if f.endswith(".tmp")
+    ] == []
