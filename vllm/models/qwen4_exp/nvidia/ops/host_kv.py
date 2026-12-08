@@ -1368,13 +1368,16 @@ class HostQSAKV:
         scales = raw_scales[: capacity * page] if self.fp8 else raw_scales[:1]
         return history, scales
 
-    def _stage_range(self, plan, history, scales, first, last):
+    def _stage_range(
+        self, plan, history, scales, first, last, use_gpu_cache: bool = True
+    ):
         """Copy staged pages [first, last) of `plan` into the stage views."""
         runs, _, _, pages, _ = plan[:5]
         if last <= first:
             return
         if (
-            self._gpu_cache_cap > 0
+            use_gpu_cache
+            and self._gpu_cache_cap > 0
             and self._gpu_page_cache_hist is not None
             and len(plan) >= 8
             and not torch.cuda.is_current_stream_capturing()
@@ -1539,6 +1542,7 @@ class HostQSAKV:
         slot=0,
         staged_pages=0,
         upto=None,
+        use_gpu_cache: bool = True,
     ):
         """Copy every request's history pages to a shared device buffer.
 
@@ -1559,7 +1563,12 @@ class HostQSAKV:
         page = self.page_size
         history, scales = self._stage_views(capacity_tokens, slot)
         self._stage_range(
-            plan, history, scales, staged_pages, k if upto is None else min(upto, k)
+            plan,
+            history,
+            scales,
+            staged_pages,
+            k if upto is None else min(upto, k),
+            use_gpu_cache=use_gpu_cache,
         )
         if not self.fp8 and not staged_pages:
             scales.copy_(self.host_scales, non_blocking=True)
