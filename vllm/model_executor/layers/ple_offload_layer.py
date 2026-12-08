@@ -3,8 +3,11 @@
 """Base class for PLE layers that support cross-process CPU offload.
 
 Synchronization between the offload process and the GPU main stream is
-handled by :class:`CpuGpuSemaphore`, which uses CUDA's
-``cuStreamWaitValue32`` / ``cuStreamWriteValue32`` stream memory operations.
+handled by :class:`CpuGpuSemaphore`. Capable devices use CUDA
+``cuStreamWaitValue32`` / ``cuStreamWriteValue32``. Volta (SM70) reports
+``CAN_USE_64_BIT_STREAM_MEM_OPS=0`` and those driver calls return
+``CUDA_ERROR_NOT_SUPPORTED``, so the semaphore falls back to a stream
+``fill_`` plus a graph-capturable spin wait.
 
 CUDA IPC decode-step timeline
 ----------------------------
@@ -20,7 +23,9 @@ release flag, and performs H2D on the consumer stream after WaitValue32. It
 never maps the complete embedding table.
 """
 
+import ctypes
 import functools
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
@@ -30,8 +35,11 @@ from torch import nn
 
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.config.execution_policy import ple_policy
+from vllm.logger import init_logger
 from vllm.utils.import_utils import LazyLoader
 from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from cuda.bindings import driver as cuda_driver
@@ -76,6 +84,177 @@ def _cuda_check(result: Any, operation: str) -> Any:
     return result
 
 
+_STREAM_MEM_OPS_CACHE: dict[int | None, bool] = {}
+_SPIN_WAIT_FUNCTION = None
+_PLE_SPIN_WAIT_PTX = b"""
+.version 6.0
+.target sm_70
+.address_size 64
+
+.visible .entry vllm_ple_spin_wait_eq(
+    .param .u64 flag,
+    .param .u32 expected
+)
+{
+    .reg .pred %p;
+    .reg .u32 %r, %e;
+    .reg .u64 %rd;
+
+    ld.param.u64 %rd, [flag];
+    ld.param.u32 %e, [expected];
+L0:
+    ld.global.cg.u32 %r, [%rd];
+    setp.ne.u32 %p, %r, %e;
+    @%p bra L0;
+    ret;
+}
+"""
+
+
+def stream_mem_ops_supported(device: torch.device | None = None) -> bool:
+    """Return whether ``cuStreamWait/WriteValue32`` is usable on ``device``.
+
+    Missing CUDA, failed queries, and CPU tensors keep the historical driver
+    path so mocked unit tests still exercise stream memory operations.
+    """
+    if device is None or device.type != "cuda":
+        return True
+    index = device.index
+    cached = _STREAM_MEM_OPS_CACHE.get(index)
+    if cached is not None:
+        return cached
+    supported = True
+    try:
+        if index is None:
+            index = torch.cuda.current_device()
+        attrs = cuda_driver.CUdevice_attribute
+        mem_ops = attrs.CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS
+        status, value = cuda_driver.cuDeviceGetAttribute(
+            mem_ops,
+            cuda_driver.CUdevice(index),
+        )
+        if getattr(status, "value", 1) == 0:
+            supported = bool(value)
+    except Exception:
+        supported = True
+    _STREAM_MEM_OPS_CACHE[index] = supported
+    if not supported:
+        logger.warning_once(
+            "CUDA stream memory operations are unavailable on this GPU; "
+            "PLE offload will signal with fill_ and a spin wait instead of "
+            "cuStreamWriteValue32/cuStreamWaitValue32."
+        )
+    return supported
+
+
+def _spin_wait_function():
+    """Load the SM70 spin-wait kernel once for graph-capturable fallbacks."""
+    global _SPIN_WAIT_FUNCTION
+    if _SPIN_WAIT_FUNCTION is not None:
+        return _SPIN_WAIT_FUNCTION
+    result = cuda_driver.cuModuleLoadData(_PLE_SPIN_WAIT_PTX)
+    module = result[1] if isinstance(result, tuple) else result
+    _cuda_check(result, "cuModuleLoadData(PLE spin wait)")
+    result = cuda_driver.cuModuleGetFunction(module, b"vllm_ple_spin_wait_eq")
+    function = result[1] if isinstance(result, tuple) else result
+    _cuda_check(result, "cuModuleGetFunction(PLE spin wait)")
+    _SPIN_WAIT_FUNCTION = function
+    return function
+
+
+def _launch_spin_wait(
+    flag_tensor: torch.Tensor, expected: int, stream: torch.cuda.Stream
+) -> None:
+    flag = ctypes.c_uint64(flag_tensor.data_ptr())
+    value = ctypes.c_uint32(int(expected))
+    params = (ctypes.c_void_p * 2)(
+        ctypes.cast(ctypes.addressof(flag), ctypes.c_void_p),
+        ctypes.cast(ctypes.addressof(value), ctypes.c_void_p),
+    )
+    _cuda_check(
+        cuda_driver.cuLaunchKernel(
+            _spin_wait_function(),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            0,
+            cuda_driver.CUstream(stream.cuda_stream),
+            ctypes.cast(params, ctypes.c_void_p),
+            0,
+        ),
+        "cuLaunchKernel(PLE spin wait)",
+    )
+
+
+def _host_poll_flag(
+    flag_tensor: torch.Tensor,
+    expected: int,
+    stream: torch.cuda.Stream,
+    timeout_s: float = 30.0,
+) -> None:
+    host = torch.empty(1, dtype=torch.int32, pin_memory=bool(flag_tensor.is_cuda))
+    deadline = time.monotonic() + timeout_s
+    while True:
+        host.copy_(flag_tensor, non_blocking=True)
+        if flag_tensor.is_cuda:
+            stream.synchronize()
+        if int(host.view(-1)[0].item()) == expected:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"PLE semaphore timed out waiting for flag=={expected}")
+
+
+def _write_flag(
+    flag_tensor: torch.Tensor, value: int, stream: torch.cuda.Stream, operation: str
+) -> None:
+    if stream_mem_ops_supported(flag_tensor.device):
+        _cuda_check(
+            cuda_driver.cuStreamWriteValue32(
+                cuda_driver.CUstream(stream.cuda_stream),
+                cuda_driver.CUdeviceptr(flag_tensor.data_ptr()),
+                int(value),
+                0,
+            ),
+            operation,
+        )
+        return
+    if flag_tensor.is_cuda:
+        with torch.cuda.stream(stream):
+            flag_tensor.fill_(int(value))
+        return
+    flag_tensor.fill_(int(value))
+
+
+def _wait_flag(
+    flag_tensor: torch.Tensor, expected: int, stream: torch.cuda.Stream, operation: str
+) -> None:
+    if stream_mem_ops_supported(flag_tensor.device):
+        _cuda_check(
+            cuda_driver.cuStreamWaitValue32(
+                cuda_driver.CUstream(stream.cuda_stream),
+                cuda_driver.CUdeviceptr(flag_tensor.data_ptr()),
+                int(expected),
+                cuda_driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ.value,
+            ),
+            operation,
+        )
+        return
+    if not flag_tensor.is_cuda:
+        _host_poll_flag(flag_tensor, expected, stream)
+        return
+    capturing = bool(torch.cuda.is_current_stream_capturing())
+    if capturing:
+        _launch_spin_wait(flag_tensor, expected, stream)
+        return
+    try:
+        _launch_spin_wait(flag_tensor, expected, stream)
+    except Exception:
+        _host_poll_flag(flag_tensor, expected, stream)
+
+
 class CpuGpuSemaphore:
     """Cross-process semaphore backed by a mapped or device int32 flag.
 
@@ -117,44 +296,29 @@ class CpuGpuSemaphore:
         return self._flag_tensor
 
     def reset(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Enqueue ``WriteValue32(flag=0)`` on ``stream``."""
+        """Enqueue a reset of the shared flag on ``stream``."""
         if stream is None:
             stream = torch.cuda.current_stream()
-        _cuda_check(
-            cuda_driver.cuStreamWriteValue32(
-                cuda_driver.CUstream(stream.cuda_stream),
-                cuda_driver.CUdeviceptr(self._flag_tensor.data_ptr()),
-                self.RESET_VALUE,
-                0,
-            ),
-            "CpuGpuSemaphore.reset",
+        _write_flag(
+            self._flag_tensor, self.RESET_VALUE, stream, "CpuGpuSemaphore.reset"
         )
 
     def signal(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Enqueue ``WriteValue32(flag=1)`` on ``stream``."""
+        """Enqueue a completion signal on ``stream``."""
         if stream is None:
             stream = torch.cuda.current_stream()
-        _cuda_check(
-            cuda_driver.cuStreamWriteValue32(
-                cuda_driver.CUstream(stream.cuda_stream),
-                cuda_driver.CUdeviceptr(self._flag_tensor.data_ptr()),
-                self.DONE_VALUE,
-                0,
-            ),
-            "CpuGpuSemaphore.signal",
+        _write_flag(
+            self._flag_tensor, self.DONE_VALUE, stream, "CpuGpuSemaphore.signal"
         )
 
     def wait_reset(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Enqueue ``WaitValue32(flag==0)`` on ``stream``."""
+        """Enqueue a wait until the shared flag is reset on ``stream``."""
         if stream is None:
             stream = torch.cuda.current_stream()
-        _cuda_check(
-            cuda_driver.cuStreamWaitValue32(
-                cuda_driver.CUstream(stream.cuda_stream),
-                cuda_driver.CUdeviceptr(self._flag_tensor.data_ptr()),
-                self.RESET_VALUE,
-                cuda_driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ.value,
-            ),
+        _wait_flag(
+            self._flag_tensor,
+            self.RESET_VALUE,
+            stream,
             "CpuGpuSemaphore.wait_reset",
         )
 
@@ -218,18 +382,14 @@ def _ple_offload_wait_impl(
 ) -> None:
     """Wait for the CPU result; release a mapped result only when armed."""
     stream = torch.cuda.current_stream()
-    cuda_stream = cuda_driver.CUstream(stream.cuda_stream)
-    dev_ptr = cuda_driver.CUdeviceptr(sem_flag_tensor.data_ptr())
-    _cuda_check(
-        cuda_driver.cuStreamWaitValue32(
-            cuda_stream,
-            dev_ptr,
-            CpuGpuSemaphore.DONE_VALUE,
-            cuda_driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ.value,
-        ),
+    _wait_flag(
+        sem_flag_tensor,
+        CpuGpuSemaphore.DONE_VALUE,
+        stream,
         "cuStreamWaitValue32(done)",
     )
     if cpu_output_buffer is not None:
+        cuda_stream = cuda_driver.CUstream(stream.cuda_stream)
         if (
             not 0
             <= num_tokens
@@ -258,13 +418,10 @@ def _ple_offload_wait_impl(
             # The consumer copy above is the only read of the mapped result.
             # Releasing it in stream order lets the worker gather the next
             # chunk while this forward still runs.
-            _cuda_check(
-                cuda_driver.cuStreamWriteValue32(
-                    cuda_stream,
-                    dev_ptr,
-                    CpuGpuSemaphore.RESET_VALUE,
-                    0,
-                ),
+            _write_flag(
+                sem_flag_tensor,
+                CpuGpuSemaphore.RESET_VALUE,
+                stream,
                 "cuStreamWriteValue32(early release)",
             )
             release_state.released.add(sem_flag_tensor.data_ptr())

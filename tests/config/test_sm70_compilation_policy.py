@@ -206,6 +206,27 @@ def test_baseline_still_auto_enables_unset_fields(policy):
 
 
 @pytest.mark.parametrize(
+    "tight_vram,phase_pure_mtp,dflash,expected",
+    [
+        (False, False, False, "FULL_AND_PIECEWISE"),
+        (True, False, False, "FULL_DECODE_ONLY"),
+        (False, True, False, "FULL_DECODE_ONLY"),
+        (False, False, True, "FULL_DECODE_ONLY"),
+        (True, True, True, "FULL_DECODE_ONLY"),
+    ],
+)
+def test_sm70_dflash_defaults_to_full_decode_only(
+    tight_vram, phase_pure_mtp, dflash, expected
+):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.platforms.runtime_defaults import sm70_default_cudagraph_mode
+
+    assert sm70_default_cudagraph_mode(
+        tight_vram=tight_vram, phase_pure_mtp=phase_pure_mtp, dflash=dflash
+    ) == getattr(CUDAGraphMode, expected)
+
+
+@pytest.mark.parametrize(
     "field,value",
     [
         ("mode", "NONE"),

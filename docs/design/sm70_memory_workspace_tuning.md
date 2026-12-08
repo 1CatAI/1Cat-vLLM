@@ -152,3 +152,11 @@ Expandable allocator segments were rejected as a universal default in the prior
 audit: they improved TP1's estimated KV budget but reduced TP2's budget and
 increased TP2 request-resident memory. This change is separate from workspace
 growth and decode Graph pointer lifetime fixes in PRs 660/661.
+
+Do not set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on SM70 PLE
+serves. CUDA VMM allocations are not CUDA-IPC exportable, so the PLE GPU
+output buffer's H2D path fails with `CUDA_ERROR_INVALID_VALUE` and can trip
+Xid 43. The SM70 worker default and `docker/sm70_release/serve.sh` keep
+`max_split_size_mb:128,garbage_collection_threshold:0.8` instead. If a caller
+still enables expandable segments, PLE allocates its IPC buffers inside a
+temporary `expandable_segments:False` window.

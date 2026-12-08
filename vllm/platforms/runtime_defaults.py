@@ -40,6 +40,20 @@ _SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8)
 _SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 128, 256)
 
 
+def sm70_default_cudagraph_mode(
+    *, tight_vram: bool, phase_pure_mtp: bool, dflash: bool
+) -> CUDAGraphMode:
+    """FULL decode graphs; skip piecewise mixed graphs when they cannot help.
+
+    Tight VRAM and phase-pure MTP skip unused mixed captures. SM70 DFlash
+    piecewise mixed graphs have produced deterministic garbage under TP2, so
+    that path also stays on FULL_DECODE_ONLY.
+    """
+    if tight_vram or phase_pure_mtp or dflash:
+        return CUDAGraphMode.FULL_DECODE_ONLY
+    return CUDAGraphMode.FULL_AND_PIECEWISE
+
+
 def _participating_cuda_device_ids(cfg: VllmConfig) -> tuple[int, ...]:
     """Local device assignment used by UniProc/Multiproc and GPUWorker.
 
@@ -595,16 +609,22 @@ def apply_runtime_policy_defaults(self):
                 and self.speculative_config is not None
                 and self.speculative_config.method == "mtp"
             )
+            dflash = (
+                self.speculative_config is not None
+                and getattr(self.speculative_config, "method", None) == "dflash"
+            )
             if self.compilation_config.cudagraph_mode is None:
                 # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget) or
                 # phase-pure MTP (decode and prefill are separated so piecewise
                 # mixed graphs are unused), keep FULL decode graphs while
                 # skipping PIECEWISE graphs to save ~350-550 MiB/GPU of graph
                 # memory without hurting decode throughput.
-                self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.FULL_DECODE_ONLY
-                    if (tight_vram or phase_pure_mtp)
-                    else CUDAGraphMode.FULL_AND_PIECEWISE
+                # SM70 DFlash piecewise mixed graphs have produced deterministic
+                # garbage under TP2; FULL_DECODE_ONLY is the verified-safe mode.
+                self.compilation_config.cudagraph_mode = sm70_default_cudagraph_mode(
+                    tight_vram=tight_vram,
+                    phase_pure_mtp=phase_pure_mtp,
+                    dflash=dflash,
                 )
             if self.compilation_config.cudagraph_capture_sizes is None:
                 cudagraph_capture_sizes = _sm70_nomtp_cudagraph_capture_sizes(
