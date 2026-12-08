@@ -9,7 +9,36 @@ import torch
 
 from vllm.config import AttentionConfig, CompilationConfig, CUDAGraphMode
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
+
+
+def test_exact_prefill_rows_preserve_decode_and_exact_graph_hits():
+    manager = object.__new__(CudaGraphManager)
+    manager._graphs_captured = True
+    piecewise = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 48, None)
+    decode = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 6, 8)
+    manager._candidates = [[decode, piecewise] for _ in range(49)]
+    assert manager.dispatch(1, 36, None) is piecewise
+    manager.requires_exact_prefill_rows = True
+    for reqs, rows in ((1, 36), (3, 47)):
+        assert manager.dispatch(reqs, rows, None) == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, rows, reqs
+        )
+    # #1774: last prefill of 1-7 tokens past a 1024-token state block, and
+    # that tail mixed with three 8-token decodes (25-31 rows).
+    for rows in range(1, 8):
+        assert manager.dispatch(1, rows, None) == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, rows, 1
+        )
+    for rows in range(25, 32):
+        assert manager.dispatch(4, rows, None) == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, rows, 4
+        )
+    assert manager.dispatch(3, 48, None) is piecewise
+    assert manager.dispatch(5, 40, 8) is decode
 
 
 def _make_config(max_num_seqs: int, verifier_sizes: list[int]):
