@@ -21,6 +21,7 @@
 
 <p align="center">
   <a href="#community"><b>💬 Community</b></a> ·
+  <a href="#contributors"><b>🤝 Contributors</b></a> ·
   <a href="#tldr"><b>📌 TL;DR</b></a> ·
   <a href="#hardware-speed"><b>🖥️ Hardware → Speed</b></a> ·
   <a href="#demo"><b>🎬 Demo</b></a> ·
@@ -57,6 +58,91 @@
 </td>
 </tr>
 </table>
+
+<a id="contributors"></a>
+
+## 🤝 1Cat-LLM Contributors
+
+<!-- 1CAT-CONTRIBUTORS:START -->
+<p align="center"><b>44 community contributors</b> across <b>1,020</b> merged PRs directly in <code>1CatAI/1Cat-vLLM</code> (excluding upstream <code>vLLM</code> git history; auto-updated daily).</p>
+
+<p align="center">
+  <a href="https://github.com/yangzhuxinyzx" title="@yangzhuxinyzx (697 merged PRs)"><img src="https://avatars.githubusercontent.com/u/153831768?u=47d4cfb3ba8f5afe524eafa086da56eebe60b9f6&amp;v=4&amp;s=96" width="48" height="48" alt="@yangzhuxinyzx"></a>
+  <a href="https://github.com/Peuqui" title="@Peuqui (105 merged PRs)"><img src="https://avatars.githubusercontent.com/u/43776522?u=469c60172f1a5fa8f6ad178dd458dfd29ba488a8&amp;v=4&amp;s=96" width="48" height="48" alt="@Peuqui"></a>
+  <a href="https://github.com/Leonccaa" title="@Leonccaa (90 merged PRs)"><img src="https://avatars.githubusercontent.com/u/166551845?v=4&amp;s=96" width="48" height="48" alt="@Leonccaa"></a>
+  <a href="https://github.com/ChainZeaxion" title="@ChainZeaxion (18 merged PRs)"><img src="https://avatars.githubusercontent.com/u/26239880?v=4&amp;s=96" width="48" height="48" alt="@ChainZeaxion"></a>
+  <a href="https://github.com/ProprietaryLegal" title="@ProprietaryLegal (14 merged PRs)"><img src="https://avatars.githubusercontent.com/u/294919726?v=4&amp;s=96" width="48" height="48" alt="@ProprietaryLegal"></a>
+  <a href="https://github.com/hdq66666" title="@hdq66666 (8 merged PRs)"><img src="https://avatars.githubusercontent.com/u/50898317?u=48f23b3d81ba52a4637fcad60b4284d5036778ce&amp;v=4&amp;s=96" width="48" height="48" alt="@hdq66666"></a>
+  <a href="https://github.com/kkobold" title="@kkobold (6 merged PRs)"><img src="https://avatars.githubusercontent.com/u/1929003?v=4&amp;s=96" width="48" height="48" alt="@kkobold"></a>
+  <a href="https://github.com/rivetphilbot" title="@rivetphilbot (6 merged PRs)"><img src="https://avatars.githubusercontent.com/u/266195206?u=b386cf37b60563f9d2134e9074418afafca7955a&amp;v=4&amp;s=96" width="48" height="48" alt="@rivetphilbot"></a>
+  <a href="https://github.com/andrewleech" title="@andrewleech (5 merged PRs)"><img src="https://avatars.githubusercontent.com/u/3318786?u=bbb703de38f85c76b1316cdaee8d61c1646a2454&amp;v=4&amp;s=96" width="48" height="48" alt="@andrewleech"></a>
+  <a href="https://github.com/kezboard233" title="@kezboard233 (4 merged PRs)"><img src="https://avatars.githubusercontent.com/u/165104426?v=4&amp;s=96" width="48" height="48" alt="@kezboard233"></a>
+  <a href="https://github.com/Maxwell-Lyu" title="@Maxwell-Lyu (4 merged PRs)"><img src="https://avatars.githubusercontent.com/u/38371450?v=4&amp;s=96" width="48" height="48" alt="@Maxwell-Lyu"></a>
+  <a href="https://github.com/areslp" title="@areslp (3 merged PRs)"><img src="https://avatars.githubusercontent.com/u/100579?v=4&amp;s=96" width="48" height="48" alt="@areslp"></a>
+  <a href="https://github.com/carrey-feng" title="@carrey-feng (3 merged PRs)"><img src="https://avatars.githubusercontent.com/u/4393025?v=4&amp;s=96" width="48" height="48" alt="@carrey-feng"></a>
+  <a href="https://github.com/Jozkah" title="@Jozkah (3 merged PRs)"><img src="https://avatars.githubusercontent.com/u/38704522?u=fcd458e4f8b626493972b9609b458295e42506a8&amp;v=4&amp;s=96" width="48" height="48" alt="@Jozkah"></a>
+  <a href="https://github.com/squibloads" title="@squibloads (3 merged PRs)"><img src="https://avatars.githubusercontent.com/u/260797940?v=4&amp;s=96" width="48" height="48" alt="@squibloads"></a>
+  <a href="https://github.com/wfhe" title="@wfhe (3 merged PRs)"><img src="https://avatars.githubusercontent.com/u/20122100?v=4&amp;s=96" width="48" height="48" alt="@wfhe"></a>
+  <a href="https://github.com/05yuki" title="@05yuki (2 merged PRs)"><img src="https://avatars.githubusercontent.com/u/102198475?v=4&amp;s=96" width="48" height="48" alt="@05yuki"></a>
+  <a href="https://github.com/cookys" title="@cookys (2 merged PRs)"><img src="https://avatars.githubusercontent.com/u/2537196?v=4&amp;s=96" width="48" height="48" alt="@cookys"></a>
+  <a href="https://github.com/dg1kjd" title="@dg1kjd (2 merged PRs)"><img src="https://avatars.githubusercontent.com/u/475521?v=4&amp;s=96" width="48" height="48" alt="@dg1kjd"></a>
+  <a href="https://github.com/lwh9346" title="@lwh9346 (2 merged PRs)"><img src="https://avatars.githubusercontent.com/u/58882256?u=f87fe9f5d816bb196471998625412bd6055036ef&amp;v=4&amp;s=96" width="48" height="48" alt="@lwh9346"></a>
+  <a href="https://github.com/TCat2003" title="@TCat2003 (2 merged PRs)"><img src="https://avatars.githubusercontent.com/u/117812519?u=e72fb0b608e753a01b83c1e0f96ebb2760ffe27f&amp;v=4&amp;s=96" width="48" height="48" alt="@TCat2003"></a>
+  <a href="https://github.com/Th-Underscore" title="@Th-Underscore (2 merged PRs)"><img src="https://avatars.githubusercontent.com/u/47636331?v=4&amp;s=96" width="48" height="48" alt="@Th-Underscore"></a>
+  <a href="https://github.com/113636xfh" title="@113636xfh (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/67435618?u=d03f023c7b534e514f2e8e4b24097c7b8bcb494a&amp;v=4&amp;s=96" width="48" height="48" alt="@113636xfh"></a>
+  <a href="https://github.com/1402366912" title="@1402366912 (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/63325221?v=4&amp;s=96" width="48" height="48" alt="@1402366912"></a>
+  <a href="https://github.com/b89703001" title="@b89703001 (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/267065931?v=4&amp;s=96" width="48" height="48" alt="@b89703001"></a>
+  <a href="https://github.com/dnv2003" title="@dnv2003 (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/166930753?v=4&amp;s=96" width="48" height="48" alt="@dnv2003"></a>
+  <a href="https://github.com/elight" title="@elight (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/10112?u=8277ce8b57fd0523956584b182fa250f1af671be&amp;v=4&amp;s=96" width="48" height="48" alt="@elight"></a>
+  <a href="https://github.com/fiesh" title="@fiesh (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/626877?v=4&amp;s=96" width="48" height="48" alt="@fiesh"></a>
+  <a href="https://github.com/ga-it" title="@ga-it (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/42608074?v=4&amp;s=96" width="48" height="48" alt="@ga-it"></a>
+  <a href="https://github.com/Hange777" title="@Hange777 (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/109723512?u=75a35946b9f28820e9d6c9b64d175038c0e1e874&amp;v=4&amp;s=96" width="48" height="48" alt="@Hange777"></a>
+  <a href="https://github.com/jcborro" title="@jcborro (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/913143?v=4&amp;s=96" width="48" height="48" alt="@jcborro"></a>
+  <a href="https://github.com/Kyliroco" title="@Kyliroco (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/35237015?u=206435560c71ee60b9f38f40f40fd5e81bb45ac0&amp;v=4&amp;s=96" width="48" height="48" alt="@Kyliroco"></a>
+  <a href="https://github.com/MacroModel" title="@MacroModel (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/33865334?u=013c9df089bd90016ef269342f8073419f36f9a0&amp;v=4&amp;s=96" width="48" height="48" alt="@MacroModel"></a>
+  <a href="https://github.com/Mermiges" title="@Mermiges (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/113154996?v=4&amp;s=96" width="48" height="48" alt="@Mermiges"></a>
+  <a href="https://github.com/minhtcai" title="@minhtcai (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/38054203?u=299e73dba564153e37d7a7d3d59b7904efca35bd&amp;v=4&amp;s=96" width="48" height="48" alt="@minhtcai"></a>
+  <a href="https://github.com/ngadminq" title="@ngadminq (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/42403520?u=be779ee47a158dc72906d0ca2313d6d760abbc15&amp;v=4&amp;s=96" width="48" height="48" alt="@ngadminq"></a>
+  <a href="https://github.com/Oaklight" title="@Oaklight (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/13076552?u=6df665ceb710ef69f5f337212f7b706e56dac24e&amp;v=4&amp;s=96" width="48" height="48" alt="@Oaklight"></a>
+  <a href="https://github.com/pensandoz" title="@pensandoz (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/34224736?v=4&amp;s=96" width="48" height="48" alt="@pensandoz"></a>
+  <a href="https://github.com/publee" title="@publee (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/6606847?v=4&amp;s=96" width="48" height="48" alt="@publee"></a>
+  <a href="https://github.com/SabaTech-dev" title="@SabaTech-dev (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/55234541?u=27f74449cc205f3df8b88f5b1911e2b49a9453ff&amp;v=4&amp;s=96" width="48" height="48" alt="@SabaTech-dev"></a>
+  <a href="https://github.com/That80-20" title="@That80-20 (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/299735198?v=4&amp;s=96" width="48" height="48" alt="@That80-20"></a>
+  <a href="https://github.com/theminor-claw" title="@theminor-claw (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/265420979?v=4&amp;s=96" width="48" height="48" alt="@theminor-claw"></a>
+  <a href="https://github.com/trademark789" title="@trademark789 (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/109932380?u=4e326a1e55e8dcca74bdb46d6f30f76a720f0b4a&amp;v=4&amp;s=96" width="48" height="48" alt="@trademark789"></a>
+  <a href="https://github.com/zhaochengggg" title="@zhaochengggg (1 merged PR)"><img src="https://avatars.githubusercontent.com/u/87113558?u=673f0000c19f6e2ad51f0668a9762fd5c5ae07f2&amp;v=4&amp;s=96" width="48" height="48" alt="@zhaochengggg"></a>
+</p>
+
+<details>
+<summary><b>View all 44 contributors and merged PR counts</b></summary>
+
+| Contributor | Merged PRs | Contributor | Merged PRs |
+| --- | ---: | --- | ---: |
+| [@yangzhuxinyzx](https://github.com/yangzhuxinyzx) | [697](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Ayangzhuxinyzx) | [@113636xfh](https://github.com/113636xfh) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3A113636xfh) |
+| [@Peuqui](https://github.com/Peuqui) | [105](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3APeuqui) | [@1402366912](https://github.com/1402366912) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3A1402366912) |
+| [@Leonccaa](https://github.com/Leonccaa) | [90](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3ALeonccaa) | [@b89703001](https://github.com/b89703001) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Ab89703001) |
+| [@ChainZeaxion](https://github.com/ChainZeaxion) | [18](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AChainZeaxion) | [@dnv2003](https://github.com/dnv2003) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Adnv2003) |
+| [@ProprietaryLegal](https://github.com/ProprietaryLegal) | [14](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AProprietaryLegal) | [@elight](https://github.com/elight) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Aelight) |
+| [@hdq66666](https://github.com/hdq66666) | [8](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Ahdq66666) | [@fiesh](https://github.com/fiesh) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Afiesh) |
+| [@kkobold](https://github.com/kkobold) | [6](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Akkobold) | [@ga-it](https://github.com/ga-it) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Aga-it) |
+| [@rivetphilbot](https://github.com/rivetphilbot) | [6](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Arivetphilbot) | [@Hange777](https://github.com/Hange777) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AHange777) |
+| [@andrewleech](https://github.com/andrewleech) | [5](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Aandrewleech) | [@jcborro](https://github.com/jcborro) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Ajcborro) |
+| [@kezboard233](https://github.com/kezboard233) | [4](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Akezboard233) | [@Kyliroco](https://github.com/Kyliroco) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AKyliroco) |
+| [@Maxwell-Lyu](https://github.com/Maxwell-Lyu) | [4](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AMaxwell-Lyu) | [@MacroModel](https://github.com/MacroModel) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AMacroModel) |
+| [@areslp](https://github.com/areslp) | [3](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Aareslp) | [@Mermiges](https://github.com/Mermiges) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AMermiges) |
+| [@carrey-feng](https://github.com/carrey-feng) | [3](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Acarrey-feng) | [@minhtcai](https://github.com/minhtcai) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Aminhtcai) |
+| [@Jozkah](https://github.com/Jozkah) | [3](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AJozkah) | [@ngadminq](https://github.com/ngadminq) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Angadminq) |
+| [@squibloads](https://github.com/squibloads) | [3](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Asquibloads) | [@Oaklight](https://github.com/Oaklight) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AOaklight) |
+| [@wfhe](https://github.com/wfhe) | [3](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Awfhe) | [@pensandoz](https://github.com/pensandoz) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Apensandoz) |
+| [@05yuki](https://github.com/05yuki) | [2](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3A05yuki) | [@publee](https://github.com/publee) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Apublee) |
+| [@cookys](https://github.com/cookys) | [2](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Acookys) | [@SabaTech-dev](https://github.com/SabaTech-dev) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3ASabaTech-dev) |
+| [@dg1kjd](https://github.com/dg1kjd) | [2](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Adg1kjd) | [@That80-20](https://github.com/That80-20) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3AThat80-20) |
+| [@lwh9346](https://github.com/lwh9346) | [2](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Alwh9346) | [@theminor-claw](https://github.com/theminor-claw) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Atheminor-claw) |
+| [@TCat2003](https://github.com/TCat2003) | [2](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3ATCat2003) | [@trademark789](https://github.com/trademark789) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Atrademark789) |
+| [@Th-Underscore](https://github.com/Th-Underscore) | [2](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3ATh-Underscore) | [@zhaochengggg](https://github.com/zhaochengggg) | [1](https://github.com/1CatAI/1Cat-vLLM/pulls?q=is%3Apr+is%3Amerged+author%3Azhaochengggg) |
+
+</details>
+<!-- 1CAT-CONTRIBUTORS:END -->
 
 <a id="tldr"></a>
 
