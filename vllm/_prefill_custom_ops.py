@@ -248,10 +248,13 @@ def maybe_gdn_input_prefill(
         and not _gdn_projection_dump_requested(layer_name)
     ):
         return None
-    qkvz_w = attn.in_proj_qkvz.weight
-    ba_w = attn.in_proj_ba.weight
+    # Packed projections such as GGUF own their matmul and expose qweight.
+    qkvz_w = getattr(attn.in_proj_qkvz, "weight", None)
+    ba_w = getattr(attn.in_proj_ba, "weight", None)
     if not (
-        has_sm70_flashnext_prefill_ops()
+        isinstance(qkvz_w, torch.Tensor)
+        and isinstance(ba_w, torch.Tensor)
+        and has_sm70_flashnext_prefill_ops()
         and qkvz_w.is_cuda
         and qkvz_w.dtype == ba_w.dtype == torch.float16
     ):
