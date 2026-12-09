@@ -838,6 +838,16 @@ class AWQMarlinMoEMethod(FusedMoEMethodBase):
         _replace_or_register_parameter(layer, "w13_bias", w13_bias)
         _replace_or_register_parameter(layer, "w2_bias", w2_bias)
 
+        from vllm.model_executor.layers.fused_moe.experts.sm70_marlin_hybrid_offload import (  # noqa: E501
+            maybe_enable_sm70_marlin_hybrid_offload,
+        )
+
+        maybe_enable_sm70_marlin_hybrid_offload(
+            layer,
+            w13_zp_attr="w13_qzeros" if self.quant_config.zero_point else None,
+            w2_zp_attr="w2_qzeros" if self.quant_config.zero_point else None,
+            set_weight_aliases=True,
+        )
         self._setup_kernel(layer)
 
     def _setup_kernel(self, layer: RoutedExperts) -> None:
@@ -854,6 +864,7 @@ class AWQMarlinMoEMethod(FusedMoEMethodBase):
             w13_g_idx_sort_indices=layer.w13_g_idx_sort_indices,
             w2_g_idx_sort_indices=layer.w2_g_idx_sort_indices,
             routing_tables=layer._expert_routing_tables(),
+            hybrid_offload_state=getattr(layer, "_sm70_marlin_hybrid_offload", None),
         )
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
