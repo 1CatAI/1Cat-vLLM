@@ -606,6 +606,7 @@ class EngineArgs:
     mixed_prefill_min_tokens: int = SchedulerConfig.mixed_prefill_min_tokens
     split_mtp_phase_pure: bool | None = SchedulerConfig.split_mtp_phase_pure
     split_mtp_prefill_cap: int = SchedulerConfig.split_mtp_prefill_cap
+    split_mtp_flat_prefill_cap: int = SchedulerConfig.split_mtp_flat_prefill_cap
     short_prompt_chunk_tokens: int = SchedulerConfig.short_prompt_chunk_tokens
     short_prompt_threshold: int = SchedulerConfig.short_prompt_threshold
     long_prefill_token_threshold_adaptive: bool = (
@@ -1518,6 +1519,10 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--split-mtp-prefill-cap",
             **scheduler_kwargs["split_mtp_prefill_cap"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-flat-prefill-cap",
+            **scheduler_kwargs["split_mtp_flat_prefill_cap"],
         )
         scheduler_group.add_argument(
             "--short-prompt-chunk-tokens",
@@ -2531,6 +2536,7 @@ class EngineArgs:
             mixed_prefill_min_tokens=self.mixed_prefill_min_tokens,
             split_mtp_phase_pure=split_mtp_phase_pure,
             split_mtp_prefill_cap=self.split_mtp_prefill_cap,
+            split_mtp_flat_prefill_cap=self.split_mtp_flat_prefill_cap,
             short_prompt_chunk_tokens=self.short_prompt_chunk_tokens,
             short_prompt_threshold=self.short_prompt_threshold,
             long_prefill_token_threshold_adaptive=(

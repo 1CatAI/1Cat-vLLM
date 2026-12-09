@@ -192,6 +192,17 @@ class SchedulerConfig:
     split_mtp_prefill_cap: int = Field(default=2048, ge=1)
     """Maximum prefill tokens scheduled in one step while resident decoders are
     active under pure phase separation."""
+    split_mtp_flat_prefill_cap: int = Field(default=0, ge=0)
+    """Prefill tokens scheduled in one step while resident decoders are active,
+    at every context length. A positive value replaces split_mtp_prefill_cap
+    wherever that is read (the burst target and the short-tail cap derived
+    from it included) and switches off its long-context step-down (1024 tokens
+    from 16K and 512 from 49K computed tokens, or the block floor where that
+    is larger). Chunks still end on state-block boundaries, so a value above
+    one block that is not a multiple of the block size acts as the next lower
+    multiple. For engines whose prefill step time is bound by kernel launches
+    and does not grow with context: there a smaller chunk stalls decode as
+    long as a larger one and only adds steps. Zero keeps the stepped cap."""
 
     pp_keep_batch: bool | None = None
     """Opt-in V1 persistent-batch retention across empty pipeline steps."""

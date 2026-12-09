@@ -484,6 +484,16 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.split_mtp_prefill_cap,
             self.max_num_scheduled_tokens,
         )
+        # A flat cap holds at every context length: it replaces the cap above
+        # and switches off the long-context step-down in schedule().
+        self._split_mtp_prefill_cap_is_flat = (
+            self.scheduler_config.split_mtp_flat_prefill_cap > 0
+        )
+        if self._split_mtp_prefill_cap_is_flat:
+            self._split_mtp_concurrent_prefill_cap = min(
+                self.scheduler_config.split_mtp_flat_prefill_cap,
+                self.max_num_scheduled_tokens,
+            )
         # Preserve full-block (2048-tok) concurrent prefill alignment for
         # Flash-Next (QSA host-KV / HCX MoE where 2048 tok takes ~250 ms) and
         # non-hybrid models, while allowing dense hybrid models (e.g. Qwen3.8-27B
@@ -905,7 +915,14 @@ class Scheduler(SchedulerInterface):
                         if self._split_mtp_preserve_block_floor
                         else 0
                     )
-                    if _max_prefill_computed >= 49152:
+                    if self._split_mtp_prefill_cap_is_flat:
+                        # Launch-bound prefill: a step costs about the same at
+                        # any context, so a smaller chunk only adds steps,
+                        # each of them a decode stall. Retained state
+                        # boundaries still end a chunk in
+                        # _mamba_block_aligned_split.
+                        _concurrent_cap = self._split_mtp_concurrent_prefill_cap
+                    elif _max_prefill_computed >= 49152:
                         _concurrent_cap = min(
                             self._split_mtp_concurrent_prefill_cap,
                             max(512, _block_aligned_floor),

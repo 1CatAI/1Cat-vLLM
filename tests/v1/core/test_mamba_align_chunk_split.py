@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -294,3 +295,133 @@ def test_without_tail_checkpoint_the_last_step_is_not_split(eagle):
     assert len(with_tail) > len(without)
     # Earlier chunks keep their aligned checkpoints.
     assert without[:-1] == with_tail[: len(without) - 1]
+
+
+def _capped_chunk_ends(
+    length, cap, *, start=0, interval=0, boundaries=(), partial_cache=False
+):
+    """Chunk ends of one prompt on 1024-token state blocks when every step is
+    given at most `cap` tokens, as a prefill beside resident decoders is."""
+    coordinator = SimpleNamespace(drop_eagle_group_ids=set())
+    coordinator.get_replay_boundaries = lambda request, block: (
+        KVCacheCoordinator.get_replay_boundaries(coordinator, request, block)
+    )
+    manager = SimpleNamespace(coordinator=coordinator)
+    if partial_cache:
+        # The partial prefix cache with decode checkpoints, nothing stored yet.
+        manager.partial_cache = SimpleNamespace(contains=lambda key: False)
+        manager.partial_block_size = manager.hash_block_size = 1024
+        manager._enable_decode_ckpt = True
+        manager._partial_key = lambda request, boundary: boundary
+        manager.partial_prefix_stops = lambda request, start, end: (
+            KVCacheManager.partial_prefix_stops(manager, request, start, end)
+        )
+    scheduler = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=1024, mamba_tail_checkpoint=True),
+        mamba_state_block_size=1024,
+        use_eagle_block_drop=False,
+        mamba_state_retention_interval=interval,
+        kv_cache_manager=manager,
+    )
+    request = SimpleNamespace(
+        num_computed_tokens=start,
+        num_prompt_tokens=length,
+        num_tokens=length,
+        prefix_cache_boundaries=boundaries,
+        max_tokens=64,
+        block_hashes=[0] * (length // 1024),
+    )
+    ends = []
+    while request.num_computed_tokens < length:
+        budget = min(cap, length - request.num_computed_tokens)
+        chunk = Scheduler._mamba_block_aligned_split(scheduler, request, budget)
+        assert 0 < chunk <= budget
+        request.num_computed_tokens += chunk
+        ends.append(request.num_computed_tokens)
+    return ends
+
+
+def test_three_block_cap_keeps_the_grid_and_the_tail_checkpoint():
+    ends = _capped_chunk_ends(65543, 3072)
+    assert ends == [3072 * k for k in range(1, 22)] + [65536, 65543]
+
+
+def test_three_block_cap_realigns_after_a_hit_inside_a_block():
+    # A partial prefix hit starts the prefill inside a block: the first chunk
+    # is shortened to the grid, never stretched across a checkpoint.
+    assert _capped_chunk_ends(65539, 3072, start=60928) == [63488, 65536, 65539]
+
+
+def test_three_block_cap_stops_at_a_retained_message_boundary():
+    ends = _capped_chunk_ends(8000, 3072, boundaries=(2048,))
+    assert ends == [2048, 5120, 7168, 8000]
+
+
+def test_three_block_cap_stops_at_every_periodic_checkpoint():
+    ends = _capped_chunk_ends(20000, 3072, interval=8192)
+    assert ends == [3072, 6144, 8192, 11264, 14336, 16384, 19456, 20000]
+
+
+# Prompt tokens, and message boundaries as a request stores them (rounded down
+# to 64 tokens): a message end 72 tokens before the prompt end with a block
+# boundary between the two; message ends 72 and 8 tokens before it with none
+# between; a message end 172 tokens before it; a short prompt whose last block
+# boundary is on the 8192 grid; a system prompt, then a long first message.
+_BOUNDARY_CASES = (
+    (59400, (59328,)),
+    (59912, (59840, 59904)),
+    (59500, (59328,)),
+    (8200, (8128,)),
+    (20500, (17536,)),
+)
+
+
+@pytest.mark.parametrize("cap", [1024, 2048, 3072, 4096, 8192])
+def test_capped_chunks_end_on_the_grid_at_a_boundary_or_at_the_prompt_end(cap):
+    for length, boundaries in _BOUNDARY_CASES:
+        ends = _capped_chunk_ends(
+            length, cap, boundaries=boundaries, partial_cache=True
+        )
+        assert ends[-1] == length
+        assert all(end % 1024 == 0 or end in boundaries for end in ends[:-1])
+        # The tail checkpoint: the prompt's last block boundary ends a chunk.
+        assert (length - 1) // 1024 * 1024 in ends
+
+
+@pytest.mark.parametrize("cap", [1024, 2048, 3072, 4096, 8192])
+def test_a_boundary_well_before_the_prompt_end_ends_a_chunk_at_every_cap(cap):
+    # 80 tokens or more before the prompt end a message boundary is a stop for
+    # every step, whatever its size.
+    for length, boundary in ((59500, 59328), (20500, 17536)):
+        ends = _capped_chunk_ends(
+            length, cap, boundaries=(boundary,), partial_cache=True
+        )
+        assert boundary in ends
+
+
+@pytest.mark.parametrize("cap", [2048, 3072, 4096])
+def test_a_capped_step_never_reaches_past_the_step_a_prefill_alone_takes(cap):
+    # Closer than 80 tokens to the prompt end a message boundary is not always
+    # a chunk end. That is partial_prefix_stops' rule for a step that reaches
+    # the prompt end, and it holds for a prompt prefilled alone (8192 tokens a
+    # step) as it does beside decoders; which boundaries it gives up is not
+    # asserted here. The cap takes no part in it: from the same position a
+    # capped step ends where the uncapped one ends or before, so it passes no
+    # boundary the uncapped step stops at.
+    for length, boundaries in _BOUNDARY_CASES:
+        start = 0
+        for end in _capped_chunk_ends(
+            length, cap, boundaries=boundaries, partial_cache=True
+        ):
+            alone = _capped_chunk_ends(
+                length, 8192, start=start, boundaries=boundaries, partial_cache=True
+            )
+            assert end <= alone[0]
+            start = end
+
+
+def test_dense_retention_ignores_a_cap_above_one_block():
+    # Every block is retained: a chunk is one block whatever the cap.
+    one_block = _capped_chunk_ends(4126, 1024, interval=None)
+    assert one_block == [1024, 2048, 3072, 4096, 4126]
+    assert _capped_chunk_ends(4126, 3072, interval=None) == one_block
