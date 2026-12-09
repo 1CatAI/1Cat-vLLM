@@ -365,8 +365,60 @@ def skinny_w2_splitk(num_tokens: int, inter_dim: int) -> int:
     return grouped_splitk(inter_dim, 8)
 
 
+# (compute capability, hidden dim, inter dim, experts, top-k)
+_PrefillKey = tuple[tuple[int, int], int, int, int, int]
+
+
 class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
     """NVFP4 MoE over the skinny QPN kernels on fragment-order expert weights."""
+
+    # Smallest num_tokens from which apply() takes the prefill kernel instead of
+    # the grouped path, keyed by (compute capability, hidden dim, inter dim,
+    # experts, top-k); a key that is not listed keeps _SKINNY_PREFILL_MIN_M.
+    # The values are for the compiled model: under torch.compile MoERunner sets
+    # _sm70_compiled_graph_keeps_shared_add, so maybe_apply_prefill_with_shared
+    # returns None and both paths are followed by the same shared-expert add,
+    # which the table does not charge to either. Measured eager through
+    # apply(), which splits the grouped path into chunks (512 tokens for
+    # GLM-5.3, 682 for DeepSeek-V4), with Zipf 0.8 and uniform routing on a
+    # grid of token counts and gemm1_clamp_limit 10.0 for GLM-5.3 and
+    # DeepSeek-V4 as in production. The value minimises the sum over both
+    # routings and all grid points of (time of the chosen path / time of the
+    # faster path); the cost of the epilogue is not charged to the prefill
+    # kernel. For GLM-5.3 and DeepSeek-V4 the switch sits just above the chunk
+    # size, where the grouped path needs a second call. With enforce_eager the
+    # prefill kernel can fuse the shared add into its epilogue while the
+    # grouped path pays it; that would move Qwen4 inter 512 on capability 7.5
+    # to 320. Under enforce_eager the table then loses per call against the
+    # faster path at most 3.5 percent for GLM-5.3 and DeepSeek-V4 (largest
+    # 613.2 us, GLM-5.3 at 528 tokens on capability 7.5) and at most 14.4
+    # percent for Qwen4 (61.4 us, inter 128 at 144 tokens on capability
+    # 7.0). The Qwen4 keys (hidden 2048, inter
+    # 128/256/512) are the TP4, TP2 and unsplit shards of Qwen4-35B-A3B.
+    _PREFILL_MIN_TOKENS: dict[_PrefillKey, int] = {
+        ((7, 0), 4096, 2048, 288, 8): 520,  # GLM-5.3
+        ((7, 0), 2048, 128, 256, 8): 224,
+        ((7, 0), 2048, 256, 256, 8): 192,
+        ((7, 0), 2048, 512, 256, 8): 320,
+        ((7, 5), 4096, 2048, 288, 8): 528,  # GLM-5.3
+        ((7, 5), 2048, 128, 256, 8): 160,
+        ((7, 5), 2048, 256, 256, 8): 192,
+        ((7, 5), 2048, 512, 256, 8): 352,
+    }
+
+    def _prefill_wins(
+        self,
+        num_tokens: int,
+        top_k: int,
+        num_experts: int,
+        hidden_dim: int,
+        inter_dim: int,
+    ) -> bool:
+        min_tokens = self._PREFILL_MIN_TOKENS.get(
+            (self._device_capability, hidden_dim, inter_dim, num_experts, top_k),
+            _SKINNY_PREFILL_MIN_M,
+        )
+        return num_tokens >= min_tokens
 
     def __init__(self, moe_config, quant_config):
         # Skip the emulation __init__ (its "dequantize on the fly" warnings
@@ -374,6 +426,14 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # rasters move out of the quant config so no base-class path
         # mistakes them for fp scales.
         TritonExperts.__init__(self, moe_config, quant_config)
+        # The prefill table holds per-card values and every worker runs on one
+        # card, so ask this worker's own device, as _supports_current_device
+        # does, not device 0.
+        capability = current_platform.get_device_capability(
+            torch.accelerator.current_device_index()
+        )
+        assert capability is not None
+        self._device_capability: tuple[int, int] = (capability.major, capability.minor)
         logger.info_once(
             "Using %s MoE backend: skinny QPN FP4 kernels on fragment-order "
             "expert weights, fp16 activations.",
@@ -655,7 +715,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         hidden_dim = hidden_states.size(1)
         if (
             _SKINNY_PREFILL_ENABLE
-            and num_tokens >= _SKINNY_PREFILL_MIN_M
+            and self._prefill_wins(
+                num_tokens, topk_ids.size(1), w1.size(0), hidden_dim, inter_dim
+            )
             and activation == MoEActivation.SILU
             and expert_map is None
             and not apply_router_weight_on_input
@@ -728,6 +790,11 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
     ) -> torch.Tensor | None:
         """Fast SM70 prefill MoE with fused shared-expert gate+add & TP4 RS IPC."""
         num_tokens = hidden_states.size(0)
+        inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
+        hidden_dim = hidden_states.size(1)
+        prefill_wins = self._prefill_wins(
+            num_tokens, topk_ids.size(1), w1.size(0), hidden_dim, inter_dim
+        )
         pending_gl: torch.Tensor | None = None
         pending_sh: torch.Tensor | None = None
         pending_shared_mlp = None
@@ -767,11 +834,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             _flush_pending_shared_gate()
             return None
 
-        inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
-        hidden_dim = hidden_states.size(1)
         if not (
             _SKINNY_PREFILL_ENABLE
-            and num_tokens >= _SKINNY_PREFILL_MIN_M
+            and prefill_wins
             and activation == MoEActivation.SILU
             and expert_map is None
             and not apply_router_weight_on_input
@@ -1180,6 +1245,12 @@ class Mxfp4SkinnySm70Experts(Nvfp4SkinnySm70Experts):
     rebased by :func:`rebase_e8m0_for_fp16`, with the per-expert global
     scales as ``g1_alphas``/``g2_alphas``.
     """
+
+    # DeepSeek-V4 only; see Nvfp4SkinnySm70Experts._PREFILL_MIN_TOKENS.
+    _PREFILL_MIN_TOKENS: dict[_PrefillKey, int] = {
+        ((7, 0), 4096, 2048, 256, 6): 696,
+        ((7, 5), 4096, 2048, 256, 6): 704,
+    }
 
     @staticmethod
     def _supports_quant_scheme(

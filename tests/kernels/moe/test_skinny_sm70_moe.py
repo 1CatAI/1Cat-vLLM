@@ -227,6 +227,7 @@ def test_grouped_launch_rejects_unsupported_alignment(k):
 def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
     experts._scale_mode = scale_mode
+    experts._device_capability = (7, 0)
     calls = []
 
     def grouped(output, hidden_states, *args):
@@ -257,6 +258,250 @@ def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     assert len(calls) > 1
     assert sum(rows for rows, _ in calls) == 513
     assert all(rows * 128 <= 65535 and mode == scale_mode for rows, mode in calls)
+
+
+# (experts, top_k, hidden, inter) of the shapes whose crossover between the
+# grouped path and the prefill kernel was measured per card, and of shapes that
+# were not. Qwen4-35B-A3B has hidden 2048, moe_intermediate_size 512, 256
+# experts, top-k 8; inter 256 and 128 are its TP2 and TP4 shards.
+_QWEN4_128 = (256, 8, 2048, 128)
+_QWEN4_256 = (256, 8, 2048, 256)
+_QWEN4_512 = (256, 8, 2048, 512)
+_DEEPSEEK_SHAPE = (256, 6, 4096, 2048)
+_GLM_SHAPE = (288, 8, 4096, 2048)
+# GLM's hidden and inter dims with another expert count and top-k.
+_GLM_DIMS_OTHER_EXPERTS = (256, 8, 4096, 2048)
+_GLM_DIMS_OTHER_TOP_K = (288, 6, 4096, 2048)
+_UNMEASURED_SHAPE = (4, 2, 256, 128)
+_VOLTA = (7, 0)
+_TURING = (7, 5)
+_NVFP4 = Nvfp4SkinnySm70Experts
+_MXFP4 = Mxfp4SkinnySm70Experts
+# (format, capability, shape, num_tokens, prefill): the token count on the
+# threshold takes the prefill kernel, one token less the grouped path. Keys
+# that are not in the table of the format keep main's flat 64-token threshold.
+_PREFILL_ROUTING_CASES = [
+    (_NVFP4, _VOLTA, _GLM_SHAPE, 519, False),
+    (_NVFP4, _VOLTA, _GLM_SHAPE, 520, True),
+    (_NVFP4, _VOLTA, _QWEN4_128, 223, False),
+    (_NVFP4, _VOLTA, _QWEN4_128, 224, True),
+    (_NVFP4, _VOLTA, _QWEN4_256, 191, False),
+    (_NVFP4, _VOLTA, _QWEN4_256, 192, True),
+    (_NVFP4, _VOLTA, _QWEN4_512, 319, False),
+    (_NVFP4, _VOLTA, _QWEN4_512, 320, True),
+    (_NVFP4, _TURING, _GLM_SHAPE, 527, False),
+    (_NVFP4, _TURING, _GLM_SHAPE, 528, True),
+    (_NVFP4, _TURING, _QWEN4_128, 159, False),
+    (_NVFP4, _TURING, _QWEN4_128, 160, True),
+    (_NVFP4, _TURING, _QWEN4_256, 191, False),
+    (_NVFP4, _TURING, _QWEN4_256, 192, True),
+    (_NVFP4, _TURING, _QWEN4_512, 351, False),
+    (_NVFP4, _TURING, _QWEN4_512, 352, True),
+    (_MXFP4, _VOLTA, _DEEPSEEK_SHAPE, 695, False),
+    (_MXFP4, _VOLTA, _DEEPSEEK_SHAPE, 696, True),
+    (_MXFP4, _TURING, _DEEPSEEK_SHAPE, 703, False),
+    (_MXFP4, _TURING, _DEEPSEEK_SHAPE, 704, True),
+    # The same batch takes a different path on the two cards.
+    (_NVFP4, _VOLTA, _QWEN4_512, 336, True),
+    (_NVFP4, _TURING, _QWEN4_512, 336, False),
+    # Not in the table: main's 64 tokens. A shape needs the same hidden dim,
+    # inter dim, expert count and top-k as a listed one.
+    (_NVFP4, _VOLTA, _UNMEASURED_SHAPE, 63, False),
+    (_NVFP4, _VOLTA, _UNMEASURED_SHAPE, 64, True),
+    (_NVFP4, _TURING, _UNMEASURED_SHAPE, 63, False),
+    (_NVFP4, _TURING, _UNMEASURED_SHAPE, 64, True),
+    (_NVFP4, _VOLTA, _GLM_DIMS_OTHER_EXPERTS, 63, False),
+    (_NVFP4, _VOLTA, _GLM_DIMS_OTHER_EXPERTS, 64, True),
+    (_NVFP4, _TURING, _GLM_DIMS_OTHER_TOP_K, 63, False),
+    (_NVFP4, _TURING, _GLM_DIMS_OTHER_TOP_K, 64, True),
+    # The MXFP4 format does not inherit the NVFP4 entries, and the NVFP4
+    # format does not hold the DeepSeek-V4 ones.
+    (_MXFP4, _VOLTA, _GLM_SHAPE, 63, False),
+    (_MXFP4, _VOLTA, _GLM_SHAPE, 64, True),
+    (_MXFP4, _VOLTA, _QWEN4_128, 64, True),
+    (_MXFP4, _TURING, _QWEN4_512, 64, True),
+    (_NVFP4, _VOLTA, _DEEPSEEK_SHAPE, 64, True),
+    (_NVFP4, _TURING, _DEEPSEEK_SHAPE, 64, True),
+]
+
+
+_PREFILL_ROUTING_IDS = [
+    f"{fmt.__name__[:5].lower()}-sm{cap[0]}{cap[1]}-h{shape[2]}i{shape[3]}"
+    f"e{shape[0]}k{shape[1]}-{tokens}tok-{'prefill' if prefill else 'grouped'}"
+    for fmt, cap, shape, tokens, prefill in _PREFILL_ROUTING_CASES
+]
+
+
+def _routing_inputs(shape, num_tokens):
+    num_experts, top_k, hidden, inter = shape
+    # Only the shapes of the weights are read on the routing path.
+    w1 = torch.empty(
+        num_experts, 2 * inter, hidden // 2, dtype=torch.uint8, device="meta"
+    )
+    w2 = torch.empty(num_experts, hidden, inter // 2, dtype=torch.uint8, device="meta")
+    x = torch.zeros(num_tokens, hidden, dtype=torch.float16)
+    weights = torch.ones(num_tokens, top_k)
+    ids = torch.zeros(num_tokens, top_k, dtype=torch.int64)
+    return w1, w2, x, weights, ids
+
+
+def _routing_experts(monkeypatch, experts_class, capability):
+    """Experts of the given format on a card of the given capability whose two
+    kernels only record which of them ran."""
+    monkeypatch.setattr(
+        torch.ops._C, "skinny_moe_qpn_prefill_sm70", object(), raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    experts = experts_class.__new__(experts_class)
+    experts._scale_mode = 0
+    experts._device_capability = capability
+    experts.calls = []
+    experts._apply_grouped = lambda output, *args: experts.calls.append("grouped")
+    experts._apply_prefill = lambda output, *args, **kwargs: experts.calls.append(
+        "prefill"
+    )
+    return experts
+
+
+@pytest.mark.parametrize(
+    "experts_class,capability,shape,num_tokens,prefill",
+    _PREFILL_ROUTING_CASES,
+    ids=_PREFILL_ROUTING_IDS,
+)
+def test_apply_picks_prefill_kernel_by_shape(
+    monkeypatch, experts_class, capability, shape, num_tokens, prefill
+):
+    experts = _routing_experts(monkeypatch, experts_class, capability)
+    w1, w2, x, weights, ids = _routing_inputs(shape, num_tokens)
+    experts.apply(
+        torch.empty_like(x),
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        MoEActivation.SILU,
+        shape[0],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+    )
+    assert set(experts.calls) == {"prefill" if prefill else "grouped"}
+
+
+def test_constructor_reads_the_capability_of_the_workers_own_device(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.platforms.interface import DeviceCapability
+
+    capabilities = {0: DeviceCapability(7, 0), 1: DeviceCapability(7, 5)}
+    asked = []
+
+    def capability_of(cls, device_id=None):
+        asked.append(device_id)
+        return capabilities[device_id]
+
+    def fake_base_init(self, moe_config, quant_config):
+        self.quant_config = SimpleNamespace(
+            w1_scale=torch.zeros(1),
+            w2_scale=torch.zeros(1),
+            _w1=SimpleNamespace(scale=None),
+            _w2=SimpleNamespace(scale=None),
+        )
+
+    monkeypatch.setattr(TritonExperts, "__init__", fake_base_init)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 1)
+    # On the class, so that every capability query of the platform reads the
+    # fake, also one that goes through has_device_capability.
+    monkeypatch.setattr(
+        type(current_platform), "get_device_capability", classmethod(capability_of)
+    )
+
+    experts = Nvfp4SkinnySm70Experts(None, None)
+
+    # Every query asked for the worker's own device, none for device 0.
+    assert set(asked) == {1}
+    assert experts._device_capability == (7, 5)
+
+
+def _shared_inputs(monkeypatch, experts, num_tokens, hidden):
+    """A layer whose fused shared+routed epilogue is reachable (case B)."""
+    import vllm._sm70_flashnext_prefill_ops as prefill_ops
+
+    popped = []
+    gate_logits = torch.zeros(num_tokens, 1, dtype=torch.float16)
+
+    def pop(*args):
+        popped.append(args)
+        return gate_logits
+
+    monkeypatch.setattr(prefill_ops, "pop_pending_shared_gate_logits", pop)
+    monkeypatch.setattr(prefill_ops, "has_sm70_flashnext_prefill_ops", lambda: False)
+    runner = SimpleNamespace(
+        routed_scaling_factor=1.0,
+        _fused_output_is_reduced=False,
+        routed_output_transform=None,
+        output_transform=None,
+        _sm70_compiled_graph_keeps_shared_add=False,
+    )
+    shared_mlp = SimpleNamespace(
+        _fn_defer_gate_to_moe=True,
+        down_proj=SimpleNamespace(weight=torch.zeros(1)),
+    )
+    shared_experts = SimpleNamespace(
+        _layer=shared_mlp,
+        _output=[torch.zeros(num_tokens, hidden, dtype=torch.float16)],
+        _output_idx=0,
+    )
+    return SimpleNamespace(runner=runner), shared_experts, popped, gate_logits
+
+
+@pytest.mark.parametrize(
+    "experts_class,capability,shape,num_tokens,prefill",
+    _PREFILL_ROUTING_CASES,
+    ids=_PREFILL_ROUTING_IDS,
+)
+def test_shared_prefill_picks_kernel_by_shape(
+    monkeypatch, experts_class, capability, shape, num_tokens, prefill
+):
+    experts = _routing_experts(monkeypatch, experts_class, capability)
+    gate_calls = []
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_fn_prefill,
+        "shared_gate_mul_inplace",
+        lambda out, logits: gate_calls.append((out, logits)),
+        raising=False,
+    )
+    w1, w2, x, weights, ids = _routing_inputs(shape, num_tokens)
+    layer, shared_experts, popped, gate_logits = _shared_inputs(
+        monkeypatch, experts, num_tokens, shape[2]
+    )
+    out = experts.maybe_apply_prefill_with_shared(
+        layer,
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        MoEActivation.SILU,
+        None,
+        False,
+        shared_experts,
+    )
+    # The deferred shared gate is taken from 64 tokens on, as on main, whatever
+    # kernel the table picks. The grouped kernel does not apply it itself, so
+    # it must be applied exactly once to the shared output.
+    assert bool(popped) == (num_tokens >= 64)
+    sh = shared_experts._output[0]
+    expected_gate_calls = (
+        [(sh, gate_logits)] if num_tokens >= 64 and not prefill else []
+    )
+    assert gate_calls == expected_gate_calls
+    assert experts.calls == (["prefill"] if prefill else [])
+    assert (out is not None) == prefill
 
 
 @pytest.mark.parametrize(
@@ -470,6 +715,13 @@ def _skinny_experts(device, w13, s13, w2, s2, g1, g2, gemm1_clamp_limit=None):
         g2_t=g2.to(device),
         w1_scales_u8=s13,
         w2_scales_u8=s2,
+    )
+    # A CPU object has no card: its capability matches no table key, so the
+    # prefill kernel is taken from 64 tokens on, as on main.
+    experts._device_capability = (
+        torch.cuda.get_device_capability(device)
+        if torch.device(device).type == "cuda"
+        else None
     )
     return experts
 
