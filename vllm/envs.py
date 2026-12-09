@@ -763,6 +763,7 @@ if TYPE_CHECKING:
     VLLM_SM70_UNQUANTIZED_MOE_0DOT3_FUNCTIONAL: bool = False
     VLLM_SM70_UNQUANT_DEBUG: bool = False
     VLLM_SM70_SHARED_GATE_MAX_M: int = 64
+    VLLM_SM70_PACE_OUTPUT_COPY: str | None = None
     VLLM_SM70_FP8_DEQUANT_FALLBACK: bool = True
     VLLM_SM70_FP8_TURBOMIND: bool = True
     VLLM_SM70_FP8_DENSE_GATED_SILU: bool = True
@@ -11159,6 +11160,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(),
+        acceleration_paths=("SM70 runtime/kernel policy",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_PACE_OUTPUT_COPY": env_var(
+        lambda: os.getenv("VLLM_SM70_PACE_OUTPUT_COPY"),
+        description=(
+            "Speculative decode: wait for the previous round's output copy "
+            "before launching the next round, so the host stays one round "
+            "behind the device. 1 forces it on, 0 off; unset means on for "
+            "SM70 only (#1708)."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None; on for SM70, off elsewhere",
+        automatic_conditions=("SM70 device",),
         acceleration_paths=("SM70 runtime/kernel policy",),
         user_visible=False,
     ),
