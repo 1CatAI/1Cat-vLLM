@@ -370,6 +370,26 @@ def _make_draft_vllm_config(
     if draft_vllm_config.kernel_config.sm70_mtp_q8_0_experts:
         from .mtp_q8_experts import MTPQ80Config
 
+        # EXL3 checkpoints keep MTP routed experts unquantized FP16; they do not
+        # have EXL3 Hadamard constraints and can run TP-only Q8_0 even when the
+        # target backbone uses EP4.
+        if (
+            draft_vllm_config.parallel_config.enable_expert_parallel
+            and draft_quant_config is not None
+            and draft_quant_config.get_name() == "exl3"
+            and draft_vllm_config.parallel_config.data_parallel_size == 1
+            and draft_vllm_config.parallel_config.pipeline_parallel_size == 1
+        ):
+            draft_vllm_config = share_runtime_resources(
+                replace(
+                    draft_vllm_config,
+                    parallel_config=replace(
+                        draft_vllm_config.parallel_config,
+                        enable_expert_parallel=False,
+                    ),
+                ),
+                vllm_config,
+            )
         if (
             draft_vllm_config.kernel_config.sm70_mtp_lossless_storage
             or online_fp8

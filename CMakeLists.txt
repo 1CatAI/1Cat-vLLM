@@ -334,8 +334,14 @@ set(VLLM_EXT_SRC
   "csrc/torch_bindings.cpp"
   "csrc/ple_disk_rows.cpp"
   "csrc/ple_fast_lane.cpp"
+  "csrc/ple_fast_lane_trellis.cpp"
   "csrc/gguf_dmv13_pack.cpp"
   "csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  set_source_files_properties(
+    "csrc/ple_fast_lane_trellis.cpp"
+    PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-mavx2;-mfma;-mf16c>")
+endif()
 if(NOT VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND VLLM_EXT_SRC "csrc/quantization/activation_kernels.cu")
 endif()
@@ -446,6 +452,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/nvfp4_qpn2_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/skinny_moe_qpn_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/glm53_fp16_gemv_sm70.cu"
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/exl3_moe_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/bf16_weight_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/glm53_cublaslt_sm70.cpp"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/gemm_runtime.cpp"
