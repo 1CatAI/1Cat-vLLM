@@ -49,6 +49,53 @@ def _kv_layout_supported(
     return all(tensor.stride(dim) % 8 == 0 for tensor in (k, v) for dim in range(3))
 
 
+_TRITON_3D_WORKSPACES: dict[
+    tuple, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+] = {}
+_TRITON_3D_CAPTURED_IDS: set[int] = set()
+
+
+def _get_triton_3d_workspace(
+    device: torch.device,
+    num_seqs: int,
+    num_q_heads: int,
+    head_size_padded: int,
+    num_segments: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (device, num_q_heads, head_size_padded, num_segments)
+    bank = _TRITON_3D_WORKSPACES.setdefault(key, [])
+    capturing = (
+        torch.cuda.is_current_stream_capturing() if device.type == "cuda" else False
+    )
+    for segm_out, segm_max, segm_expsum in bank:
+        if segm_out.shape[0] >= num_seqs:
+            if capturing:
+                _TRITON_3D_CAPTURED_IDS.add(id(segm_out))
+            return segm_out[:num_seqs], segm_max[:num_seqs], segm_expsum[:num_seqs]
+    if not capturing:
+        bank[:] = [t for t in bank if id(t[0]) in _TRITON_3D_CAPTURED_IDS]
+    cap = max(num_seqs, 4)
+    segm_out = torch.empty(
+        (cap, num_q_heads, num_segments, head_size_padded),
+        dtype=torch.float32,
+        device=device,
+    )
+    segm_max = torch.empty(
+        (cap, num_q_heads, num_segments),
+        dtype=torch.float32,
+        device=device,
+    )
+    segm_expsum = torch.empty(
+        (cap, num_q_heads, num_segments),
+        dtype=torch.float32,
+        device=device,
+    )
+    if capturing:
+        _TRITON_3D_CAPTURED_IDS.add(id(segm_out))
+    bank.append((segm_out, segm_max, segm_expsum))
+    return segm_out[:num_seqs], segm_max[:num_seqs], segm_expsum[:num_seqs]
+
+
 def triton_int8_pth_decode_fallback(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -61,6 +108,11 @@ def triton_int8_pth_decode_fallback(
     window_size: tuple[int, int] = (-1, -1),
     max_seq_len_hint: int | None = None,
 ) -> torch.Tensor:
+    from vllm.triton_utils import triton
+    from vllm.v1.attention.backends.triton_attn import (
+        MIN_LAUNCH_GRID_SIZE_2D,
+        _choose_num_par_softmax_segments,
+    )
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
     from vllm.v1.kv_cache_interface import KVQuantMode
 
@@ -75,6 +127,29 @@ def triton_int8_pth_decode_fallback(
         out_flat = out
     cu_q = torch.arange(b_sz + 1, dtype=torch.int32, device=q.device) * q_len
     max_k = int(max_seq_len_hint or (int(table.shape[1]) * int(k.shape[1])))
+
+    extra_3d: dict[str, object] = {}
+    num_kv_heads = int(k.shape[2]) if k.ndim == 4 else 0
+    if q_len == 1 and b_sz > 0 and num_kv_heads > 0:
+        seq_threshold_3d = max(1, MIN_LAUNCH_GRID_SIZE_2D // num_kv_heads)
+        if b_sz <= seq_threshold_3d:
+            num_segments = _choose_num_par_softmax_segments(num_kv_heads)
+            head_size_padded = triton.next_power_of_2(int(q_flat.shape[2]))
+            segm_out, segm_max, segm_expsum = _get_triton_3d_workspace(
+                q.device,
+                b_sz,
+                int(q_flat.shape[1]),
+                head_size_padded,
+                num_segments,
+            )
+            extra_3d = {
+                "seq_threshold_3D": seq_threshold_3d,
+                "num_par_softmax_segments": num_segments,
+                "softmax_segm_output": segm_out,
+                "softmax_segm_max": segm_max,
+                "softmax_segm_expsum": segm_expsum,
+            }
+
     unified_attention(
         q=q_flat,
         k=k,
@@ -95,6 +170,7 @@ def triton_int8_pth_decode_fallback(
         kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
         k_scale_cache=k_scales,
         v_scale_cache=v_scales,
+        **extra_3d,
     )
     return out
 
@@ -165,9 +241,13 @@ def wrap_e4m3_decode_attention(fallback):
         is_e4m3 = codec is FP8_E4M3 and e4m3_ready
         expected_storage = torch.int8 if is_int8_pth else torch.uint8
         page_ok = (
-            long_attention_page_supported(int(k.shape[1]), manifest)
-            if (is_e4m3 and manifest is not None)
-            else int(k.shape[1]) == 16
+            int(k.shape[1]) > 0 and int(k.shape[1]) % 16 == 0
+            if is_int8_pth
+            else (
+                long_attention_page_supported(int(k.shape[1]), manifest)
+                if (is_e4m3 and manifest is not None)
+                else int(k.shape[1]) == 16
+            )
         )
 
         if not (

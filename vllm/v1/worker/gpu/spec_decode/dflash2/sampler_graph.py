@@ -289,6 +289,22 @@ def _masked_temperature_kernel(
     tl.store(logits_ptr + row * logits_stride + offsets, logits / temp, mask=mask)
 
 
+def _volta_cuda128_conditional_graph_stall(device: torch.device) -> bool:
+    """Return True on Volta SM70 + CUDA >= 12.8 where conditional graph nodes
+    force an 8-kernel submission stall across concurrent graphs (~+2 ms/round)."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        return False
+    cuda_ver = getattr(torch.version, "cuda", None) or ""
+    ver_parts = cuda_ver.split(".")
+    try:
+        return len(ver_parts) >= 2 and (
+            int(ver_parts[0]),
+            int(ver_parts[1]),
+        ) >= (12, 8)
+    except ValueError:
+        return False
+
+
 def _resolve_predicated_plain_backend(model: Any, hidden: torch.Tensor):
     """Return (lm_head_weight, valid_vocab, hcx_runtime, resolve_op) if supported."""
     if not (
@@ -1080,6 +1096,9 @@ class _RejectionGraph:
             self.counters.zero_()
             return True
 
+        if _volta_cuda128_conditional_graph_stall(self.hidden.device):
+            return False
+
         with graph_capture(device=self.hidden.device):
             if not _all_ranks_support(0 if self._probe() else 801):
                 self._clear_transient()
@@ -1249,6 +1268,11 @@ def try_graph_rejection(
     if graph is False:
         if len(graphs) >= MAX_GRAPHS:
             # Bound graph storage for unexpected shape/contract combinations.
+            return None
+        if _resolve_predicated_plain_backend(
+            model, hidden
+        ) is None and _volta_cuda128_conditional_graph_stall(hidden.device):
+            graphs[key] = None
             return None
         has_pools = getattr(rejection, "_sm70_dflash2_graph_pools", None) is not None
         if not _all_ranks_support(

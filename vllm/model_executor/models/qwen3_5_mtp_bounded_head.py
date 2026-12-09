@@ -1081,7 +1081,7 @@ class MTPBoundedTargetHead(nn.Module):
         if (
             bias is not None
             or hidden_states.ndim < 2
-            or width != 2048
+            or width not in (2048, 2560, 5120)
             or hidden_states.shape[-1] != width
             or hidden_states.dtype != torch.float16
             or hidden_states.device != self.weight.device
@@ -1099,13 +1099,19 @@ class MTPBoundedTargetHead(nn.Module):
         from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
         from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
 
-        is_row_group_int8_k2048 = (
-            x_2d.size(1) == 2048 and self.scales.ndim == 2 and self.scales.size(0) > 1
-        )
+        is_row_group_int8 = self.scales.ndim == 2 and self.scales.size(0) > 1
+        is_row_group_int8_k2048 = x_2d.size(1) == 2048 and is_row_group_int8
+
+        def _draft_qpn8_params(chunk_rows: int) -> tuple[int, int]:
+            if width == 2048:
+                return (8 if chunk_rows <= 8 else 16), (1 if chunk_rows <= 8 else 2)
+            split_k = 8 if (width == 2560 and chunk_rows <= 16) else 16
+            nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
+            return split_k, nacc
+
         if rows <= 40 or (rows <= 64 and is_row_group_int8_k2048):
             coarse = torch.empty((rows, vocab), device=x_2d.device, dtype=torch.float16)
-            split_k = 8 if rows <= 8 else 16
-            nacc = 1 if rows <= 8 else 2
+            split_k, nacc = _draft_qpn8_params(rows)
             self.native_ops.invoke(
                 call_native,
                 sm70_ops.fp8_qpn8_gemm_sm70_out,
@@ -1120,7 +1126,8 @@ class MTPBoundedTargetHead(nn.Module):
                 False,
             )
         elif (
-            vocab % 32 == 0
+            not is_row_group_int8
+            and vocab % 32 == 0
             and not self.native_ops.arguments
             and hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out")
         ):
@@ -1131,8 +1138,7 @@ class MTPBoundedTargetHead(nn.Module):
             for start in range(0, rows, 32):
                 stop = min(start + 32, rows)
                 chunk_rows = stop - start
-                split_k = 8 if chunk_rows <= 8 else 16
-                nacc = 1 if chunk_rows <= 8 else 2
+                split_k, nacc = _draft_qpn8_params(chunk_rows)
                 self.native_ops.invoke(
                     call_native,
                     sm70_ops.fp8_qpn8_gemm_sm70_out,

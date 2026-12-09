@@ -1060,6 +1060,30 @@ def select_sm70_nvfp4_linear_kernel(
     return None, decisions
 
 
+def try_prepare_sm70_qpn2_linear(
+    layer: torch.nn.Module, group_size: int
+) -> Qpn2NvFp4LinearKernel | None:
+    """Bind a normalized weight-only NVFP4 layer after loader-specific scaling."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    if (
+        cfg is None
+        or not cfg.kernel_config.sm70_nvfp4.qpn2
+        or getattr(layer, "params_dtype", None) != torch.float16
+        or group_size != 16
+    ):
+        return None
+    config = Sm70NvFp4LinearLayerConfig.from_layer(layer, cfg)
+    if not config.qpn2_qualified:
+        return None
+    kernel = init_nvfp4_linear_kernel(config, skip_qpn4=True)
+    if isinstance(kernel, Qpn2NvFp4LinearKernel):
+        kernel.process_weights_after_loading(layer)
+        return kernel
+    return None
+
+
 def init_nvfp4_linear_kernel(
     config: NvFp4LinearLayerConfig | None = None, *, skip_qpn4: bool = False
 ) -> NvFp4LinearKernel:

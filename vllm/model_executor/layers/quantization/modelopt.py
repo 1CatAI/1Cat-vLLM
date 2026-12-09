@@ -14,9 +14,11 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MarlinNvFp4LinearKernel,
     NvFp4LinearLayerConfig,
+    Qpn2NvFp4LinearKernel,
     init_fp8_linear_kernel,
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
+    try_prepare_sm70_qpn2_linear,
 )
 from vllm.model_executor.kernels.linear.qpn.pre_ampere import (
     TuringNvFp4LinearLayerConfig,
@@ -1141,44 +1143,75 @@ def _explicit_nvfp4_emulation_requested() -> bool:
     )
 
 
-def _try_prepare_sm70_modelopt_nvfp4(layer: torch.nn.Module) -> bool:
-    """Prepare exact-SM70 TurboMind NVFP4 weights for a ModelOpt linear.
+class _ModelOptNvFp4LinearMethodBase(LinearMethodBase):
+    def _try_prepare_weight_only(self, layer: torch.nn.Module) -> bool:
+        """Prepare Volta/Turing weight-only NVFP4 using the checkpoint scale.
 
-    ModelOpt stores ``weight_scale_2`` / ``weight_global_scale`` as
-    ``amax / (6 * 448)`` (the Marlin multiplier). TurboMind combine is
-    ``block * global``. Do not infer convention from scale magnitude.
-    """
-    if sm70_tm.is_exact_sm70_cuda(layer.weight, sm70_tm.format_enabled("nvfp4")):
-        logger.info_once(
-            "SM70 ModelOpt NVFP4 TurboMind dense path enabled "
-            "(weight-only; activations remain half)."
-        )
-        sm70_tm.prepare_nvfp4_linear(layer)
-    elif sm70_tm.is_turing_cuda_platform():
-        config = TuringNvFp4LinearLayerConfig(
-            input_dtype=get_current_vllm_config().model_config.dtype,
-            weight_shape=tuple(layer.weight.shape),
-            scale_shape=tuple(layer.weight_scale.shape),
-            weight_dtype=layer.weight.dtype,
-            scale_dtype=layer.weight_scale.dtype,
-        )
-        kernel = init_nvfp4_linear_kernel(config)
-        if not isinstance(kernel, TuringQpn2NvFp4LinearKernel):
+        ModelOpt stores ``weight_scale_2`` / ``weight_global_scale`` as
+        ``amax / (6 * 448)`` (the Marlin multiplier). TurboMind combine is
+        ``block * global``. Do not infer convention from scale magnitude.
+        """
+        if sm70_tm.is_exact_sm70_cuda(layer.weight, sm70_tm.format_enabled("nvfp4")):
+            kernel = try_prepare_sm70_qpn2_linear(layer, self.quant_config.group_size)
+            if kernel is not None:
+                self.kernel = kernel
+                return True
+            logger.info_once(
+                "SM70 ModelOpt NVFP4 TurboMind dense path enabled "
+                "(weight-only; activations remain half)."
+            )
+            sm70_tm.prepare_nvfp4_linear(layer)
+        elif sm70_tm.is_turing_cuda_platform():
+            config = TuringNvFp4LinearLayerConfig(
+                input_dtype=get_current_vllm_config().model_config.dtype,
+                weight_shape=tuple(layer.weight.shape),
+                scale_shape=tuple(layer.weight_scale.shape),
+                weight_dtype=layer.weight.dtype,
+                scale_dtype=layer.weight_scale.dtype,
+            )
+            kernel = init_nvfp4_linear_kernel(config)
+            if not isinstance(kernel, TuringQpn2NvFp4LinearKernel):
+                return False
+            kernel.process_weights_after_loading(layer)
+            layer.sm75_nvfp4_kernel = kernel
+            self.kernel = kernel
+            return True
+        else:
             return False
-        kernel.process_weights_after_loading(layer)
-        layer.sm75_nvfp4_kernel = kernel
+        layer.weight = Parameter(
+            torch.empty(0, dtype=torch.uint8, device=layer.weight.device),
+            requires_grad=False,
+        )
+        layer.weight_scale = Parameter(
+            torch.empty(0, dtype=torch.float8_e4m3fn, device=layer.weight_scale.device),
+            requires_grad=False,
+        )
         return True
-    else:
-        return False
-    layer.weight = Parameter(
-        torch.empty(0, dtype=torch.uint8, device=layer.weight.device),
-        requires_grad=False,
-    )
-    layer.weight_scale = Parameter(
-        torch.empty(0, dtype=torch.float8_e4m3fn, device=layer.weight_scale.device),
-        requires_grad=False,
-    )
-    return True
+
+    def supports_direct_output(self, layer):
+        return isinstance(
+            self.kernel, Qpn2NvFp4LinearKernel
+        ) and self.kernel.supports_direct_output(layer)
+
+    def apply_weights(self, layer, x, bias=None, output=None):
+        if output is None:
+            return self.apply(layer, x, bias)
+        if not isinstance(self.kernel, Qpn2NvFp4LinearKernel):
+            raise ValueError("Direct output requires a prepared QPN2 projection.")
+        return self.kernel.apply_weights(layer, x, bias, output=output)
+
+    def apply(self, layer, x, bias=None):
+        if isinstance(self.kernel, Qpn2NvFp4LinearKernel):
+            return self.kernel.apply_weights(layer, x, bias)
+        if sm70_tm.has_prepared_linear(layer):
+            return sm70_tm.apply_prepared_linear(layer, x, bias)
+        assert self.kernel is not None
+        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
+
+    def apply_fused_silu_and_mul(self, layer, x):
+        if isinstance(self.kernel, Qpn2NvFp4LinearKernel):
+            return self.kernel.apply_fused_silu_and_mul(layer, x)
+        return None
 
 
 class ModelOptNvFp4Config(ModelOptQuantConfigBase):
@@ -1311,7 +1344,7 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         )
 
 
-class ModelOptNvFp4LinearMethod(LinearMethodBase):
+class ModelOptNvFp4LinearMethod(_ModelOptNvFp4LinearMethodBase):
     """Linear method for Model Optimizer NVFP4.
     Supports loading NVFP4 checkpoints with the following structure:
 
@@ -1443,28 +1476,15 @@ class ModelOptNvFp4LinearMethod(LinearMethodBase):
             (1.0 / layer.input_global_scale).to(torch.float32), requires_grad=False
         )
 
-        if _try_prepare_sm70_modelopt_nvfp4(layer):
-            if hasattr(layer, "sm75_nvfp4_kernel"):
-                self.kernel = layer.sm75_nvfp4_kernel
+        if self._try_prepare_weight_only(layer):
             return
 
         # Convert layer to NVFP4 linear kernel format
         assert self.kernel is not None
         self.kernel.process_weights_after_loading(layer)
 
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if sm70_tm.has_prepared_linear(layer):
-            return sm70_tm.apply_prepared_linear(layer, x, bias)
-        assert self.kernel is not None
-        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
 
-
-class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
+class ModelOptNvFp4W4A16LinearMethod(_ModelOptNvFp4LinearMethodBase):
     """Linear method for ModelOpt NVFP4 W4A16.
 
     4-bit NVFP4 weights, fp16/bf16 activations. Loads ModelOpt-style names
@@ -1599,20 +1619,10 @@ class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
         )
         del layer.weight_scale_2
 
-        if _try_prepare_sm70_modelopt_nvfp4(layer):
+        if self._try_prepare_weight_only(layer):
             return
 
         self.kernel.process_weights_after_loading(layer)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if sm70_tm.has_prepared_linear(layer):
-            return sm70_tm.apply_prepared_linear(layer, x, bias)
-        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
 
 
 class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):

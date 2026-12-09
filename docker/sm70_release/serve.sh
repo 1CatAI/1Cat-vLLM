@@ -1,13 +1,16 @@
 #!/bin/bash
-# Serves a release model on 4x V100-32GB with the same arguments as its Studio preset.
-#   MODEL=27b        Qwen3.8-27B NVFP4 (Unsloth/QUASAR) + DFlash2
-#   MODEL=27b-mtp    Qwen3.8-27B NVFP4 (QUASAR) + native MTP4 (no draft dir needed)
-#   MODEL=flashnext  Qwen3.8-Flash-Next NVFP4 + DCP=2 + MTP5 (Adaptive EntMTP), 1.54M Host-KV
-#   MODEL=inkling2   Inkling-2-Mini (Loop architecture) + DSpark7, 256K
+# Serves a release model on V100 (SM70) with 1Cat-vLLM 1.6.1 production presets.
+#   MODEL=qwen4-35b          Qwen4-35B-A3B-NVFP4 + native MTP4 (zero-config, 4x16GB / 4x32GB / TP1-4)
+#   MODEL=qwen4-35b-dflash2  Qwen4-35B-A3B-NVFP4 + DFlash2-7 (block=8, ultra-low latency)
+#   MODEL=qwen4-35b-fp8      Qwen4-35B-A3B-FP8 + DFlash2-7 (or native MTP4 if draft dir absent)
+#   MODEL=27b                Qwen3.8-27B NVFP4 (QUASAR / DaisyRose) + DFlash2-7
+#   MODEL=27b-mtp            Qwen3.8-27B NVFP4 + native MTP4 (no draft dir needed)
+#   MODEL=flashnext          Qwen3.8-Flash-Next NVFP4 + DCP=2 + MTP5 (Adaptive EntMTP), Host-KV
+#   MODEL=inkling2           Inkling-2-Mini (Loop architecture) + DSpark7, 256K
 # Model directories live under MODEL_DIR. EXTRA_ARGS is appended to the command line.
 set -euo pipefail
 
-MODEL=${MODEL:-27b}
+MODEL=${MODEL:-qwen4-35b}
 MODEL_DIR=${MODEL_DIR:-/models}
 HOST=${HOST:-0.0.0.0}
 PORT=${PORT:-8000}
@@ -16,7 +19,7 @@ MAX_NUM_SEQS=${MAX_NUM_SEQS:-8}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 CACHE_DIR=${CACHE_DIR:-/cache}
 
-export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 VLLM_NO_USAGE_STATS=1 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_DISABLE_PERF_BOOST=1
+export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 VLLM_NO_USAGE_STATS=1 CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export VLLM_CACHE_ROOT=$CACHE_DIR/vllm TORCHINDUCTOR_CACHE_DIR=$CACHE_DIR/inductor TRITON_CACHE_DIR=$CACHE_DIR/triton TORCH_EXTENSIONS_DIR=$CACHE_DIR/extensions
 mkdir -p "$VLLM_CACHE_ROOT" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR"
@@ -34,6 +37,39 @@ args=(--host "$HOST" --port "$PORT" --tensor-parallel-size "$TENSOR_PARALLEL_SIZ
 
 draft=""
 case "$MODEL" in
+  qwen4-35b)
+    target=$MODEL_DIR/Qwen4-35B-A3B-NVFP4
+    args=(--host "$HOST" --port "$PORT" --tensor-parallel-size "$TENSOR_PARALLEL_SIZE"
+      --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B-NVFP4}"
+      --max-num-seqs "$MAX_NUM_SEQS"
+      --trust-remote-code --disable-studio)
+    [ -n "${QWEN4_MAX_MODEL_LEN:-}" ] && args+=(--max-model-len "$QWEN4_MAX_MODEL_LEN")
+    [ -n "${VLLM_API_KEY:-}" ] && args+=(--api-key "$VLLM_API_KEY")
+    ;;
+  qwen4-35b-dflash2)
+    target=$MODEL_DIR/Qwen4-35B-A3B-NVFP4
+    draft=$MODEL_DIR/Qwen4-35B-A3B-DFlash2
+    args=(--host "$HOST" --port "$PORT" --tensor-parallel-size "$TENSOR_PARALLEL_SIZE"
+      --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B-NVFP4}"
+      --spec-model "$draft"
+      --max-num-seqs "$MAX_NUM_SEQS"
+      --trust-remote-code --disable-studio)
+    [ -n "${QWEN4_MAX_MODEL_LEN:-}" ] && args+=(--max-model-len "$QWEN4_MAX_MODEL_LEN")
+    [ -n "${VLLM_API_KEY:-}" ] && args+=(--api-key "$VLLM_API_KEY")
+    ;;
+  qwen4-35b-fp8)
+    target=$MODEL_DIR/Qwen4-35B-A3B-FP8
+    args=(--host "$HOST" --port "$PORT" --tensor-parallel-size "$TENSOR_PARALLEL_SIZE"
+      --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B-FP8}"
+      --max-num-seqs "$MAX_NUM_SEQS"
+      --trust-remote-code --disable-studio)
+    if [ -d "$MODEL_DIR/Qwen4-35B-A3B-DFlash2" ]; then
+      draft=$MODEL_DIR/Qwen4-35B-A3B-DFlash2
+      args+=(--spec-model "$draft")
+    fi
+    [ -n "${QWEN4_MAX_MODEL_LEN:-}" ] && args+=(--max-model-len "$QWEN4_MAX_MODEL_LEN")
+    [ -n "${VLLM_API_KEY:-}" ] && args+=(--api-key "$VLLM_API_KEY")
+    ;;
   27b)
     target=$MODEL_DIR/Qwen3.8-27B-NVFP4
     draft=$MODEL_DIR/Qwen3.8-27B-DFlash2
@@ -91,7 +127,7 @@ case "$MODEL" in
     [ -n "${VLLM_API_KEY:-}" ] && args+=(--api-key "$VLLM_API_KEY")
     ;;
   *)
-    echo "Unknown MODEL=$MODEL (use 27b, 27b-mtp, flashnext, or inkling2)" >&2
+    echo "Unknown MODEL=$MODEL (use qwen4-35b, qwen4-35b-dflash2, qwen4-35b-fp8, 27b, 27b-mtp, flashnext, or inkling2)" >&2
     exit 2
     ;;
 esac

@@ -589,13 +589,17 @@ class LogitsProcessor(PluggableLayer):
 
         stage_start = _cuda_stage_start(profile_enabled)
         local_logits = None
-        # Wide compact target probes (k > 24, e.g. T>0 top_k=20 with probe_k=64)
-        # fail local QPN8 certification at high entropy and fall back to a slow
-        # masked FP16 head; dense FP16 GEMM + compact_half_topk is both faster
-        # and retains local_logits for free cutoff-guard fallback.
+        # Wide compact target probes (k > 24, or hidden_dim >= 5120 where the
+        # Cauchy-Schwarz residual grows with sqrt(K)) fail local QPN8
+        # certification at high entropy and fall back to a slow masked FP16
+        # head; dense FP16 GEMM + compact_half_topk is both faster and retains
+        # local_logits for free cutoff-guard fallback.
         local_candidates = (
             None
-            if (compact_target_probe and top_k > 24)
+            if (
+                compact_target_probe
+                and (top_k > 24 or int(hidden_states.shape[-1]) >= 5120)
+            )
             else lm_head.maybe_get_sm70_dflash2_top20(
                 hidden_states,
                 top_k,
