@@ -9,7 +9,9 @@ in the slots of rows about ``hot_rows`` back. After ``refill_hot(cached)``
 every slot a reader can take as current must hold the host row it stands for.
 """
 
+import ast
 import types
+from pathlib import Path
 
 import pytest
 import torch
@@ -19,6 +21,8 @@ from vllm.models.deepseek_v41.model import DeepseekV41Model
 from vllm.v1.core import kv_cache_manager
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 
+ROOT = Path(__file__).resolve().parents[2]
+OPS = ROOT / "vllm" / "models" / "deepseek_v41" / "attention_ops.py"
 # Ratio-4 and ratio-128 KV source layers, as in the V4.1-Flash config.
 SOURCES = {2: 4, 8: 128, 14: 4, 20: 4}
 DRAFTS = 4  # 5 draft tokens: rejected drafts reach processed + 4
@@ -163,12 +167,57 @@ def test_session_rewind_reserves_the_configured_rejected_draft_span(drafts):
     assert not manager._v41_session_hit(request, earliest)
 
 
-def _session(monkeypatch):
+# Window ring rows (VLLM_V41_WINDOW_RING_ROWS): a ring holds the 128 window
+# rows and, beyond them, the rows a session hit may resume behind. Slot
+# p % rows holds position p, so a row is gone once position p + rows is written.
+
+
+def _ring_rows(setting):
+    """attention_ops' WINDOW_RING for a setting (the module needs Triton)."""
+    body = ast.parse(OPS.read_text()).body
+    at = next(
+        i
+        for i, node in enumerate(body)
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None) == "WINDOW_RING"
+    )
+    namespace = {"envs": types.SimpleNamespace(VLLM_V41_WINDOW_RING_ROWS=setting)}
+    exec(compile(ast.Module(body[at : at + 2], []), str(OPS), "exec"), namespace)
+    return namespace["WINDOW_RING"]
+
+
+@pytest.mark.parametrize("setting", ["256", "512", "4096"])
+def test_ring_rows_follow_the_setting(setting):
+    assert _ring_rows(setting) == int(setting)
+
+
+@pytest.mark.parametrize("setting", ["0", "128", "255", "257", "384", "4095", "-256"])
+def test_ring_rows_must_be_a_power_of_two_of_at_least_256(setting):
+    with pytest.raises(ValueError, match="VLLM_V41_WINDOW_RING_ROWS=" + setting):
+        _ring_rows(setting)
+
+
+def test_ring_rows_setting_is_registered_and_sizes_rings_and_reach():
+    envs = (ROOT / "vllm" / "envs.py").read_text()
+    assert '    VLLM_V41_WINDOW_RING_ROWS: str = "256"\n' in envs
+    assert 'lambda: os.getenv("VLLM_V41_WINDOW_RING_ROWS", "256")' in envs
+    start = envs.index("ignored_factors: set[str] = {")
+    ignored = envs[start : envs.index("}", start)]
+    assert '        "VLLM_V41_WINDOW_RING_ROWS",\n' in ignored
+    # The worker sizes the rings and the scheduler its reach from one setting.
+    assert "WINDOW_RING = int(envs.VLLM_V41_WINDOW_RING_ROWS)\n" in OPS.read_text()
+    scheduler = Path(kv_cache_manager.__file__).read_text()
+    assert "_V41_RING_REACH = int(envs.VLLM_V41_WINDOW_RING_ROWS) - 128\n" in scheduler
+    assert kv_cache_manager._V41_RING_REACH == 128  # 256 rows, as before
+
+
+def _session(monkeypatch, drafts=0, rows=256):
     """A manager on the ring route with session hits on; no block pool."""
     monkeypatch.setattr(kv_cache_manager, "_V41_SESSION_PREFIX", True)
     monkeypatch.setattr(kv_cache_manager, "_V41_PAGED_PREFIX", False)
+    monkeypatch.setattr(kv_cache_manager, "_V41_RING_REACH", rows - 128)
     manager = object.__new__(KVCacheManager)
-    manager.num_speculative_tokens = 0
+    manager.num_speculative_tokens = drafts
     manager.enable_caching = True
     manager.log_stats = False
     manager.partial_cache = None
@@ -207,6 +256,22 @@ def _run(manager, name, tokens, hit, end):
     request.num_computed_tokens = end
     manager.free(request)
     return admitted
+
+
+@pytest.mark.parametrize("drafts", [0, 1, 5])
+def test_session_rewind_reaches_further_with_larger_rings(monkeypatch, drafts):
+    # 4096 rows: 3968 behind the committed token, less the rejected drafts.
+    manager = _session(monkeypatch, drafts, rows=4096)
+    tokens = list(range(9000))
+    assert _run(manager, "a", tokens, 0, 8000) == 0
+    request = types.SimpleNamespace(all_token_ids=tokens)
+    reach = 3968 - max(0, drafts - 1)
+    earliest = 8000 - reach // 2 * 2
+    assert manager._v41_session_hit(request, earliest)
+    assert not manager._v41_session_hit(request, earliest - 2)
+    assert not manager._v41_session_hit(request, earliest + 1)
+    assert not manager._v41_session_hit(request, 8002)
+    assert _run(manager, "b", tokens, earliest, 8500) == earliest
 
 
 def test_session_hit_stays_clear_of_rows_an_earlier_request_left(monkeypatch):

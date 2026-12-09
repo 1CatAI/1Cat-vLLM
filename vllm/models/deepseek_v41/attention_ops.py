@@ -383,7 +383,14 @@ def _gather_attention(
     tl.store(unused + token * (WINDOW + TOPK) + key, ~valid)
 
 
-WINDOW_RING = 256  # positions per layer ring; > window + 6 draft rows
+# Positions per layer ring; > window + 6 draft rows. Rows beyond those are how
+# far back a same-session prefix hit may resume (VLLM_V41_SESSION_PREFIX).
+WINDOW_RING = int(envs.VLLM_V41_WINDOW_RING_ROWS)
+if WINDOW_RING < 256 or WINDOW_RING & (WINDOW_RING - 1):
+    raise ValueError(
+        f"VLLM_V41_WINDOW_RING_ROWS={WINDOW_RING} must be a power of two and at "
+        "least 256"
+    )
 
 
 @triton.jit

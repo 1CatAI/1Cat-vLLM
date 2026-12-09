@@ -65,8 +65,9 @@ _V41_SESSION_PREFIX = envs.VLLM_V41_SESSION_PREFIX == "1"
 # its own (cached) blocks, so any even hit is valid, not only a continuation
 # of the last executed sequence (whose ring the single-request path keeps).
 _V41_PAGED_PREFIX = envs.VLLM_V41_BATCH == "1" and envs.VLLM_V41_WINDOW_RING == "0"
-# Available rewind behind the last committed token, before rejected drafts.
-_V41_RING_REACH = 128
+# Available rewind behind the last committed token, before rejected drafts:
+# the rows of a window ring beyond the 128 of the window itself.
+_V41_RING_REACH = int(envs.VLLM_V41_WINDOW_RING_ROWS) - 128
 
 
 @dataclass
