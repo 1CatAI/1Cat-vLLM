@@ -778,3 +778,60 @@ def test_mamba_honors_eagle_cache_drop() -> None:
     mamba_hit = hit_length(MambaManager, mamba_group_id, mamba_spec, True)
     assert full_hit == num_blocks - 1
     assert mamba_hit == full_hit
+
+
+@pytest.mark.parametrize("origin", ["resume", "shared", "message"])
+def test_sliding_window_checkpoint_survives_unrelated_allocation(origin):
+    block = 64
+    boundary = 4 * block
+    end = 7 * block + 1
+    spec = SlidingWindowSpec(
+        block_size=block,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=2 * block,
+    )
+    pool = BlockPool(64, True, block)
+    manager = get_sliding_window_manager(spec, pool)
+    manager.retention_interval = 0
+    init_none_hash(sha256)
+
+    def request(name, length):
+        return Request(
+            request_id=name,
+            prompt_token_ids=list(range(length)),
+            sampling_params=SamplingParams(
+                max_tokens=1,
+                extra_args={"prefix_cache_boundaries": [boundary]}
+                if origin == "message"
+                else None,
+            ),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(block, sha256),
+        )
+
+    consumer = request("consumer", end)
+    if origin == "resume":
+        prime = request("prime", boundary + 1)
+        manager.allocate_new_blocks(prime.request_id, boundary, boundary)
+        manager.cache_blocks(prime, boundary)
+        manager.free(prime.request_id)
+        (hit,) = manager.find_longest_cache_hit(
+            consumer.block_hashes, boundary, [0], pool, spec, False, block
+        )
+        assert len(hit) * block == boundary
+        manager.allocate_new_computed_blocks(consumer.request_id, hit, boundary, 0)
+    elif origin == "shared":
+        consumer.shared_prefix_boundary = boundary
+
+    manager.allocate_new_blocks(consumer.request_id, end, end)
+    manager.cache_blocks(consumer, end)
+    manager.remove_skipped_blocks(consumer.request_id, end - 1, end)
+    # The next request can recycle expired pages. The saved window is still
+    # evictable under real pressure, while unused capacity is available here.
+    pool.get_new_blocks(5)
+    (hit,) = manager.find_longest_cache_hit(
+        consumer.block_hashes, boundary, [0], pool, spec, False, block
+    )
+    assert len(hit) * block == boundary

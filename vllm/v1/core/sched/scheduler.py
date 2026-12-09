@@ -839,6 +839,8 @@ class Scheduler(SchedulerInterface):
                 self.phase_separation.begin_phase(phase, _now)
         _split_mtp_both_active = False
         _concurrent_prefill_burst_target = 1024
+        reserved_tail_tokens = 0
+        pending_tail_tokens: dict[str, int] = {}
         if self._split_mtp_phase_pure and self.phase_separation is None:
             _force_decode = self._split_mtp_force_decode_once
             self._split_mtp_force_decode_once = False
@@ -872,17 +874,21 @@ class Scheduler(SchedulerInterface):
             _has_prefill = _has_running_prefill or _has_waiting
             if _has_decode and _has_prefill:
                 _split_mtp_both_active = True
-                _short_tail_cap = min(512, self._split_mtp_concurrent_prefill_cap // 4)
-                _has_short_tail = any(
-                    0 < prefill_remaining[r.request_id] <= _short_tail_cap
-                    for r in _schedulable_running
-                )
-                if _force_decode or (
-                    self._split_mtp_decode_steps_due > 0 and not _has_short_tail
-                ):
+                if _force_decode or self._split_mtp_decode_steps_due > 0:
                     phase = Phase.DECODE
                 else:
                     phase = Phase.PREFILL
+                    _short_tail_cap = min(
+                        512, self._split_mtp_concurrent_prefill_cap // 4
+                    )
+                    pending_tail_tokens = {
+                        r.request_id: remaining
+                        for r in _schedulable_running
+                        if 0
+                        < (remaining := prefill_remaining[r.request_id])
+                        <= _short_tail_cap
+                    }
+                    reserved_tail_tokens = sum(pending_tail_tokens.values())
                     _max_prefill_computed = max(
                         (
                             r.num_computed_tokens
@@ -1287,7 +1293,16 @@ class Scheduler(SchedulerInterface):
             # the remainder for the new requests behind them.
             if _sweep_quota > 0 and prefill_remaining.get(request.request_id, 0) == 0:
                 num_new_tokens = min(num_new_tokens, _sweep_quota)
-            num_new_tokens = min(num_new_tokens, token_budget)
+            # Finish admitted short tails in the prefill step they earned.
+            # A long request earlier in FCFS order may otherwise consume the
+            # whole cap repeatedly while those tails keep decoders waiting.
+            step_budget = token_budget
+            if reserved_tail_tokens:
+                tail = pending_tail_tokens.pop(request.request_id, 0)
+                reserved_tail_tokens -= tail
+                if not tail:
+                    step_budget = max(0, step_budget - reserved_tail_tokens)
+            num_new_tokens = min(num_new_tokens, step_budget)
             num_new_tokens = self._balanced_prefill_chunk(
                 request, request.num_computed_tokens, num_new_tokens
             )

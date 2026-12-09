@@ -17,7 +17,10 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 CACHE_DIR=${CACHE_DIR:-/cache}
 
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 VLLM_NO_USAGE_STATS=1 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_DISABLE_PERF_BOOST=1
-export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+# expandable_segments:True uses CUDA VMM. PLE H2D/IPC on V100 then fails with
+# CUDA_ERROR_INVALID_VALUE (and can Xid 43). Keep the default off; callers can
+# still export it explicitly for workloads that do not use PLE offload.
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:128,garbage_collection_threshold:0.8}
 export VLLM_CACHE_ROOT=$CACHE_DIR/vllm TORCHINDUCTOR_CACHE_DIR=$CACHE_DIR/inductor TRITON_CACHE_DIR=$CACHE_DIR/triton TORCH_EXTENSIONS_DIR=$CACHE_DIR/extensions
 mkdir -p "$VLLM_CACHE_ROOT" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR"
 
