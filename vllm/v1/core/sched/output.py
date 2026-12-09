@@ -256,6 +256,15 @@ class SchedulerOutput:
     # Set only in async scheduling case.
     has_structured_output_requests: bool = False
 
+    # Structured-output requests that are still inside their reasoning phase.
+    # Their grammar bitmask is disabled for the whole step, so tokens sampled
+    # after the reasoning boundary would reach the FSM unconstrained and get
+    # rejected. The worker cuts them before they leave the sampler.
+    structured_thinking_req_ids: tuple[str, ...] = ()
+
+    # Token id of the reasoning-end marker used for that cut (-1 if unknown).
+    structured_reasoning_end_token_id: int = -1
+
     # Whether the scheduled requests have all the output tokens they
     # need to perform grammar bitmask computation.
     pending_structured_output_tokens: bool = False
