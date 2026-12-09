@@ -244,6 +244,20 @@ def _fake_qwen_hybrid_model_config():
     )
 
 
+def _fake_qwen4_moe_model_config():
+    return SimpleNamespace(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        is_moe=True,
+        hf_text_config=SimpleNamespace(
+            model_type="qwen4_moe_text",
+            mtp_num_hidden_layers=1,
+            vocab_size=248320,
+            hidden_size=2048,
+            layer_types=["linear_attention", "full_attention"],
+        ),
+    )
+
+
 def _apply_sm70_defaults(
     monkeypatch,
     *,
@@ -254,6 +268,7 @@ def _apply_sm70_defaults(
     max_num_batched_tokens=None,
     performance_mode="balanced",
     kernel_config=None,
+    model_config=None,
     **engine_kwargs,
 ):
     for key in (
@@ -285,7 +300,7 @@ def _apply_sm70_defaults(
         args.kernel_config = kernel_config
     args._maybe_apply_sm70_mtp_defaults(
         UsageContext.OPENAI_API_SERVER,
-        _fake_qwen_hybrid_model_config(),
+        _fake_qwen_hybrid_model_config() if model_config is None else model_config,
     )
     return args
 
@@ -466,6 +481,43 @@ def test_sm70_explicit_mtp_still_gets_safe_defaults(monkeypatch):
     assert args.enable_prefix_caching is True
     assert args.mamba_cache_mode == "align"
     assert args.max_num_seqs is None
+
+
+def test_sm70_qwen4_moe_does_not_auto_enable_mtp(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        env={"VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS": "1"},
+        model_config=_fake_qwen4_moe_model_config(),
+    )
+
+    assert args.speculative_config is None
+
+
+def test_sm70_qwen4_moe_explicit_mtp_does_not_force_local_argmax(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 4},
+        model_config=_fake_qwen4_moe_model_config(),
+    )
+
+    assert args.speculative_config["method"] == "mtp"
+    assert args.speculative_config["num_speculative_tokens"] == 4
+    assert args.speculative_config["attention_backend"] == "FLASH_ATTN_V100"
+    assert args.speculative_config.get("use_local_argmax_reduction") is not True
+
+
+def test_sm70_qwen4_moe_keeps_explicit_local_argmax(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 4,
+            "use_local_argmax_reduction": True,
+        },
+        model_config=_fake_qwen4_moe_model_config(),
+    )
+
+    assert args.speculative_config["use_local_argmax_reduction"] is True
 
 
 def test_sm70_explicit_dflash_preserves_probabilistic_default(monkeypatch):
