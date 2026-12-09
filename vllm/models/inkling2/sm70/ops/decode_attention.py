@@ -27,6 +27,8 @@ import os
 
 import torch
 
+from .fp8_kv import CUDA_E4M3_HELPERS
+
 _CUDA_SRC = r"""
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -39,6 +41,8 @@ _CUDA_SRC = r"""
 #define LOG2E_F 1.4426950408889634f
 #define LN2_F 0.6931471805599453f
 
+CUDA_E4M3_HELPERS_PLACEHOLDER
+
 struct Params {
   const __half* q;        // [T, Hq, HD] raw projection (row stride stride_q)
   const __half* r;        // [T, Hq, 16]
@@ -46,7 +50,7 @@ struct Params {
   const __half* r_scale;  // [Hq, 16]
   const float* tau;       // [T] or null
   const __half* rel_proj; // [16, E]
-  const __half* kv;       // [nb, bs, Hkv, 2*HD]
+  const void* kv;         // [nb, bs, Hkv, 2*HD] (fp16 or uint8 fp8_e4m3fn)
   const int* block_table; // [R, max_blocks]
   const int* seq_lens;    // [R]
   const int* cu_q;        // [R + 1]
@@ -101,7 +105,7 @@ __device__ __forceinline__ float clip_factor(float ss, float thr, float eps) {
 }
 
 // TQ query tokens x G heads per CTA.
-template <int TQ, int G, bool HAS_TAU>
+template <int TQ, int G, bool HAS_TAU, bool FP8_KV>
 __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
   constexpr int ROWS = TQ * G;
   constexpr int NACC = TQ == 1 ? 4 : 2;   // independent QK accumulators per row
@@ -160,22 +164,45 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
   int t = split * NWARPS + w;
   int base, page;
   lookup(t, base, page);
-  uint4 kk[16];
-  uint2 vv[VPRE];
+  uint4 kk[FP8_KV ? 1 : 16];
+  uint2 vv[FP8_KV ? 1 : VPRE];
+  uint4 kk_fp8[FP8_KV ? 8 : 1];
+  uint32_t vv_fp8[FP8_KV ? VPRE : 1];
   auto issue = [&]() {
-    if (page >= 0) {
-      const uint4* kp = reinterpret_cast<const uint4*>(
-          p.kv + (int64_t)page * p.stride_blk + (int64_t)((base + lane) & page_mask) * p.stride_slot + (int64_t)kvh * p.stride_h);
+    if constexpr (FP8_KV) {
+      if (page >= 0) {
+        const int64_t off = (int64_t)page * p.stride_blk + (int64_t)((base + lane) & page_mask) * p.stride_slot + (int64_t)kvh * p.stride_h;
+        const uint4* kp = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(p.kv) + off);
 #pragma unroll
-      for (int c = 0; c < 16; c++) kk[c] = __ldg(kp + c);
-    }
+        for (int c = 0; c < 8; c++) kk_fp8[c] = __ldg(kp + c);
+      }
 #pragma unroll
-    for (int j = 0; j < VPRE; j++) {
-      const int pg = __shfl_sync(0xffffffffu, page, j);
-      vv[j] = make_uint2(0u, 0u);
-      if (pg >= 0)
-        vv[j] = __ldg(reinterpret_cast<const uint2*>(p.kv + (int64_t)pg * p.stride_blk + (int64_t)((base + j) & page_mask) * p.stride_slot +
-                                                       (int64_t)kvh * p.stride_h + HD + lane * 4));
+      for (int j = 0; j < VPRE; j++) {
+        const int pg = __shfl_sync(0xffffffffu, page, j);
+        vv_fp8[j] = 0u;
+        if (pg >= 0) {
+          const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((base + j) & page_mask) * p.stride_slot +
+                               (int64_t)kvh * p.stride_h + HD + lane * 4;
+          vv_fp8[j] = __ldg(reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(p.kv) + voff));
+        }
+      }
+    } else {
+      if (page >= 0) {
+        const int64_t off = (int64_t)page * p.stride_blk + (int64_t)((base + lane) & page_mask) * p.stride_slot + (int64_t)kvh * p.stride_h;
+        const uint4* kp = reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(p.kv) + off);
+#pragma unroll
+        for (int c = 0; c < 16; c++) kk[c] = __ldg(kp + c);
+      }
+#pragma unroll
+      for (int j = 0; j < VPRE; j++) {
+        const int pg = __shfl_sync(0xffffffffu, page, j);
+        vv[j] = make_uint2(0u, 0u);
+        if (pg >= 0) {
+          const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((base + j) & page_mask) * p.stride_slot +
+                               (int64_t)kvh * p.stride_h + HD + lane * 4;
+          vv[j] = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(p.kv) + voff));
+        }
+      }
     }
   };
   issue();  // tile loads overlap the q / r clipping below
@@ -266,9 +293,20 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
       if (kvalid) {
 #pragma unroll
         for (int c = 0; c < 16; c++) {
+          uint4 kc;
+          if constexpr (FP8_KV) {
+            const uint4 raw16 = kk_fp8[c >> 1];
+            const uint32_t lo4 = (c & 1) ? raw16.z : raw16.x;
+            const uint32_t hi4 = (c & 1) ? raw16.w : raw16.y;
+            const uint2 h_lo = unpack_fp8x4_to_uint2(lo4);
+            const uint2 h_hi = unpack_fp8x4_to_uint2(hi4);
+            kc = make_uint4(h_lo.x, h_lo.y, h_hi.x, h_hi.y);
+          } else {
+            kc = kk[c];
+          }
           float kf[8];
-          unpack2(kk[c].x, kf[0], kf[1]); unpack2(kk[c].y, kf[2], kf[3]);
-          unpack2(kk[c].z, kf[4], kf[5]); unpack2(kk[c].w, kf[6], kf[7]);
+          unpack2(kc.x, kf[0], kf[1]); unpack2(kc.y, kf[2], kf[3]);
+          unpack2(kc.z, kf[4], kf[5]); unpack2(kc.w, kf[6], kf[7]);
 #pragma unroll
           for (int r = 0; r < ROWS; r++) {
             const float4 a = *reinterpret_cast<const float4*>(q_s + r * HD + c * 8);
@@ -334,14 +372,31 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
 #pragma unroll
     for (int j = 0; j < 32; j++) {
       uint2 vj;
-      if (j < VPRE) {
-        vj = vv[j];
+      if constexpr (FP8_KV) {
+        uint32_t raw4 = 0u;
+        if (j < VPRE) {
+          raw4 = vv_fp8[j];
+        } else {
+          const int pg = __shfl_sync(0xffffffffu, page, j);
+          if (pg >= 0) {
+            const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((cur_base + j) & page_mask) * p.stride_slot +
+                                 (int64_t)kvh * p.stride_h + HD + lane * 4;
+            raw4 = __ldg(reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(p.kv) + voff));
+          }
+        }
+        vj = unpack_fp8x4_to_uint2(raw4);
       } else {
-        vj = make_uint2(0u, 0u);
-        const int pg = __shfl_sync(0xffffffffu, page, j);
-        if (pg >= 0)
-          vj = __ldg(reinterpret_cast<const uint2*>(p.kv + (int64_t)pg * p.stride_blk + (int64_t)((cur_base + j) & page_mask) * p.stride_slot +
-                                                     (int64_t)kvh * p.stride_h + HD + lane * 4));
+        if (j < VPRE) {
+          vj = vv[j];
+        } else {
+          vj = make_uint2(0u, 0u);
+          const int pg = __shfl_sync(0xffffffffu, page, j);
+          if (pg >= 0) {
+            const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((cur_base + j) & page_mask) * p.stride_slot +
+                                 (int64_t)kvh * p.stride_h + HD + lane * 4;
+            vj = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(p.kv) + voff));
+          }
+        }
       }
       float vf[4];
       unpack2(vj.x, vf[0], vf[1]); unpack2(vj.y, vf[2], vf[3]);
@@ -453,7 +508,7 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
   }
 }
 
-template <int TQ, int G, bool HAS_TAU>
+template <int TQ, int G, bool HAS_TAU, bool FP8_KV>
 static void launch(const Params& p, int num_reqs, cudaStream_t stream) {
   constexpr int ROWS = TQ * G;
   const size_t smem_a = (size_t)(ROWS * HD + ROWS * 16 + NWARPS * ROWS * 32) * sizeof(float);
@@ -461,14 +516,14 @@ static void launch(const Params& p, int num_reqs, cudaStream_t stream) {
   size_t smem = smem_a > smem_b ? smem_a : smem_b;
   smem += (size_t)(ROWS * HD + ROWS) * sizeof(float);  // gate / sink staging
   dim3 grid(p.S, p.Hkv * p.ntg, num_reqs);
-  decode_kernel<TQ, G, HAS_TAU><<<grid, NTHREADS, smem, stream>>>(p);
+  decode_kernel<TQ, G, HAS_TAU, FP8_KV><<<grid, NTHREADS, smem, stream>>>(p);
 }
 
-template <int G, bool HAS_TAU>
+template <int G, bool HAS_TAU, bool FP8_KV>
 static void dispatch_tq(const Params& p, int tq, int num_reqs, cudaStream_t stream) {
-  if (tq == 1) launch<1, G, HAS_TAU>(p, num_reqs, stream);
-  else if (tq == 2) launch<2, G, HAS_TAU>(p, num_reqs, stream);
-  else launch<4, G, HAS_TAU>(p, num_reqs, stream);
+  if (tq == 1) launch<1, G, HAS_TAU, FP8_KV>(p, num_reqs, stream);
+  else if (tq == 2) launch<2, G, HAS_TAU, FP8_KV>(p, num_reqs, stream);
+  else launch<4, G, HAS_TAU, FP8_KV>(p, num_reqs, stream);
 }
 
 void decode_attention_cuda(
@@ -486,7 +541,14 @@ void decode_attention_cuda(
   p.r_scale = reinterpret_cast<const __half*>(r_scale.data_ptr());
   p.tau = tau.has_value() ? tau->data_ptr<float>() : nullptr;
   p.rel_proj = reinterpret_cast<const __half*>(rel_proj.data_ptr());
-  p.kv = reinterpret_cast<const __half*>(kv.data_ptr());
+  const bool fp8_kv = kv.scalar_type() == at::kByte;
+  TORCH_CHECK(fp8_kv || kv.scalar_type() == at::kHalf, "kv must be fp16 or uint8 (fp8_e4m3fn)");
+  if (fp8_kv) {
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0 &&
+                kv.stride(0) % 16 == 0 && kv.stride(1) % 16 == 0 && kv.stride(2) % 16 == 0,
+                "fp8 kv must be 16-byte aligned for vectorized LDG.E.128");
+  }
+  p.kv = kv.data_ptr();
   p.block_table = block_table.data_ptr<int>();
   p.seq_lens = seq_lens.data_ptr<int>();
   p.cu_q = cu_q.data_ptr<int>();
@@ -522,8 +584,13 @@ void decode_attention_cuda(
   p.eps = (float)eps;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(G == 3, "decode_attention supports a GQA group of 3 only");
-  if (p.tau) dispatch_tq<3, true>(p, tq, (int)num_reqs, stream);
-  else dispatch_tq<3, false>(p, tq, (int)num_reqs, stream);
+  if (fp8_kv) {
+    if (p.tau) dispatch_tq<3, true, true>(p, tq, (int)num_reqs, stream);
+    else dispatch_tq<3, false, true>(p, tq, (int)num_reqs, stream);
+  } else {
+    if (p.tau) dispatch_tq<3, true, false>(p, tq, (int)num_reqs, stream);
+    else dispatch_tq<3, false, false>(p, tq, (int)num_reqs, stream);
+  }
 }
 """
 
@@ -542,8 +609,15 @@ _EXT = None
 _COUNTERS: dict[int, torch.Tensor] = {}
 _MAX_COUNTERS = 16384
 _LOCAL_SPLITS = int(os.environ.get("INK_ATTN_LOCAL_SPLITS", "16"))
-_GLOBAL_SPLITS = int(os.environ.get("INK_ATTN_GLOBAL_SPLITS", "64"))
-_GLOBAL_CTAS = int(os.environ.get("INK_ATTN_GLOBAL_CTAS", "256"))
+_GLOBAL_SPLITS_ENV = os.environ.get("INK_ATTN_GLOBAL_SPLITS")
+_GLOBAL_CTAS_ENV = os.environ.get("INK_ATTN_GLOBAL_CTAS")
+_GLOBAL_SPLITS = int(_GLOBAL_SPLITS_ENV) if _GLOBAL_SPLITS_ENV is not None else 64
+_GLOBAL_CTAS = int(_GLOBAL_CTAS_ENV) if _GLOBAL_CTAS_ENV is not None else 256
+# NaN-preserving FP8 decode uses fewer registers (168 vs 254 for FP16) and
+# benefits from a higher split/CTA budget on SM70; keep FP16 defaults untouched
+# and always honor explicit INK_ATTN_GLOBAL_SPLITS / INK_ATTN_GLOBAL_CTAS overrides.
+_FP8_GLOBAL_SPLITS = int(_GLOBAL_SPLITS_ENV) if _GLOBAL_SPLITS_ENV is not None else 108
+_FP8_GLOBAL_CTAS = int(_GLOBAL_CTAS_ENV) if _GLOBAL_CTAS_ENV is not None else 432
 
 
 def _ext():
@@ -558,10 +632,11 @@ def _ext():
         build_dir = os.path.join(build_dir, "decode_attention")
         os.makedirs(build_dir, exist_ok=True)
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
+        src = _CUDA_SRC.replace("CUDA_E4M3_HELPERS_PLACEHOLDER", CUDA_E4M3_HELPERS)
         _EXT = load_inline(
             name="inkling2_sm70_decode_attention",
             cpp_sources=[_CPP_SRC],
-            cuda_sources=[_CUDA_SRC],
+            cuda_sources=[src],
             functions=["decode_attention_cuda"],
             build_directory=build_dir,
             extra_cuda_cflags=[
@@ -634,13 +709,17 @@ def plan_decode_splits(
     num_kv_heads: int,
     max_query_len: int,
     rel_extent: int = 1024,
+    *,
+    is_fp8_kv: bool = False,
 ) -> int:
     """KV split count (CTAs per request x KV head x token group). Depends on
-    the batch only, so it holds for every replay of a CUDA graph."""
+    the batch and KV dtype only, so it holds for every replay of a CUDA graph."""
     ntg = 1 if max_query_len <= 4 else 2
     work = num_reqs * num_kv_heads * ntg
     if is_local:
         return max(1, min(_LOCAL_SPLITS, 128 // work))
+    if is_fp8_kv:
+        return max(1, min(_FP8_GLOBAL_SPLITS, _FP8_GLOBAL_CTAS // work))
     return max(1, min(_GLOBAL_SPLITS, _GLOBAL_CTAS // work))
 
 
@@ -694,6 +773,11 @@ def decode_attention(
     lse_part = torch.empty(
         (num_splits, num_tokens, num_heads), dtype=torch.float32, device=q.device
     )
+    kv_arg = (
+        kv_cache.view(torch.uint8)
+        if kv_cache.dtype == torch.float8_e4m3fn
+        else kv_cache
+    )
     _ext().decode_attention_cuda(
         q,
         r,
@@ -701,7 +785,7 @@ def decode_attention(
         r_scale,
         tau,
         rel_proj,
-        kv_cache,
+        kv_arg,
         block_table,
         seq_lens,
         cu_seqlens_q,
@@ -759,6 +843,9 @@ def kv_conv_prologue(
     else:
         width = k_weight.shape[1]
         dyn_strides = (0, 0)
+    fp8_kv = key_cache.dtype == torch.float8_e4m3fn
+    kc = key_cache.view(torch.uint8) if fp8_kv else key_cache
+    vc = value_cache.view(torch.uint8) if fp8_kv else value_cache
     block_t = 4
     grid = (triton.cdiv(num_tokens, block_t), num_heads, 2)
     unused = k
@@ -770,8 +857,8 @@ def kv_conv_prologue(
         k_dynamic if dynamic else k_weight,
         v_dynamic if dynamic else v_weight,
         cache,
-        key_cache,
-        value_cache,
+        kc,
+        vc,
         kv_slot_mapping,
         positions,
         seq_idx,
@@ -787,10 +874,10 @@ def kv_conv_prologue(
         cache.stride(0),
         cache.stride(1),
         cache.stride(2),
-        key_cache.stride(0),
-        key_cache.stride(1),
-        key_cache.stride(2),
-        key_cache.shape[1],
+        kc.stride(0),
+        kc.stride(1),
+        kc.stride(2),
+        kc.shape[1],
         block_table.stride(0),
         block_table.shape[1],
         cache.shape[2],
@@ -824,6 +911,7 @@ def kv_conv_prologue(
         BLOCK_E=256,
         QR_TOKENS=1,
         FUSE_QR=False,
+        FP8_KV=fp8_kv,
         num_warps=4,
         enable_fp_fusion=False,
     )
