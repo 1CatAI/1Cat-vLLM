@@ -283,6 +283,14 @@ class KVCacheManager:
 
     # V4.1 window rings hold only the last executed sequence's recent rows.
     _v41_last: tuple[list[int], int] | None = None
+    # Highest num_computed_tokens among the last freed request that started at
+    # position 0 and those that resumed after it. A resumed request that ends
+    # below it leaves the older rows above its end in the rings, in the slots
+    # of the rows one ring length below them.
+    _v41_high = 0
+    # Requests whose hit passed the gate (they continue the rings' sequence),
+    # kept until free().
+    _v41_resumed: frozenset[str] = frozenset()
 
     def _v41_session_hit(self, request: Request, hit: int) -> bool:
         if _V41_PAGED_PREFIX:
@@ -294,7 +302,7 @@ class KVCacheManager:
         # Rejected drafts after the committed token may have overwritten
         # older window slots. Reserve their actual configured lookahead.
         reach = max(0, _V41_RING_REACH - max(0, self.num_speculative_tokens - 1))
-        if not processed - reach <= hit <= processed:
+        if not self._v41_high - reach <= hit <= processed:
             return False
         return list(request.all_token_ids)[:hit] == tokens[:hit]
 
@@ -998,13 +1006,18 @@ class KVCacheManager:
         # Keep the existing two-value lookup API used by 1Cat connectors. The
         # synchronous coordinator exposes the junction from this lookup only.
         request.shared_prefix_boundary = self.coordinator.shared_prefix_boundary
-        if (
-            _V41_SESSION_PREFIX
-            and num_new_computed_tokens
-            and not self._v41_session_hit(request, num_new_computed_tokens)
-        ):
-            request.shared_prefix_boundary = 0
-            return self.empty_kv_cache_blocks, 0
+        if _V41_SESSION_PREFIX:
+            resumes = bool(num_new_computed_tokens) and self._v41_session_hit(
+                request, num_new_computed_tokens
+            )
+            # A waiting request can be looked up again: the last answer counts.
+            if resumes:
+                self._v41_resumed |= {request.request_id}
+            else:
+                self._v41_resumed -= {request.request_id}
+            if num_new_computed_tokens and not resumes:
+                request.shared_prefix_boundary = 0
+                return self.empty_kv_cache_blocks, 0
 
         partial = self._partial_prefix_hit(
             request, num_new_computed_tokens, max_cache_hit_length
@@ -1304,6 +1317,14 @@ class KVCacheManager:
         """
         if _V41_SESSION_PREFIX:
             self._v41_last = (list(request.all_token_ids), request.num_computed_tokens)
+            resumed = request.request_id in self._v41_resumed
+            self._v41_resumed -= {request.request_id}
+            if resumed or not request.num_computed_tokens:
+                # It continued the rings' sequence, or never ran: the rows of
+                # the requests before it are still there.
+                self._v41_high = max(self._v41_high, request.num_computed_tokens)
+            else:
+                self._v41_high = request.num_computed_tokens
         ckpt_entry = self._decode_ckpt_blocks.pop(request.request_id, None)
         if ckpt_entry is not None and self._pending_decode_ckpt_mounts:
             self._pending_decode_ckpt_mounts = [
