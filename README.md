@@ -52,8 +52,8 @@
 
 </td>
 <td width="38%" align="center" valign="middle">
-<img src="docs/assets/wechat-group-qr-8-20261005.png" alt="1Cat-vLLM WeChat Group 8 QR code" width="220"><br>
-<sub>WeChat Group 8 · add <code>YM_isi</code> if the code has expired</sub>
+<img src="docs/assets/wechat-group-qr-10-20261209.jpg" alt="1Cat-vLLM WeChat Group 10 QR code" width="220"><br>
+<sub>WeChat Group 10 · add <code>YM_isi</code> if the code has expired</sub>
 </td>
 </tr>
 </table>

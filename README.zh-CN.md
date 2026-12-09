@@ -52,8 +52,8 @@
 
 </td>
 <td width="38%" align="center" valign="middle">
-<img src="docs/assets/wechat-group-qr-8-20261005.png" alt="1Cat-vLLM 微信 8 群二维码" width="220"><br>
-<sub>微信 8 群 · 二维码过期请添加 <code>YM_isi</code></sub>
+<img src="docs/assets/wechat-group-qr-10-20261209.jpg" alt="1Cat-vLLM 微信 10 群二维码" width="220"><br>
+<sub>微信 10 群 · 二维码过期请添加 <code>YM_isi</code></sub>
 </td>
 </tr>
 </table>
