@@ -10,8 +10,10 @@ detect and log such events so they can be investigated.
 
 Currently monitors:
 - Triton ``@triton.autotune`` cache misses (via ``knobs.autotuning.print``)
-- Triton ``@triton.jit`` first-time compilations
-  (via ``knobs.runtime.jit_post_compile_hook``)
+- Triton kernel builds, one warning per build with the time it took
+  (via ``knobs.compilation.listener``)
+- With a Triton that has no compilation listener: ``@triton.jit`` first-time
+  compilations (via ``knobs.runtime.jit_post_compile_hook``)
 """
 
 import os
@@ -41,7 +43,7 @@ def activate() -> None:
 
     If the user has explicitly set ``TRITON_PRINT_AUTOTUNING=0`` in
     their environment, autotuning printing is left disabled; the JIT
-    compilation hook is still registered regardless.
+    compilation listener (or hook) is still registered regardless.
     """
     global _active
     if _active:
@@ -49,7 +51,8 @@ def activate() -> None:
     _active = True
 
     _setup_triton_autotuning_print()
-    _setup_triton_jit_hook()
+    if not _setup_triton_compilation_listener():
+        _setup_triton_jit_hook()
 
     logger.info(
         "Kernel JIT monitor activated — Triton JIT compilations "
@@ -77,6 +80,50 @@ def _setup_triton_autotuning_print() -> None:
         return
 
     knobs.autotuning.print = True
+
+
+# ------------------------------------------------------------------
+# Triton compilation listener
+# ------------------------------------------------------------------
+
+
+def _setup_triton_compilation_listener() -> bool:
+    """Register a compilation listener that warns on every kernel build.
+
+    Triton calls ``knobs.compilation.listener`` at the end of every
+    compilation and says whether the kernel came out of its disk cache.
+    ``jit_post_compile_hook`` cannot tell: it fires for a kernel that was only
+    loaded from disk too, and says nothing about the time a build took.
+
+    Returns False when the installed Triton has no such listener.
+    """
+    if not HAS_TRITON:
+        return False
+    from triton import knobs  # type: ignore[import-untyped]
+
+    compilation = getattr(knobs, "compilation", None)
+    if compilation is None or not hasattr(compilation, "listener"):
+        return False
+    existing_listener = compilation.listener
+
+    def _on_compile(**kwargs):
+        # Triton internal API, like the hook below: accept **kwargs so an
+        # upstream change cannot raise TypeError inside a kernel call.
+        if not kwargs.get("cache_hit"):
+            # Not warning_once: one kernel is built once per specialization
+            # and per rank, and every one of those builds stalls the engine.
+            logger.warning(
+                "Triton kernel JIT compilation during inference: %s took "
+                "%.2f s. This causes a latency spike; consider extending "
+                "warmup to cover this shape/config.",
+                getattr(kwargs.get("src"), "name", "<unknown>"),
+                getattr(kwargs.get("times"), "total", 0) / 1e6,
+            )
+        if existing_listener is not None:
+            existing_listener(**kwargs)
+
+    compilation.listener = _on_compile
+    return True
 
 
 # ------------------------------------------------------------------
