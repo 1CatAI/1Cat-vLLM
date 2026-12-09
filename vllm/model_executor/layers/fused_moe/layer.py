@@ -66,6 +66,19 @@ class FusedMoeWeightScaleSupported(Enum):
     BLOCK = "block"
 
 
+def lora_targets_experts(lora_config) -> bool:
+    """Whether LoRA may wrap routed experts.
+
+    Adapters restricted by ``target_modules`` to attention/shared-expert/lm_head
+    layers leave the experts untouched, so they keep LoRA-free MoE kernels
+    (e.g. the SM70 skinny path) instead of a server-wide fallback.
+    """
+    if lora_config is None:
+        return False
+    targets = lora_config.target_modules
+    return not targets or any(t.endswith("experts") for t in targets)
+
+
 # --8<-- [start:fused_moe]
 @PluggableLayer.register("fused_moe")
 class FusedMoE(PluggableLayer):
@@ -329,7 +342,7 @@ class FusedMoE(PluggableLayer):
             max_num_tokens=max_num_batched_tokens,
             has_bias=has_bias,
             is_act_and_mul=is_act_and_mul,
-            is_lora_enabled=vllm_config.lora_config is not None,
+            is_lora_enabled=lora_targets_experts(vllm_config.lora_config),
             apply_router_weight_on_input=self.apply_router_weight_on_input,
             activation=self.activation,
             device=vllm_config.device_config.device,
