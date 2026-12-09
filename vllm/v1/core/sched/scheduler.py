@@ -2245,6 +2245,7 @@ class Scheduler(SchedulerInterface):
         # 3. If some tokens (e.g. spec tokens) are rejected later, the number of
         #    computed tokens will be adjusted in update_from_output.
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        structured_thinking_req_ids: list[str] = []
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
             request = self.requests[req_id]
             request.num_computed_tokens += num_scheduled_token
@@ -2255,6 +2256,19 @@ class Scheduler(SchedulerInterface):
             )
             scheduler_output.has_structured_output_requests |= (
                 request.use_structured_output and not request.is_prefill_chunk
+            )
+            if request.use_structured_output and not request.is_prefill_chunk:
+                structured_req = request.structured_output_request
+                if structured_req is not None and not structured_req.reasoning_ended:
+                    structured_thinking_req_ids.append(req_id)
+        if structured_thinking_req_ids:
+            scheduler_output.structured_thinking_req_ids = tuple(
+                structured_thinking_req_ids
+            )
+            scheduler_output.structured_reasoning_end_token_id = (
+                self.structured_output_manager.reasoning_end_token_id(
+                    self.requests[structured_thinking_req_ids[0]]
+                )
             )
 
         # Snapshot block IDs for routed experts before forward starts.
