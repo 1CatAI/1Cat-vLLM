@@ -1517,15 +1517,20 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
             # One store per stage over its own KV sources ({2, 8, 14} | {20});
             # the memfd handshake is per TP group, so stages never share it.
-            shared.store = V41PackedKV(
-                {
-                    layer: c.compress_ratios[layer]
-                    for layer in c.kv_source_layer_ids
-                    if self.start_layer <= layer < self.end_layer
-                },
-                vllm_config.model_config.max_model_len,
-                torch.device("cuda", torch.accelerator.current_device_index()),
-                get_tp_group(),
+            _pk_sources = {
+                layer: c.compress_ratios[layer]
+                for layer in c.kv_source_layer_ids
+                if self.start_layer <= layer < self.end_layer
+            }
+            shared.store = (
+                V41PackedKV(
+                    _pk_sources,
+                    vllm_config.model_config.max_model_len,
+                    torch.device("cuda", torch.accelerator.current_device_index()),
+                    get_tp_group(),
+                )
+                if _pk_sources
+                else None
             )
         # Packed KV shares the same session-prefix lifetime as device state.
         self._v41_shared = shared
@@ -1908,6 +1913,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
     def v41_begin_deferred(self):
         """Runner hook: a non-last stage handles a round off the main stream."""
         armed = getattr(self, "_armed_rows", None)
+        if armed is None:
+            queue = getattr(self, "_armed_rows_queue", None)
+            armed = queue[0] if queue else None
+            self._armed_rows = armed
         self._deferred = None if armed is None else armed[2]
 
     def v41_end_deferred(self):
@@ -2284,6 +2293,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 ):
                     target[:reqs].copy_(source[:reqs])
                 armed_queue.append((list(req_ids), list(num_computed), turn))
+                self._armed_rows = armed_queue[-1]
             return
         if self.stage_commit.after_forward(req_ids, num_computed, num_prompt):
             self._commit(self.pending_length)
@@ -2300,6 +2310,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             # Drain in FIFO microbatch order while requests have advanced (#1572).
             while armed_queue:
                 head_reqs, head_before, head_turn = armed_queue[0]
+                if self._snapshot_done[head_turn] is not None:
+                    armed_queue.popleft()
+                    continue
                 if len(armed_queue) > 1 and not any(
                     r in now and now[r] > before
                     for r, before in zip(head_reqs, head_before)
