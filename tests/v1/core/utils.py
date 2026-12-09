@@ -47,11 +47,18 @@ def pretend_gpu_count(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
 
     Every pretended GPU answers capability probes like the first one, so the
     runtime policy defaults never ask the platform about a GPU that is not there.
+    They read every engine device through get_device_capability.
     """
     from vllm.platforms import current_platform
 
+    first_gpu_capability = current_platform.get_device_capability
     first_gpu_is = current_platform.is_device_capability
     monkeypatch.setattr(current_platform, "device_count", lambda: count)
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=None: first_gpu_capability(device_id=0),
+    )
     monkeypatch.setattr(
         current_platform,
         "is_device_capability",

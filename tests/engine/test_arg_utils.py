@@ -10,6 +10,12 @@ from typing import Annotated, Literal
 import pytest
 from pydantic import Field
 
+from tests.config.sm70_device_fakes import (
+    SM70,
+    SM75,
+    engine_device_args,
+    install_cuda_platform,
+)
 from vllm.config import AttentionConfig, CompilationConfig, ModelConfig, config
 from vllm.engine.arg_utils import (
     _UNSET_RETENTION_INTERVAL,
@@ -218,22 +224,6 @@ def test_hf_token_get_kwargs():
     assert "action" not in kwargs
 
 
-class _FakeSM70Platform:
-    @staticmethod
-    def is_cuda_alike():
-        return True
-
-    @staticmethod
-    def get_device_capability():
-        return SimpleNamespace(major=7, minor=0)
-
-
-class _FakeSM75Platform(_FakeSM70Platform):
-    @staticmethod
-    def get_device_capability():
-        return SimpleNamespace(major=7, minor=5)
-
-
 def _fake_qwen_hybrid_model_config():
     return SimpleNamespace(
         hf_text_config=SimpleNamespace(
@@ -266,7 +256,7 @@ def _apply_sm70_defaults(
         monkeypatch.delenv(key, raising=False)
     for key, value in (env or {}).items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr("vllm.engine.arg_utils.current_platform", _FakeSM70Platform())
+    install_cuda_platform(monkeypatch, [SM70] * 4)
     monkeypatch.setattr(
         "vllm.engine.arg_utils.get_model_path", lambda model, revision: model
     )
@@ -286,6 +276,7 @@ def _apply_sm70_defaults(
     args._maybe_apply_sm70_mtp_defaults(
         UsageContext.OPENAI_API_SERVER,
         _fake_qwen_hybrid_model_config(),
+        *engine_device_args(tensor_parallel_size=4),
     )
     return args
 
@@ -531,13 +522,14 @@ def test_sm70_dflash_defaults_ignore_legacy_mtp_disable(monkeypatch):
 
 
 def test_sm70_speculative_defaults_do_not_apply_to_sm75(monkeypatch):
-    monkeypatch.setattr("vllm.engine.arg_utils.current_platform", _FakeSM75Platform())
+    install_cuda_platform(monkeypatch, [SM75] * 4)
     args = EngineArgs(model="dummy", tensor_parallel_size=4)
     args.speculative_config = {"method": "dflash", "num_speculative_tokens": 7}
 
     args._maybe_apply_sm70_mtp_defaults(
         UsageContext.OPENAI_API_SERVER,
         _fake_qwen_hybrid_model_config(),
+        *engine_device_args(tensor_parallel_size=4),
     )
 
     assert args.speculative_config == {

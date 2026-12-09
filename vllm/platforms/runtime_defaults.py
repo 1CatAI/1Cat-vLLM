@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
+    from vllm.platforms.interface import DeviceCapability
 
 import os
+from dataclasses import dataclass
 
 import torch
 
@@ -18,7 +20,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.sm70_runtime import (
     _SM70_BATCH_GEMM_DEFAULTS,  # noqa: F401 - compatibility export
     _apply_sm70_batch_gemm_defaults,
-    _min_participating_device_bytes,
+    min_participating_device_bytes,
 )
 from vllm.logger import init_logger
 
@@ -40,46 +42,153 @@ _SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8)
 _SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 128, 256)
 
 
-def _participating_cuda_device_ids(cfg: VllmConfig) -> tuple[int, ...]:
+def participating_cuda_device_ids(
+    parallel_config: ParallelConfig, device: torch.device | None
+) -> tuple[int, ...]:
     """Local device assignment used by UniProc/Multiproc and GPUWorker.
 
     Visibility is not participation: unused devices must not change engine
     defaults. Ray/custom placement is not known here, so preserve the legacy
     device-zero decision for those executors instead of guessing their ranks.
+    ``device`` is only read for a single-worker engine, where it may name the
+    device explicitly.
+
+    Limit: with ``external_launcher`` every process is one rank and the
+    engine devices of that process are only its own ``LOCAL_RANK`` device. On
+    mixed cards the ranks can therefore decide differently; launch such an
+    engine on one device type.
     """
     from vllm.platforms import current_platform
 
     if not current_platform.is_cuda() or current_platform.device_count() == 0:
         return ()
-    parallel = cfg.parallel_config
-    backend = parallel.distributed_executor_backend
+    backend = parallel_config.distributed_executor_backend
     if backend == "external_launcher":
         return (int(os.environ.get("LOCAL_RANK", "0")),)
-    if backend not in (None, "uni", "mp") or parallel.data_parallel_backend == "ray":
+    if (
+        backend not in (None, "uni", "mp")
+        or parallel_config.data_parallel_backend == "ray"
+    ):
         return (0,)
     start = 0
-    if parallel.world_size == 1:
-        device = cfg.device_config.device
-        if isinstance(device, torch.device) and device.index is not None:
-            start = device.index
-    if parallel.nnodes_within_dp == 1:
-        dp_rank = parallel.data_parallel_rank_local
+    if (
+        parallel_config.world_size == 1
+        and isinstance(device, torch.device)
+        and device.index is not None
+    ):
+        start = device.index
+    if parallel_config.nnodes_within_dp == 1:
+        dp_rank = parallel_config.data_parallel_rank_local
         if dp_rank is None:
-            dp_rank = parallel.data_parallel_index
+            dp_rank = parallel_config.data_parallel_index
         start += (
-            dp_rank * parallel.tensor_parallel_size * parallel.pipeline_parallel_size
+            dp_rank
+            * parallel_config.tensor_parallel_size
+            * parallel_config.pipeline_parallel_size
         )
-    return tuple(range(start, start + parallel.local_world_size))
+    return tuple(range(start, start + parallel_config.local_world_size))
+
+
+def _capabilities_of(
+    device_ids: tuple[int, ...],
+) -> tuple[DeviceCapability | None, ...]:
+    from vllm.platforms import current_platform
+
+    return tuple(
+        current_platform.get_device_capability(device_id=device_id)
+        for device_id in device_ids
+    )
+
+
+def participating_capabilities(
+    parallel_config: ParallelConfig, device: torch.device | None
+) -> tuple[DeviceCapability | None, ...]:
+    """Compute capability of every device the engine runs on.
+
+    The single place that asks the platform: before a CUDA context exists the
+    platform answers over NVML and honours ``CUDA_VISIBLE_DEVICES``.
+    """
+    return _capabilities_of(participating_cuda_device_ids(parallel_config, device))
+
+
+def drafter_stage_capabilities(
+    parallel_config: ParallelConfig, device: torch.device | None
+) -> tuple[DeviceCapability | None, ...]:
+    """Compute capability of the devices of the last pipeline stage.
+
+    Speculative drafters run on the last pipeline stage (all of its tensor
+    parallel ranks). Ranks are assigned in device order with the tensor
+    parallel rank varying fastest, so that stage is the tail of the local
+    device list. When the engine spans nodes the stage is not determinable
+    here, so no device is returned and no stage-dependent default is set.
+    """
+    if parallel_config.nnodes_within_dp != 1:
+        return ()
+    device_ids = participating_cuda_device_ids(parallel_config, device)
+    stage_size = parallel_config.world_size // parallel_config.pipeline_parallel_size
+    device_ids = device_ids[-stage_size:]
+    return _capabilities_of(device_ids)
+
+
+def any_device_is(
+    capabilities: tuple[DeviceCapability | None, ...], capability: tuple[int, int]
+) -> bool:
+    return any(c is not None and c == capability for c in capabilities)
+
+
+def all_devices_are(
+    capabilities: tuple[DeviceCapability | None, ...], capability: tuple[int, int]
+) -> bool:
+    """True only for a non-empty set of devices that all match.
+
+    A device whose capability is unknown (None) does not match: an unknown
+    device must not receive the profile defaults.
+    """
+    return bool(capabilities) and all(
+        c is not None and c == capability for c in capabilities
+    )
+
+
+# Capability of the devices the default profile is written for.
+_PROFILE_CAPABILITY = (7, 0)
+
+
+@dataclass(frozen=True)
+class ProfileDevices:
+    """Where an engine runs, in the terms the default profile's rules use.
+
+    ``any_engine``: at least one engine device is a profile device. It switches
+    on what only needs one such device (scheduler defaults, spellings, API
+    process defaults).
+    ``all_engine``: every engine device is one. Defaults that change what every
+    pipeline stage carries (cache layout, fusion across all ranks) need it.
+    ``all_drafter_stage``: every device of the pipeline stage a speculative
+    drafter runs on is one.
+    """
+
+    any_engine: bool
+    all_engine: bool
+    all_drafter_stage: bool
+
+
+def profile_devices(
+    parallel_config: ParallelConfig, device: torch.device | None
+) -> ProfileDevices:
+    engine = participating_capabilities(parallel_config, device)
+    drafter_stage = drafter_stage_capabilities(parallel_config, device)
+    return ProfileDevices(
+        any_engine=any_device_is(engine, _PROFILE_CAPABILITY),
+        all_engine=all_devices_are(engine, _PROFILE_CAPABILITY),
+        all_drafter_stage=all_devices_are(drafter_stage, _PROFILE_CAPABILITY),
+    )
 
 
 def _any_participating_device_is_capability(
     cfg: VllmConfig, capability: tuple[int, int]
 ) -> bool:
-    from vllm.platforms import current_platform
-
-    return any(
-        current_platform.is_device_capability(capability, device_id=device_id)
-        for device_id in _participating_cuda_device_ids(cfg)
+    return any_device_is(
+        participating_capabilities(cfg.parallel_config, cfg.device_config.device),
+        capability,
     )
 
 
@@ -91,9 +200,10 @@ def _any_participating_device_is_pre_ampere(cfg: VllmConfig) -> bool:
     contract and the same compile graph. Gating it on exactly (7, 0) leaves a
     Turing-only deployment unconfigured, and that does not merely run slower.
     """
-    return _any_participating_device_is_capability(
-        cfg, (7, 0)
-    ) or _any_participating_device_is_capability(cfg, (7, 5))
+    capabilities = participating_capabilities(
+        cfg.parallel_config, cfg.device_config.device
+    )
+    return any_device_is(capabilities, (7, 0)) or any_device_is(capabilities, (7, 5))
 
 
 def checkpoint_kv_quant_allowed(cfg: VllmConfig) -> bool:
@@ -276,7 +386,11 @@ def apply_runtime_policy_defaults(self):
     for env_name in _apply_sm70_batch_gemm_defaults(
         is_sm70=is_sm70,
         defaults=defaults,
-        device_bytes=_min_participating_device_bytes(self) if is_sm70 else None,
+        device_bytes=min_participating_device_bytes(
+            self.parallel_config, self.device_config.device
+        )
+        if is_sm70
+        else None,
     ):
         logger.info_once(
             "Auto-setting %s=%s for SM70 batch GEMM. "
@@ -436,10 +550,9 @@ def apply_runtime_policy_defaults(self):
             for env_name in self.apply_model_runtime_defaults(
                 defaults,
                 "projections",
-                is_sm70=all(
-                    current_platform.is_device_capability((7, 0), device_id=i)
-                    for i in _participating_cuda_device_ids(self)
-                ),
+                is_sm70=profile_devices(
+                    self.parallel_config, self.device_config.device
+                ).all_engine,
             ):
                 logger.info_once(
                     "Auto-setting %s=1 for shape-checked SM70 Qwen4Exp "
@@ -580,7 +693,9 @@ def apply_runtime_policy_defaults(self):
             and _any_participating_device_is_pre_ampere(self)
             and defaults.value("VLLM_SM70_FLASH_ATTN_V100")
         ):
-            min_dev_bytes = _min_participating_device_bytes(self)
+            min_dev_bytes = min_participating_device_bytes(
+                self.parallel_config, self.device_config.device
+            )
             util = float(
                 getattr(self.cache_config, "gpu_memory_utilization", 0.9) or 0.9
             )

@@ -448,6 +448,7 @@ def test_mtp_local_argmax_default_admission(change, expected, monkeypatch):
     from vllm.platforms import current_platform
 
     config = SimpleNamespace(
+        _drafter_stage_in_profile=lambda: change.get("sm70", True),
         use_local_argmax_reduction=None,
         method=change.get("method", "mtp"),
         draft_sample_method="greedy" if change.get("greedy", True) else "probabilistic",
@@ -461,8 +462,5 @@ def test_mtp_local_argmax_default_admission(change, expected, monkeypatch):
         draft_parallel_config=SimpleNamespace(tensor_parallel_size=change.get("tp", 4)),
     )
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "is_device_capability", lambda *_: change.get("sm70", True)
-    )
     SpeculativeConfig._resolve_local_argmax_reduction(config)
     assert config.use_local_argmax_reduction is expected

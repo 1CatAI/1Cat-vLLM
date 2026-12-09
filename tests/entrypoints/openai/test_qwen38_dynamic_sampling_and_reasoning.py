@@ -265,21 +265,15 @@ def test_greedy_temperature_zero_skips_default_penalties() -> None:
 def test_sm70_qwen4exp_bare_serve_defaults_max_num_seqs(monkeypatch, tmp_path) -> None:
     from types import SimpleNamespace
 
-    from vllm.engine import arg_utils
+    from tests.config.sm70_device_fakes import (
+        SM70,
+        engine_device_args,
+        install_cuda_platform,
+    )
     from vllm.engine.arg_utils import EngineArgs
     from vllm.usage.usage_lib import UsageContext
 
-    monkeypatch.setattr(arg_utils.current_platform, "is_cuda_alike", lambda: True)
-    monkeypatch.setattr(
-        arg_utils.current_platform,
-        "get_device_capability",
-        lambda *a, **k: SimpleNamespace(major=7, minor=0),
-    )
-    monkeypatch.setattr(
-        arg_utils.current_platform,
-        "get_device_total_memory",
-        lambda *a, **k: 32 * (1 << 30),
-    )
+    install_cuda_platform(monkeypatch, [SM70], memory_gib=[32])
     model_cfg = SimpleNamespace(
         hf_text_config=SimpleNamespace(
             model_type="qwen4_exp_text",
@@ -290,11 +284,15 @@ def test_sm70_qwen4exp_bare_serve_defaults_max_num_seqs(monkeypatch, tmp_path) -
     )
     args = EngineArgs(model=str(tmp_path))
     assert args.max_num_seqs is None
-    args._maybe_apply_sm70_mtp_defaults(UsageContext.OPENAI_API_SERVER, model_cfg)
+    args._maybe_apply_sm70_mtp_defaults(
+        UsageContext.OPENAI_API_SERVER, model_cfg, *engine_device_args()
+    )
     assert args.max_num_seqs == 8
 
     explicit = EngineArgs(model=str(tmp_path), max_num_seqs=4)
-    explicit._maybe_apply_sm70_mtp_defaults(UsageContext.OPENAI_API_SERVER, model_cfg)
+    explicit._maybe_apply_sm70_mtp_defaults(
+        UsageContext.OPENAI_API_SERVER, model_cfg, *engine_device_args()
+    )
     assert explicit.max_num_seqs == 4
 
 
