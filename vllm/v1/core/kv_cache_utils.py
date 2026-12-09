@@ -2956,6 +2956,12 @@ def _get_kv_cache_groups_csa_linear(
             "Packed CSA+linear main-KV pages are not supported with pipeline "
             "parallelism."
         )
+    consolidate_ple_state = (
+        bool(host_owners)
+        and getattr(vllm_config.model_config, "quantization", None) == "exl3"
+        and vllm_config.kernel_config.exl3 is not None
+        and vllm_config.kernel_config.exl3.consolidate_ple_state
+    )
     for tp_replicated in (False, True):
         names = [
             name
@@ -2977,6 +2983,51 @@ def _get_kv_cache_groups_csa_linear(
                 f"bytes, but the smallest physical main-KV page has "
                 f"{min(owner_pages)} bytes."
             )
+        # Structural KV state consolidation: when Host-KV is active, a single
+        # tp_replicated short_conv layer (e.g. PLE conv1d, ~280 KB) otherwise
+        # spawns a 4th Mamba state group consuming 25% of all 9.9 MB state blocks.
+        # Place it in the unused trailing main-KV owner slot (index 12) of the
+        # first Mamba group with its real unpadded page size.
+        if consolidate_ple_state and tp_replicated and len(names) == 1:
+            merged_into_existing = False
+            for gi in range(2, len(groups)):
+                g = groups[gi]
+                if len(g.layer_names) >= len(owner_names):
+                    continue
+                if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs):
+                    existing_specs = dict(g.kv_cache_spec.kv_cache_specs)
+                    sample_spec = next(iter(existing_specs.values()))
+                else:
+                    sample_spec = g.kv_cache_spec
+                    existing_specs = {n: sample_spec for n in g.layer_names}
+                if (
+                    isinstance(sample_spec, MambaSpec)
+                    and sample_spec.block_size == representative.block_size
+                    and sample_spec.num_speculative_blocks
+                    == representative.num_speculative_blocks
+                    and sample_spec.mamba_cache_mode
+                    == representative.mamba_cache_mode
+                ):
+                    ple_spec = replace(representative, page_size_padded=None)
+                    existing_specs[names[0]] = ple_spec
+                    uniform = UniformTypeKVCacheSpecs.from_specs(existing_specs, dcp)
+                    if uniform is not None:
+                        groups[gi] = KVCacheGroupSpec(
+                            list(g.layer_names) + [names[0]], uniform
+                        )
+                        merged_into_existing = True
+                        logger.info_once(
+                            "Consolidated %s (%d B) into Mamba state group %d "
+                            "(%d -> %d state groups, -25%% state block demand).",
+                            names[0],
+                            ple_spec.page_size_bytes,
+                            gi,
+                            len(groups) - 1,
+                            len(groups) - 2,
+                        )
+                        break
+            if merged_into_existing:
+                continue
         num_groups = _get_csa_linear_mamba_group_count(vllm_config, names, owner_names)
         if num_groups is None:
             raise ValueError(
@@ -3344,14 +3395,26 @@ def generate_scheduler_kv_cache_config(
     for group in cfg.kv_cache_groups:
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
             # All layers in the UniformTypeKVCacheSpecs have the same type,
-            # so use an arbitrary one to initialize the scheduler.
+            # so use a representative one to initialize the scheduler.
+            # If a consolidated Mamba group includes a SHORT_CONV layer, prefer
+            # it so MambaManager continues to zero newly allocated blocks.
             uniform = group.kv_cache_spec
-            group.kv_cache_spec = next(
+            matching = [
                 spec
                 for spec in uniform.kv_cache_specs.values()
                 if spec.block_size == uniform.block_size
                 and spec.dcp_sharded == uniform.dcp_sharded
+            ]
+            short_conv = next(
+                (
+                    s
+                    for s in matching
+                    if isinstance(s, MambaSpec)
+                    and str(getattr(s, "mamba_type", "")).lower().endswith("short_conv")
+                ),
+                None,
             )
+            group.kv_cache_spec = short_conv if short_conv is not None else matching[0]
     return cfg
 
 

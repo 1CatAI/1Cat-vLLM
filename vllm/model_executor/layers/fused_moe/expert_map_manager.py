@@ -119,10 +119,14 @@ def determine_expert_placement_strategy(
     num_expert_group: int | None,
     num_redundant_experts: int,
     enable_eplb: bool,
+    exl3_experts: bool = False,
 ) -> ExpertPlacementStrategy:
     if expert_placement_strategy == "round_robin":
         round_robin_supported = (
-            (num_expert_group is not None and num_expert_group > 1)
+            (
+                (num_expert_group is not None and num_expert_group > 1)
+                or (exl3_experts and not moe_parallel_config.use_all2all_kernels)
+            )
             and num_redundant_experts == 0
             and not enable_eplb
         )
@@ -192,6 +196,7 @@ class ExpertMapManager:
         enable_eplb: bool,
         num_fused_shared_experts: int = 0,
         rocm_aiter_enabled: bool = False,
+        exl3_experts: bool = False,
     ):
         """
         Initialize expert map manager.
@@ -219,6 +224,7 @@ class ExpertMapManager:
                 num_expert_group=num_expert_group,
                 num_redundant_experts=num_redundant_experts,
                 enable_eplb=enable_eplb,
+                exl3_experts=exl3_experts,
             )
 
         # Determine effective placement strategy
