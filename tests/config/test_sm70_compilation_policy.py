@@ -69,6 +69,7 @@ def policy_module():
         PolicyDefaults=PolicyDefaults,
         CompilationMode=CompilationMode,
         CUDAGraphMode=CUDAGraphMode,
+        is_sm70=True,
         sm70_glm5_dflash_tp8_pp1_verifier=False,
         _is_sm70_dflash2_verifier_contract=_is_sm70_dflash2_verifier_contract,
         _is_sm70_qwen38_decode_compile_contract=(
@@ -206,23 +207,33 @@ def test_baseline_still_auto_enables_unset_fields(policy):
 
 
 @pytest.mark.parametrize(
-    "tight_vram,phase_pure_mtp,dflash,expected",
+    "tight_vram,phase_pure_mtp,dflash,tensor_parallel_size,expected",
     [
-        (False, False, False, "FULL_AND_PIECEWISE"),
-        (True, False, False, "FULL_DECODE_ONLY"),
-        (False, True, False, "FULL_DECODE_ONLY"),
-        (False, False, True, "FULL_DECODE_ONLY"),
-        (True, True, True, "FULL_DECODE_ONLY"),
+        (False, False, False, 1, "FULL_AND_PIECEWISE"),
+        (True, False, False, 1, "FULL_DECODE_ONLY"),
+        (False, True, False, 1, "FULL_DECODE_ONLY"),
+        (True, False, False, 4, "FULL_DECODE_ONLY"),
+        (False, True, False, 4, "FULL_DECODE_ONLY"),
+        (False, False, True, 2, "FULL_DECODE_ONLY"),
+        (False, False, True, 1, "FULL_AND_PIECEWISE"),
+        (False, False, True, 4, "FULL_AND_PIECEWISE"),
+        (False, False, True, 8, "FULL_AND_PIECEWISE"),
+        (True, False, True, 4, "FULL_DECODE_ONLY"),
+        (False, True, True, 4, "FULL_DECODE_ONLY"),
+        (True, True, True, 2, "FULL_DECODE_ONLY"),
     ],
 )
 def test_sm70_dflash_defaults_to_full_decode_only(
-    tight_vram, phase_pure_mtp, dflash, expected
+    tight_vram, phase_pure_mtp, dflash, tensor_parallel_size, expected
 ):
     from vllm.config.compilation import CUDAGraphMode
     from vllm.platforms.runtime_defaults import sm70_default_cudagraph_mode
 
     assert sm70_default_cudagraph_mode(
-        tight_vram=tight_vram, phase_pure_mtp=phase_pure_mtp, dflash=dflash
+        tight_vram=tight_vram,
+        phase_pure_mtp=phase_pure_mtp,
+        dflash=dflash,
+        tensor_parallel_size=tensor_parallel_size,
     ) == getattr(CUDAGraphMode, expected)
 
 

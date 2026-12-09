@@ -41,15 +41,20 @@ _SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 128, 256)
 
 
 def sm70_default_cudagraph_mode(
-    *, tight_vram: bool, phase_pure_mtp: bool, dflash: bool
+    *,
+    tight_vram: bool,
+    phase_pure_mtp: bool,
+    dflash: bool,
+    tensor_parallel_size: int,
 ) -> CUDAGraphMode:
     """FULL decode graphs; skip piecewise mixed graphs when they cannot help.
 
     Tight VRAM and phase-pure MTP skip unused mixed captures. SM70 DFlash
     piecewise mixed graphs have produced deterministic garbage under TP2, so
-    that path also stays on FULL_DECODE_ONLY.
+    that topology stays on FULL_DECODE_ONLY. Other TP sizes keep mixed
+    piecewise graphs unless those other reasons already apply.
     """
-    if tight_vram or phase_pure_mtp or dflash:
+    if tight_vram or phase_pure_mtp or (dflash and tensor_parallel_size == 2):
         return CUDAGraphMode.FULL_DECODE_ONLY
     return CUDAGraphMode.FULL_AND_PIECEWISE
 
@@ -620,11 +625,13 @@ def apply_runtime_policy_defaults(self):
                 # skipping PIECEWISE graphs to save ~350-550 MiB/GPU of graph
                 # memory without hurting decode throughput.
                 # SM70 DFlash piecewise mixed graphs have produced deterministic
-                # garbage under TP2; FULL_DECODE_ONLY is the verified-safe mode.
+                # garbage under TP2; FULL_DECODE_ONLY is the verified-safe mode
+                # for that topology only.
                 self.compilation_config.cudagraph_mode = sm70_default_cudagraph_mode(
                     tight_vram=tight_vram,
                     phase_pure_mtp=phase_pure_mtp,
                     dflash=dflash,
+                    tensor_parallel_size=self.parallel_config.tensor_parallel_size,
                 )
             if self.compilation_config.cudagraph_capture_sizes is None:
                 cudagraph_capture_sizes = _sm70_nomtp_cudagraph_capture_sizes(
