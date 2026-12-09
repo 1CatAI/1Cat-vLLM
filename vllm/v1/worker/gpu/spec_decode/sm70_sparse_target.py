@@ -459,6 +459,20 @@ class _GreedyDraftRejectionGraph:
         )
 
 
+def _volta_cuda128_conditional_graph_stall(device: torch.device) -> bool:
+    """CUDA 12.8 conditional graph nodes trigger an 8-kernel submission stall
+    on Volta SM70 while in flight (~+2 ms/round on target_forward). Skip
+    conditional-branch capture and stay on exact eager compact rejection."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        return False
+    cuda_ver = getattr(torch.version, "cuda", None) or ""
+    parts = cuda_ver.split(".")
+    try:
+        return len(parts) >= 2 and (int(parts[0]), int(parts[1])) >= (12, 8)
+    except ValueError:
+        return False
+
+
 def try_graph_greedy_draft_rejection(
     model: Any,
     rejection: Any,
@@ -469,6 +483,8 @@ def try_graph_greedy_draft_rejection(
     pre_capture_only: bool = False,
 ) -> SamplerOutput | None:
     """Run compact/reference greedy-draft rejection on GPU with no host sync."""
+    if _volta_cuda128_conditional_graph_stall(hidden.device):
+        return None
     max_width = rejection.num_speculative_steps + 1
     requests = getattr(batch, "num_reqs", 0)
     if requests <= 0 or batch.num_tokens % requests != 0:
@@ -572,6 +588,7 @@ def maybe_capture_sparse_target_graphs(
         or speculator.draft_logits is not None
         or speculator.device.type != "cuda"
         or torch.cuda.get_device_capability(speculator.device) != (7, 0)
+        or _volta_cuda128_conditional_graph_stall(speculator.device)
         or not getattr(
             speculator.vllm_config.kernel_config, "sm70_sparse_target_sampling", False
         )

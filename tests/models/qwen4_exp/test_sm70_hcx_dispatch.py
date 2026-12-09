@@ -8,6 +8,7 @@ import torch
 
 from vllm.models.qwen4_exp.nvidia import hyperconnection as hc
 from vllm.models.qwen4_exp.nvidia import sm70_hcx as hcx
+from vllm.platforms import current_platform
 
 
 @pytest.fixture(autouse=True)
@@ -451,3 +452,72 @@ def test_diagnostic_snapshots_own_storage_and_reuse_addresses(monkeypatch):
     torch.testing.assert_close(snapshot["partial"], partial)
     torch.testing.assert_close(snapshot["block_out"], partial + secondary)
     assert snapshot["epoch"].item() == 1
+
+
+def _check_reclaimed_hcx_page(rank, rendezvous, result):
+    import ctypes
+
+    import torch.distributed as dist
+
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    torch.accelerator.set_device_index(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4)
+    try:
+        runtime = hcx.Sm70HcxRuntime(dist.group.WORLD, device)
+        if not runtime.enabled or not runtime.full:
+            if rank == 0:
+                result.write_text("unsupported")
+            return
+        logical = runtime.logical_rank
+        opts = dict(dtype=torch.float16, device=device)
+        weights = (
+            *hcx.pack_down_1hop_fp16(torch.zeros(272, 8192, **opts), logical),
+            *hcx.pack_up_1hop_fp16(torch.zeros(8192, 256, **opts), logical),
+        )
+        norm = torch.zeros(2048, **opts)
+        for rows in (8, 1, 1):
+            runtime.run_1hop(
+                torch.ones(rows, 2048, **opts),
+                torch.ones(rows, 8192, **opts),
+                torch.zeros(rows, 4, **opts),
+                norm,
+                1e-6,
+                weights,
+            )
+        torch.accelerator.synchronize()
+        dist.barrier()
+
+        # Epoch 1 used all eight rows on page 1. Epoch 3 reclaims that page
+        # two epochs ahead of its next use, while decoding a single row.
+        packet_bytes = 16
+        bytes_per_sender = 64 * 8 * packet_bytes
+        page_bytes = hcx.HB_M8_SENT_BYTES // 4
+        local_page = runtime.hb_sentinel[logical] + page_bytes
+        cudart = CudaRTLibrary()
+        for peer in set(range(4)) - {logical}:
+            payload = (ctypes.c_ubyte * bytes_per_sender)()
+            cudart.cudaMemcpy(
+                ctypes.cast(payload, ctypes.c_void_p),
+                ctypes.c_void_p(local_page + peer * bytes_per_sender),
+                bytes_per_sender,
+            )
+            assert bytes(payload) == b"\x7f" * bytes_per_sender, (logical, peer)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 4
+    or not all(current_platform.is_device_capability(70, i) for i in range(4)),
+    reason="requires four SM70 GPUs",
+)
+def test_hcx_small_batch_reclaims_all_peer_rows(tmp_path):
+    rendezvous = (tmp_path / "gloo").as_uri()
+    result = tmp_path / "topology"
+    torch.multiprocessing.spawn(
+        _check_reclaimed_hcx_page, (rendezvous, result), nprocs=4
+    )
+    if result.exists():
+        pytest.skip("requires a full NVLink mesh")

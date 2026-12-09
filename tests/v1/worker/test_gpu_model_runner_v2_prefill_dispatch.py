@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu import model_runner as mrv2
@@ -14,6 +15,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.states import RequestState
 
 
 @pytest.mark.parametrize("query_len", [1, 3, 4, 5, 7, 8, 16])
@@ -72,14 +74,24 @@ def test_draft_phase_aware_predicate(has_prefill):
     assert get_uniform_decode_token_count(0, 0, 0, has_prefill) is None
 
 
-def test_execute_rejects_prefill_before_dp_graph_dispatch(monkeypatch):
+@pytest.mark.parametrize("qualified", [False, True])
+@pytest.mark.parametrize("computed", [0, 800, 804])
+def test_execute_rejects_prefill_before_dp_graph_dispatch(
+    monkeypatch, qualified, computed
+):
     runner = GPUModelRunner.__new__(GPUModelRunner)
-    runner.req_states = SimpleNamespace(
-        req_id_to_index={"tail": 0},
-        num_computed_prefill_tokens=np.array([800]),
-        prefill_len=SimpleNamespace(np=np.array([804])),
+    runner.device = torch.device("cpu")
+    runner.req_states = RequestState.__new__(RequestState)
+    runner.req_states.req_id_to_index = {"tail": 1, "unscheduled": 0}
+    runner.req_states.num_computed_prefill_tokens = np.array([10, computed])
+    runner.req_states.prefill_len = SimpleNamespace(np=np.array([12, 804]))
+    runner.model_state = SimpleNamespace(
+        requires_uncaptured_prefill_continuation=qualified,
+        flush_decode_ckpt_blocks=lambda: None,
     )
-    runner.update_pp_decode_requests = lambda: None
+    runner._block_tables_dirty = False
+    runner.kv_connector = SimpleNamespace(handle_preemptions=lambda _: None)
+    runner.update_pp_decode_requests = lambda _: None
     for name in ("finish_requests", "free_states", "add_requests", "update_requests"):
         setattr(runner, name, lambda _: None)
     runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: None)
@@ -90,6 +102,8 @@ def test_execute_rejects_prefill_before_dp_graph_dispatch(monkeypatch):
         num_scheduled_tokens={"tail": 4},
         total_num_scheduled_tokens=4,
         new_block_ids_to_zero=[],
+        decode_ckpt_mounts=[],
+        kv_block_copies=[],
     )
 
     class DispatchReached(Exception):
@@ -97,7 +111,8 @@ def test_execute_rejects_prefill_before_dp_graph_dispatch(monkeypatch):
 
     def dispatch(manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
         assert (num_reqs, num_tokens) == (1, 4)
-        assert uniform_token_count is None
+        assert uniform_token_count == (4 if computed == 804 else None)
+        assert kwargs["need_eager"] == (qualified and computed == 800)
         raise DispatchReached
 
     monkeypatch.setattr(mrv2, "dispatch_cg_and_sync_dp", dispatch)

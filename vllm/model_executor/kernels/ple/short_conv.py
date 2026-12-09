@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["OUT_ROWS"])
 def _dilated_prefill_conv(
     X,
     State,

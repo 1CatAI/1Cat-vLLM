@@ -39,6 +39,12 @@ class ModelSpecificAttnMetadata:
 
 
 class ModelState(ABC):
+    requires_exact_prefill_rows: bool = False
+    """Padded piecewise prefill changes this target's numerical execution path."""
+
+    requires_uncaptured_prefill_continuation: bool = False
+    """Prefill that resumes from earlier prompt tokens needs uncaptured execution."""
+
     supports_early_input_preparation: bool = False
     """Inputs can be prepared from request/token buffers before attention metadata.
 

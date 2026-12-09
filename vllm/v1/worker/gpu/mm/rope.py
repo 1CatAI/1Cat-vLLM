@@ -146,7 +146,7 @@ def get_rope_state(
     return None
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["idx_mapping_ptr"])
 def _prepare_rope_positions_kernel(
     positions_ptr,
     positions_stride,

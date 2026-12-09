@@ -2878,6 +2878,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         positions: torch.Tensor,
         output: torch.Tensor | None,
         hidden_states: torch.Tensor,
+        *,
+        hc_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         side = getattr(self, "sm70_side_projection", None)
@@ -2914,6 +2916,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
 
         hcx_projection = getattr(self, "sm70_hcx_projection_name", None)
         fused_hcx_output = False
+        prepare_row_prefill = False
         use_host_prep = self._sm70_qsa_host_prep and _sm70_qsa_host_prep_ready()
         if (self._sm70_qsa_prep or use_host_prep) and (
             is_sm70_decode_graph_compiling()
@@ -2948,6 +2951,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     attn_output = qkv.new_empty((num_tokens, self.o_proj.output_size))
             else:
                 attn_output = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
+        elif (
+            hc_sequence_parallel
+            and self.hidden_size == 2048
+            and hcx_projection is not None
+            and qkv.dtype == torch.float16
+        ):
+            # The HC prefill graph can fuse normalization and rotation across
+            # their FP16 boundary. Prepare the packed rows inside the existing
+            # attention op, where each stage uses the reference dtype.
+            prepare_row_prefill = True
+            query = key = value = qkv
+            gate = None
+            attn_output = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
         else:
             q, k, v, gate = self._project_qkv_gate(qkv, positions)
             query = q.view(num_tokens, self.num_heads, self.head_dim)
@@ -2965,6 +2981,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 attn_output,
                 gate,
                 encoded_layer_name,
+                prepare_row_prefill,
             )
         else:
             qwen4_exp_qsa_with_output(
@@ -2976,6 +2993,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 attn_output,
                 gate,
                 encoded_layer_name,
+                prepare_row_prefill,
             )
         if fused_hcx_output:
             if output is not None and output.data_ptr() != attn_output.data_ptr():
@@ -3207,6 +3225,7 @@ def qwen4_exp_qsa_with_output(
     output: torch.Tensor,
     output_gate: torch.Tensor | None,
     layer_name: LayerNameType,
+    prepare_row_prefill: bool = False,
 ) -> None:
     """Run the complete QSA state/update/attend transaction."""
 
@@ -3214,6 +3233,11 @@ def qwen4_exp_qsa_with_output(
     layer = get_forward_context().no_compile_layers[layer_name]
     if not isinstance(layer, Qwen4ExpQSAAttention):
         raise TypeError(f"{layer_name} is not a Qwen4Exp QSA owner")
+    if prepare_row_prefill:
+        q, k, v, output_gate = layer._project_qkv_gate(query, positions)
+        query = q.view(-1, layer.num_heads, layer.head_dim)
+        key = k.view(-1, layer.num_kv_heads, layer.head_dim)
+        value = v.view_as(key)
     if output.ndim == 2:
         rows = output.shape[0]
         if rows == 0:
@@ -3280,6 +3304,7 @@ def qwen4_exp_qsa_with_output_fake(
     output: torch.Tensor,
     output_gate: torch.Tensor | None,
     layer_name: LayerNameType,
+    prepare_row_prefill: bool = False,
 ) -> None:
     del hidden_states, positions, query, key, value, output, output_gate, layer_name
 

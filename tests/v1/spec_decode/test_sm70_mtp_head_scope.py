@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,28 @@ import torch
 from torch import nn
 
 from vllm.models.qwen4_exp.nvidia import sm70_mtp_head as head_ops
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_flash_next_default_draft_ranking_preserves_control_tokens(world):
+    ranking = head_ops._default_flash_next_hot_ranking(world)
+    assert ranking is not None
+    hot = ranking[:65536]
+    # Flash-Next needs all 33 added tokens, including <|im_start|> and
+    # both tool-call delimiters, in the distributed draft candidate set.
+    assert set(range(248044, 248077)) <= set(hot.tolist())
+    assert hot.unique().numel() == 65536
+    asset = (
+        Path(head_ops.__file__).resolve().parents[3]
+        / "assets"
+        / f"sm70_mtp_dynamic_vocab_qwen36_27b_tp{world}.pt"
+    )
+    original = head_ops._load_hot_ranking_any(str(asset))
+    assert original is not None
+    assert torch.equal(ranking[:33], torch.arange(248044, 248077))
+    assert torch.equal(
+        ranking[33:], original[(original < 248044) | (original > 248076)]
+    )
 
 
 @pytest.mark.parametrize("world", [1, 2, 4, 8])

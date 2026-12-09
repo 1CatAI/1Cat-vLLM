@@ -151,7 +151,18 @@ def test_scheduler_only_batches_sparse_compatible_state_groups(mixed_alignment):
         block_size=16,
         hash_block_size=16 if mixed_alignment else MAMBA_BLOCK_SIZE,
     )
-    assert scheduler.mamba_state_retention_interval == (None if mixed_alignment else 0)
+    assert scheduler.mamba_state_retention_interval == 0
+    if mixed_alignment:
+        # The cache can reuse this mixed layout at multiples of 26,112.
+        # An 8K chunk starting at 24,480 would cross the retained state.
+        request = SimpleNamespace(
+            num_computed_tokens=24480,
+            num_prompt_tokens=33500,
+            num_tokens=33500,
+            prefix_cache_boundaries=(),
+        )
+        assert scheduler.kv_cache_manager.coordinator.lcm_block_size == 26112
+        assert scheduler._mamba_block_aligned_split(request, 8160) == 1632
 
 
 def test_chunks_stop_at_every_mamba_state_boundary() -> None:

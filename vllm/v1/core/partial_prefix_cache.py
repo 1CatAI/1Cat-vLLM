@@ -146,6 +146,11 @@ class PartialPrefixCache:
         self._remove(key)
         return True
 
+    def touch(self, key: PartialKey) -> None:
+        """Make an entry the most recently used one; this is not a hit."""
+        if key in self.entries:
+            self.entries.move_to_end(key)
+
     def has_cold_evictable(self, protected: PartialEntry | None = None) -> bool:
         """True if at least one non-protected unhit entry can be evicted."""
         return any(
@@ -155,19 +160,25 @@ class PartialPrefixCache:
     def evict_one(self, protected: PartialEntry | None = None) -> bool:
         """Release the least wanted entry (unhit LRU first, then hit LRU).
 
+        Hit entries are held back only while their blocks add up to at most
+        half of ``max_blocks``; past that the hit LRU goes first. The entry at
+        the end of a turn is hit once, by the next turn of its conversation,
+        and never again. Without a bound the cache fills with such entries,
+        and every new entry is then the only unhit one and is released by the
+        next insert, before its own next turn arrives.
+
         Never evicts ``protected`` (e.g. an entry already matched for the
         in-progress ``allocate_slots`` call).
         """
         if not self.entries:
             return False
-        for key, entry in self.entries.items():
-            if entry is not protected and entry.hit_count == 0:
-                self._remove(key)
-                return True
-        for key, entry in self.entries.items():
-            if entry is not protected:
-                self._remove(key)
-                return True
+        hit_blocks = sum(e.num_blocks for e in self.entries.values() if e.hit_count)
+        hit_first = 2 * hit_blocks > self.max_blocks
+        for want_hit in (hit_first, not hit_first):
+            for key, entry in self.entries.items():
+                if entry is not protected and (entry.hit_count > 0) == want_hit:
+                    self._remove(key)
+                    return True
         return False
 
     def lookup(

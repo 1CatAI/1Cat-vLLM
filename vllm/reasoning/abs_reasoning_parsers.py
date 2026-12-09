@@ -130,6 +130,10 @@ class ReasoningParser:
         # By default, assume the parser cannot detect reasoning spans.
         return 0
 
+    def prepare_first_output_text(self, text: str, token_ids: Sequence[int]) -> str:
+        """Prepare the first generated chunk (or complete text) for parsing."""
+        return text
+
     @abstractmethod
     def extract_reasoning(
         self,

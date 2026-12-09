@@ -1,5 +1,95 @@
 # Qwen3.8 Flash Next NVFP4 on SM70
 
+## December 2026 shared-expert gate regression
+
+On four 32 GiB V100s, runtime 1.6.1 with NVIDIA Flash-Next NVFP4, TP4,
+DCP2, adaptive MTP5, prefix caching and four sequence slots returned a space
+and EOS for a 518-token chat after three failed spreadsheet tool calls.
+Greedy cold requests with output budgets of 63 and 64 had identical input
+IDs. At 63 the first token was `未` (log probability −0.324). At 64 the
+first token was a space (−1.487). Forcing a final prefill chunk of 266 rows
+reproduced the empty reply independently of the budget.
+
+The shared expert can defer its sigmoid gate above the stream-overlap
+threshold (256 rows by default). The NVFP4 consumer collected it only at
+320 rows and above, leaving the shared contribution ungated in between.
+The repair collects the pending gate for the full shared-prefill range and
+retains the 320-row threshold for the fused IPC reduction. A GPU regression
+checks the shared output against a sigmoid reference at both boundaries,
+inside the gap and with a lower overlap threshold. The old consumer failed
+four of six cases. All six passed with the repair.
+
+To replay the chat through a running server, set `BASE_URL` to its origin
+and `MODEL` to its served model name. The fixture uses non-thinking greedy
+decoding. Each request gets a fresh cache salt.
+
+```sh
+for budget in 63 64 512; do
+  jq --arg model "$MODEL" --arg salt "$(uuidgen)" --argjson n "$budget" \
+    '. + {model: $model, cache_salt: $salt, max_tokens: $n}' \
+    benchmarks/flashnext_prefill/tool_retry.json |
+    curl -fsS "$BASE_URL/v1/chat/completions" -H 'Content-Type: application/json' \
+      --data-binary @- | jq '.choices[0] | {message, token_ids, finish_reason}'
+done
+```
+
+The answer should say the sheet was read-only, the edit was unsaved and an
+editable copy or write permission is needed. The repaired build gave that
+answer at all four tested budgets (63, 64, 128, 512), on a warm repeat, in a
+four-request batch and at 8,198, 32,768 and 105,038 prompt tokens. All 33
+single-split probes started with `未保存成功`. The original conversation
+behind the repeated digits and trailing XML tags was unavailable for replay.
+
+A second reproducer asks the model to copy the ticket number `67382451`.
+It renders a 319-token prompt with the server's tokenizer, then sends those
+IDs to the completions endpoint. Run it on the Flash-Next server:
+
+```sh
+.venv/bin/python benchmarks/flashnext_prefill/check_ticket_number.py \
+  --base-url "$BASE_URL" --model "$MODEL" --trials 5
+```
+
+The script prints each answer and its longest run of a single digit. An
+incorrect number or a non-stop finish exits with status 1. On YMZX each old
+gate trial returned a wrong number. Four of five contained 23–24 consecutive
+zeros. The repaired gate returned the exact ticket number five times.
+Both gates answered correctly at 256 and 320 tokens in the boundary sweep.
+
+With the same workers and weights, changing the gate between cold requests
+raised strict passes from 15/56 to 44/56 on the mixed screen. The remaining
+12 answers added dates to lists or Markdown fences to JSON. On 38 regular
+chat requests with tool history and no forced chunk boundaries, the old
+gate answered 34 correctly and the repair answered all 38. For a 747-token
+chat the old first-token log probability favored a space (−0.575) and the
+answer was `1000`. With the repair the first token was `6` (−0.005) and
+the number was correct. In ten long-history continuations, the old gate gave
+nine blank replies and the repair gave none.
+
+In 16 paired chat-parser cases with controlled final prefill sizes, five old
+responses appended a visible `</think>` and requested a tool call after a
+prefilled, already complete answer. All five stopped cleanly with the repair.
+Three of these cases were replayed through streaming chat. All three exposed
+the same tag and tool call with the old gate and ended with `stop` with the
+repair. These probes establish a model-side source of spurious tags. They
+did not reproduce the customer's exact sequence of orphan closing tags.
+
+## Flash-Next MTP draft vocabulary
+
+The SM70 draft head uses a frequency ranking borrowed from the 27B model.
+Its first 65,536 entries omitted Flash-Next's `<|im_start|>`, `<tool_call>`
+and `</tool_call>`. The target can still emit these tokens, but the draft
+cannot propose them. With the 1.5.5 benchmark's eight concurrent 8K
+prompts, two 24,000-token fixed-length runs emitted 8,279 and 9,630
+`<|im_start|>` tokens after the first end marker. The benchmark requests
+`ignore_eos`. Decode throughput on this workload is sensitive to the
+draft's coverage of tokens encountered after a normal chat would stop.
+
+The default bundled ranking now reserves the tokenizer's 33 added tokens
+before taking the remaining most frequent entries. The total draft budget
+stays at 65,536 rows, distributed evenly across TP ranks. Explicit ranking
+files retain their caller-supplied order. This change applies to draft
+proposals; the target verifier still scores its full vocabulary.
+
 ## Status and ownership
 
 - Status: source bring-up, pinned-host PLE, native Qwen4Exp MTP, and

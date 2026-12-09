@@ -6,6 +6,7 @@ import torch
 from torch.nn.parameter import Parameter
 
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear import try_prepare_sm70_qpn2_linear
 from vllm.model_executor.layers.quantization import sm70_turbomind as sm70_tm
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsScheme,
@@ -28,6 +29,7 @@ logger = init_logger(__name__)
 class CompressedTensorsW4A16Fp4(CompressedTensorsScheme):
     def __init__(self):
         self.group_size = 16
+        self.qpn2_kernel = None
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -93,6 +95,9 @@ class CompressedTensorsW4A16Fp4(CompressedTensorsScheme):
         )
 
         if sm70_tm.is_exact_sm70_cuda(layer.weight, sm70_tm.format_enabled("nvfp4")):
+            self.qpn2_kernel = try_prepare_sm70_qpn2_linear(layer, self.group_size)
+            if self.qpn2_kernel is not None:
+                return
             logger.info_once(
                 "SM70 compressed-tensors NVFP4 TurboMind W4A16 dense path enabled."
             )
@@ -111,12 +116,27 @@ class CompressedTensorsW4A16Fp4(CompressedTensorsScheme):
 
         prepare_fp4_layer_for_marlin(layer)
 
+    def apply_fused_silu_and_mul(self, layer, x):
+        if self.qpn2_kernel is not None:
+            return self.qpn2_kernel.apply_fused_silu_and_mul(layer, x)
+        return None
+
+    def supports_direct_output(self, layer):
+        return self.qpn2_kernel is not None and self.qpn2_kernel.supports_direct_output(
+            layer
+        )
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.qpn2_kernel is not None:
+            return self.qpn2_kernel.apply_weights(layer, x, bias, output=output)
+        if output is not None:
+            raise ValueError("Direct output requires a prepared QPN2 projection.")
         if sm70_tm.has_prepared_linear(layer):
             return sm70_tm.apply_prepared_linear(layer, x, bias)
         return apply_fp4_marlin_linear(

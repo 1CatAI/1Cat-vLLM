@@ -361,6 +361,10 @@ class DelegatingParser(Parser):
         logprobs: list[Logprob] | None = None,
     ) -> list[ResponseOutputItem]:
         # First extract reasoning
+        if self._reasoning_parser is not None:
+            model_output = self._reasoning_parser.prepare_first_output_text(
+                model_output, model_output_token_ids
+            )
         reasoning, content = self.extract_reasoning(model_output, request)
 
         # Then parse tool calls from the content
@@ -685,6 +689,10 @@ class DelegatingParser(Parser):
             ):
                 state.reasoning_ended = True
 
+        if self._reasoning_parser is not None and not state.previous_token_ids:
+            delta_text = self._reasoning_parser.prepare_first_output_text(
+                delta_text, delta_token_ids
+            )
         current_text = state.previous_text + delta_text
         current_token_ids = state.previous_token_ids + delta_token_ids
         delta_message: DeltaMessage | None = None

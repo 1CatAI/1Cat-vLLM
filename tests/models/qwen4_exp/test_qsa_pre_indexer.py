@@ -10,7 +10,10 @@ from vllm.models.qwen4_exp.common.qsa_cache import (
     circular_qsa_slot_mapping,
     compressed_qsa_slot_mapping,
 )
-from vllm.models.qwen4_exp.nvidia.indexer_qsa import apply_qsa_rope
+from vllm.models.qwen4_exp.nvidia.indexer_qsa import (
+    _unfused_gemma_rmsnorm,
+    apply_qsa_rope,
+)
 from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
@@ -49,6 +52,17 @@ def _gemma_rmsnorm(
         input_float.square().mean(dim=-1, keepdim=True) + eps
     )
     return (normalized * (1.0 + weight.float())).to(input_.dtype)
+
+
+def test_unfused_indexer_norm_on_volta():
+    if not current_platform.is_device_capability(70):
+        pytest.skip("Volta indexer fallback")
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(7, 256, generator=gen, device="cuda", dtype=torch.float16)
+    x = x[:, :128]
+    w = torch.linspace(-0.9, 1.1, 128, device=x.device, dtype=x.dtype)
+    expected = _gemma_rmsnorm(x, w, 1e-6)
+    torch.testing.assert_close(_unfused_gemma_rmsnorm(x, w, 1e-6), expected)
 
 
 def _make_block_table(block_counts):
@@ -306,3 +320,35 @@ def test_qsa_fused_pre_indexer_matches_unfused(
     torch.testing.assert_close(
         fused_compressed, unfused_compressed, rtol=RTOL, atol=ATOL
     )
+
+
+def test_hc_row_prefill_prepares_packed_qkv_inside_attention(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.models.qwen4_exp.nvidia import qsa
+
+    layer = Mock(spec=qsa.Qwen4ExpQSAAttention)
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 8
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"attn": layer}),
+    )
+    packed = torch.randn(65, 48, dtype=torch.float16)
+    positions = torch.arange(len(packed))
+    side = torch.empty(65, 8)
+    out = torch.empty(65, 2, 8)
+    q, gate, k, v = packed.split([16, 16, 8, 8], dim=-1)
+    layer._project_qkv_gate.return_value = q, k, v, gate
+    qsa.qwen4_exp_qsa_with_output(
+        side, positions, packed, packed, packed, out, None, "attn", True
+    )
+    layer._project_qkv_gate.assert_called_once_with(packed, positions)
+    _, _, actual_q, actual_k, actual_v, actual_out, actual_gate = (
+        layer._run_qsa.call_args.args
+    )
+    torch.testing.assert_close(actual_q, q.view(65, 2, 8))
+    torch.testing.assert_close(actual_k, k.view(65, 1, 8))
+    torch.testing.assert_close(actual_v, v.view(65, 1, 8))
+    assert actual_out is out and actual_gate is gate

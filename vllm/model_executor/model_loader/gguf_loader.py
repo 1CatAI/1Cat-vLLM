@@ -149,6 +149,10 @@ class GGUFModelLoader(BaseModelLoader):
             local = self._prepare_weights(model_config)
             self._native_adapter = adapter
             self._native_tensors = gguf_tensor_index(gguf_shard_paths(local))
+            if hasattr(adapter, "expand_shared_inputs"):
+                self._native_tensors = adapter.expand_shared_inputs(
+                    self._native_tensors
+                )
             return adapter.build_name_map(self._native_tensors)
         # Get text config to handle both nested (multimodal) and flat
         # (text-only) config structures. For multimodal models like
@@ -387,6 +391,13 @@ class GGUFModelLoader(BaseModelLoader):
         model_name_or_path: str,
         gguf_to_hf_name_map: dict[str, str],
     ) -> dict[str, str]:
+        if (tensors := getattr(self, "_native_tensors", None)) is not None:
+            from vllm.transformers_utils.gguf_tensor_reader import quant_type_name
+
+            return {
+                name: quant_type_name(tensors[raw].tensor_type)
+                for raw, name in gguf_to_hf_name_map.items()
+            }
         gguf_files = self._get_all_gguf_files(model_name_or_path)
         weight_type_map = {}
         for f in gguf_files:

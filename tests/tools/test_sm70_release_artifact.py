@@ -14,6 +14,12 @@ from tools.check_sm70_release_artifact import ArtifactError, check_wheel
 
 REQUIRED_MEMBERS = [
     "vllm/_C.abi3.so",
+    "vllm/_moe_C.abi3.so",
+    "vllm/_sm70_flashnext_prefill_C.cpython-312-x86_64-linux-gnu.so",
+    "vllm/_sm70_27b_prefill_C.cpython-312-x86_64-linux-gnu.so",
+    "vllm/assets/sm70_mtp_dynamic_vocab_qwen36_27b_tp2.pt",
+    "vllm/assets/sm70_mtp_dynamic_vocab_qwen36_27b_tp4.pt",
+    "1cat_vllm-0.0.0.data/scripts/serve_flash_next_nvfp4_v100.sh",
     "vllm/_C_stable_libtorch.abi3.so",
     "vllm/_sm70_sampler_C.abi3.so",
     "vllm/_sm70_exact_reduce_C.cpython-312-x86_64-linux-gnu.so",
@@ -52,6 +58,10 @@ def test_complete_sm70_wheel_manifest_passes(tmp_path: Path) -> None:
     "missing",
     [
         "vllm/_sm70_sampler_C.abi3.so",
+        "vllm/_moe_C.abi3.so",
+        "vllm/_sm70_27b_prefill_C.cpython-312-x86_64-linux-gnu.so",
+        "vllm/assets/sm70_mtp_dynamic_vocab_qwen36_27b_tp4.pt",
+        "1cat_vllm-0.0.0.data/scripts/serve_flash_next_nvfp4_v100.sh",
         "flash_qla/ops/gated_delta_rule/chunk/sm70/flash_qla_sm70_gdn_strided.so",
     ],
 )
@@ -60,6 +70,14 @@ def test_missing_companion_extension_fails_closed(tmp_path: Path, missing: str) 
     write_wheel(wheel, [member for member in REQUIRED_MEMBERS if member != missing])
 
     with pytest.raises(ArtifactError, match="missing"):
+        check_wheel(wheel, inspect_dynamic=False)
+
+
+@pytest.mark.parametrize("member", ["vllm/__pycache__/mod.cpython-312.pyc", "mod.pyc"])
+def test_build_host_bytecode_is_rejected(tmp_path: Path, member: str) -> None:
+    wheel = tmp_path / "stale-bytecode.whl"
+    write_wheel(wheel, [*REQUIRED_MEMBERS, member])
+    with pytest.raises(ArtifactError, match="build-host Python bytecode"):
         check_wheel(wheel, inspect_dynamic=False)
 
 

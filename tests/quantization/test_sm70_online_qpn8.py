@@ -360,3 +360,34 @@ def test_mtp_draft_qpn8_fc_and_fused_gated_silu(monkeypatch):
 
     layer.prefix = "mtp.fc"
     assert UnquantizedLinearMethod().apply_fused_silu_and_mul(layer, x) is None
+
+
+@pytest.mark.parametrize("loader", ["modelopt", "compressed-tensors"])
+def test_mixed_target_mtp_draft_follows_decoder_mlp_precision(loader):
+    from vllm.model_executor.models.qwen3_5_mtp import _mixed_target_has_nvfp4_mlp
+
+    targets = [
+        f"model.language_model.layers.{index}.mlp.{role}_proj"
+        for index in range(2)
+        for role in ("gate", "up", "down")
+    ]
+
+    def configuration(names):
+        if loader == "modelopt":
+            return {"quantized_layers": {n: {"quant_algo": "NVFP4"} for n in names}}
+        return {
+            "config_groups": {
+                "group_1": {"format": "nvfp4-pack-quantized", "targets": names}
+            }
+        }
+
+    assert _mixed_target_has_nvfp4_mlp(configuration(targets), 2)
+    assert not _mixed_target_has_nvfp4_mlp(
+        configuration(targets[:-1] + ["lm_head", "visual.layers.1.mlp.down_proj"]), 2
+    )
+    wrong_group = configuration(targets)
+    if loader == "modelopt":
+        wrong_group["quantized_layers"][targets[0]]["group_size"] = 32
+    else:
+        wrong_group["config_groups"]["group_1"]["weights"] = {"group_size": 32}
+    assert not _mixed_target_has_nvfp4_mlp(wrong_group, 2)

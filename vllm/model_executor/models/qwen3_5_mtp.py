@@ -486,6 +486,37 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         return loaded_params
 
 
+def _mixed_target_has_nvfp4_mlp(config: dict, num_layers: int) -> bool:
+    """Recognize a mixed checkpoint with native NVFP4 text MLPs throughout."""
+    if num_layers <= 0:
+        return False
+    # ModelOpt declares codecs per tensor. Compressed-tensors declares them
+    # per group. Avoid inferring text weight precision from the head or vision.
+    targets = {
+        name
+        for name, spec in (config.get("quantized_layers") or {}).items()
+        if spec.get("quant_algo") in {"NVFP4", "W4A16_NVFP4"}
+        and spec.get("group_size", 16) == 16
+    }
+    for group in (config.get("config_groups") or {}).values():
+        weights = group.get("weights") or {}
+        if (
+            group.get("format") == "nvfp4-pack-quantized"
+            and weights.get("group_size", 16) == 16
+        ):
+            targets.update(group.get("targets") or ())
+    projections = set()
+    for name in targets:
+        match = re.fullmatch(
+            r"(?:(?:model|language_model|text_model)\.)*layers\.(\d+)\.mlp\."
+            r"(gate_proj|up_proj|down_proj)",
+            name,
+        )
+        if match and int(match[1]) < num_layers:
+            projections.add((int(match[1]), match[2]))
+    return len(projections) == 3 * num_layers
+
+
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
@@ -569,6 +600,17 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal, SupportsPP):
                 if isinstance(quant_cfg, dict)
                 else getattr(quant_cfg, "quant_algo", None)
             )
+            if (
+                isinstance(quant_cfg, dict)
+                and (fmt == "mixed-precision" or algo == "MIXED_PRECISION")
+                and _mixed_target_has_nvfp4_mlp(
+                    quant_cfg,
+                    getattr(
+                        vllm_config.model_config.hf_text_config, "num_hidden_layers", 0
+                    ),
+                )
+            ):
+                return True
             if fmt == "nvfp4-pack-quantized" or str(algo).upper() == "NVFP4":
                 return True
         return False

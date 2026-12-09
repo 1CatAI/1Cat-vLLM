@@ -60,7 +60,14 @@ def test_gather_rows_into_rejects_invalid_capacity(monkeypatch):
 @pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize(
     "rows,accepted",
-    [(4095, False), (4096, True), (4097, True), (16384, True), (16385, False)],
+    [
+        (319, False),
+        (320, True),
+        (321, True),
+        (4096, True),
+        (16384, True),
+        (16385, False),
+    ],
 )
 def test_prefill_admission_preserves_mtp_precision_policy(
     monkeypatch, reduced, rows, accepted
@@ -105,7 +112,9 @@ def test_single_attention_partial_uses_fp32_transport(monkeypatch):
         return value[:1024]
 
     monkeypatch.setattr(
-        distributed, "get_tp_group", lambda: NS(reduce_scatter=reduce_scatter)
+        distributed,
+        "get_tp_group",
+        lambda: NS(world_size=4, reduce_scatter=reduce_scatter),
     )
     monkeypatch.setattr(peer, "current_runtime_resources", lambda: {})
     monkeypatch.setattr(
@@ -137,7 +146,7 @@ def test_peer_fallback_keeps_unrounded_moe_sum(monkeypatch, separate):
         seen.append(source)
         return torch.zeros(1024, 2560)
 
-    group = NS(reduce_scatter=reduce_scatter)
+    group = NS(world_size=4, reduce_scatter=reduce_scatter)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: group)
     monkeypatch.setattr(peer, "current_runtime_resources", lambda: {})
     monkeypatch.setattr(hc, "hc_combine_norm", lambda h, *args: (h, h))
@@ -190,7 +199,7 @@ def test_runner_partials_preserve_producer_storage_and_reject_reduced(reduced, z
 def test_compiled_separate_partials_keep_both_producers_live(monkeypatch):
     from vllm import distributed
 
-    group = NS()
+    group = NS(world_size=4)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: group)
 
     def combine(hidden, first, second, *args):
@@ -198,7 +207,12 @@ def test_compiled_separate_partials_keep_both_producers_live(monkeypatch):
         output = hidden + block.repeat(1, 4)
         return output, output.clone()
 
-    owner = NS(group=group, can_use=lambda *args: True, combine_norm=combine)
+    owner = NS(
+        group=group,
+        consume_rs_prestaged=lambda *_: (False, False, False),
+        can_use=lambda *args: True,
+        combine_norm=combine,
+    )
     monkeypatch.setattr(
         peer, "current_runtime_resources", lambda: {"hc_prefill_peer": owner}
     )
@@ -237,7 +251,7 @@ def test_compiled_separate_partials_keep_both_producers_live(monkeypatch):
 def test_peer_borrows_only_the_current_engines_owner(monkeypatch):
     from vllm import distributed
 
-    group = NS()
+    group = NS(world_size=4)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: group)
     calls = []
 
@@ -246,7 +260,12 @@ def test_peer_borrows_only_the_current_engines_owner(monkeypatch):
             calls.append(number)
             return hidden + number, hidden + number
 
-        return NS(group=group, can_use=lambda *args: True, combine_norm=execute)
+        return NS(
+            group=group,
+            consume_rs_prestaged=lambda *_: (False, False, False),
+            can_use=lambda *args: True,
+            combine_norm=execute,
+        )
 
     engines = [NS(), NS()]
     for number, cfg in enumerate(engines, 1):
@@ -307,7 +326,9 @@ def test_ragged_rows_pad_only_the_carrier_and_do_not_alias_input(monkeypatch):
     outputs = []
     for rank in range(4):
         monkeypatch.setattr(
-            distributed, "get_tp_group", lambda rank=rank: NS(rank_in_group=rank)
+            distributed,
+            "get_tp_group",
+            lambda rank=rank: NS(rank_in_group=rank, world_size=4),
         )
         outputs.append(peer._shard_rows(source))
     expected = torch.cat((source.clone(), torch.zeros(3, 2, dtype=source.dtype)))
@@ -324,7 +345,16 @@ def test_peer_native_allocation_follows_loading_cache_release(monkeypatch):
     owner = model.Qwen4ExpForCausalLM.__new__(model.Qwen4ExpForCausalLM)
     nn.Module.__init__(owner)
     owner.model_config = NS(dtype=torch.half)
-    owner.vllm_config = NS(kernel_config=NS(hc_weight_storage="sharded"))
+    owner.config = NS(hidden_size=2560)
+    owner.vllm_config = NS(
+        lora_config=None,
+        kernel_config=NS(
+            hc_weight_storage="sharded",
+            sm70_fp8=NS(qpn8=False),
+            sm70_hcx_diagnostics=True,
+            sm70_mtp_bounded_target_head=False,
+        ),
+    )
     owner._hc_prefill_sequence_qualified = True
     owner.model = nn.Module()
     owner.model.start_layer = 0

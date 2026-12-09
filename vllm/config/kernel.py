@@ -909,14 +909,14 @@ class KernelConfig:
     write into one SM70 launch for decode batches."""
 
     sm70_draft_hot_vocab: int = 0
-    """Greedy MTP drafts choose among this many lowest token ids (BPE merge
-    order) spread evenly across TP ranks; 0 keeps the full vocabulary. Only
-    the draft proposal changes; verification still uses the full head."""
+    """Maximum number of vocabulary rows used by the greedy MTP draft head.
+    Zero keeps the full draft vocabulary. Verification uses the full target
+    head for every setting."""
 
     sm70_draft_hot_vocab_ids: str = ""
-    """Optional file of token ids ranked most frequent first (.npy or one id
-    per line). With ``sm70_draft_hot_vocab`` > 0, the draft keeps the first
-    that many ranked ids, each rank reading its own vocabulary shard."""
+    """Optional draft token ranking (.pt, .npy or one integer ID per line).
+    The default Flash-Next TP2/TP4 ranking reserves control tokens first.
+    The Qwen4 profile selects its own BPE and special-token ranking."""
 
     sm70_mtp_draft_qpn8: bool = True
     """Requantize the Qwen3.5/3.8 native MTP drafter's decoder projections to

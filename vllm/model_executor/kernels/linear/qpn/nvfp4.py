@@ -3,7 +3,7 @@
 """SM70 weight-only NVFP4 kernels using the common linear kernel lifecycle."""
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.nn.parameter import Parameter
@@ -18,6 +18,9 @@ from vllm.model_executor.kernels.linear.nvfp4.base import (
 from vllm.model_executor.layers.quantization import sm70_turbomind as sm70_tm
 from vllm.platforms import current_platform
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 logger = init_logger(__name__)
 
 
@@ -31,6 +34,33 @@ class Sm70NvFp4LinearLayerConfig(NvFp4LinearLayerConfig):
     qpn4_qualified: bool
     gated_silu: bool
     dense_gated_silu: bool = False
+
+    @classmethod
+    def from_layer(cls, layer: Any, cfg: "VllmConfig") -> "Sm70NvFp4LinearLayerConfig":
+        from vllm.model_executor.models.config import (
+            sm70_nvfp4_down_qualified,
+            sm70_nvfp4_gate_up_qualified,
+            sm70_nvfp4_projection_qualified,
+            sm70_nvfp4_qpn4_qualified,
+        )
+
+        policy = cfg.kernel_config.sm70_nvfp4
+        prefix = getattr(layer, "prefix", "")
+        dense_gated = bool(
+            sm70_nvfp4_gate_up_qualified(layer)
+            and sm70_tm.format_option("nvfp4", "gated_silu")
+        )
+        qpn4_role = sm70_nvfp4_down_qualified(layer) or dense_gated
+        return cls(
+            input_size=layer.input_size_per_partition,
+            output_size=layer.output_size_per_partition,
+            weight_shape=tuple(layer.weight.shape),
+            policy=policy,
+            qpn2_qualified=sm70_nvfp4_projection_qualified(prefix),
+            qpn4_qualified=(qpn4_role and sm70_nvfp4_qpn4_qualified(cfg)),
+            gated_silu=prefix.rsplit(".", 1)[-1] == "gate_up_proj",
+            dense_gated_silu=dense_gated,
+        )
 
 
 def compact_scales_allowed(policy: Sm70NvFp4Config) -> bool:
@@ -164,7 +194,7 @@ class TurboMindNvFp4LinearKernel(NvFp4LinearKernel):
     @classmethod
     def can_implement(cls, config):
         if not isinstance(config, Sm70NvFp4LinearLayerConfig):
-            return False, "requires weight-only compressed-tensors NVFP4 layout"
+            return False, "requires a normalized weight-only NVFP4 layout"
         return True, None
 
     def process_weights_after_loading(self, layer):

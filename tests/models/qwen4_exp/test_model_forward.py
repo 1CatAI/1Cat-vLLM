@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from vllm.models.qwen4_exp.nvidia import model as qwen4_exp_model
+from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpForCausalLM,
@@ -16,12 +17,28 @@ from vllm.models.qwen4_exp.nvidia.model import (
 )
 
 
+@pytest.mark.parametrize("hidden,compiled_threshold", [(2048, 0), (2560, 2048)])
+def test_compiled_prefill_peer_rows_are_ready(hidden, compiled_threshold):
+    owner = SimpleNamespace(hidden_size=hidden, _defer_ag_peers_min_m=2048)
+
+    def project(x):
+        return x + GatedResidual._prefill_peer_pull_threshold(owner)
+
+    x = torch.tensor(1)
+    assert project(x).item() == 2049
+    compiled = torch.compile(project, backend="eager", fullgraph=True)
+    assert compiled(x).item() == 1 + compiled_threshold
+
+
 @pytest.mark.parametrize(
     "rows,expected",
     [
         (0, False),
         (5, False),
-        (4095, False),
+        (319, False),
+        (320, True),
+        (321, True),
+        (4095, True),
         (4096, True),
         (4097, True),
         (4098, True),
@@ -53,6 +70,75 @@ def test_hc_sequence_prefill_entry_boundaries(monkeypatch, rows, expected):
     assert not select(owner, ids, None, None, {"deepstack_input_embeds": object()})
     owner._hc_prefill_sequence_qualified = False
     assert not select(owner, ids, None, None, {})
+
+
+@pytest.mark.parametrize("tap, expected", [("block_input", 3), ("mlp_input", 7)])
+def test_prefill_auxiliary_tap_survives_peer_bank_reuse(monkeypatch, tap, expected):
+    from vllm.models.qwen4_exp.nvidia import sm70_hc_prefill_peer as peer
+
+    bank = torch.zeros(4, 8)
+    pending: list[int] = []
+
+    def project(hidden, value):
+        pending[:] = [value]
+        return hidden, bank, torch.zeros_like(hidden)
+
+    owner = SimpleNamespace(wait_ag_peers_ready=lambda: bank.fill_(pending.pop()))
+    monkeypatch.setattr(
+        peer, "current_runtime_resources", lambda: {"hc_prefill_peer": owner}
+    )
+    monkeypatch.setattr(peer, "hc_sequence_snapshot", peer._snapshot_sequence_rows)
+    layer = SimpleNamespace(
+        ple=None,
+        layer_type="full_attention",
+        attn_hyper_connection=SimpleNamespace(
+            sequence_parallel_mix=lambda hidden: project(hidden, 3)
+        ),
+        self_attn=lambda hidden_states, **kwargs: hidden_states,
+        mlp_hyper_connection=SimpleNamespace(
+            sequence_parallel_combine_and_mix=lambda hidden, *args: project(hidden, 7)
+        ),
+        mlp=nn.Identity(),
+    )
+    snapshots: list[torch.Tensor] = []
+    Qwen4ExpDecoderLayer.forward(
+        layer,
+        bank.clone(),
+        None,
+        None,
+        torch.arange(3),
+        input_ids=None,
+        query_start_loc=None,
+        ngram_context=None,
+        hc_sequence_parallel=True,
+        aux_out=snapshots,
+        aux_tap_mode=tap,
+    )
+    bank.fill_(99)
+    assert len(snapshots) == 1
+    torch.testing.assert_close(snapshots[0], torch.full((3, 8), float(expected)))
+
+
+def test_hc_prefill_keeps_moe_planes_for_the_row_owner(monkeypatch):
+    from vllm.compilation import sm70_decode_graph
+
+    hidden = torch.ones(320, 4)
+    routed, shared = hidden * 2, hidden * 3
+    block = SimpleNamespace(
+        _sm70_hcx_fused_moe_name="test",
+        is_sequence_parallel=False,
+        experts=SimpleNamespace(
+            is_internal_router=True,
+            forward_partials=lambda x, logits: (routed, shared),
+        ),
+    )
+    monkeypatch.setattr(
+        sm70_decode_graph, "use_sm70_decode_graph_semantics", lambda: True
+    )
+    first, second = qwen4_exp_model.Qwen4ExpSparseMoeBlock.forward_partials(
+        block, hidden, hc_sequence_parallel=True
+    )
+    assert first is routed and second is shared
 
 
 def test_hc_sequence_prefill_embedding_dtype_and_missing_context(monkeypatch):
@@ -237,11 +323,12 @@ def test_qsa_model_shares_one_topk_indices_buffer(monkeypatch) -> None:
         parallel_config=SimpleNamespace(
             eplb_config=SimpleNamespace(num_redundant_experts=0),
             decode_context_parallel_size=1,
+            dcp_comm_backend="ag_rs",
             tensor_parallel_size=4,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         cache_config=SimpleNamespace(cache_dtype="float16"),
-        compilation_config=SimpleNamespace(mode=0),
+        compilation_config=SimpleNamespace(mode=0, cudagraph_capture_sizes=[]),
         speculative_config=None,
     )
 
@@ -263,7 +350,7 @@ def test_qsa_model_shares_one_topk_indices_buffer(monkeypatch) -> None:
         layer for layer in dcp_model.layers if layer.layer_type == "full_attention"
     ]
     assert dcp_model.dcp_local_indices_buffer.shape == (16, 11)
-    assert dcp_model.dcp_partial_output_buffer.shape == (16, 4, 16)
+    assert dcp_model.dcp_partial_output_buffer.shape == (128, 4, 16)
     assert dcp_model.dcp_partial_lse_buffer.shape == (16, 4)
     assert all(
         layer.dcp_local_indices_buffer is dcp_model.dcp_local_indices_buffer

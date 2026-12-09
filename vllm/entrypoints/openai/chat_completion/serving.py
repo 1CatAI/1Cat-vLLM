@@ -198,12 +198,13 @@ class _PrefixCacheBoundaries:
         kwargs = _PrefixCacheBoundaries._normalize_kwargs(
             tokenizer, chat_template, kwargs
         )
+        if chat_template is not None:
+            kwargs["chat_template"] = chat_template
         try:
             return _token_list(
                 tokenizer.apply_chat_template(
                     messages,
                     tools=tools,
-                    chat_template=chat_template,
                     add_generation_prompt=generation,
                     tokenize=True,
                     **kwargs,
@@ -1477,7 +1478,10 @@ class OpenAIServingChat(OpenAIServing):
                     continue
                 if reasoning_parser is not None:
                     raw_reasoning, raw_content = reasoning_parser.extract_reasoning(
-                        full_raw_text, request=request
+                        reasoning_parser.prepare_first_output_text(
+                            full_raw_text, generated_ids_per_choice[i]
+                        ),
+                        request=request,
                     )
                 else:
                     raw_reasoning, raw_content = None, full_raw_text
@@ -1885,7 +1889,10 @@ class OpenAIServingChat(OpenAIServing):
                             text = previous_texts[i]
                             if reasoning_parser is not None:
                                 _, content = reasoning_parser.extract_reasoning(
-                                    text, request=request
+                                    reasoning_parser.prepare_first_output_text(
+                                        text, generated_ids_per_choice[i]
+                                    ),
+                                    request=request,
                                 )
                                 text = content or ""
                             if (
@@ -2290,7 +2297,10 @@ class OpenAIServingChat(OpenAIServing):
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning(
-                    output.text, request=request
+                    reasoning_parser.prepare_first_output_text(
+                        output.text, output.token_ids
+                    ),
+                    request=request,
                 )
                 raw_reasoning = reasoning
                 if not request.include_reasoning:

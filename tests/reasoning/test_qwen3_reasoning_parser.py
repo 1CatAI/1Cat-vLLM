@@ -373,3 +373,45 @@ def test_reasoning_thinking_disabled(
 
     assert reasoning == expected_reasoning
     assert content == expected_content
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_special_reasoning_end_at_start_of_disabled_answer(thinking):
+    from unittest.mock import Mock
+
+    from vllm.parser.abstract_parser import DelegatingParser
+
+    tokenizer = Mock()
+    tokenizer.get_vocab.return_value = {"<think>": 7, "</think>": 8}
+    tokenizer.all_special_ids = [7, 8]
+    kwargs = {"enable_thinking": thinking}
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(
+        tokenizer, chat_template_kwargs=kwargs
+    )
+    answer = "</think>13519273"
+    expected = answer if thinking else "13519273"
+    assert parser.prepare_first_output_text(answer, [8, 1]) == expected
+    assert parser.prepare_first_output_text(answer, [1, 2]) == answer
+    assert parser.prepare_first_output_text("literal </think>", [1, 8]) == (
+        "literal </think>"
+    )
+    if thinking:
+        return
+
+    request = ChatCompletionRequest(
+        messages=[], model="test", chat_template_kwargs=kwargs
+    )
+    for chunks in (
+        [(answer, [8, 1])],
+        [("</think>", [8]), ("13519273", [1])],
+        [("", []), (answer, [8, 1])],
+    ):
+        stream = DelegatingParser(tokenizer)
+        stream.reasoning_parser = parser
+        parts = [
+            stream.parse_delta(text, ids, request, prompt_token_ids=[7, 8])
+            for text, ids in chunks
+        ]
+        assert "".join(part.content or "" for part in parts if part) == "13519273"
+        literal = stream.parse_delta("</think>", [8], request)
+        assert literal is not None and literal.content == "</think>"

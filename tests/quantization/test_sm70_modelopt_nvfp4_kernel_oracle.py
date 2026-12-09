@@ -62,11 +62,13 @@ def _make_modelopt_layer(n: int, k: int, seed: int):
     return packed, weight_scale, weight_scale_2, w_ref
 
 
-def _build_layer(quant_method: str, n: int, k: int, tensors, device):
+def _build_layer(quant_method: str, n: int, k: int, tensors, device, *, qpn2=False):
     packed, weight_scale, weight_scale_2, _ = tensors
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29581")
-    with set_current_vllm_config(VllmConfig()):
+    config = VllmConfig()
+    config.kernel_config.sm70_nvfp4.qpn2 = qpn2
+    with set_current_vllm_config(config):
         try:
             init_distributed_environment(
                 world_size=1,
@@ -90,7 +92,7 @@ def _build_layer(quant_method: str, n: int, k: int, tensors, device):
             n,
             bias=False,
             quant_config=qc,
-            prefix="oracle",
+            prefix="renamed.layers.0.mlp.down_proj" if qpn2 else "oracle",
             params_dtype=torch.float16,
         ).to(device)
         for pname, param in lin.named_parameters():
@@ -146,3 +148,51 @@ def test_sm70_modelopt_nvfp4_kernel_matches_independent_reference(
     assert abs(ratio - 1.0) < 0.02, f"output scale ratio {ratio} (convention error?)"
     assert cos > 0.999, f"cosine {cos} (kernel arithmetic error?)"
     assert rel < max(5.0 * rel_floor, 5e-3), f"rel err {rel} vs fp16 floor {rel_floor}"
+
+
+@pytest.mark.parametrize("loader", ["NVFP4", "W4A16_NVFP4", "ct_w4a16"])
+def test_compatible_nvfp4_loaders_reuse_qpn2(loader):
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        CompressedTensorsW4A16Fp4,
+    )
+
+    n, k = 512, 1024
+    packed, scales, multiplier, w_ref = tensors = _make_modelopt_layer(n, k, seed=1)
+    device = torch.device("cuda:0")
+    if loader == "ct_w4a16":
+        layer = torch.nn.Module()
+        layer.prefix = "renamed.layers.0.mlp.down_proj"
+        layer.params_dtype = torch.float16
+        layer.input_size_per_partition = k
+        layer.output_size_per_partition = n
+        layer.weight_packed = torch.nn.Parameter(packed.to(device), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(scales.to(device), requires_grad=False)
+        layer.weight_global_scale = torch.nn.Parameter(
+            multiplier.reciprocal().to(device), requires_grad=False
+        )
+        method = CompressedTensorsW4A16Fp4()
+        config = VllmConfig()
+        config.kernel_config.sm70_nvfp4.qpn2 = True
+        with set_current_vllm_config(config):
+            method.process_weights_after_loading(layer)
+    else:
+        layer = _build_layer(loader, n, k, tensors, device, qpn2=True)
+        method = layer.quant_method
+
+    assert layer.sm70_nvfp4_qpn2
+    assert method.supports_direct_output(layer)
+    x = torch.randn(129, k, device=device, dtype=torch.float16)
+    for rows in (1, 5, 10, 20, 32, 33, 128, 129):
+        expected = x[:rows].float() @ w_ref.to(device).T
+        output = x.new_empty(rows, n)
+        actual = method.apply_weights(layer, x[:rows], output=output)
+        assert actual.data_ptr() == output.data_ptr()
+        actual = actual.float()
+        assert actual.isfinite().all()
+        assert (actual - expected).norm() / expected.norm() < 0.005
+        assert (
+            torch.nn.functional.cosine_similarity(
+                actual.flatten(), expected.flatten(), dim=0
+            )
+            > 0.999
+        )

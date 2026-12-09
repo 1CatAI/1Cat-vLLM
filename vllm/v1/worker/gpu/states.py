@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Iterable
+
 import numpy as np
 import torch
 
@@ -137,6 +139,13 @@ class RequestState:
         self.index_to_req_id.pop(req_idx, None)
         self.free_indices.append(req_idx)
         return req_idx
+
+    def has_prefill_continuation(self, request_ids: Iterable[str]) -> bool:
+        for req_id in request_ids:
+            index = self.req_id_to_index[req_id]
+            if 0 < self.num_computed_prefill_tokens[index] < self.prefill_len.np[index]:
+                return True
+        return False
 
     def is_prefilling(self, idx_mapping_np: np.ndarray) -> np.ndarray:
         return (

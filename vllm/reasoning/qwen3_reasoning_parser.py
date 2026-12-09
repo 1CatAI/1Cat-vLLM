@@ -54,13 +54,27 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         self._tool_call_end_token_id = self.vocab.get(self._tool_call_end_tag)
 
         special_ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
+        self._end_is_special = self.end_token_id in special_ids
         self._boundary_is_special = bool(
-            (self.end_token_id is not None and self.end_token_id in special_ids)
+            self._end_is_special
             or (
                 self._tool_call_token_id is not None
                 and self._tool_call_token_id in special_ids
             )
         )
+
+    def prepare_first_output_text(self, text: str, token_ids: Sequence[int]) -> str:
+        # Qwen4's template has already closed thinking. Its tokenizer keeps
+        # special tokens for tool parsing, so a second structural end may
+        # otherwise become visible. Ordinary tokens spelling the tag are text.
+        if (
+            not self.thinking_enabled
+            and self._end_is_special
+            and len(token_ids) > 0
+            and token_ids[0] == self.end_token_id
+        ):
+            return text.removeprefix(self.end_token)
+        return text
 
     def adjust_request(
         self, request: "ChatCompletionRequest | ResponsesRequest"

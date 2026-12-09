@@ -52,7 +52,7 @@ def _topk_log_softmax_kernel(
     tl.store(output_ptr + req_idx * topk + k_offset, o, mask=k_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["token_ids_ptr"])
 def _ranks_kernel(
     output_ptr,
     logits_ptr,

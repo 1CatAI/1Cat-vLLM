@@ -16,7 +16,10 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit(do_not_specialize=["L"])
+@triton.jit(
+    do_not_specialize=["L"],
+    do_not_specialize_on_alignment=["stride_a_tok", "stride_b_tok"],
+)
 def _fused_post_conv_kernel(
     # ---- inputs ----
     mixed_qkv_ptr,  # [L, qkv_dim] conv'd output (contiguous)

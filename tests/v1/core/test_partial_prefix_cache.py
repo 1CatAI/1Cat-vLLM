@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +75,26 @@ def test_eviction_releases_block_references():
     assert pool.get_num_free_blocks() == free_before
 
 
+def test_eviction_takes_hit_entries_first_once_they_hold_half_the_cache():
+    pool = BlockPool(num_gpu_blocks=17, enable_caching=True, hash_block_size=4)
+    cache = PartialPrefixCache(block_pool=pool, max_blocks=8)
+
+    def key(i):
+        return (None, (i,), None, 0, ())
+
+    # Four turns, each hit once by the turn after it and never again.
+    for i in range(4):
+        cache.insert(_entry(pool, key(i), 1, ready_step=0))
+        assert cache.lookup(None, [i], 0, 1, None, 0, current_step=1) is not None
+    # Two new turns. Each has to stay until its own next turn, so the oldest
+    # hit entries go, not the entry that was inserted just before.
+    cache.insert(_entry(pool, key(10), 1, ready_step=0))
+    cache.insert(_entry(pool, key(11), 1, ready_step=0))
+    assert cache.contains(key(10)) and cache.contains(key(11))
+    assert not cache.contains(key(0)) and not cache.contains(key(1))
+    assert cache.num_blocks == 8
+
+
 def _request(boundaries):
     return Request(
         request_id="r",
@@ -116,10 +137,11 @@ class _Tokenizer:
 
 
 @pytest.mark.parametrize("thinking", [False, True])
-def test_chat_boundaries_end_messages_and_system_prompt(thinking):
+@pytest.mark.parametrize("system_words", [60, 61])
+def test_chat_boundaries_end_messages_and_system_prompt(thinking, system_words):
     tokenizer = _Tokenizer()
     messages = [
-        {"role": "system", "content": "be brief please"},
+        {"role": "system", "content": "brief " * system_words},
         {"role": "user", "content": "hello there"},
     ]
     kwargs = {"enable_thinking": thinking, "add_generation_prompt": True}
@@ -130,13 +152,41 @@ def test_chat_boundaries_end_messages_and_system_prompt(thinking):
     boundaries = _PrefixCacheBoundaries()(tokenizer, request, prompt, None, kwargs)
     system_end = len(tokenizer.apply_chat_template(messages[:1]))
     last_message_end = len(tokenizer.apply_chat_template(messages))
-    assert boundaries == [system_end, last_message_end]
+    # The fake tokenizer adds three tokens for the message markers.
+    expected = (
+        [system_end, last_message_end] if system_end >= 64 else [last_message_end]
+    )
+    assert boundaries == expected
 
 
 def test_chat_boundaries_skip_prompts_that_do_not_match():
     tokenizer = _Tokenizer()
     request = SimpleNamespace(messages=[{"role": "user", "content": "hi"}], tools=None)
     assert _PrefixCacheBoundaries()(tokenizer, request, [1, 2, 3], None, {}) == []
+
+
+def test_prefix_probes_omit_an_unset_chat_template_for_native_tokenizers():
+    class NativeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            if "chat_template" in kwargs:
+                raise TypeError(
+                    "unsupported apply_chat_template argument: chat_template"
+                )
+            return _Tokenizer().apply_chat_template(messages, **kwargs)
+
+    tokenizer = NativeTokenizer()
+    messages = [
+        {"role": "system", "content": "inventory " * 75},
+        {"role": "user", "content": "Return only RED."},
+    ]
+    prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+    boundaries = _PrefixCacheBoundaries()(
+        tokenizer, SimpleNamespace(messages=messages, tools=None), prompt, None, {}
+    )
+    assert boundaries == [
+        len(tokenizer.apply_chat_template(messages[:1])),
+        len(tokenizer.apply_chat_template(messages)),
+    ]
 
 
 def _image(identifier, offset, length):
@@ -249,12 +299,13 @@ def test_chat_boundaries_probe_system_prompt_when_single_system_raises():
             "function": {"name": "read_file"},
         }
     )
+    system = {"role": "system", "content": "you are a coding agent " * 13}
     messages_a = [
-        {"role": "system", "content": "you are a coding agent"},
+        system,
         {"role": "user", "content": "inspect main file"},
     ]
     messages_b = [
-        {"role": "system", "content": "you are a coding agent"},
+        system,
         {"role": "user", "content": "run unit suite"},
     ]
     kwargs = {"add_generation_prompt": True}
@@ -477,6 +528,81 @@ def test_partial_prefix_hit_reclaims_older_lru_entry_under_tight_pool():
     assert hit_tokens == 64
     assert len(cm.partial_cache.entries) == 1
     cm.block_pool.free_blocks(held)
+
+
+def test_resuming_past_a_boundary_keeps_its_entry_recent():
+    import torch
+
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    full = FullAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=4, dtype=torch.float16
+    )
+    mamba = MambaSpec(
+        block_size=256,
+        shapes=((4,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    # 32 blocks: the partial cache holds 8, which is four 2-block entries.
+    config = KVCacheConfig(
+        32, [], [KVCacheGroupSpec(["qsa"], full), KVCacheGroupSpec(["gdn"], mamba)]
+    )
+    cm = KVCacheManager(config, 1024, 256, partial_prefix_cache=True)
+    cache = cm.partial_cache
+    assert cache is not None and cache.max_blocks == 8
+
+    def _new(request_id, tokens, boundaries):
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(
+                max_tokens=4, extra_args={"prefix_cache_boundaries": boundaries}
+            ),
+            pooling_params=None,
+            block_hasher=lambda _req: [],
+        )
+
+    def _run(request_id, tokens, boundaries):
+        req = _new(request_id, tokens, boundaries)
+        done = 0
+        for stop in [*boundaries, len(tokens)]:
+            cm.new_step_starts()
+            cm.take_block_copies_with_groups()
+            assert cm.allocate_slots(req, stop - done) is not None
+            req.num_computed_tokens = done = stop
+        cm.free(req)
+        for _ in range(4):
+            cm.new_step_starts()
+            cm.take_block_copies_with_groups()
+
+    system = list(range(1000, 1064))
+    turn = system + list(range(2000, 2130))
+    # Conversation A leaves entries at the end of its system prompt (64) and of
+    # its first turn (192). Another request follows.
+    _run("a1", turn, [64, 192])
+    _run("x0", list(range(3000, 3080)), [64])
+    # A's second turn resumes from 192, past the end of the system prompt.
+    _, hit_tokens = cm.get_computed_blocks(
+        _new("a2", turn[:192] + list(range(4000, 4040)), [64, 192])
+    )
+    assert hit_tokens == 192
+    # Two more requests fill the cache. The oldest unused entry is the one of
+    # x0, not the system prompt that A has just resumed past.
+    _run("x1", list(range(5000, 5080)), [64])
+    _run("x2", list(range(6000, 6080)), [64])
+    assert cache.num_blocks == 8
+    # Conversation B behind the same system prompt still resumes at its end.
+    _, hit_tokens = cm.get_computed_blocks(
+        _new("b1", system + list(range(7000, 7030)), [64])
+    )
+    assert hit_tokens == 64
 
 
 def test_assistant_reasoning_cache_restores_omitted_reasoning_across_turns():
@@ -729,6 +855,122 @@ def test_decode_ckpt_promotes_64_aligned_output_and_coalesces_warm_tail():
         cm.new_step_starts()
     cm.reset_prefix_cache()
     assert cm.block_pool.get_num_free_blocks() == free_initial
+
+
+def _first_request_then_sibling_hit(system_end, length, budget, block=1024):
+    """Prefill a cold prompt the way the scheduler steps it, sparse retention
+    and decode checkpoints on, then look up another conversation that shares
+    only the system message. Returns (step ends, entry lengths, sibling hit)."""
+    import torch
+
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    full = FullAttentionSpec(
+        block_size=block, num_kv_heads=1, head_size=4, dtype=torch.float16
+    )
+    mamba = MambaSpec(
+        block_size=block,
+        shapes=((4,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    config = KVCacheConfig(
+        512, [], [KVCacheGroupSpec(["qsa"], full), KVCacheGroupSpec(["gdn"], mamba)]
+    )
+    cm = KVCacheManager(
+        config,
+        65536,
+        block,
+        prefix_cache_retention_interval=0,
+        partial_prefix_cache=True,
+        enable_decode_ckpt=True,
+    )
+    scheduler = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=block),
+        mamba_state_block_size=block,
+        use_eagle_block_drop=False,
+        mamba_state_retention_interval=0,
+        kv_cache_manager=cm,
+    )
+
+    def _hasher(req):
+        tokens = req.all_token_ids
+        parent = req.block_hashes[-1] if req.block_hashes else b""
+        hashes = []
+        for i in range(
+            len(req.block_hashes) * block, len(tokens) // block * block, block
+        ):
+            content = repr(list(tokens[i : i + block])).encode()
+            parent = BlockHash(hashlib.sha256(parent + content).digest())
+            hashes.append(parent)
+        return hashes
+
+    first = Request(
+        request_id="first",
+        prompt_token_ids=list(range(length)),
+        sampling_params=SamplingParams(
+            max_tokens=64,
+            # End of the system message, end of the user message.
+            extra_args={"prefix_cache_boundaries": [system_end, length - 4]},
+        ),
+        pooling_params=None,
+        block_hasher=_hasher,
+    )
+    ends = []
+    while first.num_computed_tokens < length:
+        cm.new_step_starts()
+        cm.take_block_copies_with_groups()
+        step = Scheduler._mamba_block_aligned_split(
+            scheduler, first, min(budget, length - first.num_computed_tokens)
+        )
+        assert step > 0 and cm.allocate_slots(first, step) is not None
+        first.num_computed_tokens += step
+        ends.append(first.num_computed_tokens)
+    cm.free(first)
+    cm.new_step_starts()
+    cm.take_block_copies_with_groups()
+
+    sibling = Request(
+        request_id="sibling",
+        prompt_token_ids=list(range(system_end)) + list(range(90000, 90040)),
+        sampling_params=SamplingParams(max_tokens=64),
+        pooling_params=None,
+        block_hasher=_hasher,
+    )
+    _, hit = cm.get_computed_blocks(sibling)
+    entries = sorted(e.length for e in cm.partial_cache.entries.values())
+    return ends, entries, hit
+
+
+@pytest.mark.parametrize("budget", [8192, 3072, 1024])
+def test_gen_tail_coalescing_keeps_entry_the_tail_checkpoint_is_past(budget):
+    # The prompt ends 6 tokens after a block boundary (34816) and the system
+    # message 18 tokens before it. Its entry (34804, stored as 34752) is within
+    # 80 tokens of the end, but the tail checkpoint is past the system message:
+    # without the entry, a conversation behind the same system message finds
+    # no state at all and prefills the whole prompt again.
+    ends, entries, hit = _first_request_then_sibling_hit(34804, 34822, budget)
+    assert hit == 34752
+    assert entries == [34752]
+    assert ends[-3:] == [34752, 34816, 34822]
+
+
+@pytest.mark.parametrize("budget", [8192, 3072, 1024])
+def test_gen_tail_coalescing_skips_entry_the_tail_checkpoint_covers(budget):
+    # Same distances, but the last block boundary (33792) is before the system
+    # message's entry (34680, stored as 34624): the tail checkpoint serves the
+    # other conversation, and the entry gets no prefill step of its own.
+    ends, entries, hit = _first_request_then_sibling_hit(34680, 34700, budget)
+    assert hit == 33792
+    assert entries == []
+    assert ends[-2:] == [33792, 34700]
 
 
 def test_partial_prefix_pins_full_parent_blocks_and_deduplicates_swarm_leaders():

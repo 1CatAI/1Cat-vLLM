@@ -7,8 +7,24 @@ from vllm.utils.torch_utils import (
     common_broadcastable_dtype,
     current_stream,
     is_lossless_cast,
+    set_default_torch_dtype,
     set_high_precision_cuda_matmul_defaults,
 )
+
+
+def test_default_dtype_restored_after_model_construction_error():
+    original = torch.get_default_dtype()
+    try:
+        with set_default_torch_dtype(torch.float64):
+            with (
+                pytest.raises(RuntimeError, match="model construction"),
+                set_default_torch_dtype(torch.float16),
+            ):
+                raise RuntimeError("model construction")
+            assert torch.get_default_dtype() == torch.float64
+        assert torch.get_default_dtype() == original
+    finally:
+        torch.set_default_dtype(original)
 
 
 @pytest.mark.parametrize(

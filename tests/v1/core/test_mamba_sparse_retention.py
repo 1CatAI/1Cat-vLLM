@@ -31,6 +31,7 @@ def _request(name, length, hash_size=8):
     return SimpleNamespace(
         request_id=name,
         num_tokens=length,
+        num_prompt_tokens=length,
         shared_prefix_boundary=0,
         skip_reading_prefix_cache=False,
         block_hashes=[
@@ -135,8 +136,8 @@ def test_long_b_does_not_flush_a_when_sparse_enabled(interval, expected):
     assert pool.get_num_free_blocks() == 649
 
 
-@pytest.mark.parametrize("alignment", [800, 1600])
-def test_admission_falls_back_for_different_alignment(alignment):
+@pytest.mark.parametrize("alignment", [800, 1200, 1600])
+def test_sparse_admission_requires_alignment_multiple_of_block_size(alignment):
     def retained(interval):
         pool = BlockPool(80, True, 8)
         manager = _mamba(pool, 800, 1)
@@ -146,7 +147,7 @@ def test_admission_falls_back_for_different_alignment(alignment):
         return [i for i, h in enumerate(hashes) if pool.get_cached_block(h, [1])]
 
     dense, sparse = retained(None), retained(16000)
-    if alignment == 800:
+    if alignment % 800 == 0:
         assert len(sparse) < len(dense)
     else:
         assert sparse == dense
@@ -325,7 +326,9 @@ def test_non_eagle_decode_preserves_new_completed_boundary(
         step(length - 1, length)
     cm.coordinator.free(request.request_id)
     _, hit = cm.get_computed_blocks(_request("growing", final_length + block_size))
-    assert hit == 4 * block_size
+    # The newly completed recurrent state becomes reusable after the next
+    # step materializes it. At an exact boundary only the previous one is safe.
+    assert hit == (4 if decode_extra else 3) * block_size
     assert cm.block_pool.get_num_free_blocks() == 999
 
 

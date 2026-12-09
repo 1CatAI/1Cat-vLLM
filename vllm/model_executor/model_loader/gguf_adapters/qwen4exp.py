@@ -8,6 +8,7 @@ the Apache-2.0 Qwen3.5/plugin adapter; no llama.cpp implementation is copied.
 """
 
 import gguf
+import numpy as np
 import torch
 
 from .qwen35 import _LAYERS, Qwen35Adapter
@@ -58,6 +59,57 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
             )
         },
     }
+
+    def expand_shared_inputs(self, tensors):
+        """Undo llama.cpp 2280f0fd16 output-row concatenations before mapping."""
+        expanded = dict(tensors)
+        for raw, tensor in tensors.items():
+            parts = raw.split(".", 2)
+            if len(parts) != 3 or parts[0] != "blk" or not parts[1].isdigit():
+                continue
+            if int(parts[1]) >= self.config.num_hidden_layers:
+                continue  # The target does not consume the separate nextn block.
+            suffix = parts[2]
+            if suffix in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+                branch = suffix.removesuffix("_down_inject.weight")
+                names = (f"{branch}_down", f"{branch}_inject")
+                rows = (self.config.hc_lowrank, self.config.hc_count)
+                columns = self.config.hidden_size * self.config.hc_count
+            elif suffix == "attn_qkv_gate.weight":
+                cfg = self.config
+                v = cfg.linear_num_value_heads * cfg.linear_value_head_dim
+                names = ("attn_qkv", "attn_gate")
+                rows = (2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + v, v)
+                columns = cfg.hidden_size
+            elif suffix == "ssm_beta_alpha.weight":
+                names = ("ssm_beta", "ssm_alpha")
+                rows = (self.config.linear_num_value_heads,) * 2
+                columns = self.config.hidden_size
+            else:
+                continue
+            if tuple(tensor.shape) != (columns, sum(rows)) or (
+                tensor.data.ndim != 2 or tensor.data.shape[0] != sum(rows)
+            ):
+                raise ValueError(f"Invalid merged GGUF projection shape for {raw}")
+            del expanded[raw]
+            start = 0
+            for name, count in zip(names, rows):
+                key = f"blk.{parts[1]}.{name}.weight"
+                if key in expanded:
+                    raise ValueError(f"Duplicate GGUF projection {key} in {raw}")
+                # GGUF stores packed blocks within rows. Slicing the mapped
+                # rows preserves the original bytes and head-tiling restoration.
+                data = tensor.data[start : start + count]
+                expanded[key] = tensor._replace(
+                    name=key,
+                    shape=np.array((columns, count), dtype=tensor.shape.dtype),
+                    n_elements=columns * count,
+                    n_bytes=data.nbytes,
+                    data_offset=tensor.data_offset + start * tensor.data.strides[0],
+                    data=data,
+                )
+                start += count
+        return expanded
 
     def build_name_map(self, tensors):
         table = "per_layer_token_embd.weight"
@@ -154,11 +206,18 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
                 constants["ngram_heads_offsets"][-1]
                 + constants["ngram_heads_vocab_sizes"][-1]
             )
-            padded = (count + 127) // 128 * 128
+            divisor = self.config.make_ngram_vocab_size_divisible_by
+            padded = (count + divisor - 1) // divisor * divisor
             row_dim = self.config.ple_embed_dim // (
                 (self.config.ngram_size - 1) * self.config.heads_per_ngram
             )
-            if list(tensor.shape) != [row_dim, padded]:
+            # The converter concatenates source shards including their trailing
+            # alignment rows. The hash offsets and sizes index only the prefix.
+            if (
+                len(tensor.shape) != 2
+                or tensor.shape[0] != row_dim
+                or tensor.shape[1] < padded
+            ):
                 raise ValueError("GGUF PLE table shape disagrees with hash metadata")
             # Preserve packed mmap storage; never copy/dequantize the full table.
             yield (
@@ -167,7 +226,7 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
             )
             yield (
                 name.removesuffix(".weight") + ".qweight",
-                torch.from_numpy(tensor.data),
+                torch.from_numpy(tensor.data[:padded]),
             )
             prefix = name.removesuffix(".ngram_embedding.weight")
             for constant, values in constants.items():

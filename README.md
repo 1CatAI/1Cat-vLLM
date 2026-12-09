@@ -1518,7 +1518,7 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --enable-auto-tool-choice \
   --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3 \
-  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --limit-mm-per-prompt '{"video": 0, "audio": 0}' \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}' \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code
@@ -1581,7 +1581,7 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --enable-auto-tool-choice \
   --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3 \
-  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --limit-mm-per-prompt '{"video": 0, "audio": 0}' \
   --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "float16", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code
@@ -1656,9 +1656,9 @@ vllm serve /models/Qwen3.8-27B-NVFP4 --served-model-name qwen3.8-27b-mtp \
 
 ---
 
-# ▶ Flash-Next NVFP4 + MTP4
+# ▶ Flash-Next NVFP4 + MTP5
 
-The wheel launcher sets `--max-num-seqs 8`, FP16 attention KV, FP8 E4M3 QSA history in pinned host RAM and FP32 Mamba SSM state. It uses greedy MTP4 drafts. The example uses the target's own MTP layers, which are present in the RadixArk checkpoint. For the separate-draft release recipe, add `--draft /models/Qwen3.8-Flash-Next-mtp` and supply that compatible checkpoint directory. The release names this directory without identifying a public revision for it. [Launcher source](scripts/serve_flash_next_nvfp4_v100.sh) · [Checkpoint card](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) · [Release launch profiles](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3)
+The four-card launcher uses an 8192-token prefill budget, eight sequences and greedy MTP5. It uses FP16 attention KV, INT8 QSA history in pinned host RAM and FP32 Mamba SSM state. The example uses the MTP layers in the target checkpoint. Pass `--draft /models/Qwen3.8-Flash-Next-mtp` to use a separate compatible draft. [Launcher source](scripts/serve_flash_next_nvfp4_v100.sh) · [Checkpoint card](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) · [Release launch profiles](http://156.226.174.161:48152/1.5.5/)
 
 ```bash
 serve_flash_next_nvfp4_v100.sh /models/Qwen3.8-Flash-Next-NVFP4 \

@@ -1547,7 +1547,10 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         pending_sh: torch.Tensor | None = None
         pending_shared_mlp = None
         pending_gl_consumed = False
-        if shared_experts is not None and num_tokens >= 320:
+        # The shared-expert prefill can hand off its sigmoid gate for any
+        # M > 64 above the stream-overlap threshold. The 320-row minimum
+        # below only applies to the fused IPC reduction.
+        if shared_experts is not None and num_tokens > 64:
             pending_shared_mlp = getattr(shared_experts, "_layer", None)
             if bool(getattr(pending_shared_mlp, "_fn_defer_gate_to_moe", False)):
                 from vllm._sm70_flashnext_prefill_ops import (

@@ -1516,7 +1516,7 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --enable-auto-tool-choice \
   --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3 \
-  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --limit-mm-per-prompt '{"video": 0, "audio": 0}' \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}' \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code
@@ -1579,7 +1579,7 @@ vllm serve /models/Qwen4-35B-A3B-NVFP4 \
   --enable-auto-tool-choice \
   --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3 \
-  --limit-mm-per-prompt '{"image": -1, "video": 0, "audio": 0}' \
+  --limit-mm-per-prompt '{"video": 0, "audio": 0}' \
   --speculative-config '{"method": "dflash", "model": "/models/Qwen4-35B-A3B-DFlash2", "num_speculative_tokens": 7, "kv_cache_dtype": "float16", "attention_backend": "FLASH_ATTN_V100", "draft_sample_method": "probabilistic", "enforce_eager": false}' \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code
@@ -1654,9 +1654,9 @@ vllm serve /models/Qwen3.8-27B-NVFP4 --served-model-name qwen3.8-27b-mtp \
 
 ---
 
-# ▶ Flash-Next NVFP4 + MTP4
+# ▶ Flash-Next NVFP4 + MTP5
 
-wheel 自带脚本设置 `--max-num-seqs 8`、FP16 Attention KV、锁页主机内存中的 FP8 E4M3 QSA 历史以及 FP32 Mamba SSM 状态，使用贪心 MTP4 草稿。示例采用目标自带的 MTP 层，RadixArk 权重包含这些层。要按发布预设使用独立草稿，添加 `--draft /models/Qwen3.8-Flash-Next-mtp` 并提供兼容的权重目录。发布说明给出了目录名，未标注其公开修订版本。 [启动脚本源码](scripts/serve_flash_next_nvfp4_v100.sh) · [模型卡](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) · [发布启动配置](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.5.3)
+四卡启动脚本使用 8192 个预填充 token、8 个调度槽和贪心 MTP5。Attention KV 采用 FP16，锁页主机内存中的 QSA 历史采用 INT8，Mamba SSM 状态采用 FP32。示例使用目标权重自带的 MTP 层。使用独立草稿时，传入 `--draft /models/Qwen3.8-Flash-Next-mtp` 并指定兼容的权重目录。 [启动脚本源码](scripts/serve_flash_next_nvfp4_v100.sh) · [模型卡](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) · [发布启动配置](http://156.226.174.161:48152/1.5.5/)
 
 ```bash
 serve_flash_next_nvfp4_v100.sh /models/Qwen3.8-Flash-Next-NVFP4 \

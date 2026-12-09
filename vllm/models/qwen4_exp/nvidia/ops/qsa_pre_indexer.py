@@ -123,8 +123,8 @@ def _norm_rope(
         "num_compressed_blocks",
         "num_k_work",
         "cos_sin_rows",
-    ]
-)
+    ], do_not_specialize_on_alignment=["q_pos_stride_axis"],
+)  # fmt: skip
 def _qsa_pre_indexer_kernel(
     q_ptr,
     q_stride_token,

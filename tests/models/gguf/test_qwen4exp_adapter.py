@@ -65,6 +65,7 @@ def test_reject_invalid_flashnext_metadata(mutation, error):
 
 def small_config():
     return SimpleNamespace(
+        make_ngram_vocab_size_divisible_by=128,
         num_hidden_layers=2,
         num_nextn_predict_layers=0,
         linear_num_key_heads=2,
@@ -143,15 +144,16 @@ def test_indexer_split_projections_restore_dense_concatenation():
     assert torch.equal(weights[prefix + ".qweight"], expected)
 
 
-def test_ple_table_remains_packed_mmap_and_hash_constants_int64(tmp_path):
+@pytest.mark.parametrize("source_rows", [128, 512])
+def test_ple_table_remains_packed_mmap_and_hash_constants_int64(tmp_path, source_rows):
     path = tmp_path / "ple.bin"
-    data = np.memmap(path, mode="w+", dtype=np.uint8, shape=(128, 18))
+    data = np.memmap(path, mode="w+", dtype=np.uint8, shape=(source_rows, 18))
     data[:] = 0
     tensors = {
         "per_layer_token_embd.weight": SimpleNamespace(
             tensor_type=gguf.GGMLQuantizationType.IQ4_NL,
             data=data,
-            shape=[32, 128],
+            shape=[32, source_rows],
         )
     }
     adapter = Qwen4ExpAdapter(small_config())
@@ -165,6 +167,14 @@ def test_ple_table_remains_packed_mmap_and_hash_constants_int64(tmp_path):
     constants = weights[prefix + ".layer_multipliers"]
     assert constants.dtype == torch.int64
     assert constants[0].item() == 23703573157769
+
+
+@pytest.mark.parametrize("shape", [[32, 127], [64, 128]])
+def test_ple_rejects_short_storage_or_wrong_hash_row_width(shape):
+    adapter = Qwen4ExpAdapter(small_config())
+    tensors = {"per_layer_token_embd.weight": SimpleNamespace(shape=shape)}
+    with pytest.raises(ValueError, match="PLE table shape"):
+        list(adapter.weights(tensors, adapter.build_name_map(tensors), torch.float16))
 
 
 def test_stacked_experts_keep_independent_projection_type():
@@ -204,3 +214,66 @@ def test_quantized_vocabulary_head_keeps_packed_payload_and_type():
     assert weights["lm_head.qweight_type"].item() == int(gguf.GGMLQuantizationType.Q6_K)
     assert weights["lm_head.qweight"].dtype == torch.uint8
     torch.testing.assert_close(weights["lm_head.qweight"], torch.from_numpy(raw))
+
+
+@pytest.mark.parametrize(
+    "kind", [gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.F16]
+)
+def test_shared_input_rows_match_split_gguf(tmp_path, kind):
+    from vllm.config import LoadConfig
+    from vllm.model_executor.model_loader.gguf_loader import GGUFModelLoader
+    from vllm.transformers_utils.gguf_files import gguf_tensor_index
+
+    config = small_config()
+    config.hc_lowrank, config.hc_count, config.hidden_size = 3, 4, 32
+    adapter = Qwen4ExpAdapter(config, tp_size=2)
+    merged = tmp_path / "merged.gguf"
+    split = tmp_path / "split.gguf"
+    writers = [gguf.GGUFWriter(path, "qwen4exp") for path in (merged, split)]
+    for name, names, rows, width in (
+        ("hc_attn_down_inject", ("hc_attn_down", "hc_attn_inject"), (3, 4), 128),
+        ("hc_ffn_down_inject", ("hc_ffn_down", "hc_ffn_inject"), (3, 4), 128),
+        ("attn_qkv_gate", ("attn_qkv", "attn_gate"), (20, 12), 32),
+        ("ssm_beta_alpha", ("ssm_beta", "ssm_alpha"), (6, 6), 32),
+    ):
+        values = np.random.default_rng(3).normal(size=(sum(rows), width))
+        data = gguf.quants.quantize(values.astype(np.float32), kind)
+        writers[0].add_tensor(f"blk.0.{name}.weight", data, raw_dtype=kind)
+        for component, part in zip(names, np.split(data, [rows[0]])):
+            writers[1].add_tensor(f"blk.0.{component}.weight", part, raw_dtype=kind)
+    for writer in writers:
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+    original = gguf_tensor_index([merged])
+    expanded = adapter.expand_shared_inputs(original)
+    separate = gguf_tensor_index([split])
+    loader = GGUFModelLoader(LoadConfig(load_format="gguf"))
+    loader._native_tensors = expanded
+    mapped = adapter.build_name_map(expanded)
+    assert loader._get_gguf_weight_type(None, str(merged), mapped) == {
+        name: kind.name for name in mapped.values()
+    }
+    for name, view in expanded.items():
+        assert any(np.shares_memory(view.data, t.data) for t in original.values())
+        assert view.n_bytes == separate[name].n_bytes
+        assert view.n_elements == separate[name].n_elements
+        assert np.array_equal(view.data, separate[name].data)
+
+    def load(tensors):
+        return dict(
+            adapter.weights(tensors, adapter.build_name_map(tensors), torch.float16)
+        )
+
+    expected, actual = load(separate), load(expanded)
+    assert actual.keys() == expected.keys()
+    for key in actual:
+        assert torch.equal(actual[key], expected[key]), key
+
+    with pytest.raises(ValueError, match="Duplicate GGUF projection"):
+        adapter.expand_shared_inputs({**original, **separate})
+    config.hc_lowrank += 1
+    with pytest.raises(ValueError, match="Invalid merged GGUF projection shape"):
+        adapter.expand_shared_inputs(original)

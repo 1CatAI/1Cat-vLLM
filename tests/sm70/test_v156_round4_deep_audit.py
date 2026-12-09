@@ -328,6 +328,125 @@ def test_wrap_e4m3_decode_keeps_int8_operator_without_e4m3_manifest(monkeypatch)
     assert getattr(wrapped, "_handles_int8_pth", False) is True
 
 
+def test_wrap_e4m3_decode_int8_pth_admits_large_page_multibatch(monkeypatch):
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.ops import sm70_e4m3_decode
+
+    def _fake_fallback(*args, **kwargs):
+        raise AssertionError("fallback should not be called")
+
+    _fake_fallback.__module__ = "flash_attn_v100.ops"
+    int8_calls: list[tuple] = []
+
+    def _fake_int8_op(q, k, v, ks, vs, out, table, seq_lens, partial, lse, scale):
+        int8_calls.append((tuple(q.shape), tuple(k.shape), tuple(partial.shape)))
+        return out
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda cap: cap == 70)
+    monkeypatch.setattr(
+        sm70_e4m3_decode, "resolve_long_attention", lambda: (None, None)
+    )
+    monkeypatch.setattr(
+        sm70_e4m3_decode, "builtin_int8_pth_attention", lambda: _fake_int8_op
+    )
+    monkeypatch.setattr(
+        sm70_e4m3_decode,
+        "per_token_head_scales_for_kv_views",
+        lambda k, v: (torch.ones((1, 2048, 1)), torch.ones((1, 2048, 1))),
+    )
+    monkeypatch.setattr(sm70_e4m3_decode, "_kv_layout_supported", lambda *_a: True)
+    monkeypatch.setattr(sm70_e4m3_decode, "context_table_supported", lambda *_a: True)
+    monkeypatch.setattr(
+        sm70_e4m3_decode.torch.cuda, "is_current_stream_capturing", lambda: False
+    )
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype, ndim=None):
+            self.shape = shape
+            self.dtype = dtype
+            self.ndim = len(shape) if ndim is None else ndim
+            self.is_cuda = True
+            self.device = torch.device("cpu")
+
+        def is_contiguous(self):
+            return True
+
+    wrapped = sm70_e4m3_decode.wrap_e4m3_decode_attention(_fake_fallback)
+    q = _FakeCudaTensor((2, 6, 256), torch.float16)
+    k = _FakeCudaTensor((4, 2048, 1, 256), torch.int8)
+    v = _FakeCudaTensor((4, 2048, 1, 256), torch.int8)
+    table = _FakeCudaTensor((2, 128), torch.int32)
+    seq_lens = _FakeCudaTensor((2,), torch.int32)
+    out = _FakeCudaTensor((2, 6, 256), torch.float16)
+
+    res = wrapped(
+        q,
+        k,
+        v,
+        table,
+        seq_lens,
+        softmax_scale=0.0625,
+        out=out,
+        kv_cache_dtype="int8_per_token_head",
+    )
+    assert res is out
+    assert int8_calls == [((2, 6, 256), (4, 2048, 1, 256), (2, 80, 8, 6, 256))]
+
+
+def test_triton_int8_pth_decode_fallback_enables_3d_split_k(monkeypatch):
+    from vllm.v1.attention.ops import sm70_e4m3_decode, triton_unified_attention
+
+    captured: dict[str, object] = {}
+
+    def _fake_unified_attention(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(
+        triton_unified_attention, "unified_attention", _fake_unified_attention
+    )
+    monkeypatch.setattr(
+        sm70_e4m3_decode,
+        "per_token_head_scales_for_kv_views",
+        lambda k, v: (torch.ones((2, 16, 1)), torch.ones((2, 16, 1))),
+    )
+    q = torch.zeros((2, 6, 256), dtype=torch.float16)
+    k = torch.zeros((2, 16, 1, 256), dtype=torch.int8)
+    v = torch.zeros((2, 16, 1, 256), dtype=torch.int8)
+    table = torch.zeros((2, 4), dtype=torch.int32)
+    seq_lens = torch.tensor([16, 16], dtype=torch.int32)
+    out = torch.zeros_like(q)
+
+    sm70_e4m3_decode.triton_int8_pth_decode_fallback(
+        q, k, v, table, seq_lens, softmax_scale=0.0625, out=out
+    )
+    assert captured["seq_threshold_3D"] == 128
+    assert captured["num_par_softmax_segments"] == 64
+    assert captured["softmax_segm_output"].shape == (2, 6, 64, 256)
+    assert captured["softmax_segm_max"].shape == (2, 6, 64)
+    assert captured["softmax_segm_expsum"].shape == (2, 6, 64)
+
+
+def test_volta_cuda128_conditional_graph_stall_detection(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target
+    from vllm.v1.worker.gpu.spec_decode.dflash2 import sampler_graph
+
+    dev = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (7, 0))
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    assert sm70_sparse_target._volta_cuda128_conditional_graph_stall(dev) is True
+    assert sampler_graph._volta_cuda128_conditional_graph_stall(dev) is True
+
+    monkeypatch.setattr(torch.version, "cuda", "12.6")
+    assert sm70_sparse_target._volta_cuda128_conditional_graph_stall(dev) is False
+    assert sampler_graph._volta_cuda128_conditional_graph_stall(dev) is False
+
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (8, 0))
+    assert sm70_sparse_target._volta_cuda128_conditional_graph_stall(dev) is False
+    assert sampler_graph._volta_cuda128_conditional_graph_stall(dev) is False
+
+
 # ---------------------------------------------------------------------------
 # Gemma4 streaming tool parser: single-delta & back-to-back calls
 # ---------------------------------------------------------------------------

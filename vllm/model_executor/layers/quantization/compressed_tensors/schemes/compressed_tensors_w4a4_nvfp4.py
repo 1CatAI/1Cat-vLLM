@@ -150,29 +150,9 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
             from vllm.model_executor.kernels.linear.qpn.nvfp4 import (
                 Sm70NvFp4LinearLayerConfig,
             )
-            from vllm.model_executor.models.config import (
-                sm70_nvfp4_down_qualified,
-                sm70_nvfp4_gate_up_qualified,
-                sm70_nvfp4_projection_qualified,
-                sm70_nvfp4_qpn4_qualified,
-            )
 
-            cfg = get_current_vllm_config()
-            policy = cfg.kernel_config.sm70_nvfp4
-            dense_gated = bool(
-                sm70_nvfp4_gate_up_qualified(layer)
-                and sm70_tm.format_option("nvfp4", "gated_silu")
-            )
-            qpn4_role = sm70_nvfp4_down_qualified(layer) or dense_gated
-            config = Sm70NvFp4LinearLayerConfig(
-                input_size=layer.input_size_per_partition,
-                output_size=layer.output_size_per_partition,
-                weight_shape=tuple(layer.weight.shape),
-                policy=policy,
-                qpn2_qualified=sm70_nvfp4_projection_qualified(layer.prefix),
-                qpn4_qualified=(qpn4_role and sm70_nvfp4_qpn4_qualified(cfg)),
-                gated_silu=layer.prefix.rsplit(".", 1)[-1] == "gate_up_proj",
-                dense_gated_silu=dense_gated,
+            config = Sm70NvFp4LinearLayerConfig.from_layer(
+                layer, get_current_vllm_config()
             )
             self.kernel = init_nvfp4_linear_kernel(config)
             if isinstance(self.kernel, Qpn4NvFp4LinearKernel):
