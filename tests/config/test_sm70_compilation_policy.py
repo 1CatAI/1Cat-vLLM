@@ -69,6 +69,7 @@ def policy_module():
         PolicyDefaults=PolicyDefaults,
         CompilationMode=CompilationMode,
         CUDAGraphMode=CUDAGraphMode,
+        is_sm70=True,
         sm70_glm5_dflash_tp8_pp1_verifier=False,
         _is_sm70_dflash2_verifier_contract=_is_sm70_dflash2_verifier_contract,
         _is_sm70_qwen38_decode_compile_contract=(
@@ -318,3 +319,55 @@ def test_policy_infers_cap_from_explicit_capture_sizes(
     policy.apply_policy(config)
     assert config.compilation_config.cudagraph_capture_sizes == [2, 4, 8]
     assert config.compilation_config.max_cudagraph_capture_size == expected
+
+
+def _phase_pure_mtp_config(policy, monkeypatch, device_gib: int) -> SimpleNamespace:
+    monkeypatch.setattr(
+        policy,
+        "_min_participating_device_bytes",
+        lambda cfg: device_gib << 30,
+        raising=False,
+    )
+    from vllm.config.sm70_dflash2 import Sm70DFlash2Config
+
+    config = _config()
+    config.scheduler_config.max_num_seqs = 8
+    config.scheduler_config.split_mtp_phase_pure = True
+    config.speculative_config = SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens=4,
+        num_speculative_state_tokens=lambda: 4,
+        sm70_dflash2=Sm70DFlash2Config(),
+    )
+    return config
+
+
+def test_phase_pure_mtp_keeps_piecewise_graphs_when_vram_is_not_tight(
+    policy, monkeypatch
+):
+    # Its decode steps never use the piecewise graphs; its prefill steps of a
+    # captured size do, e.g. the tail of a prompt whose prefix is cached (#1783).
+    config = _phase_pure_mtp_config(policy, monkeypatch, device_gib=32)
+    policy.apply_policy(config)
+    assert (
+        config.compilation_config.cudagraph_mode
+        == policy.CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+    # The mode is all that changes: the capture sizes are the ones an explicit
+    # FULL_DECODE_ONLY gets.
+    explicit = _phase_pure_mtp_config(policy, monkeypatch, device_gib=32)
+    explicit.compilation_config.cudagraph_mode = policy.CUDAGraphMode.FULL_DECODE_ONLY
+    policy.apply_policy(explicit)
+    assert (
+        config.compilation_config.cudagraph_capture_sizes
+        == explicit.compilation_config.cudagraph_capture_sizes
+    )
+
+
+def test_phase_pure_mtp_skips_piecewise_graphs_under_tight_vram(policy, monkeypatch):
+    config = _phase_pure_mtp_config(policy, monkeypatch, device_gib=16)
+    policy.apply_policy(config)
+    assert (
+        config.compilation_config.cudagraph_mode
+        == policy.CUDAGraphMode.FULL_DECODE_ONLY
+    )
