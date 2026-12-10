@@ -545,11 +545,67 @@ class Qwen4ExpPLEFp8EmbeddingMethod(QuantizeMethodBase):
             prepare_accelerator_weight()
 
 
+class Qwen4ExpPLEFp16EmbeddingMethod(QuantizeMethodBase):
+    """FP16 PLE embedding: plain storage, no scale (test variant)."""
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        from vllm.model_executor.parameter import ModelWeightParameter
+
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        weight = ModelWeightParameter(
+            data=torch.empty(
+                sum(output_partition_sizes),
+                input_size_per_partition,
+                dtype=torch.float16,
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("weight", weight)
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError("PLE FP16 weights only support embedding lookup")
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        pinned_lookup = getattr(layer, "embedding_lookup", None)
+        if pinned_lookup is not None:
+            return pinned_lookup(input_)
+        get_accelerator_weight = getattr(layer, "get_accelerator_weight", None)
+        weight = (
+            get_accelerator_weight(input_.device)
+            if get_accelerator_weight is not None
+            else layer.weight
+        )
+        return F.embedding(input_, weight)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        prepare_accelerator_weight = getattr(layer, "prepare_accelerator_weight", None)
+        if prepare_accelerator_weight is not None:
+            prepare_accelerator_weight()
+
+
 def _get_ple_embedding_quant_method(
     quant_config: QuantizationConfig | None,
     prefix: str,
     *,
     force_fp8_storage: bool = False,
+    force_fp16_storage: bool = False,
 ) -> QuantizeMethodBase | None:
     """Select an embedding implementation that preserves checkpoint storage."""
 
@@ -562,6 +618,8 @@ def _get_ple_embedding_quant_method(
 
         return Qwen4ExpPLEGGUFEmbeddingMethod(quant_config)
 
+    if force_fp16_storage:
+        return Qwen4ExpPLEFp16EmbeddingMethod()
     if force_fp8_storage:
         return Qwen4ExpPLEFp8EmbeddingMethod()
     from vllm.model_executor.layers.quantization.modelopt import (
@@ -691,10 +749,17 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     ) -> None:
         if not is_pin_memory_available():
             raise RuntimeError("Qwen4Exp PLE host offload requires pinned host memory")
-        if not isinstance(quant_method, Qwen4ExpPLEFp8EmbeddingMethod):
+        if not isinstance(
+            quant_method,
+            (Qwen4ExpPLEFp8EmbeddingMethod, Qwen4ExpPLEFp16EmbeddingMethod),
+        ):
             raise NotImplementedError(
-                "Qwen4Exp pinned-host PLE currently requires FP8 checkpoint storage"
+                "Qwen4Exp pinned-host PLE requires FP8 or FP16 checkpoint storage"
             )
+
+        self._fp16_storage = isinstance(
+            quant_method, Qwen4ExpPLEFp16EmbeddingMethod
+        )
 
         with torch.device("meta"):
             super().__init__(
@@ -1032,6 +1097,47 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         return tensor_model_parallel_all_reduce(output_parallel)
 
+    def _embedding_lookup_fp16(
+        self, input_: torch.Tensor, remote_rows: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Gather FP16 rows from the device/host split (no scale).
+
+        Test-grade path for FP16 checkpoint storage: plain F.embedding
+        against the resident device table and the UVA host view instead
+        of the FP8 pinned-gather op.
+        """
+        if remote_rows is not None:
+            raise NotImplementedError(
+                "FP16 PLE storage does not support offload-worker rows"
+            )
+        if self._disk_rows:
+            raise RuntimeError(
+                "Qwen4Exp PLE rows live on the disk tier, but the FP16 "
+                "lookup has no disk reader"
+            )
+        self.materialize_tables()
+        assert self.ple_device_table is not None
+        flat_ids = input_.reshape(-1)
+        if self._host_rows == 0:
+            gathered = torch.nn.functional.embedding(
+                flat_ids, self.ple_device_table
+            )
+            return gathered.reshape((*input_.shape, self.embedding_dim)).to(
+                self._output_dtype
+            )
+        # Any host-resident rows: the UVA host view must never enter a
+        # compiled graph (Inductor tries to materialize it on the GPU),
+        # so the gather runs inside an opaque custom op, the same
+        # pattern as the FP8 pinned gather.
+        output = torch.empty(
+            (flat_ids.numel(), self.embedding_dim),
+            dtype=self._output_dtype,
+            device=input_.device,
+        )
+        torch.ops.vllm.qwen4_exp_ple_fp16_pinned_gather(
+            flat_ids, output, self.layer_name
+        )
+        return output.reshape((*input_.shape, self.embedding_dim))
     def embedding_lookup(
         self, input_: torch.Tensor, remote_rows: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -1056,6 +1162,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         if host_ptr is None:
             self.get_accelerator_weight(input_.device)
             host_ptr = self._accelerator_weight_ptrs[device_index]
+        if getattr(self, "_fp16_storage", False):
+            return self._embedding_lookup_fp16(input_, remote_rows)
         if remote_rows is None and self._disk_rows:
             # Ids on the disk tier would read past the resident tables.
             raise RuntimeError(
@@ -1222,6 +1330,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             quant_config,
             embedding_prefix,
             force_fp8_storage=ple_storage_dtype == "float8_e4m3fn",
+            force_fp16_storage=ple_storage_dtype == "float16",
         )
         self._cascade = ple_cascade_configured()
         from vllm.model_executor.kernels.ple.gguf_pinned import pinned_decode_active
@@ -4054,6 +4163,47 @@ def qwen4_exp_ple_pinned_gather_fake(
     return
 
 
+def qwen4_exp_ple_fp16_pinned_gather(
+    input_ids: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+) -> None:
+    if input_ids.numel() == 0:
+        return
+    # Resolve the table here, inside the opaque op, so the UVA host view
+    # never enters a compiled graph.
+    table = get_forward_context().no_compile_layers[layer_name]
+    table.materialize_tables()
+    if table._device_rows == 0:
+        weight = table.get_accelerator_weight(input_ids.device)
+        gathered = torch.nn.functional.embedding(input_ids, weight)
+    elif table._host_rows == 0:
+        gathered = torch.nn.functional.embedding(
+            input_ids, table.ple_device_table
+        )
+    else:
+        boundary = table._device_rows
+        on_host = input_ids >= boundary
+        zero = input_ids.new_zeros(())
+        device_ids = torch.where(on_host, zero, input_ids)
+        host_ids = torch.where(on_host, input_ids - boundary, zero)
+        host_weight = table.get_accelerator_weight(input_ids.device)
+        device_out = torch.nn.functional.embedding(
+            device_ids, table.ple_device_table
+        )
+        host_out = torch.nn.functional.embedding(host_ids, host_weight)
+        gathered = torch.where(on_host.unsqueeze(-1), host_out, device_out)
+    output.copy_(gathered.to(output.dtype))
+
+
+def qwen4_exp_ple_fp16_pinned_gather_fake(
+    input_ids: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+) -> None:
+    return
+
+
 def qwen4_exp_ple_fp8_bytes_dequant(
     input_bytes: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -4097,6 +4247,14 @@ direct_register_custom_op(
     op_func=qwen4_exp_ple_pinned_gather,
     mutates_args=["output"],
     fake_impl=qwen4_exp_ple_pinned_gather_fake,
+)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ple_fp16_pinned_gather",
+    op_func=qwen4_exp_ple_fp16_pinned_gather,
+    mutates_args=["output"],
+    fake_impl=qwen4_exp_ple_fp16_pinned_gather_fake,
 )
 
 
