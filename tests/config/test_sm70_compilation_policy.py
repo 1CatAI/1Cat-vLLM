@@ -69,6 +69,7 @@ def policy_module():
         PolicyDefaults=PolicyDefaults,
         CompilationMode=CompilationMode,
         CUDAGraphMode=CUDAGraphMode,
+        is_sm70=True,
         sm70_glm5_dflash_tp8_pp1_verifier=False,
         _is_sm70_dflash2_verifier_contract=_is_sm70_dflash2_verifier_contract,
         _is_sm70_qwen38_decode_compile_contract=(
