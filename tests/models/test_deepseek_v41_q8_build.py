@@ -32,6 +32,7 @@ QPN8 = ROOT / "csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu"
 
 def _rewritten():
     spec = importlib.util.spec_from_file_location("v41k_build", BUILD)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.rewrite_qpn8(QPN8.read_text(encoding="utf-8"))

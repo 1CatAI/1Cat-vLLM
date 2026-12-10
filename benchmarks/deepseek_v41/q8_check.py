@@ -244,7 +244,7 @@ def main():
     dev = torch.device("cuda", 0)
     report = Report(args.verbose)
     run(report, fp8, dev, torch.Generator(device="cuda").manual_seed(args.seed))
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     rows = report.rows
     by_op = {}
