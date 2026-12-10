@@ -265,6 +265,14 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
             return super()._compute_inv_freq(base)
         return YaRNScalingRotaryEmbedding._compute_inv_freq(self, base)
 
+    def _compute_cache_inv_freq(self) -> torch.Tensor:
+        if (
+            self.scaling_factor is None
+            and type(self)._compute_inv_freq is MRotaryEmbedding._compute_inv_freq
+        ):
+            return self._compute_base_inv_freq_fp64()
+        return super()._compute_cache_inv_freq()
+
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         if self.scaling_factor is None:
             return super()._compute_cos_sin_cache()

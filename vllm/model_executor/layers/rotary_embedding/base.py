@@ -91,15 +91,38 @@ class RotaryEmbeddingBase(CustomOp):
         )
         return inv_freq
 
-    def _compute_cos_sin_cache(self) -> torch.Tensor:
-        """Compute the cos and sin cache."""
-        inv_freq = self._compute_inv_freq(self.base)
-        t = torch.arange(self.max_position_embeddings, dtype=torch.float)
+    def _compute_base_inv_freq_fp64(self) -> torch.Tensor:
+        """Compute base inverse frequencies directly in float64."""
+        return 1.0 / (
+            self.base
+            ** (
+                torch.arange(0, self.rotary_dim, 2, dtype=torch.float64)
+                / self.rotary_dim
+            )
+        )
 
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos()
-        sin = freqs.sin()
-        cache = torch.cat((cos, sin), dim=-1)
+    def _compute_cache_inv_freq(self) -> torch.Tensor:
+        """Return float64 inverse frequencies for cos_sin_cache construction."""
+        if type(self)._compute_inv_freq is RotaryEmbeddingBase._compute_inv_freq:
+            return self._compute_base_inv_freq_fp64()
+        return self._compute_inv_freq(self.base).to(torch.float64)
+
+    def _compute_cos_sin_cache(self) -> torch.Tensor:
+        """Compute the cos and sin cache in float64 chunks, stored as float32."""
+        inv_freq = self._compute_cache_inv_freq()
+
+        max_pos = self.max_position_embeddings
+        half_dim = inv_freq.numel()
+        cache = torch.empty(
+            (max_pos, half_dim * 2), dtype=torch.float32, device=inv_freq.device
+        )
+        chunk_size = 65536
+        for start in range(0, max_pos, chunk_size):
+            end = min(start + chunk_size, max_pos)
+            t = torch.arange(start, end, dtype=torch.float64, device=inv_freq.device)
+            freqs = torch.outer(t, inv_freq)
+            cache[start:end, :half_dim] = freqs.cos().to(torch.float32)
+            cache[start:end, half_dim:] = freqs.sin().to(torch.float32)
         return cache
 
     def _match_cos_sin_cache_dtype(self, query: torch.Tensor) -> torch.Tensor:
