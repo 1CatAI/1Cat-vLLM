@@ -1527,6 +1527,21 @@ class KernelConfig:
         if not self.sm70_mxfp4.values:
             ignored_factors.add("sm70_mxfp4")
         factors = get_hash_factors(self, ignored_factors)
+        if self.ple_result_transports:
+            # Resolved per-layer mode ("mapped" vs "cuda") alters the traced
+            # ple_offload_wait call (5-arg HtoD copy vs 3-arg wait) even when
+            # ple_result_transport="auto"; keep diagnostic keys out of the hash.
+            transport_modes: dict[str, str] = {}
+            for layer_name in sorted(self.ple_result_transports):
+                info = self.ple_result_transports[layer_name]
+                mode = info.get("mode") if isinstance(info, dict) else None
+                if not isinstance(mode, str) or not mode:
+                    raise ValueError(
+                        "Resolved ple_result_transports entry for "
+                        f"{layer_name!r} is missing a valid 'mode': {info!r}"
+                    )
+                transport_modes[layer_name] = mode
+            factors["ple_result_transport_modes"] = transport_modes
         if self.topology_all_reduce.enabled:
             factors["topology_all_reduce"] = dict(
                 enabled=True, precision=self.topology_all_reduce.precision
