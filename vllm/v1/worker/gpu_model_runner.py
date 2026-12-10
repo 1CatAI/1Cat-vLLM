@@ -10958,11 +10958,50 @@ class GPUModelRunner(
     def _get_spec_decode_draft_probs(
         self, spec_decode_metadata: SpecDecodeMetadata
     ) -> torch.Tensor | None:
+        req_ids = list(self.input_batch.req_ids)
+        draft_probs = self._draft_probs
+        prob_req_ids = self._draft_prob_req_ids
+        prob_token_ids = self._draft_prob_token_ids
+        # The drafter caches probabilities for the batch snapshot taken at
+        # propose time. Pipeline parallelism and newly joined requests can
+        # reorder or extend the verification batch, so re-key the cache by
+        # request id instead of trusting the row order. A request whose row is
+        # genuinely missing only loses probabilistic verification for this
+        # step; it must never kill the engine (upstream #44869 fails closed).
+        if (
+            draft_probs is not None
+            and prob_req_ids is not None
+            and list(prob_req_ids) != req_ids
+        ):
+            row_by_req_id = {rid: idx for idx, rid in enumerate(prob_req_ids)}
+            missing = [rid for rid in req_ids if rid not in row_by_req_id]
+            if missing:
+                logger.warning_once(
+                    "DSpark draft probabilities missing for %d request(s) "
+                    "(first: %s); skipping probabilistic draft verification "
+                    "for this step.",
+                    len(missing),
+                    missing[0],
+                )
+                return None
+            perm = torch.tensor(
+                [row_by_req_id[rid] for rid in req_ids],
+                dtype=torch.long,
+                device=draft_probs.device,
+            )
+            draft_probs = draft_probs.index_select(0, perm)
+            if isinstance(prob_token_ids, torch.Tensor):
+                prob_token_ids = prob_token_ids.index_select(
+                    0, perm.to(device=prob_token_ids.device)
+                )
+            elif prob_token_ids is not None:
+                prob_token_ids = [prob_token_ids[i] for i in perm.tolist()]
+            prob_req_ids = req_ids
         return get_aligned_draft_probs(
-            req_ids=self.input_batch.req_ids,
-            draft_probs=self._draft_probs,
-            draft_prob_req_ids=self._draft_prob_req_ids,
-            draft_prob_token_ids=self._draft_prob_token_ids,
+            req_ids=req_ids,
+            draft_probs=draft_probs,
+            draft_prob_req_ids=prob_req_ids,
+            draft_prob_token_ids=prob_token_ids,
             spec_decode_metadata=spec_decode_metadata,
         )
 
