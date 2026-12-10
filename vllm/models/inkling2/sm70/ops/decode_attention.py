@@ -618,6 +618,7 @@ _GLOBAL_CTAS = int(_GLOBAL_CTAS_ENV) if _GLOBAL_CTAS_ENV is not None else 256
 # and always honor explicit INK_ATTN_GLOBAL_SPLITS / INK_ATTN_GLOBAL_CTAS overrides.
 _FP8_GLOBAL_SPLITS = int(_GLOBAL_SPLITS_ENV) if _GLOBAL_SPLITS_ENV is not None else 108
 _FP8_GLOBAL_CTAS = int(_GLOBAL_CTAS_ENV) if _GLOBAL_CTAS_ENV is not None else 432
+_USE_TQ8_HMMA = os.environ.get("VLLM_INKLING2_SM70_TQ8_HMMA", "0") != "0"
 
 
 def _ext():
@@ -682,6 +683,10 @@ def prepare_decode_attention(device: torch.device) -> None:
     """Build the extension and allocate the arrival counters (eagerly, so
     CUDA graph capture never does)."""
     _ext()
+    if _USE_TQ8_HMMA:
+        from .tq8_hmma import get_tq8_hmma_ext
+
+        get_tq8_hmma_ext()
     _counters(device)
     _dummy(device)
 
@@ -778,6 +783,42 @@ def decode_attention(
         if kv_cache.dtype == torch.float8_e4m3fn
         else kv_cache
     )
+    if (
+        _USE_TQ8_HMMA
+        and 3 <= max_query_len <= 8
+        and window == 0
+        and num_heads == 3 * kv_cache.shape[2]
+        and head_dim == 128
+        and r.shape[2] == 16
+    ):
+        from .tq8_hmma import get_tq8_hmma_ext
+
+        get_tq8_hmma_ext().tq8_hmma_cuda(
+            q,
+            r,
+            q_scale,
+            r_scale,
+            tau,
+            rel_proj,
+            kv_arg,
+            block_table,
+            seq_lens,
+            cu_seqlens_q,
+            gate,
+            sinks,
+            out,
+            o_part,
+            lse_part,
+            _counters(q.device),
+            num_reqs,
+            num_splits,
+            window,
+            softmax_scale,
+            qk_clip,
+            rel_clip,
+            eps,
+        )
+        return
     _ext().decode_attention_cuda(
         q,
         r,
