@@ -48,6 +48,7 @@ _ENV = {
     "VLLM_V41_HC_FW": "4",
     "VLLM_V41_HC_V3": "1",
     "VLLM_V41_HC_V3_GROUPS": "8",
+    "VLLM_V41_WINDOW_RING_ROWS": "256",
 }
 
 
