@@ -846,13 +846,35 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             raise NotImplementedError(
                 "SM70 NVFP4 MoE does not support router weights on input."
             )
-        if layer.expert_map is not None:
-            raise NotImplementedError(
-                "SM70 NVFP4 MoE currently requires fully replicated experts."
+        if layer.expert_map is not None or (
+            layer.local_num_experts != layer.global_num_experts
+        ):
+            # Expert-parallel topology: the layer arrives with weights
+            # already sharded by expert (local_num_experts <
+            # global_num_experts, expert_map set). Everything below is
+            # written in local expert indices, the permute ops consume the
+            # expert map, and the runner's late all-reduce sums the
+            # per-rank partial MoE outputs -- exact, because an MoE output
+            # is a sum over experts. Accept only the coherent EP shape;
+            # anything half-sharded stays refused.
+            ep_ok = bool(
+                layer.expert_map is not None
+                and layer.local_num_experts < layer.global_num_experts
+                and layer.moe_config.moe_parallel_config.use_ep
+                and layer.moe_config.moe_parallel_config.ep_size > 1
             )
-        if layer.local_num_experts != layer.global_num_experts:
-            raise NotImplementedError(
-                "SM70 NVFP4 MoE currently requires local and global experts to match."
+            if not ep_ok:
+                raise NotImplementedError(
+                    "SM70 NVFP4 MoE expert sharding is incoherent: "
+                    "expert_map, local/global expert counts, and the EP "
+                    "parallel config disagree."
+                )
+            logger.info_once(
+                "SM70 NVFP4 MoE expert-parallel weights accepted "
+                "(local_experts=%d, global_experts=%d, ep_size=%d).",
+                layer.local_num_experts,
+                layer.global_num_experts,
+                layer.moe_config.moe_parallel_config.ep_size,
             )
 
         validate_nvfp4_sm70_moe_contract(layer.moe_config)
@@ -1581,14 +1603,19 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 )
                 pending_gl_consumed = True
 
+        # The shape-generic fast routes index experts by the raw (global)
+        # topk ids; under expert parallelism the prepared weights are
+        # local-only, so those routes must not run. The generic permute
+        # route below consumes layer.expert_map and is the EP path.
+        ep_active = layer.expert_map is not None
         fast_decode = getattr(layer, "sm70_fp4_decode_gemv", None)
-        if fast_decode is not None:
+        if fast_decode is not None and not ep_active:
             fast_out = fast_decode(layer, x, topk_weights, topk_ids)
             if fast_out is not None:
                 _flush_pending_shared_gate()
                 return fast_out
         grouped_prefill = getattr(layer, "sm70_fp4_prefill_grouped", None)
-        if grouped_prefill is not None:
+        if grouped_prefill is not None and not ep_active:
             prefill_out = grouped_prefill(layer, x, topk_weights, topk_ids)
             if prefill_out is not None:
                 _flush_pending_shared_gate()
@@ -1906,7 +1933,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         qwen38_dense_permute = _use_qwen38_dense_permute(
             layer, x, topk_ids, indexed_w13 or direct_single_token
         )
-        if direct_single_token:
+        if direct_single_token and not ep_active:
             _prepare_single_token_slots(
                 x,
                 topk_ids,
@@ -1994,6 +2021,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
 
         if (
             not direct_single_token
+            and not ep_active
             and not glm53_fused_permute_q8
             and _use_compact_grouped(num_tokens, top_k)
         ):
@@ -2010,7 +2038,12 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             stage_offsets = buffers["compact_offsets"]
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = slots
-        elif not direct_single_token and not glm53_fused_permute_q8:
+        elif not glm53_fused_permute_q8 and (not direct_single_token or ep_active):
+            # Under expert parallelism this plain dense branch is also the
+            # fallback for the small-batch shapes: the single-token and
+            # compact-grouped specializations above feed raw global expert
+            # ids (or the permute's +global dropped-slot encodings) to the
+            # dense stage, whose pointer table holds only local experts.
             stage_offsets = buffers["expert_offsets"]
             stage_expert_ids = buffers["dense_expert_ids"]
             stage_experts = int(layer.sm70_nvfp4_num_experts)
@@ -2045,7 +2078,11 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             w13,
             Stage.DENSE,
             interleaved=interleaved_w13,
-            reduction="triton_single" if direct_single_token else "unpermute",
+            reduction=(
+                "triton_single"
+                if direct_single_token and not ep_active
+                else "unpermute"
+            ),
         )
         execute_fp4(
             layer.sm70_fp4_codec,
