@@ -130,3 +130,93 @@ def test_mtp_mapped_result_transport_admission(monkeypatch, method, expected):
     assert transport["reason"] == (
         None if expected == "mapped" else "speculative_transport_not_qualified"
     )
+
+
+def test_kernel_config_hash_tracks_resolved_ple_result_transport_mode():
+    from vllm.config.kernel import KernelConfig
+
+    def _make_kc(transports=None):
+        kc = KernelConfig(ple_result_transport="auto")
+        if transports is not None:
+            kc.ple_result_transports = transports
+        return kc
+
+    base = _make_kc()
+    empty = _make_kc({})
+    assert base.compute_hash() == empty.compute_hash()
+
+    cuda_a = _make_kc(
+        {
+            "layer.1.ple": {
+                "mode": "cuda",
+                "reason": "speculative_transport_not_qualified",
+                "pinned_result_bytes": 0,
+                "scope": "prepared_layer_transport",
+            },
+            "layer.15.ple": {"mode": "cuda", "reason": None, "pinned_result_bytes": 0},
+        }
+    )
+    cuda_reordered_diag = _make_kc(
+        {
+            "layer.15.ple": {
+                "mode": "cuda",
+                "reason": "different_diag",
+                "pinned_result_bytes": 1234,
+            },
+            "layer.1.ple": {
+                "mode": "cuda",
+                "reason": "other_reason",
+                "pinned_result_bytes": 5678,
+                "scope": "other",
+            },
+        }
+    )
+    mapped = _make_kc(
+        {
+            "layer.1.ple": {
+                "mode": "mapped",
+                "reason": None,
+                "pinned_result_bytes": 65536,
+            },
+            "layer.15.ple": {
+                "mode": "cuda",
+                "reason": None,
+                "pinned_result_bytes": 0,
+            },
+        }
+    )
+
+    assert cuda_a.compute_hash() == cuda_reordered_diag.compute_hash()
+    assert cuda_a.compute_hash() != mapped.compute_hash()
+    assert cuda_a.compute_hash() != base.compute_hash()
+
+    for bad_entry in ({}, {"mode": None}, {"mode": ""}, "mapped"):
+        bad = _make_kc({"layer.1.ple": bad_entry})
+        with pytest.raises(ValueError, match="missing a valid 'mode'"):
+            bad.compute_hash()
+
+
+def test_aot_compile_hash_separates_auto_cuda_and_auto_mapped():
+    from vllm.compilation.caching import aot_compile_hash_factors
+    from vllm.config import VllmConfig
+
+    def _make_vllm_config(mode: str, pinned_bytes: int):
+        cfg = VllmConfig()
+        cfg.kernel_config.ple_result_transport = "auto"
+        cfg.kernel_config.ple_result_transports = {
+            "language_model.model.layers.1.ple.ple_embedding": {
+                "mode": mode,
+                "reason": None if mode == "mapped" else "fallback",
+                "pinned_result_bytes": pinned_bytes,
+            }
+        }
+        return cfg
+
+    h_cuda_1 = aot_compile_hash_factors(_make_vllm_config("cuda", 0))
+    h_mapped_1 = aot_compile_hash_factors(_make_vllm_config("mapped", 65536))
+    h_mapped_2 = aot_compile_hash_factors(_make_vllm_config("mapped", 131072))
+    h_cuda_2 = aot_compile_hash_factors(_make_vllm_config("cuda", 0))
+
+    assert h_cuda_1 != h_mapped_1
+    assert h_mapped_1 == h_mapped_2
+    assert h_cuda_1 == h_cuda_2
