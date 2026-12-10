@@ -6,9 +6,13 @@
 #include <pybind11/pybind11.h>
 #include <torch/library.h>
 #include <torch/types.h>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include "sm70_router.cuh"
 
 namespace {
+
 void check_output(const torch::Tensor& tensor, const torch::Tensor& logits,
                   at::ScalarType type) {
   TORCH_CHECK(tensor.device() == logits.device() &&
@@ -158,7 +162,7 @@ void plan_skinny_routes_e256(torch::Tensor perm, torch::Tensor gids,
           goff.scalar_type() == at::kInt && goff.is_contiguous() &&
           goff.numel() == num_slots + 1,
       "Expected contiguous int32 route plan buffers");
-  vllm::sm70_router::plan_skinny_routes_e256_kernel<<<
+  vllm::sm70_router::plan_skinny_routes_e256_lpt_kernel<<<
       1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       flat_ids.data_ptr<int>(), perm.data_ptr<int>(), gids.data_ptr<int>(),
       goff.data_ptr<int>(), num_slots);
