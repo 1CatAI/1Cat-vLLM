@@ -3933,7 +3933,9 @@ __global__ __launch_bounds__(512,
 //     from HBM across all M rows with zero register spill (STACK == 0).
 //   - Executes ONE bulk NVLink exchange per hop (ar, lora, hb) over dedicated
 //     m64 4-page 0x7f7f-sentinel rings (seq[1]), keeping M<=8 rings intact.
-template <int M_TILE, int QPN8_MODE = 0, bool FP16_W = true>
+// U4OPT (enabled for M_TILE > 16): chunked Stage-0 out_proj + batched
+// Stage-1b res loads.
+template <int M_TILE, int QPN8_MODE = 0, bool FP16_W = true, bool U4OPT = false>
 __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
     Args1Hop a) {
   constexpr int HD_T = 2048;
@@ -4013,93 +4015,209 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
       }
     }
     const int num_rg = (M + 7) >> 3;
-#pragma unroll 1
-    for (int rg = 0; rg < num_rg; ++rg) {
-      const int r_glob = rg * 8 + r8;
-      const half* const ox_row =
-          (r_glob < M) ? (a.ox + static_cast<size_t>(r_glob) * a.oldx)
-                       : nullptr;
-      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (int step = 0; step < 4; ++step) {
-        uint4 a01 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 a23 = make_uint4(0u, 0u, 0u, 0u);
-        if (ox_row) {
-          a01 = __ldg(
-              reinterpret_cast<const uint4*>(ox_row + (g_base + step) * 16));
-          a23 = __ldg(reinterpret_cast<const uint4*>(ox_row +
-                                                     (g_base + step) * 16 + 8));
-        }
-        half2 bw[8];
-        if constexpr (QPN8_MODE == 1) {
-          int8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
-                                bw + 0);
-          int8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
-                                bw + 4);
-        } else {
-          fp8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
-                               bw + 0);
-          fp8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
-                               bw + 4);
-        }
-        const unsigned* const B = reinterpret_cast<const unsigned*>(bw);
-        mma(acc, a01.x, a01.y, B[0], B[1]);
-        mma(acc, a01.z, a01.w, B[2], B[3]);
-        mma(acc, a23.x, a23.y, B[4], B[5]);
-        mma(acc, a23.z, a23.w, B[6], B[7]);
-      }
+    if constexpr (U4OPT) {
+      // ---- U4-3 chunked Stage 0: compute-then-reduce ----
+      // Upstream walks the row groups one at a time, so o_code[step] is
+      // re-unpacked for every row group and each row group's ox loads are
+      // serialised behind its own __syncthreads().  Here a chunk of RG_CHUNK
+      // row groups is computed first (step is the outer loop, so o_code[step]
+      // is unpacked once per step and every row group's ox loads are in
+      // flight together); the o_part reduction and the NVLink ar push then
+      // run per row group, exactly as upstream.
+      constexpr int RG_CHUNK = 4;
       const int rw_ev = ((lane & 16) ? 4 : 0) | (lane & 1);
       const int rw_od = rw_ev | 2;
       const int c_lo = quad * 8 + ((lane >> 1) & 1) * 2;
-      *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_ev][c_lo]) =
-          make_float2(acc[0], acc[1]);
-      *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_od][c_lo]) =
-          make_float2(acc[2], acc[3]);
-      *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_ev][c_lo + 4]) =
-          make_float2(acc[4], acc[5]);
-      *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_od][c_lo + 4]) =
-          make_float2(acc[6], acc[7]);
-      __syncthreads();
-
-      if (warp < 8) {
-        const int m_row = rg * 8 + warp;
-        uint16_t loc_bits = 0u;
-        if (m_row < M) {
-          float sum = 0.f;
+      for (int cbase = 0; cbase < num_rg; cbase += RG_CHUNK) {
+        float acc[RG_CHUNK][8];
 #pragma unroll
-          for (int k = 0; k < 8; ++k) {
-            const float sv = (QPN8_MODE == 1) ? sh.s0.oscale_f[k][lane]
-                                              : sh.s0.oscale_f[k][0];
-            const float pk = sh.s0.o_part[k * 2][warp][lane] +
-                             sh.s0.o_part[k * 2 + 1][warp][lane];
-            sum = fmaf(pk, sv, sum);
-          }
-          half loc_h = __float2half_rn(fminf(fmaxf(sum, -65504.f), 65504.f));
-          if (a.p1) {
-            loc_h = __float2half_rn(fminf(
-                fmaxf(__half2float(loc_h) +
-                          __half2float(__ldg(
-                              a.p1 + static_cast<size_t>(m_row) * HD_T + col)),
-                      -65504.f),
-                65504.f));
-          }
-          s_xn[m_row][lane] = loc_h;
-          loc_bits = escape_sentinel_u16_1hop(__half_as_ushort(loc_h));
+        for (int j = 0; j < RG_CHUNK; ++j) {
+#pragma unroll
+          for (int k = 0; k < 8; ++k) acc[j][k] = 0.f;
         }
-        sh.s0.s_ar_rg[warp][lane] = loc_bits;
-        __syncwarp();
-        if (m_row < M && lane < 4) {
-          const uint4 av =
-              reinterpret_cast<const uint4*>(&sh.s0.s_ar_rg[warp][0])[lane];
-          const size_t off = ar_poff +
-                             (static_cast<size_t>(rk) * NC_T + i) * 256u +
-                             static_cast<size_t>(m_row) * 4u + lane;
-          st_vol4(a.ar[p1] + off, av);
-          st_vol4(a.ar[p2] + off, av);
-          st_vol4(a.ar[p3] + off, av);
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+          half2 bw[8];
+          if constexpr (QPN8_MODE == 1) {
+            int8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
+                                  bw + 0);
+            int8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
+                                  bw + 4);
+          } else {
+            fp8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
+                                 bw + 0);
+            fp8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
+                                 bw + 4);
+          }
+          const unsigned* const B = reinterpret_cast<const unsigned*>(bw);
+#pragma unroll
+          for (int j = 0; j < RG_CHUNK; ++j) {
+            const int rgj = cbase + j;
+            if (rgj >= num_rg) continue;
+            const int r_glob_j = rgj * 8 + r8;
+            const half* const ox_row_j =
+                (r_glob_j < M)
+                    ? (a.ox + static_cast<size_t>(r_glob_j) * a.oldx)
+                    : nullptr;
+            uint4 a01 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 a23 = make_uint4(0u, 0u, 0u, 0u);
+            if (ox_row_j) {
+              a01 = __ldg(reinterpret_cast<const uint4*>(
+                  ox_row_j + (g_base + step) * 16));
+              a23 = __ldg(reinterpret_cast<const uint4*>(
+                  ox_row_j + (g_base + step) * 16 + 8));
+            }
+            mma(acc[j], a01.x, a01.y, B[0], B[1]);
+            mma(acc[j], a01.z, a01.w, B[2], B[3]);
+            mma(acc[j], a23.x, a23.y, B[4], B[5]);
+            mma(acc[j], a23.z, a23.w, B[6], B[7]);
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < RG_CHUNK; ++j) {
+          const int rgj = cbase + j;
+          if (rgj >= num_rg) continue;
+          *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_ev][c_lo]) =
+              make_float2(acc[j][0], acc[j][1]);
+          *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_od][c_lo]) =
+              make_float2(acc[j][2], acc[j][3]);
+          *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_ev][c_lo + 4]) =
+              make_float2(acc[j][4], acc[j][5]);
+          *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_od][c_lo + 4]) =
+              make_float2(acc[j][6], acc[j][7]);
+          __syncthreads();
+          if (warp < 8) {
+            const int m_row = rgj * 8 + warp;
+            uint16_t loc_bits = 0u;
+            if (m_row < M) {
+              float sum = 0.f;
+#pragma unroll
+              for (int k = 0; k < 8; ++k) {
+                const float sv = (QPN8_MODE == 1) ? sh.s0.oscale_f[k][lane]
+                                                  : sh.s0.oscale_f[k][0];
+                const float pk = sh.s0.o_part[k * 2][warp][lane] +
+                                 sh.s0.o_part[k * 2 + 1][warp][lane];
+                sum = fmaf(pk, sv, sum);
+              }
+              half loc_h =
+                  __float2half_rn(fminf(fmaxf(sum, -65504.f), 65504.f));
+              if (a.p1) {
+                loc_h = __float2half_rn(fminf(
+                    fmaxf(__half2float(loc_h) +
+                              __half2float(__ldg(
+                                  a.p1 + static_cast<size_t>(m_row) * HD_T +
+                                  col)),
+                          -65504.f),
+                    65504.f));
+              }
+              s_xn[m_row][lane] = loc_h;
+              loc_bits = escape_sentinel_u16_1hop(__half_as_ushort(loc_h));
+            }
+            sh.s0.s_ar_rg[warp][lane] = loc_bits;
+            __syncwarp();
+            if (m_row < M && lane < 4) {
+              const uint4 av =
+                  reinterpret_cast<const uint4*>(&sh.s0.s_ar_rg[warp][0])[lane];
+              const size_t off = ar_poff +
+                                 (static_cast<size_t>(rk) * NC_T + i) * 256u +
+                                 static_cast<size_t>(m_row) * 4u + lane;
+              st_vol4(a.ar[p1] + off, av);
+              st_vol4(a.ar[p2] + off, av);
+              st_vol4(a.ar[p3] + off, av);
+            }
+          }
+          __syncthreads();
         }
       }
-      __syncthreads();
+    } else {
+  #pragma unroll 1
+      for (int rg = 0; rg < num_rg; ++rg) {
+        const int r_glob = rg * 8 + r8;
+        const half* const ox_row =
+            (r_glob < M) ? (a.ox + static_cast<size_t>(r_glob) * a.oldx)
+                         : nullptr;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+          uint4 a01 = make_uint4(0u, 0u, 0u, 0u);
+          uint4 a23 = make_uint4(0u, 0u, 0u, 0u);
+          if (ox_row) {
+            a01 = __ldg(
+                reinterpret_cast<const uint4*>(ox_row + (g_base + step) * 16));
+            a23 = __ldg(reinterpret_cast<const uint4*>(ox_row +
+                                                       (g_base + step) * 16 + 8));
+          }
+          half2 bw[8];
+          if constexpr (QPN8_MODE == 1) {
+            int8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
+                                  bw + 0);
+            int8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
+                                  bw + 4);
+          } else {
+            fp8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
+                                 bw + 0);
+            fp8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
+                                 bw + 4);
+          }
+          const unsigned* const B = reinterpret_cast<const unsigned*>(bw);
+          mma(acc, a01.x, a01.y, B[0], B[1]);
+          mma(acc, a01.z, a01.w, B[2], B[3]);
+          mma(acc, a23.x, a23.y, B[4], B[5]);
+          mma(acc, a23.z, a23.w, B[6], B[7]);
+        }
+        const int rw_ev = ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int rw_od = rw_ev | 2;
+        const int c_lo = quad * 8 + ((lane >> 1) & 1) * 2;
+        *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_ev][c_lo]) =
+            make_float2(acc[0], acc[1]);
+        *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_od][c_lo]) =
+            make_float2(acc[2], acc[3]);
+        *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_ev][c_lo + 4]) =
+            make_float2(acc[4], acc[5]);
+        *reinterpret_cast<float2*>(&sh.s0.o_part[warp][rw_od][c_lo + 4]) =
+            make_float2(acc[6], acc[7]);
+        __syncthreads();
+
+        if (warp < 8) {
+          const int m_row = rg * 8 + warp;
+          uint16_t loc_bits = 0u;
+          if (m_row < M) {
+            float sum = 0.f;
+  #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              const float sv = (QPN8_MODE == 1) ? sh.s0.oscale_f[k][lane]
+                                                : sh.s0.oscale_f[k][0];
+              const float pk = sh.s0.o_part[k * 2][warp][lane] +
+                               sh.s0.o_part[k * 2 + 1][warp][lane];
+              sum = fmaf(pk, sv, sum);
+            }
+            half loc_h = __float2half_rn(fminf(fmaxf(sum, -65504.f), 65504.f));
+            if (a.p1) {
+              loc_h = __float2half_rn(fminf(
+                  fmaxf(__half2float(loc_h) +
+                            __half2float(__ldg(
+                                a.p1 + static_cast<size_t>(m_row) * HD_T + col)),
+                        -65504.f),
+                  65504.f));
+            }
+            s_xn[m_row][lane] = loc_h;
+            loc_bits = escape_sentinel_u16_1hop(__half_as_ushort(loc_h));
+          }
+          sh.s0.s_ar_rg[warp][lane] = loc_bits;
+          __syncwarp();
+          if (m_row < M && lane < 4) {
+            const uint4 av =
+                reinterpret_cast<const uint4*>(&sh.s0.s_ar_rg[warp][0])[lane];
+            const size_t off = ar_poff +
+                               (static_cast<size_t>(rk) * NC_T + i) * 256u +
+                               static_cast<size_t>(m_row) * 4u + lane;
+            st_vol4(a.ar[p1] + off, av);
+            st_vol4(a.ar[p2] + off, av);
+            st_vol4(a.ar[p3] + off, av);
+          }
+        }
+        __syncthreads();
+      }
     }
   } else if constexpr (QPN8_MODE == 0) {
     for (int m_row = warp; m_row < M; m_row += 16) {
@@ -4165,56 +4283,136 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
   __syncthreads();
 
   float4* const sq4 = reinterpret_cast<float4*>(a.sq);
-  for (int m_row = warp; m_row < M; m_row += 16) {
-    const uint2 inj_raw =
-        __ldg(reinterpret_cast<const uint2*>(a.inj + m_row * 4));
-    float g_lane = 0.f;
-    if (lane < 4) {
-      const unsigned iw = (lane & 2) ? inj_raw.y : inj_raw.x;
-      const uint16_t ih =
-          static_cast<uint16_t>((lane & 1) ? (iw >> 16) : (iw & 0xffffu));
-      g_lane = 2.0f * sigm(__half2float(__ushort_as_half(ih)) * 0.25f);
+  if constexpr (U4OPT) {
+    // ---- U4-3 Stage 1b: batched res/res_out traffic ----
+    // Upstream issues one dependent 2-byte load per 2 KB block of the
+    // residual, so every block pays a full memory latency and the four
+    // blocks of a row are serialised.  Here every res load of this warp's
+    // rows is issued up front (all in flight together) and the per-row
+    // block loads are batched before their first use; the inj scalars are
+    // prefetched for the same reason.  The arithmetic is unchanged.
+    constexpr int kRowsPerWarp = M_TILE / 16;
+    uint2 inj_buf[kRowsPerWarp];
+    half rv_pre[kRowsPerWarp][4];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int mr = warp + r * 16;
+      inj_buf[r] = (mr < M)
+                       ? __ldg(reinterpret_cast<const uint2*>(a.inj + mr * 4))
+                       : make_uint2(0u, 0u);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        rv_pre[r][b] =
+            (mr < M) ? ld_res_half(a.res + static_cast<size_t>(mr) * KD_T +
+                                   b * HD_T + col)
+                     : __float2half(0.f);
+      }
     }
-    const float g[4] = {__shfl_sync(0xffffffffu, g_lane, 0),
-                        __shfl_sync(0xffffffffu, g_lane, 1),
-                        __shfl_sync(0xffffffffu, g_lane, 2),
-                        __shfl_sync(0xffffffffu, g_lane, 3)};
+#pragma unroll
+    for (int r_it = 0; r_it < kRowsPerWarp; ++r_it) {
+      const int m_row = warp + r_it * 16;
+      if (m_row >= M) break;
+      const uint2 inj_raw = inj_buf[r_it];
+      float g_lane = 0.f;
+      if (lane < 4) {
+        const unsigned iw = (lane & 2) ? inj_raw.y : inj_raw.x;
+        const uint16_t ih =
+            static_cast<uint16_t>((lane & 1) ? (iw >> 16) : (iw & 0xffffu));
+        g_lane = 2.0f * sigm(__half2float(__ushort_as_half(ih)) * 0.25f);
+      }
+      const float g[4] = {__shfl_sync(0xffffffffu, g_lane, 0),
+                          __shfl_sync(0xffffffffu, g_lane, 1),
+                          __shfl_sync(0xffffffffu, g_lane, 2),
+                          __shfl_sync(0xffffffffu, g_lane, 3)};
 
-    const float v_own = __half2float(s_xn[m_row][lane]);
-    const float x1 =
-        __half2float(__ushort_as_half(sh.s1.s_peer[0][m_row][lane]));
-    const float x2 =
-        __half2float(__ushort_as_half(sh.s1.s_peer[1][m_row][lane]));
-    const float x3 =
-        __half2float(__ushort_as_half(sh.s1.s_peer[2][m_row][lane]));
-    const float near = (rk & 1) ? x1 + v_own : v_own + x1;
-    const float far = (rk & 1) ? x3 + x2 : x2 + x3;
-    const float v_sum = (rk & 2) ? far + near : near + far;
-    const float B =
-        __half2float(__float2half_rn(fminf(fmaxf(v_sum, -65504.f), 65504.f)));
+      const float v_own = __half2float(s_xn[m_row][lane]);
+      const float x1 =
+          __half2float(__ushort_as_half(sh.s1.s_peer[0][m_row][lane]));
+      const float x2 =
+          __half2float(__ushort_as_half(sh.s1.s_peer[1][m_row][lane]));
+      const float x3 =
+          __half2float(__ushort_as_half(sh.s1.s_peer[2][m_row][lane]));
+      const float near = (rk & 1) ? x1 + v_own : v_own + x1;
+      const float far = (rk & 1) ? x3 + x2 : x2 + x3;
+      const float v_sum = (rk & 2) ? far + near : near + far;
+      const float B =
+          __half2float(__float2half_rn(fminf(fmaxf(v_sum, -65504.f), 65504.f)));
 
-    float sums[4];
+      float sums[4];
 #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-      const half rv = ld_res_half(a.res + static_cast<size_t>(m_row) * KD_T +
-                                  b * HD_T + col);
-      const float h_f =
-          fminf(fmaxf(__half2float(rv) + B * g[b], -65504.f), 65504.f);
-      const half oh = __float2half_rn(h_f);
-      st_res_half(
-          a.res_out + static_cast<size_t>(m_row) * KD_T + b * HD_T + col, oh);
-      s_xn[m_row][b * 32 + lane] = oh;
-      const float of = __half2float(oh);
-      sums[b] = of * of;
+      for (int b = 0; b < 4; ++b) {
+        const float h_f =
+            fminf(fmaxf(__half2float(rv_pre[r_it][b]) + B * g[b], -65504.f),
+                  65504.f);
+        const half oh = __float2half_rn(h_f);
+        st_res_half(
+            a.res_out + static_cast<size_t>(m_row) * KD_T + b * HD_T + col, oh);
+        s_xn[m_row][b * 32 + lane] = oh;
+        const float of = __half2float(oh);
+        sums[b] = of * of;
+      }
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+          sums[b] += __shfl_xor_sync(0xffffffffu, sums[b], s);
+      }
+      if (lane == 0) {
+        sq4[m_row * NC_T + i] = make_float4(sums[0], sums[1], sums[2], sums[3]);
+      }
     }
-#pragma unroll
-    for (int s = 16; s > 0; s >>= 1) {
-#pragma unroll
-      for (int b = 0; b < 4; ++b)
-        sums[b] += __shfl_xor_sync(0xffffffffu, sums[b], s);
-    }
-    if (lane == 0) {
-      sq4[m_row * NC_T + i] = make_float4(sums[0], sums[1], sums[2], sums[3]);
+  } else {
+    for (int m_row = warp; m_row < M; m_row += 16) {
+      const uint2 inj_raw =
+          __ldg(reinterpret_cast<const uint2*>(a.inj + m_row * 4));
+      float g_lane = 0.f;
+      if (lane < 4) {
+        const unsigned iw = (lane & 2) ? inj_raw.y : inj_raw.x;
+        const uint16_t ih =
+            static_cast<uint16_t>((lane & 1) ? (iw >> 16) : (iw & 0xffffu));
+        g_lane = 2.0f * sigm(__half2float(__ushort_as_half(ih)) * 0.25f);
+      }
+      const float g[4] = {__shfl_sync(0xffffffffu, g_lane, 0),
+                          __shfl_sync(0xffffffffu, g_lane, 1),
+                          __shfl_sync(0xffffffffu, g_lane, 2),
+                          __shfl_sync(0xffffffffu, g_lane, 3)};
+
+      const float v_own = __half2float(s_xn[m_row][lane]);
+      const float x1 =
+          __half2float(__ushort_as_half(sh.s1.s_peer[0][m_row][lane]));
+      const float x2 =
+          __half2float(__ushort_as_half(sh.s1.s_peer[1][m_row][lane]));
+      const float x3 =
+          __half2float(__ushort_as_half(sh.s1.s_peer[2][m_row][lane]));
+      const float near = (rk & 1) ? x1 + v_own : v_own + x1;
+      const float far = (rk & 1) ? x3 + x2 : x2 + x3;
+      const float v_sum = (rk & 2) ? far + near : near + far;
+      const float B =
+          __half2float(__float2half_rn(fminf(fmaxf(v_sum, -65504.f), 65504.f)));
+
+      float sums[4];
+  #pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const half rv = ld_res_half(a.res + static_cast<size_t>(m_row) * KD_T +
+                                    b * HD_T + col);
+        const float h_f =
+            fminf(fmaxf(__half2float(rv) + B * g[b], -65504.f), 65504.f);
+        const half oh = __float2half_rn(h_f);
+        st_res_half(
+            a.res_out + static_cast<size_t>(m_row) * KD_T + b * HD_T + col, oh);
+        s_xn[m_row][b * 32 + lane] = oh;
+        const float of = __half2float(oh);
+        sums[b] = of * of;
+      }
+  #pragma unroll
+      for (int s = 16; s > 0; s >>= 1) {
+  #pragma unroll
+        for (int b = 0; b < 4; ++b)
+          sums[b] += __shfl_xor_sync(0xffffffffu, sums[b], s);
+      }
+      if (lane == 0) {
+        sq4[m_row * NC_T + i] = make_float4(sums[0], sums[1], sums[2], sums[3]);
+      }
     }
   }
 
@@ -5585,14 +5783,16 @@ void sm70_hcx_h2048_1hop_out(
                     dpart.numel() >= 266240 && seq.numel() >= 2,
                 "HCX v2 M>8 requires m64 scratch/seq buffers and sharded wu");
     auto st = at::cuda::getCurrentCUDAStream();
-#define LAUNCH_HCX_MBATCH_T(MTILE, MODE)                         \
-  do {                                                           \
-    if (fp16_weights)                                            \
-      hcx::hcx_kernel_h2048_m_batch_1hop_w16<MTILE, MODE, true>  \
-          <<<64, 512, 0, st>>>(a);                               \
-    else                                                         \
-      hcx::hcx_kernel_h2048_m_batch_1hop_w16<MTILE, MODE, false> \
-          <<<64, 512, 0, st>>>(a);                               \
+#define LAUNCH_HCX_MBATCH_T(MTILE, MODE)                                 \
+  do {                                                                   \
+    if (fp16_weights) {                                                  \
+      hcx::hcx_kernel_h2048_m_batch_1hop_w16<MTILE, MODE, true,          \
+                                             ((MTILE) > 16)>             \
+          <<<64, 512, 0, st>>>(a);                                       \
+    } else {                                                             \
+      hcx::hcx_kernel_h2048_m_batch_1hop_w16<MTILE, MODE, false>         \
+          <<<64, 512, 0, st>>>(a);                                       \
+    }                                                                    \
   } while (0)
 #define LAUNCH_HCX_MBATCH(MODE)      \
   do {                               \
