@@ -80,7 +80,7 @@ def test_worker_publishes_exact_rows_without_cuda_submission(monkeypatch):
 
 @pytest.mark.parametrize(
     "method,expected",
-    [(None, "mapped"), ("mtp", "mapped"), ("eagle", "cuda"), ("dflash", "cuda")],
+    [(None, "mapped"), ("mtp", "mapped"), ("eagle", "cuda"), ("dflash", "mapped")],
 )
 def test_mtp_mapped_result_transport_admission(monkeypatch, method, expected):
     from vllm.model_executor.layers.ple_offload_layer import PleOffloadLayer

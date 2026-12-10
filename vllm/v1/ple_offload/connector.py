@@ -284,7 +284,8 @@ class PleOffloadConnector:
                 if mode != "cuda":
                     if (
                         vllm_config.speculative_config is not None
-                        and vllm_config.speculative_config.method != "mtp"
+                        and vllm_config.speculative_config.method
+                        not in ("mtp", "dflash")
                     ):
                         reason = "speculative_transport_not_qualified"
                     elif ple_policy(vllm_config).hybrid:
