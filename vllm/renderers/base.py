@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import hashlib
+import os
 import time
 from abc import ABC, abstractmethod
 from array import array
@@ -95,33 +96,68 @@ class _PrefixTokenizeCache:
     """
 
     _DELIM = "<|im_start|>"
+    _INKLING2_DELIM = "<|end_message|>"
     _MIN_CHARS = 2048
+    _DEFAULT_INKLING2_MAX_TOTAL_TOKENS = 16_777_216  # 64 MiB token-array budget
 
-    def __init__(self, tokenizer: Any, max_entries: int = 96) -> None:
+    def __init__(
+        self,
+        tokenizer: Any,
+        max_entries: int = 96,
+        max_total_tokens: int | None = None,
+    ) -> None:
         self._max_entries = max_entries
+        self._max_total_tokens: int | None = max_total_tokens
+        self._total_tokens = 0
         self._entries: OrderedDict[bytes, array[int]] = OrderedDict()
+        self._delim: str | None = None
         self._im_start_id: int | None = None
         if tokenizer is None:
             return
+        candidates: list[str] = [self._DELIM]
+        if os.environ.get("VLLM_INKLING2_TOKEN_PREFIX_CACHE", "0") == "1":
+            candidates.append(self._INKLING2_DELIM)
         try:
             vocab = tokenizer.get_vocab()
-            tok_id = vocab.get(self._DELIM) if isinstance(vocab, Mapping) else None
-            if not isinstance(tok_id, int) or isinstance(tok_id, bool) or tok_id < 0:
+            if not isinstance(vocab, Mapping):
                 return
-            probe_l = "hello\n"
-            probe_r = f"{self._DELIM}user\nworld"
-            full = list(tokenizer.encode(probe_l + probe_r, add_special_tokens=False))
-            left = list(tokenizer.encode(probe_l, add_special_tokens=False))
-            right = list(tokenizer.encode(probe_r, add_special_tokens=False))
-            alone = list(tokenizer.encode(self._DELIM, add_special_tokens=False))
-            if (
-                alone == [tok_id]
-                and right
-                and right[0] == tok_id
-                and full == left + right
-            ):
-                self._im_start_id = tok_id
+            special_tokens = set(getattr(tokenizer, "all_special_tokens", ()) or ())
+            for delim in candidates:
+                tok_id = vocab.get(delim)
+                if (
+                    not isinstance(tok_id, int)
+                    or isinstance(tok_id, bool)
+                    or tok_id < 0
+                ):
+                    continue
+                if delim != self._DELIM and delim not in special_tokens:
+                    continue
+                alone = list(tokenizer.encode(delim, add_special_tokens=False))
+                if alone != [tok_id]:
+                    continue
+                probes = (
+                    ("hello\n", f"{delim}user\nworld"),
+                    ("hello ", f"{delim}<|message_user|><|content_text|>world"),
+                    ('foo"}', f"{delim}world"),
+                )
+                ok = True
+                for probe_l, probe_r in probes:
+                    full = list(
+                        tokenizer.encode(probe_l + probe_r, add_special_tokens=False)
+                    )
+                    left = list(tokenizer.encode(probe_l, add_special_tokens=False))
+                    right = list(tokenizer.encode(probe_r, add_special_tokens=False))
+                    if not (right and right[0] == tok_id and full == left + right):
+                        ok = False
+                        break
+                if ok:
+                    self._delim = delim
+                    self._im_start_id = tok_id
+                    if self._max_total_tokens is None and delim == self._INKLING2_DELIM:
+                        self._max_total_tokens = self._DEFAULT_INKLING2_MAX_TOTAL_TOKENS
+                    break
         except Exception:
+            self._delim = None
             self._im_start_id = None
 
     @property
@@ -129,27 +165,39 @@ class _PrefixTokenizeCache:
         return self._im_start_id is not None
 
     def _put(self, digest: bytes, tokens: Sequence[int]) -> None:
-        if not tokens:
+        n_toks = len(tokens)
+        if n_toks == 0 or (
+            self._max_total_tokens is not None and n_toks > self._max_total_tokens
+        ):
             return
         try:
             packed = array("I", tokens)
         except (OverflowError, TypeError):
             return
+        prev = self._entries.get(digest)
+        if prev is not None:
+            self._total_tokens -= len(prev)
         self._entries[digest] = packed
+        self._total_tokens += n_toks
         self._entries.move_to_end(digest)
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
+        while len(self._entries) > self._max_entries or (
+            self._max_total_tokens is not None
+            and self._total_tokens > self._max_total_tokens
+        ):
+            _, evicted = self._entries.popitem(last=False)
+            self._total_tokens -= len(evicted)
 
     def plan(
         self, text: str, encode_kwargs: Mapping[str, Any]
     ) -> tuple[list[int], list[tuple[int, int, bytes]], int] | None:
         if (
             self._im_start_id is None
+            or self._delim is None
             or len(text) < self._MIN_CHARS
             or encode_kwargs.get("add_special_tokens", True)
         ):
             return None
-        delim = self._DELIM
+        delim = self._delim
         dlen = len(delim)
         starts: list[int] = []
         pos = text.find(delim, 0)
@@ -201,7 +249,7 @@ class _PrefixTokenizeCache:
             if ckpt_idx <= hit_ckpt_idx:
                 continue
             s_idx, _, digest = checkpoints[ckpt_idx]
-            if 0 < s_idx < len(delim_locs):
+            if 0 <= s_idx < len(delim_locs) and delim_locs[s_idx] > 0:
                 self._put(digest, full_ids[: delim_locs[s_idx]])
 
 
