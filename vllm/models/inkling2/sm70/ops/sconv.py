@@ -30,6 +30,8 @@ import torch
 from vllm.models.inkling2.sm70.ops.norm import qr_clip_rel_tokens, rsqrt
 from vllm.triton_utils import tl, triton
 
+from .fp8_kv import f32_to_e4m3fn_u8
+
 
 @triton.jit
 def _cached_taps(
@@ -555,6 +557,7 @@ def _attn_prologue_kernel(
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
     FUSE_QR: tl.constexpr,
+    FP8_KV: tl.constexpr = False,
 ):
     pass
     # The decode attention kernel prefetches cached keys meanwhile.
@@ -636,6 +639,7 @@ def _attn_prologue_kernel(
             D,
             DYNAMIC,
             BT,
+            FP8_KV,
         )
 
 
@@ -747,6 +751,7 @@ def _kv_conv_tile(
     D: tl.constexpr,
     DYNAMIC: tl.constexpr,
     BT: tl.constexpr,
+    FP8_KV: tl.constexpr = False,
 ):
     toff = tl.program_id(0) * BT + tl.arange(0, BT)
     head = tl.program_id(1)
@@ -812,7 +817,10 @@ def _kv_conv_tile(
         + head * stride_kv_h
         + d_idx[None, :]
     )
-    tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
+    if FP8_KV:
+        tl.store(dst, f32_to_e4m3fn_u8(y), mask=(kv_slot >= 0)[:, None])
+    else:
+        tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
 
 
 # From this many tokens, q/r run in their own launch (8 tokens per program)

@@ -102,6 +102,9 @@ _ATTN_V2_SEEN: set = set()
 # Tensor-core CUDA flash attention (relative bias, window, gate and sink fused) for
 # batches the decode kernel does not take (query length > 8): ops/prefill_attention.py.
 _PREFILL_ATTN = os.environ.get("VLLM_INKLING2_SM70_PREFILL_ATTN", "1") == "1"
+# Small-suffix prefill KV-split via chunked HMMA TQ=8 decode_attention (opt-in;
+# avoids prefill_attn_kernel CTA starvation when Q <= 256 on cached contexts >= 4K).
+_SUFFIX_HMMA = os.environ.get("VLLM_INKLING2_SM70_SUFFIX_HMMA", "0") == "1"
 
 
 @dataclass
@@ -154,6 +157,15 @@ class Inkling2AttentionMetadataBuilder(
 
 
 class Inkling2AttentionBackend(AttentionBackend):
+    supported_kv_cache_dtypes = (
+        "auto",
+        "fp16",
+        "float16",
+        "half",
+        "fp8",
+        "fp8_e4m3",
+    )
+
     @staticmethod
     def get_name() -> str:
         return "INKLING2_SM70"
@@ -190,6 +202,8 @@ def _kv_cache_spec(
     num_kv_heads: int,
     head_dim: int,
     sliding_window: int | None,
+    *,
+    force_fp16: bool = False,
 ) -> KVCacheSpec:
     dtype = vllm_config.model_config.dtype
     block_size = vllm_config.cache_config.block_size
@@ -201,6 +215,9 @@ def _kv_cache_spec(
             dtype=dtype,
             sliding_window=sliding_window,
         )
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if not force_fp16 and cache_dtype in ("fp8", "fp8_e4m3"):
+        dtype = torch.float8_e4m3fn
     return FullAttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
@@ -228,6 +245,8 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
         num_kv_heads: int,
         head_dim: int,
         sliding_window: int | None,
+        *,
+        force_fp16: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
@@ -235,6 +254,7 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.sliding_window = sliding_window
+        self.force_fp16 = force_fp16
         self.kv_cache = torch.tensor([])
         _register(prefix, self)
 
@@ -243,7 +263,11 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         return _kv_cache_spec(
-            vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window
+            vllm_config,
+            self.num_kv_heads,
+            self.head_dim,
+            self.sliding_window,
+            force_fp16=self.force_fp16,
         )
 
 
@@ -359,9 +383,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
         vllm_config = get_current_vllm_config()
         cache_dtype = vllm_config.cache_config.cache_dtype
-        if cache_dtype not in ("auto", "float16", "half"):
+        if cache_dtype not in ("auto", "float16", "half", "fp8", "fp8_e4m3"):
             raise ValueError(
-                f"Inkling2 on SM70 supports an fp16 KV cache only, got {cache_dtype}"
+                "Inkling2 on SM70 supports fp16 or fp8_e4m3 KV cache, "
+                f"got {cache_dtype}"
             )
         self.max_decode_query_len = max_decode_query_len(
             self.num_heads, self.num_kv_heads
@@ -760,6 +785,52 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             clip_threshold=self.qk_clip,
             norm_eps=self.eps,
         )
+        if (
+            _SUFFIX_HMMA
+            and not self.is_local
+            and self.use_decode_attn
+            and md.num_reqs == 1
+            and 9 <= md.max_query_len <= 256
+            and md.num_actual_tokens == md.max_query_len
+            and self.num_heads == 3 * self.num_kv_heads
+            and self.head_dim == 128
+            and self.d_rel == 16
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            seqlen = int(md.seq_lens[0].item())
+            if seqlen >= 4096:
+                q_len = md.num_actual_tokens
+                n_chunks = (q_len + 7) // 8
+                cu_list = [min(i * 8, q_len) for i in range(n_chunks + 1)]
+                sl_list = [(seqlen - q_len) + cu_list[i + 1] for i in range(n_chunks)]
+                cu_q = torch.tensor(cu_list, dtype=torch.int32, device=q.device)
+                sl = torch.tensor(sl_list, dtype=torch.int32, device=q.device)
+                bt = md.block_table[:1].expand(n_chunks, -1).contiguous()
+                num_splits = max(1, min(54, 144 // (n_chunks * self.num_kv_heads)))
+                decode_attention(
+                    q,
+                    r.view(num_tokens, self.num_heads, self.d_rel),
+                    self.q_scale,
+                    self.r_scale,
+                    tau,
+                    self.rel_logits_proj,
+                    kv_cache,
+                    gate,
+                    sinks,
+                    output,
+                    block_table=bt,
+                    seq_lens=sl,
+                    cu_seqlens_q=cu_q,
+                    max_query_len=8,
+                    num_actual_tokens=q_len,
+                    softmax_scale=self.scaling,
+                    window=0,
+                    num_splits=num_splits,
+                    qk_clip=self.qk_clip,
+                    rel_clip=self.rel_clip,
+                    eps=1e-6,
+                )
+                return
         clipped_q, clipped_r = clip_qr(
             q,
             r.view(num_tokens, self.num_heads, self.d_rel),
@@ -915,7 +986,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             softmax_scale=self.scaling,
             window=self.sliding_window if self.is_local else 0,
             num_splits=plan_decode_splits(
-                self.is_local, md.num_reqs, self.num_kv_heads, md.max_query_len
+                self.is_local,
+                md.num_reqs,
+                self.num_kv_heads,
+                md.max_query_len,
+                is_fp8_kv=(kv_cache.dtype == torch.float8_e4m3fn),
             ),
             qk_clip=self.qk_clip,
             rel_clip=self.rel_clip,
