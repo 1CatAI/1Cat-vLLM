@@ -61,6 +61,31 @@ FUSED_MARKOV = os.environ.get("VLLM_INKLING2_SM70_DSPARK_FUSED_MARKOV", "1") != 
 FAST_LAYERS = os.environ.get("VLLM_INKLING2_SM70_DSPARK_LAYERS", "1") != "0"
 
 
+def _parse_global_read_window(raw: str | None = None) -> int:
+    """Parse VLLM_INKLING2_SM70_DSPARK_GLOBAL_WINDOW (0 = full, >0 = cap)."""
+    val_str = (
+        os.environ.get("VLLM_INKLING2_SM70_DSPARK_GLOBAL_WINDOW", "0")
+        if raw is None
+        else raw
+    )
+    try:
+        val = int(val_str)
+    except ValueError as exc:
+        raise ValueError(
+            "VLLM_INKLING2_SM70_DSPARK_GLOBAL_WINDOW must be a non-negative "
+            f"integer, got {val_str!r}"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            f"VLLM_INKLING2_SM70_DSPARK_GLOBAL_WINDOW must be >= 0, got {val}"
+        )
+    return val
+
+
+# Opt-in sliding-window cap (tokens) for the global draft layer; `0` = full context.
+GLOBAL_READ_WINDOW = _parse_global_read_window()
+
+
 def mm_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """`x @ weight.T` with fp32 output (fp16 inputs, fp32 accumulate)."""
     try:
@@ -143,10 +168,16 @@ class Inkling2DraftAttention(nn.Module):
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
-            config.sliding_window_size if is_local else None,
+            config.sliding_window_size
+            if is_local
+            else (GLOBAL_READ_WINDOW if GLOBAL_READ_WINDOW > 0 else None),
         )
-        # Keys a block sees: itself and, if local, the window before it.
-        self.window = config.sliding_window_size + self.block if is_local else 0
+        # Keys a block sees: itself and, if local/bounded global, the prior window.
+        self.window = (
+            config.sliding_window_size + self.block
+            if is_local
+            else (GLOBAL_READ_WINDOW + self.block if GLOBAL_READ_WINDOW > 0 else 0)
+        )
         self.rel_extent = config.sliding_window_size
 
     def _metadata(self) -> Inkling2AttentionMetadata | None:
@@ -200,7 +231,8 @@ class Inkling2DraftAttention(nn.Module):
         return F.linear(out, self.o_proj.weight)
 
     def _num_splits(self, num_reqs: int) -> int:
-        if not (FAST_LAYERS and self.is_local):
+        bounded_global = not self.is_local and self.window > 0
+        if not ((FAST_LAYERS and self.is_local) or bounded_global):
             return plan_decode_attention(
                 self.is_local, num_reqs, self.num_kv_heads, self.rel_extent
             )
