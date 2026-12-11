@@ -1584,10 +1584,9 @@ class HostQSAKV:
         return self.resolved[: indices.shape[0]]
 
     def warm_hot_staged(self, block_table, staged_table, history, scales, lengths):
-        """Warm the hot cache directly from device-staged prefill history."""
+        """Warm the protected cache used by both native and Triton readers."""
         if (
             self._warm_hot_staged_op is None
-            or not self.device_history_hot
             or block_table.stride(1) != 1
             or staged_table.stride(1) != 1
             or not lengths.is_contiguous()

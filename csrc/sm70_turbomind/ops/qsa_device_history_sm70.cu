@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #include <algorithm>
+#include <climits>
 #include <type_traits>
 // Direct device E4M3/FP16 history: FP16 QK operands, FP32 QK/PV,
 // probability and merge. No protected-hot ownership or staging is required.
@@ -36,6 +37,7 @@ struct Args {
   float* lse;
   float* partial;
   float* state;
+  int partial_heads;
   int M, blocks, page, width, table_width, num_requests, splits, tiles;
   // rows_fp8 over one window of a history staged in parts: write the
   // window-normalized FP32 rows to `partial` and (max, sum) to `state`.
@@ -294,7 +296,8 @@ __device__ __forceinline__ uint4 load_kv(const Args& a, int64_t slot, int hot,
   }
 }
 
-template <bool FP8, bool HOT, bool HOT_FP8 = false, bool IS_INT8 = false>
+template <bool FP8, bool HOT, bool HOT_FP8 = false, bool IS_INT8 = false,
+          int NH = H>
 __global__ __launch_bounds__(256) void partial(Args a) {
   const int row = blockIdx.y, split = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -310,9 +313,9 @@ __global__ __launch_bounds__(256) void partial(Args a) {
   const int64_t position = a.positions[row];
   const int length = req >= 0 && req < a.num_requests ? a.lengths[req] : 0;
   const int head = t / 32, d8 = (t % 32) * 8;
-  const uint4 qv = head < H ? __ldg(reinterpret_cast<const uint4*>(
-                                  a.q + row * a.qs0 + head * a.qs1 + d8))
-                            : make_uint4(0, 0, 0, 0);
+  const uint4 qv = head < NH ? __ldg(reinterpret_cast<const uint4*>(
+                                   a.q + row * a.qs0 + head * a.qs1 + d8))
+                             : make_uint4(0, 0, 0, 0);
   *reinterpret_cast<uint4*>(&query[head][d8]) = qv;
   const int nt = warp & 1, kw = warp >> 1;
   const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0);
@@ -324,7 +327,7 @@ __global__ __launch_bounds__(256) void partial(Args a) {
   // dimension t of every head's unnormalized output. With one tile per CTA
   // this is exactly the single-tile arithmetic.
   float running_max = __int_as_float(0xff800000), running_sum = 0.f;
-  float result[H] = {};
+  float result[NH] = {};
   for (int tile = 0; tile < a.tiles; ++tile) {
     const int base = (split * a.tiles + tile) * C;
     if (base >= a.width) break;
@@ -483,25 +486,25 @@ __global__ __launch_bounds__(256) void partial(Args a) {
       }
     }
     __syncthreads();
-    // Thread t owns dimension t of every head: one value load serves all
-    // six heads. Each output keeps its sequential FP32 FMA chain over k.
+    // Thread t owns dimension t across heads and reuses each value load.
+    // Each output keeps its sequential FP32 FMA chain over k.
 #pragma unroll
-    for (int h = 0; h < H; ++h) result[h] *= alpha[h];
+    for (int h = 0; h < NH; ++h) result[h] *= alpha[h];
 #pragma unroll 4
     for (int k = 0; k < C; ++k) {
       const float value = __half2float(kv[k][t]);
 #pragma unroll
-      for (int h = 0; h < H; ++h)
+      for (int h = 0; h < NH; ++h)
         result[h] = __fmaf_rn(scores[0][h][k], value, result[h]);
     }
   }
-  if (lane == 0 && warp < H) {
-    a.state[((row * H + warp) * a.splits + split) * 2] = running_max;
-    a.state[((row * H + warp) * a.splits + split) * 2 + 1] = running_sum;
+  if (lane == 0 && warp < NH) {
+    a.state[((row * NH + warp) * a.splits + split) * 2] = running_max;
+    a.state[((row * NH + warp) * a.splits + split) * 2 + 1] = running_sum;
   }
 #pragma unroll
-  for (int h = 0; h < H; ++h)
-    a.partial[((row * H + h) * a.splits + split) * D + t] = result[h];
+  for (int h = 0; h < NH; ++h)
+    a.partial[((row * NH + h) * a.splits + split) * D + t] = result[h];
 }
 
 // One (row, head): combine the split states and partial outputs. Shared
@@ -745,7 +748,7 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
 // prefetch V bytes in registers before QK MMA + softmax, and decode with
 // conflict-free bit arithmetic matching `partial<true, true, true>`
 // bit-for-bit.
-template <bool IS_INT8 = false>
+template <bool IS_INT8 = false, int NH = H>
 __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
   const int row = blockIdx.y, split = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -760,9 +763,9 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
   const int64_t position = a.positions[row];
   const int length = req >= 0 && req < a.num_requests ? a.lengths[req] : 0;
   const int head = t / 32, d8 = (t % 32) * 8;
-  const uint4 qv = head < H ? __ldg(reinterpret_cast<const uint4*>(
-                                  a.q + row * a.qs0 + head * a.qs1 + d8))
-                            : make_uint4(0, 0, 0, 0);
+  const uint4 qv = head < NH ? __ldg(reinterpret_cast<const uint4*>(
+                                   a.q + row * a.qs0 + head * a.qs1 + d8))
+                             : make_uint4(0, 0, 0, 0);
   *reinterpret_cast<uint4*>(&query[head][d8]) = qv;
   const int nt = warp & 1, kw = warp >> 1;
   const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0);
@@ -773,7 +776,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
                               reinterpret_cast<uintptr_t>(a.history)) &
                              15u) == 0u;
   float running_max = __int_as_float(0xff800000), running_sum = 0.f;
-  float result[H] = {};
+  float result[NH] = {};
   for (int tl = 0; tl < a.tiles; ++tl) {
     const int base = (split * a.tiles + tl) * C;
     if (base >= a.width) break;
@@ -956,7 +959,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
     }
     __syncthreads();
 #pragma unroll
-    for (int h = 0; h < H; ++h) result[h] *= alpha[h];
+    for (int h = 0; h < NH; ++h) result[h] *= alpha[h];
     if constexpr (IS_INT8) {
 #pragma unroll 4
       for (int k = 0; k < C; k += 2) {
@@ -969,7 +972,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
         const float v0 = __half2float(__float2half_rn(__fmul_rn(d01.x, vs.x)));
         const float v1 = __half2float(__float2half_rn(__fmul_rn(d01.y, vs.y)));
 #pragma unroll
-        for (int h = 0; h < H; ++h) {
+        for (int h = 0; h < NH; ++h) {
           const float2 sc = *reinterpret_cast<const float2*>(&scores[0][h][k]);
           result[h] = __fmaf_rn(sc.x, v0, result[h]);
           result[h] = __fmaf_rn(sc.y, v1, result[h]);
@@ -989,7 +992,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
         const float v1 =
             __half2float(__float2half_rn(__fmul_rn(d01.y, vs.y * 256.f)));
 #pragma unroll
-        for (int h = 0; h < H; ++h) {
+        for (int h = 0; h < NH; ++h) {
           const float2 sc = *reinterpret_cast<const float2*>(&scores[0][h][k]);
           result[h] = __fmaf_rn(sc.x, v0, result[h]);
           result[h] = __fmaf_rn(sc.y, v1, result[h]);
@@ -1002,36 +1005,39 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
         const float value =
             __half2float(__float2half_rn(__fmul_rn(dec, vscale[k])));
 #pragma unroll
-        for (int h = 0; h < H; ++h)
+        for (int h = 0; h < NH; ++h)
           result[h] = __fmaf_rn(scores[0][h][k], value, result[h]);
       }
     }
   }
-  if (lane == 0 && warp < H) {
-    a.state[((row * H + warp) * a.splits + split) * 2] = running_max;
-    a.state[((row * H + warp) * a.splits + split) * 2 + 1] = running_sum;
+  if (lane == 0 && warp < NH) {
+    a.state[((row * a.partial_heads + warp) * a.splits + split) * 2] =
+        running_max;
+    a.state[((row * a.partial_heads + warp) * a.splits + split) * 2 + 1] =
+        running_sum;
   }
 #pragma unroll
-  for (int h = 0; h < H; ++h)
-    a.partial[((row * H + h) * a.splits + split) * D + t] = result[h];
+  for (int h = 0; h < NH; ++h)
+    a.partial[((row * a.partial_heads + h) * a.splits + split) * D + t] =
+        result[h];
 }
 
-// Single-launch H=12 (DCP=2 gathered queries) hot-cache reader: reads each
-// 64-token K/V tile ONCE across both 6-head groups (halving hot-cache HBM2
-// traffic and kernel launches vs 2x H=6 serial dispatch).
-template <bool IS_INT8 = false>
-__global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
-  constexpr int H12 = 12;
+// Single-launch hot-cache reader for two groups of gathered DCP queries: reads
+// each 64-token K/V tile ONCE across both head groups (halving hot-cache HBM2
+// traffic and kernel launches vs serial group dispatch).
+template <bool IS_INT8, int GROUP_HEADS>
+__global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_grouped(Args a) {
+  constexpr int NH = 2 * GROUP_HEADS;
   const int row = blockIdx.y, split = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   __shared__ __align__(16) half query[2][8][PAD];
   __shared__ __align__(16) unsigned char tile[C][KP];
   __shared__ __align__(16) float scores[4][8][C];
-  __shared__ __align__(16) float probs[H12][C];
+  __shared__ __align__(16) float probs[NH][C];
   __shared__ int64_t slots[C];
   __shared__ int hots[C];
   __shared__ __align__(16) float kscale[C], vscale[C];
-  __shared__ float alpha[H12];
+  __shared__ float alpha[NH];
   const int req = a.requests[row];
   const int64_t position = a.positions[row];
   const int length = req >= 0 && req < a.num_requests ? a.lengths[req] : 0;
@@ -1039,9 +1045,10 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
 #pragma unroll
   for (int hg = 0; hg < 2; ++hg) {
     const uint4 qv =
-        head < H ? __ldg(reinterpret_cast<const uint4*>(
-                       a.q + row * a.qs0 + (hg * H + head) * a.qs1 + d8))
-                 : make_uint4(0, 0, 0, 0);
+        head < GROUP_HEADS
+            ? __ldg(reinterpret_cast<const uint4*>(
+                  a.q + row * a.qs0 + (hg * GROUP_HEADS + head) * a.qs1 + d8))
+            : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&query[hg][head][d8]) = qv;
   }
   const int nt = warp & 1, kw = warp >> 1;
@@ -1055,7 +1062,7 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
   float running_max[2] = {__int_as_float(0xff800000),
                           __int_as_float(0xff800000)};
   float running_sum[2] = {0.f, 0.f};
-  float result[H12] = {};
+  float result[NH] = {};
   for (int tl = 0; tl < a.tiles; ++tl) {
     const int base = (split * a.tiles + tl) * C;
     if (base >= a.width) break;
@@ -1230,7 +1237,7 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
             slots[k] >= 0 ? sum * (0.0625f * 1.4426950408889634f) : -1e20f;
       }
       __syncthreads();
-      if (warp < H) {
+      if (warp < GROUP_HEADS) {
         float maximum =
             fmaxf(scores[0][warp][lane], scores[0][warp][lane + 32]);
 #pragma unroll
@@ -1242,15 +1249,15 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
         const float p1 = slots[lane + 32] >= 0
                              ? fast_exp2(scores[0][warp][lane + 32] - maximum)
                              : 0.f;
-        probs[hg * H + warp][lane] = p0;
-        probs[hg * H + warp][lane + 32] = p1;
+        probs[hg * GROUP_HEADS + warp][lane] = p0;
+        probs[hg * GROUP_HEADS + warp][lane + 32] = p1;
         float sum = p0 + p1;
 #pragma unroll
         for (int s = 16; s; s >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, s);
         const float scale = fast_exp2(running_max[hg] - maximum);
         running_sum[hg] = __fmaf_rn(running_sum[hg], scale, sum);
         running_max[hg] = maximum;
-        if (lane == 0) alpha[hg * H + warp] = scale;
+        if (lane == 0) alpha[hg * GROUP_HEADS + warp] = scale;
       }
       __syncthreads();
     };
@@ -1267,7 +1274,7 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
     }
     __syncthreads();
 #pragma unroll
-    for (int h = 0; h < H12; ++h) result[h] *= alpha[h];
+    for (int h = 0; h < NH; ++h) result[h] *= alpha[h];
     if constexpr (IS_INT8) {
 #pragma unroll 4
       for (int k = 0; k < C; k += 2) {
@@ -1280,7 +1287,7 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
         const float v0 = __half2float(__float2half_rn(__fmul_rn(d01.x, vs.x)));
         const float v1 = __half2float(__float2half_rn(__fmul_rn(d01.y, vs.y)));
 #pragma unroll
-        for (int h = 0; h < H12; ++h) {
+        for (int h = 0; h < NH; ++h) {
           const float2 sc = *reinterpret_cast<const float2*>(&probs[h][k]);
           result[h] = __fmaf_rn(sc.x, v0, result[h]);
           result[h] = __fmaf_rn(sc.y, v1, result[h]);
@@ -1300,7 +1307,7 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
         const float v1 =
             __half2float(__float2half_rn(__fmul_rn(d01.y, vs.y * 256.f)));
 #pragma unroll
-        for (int h = 0; h < H12; ++h) {
+        for (int h = 0; h < NH; ++h) {
           const float2 sc = *reinterpret_cast<const float2*>(&probs[h][k]);
           result[h] = __fmaf_rn(sc.x, v0, result[h]);
           result[h] = __fmaf_rn(sc.y, v1, result[h]);
@@ -1313,21 +1320,22 @@ __global__ __launch_bounds__(256, 2) void partial_hot_fp8_lite_h12(Args a) {
         const float value =
             __half2float(__float2half_rn(__fmul_rn(dec, vscale[k])));
 #pragma unroll
-        for (int h = 0; h < H12; ++h)
+        for (int h = 0; h < NH; ++h)
           result[h] = __fmaf_rn(probs[h][k], value, result[h]);
       }
     }
   }
-  if (lane == 0 && warp < H) {
-    a.state[((row * H12 + warp) * a.splits + split) * 2] = running_max[0];
-    a.state[((row * H12 + warp) * a.splits + split) * 2 + 1] = running_sum[0];
-    a.state[((row * H12 + H + warp) * a.splits + split) * 2] = running_max[1];
-    a.state[((row * H12 + H + warp) * a.splits + split) * 2 + 1] =
+  if (lane == 0 && warp < GROUP_HEADS) {
+    a.state[((row * NH + warp) * a.splits + split) * 2] = running_max[0];
+    a.state[((row * NH + warp) * a.splits + split) * 2 + 1] = running_sum[0];
+    a.state[((row * NH + GROUP_HEADS + warp) * a.splits + split) * 2] =
+        running_max[1];
+    a.state[((row * NH + GROUP_HEADS + warp) * a.splits + split) * 2 + 1] =
         running_sum[1];
   }
 #pragma unroll
-  for (int h = 0; h < H12; ++h)
-    a.partial[((row * H12 + h) * a.splits + split) * D + t] = result[h];
+  for (int h = 0; h < NH; ++h)
+    a.partial[((row * NH + h) * a.splits + split) * D + t] = result[h];
 }
 
 // Prefill over staged E4M3 history, one CTA per query row: every 64-key tile
@@ -1799,6 +1807,70 @@ __global__ void merge_n(Args a) {
   merge_head<NH>(a, blockIdx.x / NH, blockIdx.x % NH, threadIdx.x, weights,
                  denom_parts, scalars);
 }
+// Keep the historical H6 grouping for multiples of six. H8 and H4
+// cover the other SM70 MMA tile sizes used by QSA.
+int head_group_size(int64_t heads) {
+  if (heads <= 0) return 0;
+  if (heads % 6 == 0) return 6;
+  if (heads % 8 == 0) return 8;
+  return heads % 4 == 0 ? 4 : 0;
+}
+
+template <typename Launch>
+void dispatch_head_group(int heads, Launch launch) {
+  switch (heads) {
+    case 4:
+      launch(std::integral_constant<int, 4>{});
+      break;
+    case 6:
+      launch(std::integral_constant<int, 6>{});
+      break;
+    case 8:
+      launch(std::integral_constant<int, 8>{});
+      break;
+    default:
+      TORCH_CHECK(false, "Unsupported QSA head group: ", heads);
+  }
+}
+
+template <bool INT8, int NH>
+void launch_rows(Args a, int64_t occupancy, cudaStream_t stream) {
+  switch (occupancy) {
+    case 2:
+      rows_fp8<2, false, INT8, false, NH><<<a.M, 256, 0, stream>>>(a);
+      break;
+    case 3:
+      rows_fp8<3, false, INT8, false, NH><<<a.M, 256, 0, stream>>>(a);
+      break;
+    case 12:
+      rows_fp8<2, true, INT8, false, NH><<<a.M, 256, 0, stream>>>(a);
+      break;
+    case 13:
+      rows_fp8<3, true, INT8, false, NH><<<a.M, 256, 0, stream>>>(a);
+      break;
+    default:
+      TORCH_CHECK(false, "invalid whole_rows ", occupancy);
+  }
+}
+
+template <bool INT8, int NH, bool GROUPED = false>
+void launch_hot_lite(Args a, dim3 grid, cudaStream_t stream) {
+  const auto kernel = [] {
+    if constexpr (GROUPED) {
+      return partial_hot_fp8_lite_grouped<INT8, NH>;
+    } else {
+      return partial_hot_fp8_lite<INT8, NH>;
+    }
+  }();
+  const int current_device = c10::cuda::current_device();
+  static thread_local int configured_device = -1;
+  if (configured_device != current_device) {
+    cudaFuncSetAttribute(kernel,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    configured_device = current_device;
+  }
+  kernel<<<grid, 256, 0, stream>>>(a);
+}
 }  // namespace device_qsa
 
 void device_qsa_out(
@@ -1814,43 +1886,49 @@ void device_qsa_out(
     std::optional<torch::Tensor> window_state = std::nullopt,
     std::optional<torch::Tensor> page_slots = std::nullopt,
     std::optional<torch::Tensor> tags = std::nullopt,
-    std::optional<torch::Tensor> lse = std::nullopt, bool skip_merge = false) {
-  const bool native_h12 =
-      q.dim() == 3 && q.size(1) == 12 && !window && !window_out && !prefill &&
-      !whole_rows && hot_scales.has_value() &&
-      (history.scalar_type() == at::kByte ||
-       history.scalar_type() == at::kChar) &&
-      q.size(0) > 0 && q.size(0) <= 64 &&
-      partial.numel() >=
-          q.size(0) * 12 * ((indices.size(1) + 64 * tiles - 1) / (64 * tiles)) *
-              256 &&
-      state.numel() >= q.size(0) * 12 *
-                           ((indices.size(1) + 64 * tiles - 1) / (64 * tiles)) *
-                           2;
-  if (!native_h12 && q.dim() == 3 && q.size(1) > 6 && q.size(1) % 6 == 0 &&
-      !window && !window_out) {
-    const int64_t total_heads = q.size(1);
-    for (int64_t h0 = 0; h0 < total_heads; h0 += 6) {
+    std::optional<torch::Tensor> lse = std::nullopt, bool skip_merge = false,
+    int partial_heads = 0, int partial_head_offset = 0) {
+  TORCH_CHECK(q.dim() == 3 && indices.dim() == 2 && tiles > 0 &&
+              tiles <= INT_MAX);
+  const int64_t total_heads = q.size(1);
+  const auto history_type = history.scalar_type();
+  const bool is_e4m3 = history_type == at::kByte;
+  const bool is_int8 = history_type == at::kChar;
+  const bool byte_quant = is_e4m3 || is_int8;
+  const int64_t keys_per_split = 64 * tiles;
+  const int64_t splits = (indices.size(1) + keys_per_split - 1) / keys_per_split;
+  const int64_t groups_head_count = q.size(0) * total_heads * splits;
+  const bool grouped_hot =
+      (total_heads == 12 || total_heads == 16) && !window && !window_out &&
+      !prefill && !whole_rows && hot_scales && byte_quant && q.size(0) > 0 &&
+      q.size(0) <= 64 && partial.numel() >= groups_head_count * 256 &&
+      state.numel() >= groups_head_count * 2;
+  const int group_heads = device_qsa::head_group_size(total_heads);
+  TORCH_CHECK(group_heads > 0);
+  if (!grouped_hot && total_heads > group_heads && !window && !window_out) {
+    if (skip_merge) {
+      TORCH_CHECK(partial.numel() >= groups_head_count * 256 &&
+                  state.numel() >= groups_head_count * 2);
+    }
+    for (int64_t h0 = 0; h0 < total_heads; h0 += group_heads) {
       std::optional<torch::Tensor> g_slice;
-      if (gate) g_slice = gate->narrow(1, h0, 6);
+      if (gate) g_slice = gate->narrow(1, h0, group_heads);
       std::optional<torch::Tensor> lse_slice;
-      if (lse) lse_slice = lse->narrow(1, h0, 6);
-      device_qsa_out(q.narrow(1, h0, 6), history, scales, indices, table,
-                     requests, positions, lengths, out.narrow(1, h0, 6),
-                     g_slice, partial, state, hot, resolved, tiles, prefill,
-                     whole_rows, hot_scales, window, window_out, window_state,
-                     page_slots, tags, lse_slice);
+      if (lse) lse_slice = lse->narrow(1, h0, group_heads);
+      device_qsa_out(
+          q.narrow(1, h0, group_heads), history, scales, indices, table,
+          requests, positions, lengths, out.narrow(1, h0, group_heads), g_slice,
+          partial, state, hot, resolved, tiles, prefill, whole_rows, hot_scales,
+          window, window_out, window_state, page_slots, tags, lse_slice,
+          skip_merge, skip_merge ? total_heads : 0, skip_merge ? h0 : 0);
     }
     return;
   }
   const c10::cuda::CUDAGuard guard(q.device());
-  const int64_t nh = native_h12 ? 12 : 6;
-  TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
+  const int64_t nh = grouped_hot ? total_heads : group_heads;
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf &&
               q.size(0) > 0 && (whole_rows || q.size(0) <= 64) &&
               q.size(1) == nh && q.size(2) == 256 && q.stride(2) == 1);
-  const bool is_e4m3 = history.scalar_type() == at::kByte;
-  const bool is_int8 = history.scalar_type() == at::kChar;
-  const bool byte_quant = is_e4m3 || is_int8;
   TORCH_CHECK((byte_quant || history.scalar_type() == at::kHalf) &&
               history.dim() == 5 && history.size(1) == 2 &&
               history.size(3) == 1 && history.size(4) == 256 &&
@@ -1858,7 +1936,7 @@ void device_qsa_out(
   TORCH_CHECK(scales.scalar_type() == at::kFloat && scales.is_contiguous() &&
               scales.numel() ==
                   (byte_quant ? history.size(0) * history.size(2) * 2 : 2));
-  TORCH_CHECK(indices.scalar_type() == at::kInt && indices.dim() == 2 &&
+  TORCH_CHECK(indices.scalar_type() == at::kInt &&
               indices.size(0) == q.size(0) && indices.stride(1) == 1 &&
               indices.size(1) > 0 && indices.size(1) <= 4096);
   TORCH_CHECK(table.scalar_type() == at::kInt && table.dim() == 2 &&
@@ -1946,26 +2024,28 @@ void device_qsa_out(
   a.ls0 = lse ? lse->stride(0) : 0;
   a.partial = partial.data_ptr<float>();
   a.state = state.data_ptr<float>();
+  a.partial_heads = partial_heads ? partial_heads : nh;
   a.window = window ? 1 : 0;
   TORCH_CHECK(window_out.has_value() == window_state.has_value());
   if (window_out) {
-    TORCH_CHECK(
-        !whole_rows && window_out->scalar_type() == at::kFloat &&
-            window_state->scalar_type() == at::kFloat &&
-            window_out->is_contiguous() && window_state->is_contiguous() &&
-            window_out->numel() == q.size(0) * 6 * 256 &&
-            window_state->numel() == q.size(0) * 6 * 2,
-        "QSA window merge needs FP32 [M, 6, 256] rows and [M, 6, 2] state");
+    TORCH_CHECK(!whole_rows && window_out->scalar_type() == at::kFloat &&
+                    window_state->scalar_type() == at::kFloat &&
+                    window_out->is_contiguous() &&
+                    window_state->is_contiguous() &&
+                    window_out->numel() == q.size(0) * nh * 256 &&
+                    window_state->numel() == q.size(0) * nh * 2,
+                "QSA window merge needs FP32 [M, heads, 256] rows and [M, "
+                "heads, 2] state");
   }
   a.wout = window_out ? window_out->data_ptr<float>() : nullptr;
   a.wstate = window_state ? window_state->data_ptr<float>() : nullptr;
-  TORCH_CHECK(
-      !window ||
-          (whole_rows && partial.scalar_type() == at::kFloat &&
-           state.scalar_type() == at::kFloat && partial.is_contiguous() &&
-           state.is_contiguous() && partial.numel() >= q.size(0) * 6 * 256 &&
-           state.numel() >= q.size(0) * 6 * 2),
-      "QSA window rows need FP32 [M, 6, 256] partial and [M, 6, 2] state");
+  TORCH_CHECK(!window || (whole_rows && partial.scalar_type() == at::kFloat &&
+                          state.scalar_type() == at::kFloat &&
+                          partial.is_contiguous() && state.is_contiguous() &&
+                          partial.numel() >= q.size(0) * nh * 256 &&
+                          state.numel() >= q.size(0) * nh * 2),
+              "QSA window rows need FP32 [M, heads, 256] partial and [M, "
+              "heads, 2] state");
   a.M = q.size(0);
   a.blocks = history.size(0);
   a.page = history.size(2);
@@ -1975,8 +2055,7 @@ void device_qsa_out(
   // Keys per CTA: `tiles` 64-key tiles with an online softmax (1: the
   // single-tile arithmetic of the decode readers).
   a.tiles = static_cast<int>(tiles);
-  TORCH_CHECK(a.tiles >= 1);
-  a.splits = (a.width + 64 * a.tiles - 1) / (64 * a.tiles);
+  a.splits = splits;
   TORCH_CHECK(whole_rows || (partial.scalar_type() == at::kFloat &&
                              state.scalar_type() == at::kFloat &&
                              partial.is_contiguous() && state.is_contiguous() &&
@@ -1992,112 +2071,79 @@ void device_qsa_out(
   a.gs1 = gate ? gate->stride(1) : 0;
   const auto stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(a.splits, a.M);
-  if (whole_rows) {
-    // One CTA per row, no workspace.
-    // whole_rows: CTAs per SM (2 or 3), +10 for tensor-core PV.
-    TORCH_CHECK(byte_quant && !hot);
-    auto launch_rows = [&](auto int8_tag) {
-      constexpr bool kInt8 = decltype(int8_tag)::value;
-      switch (whole_rows) {
-        case 2:
-          device_qsa::rows_fp8<2, false, kInt8><<<a.M, 256, 0, stream>>>(a);
-          break;
-        case 3:
-          device_qsa::rows_fp8<3, false, kInt8><<<a.M, 256, 0, stream>>>(a);
-          break;
-        case 12:
-          device_qsa::rows_fp8<2, true, kInt8><<<a.M, 256, 0, stream>>>(a);
-          break;
-        case 13:
-          device_qsa::rows_fp8<3, true, kInt8><<<a.M, 256, 0, stream>>>(a);
-          break;
-        default:
-          TORCH_CHECK(false, "invalid whole_rows ", whole_rows);
+  if (partial_head_offset) {
+    a.partial += int64_t(partial_head_offset) * a.splits * 256;
+    a.state += int64_t(partial_head_offset) * a.splits * 2;
+  }
+  if (grouped_hot) {
+    auto launch_grouped = [&](auto heads) {
+      constexpr int NH = decltype(heads)::value;
+      if (is_int8) {
+        device_qsa::launch_hot_lite<true, NH / 2, true>(a, grid, stream);
+      } else {
+        device_qsa::launch_hot_lite<false, NH / 2, true>(a, grid, stream);
+      }
+      if (!skip_merge) {
+        device_qsa::merge_n<NH><<<a.M * NH, 256, 0, stream>>>(a);
       }
     };
-    if (is_int8) {
-      launch_rows(std::true_type{});
+    if (nh == 12) {
+      launch_grouped(std::integral_constant<int, 12>{});
     } else {
-      launch_rows(std::false_type{});
+      launch_grouped(std::integral_constant<int, 16>{});
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return;
-  }
-  if (prefill && byte_quant && !hot && a.tiles == 1) {
-    if (is_int8) {
-      device_qsa::partial_fp8_lite<true><<<grid, 256, 0, stream>>>(a);
-    } else {
-      device_qsa::partial_fp8_lite<false><<<grid, 256, 0, stream>>>(a);
-    }
-  } else if (byte_quant && hot_scales) {
-    const int cur_dev = q.device().index();
-    if (native_h12) {
-      if (is_int8) {
-        static int configured_int8_h12_dev = -1;
-        if (configured_int8_h12_dev != cur_dev) {
-          cudaFuncSetAttribute(device_qsa::partial_hot_fp8_lite_h12<true>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               100);
-          configured_int8_h12_dev = cur_dev;
+  } else {
+    device_qsa::dispatch_head_group(nh, [&](auto heads) {
+      constexpr int NH = decltype(heads)::value;
+      if (whole_rows) {
+        TORCH_CHECK(byte_quant && !hot);
+        if (is_int8) {
+          device_qsa::launch_rows<true, NH>(a, whole_rows, stream);
+        } else {
+          device_qsa::launch_rows<false, NH>(a, whole_rows, stream);
         }
-        device_qsa::partial_hot_fp8_lite_h12<true><<<grid, 256, 0, stream>>>(a);
+        return;
+      }
+      if (prefill && byte_quant && !hot && a.tiles == 1) {
+        if (is_int8) {
+          device_qsa::partial_fp8_lite<true, false, NH>
+              <<<grid, 256, 0, stream>>>(a);
+        } else {
+          device_qsa::partial_fp8_lite<false, false, NH>
+              <<<grid, 256, 0, stream>>>(a);
+        }
+      } else if (hot_scales) {
+        if (is_int8) {
+          device_qsa::launch_hot_lite<true, NH>(a, grid, stream);
+        } else {
+          device_qsa::launch_hot_lite<false, NH>(a, grid, stream);
+        }
+      } else if (byte_quant) {
+        if (hot && is_int8) {
+          device_qsa::partial<true, true, false, true, NH>
+              <<<grid, 256, 0, stream>>>(a);
+        } else if (hot) {
+          device_qsa::partial<true, true, false, false, NH>
+              <<<grid, 256, 0, stream>>>(a);
+        } else if (is_int8) {
+          device_qsa::partial<true, false, false, true, NH>
+              <<<grid, 256, 0, stream>>>(a);
+        } else {
+          device_qsa::partial<true, false, false, false, NH>
+              <<<grid, 256, 0, stream>>>(a);
+        }
+      } else if (hot) {
+        device_qsa::partial<false, true, false, false, NH>
+            <<<grid, 256, 0, stream>>>(a);
       } else {
-        static int configured_h12_dev = -1;
-        if (configured_h12_dev != cur_dev) {
-          cudaFuncSetAttribute(device_qsa::partial_hot_fp8_lite_h12<false>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               100);
-          configured_h12_dev = cur_dev;
-        }
-        device_qsa::partial_hot_fp8_lite_h12<false>
+        device_qsa::partial<false, false, false, false, NH>
             <<<grid, 256, 0, stream>>>(a);
       }
       if (!skip_merge) {
-        device_qsa::merge_n<12><<<a.M * 12, 256, 0, stream>>>(a);
+        device_qsa::merge_n<NH><<<a.M * NH, 256, 0, stream>>>(a);
       }
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      return;
-    }
-    if (is_int8) {
-      static int configured_int8_dev = -1;
-      if (configured_int8_dev != cur_dev) {
-        cudaFuncSetAttribute(device_qsa::partial_hot_fp8_lite<true>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             100);
-        configured_int8_dev = cur_dev;
-      }
-      device_qsa::partial_hot_fp8_lite<true><<<grid, 256, 0, stream>>>(a);
-    } else {
-      static int configured_dev = -1;
-      if (configured_dev != cur_dev) {
-        cudaFuncSetAttribute(device_qsa::partial_hot_fp8_lite<false>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             100);
-        configured_dev = cur_dev;
-      }
-      device_qsa::partial_hot_fp8_lite<false><<<grid, 256, 0, stream>>>(a);
-    }
-  } else if (byte_quant && hot) {
-    if (is_int8) {
-      device_qsa::partial<true, true, false, true><<<grid, 256, 0, stream>>>(a);
-    } else {
-      device_qsa::partial<true, true, false, false>
-          <<<grid, 256, 0, stream>>>(a);
-    }
-  } else if (byte_quant) {
-    if (is_int8) {
-      device_qsa::partial<true, false, false, true>
-          <<<grid, 256, 0, stream>>>(a);
-    } else {
-      device_qsa::partial<true, false, false, false>
-          <<<grid, 256, 0, stream>>>(a);
-    }
-  } else if (hot) {
-    device_qsa::partial<false, true><<<grid, 256, 0, stream>>>(a);
-  } else {
-    device_qsa::partial<false, false><<<grid, 256, 0, stream>>>(a);
+    });
   }
-  device_qsa::merge_n<6><<<a.M * 6, 256, 0, stream>>>(a);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 // Copy a contiguous run of authoritative host pages with the copy engine.
@@ -3324,10 +3370,11 @@ void warm_hot_staged_out(torch::Tensor staged_history,
 namespace dcp2_p2p {
 
 constexpr int kMaxM = 64;
-constexpr int kHLocal = 6;
 constexpr int kDim = 256;
-constexpr int kQSlotWords = kMaxM * kHLocal * (kDim / 2);  // 49152 uint2
-constexpr int kOSlotWords = kMaxM * kHLocal * (kDim + 1);  // 98688 uint2
+
+bool valid_local_heads(int heads) {
+  return heads == 4 || heads == 6 || heads == 8 || heads == 12;
+}
 
 __device__ __forceinline__ unsigned ldv_u32(const unsigned* p) {
   unsigned v;
@@ -3372,11 +3419,12 @@ __global__ __launch_bounds__(128) void dcp2_q_prep_kernel(
     const int32_t* __restrict__ lengths, int64_t* __restrict__ local_positions,
     int32_t* __restrict__ local_lengths, uint2* __restrict__ my_buf,
     uint2* __restrict__ peer_buf, unsigned* __restrict__ seq_state, int M,
-    int num_reqs, int dcp_rank, int interleave) {
+    int num_reqs, int dcp_rank, int interleave, int heads) {
   const int tx = threadIdx.x;
   const unsigned ep = ldv_u32(seq_state);
   const unsigned tag = ep + 1u;
-  const int64_t slot_off = static_cast<int64_t>(ep & 1u) * kQSlotWords;
+  const int64_t slot_off =
+      static_cast<int64_t>(ep & 1u) * kMaxM * heads * (kDim / 2);
   uint2* my_slot = my_buf + slot_off;
   uint2* peer_slot = peer_buf + slot_off;
 
@@ -3404,34 +3452,34 @@ __global__ __launch_bounds__(128) void dcp2_q_prep_kernel(
     }
   }
 
-  const int total_pairs = M * kHLocal;
-  const int my_h0 = dcp_rank * kHLocal;
-  const int peer_h0 = (1 - dcp_rank) * kHLocal;
+  const int total_pairs = M * heads;
+  const int my_h0 = dcp_rank * heads;
+  const int peer_h0 = (1 - dcp_rank) * heads;
 
   // Phase 1: push all local query heads to peer + copy locally before polling.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
-    const int m = idx / kHLocal;
-    const int h = idx % kHLocal;
+    const int m = idx / heads;
+    const int h = idx % heads;
     const uint32_t h2 = *reinterpret_cast<const uint32_t*>(
         query + static_cast<int64_t>(m) * qs0 + static_cast<int64_t>(h) * qs1 +
         tx * 2);
     *reinterpret_cast<uint32_t*>(
         gathered_q +
-        (static_cast<int64_t>(m) * (2 * kHLocal) + my_h0 + h) * kDim + tx * 2) =
+        (static_cast<int64_t>(m) * (2 * heads) + my_h0 + h) * kDim + tx * 2) =
         h2;
     st2_tag(peer_slot + static_cast<int64_t>(idx) * (kDim / 2) + tx, h2, tag);
   }
 
   // Phase 2: poll peer query heads into the complementary head slice.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
-    const int m = idx / kHLocal;
-    const int h = idx % kHLocal;
+    const int m = idx / heads;
+    const int h = idx % heads;
     const uint32_t peer_h2 =
         poll2_tag(my_slot + static_cast<int64_t>(idx) * (kDim / 2) + tx, tag);
     *reinterpret_cast<uint32_t*>(
         gathered_q +
-        (static_cast<int64_t>(m) * (2 * kHLocal) + peer_h0 + h) * kDim +
-        tx * 2) = peer_h2;
+        (static_cast<int64_t>(m) * (2 * heads) + peer_h0 + h) * kDim + tx * 2) =
+        peer_h2;
   }
 
   finish_epoch(seq_state);
@@ -3442,40 +3490,41 @@ __global__ __launch_bounds__(256) void dcp2_combine_gate_kernel(
     const float* __restrict__ partial_lse, const half* __restrict__ gate,
     int64_t gs0, int64_t gs1, half* __restrict__ out, int64_t os0, int64_t os1,
     uint2* __restrict__ my_buf, uint2* __restrict__ peer_buf,
-    unsigned* __restrict__ seq_state, int M, int dcp_rank) {
+    unsigned* __restrict__ seq_state, int M, int dcp_rank, int heads) {
   const int tx = threadIdx.x;
   const unsigned ep = ldv_u32(seq_state);
   const unsigned tag = ep + 1u;
-  const int64_t slot_off = static_cast<int64_t>(ep & 1u) * kOSlotWords;
+  const int64_t slot_off =
+      static_cast<int64_t>(ep & 1u) * kMaxM * heads * (kDim + 1);
   uint2* my_slot = my_buf + slot_off;
   uint2* peer_slot = peer_buf + slot_off;
 
-  const int total_pairs = M * kHLocal;
-  const int my_h0 = dcp_rank * kHLocal;
-  const int peer_h0 = (1 - dcp_rank) * kHLocal;
+  const int total_pairs = M * heads;
+  const int my_h0 = dcp_rank * heads;
+  const int peer_h0 = (1 - dcp_rank) * heads;
 
-  // Phase 1: push the peer's 6 heads (partial_out + partial_lse) over NVLink.
+  // Phase 1: push the peer's heads (partial_out + partial_lse) over NVLink.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
-    const int m = idx / kHLocal;
-    const int h = idx % kHLocal;
+    const int m = idx / heads;
+    const int h = idx % heads;
     const int ph = peer_h0 + h;
     const float v =
-        partial_out[(static_cast<int64_t>(m) * (2 * kHLocal) + ph) * kDim + tx];
+        partial_out[(static_cast<int64_t>(m) * (2 * heads) + ph) * kDim + tx];
     const int64_t base = static_cast<int64_t>(idx) * (kDim + 1);
     st2_tag(peer_slot + base + tx, __float_as_uint(v), tag);
     if (tx == 0) {
-      const float l = partial_lse[static_cast<int64_t>(m) * (2 * kHLocal) + ph];
+      const float l = partial_lse[static_cast<int64_t>(m) * (2 * heads) + ph];
       st2_tag(peer_slot + base + kDim, __float_as_uint(l), tag);
     }
   }
 
   __shared__ float s_lse_peer;
 
-  // Phase 2: poll peer's contribution to our 6 heads, merge base-2 LSE, apply
+  // Phase 2: poll peer's contribution to our heads, merge base-2 LSE, apply
   // exact sigmoid output gate, and write FP16 output.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
-    const int m = idx / kHLocal;
-    const int h = idx % kHLocal;
+    const int m = idx / heads;
+    const int h = idx % heads;
     const int mh = my_h0 + h;
     const int64_t base = static_cast<int64_t>(idx) * (kDim + 1);
     const float out_peer = __uint_as_float(poll2_tag(my_slot + base + tx, tag));
@@ -3485,9 +3534,9 @@ __global__ __launch_bounds__(256) void dcp2_combine_gate_kernel(
     __syncthreads();
 
     const float out_local =
-        partial_out[(static_cast<int64_t>(m) * (2 * kHLocal) + mh) * kDim + tx];
+        partial_out[(static_cast<int64_t>(m) * (2 * heads) + mh) * kDim + tx];
     const float lse_local =
-        partial_lse[static_cast<int64_t>(m) * (2 * kHLocal) + mh];
+        partial_lse[static_cast<int64_t>(m) * (2 * heads) + mh];
     const float lse_peer = s_lse_peer;
 
     const bool v0 = (lse_local > -1.0e30f);
@@ -3527,14 +3576,15 @@ void dcp2_q_prep_out(torch::Tensor query, torch::Tensor gathered_q,
                      int64_t interleave) {
   const c10::cuda::CUDAGuard guard(query.device());
   const int M = static_cast<int>(query.size(0));
+  const int heads = static_cast<int>(query.size(1));
+  TORCH_CHECK(valid_local_heads(heads));
   const int num_reqs = static_cast<int>(lengths.size(0));
   TORCH_CHECK(query.is_cuda() && query.scalar_type() == at::kHalf &&
               query.dim() == 3 && M > 0 && M <= kMaxM &&
-              query.size(1) == kHLocal && query.size(2) == kDim &&
-              query.stride(2) == 1);
+              query.size(2) == kDim && query.stride(2) == 1);
   TORCH_CHECK(gathered_q.is_cuda() && gathered_q.scalar_type() == at::kHalf &&
               gathered_q.is_contiguous() && gathered_q.size(0) == M &&
-              gathered_q.size(1) == 2 * kHLocal && gathered_q.size(2) == kDim);
+              gathered_q.size(1) == 2 * heads && gathered_q.size(2) == kDim);
   TORCH_CHECK(positions.is_cuda() && positions.scalar_type() == at::kLong &&
               positions.is_contiguous() && positions.numel() >= M);
   TORCH_CHECK(lengths.is_cuda() && lengths.scalar_type() == at::kInt &&
@@ -3550,7 +3600,7 @@ void dcp2_q_prep_out(torch::Tensor query, torch::Tensor gathered_q,
   TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
   TORCH_CHECK(interleave >= 1 && my_buf_ptr != 0 && peer_buf_ptr != 0);
 
-  const int ctas = std::min(M * kHLocal, 80);
+  const int ctas = std::min(M * heads, 80);
   const auto stream = at::cuda::getCurrentCUDAStream();
   dcp2_q_prep_kernel<<<ctas, 128, 0, stream>>>(
       reinterpret_cast<const half*>(query.data_ptr()), query.stride(0),
@@ -3560,7 +3610,7 @@ void dcp2_q_prep_out(torch::Tensor query, torch::Tensor gathered_q,
       reinterpret_cast<uint2*>(static_cast<uintptr_t>(my_buf_ptr)),
       reinterpret_cast<uint2*>(static_cast<uintptr_t>(peer_buf_ptr)),
       reinterpret_cast<unsigned*>(seq_state.data_ptr<int32_t>()), M, num_reqs,
-      static_cast<int>(dcp_rank), static_cast<int>(interleave));
+      static_cast<int>(dcp_rank), static_cast<int>(interleave), heads);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -3570,27 +3620,29 @@ void dcp2_combine_gate_out(torch::Tensor partial_out, torch::Tensor partial_lse,
                            torch::Tensor seq_state, int64_t dcp_rank) {
   const c10::cuda::CUDAGuard guard(partial_out.device());
   const int M = static_cast<int>(partial_out.size(0));
+  const int heads = static_cast<int>(out.size(1));
+  TORCH_CHECK(valid_local_heads(heads));
   TORCH_CHECK(partial_out.is_cuda() &&
               partial_out.scalar_type() == at::kFloat &&
               partial_out.is_contiguous() && partial_out.dim() == 3 && M > 0 &&
-              M <= kMaxM && partial_out.size(1) == 2 * kHLocal &&
+              M <= kMaxM && partial_out.size(1) == 2 * heads &&
               partial_out.size(2) == kDim);
   TORCH_CHECK(partial_lse.is_cuda() &&
               partial_lse.scalar_type() == at::kFloat &&
               partial_lse.is_contiguous() && partial_lse.dim() == 2 &&
-              partial_lse.size(0) == M && partial_lse.size(1) == 2 * kHLocal);
+              partial_lse.size(0) == M && partial_lse.size(1) == 2 * heads);
   TORCH_CHECK(gate.is_cuda() && gate.scalar_type() == at::kHalf &&
-              gate.dim() == 3 && gate.size(0) == M && gate.size(1) == kHLocal &&
+              gate.dim() == 3 && gate.size(0) == M && gate.size(1) == heads &&
               gate.size(2) == kDim && gate.stride(2) == 1);
   TORCH_CHECK(out.is_cuda() && out.scalar_type() == at::kHalf &&
-              out.dim() == 3 && out.size(0) == M && out.size(1) == kHLocal &&
-              out.size(2) == kDim && out.stride(2) == 1);
+              out.dim() == 3 && out.size(0) == M && out.size(2) == kDim &&
+              out.stride(2) == 1);
   TORCH_CHECK(seq_state.is_cuda() && seq_state.scalar_type() == at::kInt &&
               seq_state.is_contiguous() && seq_state.numel() >= 2);
   TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
   TORCH_CHECK(my_buf_ptr != 0 && peer_buf_ptr != 0);
 
-  const int ctas = std::min(M * kHLocal, 80);
+  const int ctas = std::min(M * heads, 80);
   const auto stream = at::cuda::getCurrentCUDAStream();
   dcp2_combine_gate_kernel<<<ctas, 256, 0, stream>>>(
       partial_out.data_ptr<float>(), partial_lse.data_ptr<float>(),
@@ -3600,17 +3652,18 @@ void dcp2_combine_gate_out(torch::Tensor partial_out, torch::Tensor partial_lse,
       reinterpret_cast<uint2*>(static_cast<uintptr_t>(my_buf_ptr)),
       reinterpret_cast<uint2*>(static_cast<uintptr_t>(peer_buf_ptr)),
       reinterpret_cast<unsigned*>(seq_state.data_ptr<int32_t>()), M,
-      static_cast<int>(dcp_rank));
+      static_cast<int>(dcp_rank), heads);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Fusion A: Merge split-K attention partials (NH=12) directly into registers
+// Fusion A: Merge split-K attention partials directly into registers
 // inside dcp2_combine_gate, overlapping local-head merge with NVLink flight!
-__device__ __forceinline__ void merge_head12_reg(
+__device__ __forceinline__ void merge_head_reg(
     const float* __restrict__ partial, const float* __restrict__ state,
-    int splits, int row, int head, int tx, float* weights, float* denom_parts,
-    float* scalars, float& out_val, float& out_lse) {
-  const int64_t state_base = static_cast<int64_t>(row * 12 + head) * splits * 2;
+    int splits, int row, int head, int total_heads, int tx, float* weights,
+    float* denom_parts, float* scalars, float& out_val, float& out_lse) {
+  const int64_t state_base =
+      static_cast<int64_t>(row * total_heads + head) * splits * 2;
   if (tx < 32) {
     const int s0 = tx, s1 = tx + 32;
     const float m0 = s0 < splits && state[state_base + s0 * 2 + 1] > 0.f
@@ -3643,7 +3696,8 @@ __device__ __forceinline__ void merge_head12_reg(
   }
   __syncthreads();
   float numerator = 0.f;
-  const int64_t p_base = static_cast<int64_t>(row * 12 + head) * splits;
+  const int64_t p_base =
+      static_cast<int64_t>(row * total_heads + head) * splits;
   for (int s = 0; s < splits; ++s) {
     numerator =
         __fmaf_rn(weights[s], partial[(p_base + s) * kDim + tx], numerator);
@@ -3660,7 +3714,7 @@ __global__ __launch_bounds__(256) void dcp2_merge_combine_gate_kernel(
     int splits, const half* __restrict__ gate, int64_t gs0, int64_t gs1,
     half* __restrict__ out, int64_t os0, int64_t os1,
     uint2* __restrict__ my_buf, uint2* __restrict__ peer_buf,
-    unsigned* __restrict__ seq_state, int M, int dcp_rank) {
+    unsigned* __restrict__ seq_state, int M, int dcp_rank, int heads) {
   __shared__ float weights[64];
   __shared__ float denom_parts[64];
   __shared__ float scalars[2];
@@ -3669,23 +3723,24 @@ __global__ __launch_bounds__(256) void dcp2_merge_combine_gate_kernel(
   const int tx = threadIdx.x;
   const unsigned ep = ldv_u32(seq_state);
   const unsigned tag = ep + 1u;
-  const int64_t slot_off = static_cast<int64_t>(ep & 1u) * kOSlotWords;
+  const int64_t slot_off =
+      static_cast<int64_t>(ep & 1u) * kMaxM * heads * (kDim + 1);
   uint2* my_slot = my_buf + slot_off;
   uint2* peer_slot = peer_buf + slot_off;
 
-  const int total_pairs = M * kHLocal;
-  const int my_h0 = dcp_rank * kHLocal;
-  const int peer_h0 = (1 - dcp_rank) * kHLocal;
+  const int total_pairs = M * heads;
+  const int my_h0 = dcp_rank * heads;
+  const int peer_h0 = (1 - dcp_rank) * heads;
 
-  // Phase 1: merge peer's 6 heads in registers and immediately push over
+  // Phase 1: merge peer's heads in registers and immediately push over
   // NVLink.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
-    const int m = idx / kHLocal;
-    const int h = idx % kHLocal;
+    const int m = idx / heads;
+    const int h = idx % heads;
     const int ph = peer_h0 + h;
     float val_p, lse_p;
-    merge_head12_reg(partial, state, splits, m, ph, tx, weights, denom_parts,
-                     scalars, val_p, lse_p);
+    merge_head_reg(partial, state, splits, m, ph, 2 * heads, tx, weights,
+                   denom_parts, scalars, val_p, lse_p);
     const int64_t base = static_cast<int64_t>(idx) * (kDim + 1);
     st2_tag(peer_slot + base + tx, __float_as_uint(val_p), tag);
     if (tx == 0) {
@@ -3696,12 +3751,12 @@ __global__ __launch_bounds__(256) void dcp2_merge_combine_gate_kernel(
   // Phase 2: overlap local-head merge with NVLink flight, then poll peer,
   // merge base-2 LSE, apply exact sigmoid output gate, and write FP16 output.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
-    const int m = idx / kHLocal;
-    const int h = idx % kHLocal;
+    const int m = idx / heads;
+    const int h = idx % heads;
     const int mh = my_h0 + h;
     float out_local, lse_local;
-    merge_head12_reg(partial, state, splits, m, mh, tx, weights, denom_parts,
-                     scalars, out_local, lse_local);
+    merge_head_reg(partial, state, splits, m, mh, 2 * heads, tx, weights,
+                   denom_parts, scalars, out_local, lse_local);
     const int64_t base = static_cast<int64_t>(idx) * (kDim + 1);
     const float out_peer = __uint_as_float(poll2_tag(my_slot + base + tx, tag));
     if (tx == 0) {
@@ -3744,24 +3799,25 @@ void dcp2_merge_combine_gate_out(torch::Tensor partial, torch::Tensor state,
                                  int64_t dcp_rank) {
   const c10::cuda::CUDAGuard guard(out.device());
   const int M = static_cast<int>(out.size(0));
+  const int heads = static_cast<int>(out.size(1));
+  TORCH_CHECK(valid_local_heads(heads));
   TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == at::kFloat &&
               partial.is_contiguous() && state.is_cuda() &&
               state.scalar_type() == at::kFloat && state.is_contiguous());
   TORCH_CHECK(splits > 0 && splits <= 64 && M > 0 && M <= kMaxM);
-  TORCH_CHECK(partial.numel() >= M * 12 * splits * kDim &&
-              state.numel() >= M * 12 * splits * 2);
+  TORCH_CHECK(partial.numel() >= M * (2 * heads) * splits * kDim &&
+              state.numel() >= M * (2 * heads) * splits * 2);
   TORCH_CHECK(gate.is_cuda() && gate.scalar_type() == at::kHalf &&
-              gate.dim() == 3 && gate.size(0) == M && gate.size(1) == kHLocal &&
+              gate.dim() == 3 && gate.size(0) == M && gate.size(1) == heads &&
               gate.size(2) == kDim && gate.stride(2) == 1);
   TORCH_CHECK(out.is_cuda() && out.scalar_type() == at::kHalf &&
-              out.dim() == 3 && out.size(0) == M && out.size(1) == kHLocal &&
-              out.size(2) == kDim && out.stride(2) == 1);
+              out.dim() == 3 && out.size(2) == kDim && out.stride(2) == 1);
   TORCH_CHECK(seq_state.is_cuda() && seq_state.scalar_type() == at::kInt &&
               seq_state.is_contiguous() && seq_state.numel() >= 2);
   TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
   TORCH_CHECK(my_buf_ptr != 0 && peer_buf_ptr != 0);
 
-  const int ctas = std::min(M * kHLocal, 80);
+  const int ctas = std::min(M * heads, 80);
   const auto stream = at::cuda::getCurrentCUDAStream();
   dcp2_merge_combine_gate_kernel<<<ctas, 256, 0, stream>>>(
       partial.data_ptr<float>(), state.data_ptr<float>(),
@@ -3771,14 +3827,12 @@ void dcp2_merge_combine_gate_out(torch::Tensor partial, torch::Tensor state,
       reinterpret_cast<uint2*>(static_cast<uintptr_t>(my_buf_ptr)),
       reinterpret_cast<uint2*>(static_cast<uintptr_t>(peer_buf_ptr)),
       reinterpret_cast<unsigned*>(seq_state.data_ptr<int32_t>()), M,
-      static_cast<int>(dcp_rank));
+      static_cast<int>(dcp_rank), heads);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Fusion B: Fused prep_write + dcp2_q_prep for HQ=6, 1 <= M <= 64.
-// Warps 0..5 compute Q RMSNorm+RoPE and immediately push/poll over NVLink into
-// gathered_q in parallel with warps 6..7 computing K RMSNorm+RoPE and writing
-// K/V to Host+Hot KV cache.
+// Fusion B: Each warp handles a Q head or the K/V plane. For H8/H12,
+// a second warp pass covers the remaining heads and planes.
 template <typename CS, typename PosT, typename SlotT, bool FP8, bool HOT_FP8,
           bool IS_INT8 = false>
 __global__ __launch_bounds__(256) void prep_write_dcp2_q_kernel(
@@ -3794,7 +3848,7 @@ __global__ __launch_bounds__(256) void prep_write_dcp2_q_kernel(
     const int32_t* __restrict__ lengths, int64_t* __restrict__ local_positions,
     int32_t* __restrict__ local_lengths, uint2* __restrict__ my_buf,
     uint2* __restrict__ peer_buf, unsigned* __restrict__ seq_state, int M,
-    int num_reqs, int dcp_rank, int interleave) {
+    int num_reqs, int dcp_rank, int interleave, int heads) {
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -3802,7 +3856,8 @@ __global__ __launch_bounds__(256) void prep_write_dcp2_q_kernel(
 
   const unsigned ep = ldv_u32(seq_state);
   const unsigned tag = ep + 1u;
-  const int64_t slot_off = static_cast<int64_t>(ep & 1u) * kQSlotWords;
+  const int64_t slot_off =
+      static_cast<int64_t>(ep & 1u) * kMaxM * heads * (kDim / 2);
   uint2* my_slot = my_buf + slot_off;
   uint2* peer_slot = peer_buf + slot_off;
 
@@ -3829,93 +3884,98 @@ __global__ __launch_bounds__(256) void prep_write_dcp2_q_kernel(
     }
   }
 
-  if (warp == kHLocal + 1) {
-    const int64_t sl = static_cast<int64_t>(slots[t]);
-    const uint4 v =
-        *reinterpret_cast<const uint4*>(qkv + static_cast<int64_t>(t) * ld_qkv +
-                                        kHLocal * 512 + 256 + lane * 8);
-    host_prep::write_host_hot_kv<FP8, HOT_FP8, IS_INT8>(
-        v, sl, 1, lane, blocks, page_size, hot_pages, page_slots_len,
-        history_raw, scales, tags, page_slots, hot_raw, hot_scales);
-  } else {
-    const bool is_k = (warp == kHLocal);
-    const half* src = qkv + static_cast<int64_t>(t) * ld_qkv +
-                      (is_k ? kHLocal * 512 : warp * 512) + lane * 8;
-    const uint4 raw = *reinterpret_cast<const uint4*>(src);
-    const half* xh = reinterpret_cast<const half*>(&raw);
-    const half* w = (is_k ? kw : qw) + lane * 8;
-    const uint4 wraw = *reinterpret_cast<const uint4*>(w);
-    const half* wh = reinterpret_cast<const half*>(&wraw);
-    float x[8], ss = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      x[j] = __half2float(xh[j]);
-      ss += x[j] * x[j];
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-    const float inv = rsqrtf(ss * (1.0f / 256.0f) + eps);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      x[j] = __half2float(
-          __float2half_rn(x[j] * inv * (1.0f + __half2float(wh[j]))));
-    }
-    const int half_rot = rot / 2, d0 = lane * 8;
-    float px[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int off = half_rot / 8;
-      const float up = __shfl_down_sync(0xffffffffu, x[j], off);
-      const float dn = __shfl_up_sync(0xffffffffu, x[j], off);
-      px[j] = (d0 < half_rot) ? up : dn;
-    }
-    if (d0 < rot) {
-      const int64_t p = static_cast<int64_t>(pos[t]);
-      const CS* cs = cos_sin + p * rot;
+  for (int head = warp; head < heads + 2; head += 8) {
+    if (head == heads + 1) {
+      const int64_t sl = static_cast<int64_t>(slots[t]);
+      const uint4 v = *reinterpret_cast<const uint4*>(
+          qkv + static_cast<int64_t>(t) * ld_qkv + heads * 512 + 256 +
+          lane * 8);
+      host_prep::write_host_hot_kv<FP8, HOT_FP8, IS_INT8>(
+          v, sl, 1, lane, blocks, page_size, hot_pages, page_slots_len,
+          history_raw, scales, tags, page_slots, hot_raw, hot_scales);
+    } else {
+      const bool is_k = (head == heads);
+      const half* src = qkv + static_cast<int64_t>(t) * ld_qkv +
+                        (is_k ? heads * 512 : head * 512) + lane * 8;
+      const uint4 raw = *reinterpret_cast<const uint4*>(src);
+      const half* xh = reinterpret_cast<const half*>(&raw);
+      const half* w = (is_k ? kw : qw) + lane * 8;
+      const uint4 wraw = *reinterpret_cast<const uint4*>(w);
+      const half* wh = reinterpret_cast<const half*>(&wraw);
+      float x[8], ss = 0.0f;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const int d = d0 + j;
-        const bool first = d < half_rot;
-        const int i = first ? d : d - half_rot;
-        const float c = host_prep::to_f32(cs[i]);
-        const float s = host_prep::to_f32(cs[half_rot + i]);
-        x[j] = first ? x[j] * c - px[j] * s : x[j] * c + px[j] * s;
+        x[j] = __half2float(xh[j]);
+        ss += x[j] * x[j];
       }
-    }
-    uint4 outv;
-    half* oh = reinterpret_cast<half*>(&outv);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) oh[j] = __float2half_rn(x[j]);
-    if (!is_k) {
-      const int my_h0 = dcp_rank * kHLocal;
-      const int peer_h0 = (1 - dcp_rank) * kHLocal;
-      *reinterpret_cast<uint4*>(
-          gathered_q + (static_cast<int64_t>(t) * 12 + my_h0 + warp) * 256 +
-          lane * 8) = outv;
-      const int64_t q_base =
-          static_cast<int64_t>(t * kHLocal + warp) * (kDim / 2) + lane * 4;
-      const uint32_t* w4 = reinterpret_cast<const uint32_t*>(&outv);
+      for (int o = 16; o > 0; o >>= 1)
+        ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      const float inv = rsqrtf(ss * (1.0f / 256.0f) + eps);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        st2_tag(peer_slot + q_base + j, w4[j], tag);
+      for (int j = 0; j < 8; ++j) {
+        x[j] = __half2float(
+            __float2half_rn(x[j] * inv * (1.0f + __half2float(wh[j]))));
       }
-      uint4 peer_v;
-      uint32_t* pw4 = reinterpret_cast<uint32_t*>(&peer_v);
+      const int half_rot = rot / 2, d0 = lane * 8;
+      float px[8];
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        pw4[j] = poll2_tag(my_slot + q_base + j, tag);
+      for (int j = 0; j < 8; ++j) {
+        const int off = half_rot / 8;
+        const float up = __shfl_down_sync(0xffffffffu, x[j], off);
+        const float dn = __shfl_up_sync(0xffffffffu, x[j], off);
+        px[j] = (d0 < half_rot) ? up : dn;
       }
-      *reinterpret_cast<uint4*>(
-          gathered_q + (static_cast<int64_t>(t) * 12 + peer_h0 + warp) * 256 +
-          lane * 8) = peer_v;
-    } else {
-      *reinterpret_cast<uint4*>(key_out + static_cast<int64_t>(t) * 256 +
-                                lane * 8) = outv;
-      if (t == 0 && lane == 0) atomicAdd(epoch, 1);
-      const int64_t sl = static_cast<int64_t>(slots[t]);
-      host_prep::write_host_hot_kv<FP8, HOT_FP8, IS_INT8>(
-          outv, sl, 0, lane, blocks, page_size, hot_pages, page_slots_len,
-          history_raw, scales, tags, page_slots, hot_raw, hot_scales);
+      if (d0 < rot) {
+        const int64_t p = static_cast<int64_t>(pos[t]);
+        const CS* cs = cos_sin + p * rot;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int d = d0 + j;
+          const bool first = d < half_rot;
+          const int i = first ? d : d - half_rot;
+          const float c = host_prep::to_f32(cs[i]);
+          const float s = host_prep::to_f32(cs[half_rot + i]);
+          x[j] = first ? x[j] * c - px[j] * s : x[j] * c + px[j] * s;
+        }
+      }
+      uint4 outv;
+      half* oh = reinterpret_cast<half*>(&outv);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) oh[j] = __float2half_rn(x[j]);
+      if (!is_k) {
+        const int my_h0 = dcp_rank * heads;
+        const int peer_h0 = (1 - dcp_rank) * heads;
+        *reinterpret_cast<uint4*>(
+            gathered_q +
+            (static_cast<int64_t>(t) * (2 * heads) + my_h0 + head) * 256 +
+            lane * 8) = outv;
+        const int64_t q_base =
+            static_cast<int64_t>(t * heads + head) * (kDim / 2) + lane * 4;
+        const uint32_t* w4 = reinterpret_cast<const uint32_t*>(&outv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          st2_tag(peer_slot + q_base + j, w4[j], tag);
+        }
+        uint4 peer_v;
+        uint32_t* pw4 = reinterpret_cast<uint32_t*>(&peer_v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          pw4[j] = poll2_tag(my_slot + q_base + j, tag);
+        }
+        *reinterpret_cast<uint4*>(
+            gathered_q +
+            (static_cast<int64_t>(t) * (2 * heads) + peer_h0 + head) * 256 +
+            lane * 8) = peer_v;
+      } else {
+        *reinterpret_cast<uint4*>(key_out + static_cast<int64_t>(t) * 256 +
+                                  lane * 8) = outv;
+        if (t == 0 && lane == 0) atomicAdd(epoch, 1);
+        const int64_t sl = static_cast<int64_t>(slots[t]);
+        host_prep::write_host_hot_kv<FP8, HOT_FP8, IS_INT8>(
+            outv, sl, 0, lane, blocks, page_size, hot_pages, page_slots_len,
+            history_raw, scales, tags, page_slots, hot_raw, hot_scales);
+      }
     }
   }
 
@@ -3935,17 +3995,19 @@ void prep_write_dcp2_q_out(
   const c10::cuda::CUDAGuard guard(qkv.device());
   const int64_t M = qkv.size(0);
   if (M == 0) return;
+  const int heads = static_cast<int>(gathered_q.size(1) / 2);
+  TORCH_CHECK(valid_local_heads(heads));
   const int num_reqs = static_cast<int>(lengths.size(0));
   const int rot = static_cast<int>(cos_sin.size(1));
   TORCH_CHECK(qkv.is_cuda() && qkv.scalar_type() == at::kHalf &&
               qkv.dim() == 2 && M > 0 && M <= kMaxM && qkv.stride(1) == 1 &&
-              qkv.size(1) >= kHLocal * 512 + 512);
+              qkv.size(1) >= heads * 512 + 512);
   TORCH_CHECK(key_out.is_cuda() && key_out.scalar_type() == at::kHalf &&
               key_out.sizes() == at::IntArrayRef({M, 1, 256}) &&
               key_out.is_contiguous());
   TORCH_CHECK(gathered_q.is_cuda() && gathered_q.scalar_type() == at::kHalf &&
               gathered_q.is_contiguous() && gathered_q.size(0) == M &&
-              gathered_q.size(1) == 2 * kHLocal && gathered_q.size(2) == kDim);
+              gathered_q.size(1) == 2 * heads && gathered_q.size(2) == kDim);
   TORCH_CHECK(rot > 0 && rot <= 256 && rot % 16 == 0 &&
               cos_sin.is_contiguous() &&
               (cos_sin.scalar_type() == at::kFloat ||
@@ -4022,7 +4084,7 @@ void prep_write_dcp2_q_out(
           reinterpret_cast<uint2*>(static_cast<uintptr_t>(peer_buf_ptr)),   \
           reinterpret_cast<unsigned*>(seq_state.data_ptr<int32_t>()),       \
           static_cast<int>(M), num_reqs, static_cast<int>(dcp_rank),        \
-          static_cast<int>(interleave))
+          static_cast<int>(interleave), heads)
 
 #define DISPATCH_QUANTS_DCP2(CS_T, CS_P, POS_T, SLOT_T)               \
   if (is_int8 && hot_fp8) {                                           \

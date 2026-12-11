@@ -1315,7 +1315,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         init_width,
                     )
                     if self.impl.dcp_world_size == 2:
-                        rt = get_sm70_dcp2_runtime(dev)
+                        rt = get_sm70_dcp2_runtime(dev, self.num_heads)
                         if rt is not None:
                             rt.preallocate_bulk(max_tokens)
                 if hasattr(torch.ops.vllm_sm70_fn_prefill, "init_qsa_merge_workspace"):
@@ -1426,7 +1426,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     host_width,
                 )
                 self._sm70_dcp2_runtime = (
-                    get_sm70_dcp2_runtime(kv_cache.device)
+                    get_sm70_dcp2_runtime(kv_cache.device, self.num_heads)
                     if self.impl.dcp_world_size == 2
                     else None
                 )
@@ -1470,7 +1470,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     self.host_kv._stage_views(self.host_kv_prefill_stage_tokens, _slot)
             logger.info_once(
                 "QSA encoded history initialized: storage=%s, dtype=%s, hot_tokens=%d; "
-                "direct device M1..20/H6/D256=%s, fallback_reason=%s; "
+                "direct device M1..20/(H4x or H6x)/D256=%s, fallback_reason=%s; "
                 "other shapes use protected hot pages and FP16 miss staging.",
                 "device_reference" if self.host_kv_device_reference else "host",
                 self.host_kv_dtype,
@@ -1499,16 +1499,25 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         state = self.host_kv
         rows = query.shape[0]
         total_heads = query.shape[1]
-        acc = torch.empty((rows, 6, 256), dtype=torch.float32, device=query.device)
+        group_heads = 6 if total_heads % 6 == 0 else (8 if total_heads % 8 == 0 else 4)
+        acc = torch.empty(
+            (rows, group_heads, 256), dtype=torch.float32, device=query.device
+        )
         part = torch.empty_like(acc)
-        acc_state = torch.empty((rows, 6, 2), dtype=torch.float32, device=query.device)
+        acc_state = torch.empty(
+            (rows, group_heads, 2), dtype=torch.float32, device=query.device
+        )
         part_state = torch.empty_like(acc_state)
         gate_rows = gate.view_as(query) if gate is not None else None
-        for h0 in range(0, total_heads, 6):
-            q_chunk = query[:, h0 : h0 + 6, :]
-            out_chunk = output[:, h0 : h0 + 6, :]
-            gate_chunk = gate_rows[:, h0 : h0 + 6, :] if gate_rows is not None else None
-            lse_chunk = lse[:, h0 : h0 + 6] if lse is not None else None
+        for h0 in range(0, total_heads, group_heads):
+            q_chunk = query[:, h0 : h0 + group_heads, :]
+            out_chunk = output[:, h0 : h0 + group_heads, :]
+            gate_chunk = (
+                gate_rows[:, h0 : h0 + group_heads, :]
+                if gate_rows is not None
+                else None
+            )
+            lse_chunk = lse[:, h0 : h0 + group_heads] if lse is not None else None
             for number, plan in enumerate(windows):
                 history, scales, staged_table = state.stage_history(
                     table, lengths, self.host_kv_prefill_stage_tokens, plan
@@ -1639,10 +1648,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 and dcp_world_size == 2
                 and query.dtype == torch.float16
                 and 0 < m_q <= 64
-                and (
-                    (pre_gathered is not None and query.shape[1] == 12)
-                    or query.shape[1] == 6
-                )
+                and query.shape[1]
+                == dcp2_rt.local_heads * (2 if pre_gathered is not None else 1)
                 and query.shape[2] == 256
                 and query.stride(2) == 1
                 and positions.dtype == torch.int64
@@ -1658,18 +1665,21 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         lengths,
                         self.cp_kv_cache_interleave_size,
                     )
+                gathered_heads = gathered_query.shape[1]
                 partial_output = (
                     partial_output_buffer[:m_q]
                     if partial_output_buffer.dtype == torch.float32
                     and m_q <= partial_output_buffer.shape[0]
                     else partial_output_buffer.view(-1)
-                    .view(torch.float32)[: m_q * 12 * 256]
-                    .view(m_q, 12, 256)
-                    if m_q * 12 * 256 * 4
+                    .view(torch.float32)[: m_q * gathered_heads * 256]
+                    .view(m_q, gathered_heads, 256)
+                    if m_q * gathered_heads * 256 * 4
                     <= partial_output_buffer.numel()
                     * partial_output_buffer.element_size()
                     else torch.empty(
-                        (m_q, 12, 256), dtype=torch.float32, device=query.device
+                        (m_q, gathered_heads, 256),
+                        dtype=torch.float32,
+                        device=query.device,
                     )
                 )
                 state = self.host_kv
@@ -1712,8 +1722,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     partial_ws, state_ws = ws
                     if (
                         splits <= 64
-                        and partial_ws.numel() >= m_q * 12 * splits * 256
-                        and state_ws.numel() >= m_q * 12 * splits * 2
+                        and partial_ws.numel() >= m_q * gathered_heads * splits * 256
+                        and state_ws.numel() >= m_q * gathered_heads * splits * 2
                     ):
                         resolved = state.resolve_hot(
                             local_indices,
@@ -1754,7 +1764,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     partial_lse_buffer[:m_q]
                     if m_q <= partial_lse_buffer.shape[0]
                     else torch.empty(
-                        (m_q, 12), dtype=torch.float32, device=query.device
+                        (m_q, gathered_heads), dtype=torch.float32, device=query.device
                     )
                 )
                 self._host_kv_forward_local(
@@ -1783,7 +1793,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 and dcp_world_size == 2
                 and query.dtype == torch.float16
                 and m_q > 64
-                and query.shape[1] == 6
+                and query.shape[1] == dcp2_rt.local_heads
                 and query.shape[2] == 256
                 and query.stride(2) == 1
                 and positions.dtype == torch.int64
@@ -1795,11 +1805,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     lengths,
                     self.cp_kv_cache_interleave_size,
                 )
+                bulk_heads = 2 * dcp2_rt.local_heads
                 partial_output = (
                     partial_output_buffer[:m_q]
                     if m_q <= partial_output_buffer.shape[0]
                     else torch.empty(
-                        (m_q, 12, 256),
+                        (m_q, bulk_heads, 256),
                         dtype=partial_output_buffer.dtype,
                         device=query.device,
                     )
@@ -1808,7 +1819,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     partial_lse_buffer[:m_q]
                     if m_q <= partial_lse_buffer.shape[0]
                     else torch.empty(
-                        (m_q, 12), dtype=torch.float32, device=query.device
+                        (m_q, bulk_heads), dtype=torch.float32, device=query.device
                     )
                 )
                 self._host_kv_forward_local(
@@ -1915,7 +1926,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.host_kv_prefill_stage_tokens
             and query.shape[0] > max(state.resolve_rows, self.host_kv_decode_rows)
             and query.shape[1] > 0
-            and query.shape[1] % 6 == 0
+            and (query.shape[1] % 6 == 0 or query.shape[1] % 4 == 0)
             and query.shape[2] == 256
             and indices.shape[1] <= state.width
         ):
@@ -2112,8 +2123,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 ):
                     self._host_kv_write_deferred = False
                     state.write(*new_kv)
-                if state.device_history_hot:
-                    state.warm_hot_staged(table, staged_table, history, scales, lengths)
+                state.warm_hot_staged(table, staged_table, history, scales, lengths)
                 gate_rows = gate.view_as(query) if gate is not None else None
                 if history.dtype in (torch.uint8, torch.int8):
                     from vllm._sm70_flashnext_prefill_ops import (
@@ -2722,7 +2732,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     and dcp2_rt.enabled
                     and dcp2_rt.has_fused_prep_write
                     and impl.dcp_world_size == 2
-                    and self.num_heads == 6
                     and self.head_dim == 256
                     and raw_qkv.dtype == torch.float16
                     and output_gate is not None
