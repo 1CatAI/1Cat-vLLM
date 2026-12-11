@@ -1738,3 +1738,99 @@ def test_sm70_vision_default_unlimited_images_and_vit_sdpa_order():
     assert mm.get_limit_per_prompt("image") == UNLIMITED_MM_ITEMS_PER_PROMPT
     backends = CudaPlatform.get_supported_vit_attn_backends()
     assert AttentionBackendEnum.TORCH_SDPA in backends
+
+
+def test_splice_hashes_the_prompt_once_for_many_recorded_answers(monkeypatch):
+    """An agent conversation of many answers the engine generated: every answer's
+    decoded span is spliced back, and the prompt's token ids are hashed once for
+    all of them, not once per earlier answer (which grows with the square of the
+    conversation)."""
+    from vllm.entrypoints.openai.chat_completion import serving as chat_serving
+
+    im_start, im_end, think, end_think, nl = 1, 2, 3, 4, 10
+    roles = {"system": 201, "user": 202, "assistant": 203}
+
+    class _Tokenizer:
+        def get_vocab(self):
+            return {
+                "<|im_start|>": im_start,
+                "<|im_end|>": im_end,
+                "<think>": think,
+                "</think>": end_think,
+            }
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            if text == "\n":
+                return [nl]
+            return [100 + (ord(ch) % 90) for ch in text]
+
+    tok = _Tokenizer()
+    gen_suffix = (im_start, roles["assistant"], nl, think, nl)
+
+    def render(messages):
+        # Like templates that drop earlier turns' reasoning: an empty think block.
+        ids: list[int] = []
+        for msg in messages:
+            ids += [im_start, roles[msg["role"]], nl]
+            if msg["role"] == "assistant":
+                ids += [think, nl, nl, end_think, nl, nl]
+            ids += tok.encode(msg["content"]) + [im_end, nl]
+        return ids + list(gen_suffix)
+
+    rcache = _AssistantReasoningCache()
+    messages = [{"role": "system", "content": "S" * 300}]
+    expected = [im_start, roles["system"], nl] + tok.encode("S" * 300) + [im_end, nl]
+    for turn in range(12):
+        user = {"role": "user", "content": f"step {turn} " + "u" * 200}
+        messages.append(user)
+        expected += [im_start, roles["user"], nl]
+        expected += tok.encode(user["content"]) + [im_end, nl]
+        prompt = rcache.splice_prompt_tokens(messages, render(messages), tok)
+        assert prompt == expected + list(gen_suffix)
+        answer = f"done {turn}"
+        output = [nl] + tok.encode(f"plan {turn}") + [nl, end_think, nl, nl]
+        output += tok.encode(answer) + [im_end]
+        rcache.record(
+            messages,
+            answer,
+            [],
+            f"plan {turn}",
+            prompt_token_ids=prompt,
+            output_token_ids=output,
+            gen_suffix=gen_suffix,
+            im_end_id=im_end,
+            nl_ids=(nl,),
+        )
+        messages.append({"role": "assistant", "content": answer})
+        expected += list(gen_suffix) + output + [nl]
+    messages.append({"role": "user", "content": "last"})
+    expected += [im_start, roles["user"], nl] + tok.encode("last") + [im_end, nl]
+
+    hashed: list[int] = []
+    blake2b = hashlib.blake2b
+
+    class _CountingBlake2b:
+        def __init__(self, data=b"", **kwargs):
+            hashed.append(len(data))
+            self._h = blake2b(data, **kwargs)
+
+        def update(self, data):
+            hashed.append(len(data))
+            self._h.update(data)
+
+        def digest(self):
+            return self._h.digest()
+
+        def hexdigest(self):
+            return self._h.hexdigest()
+
+    monkeypatch.setattr(
+        chat_serving, "hashlib", SimpleNamespace(blake2b=_CountingBlake2b)
+    )
+    rcache.prefix_digests(messages)
+    message_bytes = sum(hashed)
+    hashed.clear()
+    spliced = rcache.splice_prompt_tokens(messages, render(messages), tok)
+    assert spliced == expected + list(gen_suffix)
+    # Token ids are hashed as int32, so once over the prompt is 4 bytes a token.
+    assert sum(hashed) - message_bytes <= 4 * len(spliced)
