@@ -8310,31 +8310,50 @@ void run_rows_h12(torch::Tensor q, torch::Tensor history, torch::Tensor scales,
 namespace dcp2_any_m {
 
 constexpr int kBulkM = 4096;
-constexpr int kHLocal = 6;
 constexpr int kDim = 256;
-constexpr int64_t kQSlotHalves = static_cast<int64_t>(kBulkM) * kHLocal * kDim;
-constexpr int64_t kQSyncOffsetBytes =
-    2 * kQSlotHalves * static_cast<int64_t>(sizeof(half));
+// The IPC layout mirrors Sm70Dcp2Runtime in vllm/models/qwen4_exp/nvidia/ops/
+// sm70_dcp2.py; every slot and sync offset derives from the runtime local
+// head count (4/6/8 per rank), never from a compile-time constant.
+constexpr int64_t q_slot_halves(int heads) {
+  return static_cast<int64_t>(kBulkM) * heads * kDim;
+}
+constexpr int64_t q_sync_offset_bytes(int heads) {
+  return 2 * q_slot_halves(heads) * static_cast<int64_t>(sizeof(half));
+}
 
 // FP32 partial_out layout
-constexpr int64_t kOSlotOutFloats =
-    static_cast<int64_t>(kBulkM) * kHLocal * kDim;
-constexpr int64_t kOSlotLseFloats = static_cast<int64_t>(kBulkM) * kHLocal;
-constexpr int64_t kOSlotTotalFloats = kOSlotOutFloats + kOSlotLseFloats;
-constexpr int64_t kOSyncOffsetBytes =
-    2 * kOSlotTotalFloats * static_cast<int64_t>(sizeof(float));
+constexpr int64_t o_slot_out_floats(int heads) {
+  return static_cast<int64_t>(kBulkM) * heads * kDim;
+}
+constexpr int64_t o_slot_lse_floats(int heads) {
+  return static_cast<int64_t>(kBulkM) * heads;
+}
+constexpr int64_t o_slot_total_floats(int heads) {
+  return o_slot_out_floats(heads) + o_slot_lse_floats(heads);
+}
+constexpr int64_t o_sync_offset_bytes(int heads) {
+  return 2 * o_slot_total_floats(heads) * static_cast<int64_t>(sizeof(float));
+}
 
-// FP16 partial_out layout (halves NVLink P2P push bytes from 24 MiB -> 12 MiB!)
-constexpr int64_t kOSlotOutHalfBytes =
-    static_cast<int64_t>(kBulkM) * kHLocal * kDim * sizeof(half);
-constexpr int64_t kOSlotLseBytes =
-    static_cast<int64_t>(kBulkM) * kHLocal * sizeof(float);
-constexpr int64_t kOSlotTotalFp16Bytes = kOSlotOutHalfBytes + kOSlotLseBytes;
-// Place FP16 sync flags in the dedicated 256B sync footer at kOSyncOffsetBytes
-// (never inside FP32 slot 1), and keep FP32 sync flags at +64B inside the same
-// footer so mixed FP16/FP32 calls can never corrupt each other's sync state.
-constexpr int64_t kOSyncOffsetFp16Bytes = kOSyncOffsetBytes;
-constexpr int64_t kOSyncOffsetFp32Bytes = kOSyncOffsetBytes + 64;
+// FP16 partial_out layout (halves NVLink P2P push bytes per head group)
+constexpr int64_t o_slot_out_half_bytes(int heads) {
+  return static_cast<int64_t>(kBulkM) * heads * kDim * sizeof(half);
+}
+constexpr int64_t o_slot_lse_bytes(int heads) {
+  return static_cast<int64_t>(kBulkM) * heads * sizeof(float);
+}
+constexpr int64_t o_slot_total_fp16_bytes(int heads) {
+  return o_slot_out_half_bytes(heads) + o_slot_lse_bytes(heads);
+}
+// Place FP16 sync flags in the dedicated 256B sync footer at the FP32 slot
+// end (never inside FP32 slot 1), and keep FP32 sync flags at +64B inside the
+// same footer so mixed FP16/FP32 calls can never corrupt each other's state.
+constexpr int64_t o_sync_offset_fp16_bytes(int heads) {
+  return o_sync_offset_bytes(heads);
+}
+constexpr int64_t o_sync_offset_fp32_bytes(int heads) {
+  return o_sync_offset_bytes(heads) + 64;
+}
 
 __device__ __forceinline__ unsigned ldv_u32(const unsigned* p) {
   unsigned v;
@@ -8380,31 +8399,31 @@ __global__ __launch_bounds__(256) void dcp2_o_push_kernel(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_lse, float* __restrict__ peer_buf,
     unsigned* __restrict__ my_sync, unsigned* __restrict__ peer_sync,
-    unsigned* __restrict__ seq_state, int m0, int tm, int dcp_rank) {
+    unsigned* __restrict__ seq_state, int m0, int tm, int dcp_rank, int heads,
+    int64_t slot_total_floats, int64_t out_floats) {
   const int slot = static_cast<int>(*seq_state & 1u);
-  float* peer_slot_base = peer_buf + slot * kOSlotTotalFloats;
+  float* peer_slot_base = peer_buf + slot * slot_total_floats;
   float4* peer_o4 = reinterpret_cast<float4*>(peer_slot_base);
-  float* peer_lse = peer_slot_base + kOSlotOutFloats;
+  float* peer_lse = peer_slot_base + out_floats;
 
-  const int peer_h0 = (1 - dcp_rank) * kHLocal;
+  const int peer_h0 = (1 - dcp_rank) * heads;
   const int tx = threadIdx.x;
   const int pair_in_cta = tx >> 6;
   const int d_vec = tx & 63;
-  const int total_pairs = tm * kHLocal;
+  const int total_pairs = tm * heads;
 
   for (int pair = blockIdx.x * 4 + pair_in_cta; pair < total_pairs;
        pair += gridDim.x * 4) {
-    const int lm = pair / kHLocal;
-    const int h = pair % kHLocal;
+    const int lm = pair / heads;
+    const int h = pair % heads;
     const int m = m0 + lm;
     const int ph = peer_h0 + h;
     const float4 v4 = __ldg(reinterpret_cast<const float4*>(
-        partial_out + (static_cast<int64_t>(m) * (2 * kHLocal) + ph) * kDim +
+        partial_out + (static_cast<int64_t>(m) * (2 * heads) + ph) * kDim +
         d_vec * 4));
     peer_o4[static_cast<int64_t>(pair) * 64 + d_vec] = v4;
     if (d_vec == 0) {
-      peer_lse[pair] =
-          partial_lse[static_cast<int64_t>(m) * (2 * kHLocal) + ph];
+      peer_lse[pair] = partial_lse[static_cast<int64_t>(m) * (2 * heads) + ph];
     }
   }
   dcp2_signal_last_cta(my_sync, peer_sync, seq_state);
@@ -8416,35 +8435,36 @@ __global__ __launch_bounds__(256) void dcp2_o_combine_gate_kernel(
     const unsigned* __restrict__ my_sync,
     const unsigned* __restrict__ seq_state, const half* __restrict__ gate,
     int64_t gs0, int64_t gs1, half* __restrict__ out, int64_t os0, int64_t os1,
-    int m0, int tm, int dcp_rank) {
+    int m0, int tm, int dcp_rank, int heads, int64_t slot_total_floats,
+    int64_t out_floats) {
   const unsigned ep = *seq_state;
   dcp2_wait_peer(my_sync, ep);
   const int slot = static_cast<int>((ep - 1u) & 1u);
-  const float* my_slot_base = my_buf + slot * kOSlotTotalFloats;
+  const float* my_slot_base = my_buf + slot * slot_total_floats;
   const float4* my_o4 = reinterpret_cast<const float4*>(my_slot_base);
-  const float* my_lse = my_slot_base + kOSlotOutFloats;
+  const float* my_lse = my_slot_base + out_floats;
 
-  const int my_h0 = dcp_rank * kHLocal;
+  const int my_h0 = dcp_rank * heads;
   const int tx = threadIdx.x;
   const int pair_in_cta = tx >> 6;
   const int d_vec = tx & 63;
-  const int total_pairs = tm * kHLocal;
+  const int total_pairs = tm * heads;
   const bool io_aligned = ((gs0 & 3) == 0) && ((gs1 & 3) == 0) &&
                           ((os0 & 3) == 0) && ((os1 & 3) == 0);
 
   for (int pair = blockIdx.x * 4 + pair_in_cta; pair < total_pairs;
        pair += gridDim.x * 4) {
-    const int lm = pair / kHLocal;
-    const int h = pair % kHLocal;
+    const int lm = pair / heads;
+    const int h = pair % heads;
     const int m = m0 + lm;
     const int mh = my_h0 + h;
 
     const float4 loc4 = __ldg(reinterpret_cast<const float4*>(
-        partial_out + (static_cast<int64_t>(m) * (2 * kHLocal) + mh) * kDim +
+        partial_out + (static_cast<int64_t>(m) * (2 * heads) + mh) * kDim +
         d_vec * 4));
     const float4 peer4 = __ldg(my_o4 + static_cast<int64_t>(pair) * 64 + d_vec);
     const float lse_local =
-        __ldg(partial_lse + static_cast<int64_t>(m) * (2 * kHLocal) + mh);
+        __ldg(partial_lse + static_cast<int64_t>(m) * (2 * heads) + mh);
     const float lse_peer = __ldg(my_lse + pair);
 
     const bool v0 = (lse_local > -1.0e30f);
@@ -8522,7 +8542,8 @@ __global__ __launch_bounds__(256) void dcp2_q_push_local_pipelined_kernel(
     int32_t* __restrict__ local_lengths, half* __restrict__ my_buf,
     unsigned* __restrict__ my_sync, unsigned* __restrict__ peer_sync,
     unsigned* __restrict__ seq_state, int m0, int tm, int M, int num_reqs,
-    int dcp_rank, int interleave, bool compute_meta) {
+    int dcp_rank, int interleave, bool compute_meta, int heads,
+    int64_t slot_halves) {
   const unsigned ep = seq_state[0] + 1u;
   if (ep > 2u) {
     dcp2_wait_peer(my_sync + 2, ep - 2u);
@@ -8554,17 +8575,17 @@ __global__ __launch_bounds__(256) void dcp2_q_push_local_pipelined_kernel(
   }
 
   const int slot = static_cast<int>((ep - 1u) & 1u);
-  uint4* my_slot = reinterpret_cast<uint4*>(my_buf + slot * kQSlotHalves);
-  const int my_h0 = dcp_rank * kHLocal;
+  uint4* my_slot = reinterpret_cast<uint4*>(my_buf + slot * slot_halves);
+  const int my_h0 = dcp_rank * heads;
   const int pair_in_cta = tx >> 5;
   const int d_vec = tx & 31;
-  const int total_pairs = tm * kHLocal;
+  const int total_pairs = tm * heads;
   const bool q_aligned = ((qs0 & 7) == 0) && ((qs1 & 7) == 0);
 
   for (int pair = blockIdx.x * 8 + pair_in_cta; pair < total_pairs;
        pair += gridDim.x * 8) {
-    const int lm = pair / kHLocal;
-    const int h = pair % kHLocal;
+    const int lm = pair / heads;
+    const int h = pair % heads;
     const int m = m0 + lm;
     const half* q_src = query + static_cast<int64_t>(m) * qs0 +
                         static_cast<int64_t>(h) * qs1 + d_vec * 8;
@@ -8578,7 +8599,7 @@ __global__ __launch_bounds__(256) void dcp2_q_push_local_pipelined_kernel(
     }
     *reinterpret_cast<uint4*>(
         gathered_q +
-        (static_cast<int64_t>(m) * (2 * kHLocal) + my_h0 + h) * kDim +
+        (static_cast<int64_t>(m) * (2 * heads) + my_h0 + h) * kDim +
         d_vec * 8) = v;
     my_slot[static_cast<int64_t>(pair) * 32 + d_vec] = v;
   }
@@ -8588,28 +8609,29 @@ __global__ __launch_bounds__(256) void dcp2_q_push_local_pipelined_kernel(
 __global__ __launch_bounds__(256) void dcp2_q_unpack_peer_pipelined_kernel(
     const half* __restrict__ peer_buf, unsigned* __restrict__ my_sync,
     unsigned* __restrict__ peer_sync, unsigned* __restrict__ seq_state,
-    half* __restrict__ gathered_q, int m0, int tm, int dcp_rank) {
+    half* __restrict__ gathered_q, int m0, int tm, int dcp_rank, int heads,
+    int64_t slot_halves) {
   const unsigned ep = seq_state[1] + 1u;
   dcp2_wait_peer(my_sync + 0, ep);
   const int slot = static_cast<int>((ep - 1u) & 1u);
   const uint4* peer_slot =
-      reinterpret_cast<const uint4*>(peer_buf + slot * kQSlotHalves);
-  const int peer_h0 = (1 - dcp_rank) * kHLocal;
+      reinterpret_cast<const uint4*>(peer_buf + slot * slot_halves);
+  const int peer_h0 = (1 - dcp_rank) * heads;
   const int tx = threadIdx.x;
   const int pair_in_cta = tx >> 5;
   const int d_vec = tx & 31;
-  const int total_pairs = tm * kHLocal;
+  const int total_pairs = tm * heads;
 
   for (int pair = blockIdx.x * 8 + pair_in_cta; pair < total_pairs;
        pair += gridDim.x * 8) {
-    const int lm = pair / kHLocal;
-    const int h = pair % kHLocal;
+    const int lm = pair / heads;
+    const int h = pair % heads;
     const int m = m0 + lm;
     const uint4 v =
         p2p_ld_cv_u4(peer_slot + static_cast<int64_t>(pair) * 32 + d_vec);
     *reinterpret_cast<uint4*>(
         gathered_q +
-        (static_cast<int64_t>(m) * (2 * kHLocal) + peer_h0 + h) * kDim +
+        (static_cast<int64_t>(m) * (2 * heads) + peer_h0 + h) * kDim +
         d_vec * 8) = v;
   }
   dcp2_signal_last_cta_chan(my_sync + 3, peer_sync + 2, seq_state + 1, ep);
@@ -8619,34 +8641,35 @@ __global__ __launch_bounds__(256) void dcp2_o_push_fp16_pipelined_kernel(
     const half* __restrict__ partial_out, const float* __restrict__ partial_lse,
     char* __restrict__ my_buf, unsigned* __restrict__ my_sync,
     unsigned* __restrict__ peer_sync, unsigned* __restrict__ seq_state, int m0,
-    int tm, int dcp_rank) {
+    int tm, int dcp_rank, int heads, int64_t slot_total_bytes,
+    int64_t out_half_bytes) {
   const unsigned ep = seq_state[0] + 1u;
   if (ep > 2u) {
     dcp2_wait_peer(my_sync + 2, ep - 2u);
   }
   const int slot = static_cast<int>((ep - 1u) & 1u);
-  char* my_slot_base = my_buf + slot * kOSlotTotalFp16Bytes;
+  char* my_slot_base = my_buf + slot * slot_total_bytes;
   uint4* my_o8 = reinterpret_cast<uint4*>(my_slot_base);
-  float* my_lse = reinterpret_cast<float*>(my_slot_base + kOSlotOutHalfBytes);
+  float* my_lse = reinterpret_cast<float*>(my_slot_base + out_half_bytes);
 
-  const int peer_h0 = (1 - dcp_rank) * kHLocal;
+  const int peer_h0 = (1 - dcp_rank) * heads;
   const int tx = threadIdx.x;
   const int pair_in_cta = tx >> 5;
   const int d_vec = tx & 31;
-  const int total_pairs = tm * kHLocal;
+  const int total_pairs = tm * heads;
 
   for (int pair = blockIdx.x * 8 + pair_in_cta; pair < total_pairs;
        pair += gridDim.x * 8) {
-    const int lm = pair / kHLocal;
-    const int h = pair % kHLocal;
+    const int lm = pair / heads;
+    const int h = pair % heads;
     const int m = m0 + lm;
     const int ph = peer_h0 + h;
     const uint4 v8 = __ldg(reinterpret_cast<const uint4*>(
-        partial_out + (static_cast<int64_t>(m) * (2 * kHLocal) + ph) * kDim +
+        partial_out + (static_cast<int64_t>(m) * (2 * heads) + ph) * kDim +
         d_vec * 8));
     my_o8[static_cast<int64_t>(pair) * 32 + d_vec] = v8;
     if (d_vec == 0) {
-      my_lse[pair] = partial_lse[static_cast<int64_t>(m) * (2 * kHLocal) + ph];
+      my_lse[pair] = partial_lse[static_cast<int64_t>(m) * (2 * heads) + ph];
     }
   }
   dcp2_signal_last_cta_chan(my_sync + 1, peer_sync + 0, seq_state + 0, ep);
@@ -8659,37 +8682,37 @@ __launch_bounds__(256) void dcp2_o_combine_gate_fp16_pipelined_kernel(
     unsigned* __restrict__ peer_sync, unsigned* __restrict__ seq_state,
     const half* __restrict__ gate, int64_t gs0, int64_t gs1,
     half* __restrict__ out, int64_t os0, int64_t os1, int m0, int tm,
-    int dcp_rank) {
+    int dcp_rank, int heads, int64_t slot_total_bytes, int64_t out_half_bytes) {
   const unsigned ep = seq_state[1] + 1u;
   dcp2_wait_peer(my_sync + 0, ep);
   const int slot = static_cast<int>((ep - 1u) & 1u);
-  const char* peer_slot_base = peer_buf + slot * kOSlotTotalFp16Bytes;
+  const char* peer_slot_base = peer_buf + slot * slot_total_bytes;
   const uint4* peer_o8 = reinterpret_cast<const uint4*>(peer_slot_base);
   const float* peer_lse =
-      reinterpret_cast<const float*>(peer_slot_base + kOSlotOutHalfBytes);
+      reinterpret_cast<const float*>(peer_slot_base + out_half_bytes);
 
-  const int my_h0 = dcp_rank * kHLocal;
+  const int my_h0 = dcp_rank * heads;
   const int tx = threadIdx.x;
   const int pair_in_cta = tx >> 5;
   const int d_vec = tx & 31;
-  const int total_pairs = tm * kHLocal;
+  const int total_pairs = tm * heads;
   const bool io_aligned = ((gs0 & 7) == 0) && ((gs1 & 7) == 0) &&
                           ((os0 & 7) == 0) && ((os1 & 7) == 0);
 
   for (int pair = blockIdx.x * 8 + pair_in_cta; pair < total_pairs;
        pair += gridDim.x * 8) {
-    const int lm = pair / kHLocal;
-    const int h = pair % kHLocal;
+    const int lm = pair / heads;
+    const int h = pair % heads;
     const int m = m0 + lm;
     const int mh = my_h0 + h;
 
     const uint4 loc8 = __ldg(reinterpret_cast<const uint4*>(
-        partial_out + (static_cast<int64_t>(m) * (2 * kHLocal) + mh) * kDim +
+        partial_out + (static_cast<int64_t>(m) * (2 * heads) + mh) * kDim +
         d_vec * 8));
     const uint4 peer8 =
         p2p_ld_cv_u4(peer_o8 + static_cast<int64_t>(pair) * 32 + d_vec);
     const float lse_local =
-        __ldg(partial_lse + static_cast<int64_t>(m) * (2 * kHLocal) + mh);
+        __ldg(partial_lse + static_cast<int64_t>(m) * (2 * heads) + mh);
     const float lse_peer = p2p_ld_cv_f32(peer_lse + pair);
 
     const bool v0 = (lse_local > -1.0e30f);
@@ -8782,16 +8805,22 @@ void dcp2_q_prep_any_m_out(torch::Tensor query, torch::Tensor gathered_q,
   const c10::cuda::CUDAGuard guard(query.device());
   const int M = static_cast<int>(query.size(0));
   if (M == 0) return;
+  const int heads = static_cast<int>(query.size(1));
+  TORCH_CHECK(query.dim() == 3 && heads > 0 && heads <= 8 &&
+              query.size(2) == kDim && gathered_q.dim() == 3 &&
+              gathered_q.size(0) == M && gathered_q.size(1) == 2 * heads &&
+              gathered_q.size(2) == kDim);
   const int num_reqs = static_cast<int>(lengths.size(0));
   auto stream = at::cuda::getCurrentCUDAStream();
 
+  const int64_t slot_halves = q_slot_halves(heads);
   half* my_buf = reinterpret_cast<half*>(static_cast<uintptr_t>(my_buf_ptr));
   half* peer_buf =
       reinterpret_cast<half*>(static_cast<uintptr_t>(peer_buf_ptr));
   unsigned* my_sync = reinterpret_cast<unsigned*>(
-      static_cast<uintptr_t>(my_buf_ptr) + kQSyncOffsetBytes);
+      static_cast<uintptr_t>(my_buf_ptr) + q_sync_offset_bytes(heads));
   unsigned* peer_sync = reinterpret_cast<unsigned*>(
-      static_cast<uintptr_t>(peer_buf_ptr) + kQSyncOffsetBytes);
+      static_cast<uintptr_t>(peer_buf_ptr) + q_sync_offset_bytes(heads));
   unsigned* seq_ptr =
       reinterpret_cast<unsigned*>(seq_state.data_ptr<int32_t>());
 
@@ -8808,8 +8837,8 @@ void dcp2_q_prep_any_m_out(torch::Tensor query, torch::Tensor gathered_q,
     C10_CUDA_CHECK(cudaStreamWaitEvent(res.rx_stream, res.ev_start, 0));
     for (int m0 = 0; m0 < M; m0 += kBulkM) {
       const int tm = std::min(kBulkM, M - m0);
-      const int local_ctas = std::min((tm * kHLocal + 7) / 8, 80);
-      const int pull_ctas = std::min((tm * kHLocal + 7) / 8, 32);
+      const int local_ctas = std::min((tm * heads + 7) / 8, 80);
+      const int pull_ctas = std::min((tm * heads + 7) / 8, 32);
       dcp2_q_push_local_pipelined_kernel<<<local_ctas, 256, 0, stream>>>(
           reinterpret_cast<const half*>(query.data_ptr()), query.stride(0),
           query.stride(1), reinterpret_cast<half*>(gathered_q.data_ptr()),
@@ -8817,19 +8846,19 @@ void dcp2_q_prep_any_m_out(torch::Tensor query, torch::Tensor gathered_q,
           local_positions.data_ptr<int64_t>(),
           local_lengths.data_ptr<int32_t>(), my_buf, my_sync, peer_sync,
           seq_ptr, m0, tm, M, num_reqs, static_cast<int>(dcp_rank),
-          static_cast<int>(interleave), m0 == 0);
+          static_cast<int>(interleave), m0 == 0, heads, slot_halves);
       dcp2_q_unpack_peer_pipelined_kernel<<<pull_ctas, 256, 0, res.rx_stream>>>(
           peer_buf, my_sync, peer_sync, seq_ptr,
           reinterpret_cast<half*>(gathered_q.data_ptr()), m0, tm,
-          static_cast<int>(dcp_rank));
+          static_cast<int>(dcp_rank), heads, slot_halves);
     }
     C10_CUDA_CHECK(cudaEventRecord(res.ev_done, res.rx_stream));
     C10_CUDA_CHECK(cudaStreamWaitEvent(stream.stream(), res.ev_done, 0));
   } else {
     for (int m0 = 0; m0 < M; m0 += kBulkM) {
       const int tm = std::min(kBulkM, M - m0);
-      const int local_ctas = std::min((tm * kHLocal + 7) / 8, 80);
-      const int pull_ctas = std::min((tm * kHLocal + 7) / 8, 32);
+      const int local_ctas = std::min((tm * heads + 7) / 8, 80);
+      const int pull_ctas = std::min((tm * heads + 7) / 8, 32);
       dcp2_q_push_local_pipelined_kernel<<<local_ctas, 256, 0, stream>>>(
           reinterpret_cast<const half*>(query.data_ptr()), query.stride(0),
           query.stride(1), reinterpret_cast<half*>(gathered_q.data_ptr()),
@@ -8837,11 +8866,11 @@ void dcp2_q_prep_any_m_out(torch::Tensor query, torch::Tensor gathered_q,
           local_positions.data_ptr<int64_t>(),
           local_lengths.data_ptr<int32_t>(), my_buf, my_sync, peer_sync,
           seq_ptr, m0, tm, M, num_reqs, static_cast<int>(dcp_rank),
-          static_cast<int>(interleave), m0 == 0);
+          static_cast<int>(interleave), m0 == 0, heads, slot_halves);
       dcp2_q_unpack_peer_pipelined_kernel<<<pull_ctas, 256, 0, stream>>>(
           peer_buf, my_sync, peer_sync, seq_ptr,
           reinterpret_cast<half*>(gathered_q.data_ptr()), m0, tm,
-          static_cast<int>(dcp_rank));
+          static_cast<int>(dcp_rank), heads, slot_halves);
     }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -8855,6 +8884,14 @@ void dcp2_combine_gate_any_m_out(torch::Tensor partial_out,
   const c10::cuda::CUDAGuard guard(partial_out.device());
   const int M = static_cast<int>(partial_out.size(0));
   if (M == 0) return;
+  const int heads = static_cast<int>(out.size(1));
+  TORCH_CHECK(out.dim() == 3 && heads > 0 && heads <= 8 && out.size(0) == M &&
+              out.size(2) == kDim && partial_out.dim() == 3 &&
+              partial_out.size(1) == 2 * heads && partial_out.size(2) == kDim);
+  const int64_t slot_total_floats = o_slot_total_floats(heads);
+  const int64_t out_floats = o_slot_out_floats(heads);
+  const int64_t slot_total_bytes = o_slot_total_fp16_bytes(heads);
+  const int64_t out_half_bytes = o_slot_out_half_bytes(heads);
   auto stream = at::cuda::getCurrentCUDAStream();
   unsigned* seq_ptr =
       reinterpret_cast<unsigned*>(seq_state.data_ptr<int32_t>());
@@ -8864,9 +8901,9 @@ void dcp2_combine_gate_any_m_out(torch::Tensor partial_out,
     char* peer_buf =
         reinterpret_cast<char*>(static_cast<uintptr_t>(peer_buf_ptr));
     unsigned* my_sync = reinterpret_cast<unsigned*>(
-        static_cast<uintptr_t>(my_buf_ptr) + kOSyncOffsetFp16Bytes);
+        static_cast<uintptr_t>(my_buf_ptr) + o_sync_offset_fp16_bytes(heads));
     unsigned* peer_sync = reinterpret_cast<unsigned*>(
-        static_cast<uintptr_t>(peer_buf_ptr) + kOSyncOffsetFp16Bytes);
+        static_cast<uintptr_t>(peer_buf_ptr) + o_sync_offset_fp16_bytes(heads));
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     C10_CUDA_CHECK(cudaStreamIsCapturing(stream.stream(), &cap_status));
     const char* sync_env = std::getenv("FN_DCP2_SYNC");
@@ -8879,12 +8916,13 @@ void dcp2_combine_gate_any_m_out(torch::Tensor partial_out,
       C10_CUDA_CHECK(cudaStreamWaitEvent(res.rx_stream, res.ev_start, 0));
       for (int m0 = 0; m0 < M; m0 += kBulkM) {
         const int tm = std::min(kBulkM, M - m0);
-        const int local_ctas = std::min((tm * kHLocal + 7) / 8, 80);
-        const int pull_ctas = std::min((tm * kHLocal + 7) / 8, 32);
+        const int local_ctas = std::min((tm * heads + 7) / 8, 80);
+        const int pull_ctas = std::min((tm * heads + 7) / 8, 32);
         dcp2_o_push_fp16_pipelined_kernel<<<local_ctas, 256, 0, stream>>>(
             reinterpret_cast<const half*>(partial_out.data_ptr()),
             partial_lse.data_ptr<float>(), my_buf, my_sync, peer_sync, seq_ptr,
-            m0, tm, static_cast<int>(dcp_rank));
+            m0, tm, static_cast<int>(dcp_rank), heads, slot_total_bytes,
+            out_half_bytes);
         dcp2_o_combine_gate_fp16_pipelined_kernel<<<pull_ctas, 256, 0,
                                                     res.rx_stream>>>(
             reinterpret_cast<const half*>(partial_out.data_ptr()),
@@ -8892,19 +8930,21 @@ void dcp2_combine_gate_any_m_out(torch::Tensor partial_out,
             seq_ptr, reinterpret_cast<const half*>(gate.data_ptr()),
             gate.stride(0), gate.stride(1),
             reinterpret_cast<half*>(out.data_ptr()), out.stride(0),
-            out.stride(1), m0, tm, static_cast<int>(dcp_rank));
+            out.stride(1), m0, tm, static_cast<int>(dcp_rank), heads,
+            slot_total_bytes, out_half_bytes);
       }
       C10_CUDA_CHECK(cudaEventRecord(res.ev_done, res.rx_stream));
       C10_CUDA_CHECK(cudaStreamWaitEvent(stream.stream(), res.ev_done, 0));
     } else {
       for (int m0 = 0; m0 < M; m0 += kBulkM) {
         const int tm = std::min(kBulkM, M - m0);
-        const int local_ctas = std::min((tm * kHLocal + 7) / 8, 80);
-        const int pull_ctas = std::min((tm * kHLocal + 7) / 8, 32);
+        const int local_ctas = std::min((tm * heads + 7) / 8, 80);
+        const int pull_ctas = std::min((tm * heads + 7) / 8, 32);
         dcp2_o_push_fp16_pipelined_kernel<<<local_ctas, 256, 0, stream>>>(
             reinterpret_cast<const half*>(partial_out.data_ptr()),
             partial_lse.data_ptr<float>(), my_buf, my_sync, peer_sync, seq_ptr,
-            m0, tm, static_cast<int>(dcp_rank));
+            m0, tm, static_cast<int>(dcp_rank), heads, slot_total_bytes,
+            out_half_bytes);
         dcp2_o_combine_gate_fp16_pipelined_kernel<<<pull_ctas, 256, 0,
                                                     stream>>>(
             reinterpret_cast<const half*>(partial_out.data_ptr()),
@@ -8912,7 +8952,8 @@ void dcp2_combine_gate_any_m_out(torch::Tensor partial_out,
             seq_ptr, reinterpret_cast<const half*>(gate.data_ptr()),
             gate.stride(0), gate.stride(1),
             reinterpret_cast<half*>(out.data_ptr()), out.stride(0),
-            out.stride(1), m0, tm, static_cast<int>(dcp_rank));
+            out.stride(1), m0, tm, static_cast<int>(dcp_rank), heads,
+            slot_total_bytes, out_half_bytes);
       }
     }
   } else {
@@ -8921,23 +8962,24 @@ void dcp2_combine_gate_any_m_out(torch::Tensor partial_out,
     float* peer_buf =
         reinterpret_cast<float*>(static_cast<uintptr_t>(peer_buf_ptr));
     unsigned* my_sync = reinterpret_cast<unsigned*>(
-        static_cast<uintptr_t>(my_buf_ptr) + kOSyncOffsetFp32Bytes);
+        static_cast<uintptr_t>(my_buf_ptr) + o_sync_offset_fp32_bytes(heads));
     unsigned* peer_sync = reinterpret_cast<unsigned*>(
-        static_cast<uintptr_t>(peer_buf_ptr) + kOSyncOffsetFp32Bytes);
+        static_cast<uintptr_t>(peer_buf_ptr) + o_sync_offset_fp32_bytes(heads));
     unsigned* fp32_seq_ptr = (seq_state.numel() >= 4) ? (seq_ptr + 2) : seq_ptr;
     for (int m0 = 0; m0 < M; m0 += kBulkM) {
       const int tm = std::min(kBulkM, M - m0);
-      const int ctas = std::min((tm * kHLocal + 3) / 4, 160);
+      const int ctas = std::min((tm * heads + 3) / 4, 160);
       dcp2_o_push_kernel<<<ctas, 256, 0, stream>>>(
           partial_out.data_ptr<float>(), partial_lse.data_ptr<float>(),
           peer_buf, my_sync, peer_sync, fp32_seq_ptr, m0, tm,
-          static_cast<int>(dcp_rank));
+          static_cast<int>(dcp_rank), heads, slot_total_floats, out_floats);
       dcp2_o_combine_gate_kernel<<<ctas, 256, 0, stream>>>(
           partial_out.data_ptr<float>(), partial_lse.data_ptr<float>(), my_buf,
           my_sync, fp32_seq_ptr, reinterpret_cast<const half*>(gate.data_ptr()),
           gate.stride(0), gate.stride(1),
           reinterpret_cast<half*>(out.data_ptr()), out.stride(0), out.stride(1),
-          m0, tm, static_cast<int>(dcp_rank));
+          m0, tm, static_cast<int>(dcp_rank), heads, slot_total_floats,
+          out_floats);
     }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();

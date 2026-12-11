@@ -15,25 +15,32 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 DCP2_MAX_M = 64
-DCP2_BULK_M = 4096
-DCP2_H_LOCAL = 6
 DCP2_DIM = 256
-# Double-buffered uint2 (8B) ping-pong exchange slots per rank (M <= 64).
-_Q_SLOT_WORDS = DCP2_MAX_M * DCP2_H_LOCAL * (DCP2_DIM // 2)
-_O_SLOT_WORDS = DCP2_MAX_M * DCP2_H_LOCAL * (DCP2_DIM + 1)
-_Q_BYTES = 2 * _Q_SLOT_WORDS * 8
-_O_BYTES = 2 * _O_SLOT_WORDS * 8
-# Bulk 16B P2P slots + 256B sync footer for prefill (arbitrary M > 64).
-# Size _O_BULK_BYTES for FP32 partial_out (DCP2_DIM * 4 + 4) so both FP32 and
-# FP16 bulk combine paths fit within the IPC allocation without OOB access.
-_Q_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * DCP2_DIM * 2 + 256
-_O_BULK_BYTES = 2 * DCP2_BULK_M * DCP2_H_LOCAL * (DCP2_DIM * 4 + 4) + 256
+
+# The FlashNext bulk ops size their IPC layout from the per-rank head count
+# (mirrors the constexpr functions in flashnext_prefill_sm70.cu dcp2_any_m).
+_FLASHNEXT_BULK_MAX_HEADS = 8
+_FLASHNEXT_BULK_ROWS = 4096
+
+
+def _bulk_query_shape(local_heads: int) -> tuple[int, int]:
+    return (2 * local_heads, DCP2_DIM)
+
+
+def _bulk_q_bytes(local_heads: int) -> int:
+    # Two half slots plus the 256B sync footer (FP16 flags at +0, FP32 at +64).
+    return 2 * _FLASHNEXT_BULK_ROWS * local_heads * DCP2_DIM * 2 + 256
+
+
+def _bulk_o_bytes(local_heads: int) -> int:
+    # Size the output slots for FP32 partials plus FP32 LSE and the footer.
+    return 2 * _FLASHNEXT_BULK_ROWS * local_heads * (DCP2_DIM * 4 + 4) + 256
 
 
 class Sm70Dcp2Runtime:
     """Direct 2-GPU NVLink P2P buffers and scratch for DCP=2 QSA decode."""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, local_heads: int):
         from vllm.distributed import get_dcp_group
         from vllm.distributed.device_communicators.custom_all_reduce import (
             CustomAllreduce,
@@ -106,18 +113,25 @@ class Sm70Dcp2Runtime:
             )
             return
 
-        self.bulk_enabled = has_sm70_flashnext_prefill_ops()
+        self.local_heads = local_heads
+        self.bulk_enabled = (
+            0 < local_heads <= _FLASHNEXT_BULK_MAX_HEADS
+            and has_sm70_flashnext_prefill_ops()
+        )
+
         self.has_fused_prep_write = hasattr(
             torch.ops.vllm_sm70_qsa_device, "prep_write_dcp2_q"
         )
         self.has_fused_merge_combine = hasattr(
             torch.ops.vllm_sm70_qsa_device, "dcp2_merge_combine_gate"
         ) and hasattr(torch.ops.vllm_sm70_qsa_device, "run_hot_fp8_partial")
-        total = (
-            _Q_BYTES
-            + _O_BYTES
-            + ((_Q_BULK_BYTES + _O_BULK_BYTES) if self.bulk_enabled else 0)
-        )
+        # Two tagged uint2 slots, with the same stride used by the CUDA ops.
+        q_bytes = 2 * DCP2_MAX_M * local_heads * (DCP2_DIM // 2) * 8
+        o_bytes = 2 * DCP2_MAX_M * local_heads * (DCP2_DIM + 1) * 8
+        bulk_q_bytes = _bulk_q_bytes(local_heads) if self.bulk_enabled else 0
+        bulk_o_bytes = _bulk_o_bytes(local_heads) if self.bulk_enabled else 0
+        bulk_bytes = bulk_q_bytes + bulk_o_bytes
+        total = q_bytes + o_bytes + bulk_bytes
         with torch.accelerator.device_index(local_dev):
             pointers = CustomAllreduce.create_shared_buffer(
                 total, group=group, peer_ranks={0, 1}
@@ -128,22 +142,22 @@ class Sm70Dcp2Runtime:
             self._pointers = pointers
             self.my_q_ptr = int(pointers[self.dcp_rank])
             self.peer_q_ptr = int(pointers[peer_rank])
-            self.my_o_ptr = self.my_q_ptr + _Q_BYTES
-            self.peer_o_ptr = self.peer_q_ptr + _Q_BYTES
+            self.my_o_ptr = self.my_q_ptr + q_bytes
+            self.peer_o_ptr = self.peer_q_ptr + q_bytes
             if self.bulk_enabled:
-                self.my_q_bulk_ptr = self.my_o_ptr + _O_BYTES
-                self.peer_q_bulk_ptr = self.peer_o_ptr + _O_BYTES
-                self.my_o_bulk_ptr = self.my_q_bulk_ptr + _Q_BULK_BYTES
-                self.peer_o_bulk_ptr = self.peer_q_bulk_ptr + _Q_BULK_BYTES
+                self.my_q_bulk_ptr = self.my_o_ptr + o_bytes
+                self.peer_q_bulk_ptr = self.peer_o_ptr + o_bytes
+                self.my_o_bulk_ptr = self.my_q_bulk_ptr + bulk_q_bytes
+                self.peer_o_bulk_ptr = self.peer_q_bulk_ptr + bulk_q_bytes
                 self.q_bulk_seq = torch.zeros(2, dtype=torch.int32, device=device)
                 self.o_bulk_seq = torch.zeros(4, dtype=torch.int32, device=device)
-            self._bulk_gathered_q: torch.Tensor | None = None
-            self._bulk_local_positions: torch.Tensor | None = None
-            self._bulk_local_lengths: torch.Tensor | None = None
+                self._bulk_gathered_q: torch.Tensor | None = None
+                self._bulk_local_positions: torch.Tensor | None = None
+                self._bulk_local_lengths: torch.Tensor | None = None
             self.q_seq = torch.zeros(2, dtype=torch.int32, device=device)
             self.o_seq = torch.zeros(2, dtype=torch.int32, device=device)
             self.gathered_q = torch.empty(
-                (DCP2_MAX_M, 2 * DCP2_H_LOCAL, DCP2_DIM),
+                (DCP2_MAX_M, 2 * self.local_heads, DCP2_DIM),
                 dtype=torch.float16,
                 device=device,
             )
@@ -170,10 +184,10 @@ class Sm70Dcp2Runtime:
         if not self.enabled or not self.bulk_enabled or max_m <= DCP2_MAX_M:
             return
         device = self.gathered_q.device
-        cap = max(int(max_m), DCP2_BULK_M)
+        cap = max(int(max_m), _FLASHNEXT_BULK_ROWS)
         if self._bulk_gathered_q is None or self._bulk_gathered_q.shape[0] < cap:
             self._bulk_gathered_q = torch.empty(
-                (cap, 2 * DCP2_H_LOCAL, DCP2_DIM),
+                (cap, *_bulk_query_shape(self.local_heads)),
                 dtype=torch.float16,
                 device=device,
             )
@@ -279,7 +293,7 @@ class Sm70Dcp2Runtime:
             # scratch caches, so post-capture eager calls never reference
             # graph-private memory.
             gq = torch.empty(
-                (m, 2 * DCP2_H_LOCAL, DCP2_DIM),
+                (m, *_bulk_query_shape(self.local_heads)),
                 dtype=torch.float16,
                 device=device,
             )
@@ -287,9 +301,9 @@ class Sm70Dcp2Runtime:
             ll = torch.empty((b,), dtype=torch.int32, device=device)
         else:
             if self._bulk_gathered_q is None or self._bulk_gathered_q.shape[0] < m:
-                cap = max(m, DCP2_BULK_M)
+                cap = max(m, _FLASHNEXT_BULK_ROWS)
                 self._bulk_gathered_q = torch.empty(
-                    (cap, 2 * DCP2_H_LOCAL, DCP2_DIM),
+                    (cap, *_bulk_query_shape(self.local_heads)),
                     dtype=torch.float16,
                     device=device,
                 )
@@ -379,11 +393,15 @@ class Sm70Dcp2Runtime:
         )
 
 
-_DCP2_RUNTIME: Sm70Dcp2Runtime | None = None
+_DCP2_RUNTIMES: dict[tuple[torch.device, int], Sm70Dcp2Runtime] = {}
 
 
-def get_sm70_dcp2_runtime(device: torch.device) -> Sm70Dcp2Runtime:
-    global _DCP2_RUNTIME
-    if _DCP2_RUNTIME is None:
-        _DCP2_RUNTIME = Sm70Dcp2Runtime(device)
-    return _DCP2_RUNTIME
+def get_sm70_dcp2_runtime(
+    device: torch.device, local_heads: int
+) -> Sm70Dcp2Runtime | None:
+    if local_heads not in (4, 6, 8, 12):
+        return None
+    key = (device, local_heads)
+    if key not in _DCP2_RUNTIMES:
+        _DCP2_RUNTIMES[key] = Sm70Dcp2Runtime(device, local_heads)
+    return _DCP2_RUNTIMES[key]

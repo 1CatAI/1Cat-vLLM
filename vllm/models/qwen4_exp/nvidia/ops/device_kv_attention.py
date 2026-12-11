@@ -151,10 +151,10 @@ def device_history_attention(
         query.dtype == torch.float16
         and 0 < query.shape[0] <= rows_limit
         and query.shape[1] > 0
-        and query.shape[1] % 6 == 0
+        and (query.shape[1] % 6 == 0 or query.shape[1] % 4 == 0)
         and query.shape[2] == 256
     ):
-        state.device_history_reason = "requires_M1_resolve_rows_H6x_D256"
+        state.device_history_reason = "requires_M1_resolve_rows_H4x_or_H6x_D256"
         return False
     if (
         query.data_ptr() % 16
