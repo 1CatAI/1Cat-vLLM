@@ -416,6 +416,16 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
     float M = -INFINITY;
     for (int sp = 0; sp < active; sp++) M = fmaxf(M, lse_sm[r * 128 + sp]);
     const float Ms = M == -INFINITY ? 0.f : M;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    double den = 0.0;
+    for (int sp = 0; sp < active; sp++) {
+      const float wt = ex2f(lse_sm[r * 128 + sp] - Ms);
+      wt_sm[r * 128 + sp] = wt;
+      den += (double)wt;
+    }
+    s_ms[r] = Ms;
+    s_den[r] = (float)den;
+#else
     float den = 0.f;
     for (int sp = 0; sp < active; sp++) {
       const float wt = ex2f(lse_sm[r * 128 + sp] - Ms);
@@ -424,8 +434,36 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
     }
     s_ms[r] = Ms;
     s_den[r] = den;
+#endif
   }
   __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+  double O[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) O[r] = 0.0;
+  const float* ob = p.o_part + ((q_start + tok0) * p.Hq + kvh * G) * HD + td;
+  const int sp_stride = part_stride * HD;
+#pragma unroll 4
+  for (int sp = 0; sp < active; sp++) {
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+      if (r < rows) O[r] = fma((double)__ldcg(ob + sp * sp_stride + ((r / G) * p.Hq + r % G) * HD), (double)wt_sm[r * 128 + sp], O[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) {
+    if (r < rows) {
+      const float den = s_den[r];
+      const float o = den > 0.f ? (float)O[r] / den : 0.f;
+      const float lse2 = den > 0.f ? s_ms[r] + lg2f(den) : -INFINITY;
+      float y = o * sigmoidf_(g_s[r * HD + td]);
+      y = y * sigmoidf_(lse2 * LN2_F - sk_s[r]);
+      const int token = q_start + tok0 + r / G;
+      const int head = kvh * G + r % G;
+      p.out[token * (p.Hq * HD) + head * HD + td] = __float2half_rn(y);
+    }
+  }
+#else
   float O[ROWS];
 #pragma unroll
   for (int r = 0; r < ROWS; r++) O[r] = 0.f;
@@ -451,6 +489,7 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
       p.out[token * (p.Hq * HD) + head * HD + td] = __float2half_rn(y);
     }
   }
+#endif
 }
 
 template <int TQ, int G, bool HAS_TAU>
