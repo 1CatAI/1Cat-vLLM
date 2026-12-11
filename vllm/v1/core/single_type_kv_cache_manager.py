@@ -603,6 +603,12 @@ class SingleTypeKVCacheManager(ABC):
         boundaries = set(checkpoints)
         if last > 0:
             boundaries.add(last)
+        if self.use_eagle and alignment > self.block_size:
+            last_aligned = (
+                max(0, (num_prompt_tokens - 1 - alignment) // alignment) * alignment
+            )
+            if last_aligned > 0:
+                boundaries.add(last_aligned)
         if self.retention_interval:
             boundaries.update(
                 range(self.retention_interval, last, self.retention_interval)
@@ -987,13 +993,16 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             # `num_contiguous_blocks < sliding_window_contiguous_blocks`.
             for computed in computed_blocks:
                 del computed[num_contiguous_blocks:]
+            if drop_eagle_block and computed_blocks[0]:
+                for computed in computed_blocks:
+                    computed.pop()
             while (
                 block_size != alignment_tokens  # Faster for common case.
                 and len(computed_blocks[0]) * block_size % alignment_tokens != 0
             ):
                 for computed in computed_blocks:
                     computed.pop()
-        if drop_eagle_block and computed_blocks[0]:
+        elif drop_eagle_block and computed_blocks[0]:
             for computed in computed_blocks:
                 computed.pop()
             # Re-align after eagle pop: the pop may break the alignment
