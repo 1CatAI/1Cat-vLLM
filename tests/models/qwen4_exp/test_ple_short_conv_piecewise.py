@@ -152,7 +152,7 @@ def _layer(device: str, dtype: torch.dtype) -> Qwen4ExpPLELayer:
     )
     layer.conv1d.weight.data.copy_(torch.randn(HIDDEN, 1, KERNEL, generator=generator))
     layer.conv1d.requires_grad_(False).to(device=device, dtype=dtype)
-    # One state block per slot: the base window, then the speculative columns.
+    # One state block per slot: the base history, then the speculative columns.
     # Random contents, so a request without an initial state must ignore them.
     state = torch.randn(SLOTS, HIDDEN, STATE_LEN + NUM_SPEC, generator=generator)
     if not is_conv_state_dim_first():
@@ -320,9 +320,10 @@ def test_ops_that_reach_the_conv_state_are_accounted_for() -> None:
 
     assert f"torch.ops.vllm.{CONV_OP}(" in inspect.getsource(Qwen4ExpPLELayer.forward)
     assert splitting == {"qwen4_exp_ple_short_conv", CONV_OP}
-    # Not splitting ops, and no graph captures them: the first has no caller,
-    # the second belongs to the sequence-parallel view, which runs with
-    # cudagraph_runtime_mode NONE on 320 rows and more.
+    # Not splitting ops, and no PIECEWISE segment captures them: the first has
+    # no caller, the second belongs to the sequence-parallel view, which is
+    # only selected with cudagraph_runtime_mode NONE on 320 rows and more.
+    # _short_conv refuses a capture without metadata, see the CUDA test below.
     assert reaching - splitting == {
         "qwen4_exp_ple_short_conv_result",
         "qwen4_exp_ple_short_conv_rows",
@@ -414,6 +415,18 @@ def test_captured_conv_op_loses_the_state(name, monkeypatch) -> None:
         )
 
 
+def test_fallback_without_metadata_still_serves_profiling(monkeypatch) -> None:
+    layer, context = _install(monkeypatch, "cpu", torch.float32)
+    normalized, residual = _rows(10, 3, "cpu", torch.float32)
+    expected = residual + layer._short_conv_fallback(normalized)
+    initial = layer.kv_cache[0].clone()
+
+    _conv_add(context, None, normalized, residual)
+
+    assert torch.equal(residual, expected)
+    assert torch.equal(layer.kv_cache[0], initial)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_conv_op_between_cuda_graphs_matches_eager(name, monkeypatch) -> None:
@@ -458,3 +471,41 @@ def test_conv_op_between_cuda_graphs_matches_eager(name, monkeypatch) -> None:
         assert torch.equal(output[:rows], hidden_in[:rows] + expected)
         assert torch.equal(output[rows:], hidden_in[rows:] + residual_in[rows:])
         assert torch.equal(layer.kv_cache[0], expected_state)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capturing_the_conv_op_without_metadata_is_refused(monkeypatch) -> None:
+    layer, context = _install(monkeypatch, "cuda", torch.float16)
+    normalized_in, residual = _rows(10, 1, "cuda", torch.float16)
+    initial = layer.kv_cache[0].clone()
+
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="splitting_ops"), torch.cuda.graph(graph):
+        normalized = normalized_in.clone()
+        _conv_add(context, None, normalized, residual)
+
+    assert torch.equal(layer.kv_cache[0], initial)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capturing_the_conv_op_with_metadata_is_unchanged(monkeypatch) -> None:
+    """A FULL graph carries metadata: the stateful path is captured as before."""
+    layer, context = _install(monkeypatch, "cuda", torch.float16)
+    metadata = _decode_metadata([2, 5], "cuda")
+    normalized, residual_in = _rows(2, 1, "cuda", torch.float16)
+    initial = layer.kv_cache[0].clone()
+    expected, expected_state = _eager_step(
+        layer, context, metadata, normalized, residual_in
+    )
+    layer.kv_cache[0].copy_(initial)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        residual = residual_in.clone()
+        _conv_add(context, metadata, normalized, residual)
+    layer.kv_cache[0].copy_(initial)
+    graph.replay()
+    torch.accelerator.synchronize()
+
+    assert torch.equal(residual, expected)
+    assert torch.equal(layer.kv_cache[0], expected_state)

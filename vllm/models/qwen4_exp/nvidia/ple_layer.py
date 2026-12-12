@@ -2401,7 +2401,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         return norm(hidden_states.flatten(-2)).reshape(shape)
 
     def _short_conv_fallback(self, inputs: torch.Tensor) -> torch.Tensor:
-        # Profiling / CUDA graph capture only; conv state is not updated.
+        # Runs without metadata only: profiling, and the dummy forwards of a
+        # PIECEWISE capture, where the calling op sits between the captured
+        # segments. One zero-history sequence; conv state is not updated.
         inputs_t = inputs.transpose(0, 1).unsqueeze(0)
         output = self.conv1d(inputs_t)[..., : inputs_t.size(-1)]
         return F.silu(output).squeeze(0).transpose(0, 1)
@@ -3160,6 +3162,18 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
+            if inputs.is_cuda and torch.cuda.is_current_stream_capturing():
+                # FULL graphs are captured with metadata, so this is a
+                # PIECEWISE segment. Its replay would run the fallback for
+                # every later step: no request boundaries, no initial state,
+                # no state commit.
+                raise RuntimeError(
+                    f"PLE short-conv of layer '{self.prefix}' is being "
+                    "captured into a CUDA graph without attention metadata. "
+                    "The op that calls it must be in "
+                    "CompilationConfig.splitting_ops; replaying the capture "
+                    "would bypass conv-state reads and updates."
+                )
             return _ple_output_rows(
                 self._short_conv_fallback(inputs), output_start, output_rows
             )
