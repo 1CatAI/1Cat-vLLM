@@ -406,6 +406,13 @@ class PleOffloadConnector:
             request_done_buf=self._request_done_buf,
         )
 
+        # The offload worker pulls this worker's file descriptors while
+        # unpickling the registration; designate it as this worker's
+        # tracer first, so the pull survives Yama ptrace_scope=1 when the
+        # engine runs as a non-root user (issue #1815).
+        from vllm.v1.ple_offload.worker import designate_offload_ptracer
+
+        designate_offload_ptracer(ipc_addr)
         payload = _dump_registration(registration)
         for region in self._host_result_regions.values():
             region.validate_registration()
