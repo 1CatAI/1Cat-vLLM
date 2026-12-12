@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     VLLM_SM70_PHASE_DECODE_SHARE: float
     VLLM_SM70_PHASE_MAX_WAIT_MS: float
     VLLM_SM70_PHASE_LOG_INTERVAL: int
+    VLLM_SM70_PLE_DISK_CASCADE: bool
     VLLM_KV_RETENTION_ABS_CAP: float
     VLLM_KV_RETENTION_ENABLED: bool
     VLLM_KV_RETENTION_GRACE: float
@@ -1675,6 +1676,25 @@ def _get_weight_load_max_split_scope() -> bool:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_SM70_PLE_DISK_CASCADE": env_var(
+        lambda: (
+            os.getenv("VLLM_SM70_PLE_DISK_CASCADE", "1").strip().lower()
+            not in ("", "0", "false", "no", "off")
+        ),
+        description=(
+            "Operator override for KernelConfig.ple_disk_cascade. When "
+            "set, it decides whether resident PLE tiers may spill to "
+            "mapped checkpoint storage, so 0 turns the disk cascade "
+            "off for deployments that cannot use it. When unset, the "
+            "kernel config field rules. Default ON."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 PLE disk cascade",),
+        user_visible=True,
+    ),
     "VLLM_SM70_PHASE_SEPARATION": env_var(
         lambda: (
             os.getenv("VLLM_SM70_PHASE_SEPARATION", "0").strip().lower()
@@ -23188,6 +23208,7 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_SM70_PHASE_DECODE_SHARE",
         "VLLM_SM70_PHASE_MAX_WAIT_MS",
         "VLLM_SM70_PHASE_LOG_INTERVAL",
+        "VLLM_SM70_PLE_DISK_CASCADE",
         "VLLM_KV_RETENTION_ABS_CAP",
         "VLLM_KV_RETENTION_ENABLED",
         "VLLM_KV_RETENTION_GRACE",
