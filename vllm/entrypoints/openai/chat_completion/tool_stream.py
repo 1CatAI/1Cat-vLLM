@@ -13,7 +13,10 @@ from vllm.entrypoints.openai.engine.protocol import (
     DeltaMessage,
     DeltaToolCall,
 )
+from vllm.logger import init_logger
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -128,10 +131,32 @@ def flush_tool_calls(
                 )
             )
             continue
-        if not call.function.name.startswith(sent.name):
-            raise ValueError("Tool name at finish differs from the streamed call")
-        name_suffix = call.function.name[len(sent.name) :]
-        suffix = remaining_tool_args(call.function.arguments, "".join(sent.arguments))
+        try:
+            if not call.function.name.startswith(sent.name):
+                raise ValueError("Tool name at finish differs from the streamed call")
+            name_suffix = call.function.name[len(sent.name) :]
+            suffix = remaining_tool_args(
+                call.function.arguments, "".join(sent.arguments)
+            )
+        except ValueError as exc:
+            # The deltas already handed to the client cannot be extended into
+            # the finish-time call (e.g. the model repeated a parameter, or the
+            # streaming and finish-time parsers read the block differently).
+            # Appending anything would corrupt the arguments the client already
+            # accumulated, while raising aborts the response with a 500 after
+            # the client received content. Keep the streamed arguments and only
+            # complete the wire-level bookkeeping (id/type) below.
+            logger.warning(
+                "Tool call %d of request %s is not reconciled at finish: %s "
+                "(streamed=%r, finish-time=%r)",
+                index,
+                getattr(request, "request_id", None),
+                exc,
+                "".join(sent.arguments)[:512],
+                call.function.arguments[:512],
+            )
+            name_suffix = ""
+            suffix = ""
         if suffix or name_suffix or not sent.id or sent.type is None:
             current = next(
                 (item for item in result.tool_calls if item.index == index), None
