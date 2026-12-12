@@ -763,19 +763,19 @@ class CompilationConfig:
         "vllm::mamba_mixer2",
         "vllm::mamba_mixer",
         "vllm::short_conv",
-        "vllm::qwen4_exp_compute_ple_ngram_ids",
         *(
-            f"{op}{suffix}"
+            f"vllm::qwen4_exp_{op}"
             for op in (
-                "vllm::qwen4_exp_ple_short_conv",
-                "vllm::qwen4_exp_qsa_with_output",
+                "compute_ple_ngram_ids",
+                "ple_short_conv",
+                "ple_short_conv_amd",
+                "qsa_with_output",
+                "qsa_with_output_amd",
+                # Conv, state commit and residual add in one op: it reads
+                # per-request state, so a PIECEWISE segment must not capture it.
+                "ple_short_conv_add_inplace",
             )
-            for suffix in ("", "_amd")
         ),
-        # The NVIDIA PLE layer's default path: conv, state commit and residual
-        # add in one op. It reads per-request state, so a PIECEWISE segment
-        # must not capture it (it would replay the no-metadata fallback).
-        "vllm::qwen4_exp_ple_short_conv_add_inplace",
         "vllm::linear_attention",
         "vllm::plamo2_mamba_mixer",
         "vllm::qwen_gdn_attention_core",

@@ -12,6 +12,7 @@ import dataclasses
 import inspect
 import operator
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -39,7 +40,7 @@ SLOTS = 6
 # the step replays. slots: each request's state block (0 is the null block).
 # captured_wrong_row: the first prefill row that is already wrong when the op
 # is inside a captured segment; None where only the state commit is lost.
-CASES = {
+CASES: dict[str, dict[str, Any]] = {
     "fresh_exact_size": dict(
         lengths=[10],
         padded=10,
