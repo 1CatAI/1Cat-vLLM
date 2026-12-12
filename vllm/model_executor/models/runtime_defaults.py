@@ -505,13 +505,9 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
 def ple_storage_rejection(cfg) -> str | None:
     """Model partition and checkpoint layout contract for resident PLE tiers."""
     text = cfg.model_config.hf_text_config
-    layers = text.ple_layer_ids
     reason = None
     from vllm.models.qwen4_exp.common.ple import (
         check_ple_layers_on_first_pp_rank,
-    )
-    from vllm.models.qwen4_exp.nvidia.ple_layer import (
-        _get_ple_embedding_quant_method,
     )
 
     try:
@@ -521,26 +517,85 @@ def ple_storage_rejection(cfg) -> str | None:
     except (ValueError, RuntimeError) as exc:
         reason = str(exc)
     if reason is None:
-        storage = str(getattr(text, "ple_embedding_dtype", "")).removeprefix("torch.")
-        # The model's hf_to_vllm_mapper is applied to the quantization
-        # config only when the model is built, so its layer metadata still
-        # uses checkpoint names here. ple_layer_ids are 1-based: id L is
-        # the PLE module of decoder layer L - 1.
-        methods = [
+        reason = ple_storage_format_rejection(cfg)
+    return reason
+
+
+# Checkpoint names of the decoder: multimodal checkpoints nest it one level
+# deeper than text-only ones.
+_PLE_CHECKPOINT_ROOTS = ("model.language_model", "model")
+
+
+def ple_storage_format_rejection(
+    cfg, *, modelopt_roots: tuple[str, ...] = ("model.language_model",)
+) -> str | None:
+    """Whether the checkpoint's PLE tables are raw E4M3 or packed GGUF.
+
+    The disk-mmap, hybrid and cascade PLE lanes read only those formats; an
+    unquantized (BF16/FP16) table is served from the resident tiers instead.
+    ``modelopt_roots`` are the checkpoint names of the decoder under which a
+    ModelOpt declaration of the table counts; the default is the one the PLE
+    disk cascade is admitted with.
+    """
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+    )
+    from vllm.models.qwen4_exp.nvidia.ple_layer import (
+        _get_ple_embedding_quant_method,
+    )
+
+    text = cfg.model_config.hf_text_config
+    storage = str(getattr(text, "ple_embedding_dtype", "")).removeprefix("torch.")
+    # ModelOpt mixed precision declares the FP8 table by name, so one matching
+    # root settles it. Other configurations name the layers they leave
+    # unquantized, so the table must not be named under any root.
+    if isinstance(cfg.quant_config, ModelOptMixedPrecisionConfig):
+        matches, roots = any, modelopt_roots
+    else:
+        matches, roots = all, _PLE_CHECKPOINT_ROOTS
+    for layer_id in text.ple_layer_ids:
+        # The model's hf_to_vllm_mapper is applied to the quantization config
+        # only when the model is built, so its layer metadata still uses
+        # checkpoint names here. ple_layer_ids are 1-based: id L is the PLE
+        # module of decoder layer L - 1.
+        table = f"layers.{int(layer_id) - 1}.ple.ple_embedding.ngram_embedding"
+        if not matches(
             _get_ple_embedding_quant_method(
                 cfg.quant_config,
-                f"model.language_model.layers.{int(layer_id) - 1}"
-                ".ple.ple_embedding.ngram_embedding",
+                f"{root}.{table}",
                 force_fp8_storage=storage == "float8_e4m3fn",
             )
-            for layer_id in layers
-        ]
-        if any(method is None for method in methods):
-            reason = (
+            is not None
+            for root in roots
+        ):
+            return (
                 "checkpoint metadata does not provide raw E4M3 or packed GGUF "
                 "PLE storage"
             )
-    return reason
+    return None
+
+
+def unquantized_ple_storage(cfg) -> str | None:
+    """Describe a PLE table that has no disk tier, or return None.
+
+    The PLE offload worker maps raw E4M3 or packed GGUF rows from the
+    checkpoint. A table stored in any other format (unquantized BF16/FP16) has
+    no such rows and lives in device and pinned host memory only. Returns None
+    for tables the worker can read and for models without PLE layers.
+    """
+    text = getattr(cfg.model_config, "hf_text_config", None)
+    if not getattr(text, "ple_layer_ids", None):
+        return None
+    if ple_storage_format_rejection(cfg, modelopt_roots=_PLE_CHECKPOINT_ROOTS) is None:
+        return None
+    declared = str(getattr(text, "ple_embedding_dtype", "") or "")
+    # An unquantized table is held at the model dtype whatever the checkpoint
+    # declares (Qwen4ExpPLERawEmbeddingMethod).
+    held = str(getattr(cfg.model_config, "dtype", None))
+    return (
+        f"ple_embedding_dtype={declared.removeprefix('torch.')!r}, held "
+        f"unquantized as {held.removeprefix('torch.')}"
+    )
 
 
 def sparse_execution_family(model_config):

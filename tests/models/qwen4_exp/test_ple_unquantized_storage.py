@@ -5,10 +5,12 @@
 Coverage on CPU: which checkpoints get an unquantized table and at which
 dtype, placement in bytes of that dtype, loading and looking up rows across
 the device/host split (gathers replaced by indexing), shards that contradict
-the metadata, and the refusals of the FP8-only disk tier. On CUDA: the raw
-gather kernel, and the whole table (load, lookup, CUDA graph replay) against
-the stored rows. The async prefetch of such a table is covered in
-test_ple_prefetch_storage.py.
+the metadata, the refusals of the FP8-only disk tier, and how a checkpoint is
+recognised as unquantized at configuration time. On CUDA: the raw gather
+kernel, and the whole table (load, lookup, CUDA graph replay) against the
+stored rows. The async prefetch of such a table is covered in
+test_ple_prefetch_storage.py, the resolved offload modes in
+test_ple_offload_modes_unquantized.py.
 """
 
 import subprocess
@@ -19,13 +21,21 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.vocab_parallel_embedding as embedding_module
+import vllm.model_executor.models.runtime_defaults as model_defaults
 import vllm.model_executor.parameter as parameter_module
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+)
 from vllm.models.qwen4_exp.nvidia import ple_layer as ple
 
 RAW_DTYPES = [torch.float16, torch.bfloat16, torch.float32]
 ROWS, DIM = 100, 4
+# PLE id 2 is the PLE module of decoder layer 1.
+TABLE = "layers.1.ple.ple_embedding.ngram_embedding"
+# Checkpoint names of the decoder: multimodal and text-only.
+DECODER_NAMES = ["model.language_model", "model"]
 
 
 def _raw_table(element_size: int = 2) -> SimpleNamespace:
@@ -211,6 +221,115 @@ def test_shards_that_contradict_the_metadata_are_refused(
     _materialize_on_cpu(monkeypatch, table, 7)
     with pytest.raises(ValueError, match="its metadata selected a"):
         layer.load_weights(_shards(table, stored)[1])
+
+
+def _cfg(ple_layer_ids, *, dtype=None, **text_config) -> SimpleNamespace:
+    text = SimpleNamespace(ple_layer_ids=ple_layer_ids, **text_config)
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text, dtype=dtype)
+    )
+
+
+def _modelopt_cfg(table_name: str) -> SimpleNamespace:
+    # ModelOpt mixed precision declares the FP8 table by name instead of
+    # setting ple_embedding_dtype.
+    cfg = _cfg([2])
+    cfg.quant_config = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "ignore": ["lm_head"],
+            "quantized_layers": {table_name: {"quant_algo": "FP8"}},
+        }
+    )
+    return cfg
+
+
+@pytest.mark.parametrize("decoder", DECODER_NAMES)
+def test_modelopt_fp8_table_has_a_disk_tier(decoder):
+    cfg = _modelopt_cfg(f"{decoder}.{TABLE}")
+    assert model_defaults.unquantized_ple_storage(cfg) is None
+    # A table declared for another layer does not cover this one.
+    other = _modelopt_cfg(f"{decoder}.{TABLE.replace('layers.1', 'layers.2')}")
+    assert model_defaults.unquantized_ple_storage(other) is not None
+
+
+@pytest.mark.parametrize("decoder", DECODER_NAMES)
+def test_fp8_checkpoint_may_leave_the_table_unquantized(decoder):
+    cfg = _cfg([2])
+    cfg.quant_config = Fp8Config(
+        is_checkpoint_fp8_serialized=True, ignored_layers=["lm_head"]
+    )
+    assert model_defaults.unquantized_ple_storage(cfg) is None
+    cfg.quant_config = Fp8Config(
+        is_checkpoint_fp8_serialized=True, ignored_layers=[f"{decoder}.{TABLE}"]
+    )
+    assert model_defaults.unquantized_ple_storage(cfg) is not None
+
+
+@pytest.mark.parametrize("declared", ["float16", "torch.bfloat16", "", None])
+def test_unquantized_storage_is_described_by_declared_and_held_dtype(declared):
+    cfg = _cfg([2], ple_embedding_dtype=declared, dtype=torch.float16)
+    cfg.quant_config = None
+    name = (declared or "").removeprefix("torch.")
+    assert model_defaults.unquantized_ple_storage(cfg) == (
+        f"ple_embedding_dtype={name!r}, held unquantized as float16"
+    )
+    cfg = _cfg([2], ple_embedding_dtype="float8_e4m3fn", dtype=torch.float16)
+    cfg.quant_config = None
+    assert model_defaults.unquantized_ple_storage(cfg) is None
+
+
+@pytest.mark.parametrize("ple_layer_ids", [None, []])
+def test_models_without_ple_layers_are_not_inspected(monkeypatch, ple_layer_ids):
+    def unexpected(_cfg, **_kw):
+        raise AssertionError("storage is only inspected for PLE models")
+
+    monkeypatch.setattr(model_defaults, "ple_storage_format_rejection", unexpected)
+    assert model_defaults.unquantized_ple_storage(_cfg(ple_layer_ids)) is None
+
+
+def test_disk_cascade_admission_is_not_widened():
+    # A ModelOpt table declared under the text-only name counts above, but not
+    # for the cascade, which looks under one name as before.
+    multimodal, text_only = (_modelopt_cfg(f"{d}.{TABLE}") for d in DECODER_NAMES)
+    assert model_defaults.ple_storage_format_rejection(multimodal) is None
+    assert "E4M3" in model_defaults.ple_storage_format_rejection(text_only)
+
+
+@pytest.mark.parametrize("decoder", DECODER_NAMES)
+def test_disk_cascade_rejects_a_table_an_fp8_checkpoint_leaves_out(decoder):
+    # Admitted, the cascade would make the placement of the unquantized table
+    # fail, whichever name the checkpoint gives the decoder.
+    cfg = _cfg([2])
+    cfg.quant_config = Fp8Config(
+        is_checkpoint_fp8_serialized=True, ignored_layers=[f"{decoder}.{TABLE}"]
+    )
+    assert "E4M3" in model_defaults.ple_storage_format_rejection(cfg)
+
+
+def test_ple_storage_rejection_keeps_the_partition_check_first(monkeypatch):
+    # The offload modes read only the storage format; the cascade keeps the
+    # pipeline-partition check ahead of it.
+    import vllm.models.qwen4_exp.common.ple as common_ple
+
+    cfg = _cfg([3, 7])
+    cfg.parallel_config = SimpleNamespace(pipeline_parallel_size=2)
+    monkeypatch.setattr(
+        model_defaults, "ple_storage_format_rejection", lambda _c: "format"
+    )
+
+    def off_first_rank(_text, _pp):
+        raise ValueError("PLE layers must sit on the first PP rank")
+
+    monkeypatch.setattr(common_ple, "check_ple_layers_on_first_pp_rank", off_first_rank)
+    assert model_defaults.ple_storage_rejection(cfg) == (
+        "PLE layers must sit on the first PP rank"
+    )
+    monkeypatch.setattr(
+        common_ple, "check_ple_layers_on_first_pp_rank", lambda _t, _p: None
+    )
+    assert model_defaults.ple_storage_rejection(cfg) == "format"
 
 
 def test_layer_module_imports_without_triton():

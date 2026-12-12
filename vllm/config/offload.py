@@ -93,9 +93,11 @@ class OffloadConfig:
     - "auto": Keep PLE tables in pinned host RAM (0 GiB GPU VRAM) when cgroup-
       and RLIMIT_MEMLOCK-aware available physical memory safely holds the full
       table alongside worker overhead; otherwise offload to file-backed disk
-      mmap (~1.5 GiB row cache, 0 GiB GPU VRAM).
+      mmap (~1.5 GiB row cache, 0 GiB GPU VRAM). An unquantized (FP16/BF16)
+      table has no disk tier and is split between GPU and host memory instead.
     - "disk": Always offload PLE tables to file-backed disk mmap via the CPU
       offload worker (0 GiB GPU VRAM, 0 GiB pinned host RAM, ~1.5 GiB cache).
+      Refused for an unquantized table.
     - "ram": Keep PLE tables in pinned host RAM (0 GiB GPU VRAM, fastest cold
       prefill and decode; requires sufficient host RAM and memlock budget).
     """
