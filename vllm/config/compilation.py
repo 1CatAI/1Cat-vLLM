@@ -772,6 +772,10 @@ class CompilationConfig:
             )
             for suffix in ("", "_amd")
         ),
+        # The NVIDIA PLE layer's default path: conv, state commit and residual
+        # add in one op. It reads per-request state, so a PIECEWISE segment
+        # must not capture it (it would replay the no-metadata fallback).
+        "vllm::qwen4_exp_ple_short_conv_add_inplace",
         "vllm::linear_attention",
         "vllm::plamo2_mamba_mixer",
         "vllm::qwen_gdn_attention_core",
