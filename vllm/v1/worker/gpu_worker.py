@@ -1539,7 +1539,8 @@ class Worker(WorkerBase):
             "ple_pinned_tables": [
                 {
                     "layer": name,
-                    "packed_bytes": module.ple_host_storage.numel(),
+                    # Storage bytes; numel() equals them only for one-byte rows.
+                    "packed_bytes": module.ple_host_storage.nbytes,
                     "rows": module._host_rows,
                     "source_type": module._source_type,
                 }
