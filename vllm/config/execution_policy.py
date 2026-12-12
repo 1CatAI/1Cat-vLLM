@@ -286,6 +286,12 @@ class LayerExecutionPolicy(ExecutionPolicy):
     """Retain the existing PLE MTP convolution and state-commit kernel."""
     ple_prefill_conv: bool | None = None
     """Use the FP16 PLE prefill convolution without a padded history."""
+    fused_moe_decode_fp8_shared: bool | None = None
+    """Admit the fused small-batch MoE decode for a channel-FP8 shared expert.
+
+    Typed only. The shared down projection, gate and final add then change
+    summation order: a bounded difference, not bit-identical to the default.
+    """
     hc_prefill_sequence_parallel: bool | None = None
     """Partition prefill residual rows across TP before HC projection."""
     hc_mtp_prefill_sequence_parallel: bool = False
@@ -402,6 +408,10 @@ class LayerExecutionPolicy(ExecutionPolicy):
             and (self.hash_fields is None or "ple_spec_conv" in self.hash_fields)
         ):
             factors["ple_prefill_conv"] = True
+        if self.active and self.fused_moe_decode_fp8_shared:
+            # Hashed whenever on, whichever policy families the model selects;
+            # an unset switch keeps every compile key.
+            factors["fused_moe_decode_fp8_shared"] = True
         if (
             self.active
             and self.hc_prefill_sequence_parallel
