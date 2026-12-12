@@ -294,6 +294,66 @@ def test_prefill_convolution_policy_is_engine_local_and_hashed():
     assert second.layer_execution.compute_hash() == baseline
 
 
+def test_fused_moe_fp8_shared_switch_is_typed_only_and_hashed_only_when_on():
+    from vllm.config.kernel import KernelConfig
+
+    first, second = KernelConfig(), KernelConfig()
+    first.layer_execution.resolve()
+    second.layer_execution.resolve()
+    layers = second.layer_execution
+    baseline = first.layer_execution.compute_hash()
+    kernel_baseline = first.compute_hash()
+    # No legacy name: the base policy hash cannot see the field, so an engine
+    # that leaves it unset keeps the compile key it had before the switch.
+    assert "fused_moe_decode_fp8_shared" not in layers.aliases
+    assert layers.fused_moe_decode_fp8_shared is None
+    for off in (None, False):
+        layers.fused_moe_decode_fp8_shared = off
+        assert layers.compute_hash() == baseline
+        assert second.compute_hash() == kernel_baseline
+    layers.fused_moe_decode_fp8_shared = True
+    assert first.layer_execution.compute_hash() == baseline
+    assert first.compute_hash() == kernel_baseline
+    assert layers.compute_hash() != baseline
+    assert second.compute_hash() != kernel_baseline
+    switch_only = layers.compute_hash()
+    layers.ple_prefill_conv = True
+    assert layers.compute_hash() not in (baseline, switch_only)
+    layers.ple_prefill_conv = None
+    layers.fused_moe_decode_fp8_shared = False
+    assert layers.compute_hash() == baseline
+    assert second.compute_hash() == kernel_baseline
+
+
+def test_fused_moe_fp8_shared_switch_is_hashed_under_every_field_selection():
+    from vllm.config.kernel import KernelConfig
+
+    control = KernelConfig().layer_execution
+    policy = KernelConfig(
+        layer_execution={"fused_moe_decode_fp8_shared": True}
+    ).layer_execution
+    assert policy.fused_moe_decode_fp8_shared is True
+    control.resolve()
+    policy.resolve()
+    assert policy.compute_hash() != control.compute_hash()
+    # The switch belongs to no other policy family. An engine without a
+    # pre-Ampere device, a model without PLE layers and an engine that hashes
+    # every alias all tell it apart from the unset switch.
+    for fields in (
+        ("shared_moe_overlap",),
+        tuple(field for field in policy.aliases if field != "ple_spec_conv"),
+        tuple(policy.aliases),
+    ):
+        control.hash_fields = policy.hash_fields = fields
+        assert policy.compute_hash() != control.compute_hash()
+        policy.fused_moe_decode_fp8_shared = None
+        assert policy.compute_hash() == control.compute_hash()
+        policy.fused_moe_decode_fp8_shared = True
+    # An inactive owner hashes nothing.
+    control.active = policy.active = False
+    assert policy.compute_hash() == control.compute_hash()
+
+
 def test_hc_sequence_policy_is_engine_local_and_hashes_only_its_consumer():
     from vllm.config.kernel import KernelConfig
     from vllm.model_executor.models.config import effective_layer_policy_hash_fields
