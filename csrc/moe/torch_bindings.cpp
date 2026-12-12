@@ -2,8 +2,24 @@
 #include "core/registration.h"
 #include "moe_ops.h"
 
+namespace {
+
+// Registered only by a binary whose SM70 Marlin MoE dispatch reads scales and
+// bias in logical order, see marlin_metadata_logical_order() in _custom_ops.py.
+bool sm70_marlin_moe_metadata_logical() {
+#ifdef ENABLE_SM70_MARLIN_MOE
+  return true;
+#else
+  return false;
+#endif
+}
+
+}  // namespace
+
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
   vllm::sm70::register_native_runtime<1>(m);
+  m.def("sm70_marlin_moe_metadata_logical() -> bool");
+  m.impl("sm70_marlin_moe_metadata_logical", &sm70_marlin_moe_metadata_logical);
   m.def("sm70_native_policy_abi() -> int",
         []() -> int64_t { return vllm::sm70::policy_size; });
   m.def("sm70_prepare_native_policy_token(str token) -> ()",

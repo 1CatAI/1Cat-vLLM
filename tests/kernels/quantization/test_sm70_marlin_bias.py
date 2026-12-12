@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The SM70 Marlin dense and MoE dispatches add the bias after the GEMM.
 
-Callers pass the bias in Marlin's column order (marlin_permute_bias) while the
-SM70 kernels write logical columns, so the dispatch has to undo that order.
+In the SM70 Marlin build the loader helpers (marlin_permute_bias,
+marlin_permute_scales) return the logical column order, the order the SM70
+kernels read and write, so the dispatch adds the bias as it is.
 The weights are packed the way the loader packs them (gptq_marlin_repack and
 awq_marlin_repack), which is the layout the SM70 kernels read; MoE weights are
 the per-expert dense layout, stacked.
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    get_scale_perms,
     marlin_make_workspace_new,
     marlin_permute_bias,
     marlin_permute_scales,
@@ -38,6 +40,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 SIZE_K, SIZE_N = 1024, 2048
+
+
+def _marlin_column_order(bias: torch.Tensor) -> torch.Tensor:
+    """Bias in the permuted column order of the generic Marlin kernels."""
+    _, scale_perm_single = get_scale_perms()
+    return bias.reshape((-1, len(scale_perm_single)))[:, scale_perm_single].reshape(
+        bias.shape
+    )
 
 
 def _pack(kind: str, group_size: int):
@@ -121,15 +131,27 @@ def test_sm70_marlin_bias_is_added_in_logical_columns(
 
     without_bias = _gemm(quant_type, activation, q_weight, scales, zero_points, None)
     with_bias = _gemm(
-        quant_type, activation, q_weight, scales, zero_points, marlin_permute_bias(bias)
+        quant_type,
+        activation,
+        q_weight,
+        scales,
+        zero_points,
+        marlin_permute_bias(bias),
     )
-    unpermuted = _gemm(quant_type, activation, q_weight, scales, zero_points, bias)
+    marlin_ordered = _gemm(
+        quant_type,
+        activation,
+        q_weight,
+        scales,
+        zero_points,
+        _marlin_column_order(bias),
+    )
 
     # The bias is added in fp16 to the finished output.
     expected = (without_bias.float() + bias.float()).half()
     torch.testing.assert_close(with_bias, expected, rtol=0, atol=0)
-    # Without Marlin's permutation the columns get the wrong bias.
-    assert not torch.equal(unpermuted, expected)
+    # Marlin's column order, the one the dispatch used to undo, is the wrong order now.
+    assert not torch.equal(marlin_ordered, expected)
     reference = torch.matmul(activation, weight_ref) + bias
     assert _relative_error(with_bias, reference) < 0.04
 
@@ -262,7 +284,7 @@ def test_sm70_marlin_moe_bias_follows_routing(
 
     without_bias = run(None)
     with_bias = run(marlin_bias)
-    unpermuted = run(bias.clone())
+    marlin_ordered = run(torch.stack([_marlin_column_order(row) for row in bias]))
 
     flat_experts = topk_ids.flatten().long()
     local = torch.full((NUM_EXPERTS,), -1, dtype=torch.long, device="cuda")
@@ -282,7 +304,7 @@ def test_sm70_marlin_moe_bias_follows_routing(
     torch.testing.assert_close(with_bias, expected, rtol=0, atol=0)
     # Rows of other ranks' experts stay untouched.
     assert torch.equal(with_bias[~on_rank], without_bias[~on_rank])
-    assert not torch.equal(unpermuted, expected)
+    assert not torch.equal(marlin_ordered, expected)
 
     tokens = torch.arange(size_m * TOP_K, device="cuda") // TOP_K
     reference = torch.stack(

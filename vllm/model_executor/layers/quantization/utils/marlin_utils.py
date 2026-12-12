@@ -307,6 +307,10 @@ def get_scale_perms():
 def marlin_permute_scales(
     s: torch.Tensor, size_k: int, size_n: int, group_size: int, is_a_8bit: bool = False
 ) -> torch.Tensor:
+    # A build that reads logical order must not get permuted scales, its
+    # dispatch would have to undo the permutation on every call.
+    if ops.marlin_metadata_logical_order():
+        return sm70_marlin_logical_scales(s, size_k, size_n, group_size, is_a_8bit)
     scale_perm, scale_perm_single = get_scale_perms()
     if group_size < size_k and group_size != -1 and not is_a_8bit:
         s = s.reshape((-1, len(scale_perm)))[:, scale_perm]
@@ -325,7 +329,14 @@ def sm70_marlin_logical_scales(
     return s.reshape((-1, size_n)).contiguous()
 
 
+def marlin_logical_bias(bias: torch.Tensor) -> torch.Tensor:
+    """Return the bias in logical N-contiguous order."""
+    return bias.contiguous()
+
+
 def marlin_permute_bias(s: torch.Tensor) -> torch.Tensor:
+    if ops.marlin_metadata_logical_order():
+        return marlin_logical_bias(s)
     origin_shape = s.shape
     _, scale_perm_single = get_scale_perms()
     s = s.reshape((-1, len(scale_perm_single)))[:, scale_perm_single]
@@ -342,6 +353,8 @@ def marlin_act_int8_process_scales(s: torch.Tensor):
 def marlin_moe_permute_scales(
     s: torch.Tensor, size_k: int, size_n: int, group_size: int, is_a_8bit: bool = False
 ):
+    if ops.marlin_metadata_logical_order():
+        return sm70_marlin_moe_logical_scales(s, size_k, size_n, group_size, is_a_8bit)
     num_experts = s.shape[0]
     output = torch.empty(
         (num_experts, s.shape[1], s.shape[2]),

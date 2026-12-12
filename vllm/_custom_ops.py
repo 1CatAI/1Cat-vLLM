@@ -1257,6 +1257,36 @@ def sm70_marlin_available() -> bool:
     )
 
 
+def _native_flag(namespace: str, op: str) -> bool:
+    ops_namespace = getattr(torch.ops, namespace)
+    return bool(hasattr(ops_namespace, op) and getattr(ops_namespace, op)())
+
+
+def _moe_marlin_built() -> bool:
+    return hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm")
+
+
+@lru_cache(maxsize=1)
+def marlin_metadata_logical_order() -> bool:
+    """Whether the native Marlin build reads scales and bias in logical order.
+
+    The SM70 build does; the generic Marlin kernels read Marlin's permuted order.
+    Only a binary built with this change registers the queried ops, so an older
+    SM70 binary answers False and keeps the permuted order its dispatch undoes.
+    The dense and the MoE dispatch must agree, because both read the metadata
+    the same loader helpers produce.
+    """
+    dense = _native_flag("_C", "sm70_marlin_metadata_logical")
+    moe = _native_flag("_moe_C", "sm70_marlin_moe_metadata_logical")
+    if dense != moe and _moe_marlin_built():
+        raise RuntimeError(
+            "_C and _moe_C disagree on the Marlin metadata order "
+            f"(_C logical: {dense}, _moe_C logical: {moe}); rebuild both "
+            "extensions from the same source tree."
+        )
+    return dense
+
+
 def gptq_marlin_repack(
     b_q_weight: torch.Tensor,
     perm: torch.Tensor,
