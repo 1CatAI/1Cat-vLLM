@@ -1259,8 +1259,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 "SM70 Wave-5 FP8-shared handoff declined for m=%d: %s; keeping "
                 "the unfused path.",
                 m,
-                _fp8_shared_handoff_guard(moe_block, x)
-                or "load_time_contract_changed",
+                _fp8_shared_handoff_guard(moe_block, x) or "load_time_contract_changed",
             )
     runner = moe_block.experts.runner
     if moe_block.experts.is_internal_router:

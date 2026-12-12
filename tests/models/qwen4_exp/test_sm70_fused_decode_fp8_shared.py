@@ -359,9 +359,7 @@ PER_BLOCK = {
     "router_gate_not_block_gate": _set("block.experts.runner.gate", NS()),
     # One F.linear over cat(gate.weight, shared_expert_gate.weight) instead.
     "router_fuses_shared_gate": _set("block.experts.runner._fse_fuse_gate", True),
-    "shared_expert_not_runner_owned": _set(
-        "block.experts.runner.shared_experts", None
-    ),
+    "shared_expert_not_runner_owned": _set("block.experts.runner.shared_experts", None),
     "router_weight_layout": _set(
         "block.gate.weight", torch.zeros(256, 2048, dtype=torch.float16)
     ),

@@ -462,7 +462,7 @@ def decode(monkeypatch, weights):
 @pytest.fixture
 def selection(monkeypatch):
     """Keep the top-k tensors the fused select+plan launch writes."""
-    seen = {}
+    seen: dict[str, torch.Tensor] = {}
     native = torch.ops._C.nvfp4_select_and_plan_sm70_out
 
     def spy(weights, ids, source, rows, experts, sizes, total, logits):
