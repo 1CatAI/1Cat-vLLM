@@ -10,7 +10,9 @@ synchronous lookup runs instead of a gather that would misread the rows.
 Coverage on CPU: the storage classification, the layer gate, the placement
 admission and the gather dispatch (kernels replaced by recorders). On CUDA:
 the prefetched rows against the synchronous gather on a synthetic table, with
-and without tensor-parallel masking. Not covered here: the capture of the
+and without tensor-parallel masking. The CUDA graph modes of the prefetch
+(declined in PIECEWISE graphs, captured in one graph) are in
+test_ple_prefetch_graph_modes.py. Not covered here: the capture of the
 auxiliary-stream gather into a decode CUDA graph of the served model.
 """
 
@@ -20,6 +22,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     get_masked_input_and_mask,
 )
@@ -262,8 +265,10 @@ def test_prefetched_rows_equal_the_synchronous_gather(
     ngram_ids = torch.randint(0, tp_size * ROWS, (tokens, HEADS), device=device)
     layer = _layer(table)
     layer.ple_embedding.compute_ngram_ids = lambda *_args: ngram_ids
+    # An eager forward: the prefetch is declined in PIECEWISE graphs only.
     context = SimpleNamespace(
-        no_compile_layers={"layers.1.ple": layer, table.layer_name: table}
+        no_compile_layers={"layers.1.ple": layer, table.layer_name: table},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     monkeypatch.setattr(ple, "get_forward_context", lambda: context)
     # The admission is SM70 only; the Triton gathers run on any CUDA device.
@@ -284,15 +289,20 @@ def test_prefetched_rows_equal_the_synchronous_gather(
     )
     state = getattr(layer, "_sm70_ple_prefetch_state", None)
     assert state is not None and state["active"], "the prefetch declined"
+    # The finish op joins the prefetch; the IDs of the synchronous lookup,
+    # which the splitting op leaves unwritten then, are not read.
+    unwritten_ids = torch.empty((tokens, HEADS), dtype=torch.int64, device=device)
     actual = ple.qwen4_exp_ple_prefetch_finish(
         token,
         hidden,
         input_ids,
         query_start_loc,
         ngram_context,
+        unwritten_ids,
         "layers.1.ple",
         HEADS * DIM,
     )
+    assert state["active"] is False
 
     # The synchronous lookup: mask, gather with the table's own op, zero.
     local_ids, other_rank = ngram_ids, None

@@ -20,6 +20,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     ModelConfig,
     VllmConfig,
     get_current_vllm_config,
@@ -27,7 +28,7 @@ from vllm.config import (
 )
 from vllm.config.execution_policy import layer_policy, ple_policy
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.disk_rows import (
     MappedRowGatherKernel,
@@ -2041,10 +2042,16 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
         output_buffer: torch.Tensor | None = None,
+        *,
+        ngram_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         num_tokens = input_ids.shape[0]
-        if is_offload_process():
+        if ngram_ids is not None:
+            # The caller ran qwen4_exp_compute_ple_ngram_ids for this request
+            # layout already (qwen4_exp_ple_prefetch_finish).
+            pass
+        elif is_offload_process():
             ngram_ids = self.compute_ngram_ids(
                 input_ids,
                 query_start_loc,
@@ -3439,12 +3446,30 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             and not hc_sequence_parallel
             and hasattr(self.ple_embedding, "embedding_dim")
         ):
+            # Without a pending prefetch the finish op takes the synchronous
+            # lookup. Its IDs depend on the request layout, which a PIECEWISE
+            # graph is not keyed by, so they stay behind the splitting op as
+            # in the lookup's own forward; the finish op, which is captured,
+            # only gathers from them. The ID op does nothing while this
+            # forward's prefetch is pending.
+            ngram_ids = input_ids.new_empty(
+                (input_ids.shape[0], self.ple_embedding.ngram_heads),
+                dtype=torch.long,
+            )
+            torch.ops.vllm.qwen4_exp_compute_ple_ngram_ids(
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                ngram_ids,
+                self.prefix,
+            )
             embeddings = torch.ops.vllm.qwen4_exp_ple_prefetch_finish(
                 prefetch_token,
                 hidden_states,
                 input_ids,
                 query_start_loc,
                 ngram_context,
+                ngram_ids,
                 self.prefix,
                 self.ple_embedding.embedding_dim,
             )
@@ -4155,6 +4180,10 @@ def qwen4_exp_compute_ple_ngram_ids(
 ) -> None:
     """Compute request-dependent PLE IDs outside PIECEWISE CUDA graphs."""
     layer = get_forward_context().no_compile_layers[layer_name]
+    if _ple_prefetch_pending(layer) is not None:
+        # This forward's prefetch gathered the rows from IDs of its own, and
+        # the finish op that follows does not read ``output``.
+        return
     ngram_ids = layer.ple_embedding.compute_ngram_ids(
         input_ids,
         query_start_loc,
@@ -4445,8 +4474,43 @@ def _ensure_ple_prefetch_state(
                 (_PLE_PREFETCH_MAX_TOKENS, emb_dim), dtype=dtype, device=device
             ),
             "active": False,
+            "owner": None,
         }
         layer._sm70_ple_prefetch_state = state
+    return state
+
+
+def _ple_prefetch_splits_across_graphs(forward_context: ForwardContext) -> bool:
+    """Whether the prefetch start and finish ops land in different CUDA graphs.
+
+    Layer 0 runs between the two ops and holds graph-splitting ops (its
+    attention), so a PIECEWISE forward captures and replays them in separate
+    graphs with eager ops in between. Work the start op forked onto the
+    auxiliary stream would still be unjoined when its graph's capture ends
+    (cudaErrorStreamCaptureUnjoined), and the n-gram IDs it computes depend
+    on the request layout, which such a graph is not keyed by. An eager
+    forward and a FULL graph, which is captured around the whole forward with
+    NONE or FULL in the context, keep both ops in one stream context.
+    """
+    return forward_context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+
+
+def _ple_prefetch_pending(layer: object) -> dict | None:
+    """State of a prefetch the current forward started and has not consumed.
+
+    Anything else is dropped: a flag another forward left behind (it never
+    reached its finish op), and any flag in a PIECEWISE forward, where the
+    start op forks nothing and its body does not run on replay to clear one.
+    """
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is None or not state.get("active", False):
+        return None
+    forward_context = get_forward_context()
+    owned = state.get("owner") is forward_context
+    if not owned or _ple_prefetch_splits_across_graphs(forward_context):
+        state["active"] = False
+        state["owner"] = None
+        return None
     return state
 
 
@@ -4458,10 +4522,18 @@ def qwen4_exp_ple_prefetch_start(
 ) -> torch.Tensor:
     """Overlap pinned-host PLE PCIe gather on an aux CUDA stream with Layer 0."""
     token = input_ids.new_empty((1,), dtype=torch.uint8)
-    layer = get_forward_context().no_compile_layers[layer_name]
+    forward_context = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
     state = getattr(layer, "_sm70_ple_prefetch_state", None)
     if state is not None:
         state["active"] = False
+        state["owner"] = None
+    if _ple_prefetch_splits_across_graphs(forward_context):
+        logger.info_once(
+            "SM70 Layer-0/Layer-1 async PLE prefetch is not used in PIECEWISE "
+            "CUDA graphs; they take the synchronous lookup."
+        )
+        return token
     ids_1d = input_ids.reshape(-1)
     m = int(ids_1d.shape[0])
     if (
@@ -4535,6 +4607,7 @@ def qwen4_exp_ple_prefetch_start(
             )
         state["ev_done"].record(aux_stream)
     state["active"] = True
+    state["owner"] = forward_context
     logger.info_once(
         "SM70 Layer-0/Layer-1 async PLE pinned-host gather overlap enabled (%s rows).",
         storage,
@@ -4558,14 +4631,16 @@ def qwen4_exp_ple_prefetch_finish(
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
+    ngram_ids: torch.Tensor,
     layer_name: str,
     embedding_dim: int,
 ) -> torch.Tensor:
     del prefetch_token, embedding_dim
     layer = get_forward_context().no_compile_layers[layer_name]
-    state = getattr(layer, "_sm70_ple_prefetch_state", None)
-    if state is not None and state.get("active", False):
+    state = _ple_prefetch_pending(layer)
+    if state is not None:
         state["active"] = False
+        state["owner"] = None
         m = int(input_ids.reshape(-1).shape[0])
         torch.cuda.current_stream(hidden_states.device).wait_event(state["ev_done"])
         out_slice = state["buf"][:m]
@@ -4573,11 +4648,14 @@ def qwen4_exp_ple_prefetch_finish(
         if table.tp_size > 1:
             return tensor_model_parallel_all_reduce(out_slice)
         return out_slice.clone()
+    # ngram_ids were filled by the splitting op in front of this one, so a
+    # graph that captures this lookup holds nothing of the request layout.
     return layer.ple_embedding(
         hidden_states,
         input_ids,
         query_start_loc,
         ngram_context,
+        ngram_ids=ngram_ids,
     )
 
 
@@ -4587,10 +4665,11 @@ def qwen4_exp_ple_prefetch_finish_fake(
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
+    ngram_ids: torch.Tensor,
     layer_name: str,
     embedding_dim: int,
 ) -> torch.Tensor:
-    del prefetch_token, query_start_loc, ngram_context, layer_name
+    del prefetch_token, query_start_loc, ngram_context, ngram_ids, layer_name
     return hidden_states.new_empty(
         (input_ids.reshape(-1).shape[0], embedding_dim),
         dtype=hidden_states.dtype,
