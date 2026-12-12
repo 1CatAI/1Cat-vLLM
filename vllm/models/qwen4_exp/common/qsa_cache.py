@@ -73,6 +73,30 @@ def _logical_positions(
     )
 
 
+def _outside_device_query(
+    query_start_loc: torch.Tensor,
+    token_to_req: torch.Tensor,
+    num_tokens: int,
+) -> torch.Tensor:
+    """Tokens that the device query offsets do not give to their request.
+
+    A graph that replays fewer live requests than it captured keeps its host
+    view of the batch; the padding rows are then only visible on the device,
+    as queries that start and end at the live token count.
+    """
+    tokens = torch.arange(num_tokens, device=query_start_loc.device)
+    num_reqs = query_start_loc.shape[0] - 1
+    if num_reqs <= 0:
+        return torch.ones_like(tokens, dtype=torch.bool)
+    requests = token_to_req[:num_tokens].to(
+        device=query_start_loc.device, dtype=torch.long
+    )
+    requests = requests.clamp(0, num_reqs - 1)
+    return (tokens < query_start_loc.index_select(0, requests)) | (
+        tokens >= query_start_loc.index_select(0, requests + 1)
+    )
+
+
 def _logical_to_physical_qsa_slots(
     block_table: torch.Tensor,
     request_indices: torch.Tensor,
@@ -325,8 +349,14 @@ def _build_qsa_metadata_kernel(
             )
         elif MAP_PLAIN_SLOT:
             logical_block = tl.maximum(logical_position, 0) // storage_block_size
+            # num_mapped_tokens is a host count. A graph replays the count of
+            # its capture, so with fewer live requests it still covers the
+            # padding rows; only the device offsets show their empty queries
+            # (query_end <= token_idx). Such a row must not own a slot: its
+            # block-table row is whatever the last request there left behind.
             valid = (
                 mapped
+                & (token_idx < query_end)
                 & (logical_position >= 0)
                 & (logical_block < num_block_table_columns)
             )
@@ -621,6 +651,14 @@ def _build_qsa_metadata_torch(
                 logical_positions,
                 storage_block_size,
             )
+        )
+        # As in the kernel: the host count above can cover rows that the
+        # device offsets leave as graph padding, and those own no slot.
+        slot_mapping.masked_fill_(
+            _outside_device_query(
+                common_attn_metadata.query_start_loc, token_to_req, num_tokens
+            ).to(slot_mapping.device),
+            PAD_SLOT_ID,
         )
     elif compress_ratio == 1:
         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
