@@ -17,6 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/1CatAI/1Cat-vLLM/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1Cat-vLLM?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="#community"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
+  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?style=flat-square&logo=discord&logoColor=white" alt="加入 1CatAI Discord 服务器"></a>
 </p>
 
 <p align="center">
@@ -45,6 +46,8 @@
 <td width="62%" valign="middle">
 
 **1Cat-LLM 开源社区**：V100 部署答疑、模型适配、性能测试、问题反馈与新版本抢先体验。
+
+**[加入 1CatAI Discord 服务器](https://discord.gg/S5gQ4HBpp)**
 
 1. 添加微信号 **`YM_isi`**，备注 **1Cat-LLM** 或 **1Cat-vLLM**。
 2. 获取最新交流群邀请（微信群二维码会过期，添加微信号是最稳妥的入群方式）。

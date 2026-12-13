@@ -17,6 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/1CatAI/1Cat-vLLM/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1Cat-vLLM?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="#community"><img src="https://img.shields.io/badge/WeChat-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
+  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Join 1CatAI on Discord"></a>
 </p>
 
 <p align="center">
@@ -45,6 +46,8 @@
 <td width="62%" valign="middle">
 
 **1Cat-LLM Open-Source Community** — Volta deployment, model support, benchmarks, bug reports and release previews.
+
+**[Join 1CatAI on Discord](https://discord.gg/S5gQ4HBpp)**
 
 1. Add WeChat ID **`YM_isi`** and mention **1Cat-LLM** / **1Cat-vLLM**.
 2. You will receive the latest group invitation (WeChat group QR codes expire, so the ID is the most reliable route).
