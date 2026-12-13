@@ -9,10 +9,6 @@
 <h3 align="center">Make Volta Fast Again · Modern LLM inference for NVIDIA Tesla V100 / SM70</h3>
 
 <p align="center">
-  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Join%201CatAI%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join 1CatAI on Discord" width="300"></a>
-</p>
-
-<p align="center">
   <a href="https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-2ea44f?style=flat-square" alt="Release v1.6.0"></a>
   <a href="http://156.226.174.161:48152/1.6.0/"><img src="https://img.shields.io/badge/benchmark%20report-1.6.0-ff8c00?style=flat-square" alt="1.6.0 benchmark report"></a>
   <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
@@ -21,6 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/1CatAI/1Cat-vLLM/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1Cat-vLLM?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="#community"><img src="https://img.shields.io/badge/WeChat-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
+  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord community"></a>
 </p>
 
 <p align="center">
@@ -40,26 +37,33 @@
   <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+> [!NOTE]
+> **V2 Rewrite Update**: We are currently focused on finalizing **1Cat V2** — a ground-up rewrite built with a pure Rust serving layer and native SM70 CUDA kernels (zero Python / PyTorch / vLLM runtime dependencies). It is now in final hardware regression testing and coming soon.
+>
+> Huge thanks to everyone submitting high-quality issues and PRs on V1! PR reviews and merges on the V1 branch are temporarily slower while we wrap up V2, but key fixes and ideas from the community are actively tracked for V2. Join our [Discord](https://discord.gg/S5gQ4HBpp) or WeChat group below for updates and early testing.
+
 <a id="community"></a>
 
 ## 💬 Join the Community
 
 <table>
 <tr>
-<td width="62%" valign="middle">
+<td width="44%" valign="middle">
 
 **1Cat-LLM Open-Source Community** — Volta deployment, model support, benchmarks, bug reports and release previews.
 
-**[Join 1CatAI on Discord](https://discord.gg/JXg75npf3e)**
-
-1. Add WeChat ID **`YM_isi`** and mention **1Cat-LLM** / **1Cat-vLLM**.
-2. You will receive the latest group invitation (WeChat group QR codes expire, so the ID is the most reliable route).
-3. Bugs and feature requests: [GitHub Issues](https://github.com/1CatAI/1Cat-vLLM/issues) · Code: [Pull Requests](https://github.com/1CatAI/1Cat-vLLM/pulls)
+1. **WeChat**: Add **`YM_isi`** (mention **1Cat-LLM** / **1Cat-vLLM**) for the latest group invite if the QR code expires.
+2. **Discord**: Join our official server at [discord.gg/S5gQ4HBpp](https://discord.gg/S5gQ4HBpp) or scan the QR code.
+3. **GitHub**: [Issues](https://github.com/1CatAI/1Cat-vLLM/issues) · [Pull Requests](https://github.com/1CatAI/1Cat-vLLM/pulls)
 
 </td>
-<td width="38%" align="center" valign="middle">
-<img src="docs/assets/wechat-group-qr-10-20261209.jpg" alt="1Cat-vLLM WeChat Group 10 QR code" width="220"><br>
-<sub>WeChat Group 10 · add <code>YM_isi</code> if the code has expired</sub>
+<td width="28%" align="center" valign="middle">
+<img src="docs/assets/wechat-group-qr-10-20261209.jpg" alt="1Cat-vLLM WeChat Group 10 QR code" height="210"><br>
+<sub><b>WeChat Group 10</b><br>add <code>YM_isi</code> if expired</sub>
+</td>
+<td width="28%" align="center" valign="middle">
+<a href="https://discord.gg/S5gQ4HBpp"><img src="docs/assets/discord-community-qr.jpg" alt="1CatAI Official Discord QR code" height="210"></a><br>
+<sub><a href="https://discord.gg/S5gQ4HBpp"><b>Discord Community</b></a><br><code>discord.gg/S5gQ4HBpp</code></sub>
 </td>
 </tr>
 </table>
@@ -1882,9 +1886,9 @@ Current directions include:
 
 ---
 
-# 💬 WeChat Community
+# 💬 Community
 
-Add WeChat ID **`YM_isi`** to join the **1Cat-LLM Open-Source Community**. The group QR code and details are at the [top of this page](#community).
+Join the **1Cat-LLM Open-Source Community** via WeChat (**`YM_isi`**) or [Discord (`discord.gg/S5gQ4HBpp`)](https://discord.gg/S5gQ4HBpp). Both QR codes and details are at the [top of this page](#community).
 
 ---
 
