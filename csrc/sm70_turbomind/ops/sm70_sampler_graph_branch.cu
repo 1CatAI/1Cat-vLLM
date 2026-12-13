@@ -51,7 +51,8 @@ cudaError_t validate_sampler_child(cudaGraph_t graph) {
   return cudaSuccess;
 }
 
-__global__ void set_sampler_branch(cudaGraphConditionalHandle handle,
+__global__ void set_sampler_branch(cudaGraphConditionalHandle ref_handle,
+                                   cudaGraphConditionalHandle cmp_handle,
                                    const bool* flags, int count,
                                    int64_t* counters) {
   if (threadIdx.x == 0) {
@@ -59,7 +60,10 @@ __global__ void set_sampler_branch(cudaGraphConditionalHandle handle,
     for (int i = 0; i < count; ++i) {
       use_reference |= flags[i];
     }
-    cudaGraphSetConditional(handle, use_reference);
+    // Two size=1 IF nodes: a size=2 IF-ELSE node skips the ELSE body on
+    // V100 with driver 575.57.08.
+    cudaGraphSetConditional(ref_handle, use_reference ? 1u : 0u);
+    cudaGraphSetConditional(cmp_handle, use_reference ? 0u : 1u);
     if (counters) {
       atomicAdd(reinterpret_cast<unsigned long long*>(counters) +
                     static_cast<int>(use_reference),
@@ -251,14 +255,19 @@ int64_t sm70_sampler_graph_attach_branch(
     if (dependents == 0) leaves.push_back(node);
   }
 
-  cudaGraphConditionalHandle condition;
-  status = cudaGraphConditionalHandleCreate(&condition, parent, 0,
+  cudaGraphConditionalHandle ref_condition;
+  status = cudaGraphConditionalHandleCreate(&ref_condition, parent, 0,
+                                            cudaGraphCondAssignDefault);
+  if (status != cudaSuccess) return static_cast<int64_t>(status);
+  cudaGraphConditionalHandle cmp_condition;
+  status = cudaGraphConditionalHandleCreate(&cmp_condition, parent, 0,
                                             cudaGraphCondAssignDefault);
   if (status != cudaSuccess) return static_cast<int64_t>(status);
   const bool* data = flags.data_ptr<bool>();
   int count = static_cast<int>(flags.numel());
   int64_t* counter_data = counters ? counters->data_ptr<int64_t>() : nullptr;
-  void* arguments[] = {&condition, &data, &count, &counter_data};
+  void* arguments[] = {&ref_condition, &cmp_condition, &data, &count,
+                       &counter_data};
   cudaGraphNodeParams setter_params{};
   setter_params.type = cudaGraphNodeTypeKernel;
   setter_params.kernel.func = reinterpret_cast<void*>(set_sampler_branch);
@@ -270,20 +279,34 @@ int64_t sm70_sampler_graph_attach_branch(
                             &setter_params);
   if (status != cudaSuccess) return static_cast<int64_t>(status);
 
-  cudaGraphNodeParams branch_params{};
-  branch_params.type = cudaGraphNodeTypeConditional;
-  branch_params.conditional.handle = condition;
-  branch_params.conditional.type = cudaGraphCondTypeIf;
-  branch_params.conditional.size = 2;
-  cudaGraphNode_t branch;
-  status = cudaGraphAddNode(&branch, parent, &setter, 1, &branch_params);
+  cudaGraphNodeParams ref_branch_params{};
+  ref_branch_params.type = cudaGraphNodeTypeConditional;
+  ref_branch_params.conditional.handle = ref_condition;
+  ref_branch_params.conditional.type = cudaGraphCondTypeIf;
+  ref_branch_params.conditional.size = 1;
+  cudaGraphNode_t ref_branch;
+  status =
+      cudaGraphAddNode(&ref_branch, parent, &setter, 1, &ref_branch_params);
   if (status != cudaSuccess) return static_cast<int64_t>(status);
-  cudaGraphNode_t child;
+  cudaGraphNode_t ref_child;
   status = cudaGraphAddChildGraphNode(
-      &child, branch_params.conditional.phGraph_out[0], nullptr, 0, reference);
+      &ref_child, ref_branch_params.conditional.phGraph_out[0], nullptr, 0,
+      reference);
   if (status != cudaSuccess) return static_cast<int64_t>(status);
+
+  cudaGraphNodeParams cmp_branch_params{};
+  cmp_branch_params.type = cudaGraphNodeTypeConditional;
+  cmp_branch_params.conditional.handle = cmp_condition;
+  cmp_branch_params.conditional.type = cudaGraphCondTypeIf;
+  cmp_branch_params.conditional.size = 1;
+  cudaGraphNode_t cmp_branch;
+  status =
+      cudaGraphAddNode(&cmp_branch, parent, &ref_branch, 1, &cmp_branch_params);
+  if (status != cudaSuccess) return static_cast<int64_t>(status);
+  cudaGraphNode_t cmp_child;
   status = cudaGraphAddChildGraphNode(
-      &child, branch_params.conditional.phGraph_out[1], nullptr, 0, compact);
+      &cmp_child, cmp_branch_params.conditional.phGraph_out[0], nullptr, 0,
+      compact);
   return static_cast<int64_t>(status);
 #endif
 }
