@@ -644,6 +644,47 @@ def test_qsa_block_expansion_matches_test_reference() -> None:
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("fold_count", [4, 8])
+@pytest.mark.parametrize("segment_rows", [1, 3, 512])
+def test_qsa_folded_block_expansion_matches_logical_order(fold_count, segment_rows):
+    rows = fold_count * segment_rows
+    dev = torch.device("cuda")
+    query_positions = torch.arange(rows, device=dev, dtype=torch.int32) + 32
+    sequence_lengths = query_positions[-1:] + 1
+    token_to_req = torch.zeros(rows, device=dev, dtype=torch.int32)
+    # Exercise distinct rows, invalid block IDs and all causal tail lengths.
+    blocks = (
+        torch.arange(rows * 8, device=dev, dtype=torch.int32).reshape(rows, 8) % 8
+        + torch.arange(rows, device=dev, dtype=torch.int32)[:, None]
+    ) % 8
+    blocks[::3, -1] = -1
+    gathered = torch.cat(
+        [
+            blocks[i * segment_rows : (i + 1) * segment_rows]
+            for rank in range(fold_count // 2)
+            for i in (rank, fold_count - 1 - rank)
+        ]
+    )
+    # Preserve a padded, noncontiguous row stride for the kernel's load.
+    padded = torch.empty(rows, 16, device=dev, dtype=torch.int32)
+    padded[:, :8].copy_(gathered)
+    expected = qsa_ops.expand_qsa_block_indices_cuda(
+        blocks, query_positions, sequence_lengths, token_to_req, 4, 32
+    )
+    actual = qsa_ops.expand_qsa_block_indices_cuda(
+        padded[:, :8],
+        query_positions,
+        sequence_lengths,
+        token_to_req,
+        4,
+        32,
+        folded4=fold_count == 4,
+        folded8=fold_count == 8,
+    )
+    assert torch.equal(actual, expected)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize(
     ("num_rows", "num_query_heads", "num_kv_heads", "page_size"),
     [
