@@ -847,6 +847,32 @@ def unified_attention(
     use_td: bool = False,
 ):
     assert causal, "Only causal attention is supported"
+    if current_platform.is_device_capability(70) and max_seqlen_q == 1:
+        from vllm.v1.attention.ops.sm70_fp8_decode import try_sm70_fp8_e5m2_decode
+
+        if try_sm70_fp8_e5m2_decode(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            max_seqlen_q=max_seqlen_q,
+            seqused_k=seqused_k,
+            softmax_scale=softmax_scale,
+            window_size=window_size,
+            block_table=block_table,
+            softcap=softcap,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            alibi_slopes=alibi_slopes,
+            output_scale=output_scale,
+            qq_bias=qq_bias,
+            sinks=sinks,
+            mm_prefix_range=mm_prefix_range,
+            chunk_lookback=chunk_lookback,
+            is_fp8_per_tensor=(kv_quant_mode == KVQuantMode.FP8_PER_TENSOR),
+        ):
+            return
     if sinks is not None:
         assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
 
