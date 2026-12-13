@@ -9,6 +9,10 @@
 <h3 align="center">让 Volta 重获高速推理能力 · 面向 NVIDIA Tesla V100 / SM70 的现代大模型推理</h3>
 
 <p align="center">
+  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/%E5%8A%A0%E5%85%A5%201CatAI%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="加入 1CatAI Discord 服务器" width="252"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-2ea44f?style=flat-square" alt="Release v1.6.0"></a>
   <a href="http://156.226.174.161:48152/1.6.0/"><img src="https://img.shields.io/badge/%E6%80%A7%E8%83%BD%E6%8A%A5%E5%91%8A-1.6.0-ff8c00?style=flat-square" alt="1.6.0 性能报告"></a>
   <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
@@ -17,7 +21,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/1CatAI/1Cat-vLLM/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1Cat-vLLM?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="#community"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
-  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?style=flat-square&logo=discord&logoColor=white" alt="加入 1CatAI Discord 服务器"></a>
 </p>
 
 <p align="center">
