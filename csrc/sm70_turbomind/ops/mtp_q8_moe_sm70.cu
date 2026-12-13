@@ -304,20 +304,22 @@ __launch_bounds__(256, 4) void mtp_q8_0_w13_grouped_swiglu_q8_1_kernel(
   }
 }
 
-// Coalesced 1-warp-per-row W2 reduce kernel specialized for inter_groups == 4
-// (inter == 128, e.g. Qwen4-35B TP4 MTP) and top_k == 8:
+// Coalesced one-warp-per-route W2 reduce, with 4 or 8 Q8_0 groups.
+// G4 retains the TP4 mapping; G8 reads two four-group segments per row.
 //   - 8 warps = 1 warp per routed slot; each warp streams 32 contiguous output
 //     rows (32 * 136 B = 4352 B contiguous per expert!) where all 32 lanes read
 //     one 136-byte row (4 Q8_0 blocks x 8 sub-words) in a single coalesced
-//     burst with zero inner K-loop!
-__global__ __launch_bounds__(256, 4) void mtp_q8_0_w2_reduce_g4_k8_kernel(
+//     burst per four-group segment (compile-time unrolled).
+template <int InterGroups>
+__global__ __launch_bounds__(256, 4) void mtp_q8_0_w2_reduce_k8_kernel(
     half* __restrict__ out, const Q8_1* __restrict__ inter_q8,
     const uint8_t* __restrict__ w2, const float* __restrict__ topk_weights,
     const int32_t* __restrict__ topk_ids, int num_experts, int hidden) {
   constexpr int kCols = 32;
-  constexpr int kInterGroups = 4;
+  static_assert(InterGroups == 4 || InterGroups == 8);
+  constexpr int kInterGroups = InterGroups;
   constexpr int kTopK = 8;
-  constexpr size_t kRowBytes = kInterGroups * kQ80Bytes;  // 136
+  constexpr size_t kRowBytes = kInterGroups * kQ80Bytes;
 
   __shared__ Q8_1 smem_inter[kTopK * kInterGroups];
   __shared__ float smem_routed[kTopK][kCols];
@@ -361,6 +363,16 @@ __global__ __launch_bounds__(256, 4) void mtp_q8_0_w2_reduce_g4_k8_kernel(
             __ldg(reinterpret_cast<const uint16_t*>(b + 4 + sub * 4));
         const int ww = static_cast<int>(uint32_t(lo) | (uint32_t(hi) << 16));
         val = (dw * dx) * static_cast<float>(__dp4a(ww, xw, 0));
+        if constexpr (InterGroups == 8) {
+          const uint8_t* b2 = b + 4 * kQ80Bytes;
+          const Q8_1& xq2 = smem_inter[slot * kInterGroups + g + 4];
+          const float dw2 =
+              __half2float(__ldg(reinterpret_cast<const half*>(b2)));
+          const float dx2 = __low2float(xq2.ds);
+          const int xw2 = reinterpret_cast<const int*>(xq2.qs)[sub];
+          const int ww2 = static_cast<int>(load_u32_2(b2 + 2 + sub * 4));
+          val += (dw2 * dx2) * static_cast<float>(__dp4a(ww2, xw2, 0));
+        }
       }
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) {
@@ -466,9 +478,10 @@ __global__ __launch_bounds__(256) void mtp_q8_0_w2_reduce_kernel(
   }
 }
 
-void sm70_mtp_q8_0_moe_out(torch::Tensor out, torch::Tensor workspace,
+void sm70_mtp_q8_0_moe_out_impl(torch::Tensor out, torch::Tensor workspace,
                            torch::Tensor x, torch::Tensor w13, torch::Tensor w2,
-                           torch::Tensor topk_weights, torch::Tensor topk_ids) {
+                           torch::Tensor topk_weights, torch::Tensor topk_ids,
+                           bool enable_g8) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
                   x.scalar_type() == at::kHalf,
               "sm70_mtp_q8_0_moe_out requires contiguous CUDA FP16 x [M, H]");
@@ -573,11 +586,18 @@ void sm70_mtp_q8_0_moe_out(torch::Tensor out, torch::Tensor workspace,
   }
 
   if (inter_groups == 4 && top_k == 8) {
-    mtp_q8_0_w2_reduce_g4_k8_kernel<<<dim3((hidden + 31) / 32, tokens), 256, 0,
+    mtp_q8_0_w2_reduce_k8_kernel<4><<<dim3((hidden + 31) / 32, tokens), 256, 0,
                                       stream>>>(
         reinterpret_cast<half*>(out.data_ptr()), inter_q8,
         w2.data_ptr<uint8_t>(), topk_weights.data_ptr<float>(),
         topk_ids.data_ptr<int32_t>(), num_experts, hidden);
+  } else if (enable_g8 && hidden == 2048 && inter_groups == 8 &&
+             top_k == 8 && tokens <= 8) {
+    mtp_q8_0_w2_reduce_k8_kernel<8>
+        <<<dim3(hidden / 32, tokens), 256, 0, stream>>>(
+            reinterpret_cast<half*>(out.data_ptr()), inter_q8,
+            w2.data_ptr<uint8_t>(), topk_weights.data_ptr<float>(),
+            topk_ids.data_ptr<int32_t>(), num_experts, hidden);
   } else if (tokens < 4) {
     mtp_q8_0_w2_reduce_kernel<8>
         <<<dim3((hidden + 7) / 8, tokens), 256, w2_smem, stream>>>(
@@ -596,6 +616,21 @@ void sm70_mtp_q8_0_moe_out(torch::Tensor out, torch::Tensor workspace,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Preserve the serving entry point and its dispatch. The experimental op
+// exists for direct CUDA-graph A/B and is never chosen by the serving owner.
+void sm70_mtp_q8_0_moe_out(torch::Tensor out, torch::Tensor workspace,
+                           torch::Tensor x, torch::Tensor w13, torch::Tensor w2,
+                           torch::Tensor weights, torch::Tensor ids) {
+  sm70_mtp_q8_0_moe_out_impl(out, workspace, x, w13, w2, weights, ids, false);
+}
+
+void sm70_mtp_q8_0_moe_g8_candidate_out(
+    torch::Tensor out, torch::Tensor workspace, torch::Tensor x,
+    torch::Tensor w13, torch::Tensor w2, torch::Tensor weights,
+    torch::Tensor ids) {
+  sm70_mtp_q8_0_moe_out_impl(out, workspace, x, w13, w2, weights, ids, true);
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(_C, m) {
@@ -603,4 +638,10 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "sm70_mtp_q8_0_moe_out(Tensor(a!) out, Tensor(b!) workspace, Tensor x, "
       "Tensor w13, Tensor w2, Tensor topk_weights, Tensor topk_ids) -> ()");
   m.impl("sm70_mtp_q8_0_moe_out", torch::kCUDA, &sm70_mtp_q8_0_moe_out);
+  m.def(
+      "sm70_mtp_q8_0_moe_g8_candidate_out(Tensor(a!) out, "
+      "Tensor(b!) workspace, Tensor x, Tensor w13, Tensor w2, "
+      "Tensor topk_weights, Tensor topk_ids) -> ()");
+  m.impl("sm70_mtp_q8_0_moe_g8_candidate_out", torch::kCUDA,
+         &sm70_mtp_q8_0_moe_g8_candidate_out);
 }
