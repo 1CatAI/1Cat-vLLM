@@ -1150,6 +1150,12 @@ def _maybe_enable_sm70_peer_paths(vllm_config: VllmConfig, model: nn.Module) -> 
 class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
     """Expose Qwen4Exp routed experts through vLLM's EPLB protocol."""
 
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        # Required by the LoRA manager for MoE models; mapping is attached in
+        # Qwen4ExpSparseMoeBlock.__init__.
+        moe_layers = getattr(self, "moe_layers", None)
+        return moe_layers[0].expert_mapping if moe_layers else []
+
     def set_moe_parameters(self, layers: Iterable[nn.Module]) -> None:
         self.moe_layers = []
         self.moe_mlp_layers = []
@@ -1702,6 +1708,7 @@ class Qwen4ExpForCausalLM(
     Qwen4ExpMixtureOfExperts,
     IsHybrid,
 ):
+    embedding_modules = {"lm_head": "output_embeddings"}
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -2209,6 +2216,7 @@ class Qwen4ExpForConditionalGeneration(
 
     requires_raw_input_tokens = True
 
+    embedding_modules = {"lm_head": "output_embeddings"}
     packed_modules_mapping = Qwen3_5ForConditionalGeneration.packed_modules_mapping | {
         "input_mix_weight_down_block_inject": [
             "input_mix_weight_down",
