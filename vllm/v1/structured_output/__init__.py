@@ -470,6 +470,22 @@ class StructuredOutputManager:
             return new_token_ids
         return new_token_ids[num_reasoning:]
 
+    def reasoning_end_token_id(self, request: "Request") -> int:
+        """Token id of the reasoning-end marker, or -1 when unknown."""
+        reasoner = self._get_reasoner(request)
+        if reasoner is None:
+            return -1
+        # Delegating parsers (e.g. deepseek_v3 -> deepseek_r1) keep the token id
+        # on the inner parser only.
+        inner = getattr(reasoner, "_parser", reasoner)
+        token_id = getattr(inner, "end_token_id", None)
+        if token_id is None:
+            token_id = getattr(reasoner, "end_token_id", None)
+        try:
+            return int(token_id) if token_id is not None else -1
+        except (TypeError, ValueError):
+            return -1
+
     def clear_backend(self) -> None:
         if self.backend is not None:
             self.backend.destroy()

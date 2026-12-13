@@ -484,6 +484,67 @@ def _v41_fused_clip_count(runner, output_token_ids, batch):
     )
 
 
+def _mask_tokens_after_reasoning_boundary(
+    sampled_token_ids: torch.Tensor,
+    row_indices: Sequence[int],
+    end_token_id: int,
+) -> None:
+    """Replace tokens sampled after the reasoning-end marker with the
+    rejection placeholder (``-1``), in place.
+
+    While a structured-output request is still reasoning, its grammar bitmask
+    is disabled for the whole step. If the model ends its reasoning inside that
+    step, the tokens that follow the marker were sampled with no grammar
+    constraint and are then handed to the FSM, which rejects them and kills the
+    request with HTTP 500.
+
+    Marking them as rejected makes ``RejectionSampler.parse_output`` drop them
+    and stops the on-device accepted count at the marker, so the stateful
+    models' commit (DeepSeek-V4.1 Engram) stays in step with the scheduler's
+    position. The positions are re-sampled on the next step, this time under
+    the grammar.
+    """
+    if end_token_id < 0 or not row_indices or sampled_token_ids.shape[-1] <= 1:
+        return
+    device = sampled_token_ids.device
+    rows = torch.as_tensor(list(row_indices), device=device, dtype=torch.long)
+    row_mask = torch.zeros(sampled_token_ids.shape[0], dtype=torch.bool, device=device)
+    row_mask[rows] = True
+    hits = sampled_token_ids == end_token_id
+    has_hit = hits.any(dim=1)
+    first_hit = hits.to(torch.int32).argmax(dim=1)
+    positions = torch.arange(sampled_token_ids.shape[1], device=device)
+    drop = (
+        (positions[None, :] > first_hit[:, None]) & has_hit[:, None] & row_mask[:, None]
+    )
+    if bool(drop.any()):
+        sampled_token_ids[drop] = -1
+
+
+def _mask_tokens_after_first_filtered_draft(
+    sampled_token_ids: torch.Tensor,
+    cuts: Sequence[tuple[int, int]],
+) -> None:
+    """Drop every token from the first grammar-filtered draft onwards.
+
+    The structured-output bitmask builder stops constraining a step once it
+    meets a draft the grammar rejected (``-1``): the rows behind it are filled
+    with ``apply_bitmask = False``. Those positions are then sampled freely and
+    the tokens are fed to the FSM afterwards, which rejects them and kills the
+    request with HTTP 500.
+
+    Dropping them keeps only the grammar-constrained prefix, which is also the
+    prefix the verifier can accept; the dropped positions are re-sampled on the
+    next step with a bitmask built at the correct state.
+    """
+    if not cuts or sampled_token_ids.shape[-1] <= 1:
+        return
+    width = sampled_token_ids.shape[1]
+    for row, start in cuts:
+        if 0 < start < width:
+            sampled_token_ids[row, start:] = -1
+
+
 def _count_contiguous_spec_tokens(
     output_token_ids: torch.Tensor, vocab_size: int | None = None
 ) -> torch.Tensor:
@@ -9881,6 +9942,46 @@ class GPUModelRunner(
         mtp_state_update_input_batch_start = (
             time.perf_counter() if mtp_profile_ctx is not None else 0.0
         )
+        # Cut unconstrained tokens sampled after the reasoning boundary, and
+        # tokens behind a grammar-filtered draft, before anything consumes the
+        # matrix: the Engram state update below derives the accepted count from
+        # it, the PP broadcast forwards it to the non-last ranks, and the
+        # scheduler parses it. All three must agree.
+        _thinking_ids = getattr(scheduler_output, "structured_thinking_req_ids", ())
+        if _thinking_ids:
+            _thinking_rows = [
+                self.input_batch.req_id_to_index[req_id]
+                for req_id in _thinking_ids
+                if req_id in self.input_batch.req_id_to_index
+            ]
+            if _thinking_rows:
+                _mask_tokens_after_reasoning_boundary(
+                    sampler_output.sampled_token_ids,
+                    _thinking_rows,
+                    getattr(
+                        scheduler_output,
+                        "structured_reasoning_end_token_id",
+                        -1,
+                    ),
+                )
+        _sched_spec = scheduler_output.scheduled_spec_decode_tokens or {}
+        if _sched_spec:
+            _draft_cuts = []
+            for _spec_req_id, _drafts in _sched_spec.items():
+                _row = self.input_batch.req_id_to_index.get(_spec_req_id)
+                if _row is None:
+                    continue
+                for _j, _draft_tok in enumerate(_drafts):
+                    if _draft_tok == -1:
+                        # Row _j itself was still filled with the bitmask; the
+                        # builder disables it from _j + 1 on.
+                        _draft_cuts.append((_row, _j + 1))
+                        break
+            if _draft_cuts:
+                _mask_tokens_after_first_filtered_draft(
+                    sampler_output.sampled_token_ids, _draft_cuts
+                )
+
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids,
             scheduler_output,
