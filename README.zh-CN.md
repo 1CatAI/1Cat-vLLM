@@ -9,7 +9,7 @@
 <h3 align="center">让 Volta 重获高速推理能力 · 面向 NVIDIA Tesla V100 / SM70 的现代大模型推理</h3>
 
 <p align="center">
-  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/%E5%8A%A0%E5%85%A5%201CatAI%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="加入 1CatAI Discord 服务器" width="252"></a>
+  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/%E5%8A%A0%E5%85%A5%201CatAI%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="加入 1CatAI Discord 服务器" width="252"></a>
 </p>
 
 <p align="center">
@@ -50,7 +50,7 @@
 
 **1Cat-LLM 开源社区**：V100 部署答疑、模型适配、性能测试、问题反馈与新版本抢先体验。
 
-**[加入 1CatAI Discord 服务器](https://discord.gg/S5gQ4HBpp)**
+**[加入 1CatAI Discord 服务器](https://discord.gg/JXg75npf3e)**
 
 1. 添加微信号 **`YM_isi`**，备注 **1Cat-LLM** 或 **1Cat-vLLM**。
 2. 获取最新交流群邀请（微信群二维码会过期，添加微信号是最稳妥的入群方式）。

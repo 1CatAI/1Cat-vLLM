@@ -9,7 +9,7 @@
 <h3 align="center">Make Volta Fast Again · Modern LLM inference for NVIDIA Tesla V100 / SM70</h3>
 
 <p align="center">
-  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/Join%201CatAI%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join 1CatAI on Discord" width="300"></a>
+  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Join%201CatAI%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join 1CatAI on Discord" width="300"></a>
 </p>
 
 <p align="center">
@@ -50,7 +50,7 @@
 
 **1Cat-LLM Open-Source Community** — Volta deployment, model support, benchmarks, bug reports and release previews.
 
-**[Join 1CatAI on Discord](https://discord.gg/S5gQ4HBpp)**
+**[Join 1CatAI on Discord](https://discord.gg/JXg75npf3e)**
 
 1. Add WeChat ID **`YM_isi`** and mention **1Cat-LLM** / **1Cat-vLLM**.
 2. You will receive the latest group invitation (WeChat group QR codes expire, so the ID is the most reliable route).
