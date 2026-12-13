@@ -1085,6 +1085,26 @@ class VllmConfig:
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
 
+    def _verify_weight_variants_compat(self) -> None:
+        """Weight variants are merged into the weights of every TP rank by the
+        V2 model runner between scheduler steps; reject what that cannot cover
+        instead of serving base weights under a variant name."""
+        from vllm.platforms import current_platform
+
+        conflicts = []
+        if self.lora_config is not None:
+            conflicts.append("--enable-lora")
+        if self.parallel_config.pipeline_parallel_size > 1:
+            conflicts.append("pipeline parallelism")
+        if not current_platform.is_cuda():
+            conflicts.append("non-CUDA platforms")
+        elif not self.use_v2_model_runner:
+            conflicts.append("Model Runner V1")
+        if conflicts:
+            raise ValueError(
+                "--weight-variants is not supported with " + ", ".join(conflicts)
+            )
+
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
         if (
@@ -1292,6 +1312,9 @@ class VllmConfig:
 
         if self.lora_config is not None:
             self.lora_config.verify_with_model_config(self.model_config)
+
+        if self.model_config is not None and self.model_config.weight_variants:
+            self._verify_weight_variants_compat()
 
         apply_prefix_anchored_swa_constraints(self)
 

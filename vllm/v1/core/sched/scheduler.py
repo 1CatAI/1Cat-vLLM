@@ -77,6 +77,7 @@ from vllm.v1.spec_decode.ddtree_payload import DDTreeDraftPayload
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
+from vllm.v1.weight_variants import WeightVariantGate
 
 # VLLM_V41_PREFILL_PIPELINE=1 (default off, with VLLM_V41_PP_AHEAD): a prefilling
 # request may have one chunk per PP stage in flight instead of two.
@@ -516,6 +517,10 @@ class Scheduler(SchedulerInterface):
             self._re_block_ids: dict[str, list[int]] = {}
 
         self._pause_state: PauseState = PauseState.UNPAUSED
+
+        if vllm_config.model_config.weight_variants:
+            # One weight variant per step; wraps this instance's schedule().
+            WeightVariantGate.install(self, vllm_config.model_config)
 
     @staticmethod
     def _ddtree_payload_is_flat_chain(payload: object) -> bool:

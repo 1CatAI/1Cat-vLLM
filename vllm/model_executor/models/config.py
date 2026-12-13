@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
@@ -17,6 +17,12 @@ logger = init_logger(__name__)
 
 
 class VerifyAndUpdateConfig:
+    # Model contract for ``--weight-variants``: qualified name of the factory
+    # ``(model, vllm_config, device) -> manager`` that merges LoRA adapters
+    # into the loaded weights in place (see ``vllm/v1/weight_variants.py``).
+    # None means the model does not support weight variants.
+    weight_variant_manager: ClassVar[str | None] = None
+
     @staticmethod
     def apply_runtime_defaults(vllm_config, defaults, phase: str, *, is_sm70: bool):
         from vllm.model_executor.models.runtime_defaults import apply_runtime_defaults
@@ -800,6 +806,10 @@ def _strip_qwen4_exp_mrope(model_config: "ModelConfig") -> None:
 
 class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp."""
+
+    weight_variant_manager = (
+        "vllm.models.qwen4_exp.nvidia.weight_variants.create_weight_variant_manager"
+    )
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:

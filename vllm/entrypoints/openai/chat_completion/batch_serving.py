@@ -29,6 +29,7 @@ from vllm.reasoning import ReasoningParser
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
+from vllm.v1.weight_variants import tag_request_params
 
 logger = init_logger(__name__)
 
@@ -163,6 +164,8 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             sampling_params = single_request.to_sampling_params(
                 max_tokens, effective_sampling_params
             )
+            # The request's model alone selects its weight variant.
+            tag_request_params(sampling_params, self.model_config, request.model)
             self._log_inputs(
                 sub_request_id,
                 engine_prompt,

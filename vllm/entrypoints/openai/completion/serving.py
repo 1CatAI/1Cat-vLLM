@@ -46,6 +46,7 @@ from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
+from vllm.v1.weight_variants import tag_request_params
 
 if TYPE_CHECKING:
     from vllm.entrypoints.serve.render.serving import OpenAIServingRender
@@ -189,6 +190,8 @@ class OpenAIServingCompletion(OpenAIServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+            # The request's model alone selects its weight variant.
+            tag_request_params(sampling_params, self.model_config, request.model)
 
             request_id_item = f"{request_id}-{i}"
 

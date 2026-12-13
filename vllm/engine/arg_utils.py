@@ -240,6 +240,26 @@ def union_dict_and_str(val: str) -> str | dict[str, str] | None:
     return optional_type(json.loads)(val)
 
 
+class _WeightVariantsAction(argparse.Action):
+    """`--weight-variants`: JSON objects and `name=/adapter/dir` items."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from vllm.config.weight_variants import parse_weight_variant_items
+
+        variants = dict(getattr(namespace, self.dest, None) or {})
+        try:
+            parsed = parse_weight_variant_items(values)
+        except ValueError as exc:
+            raise argparse.ArgumentError(self, str(exc)) from exc
+        for name, path in parsed.items():
+            if name in variants:
+                raise argparse.ArgumentError(
+                    self, f"weight variant {name!r} is given more than once"
+                )
+            variants[name] = path
+        setattr(namespace, self.dest, variants)
+
+
 def is_type(type_hint: TypeHint, type: TypeHintT) -> TypeIs[TypeHintT]:
     """Check if the type hint is a specific type."""
     return type_hint is type or get_origin(type_hint) is type
@@ -491,6 +511,8 @@ class EngineArgs:
     enable_return_routed_experts: bool = ModelConfig.enable_return_routed_experts
     model_weights: str = ModelConfig.model_weights
     served_model_name: str | list[str] | None = ModelConfig.served_model_name
+    weight_variants: dict[str, str] | None = ModelConfig.weight_variants
+    weight_variant_turn_steps: int = ModelConfig.weight_variant_turn_steps
     tokenizer: str | None = ModelConfig.tokenizer
     hf_config_path: str | None = ModelConfig.hf_config_path
     runner: RunnerOption = ModelConfig.runner
@@ -929,6 +951,19 @@ class EngineArgs:
         )
         model_group.add_argument(
             "--served-model-name", **model_kwargs["served_model_name"]
+        )
+        model_group.add_argument(
+            "--weight-variants",
+            **{
+                **model_kwargs["weight_variants"],
+                "type": str,
+                "nargs": "+",
+                "action": _WeightVariantsAction,
+            },
+        )
+        model_group.add_argument(
+            "--weight-variant-turn-steps",
+            **model_kwargs["weight_variant_turn_steps"],
         )
         model_group.add_argument("--config-format", **model_kwargs["config_format"])
         model_group.add_argument("--hf-token", **model_kwargs["hf_token"])
@@ -1737,6 +1772,8 @@ class EngineArgs:
             skip_tokenizer_init=self.skip_tokenizer_init,
             enable_prompt_embeds=self.enable_prompt_embeds,
             served_model_name=self.served_model_name,
+            weight_variants=self.weight_variants,
+            weight_variant_turn_steps=self.weight_variant_turn_steps,
             language_model_only=self.language_model_only,
             limit_mm_per_prompt=self.limit_mm_per_prompt,
             enable_mm_embeds=self.enable_mm_embeds,

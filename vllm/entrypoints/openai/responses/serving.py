@@ -114,6 +114,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers import ToolParser
 from vllm.utils import random_uuid
 from vllm.utils.collection_utils import as_list
+from vllm.v1.weight_variants import tag_request_params
 
 logger = init_logger(__name__)
 
@@ -467,6 +468,8 @@ class OpenAIServingResponses(OpenAIServing):
             sampling_params = request.to_sampling_params(
                 default_max_tokens, effective_sampling_params
             )
+            # The request's model alone selects its weight variant.
+            tag_request_params(sampling_params, self.model_config, request.model)
             if not self.use_harmony:
                 boundaries = self._prefix_cache_boundaries(
                     tokenizer,
