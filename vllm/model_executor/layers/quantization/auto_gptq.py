@@ -774,6 +774,15 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
                     "w2_bias", torch.nn.Parameter(w2_bias, requires_grad=False)
                 )
 
+        from vllm.model_executor.layers.fused_moe.experts.sm70_marlin_hybrid_offload import (  # noqa: E501
+            maybe_enable_sm70_marlin_hybrid_offload,
+        )
+
+        maybe_enable_sm70_marlin_hybrid_offload(
+            layer,
+            w13_zp_attr=None if self.quant_config.is_sym else "w13_qzeros",
+            w2_zp_attr=None if self.quant_config.is_sym else "w2_qzeros",
+        )
         self._setup_kernel(layer)
 
     def _setup_kernel(self, layer: RoutedExperts) -> None:
@@ -790,6 +799,7 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
             w13_g_idx_sort_indices=layer.w13_g_idx_sort_indices,
             w2_g_idx_sort_indices=layer.w2_g_idx_sort_indices,
             routing_tables=layer._expert_routing_tables(),
+            hybrid_offload_state=getattr(layer, "_sm70_marlin_hybrid_offload", None),
         )
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
