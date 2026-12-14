@@ -7,13 +7,74 @@ Tests for HF3FS metadata server data structures and allocation logic:
   - GlobalMetadataState : coordinated allocation with cache-hit semantics
 """
 
-import pytest
+import json
+from unittest.mock import Mock
 
+import pytest
+import requests
+from fastapi.testclient import TestClient
+
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs import hf3fs_metadata_server
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_metadata_server import (
     GlobalMetadataState,
+    Hf3fsGlobalMetadataClient,
+    Hf3fsMetadataServer,
     KeyMetadata,
     RankFileMetadata,
 )
+
+
+@pytest.fixture(params=[False, True], ids=["stdlib", "meteorjson"])
+def use_meteorjson(request, monkeypatch):
+    if request.param:
+        pytest.importorskip("meteorjson")
+    monkeypatch.setattr(hf3fs_metadata_server, "HAS_METEORJSON", request.param)
+    return request.param
+
+
+def test_metadata_http_response_encoding(use_meteorjson):
+    with TestClient(Hf3fsMetadataServer().app) as client:
+        response = client.post("/rank/0/initialize", json={"num_pages": 1})
+        assert response.status_code == 200
+
+        response = client.post(
+            "/keys/batch_allocate", json={"rank": 0, "keys": [["café", ""]]}
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/json"
+        assert response.content == '{"rank":0,"results":[["café",0]]}'.encode()
+
+        response = client.post(
+            "/keys/confirm_write", json={"rank": 0, "confirmations": [["café", 0]]}
+        )
+        assert response.status_code == 204
+        assert response.content == b""
+
+
+def test_metadata_client_http_encoding(use_meteorjson):
+    client = Hf3fsGlobalMetadataClient()
+    client._session = Mock()
+    response = requests.Response()
+    client._session.post.return_value = response
+    response.status_code = 200
+    response._content = '{"rank":0,"results":[["café",0]]}'.encode()
+
+    assert client.allocate_pages_for_keys(0, [("café", "")]) == [["café", 0]]
+    expected_payload = (
+        '{"rank":0,"keys":[["café",""]]}'.encode()
+        if use_meteorjson
+        else json.dumps({"rank": 0, "keys": [["café", ""]]}).encode()
+    )
+    client._session.post.assert_called_once_with(
+        "http://localhost:18000/keys/batch_allocate",
+        data=expected_payload,
+        headers={"Content-Type": "application/json"},
+    )
+
+    response.status_code = 204
+    response._content = b""
+    assert client._post("clear", {}) == {}
+
 
 # ===========================================================================
 # TestRankFileMetadata

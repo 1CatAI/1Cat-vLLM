@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import importlib.util
 import json
 import math
 from collections.abc import Callable, Sequence
@@ -217,16 +216,26 @@ def decode_pooling_output(items: list[MetadataItem], body: bytes) -> list[torch.
     ]
 
 
+class MeteorJSONResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        import meteorjson
+
+        return meteorjson.dumps(
+            content, option=meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_SERIALIZE_NUMPY
+        )
+
+
 @lru_cache(maxsize=1)
 def get_json_response_cls() -> type[JSONResponse]:
-    if importlib.util.find_spec("orjson") is not None:
-        from fastapi.responses import ORJSONResponse
-
-        return ORJSONResponse
-    logger.warning_once(
-        "To make v1/embeddings API fast, please install orjson by `pip install orjson`"
-    )
-    return JSONResponse
+    try:
+        import meteorjson  # noqa: F401
+    except ImportError:
+        logger.warning_once(
+            "To make v1/embeddings API fast, please install meteorjson "
+            "by `pip install 'meteorjson>=3.13.0,<4'`"
+        )
+        return JSONResponse
+    return MeteorJSONResponse
 
 
 def enable_scoring_api(

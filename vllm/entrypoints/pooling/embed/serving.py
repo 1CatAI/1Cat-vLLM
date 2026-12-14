@@ -14,6 +14,7 @@ from ..typing import PoolingServeContext
 from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,
+    MeteorJSONResponse,
     build_pooling_bytes_streaming_response,
     encode_pooling_output_float,
     encode_pooling_output_float_or_ndarray,
@@ -104,8 +105,7 @@ class ServingEmbedding(PoolingServing):
         endianness: Endianness,
     ) -> JSONResponse:
         use_ndarray_response = (
-            encoding_format == "float"
-            and self.json_response_cls.__name__ == "ORJSONResponse"
+            encoding_format == "float" and self.json_response_cls is MeteorJSONResponse
         )
         if use_ndarray_response:
             ndarray_items: list[dict[str, object]] = []
