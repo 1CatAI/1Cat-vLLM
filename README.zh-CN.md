@@ -9,10 +9,6 @@
 <h3 align="center">让 Volta 重获高速推理能力 · 面向 NVIDIA Tesla V100 / SM70 的现代大模型推理</h3>
 
 <p align="center">
-  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/%E5%8A%A0%E5%85%A5%201CatAI%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="加入 1CatAI Discord 服务器" width="252"></a>
-</p>
-
-<p align="center">
   <a href="https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-2ea44f?style=flat-square" alt="Release v1.6.0"></a>
   <a href="http://156.226.174.161:48152/1.6.0/"><img src="https://img.shields.io/badge/%E6%80%A7%E8%83%BD%E6%8A%A5%E5%91%8A-1.6.0-ff8c00?style=flat-square" alt="1.6.0 性能报告"></a>
   <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
@@ -21,6 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/1CatAI/1Cat-vLLM/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1Cat-vLLM?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="#community"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
+  <a href="https://discord.gg/S5gQ4HBpp"><img src="https://img.shields.io/badge/Discord-%E5%AE%98%E6%96%B9%E7%A4%BE%E5%8C%BA-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord 官方社区"></a>
 </p>
 
 <p align="center">
@@ -40,26 +37,33 @@
   <a href="README.md">English</a> · <b>简体中文</b>
 </p>
 
+> [!NOTE]
+> **V2 架构重构进展公告**：目前团队正全力推进 **1Cat V2** 的底层重写（纯 Rust + 原生 SM70 CUDA 引擎，彻底摆脱 Python/PyTorch/vLLM 依赖），当前已进入收尾阶段的实机回归测试，预计近期发布。
+>
+> 非常感谢近期社区提交的大量高质量 V1 Issue 与 PR！重构收尾期间 V1 分支的 PR 合并节奏会暂时放缓，但大家反馈的关键问题与优化思路我们都会持续关注并在 V2 中优先吸收。欢迎加入下方微信群或 [Discord 社区](https://discord.gg/S5gQ4HBpp) 同步进展与参与内测。
+
 <a id="community"></a>
 
 ## 💬 加入社区
 
 <table>
 <tr>
-<td width="62%" valign="middle">
+<td width="44%" valign="middle">
 
 **1Cat-LLM 开源社区**：V100 部署答疑、模型适配、性能测试、问题反馈与新版本抢先体验。
 
-**[加入 1CatAI Discord 服务器](https://discord.gg/JXg75npf3e)**
-
-1. 添加微信号 **`YM_isi`**，备注 **1Cat-LLM** 或 **1Cat-vLLM**。
-2. 获取最新交流群邀请（微信群二维码会过期，添加微信号是最稳妥的入群方式）。
-3. 问题与需求请提交 [GitHub Issues](https://github.com/1CatAI/1Cat-vLLM/issues)，代码贡献请提交 [Pull Requests](https://github.com/1CatAI/1Cat-vLLM/pulls)。
+1. **微信群**：添加微信号 **`YM_isi`**（备注 **1Cat-LLM** / **1Cat-vLLM**），二维码过期时获取最新入群邀请。
+2. **Discord**：扫码或直接点击 [discord.gg/S5gQ4HBpp](https://discord.gg/S5gQ4HBpp) 加入官方社区。
+3. **GitHub**：[Issues](https://github.com/1CatAI/1Cat-vLLM/issues) · [Pull Requests](https://github.com/1CatAI/1Cat-vLLM/pulls)
 
 </td>
-<td width="38%" align="center" valign="middle">
-<img src="docs/assets/wechat-group-qr-10-20261209.jpg" alt="1Cat-vLLM 微信 10 群二维码" width="220"><br>
-<sub>微信 10 群 · 二维码过期请添加 <code>YM_isi</code></sub>
+<td width="28%" align="center" valign="middle">
+<img src="docs/assets/wechat-group-qr-10-20261209.jpg" alt="1Cat-vLLM 微信 10 群二维码" height="210"><br>
+<sub><b>微信 10 群</b><br>过期请加 <code>YM_isi</code></sub>
+</td>
+<td width="28%" align="center" valign="middle">
+<a href="https://discord.gg/S5gQ4HBpp"><img src="docs/assets/discord-community-qr.jpg" alt="1CatAI Discord 官方社区二维码" height="210"></a><br>
+<sub><a href="https://discord.gg/S5gQ4HBpp"><b>Discord 官方社区</b></a><br><code>discord.gg/S5gQ4HBpp</code></sub>
 </td>
 </tr>
 </table>
@@ -1880,9 +1884,9 @@ v1.5.3 发布报告提供汇总表，标签中的脚本各有自己的输入和�
 
 ---
 
-# 💬 微信社区
+# 💬 加入社区
 
-添加微信号 **`YM_isi`** 加入 **1Cat-LLM 开源社区**。群二维码与说明见[页面顶部](#community)。
+添加微信号 **`YM_isi`** 或前往 [Discord (`discord.gg/S5gQ4HBpp`)](https://discord.gg/S5gQ4HBpp) 加入 **1Cat-LLM 开源社区**。二维码与说明见[页面顶部](#community)。
 
 ---
 
