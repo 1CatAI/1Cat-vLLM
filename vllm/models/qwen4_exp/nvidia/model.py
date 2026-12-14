@@ -1820,10 +1820,12 @@ class Qwen4ExpForCausalLM(
         from .ple_layer import prepare_sm70_ple_storage
         from .sm70_fp16_gemv import prepare_qwen4_sm70_qpn8_inputs
         from .sm70_fp16_hc import prepare_sharded_hc_storage
+        from .sm70_hcx import attach_sm70_fused_decode_fp8_shared
 
         prepare_sharded_hc_storage(self, self.vllm_config)
         prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
         attach_sm70_hcx_qpn8_oproj(self.model)
+        attach_sm70_fused_decode_fp8_shared(self.model, self.vllm_config)
         prepare_sm70_ple_storage(self, self.vllm_config)
         if self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             from vllm.model_executor.models.qwen3_5_mtp_bounded_head import (

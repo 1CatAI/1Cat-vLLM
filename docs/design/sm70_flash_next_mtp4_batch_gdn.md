@@ -1690,3 +1690,85 @@ requested merge into `onecat/main`. New opt-in defaults and numerical
 contracts remain unchanged. The <20-ms goal and calibrated internal kernel
 attribution remain follow-up work; neither blocks the user's authorized
 integration of this measured improvement. No wheel was produced.
+
+## Fused MoE decode for a channel-FP8 shared expert (opt-in, not qualified)
+
+The four-launch M2..8 MoE decode (`router + shared_up -> select + plan -> w13
+-> w2 + shared_down`) reads an FP16 pack of the shared gate/up weights, so a
+checkpoint whose shared expert is compressed-tensors channel-FP8 keeps the
+unfused path. `kernel_config.layer_execution.fused_moe_decode_fp8_shared`
+(typed only, default off, hashed whenever true) lets such a block hand over
+instead. It adds no packed copy, no FP16 image of weight times scale and no
+compiled code.
+
+**What the unfused path runs at M=5 (read from the code, 4x V100 TP4
+production flags).** Every block is an internal-router block: the FusedMoE
+runner owns `mlp.gate`. `shared_expert_gate` is not passed to it when the
+block has a shared expert, so the runner does not fuse the two gate weights
+and its logits are `gate(x)`. On the current stream it issues six launches:
+the batch router, `top10_batch` (which at M<=8 is
+`select_and_plan_m8_kernel<false>`), the route plan, grouped W13, grouped
+batch-reduce W2 and the final FP16 `routed + shared`. The shared expert runs
+on the auxiliary stream (`shared_moe_overlap`), forked before the router:
+the QPN8 gated pair, `F.linear` on the down projection the loader unpacked
+to FP16, and the exact shared gate. That is three operator calls; the cuBLAS
+one was not read and may issue more than one kernel.
+
+**What the handoff runs.** It starts at the runner's own stream sync and
+launches the same QPN8 gate/up call on the stream the unfused shared expert
+uses, so on the auxiliary stream here and inline when overlap is off. On the
+current stream it calls the same gate module, then
+`nvfp4_select_and_plan_sm70_out` (`select_and_plan_m8_kernel<true>`), the
+preplanned W13, joins the auxiliary stream, and runs W2 + shared down. That
+is four launches on the current stream and one on the auxiliary stream,
+against six and at least three.
+
+**Numerics.** Router logits and the shared activation `RN16(silu32(G) * U)`
+come from the calls the unfused path makes, with the same operand: they are
+bit-identical by construction. The top-10 ids and weights come from the same
+kernel template on the same logits; only the route plan is appended. W13 is
+the same kernel without its plan launch. The routed half of W2 uses the same
+per-group HMMA and the same ordered FP32 top-k reduction on 27 warps instead
+of 32. The shared down projection, the shared gate and the final add are
+computed by the fused W2 kernel in a different FP32 summation order, with
+`expf` where today's gate uses `__expf`. Per element
+`|d_out| <= |d_down| * gate + |down| * |d_gate| + 2 ulp16`. The two inner
+terms are estimates, not hard bounds: with FP32 unit roundoff `u = 2^-24`,
+`|d_down|` is of the order of `2 * 160 * u * sum|a * w|` plus one FP16 ulp,
+and the gate logit differs by about `2 * 2560 * u * sum|x * g|` plus one
+ulp. That assumes round-to-nearest in every add. The fused side accumulates
+in V100 HMMA, whose internal rounding is not documented as such, and today's
+side is cuBLAS, so the constant can be low by a small factor. The operative
+acceptance criterion is the one in
+`tests/kernels/test_sm70_fused_decode_fp8_shared.py`: close within 2e-3,
+at most 2 FP16 ulp where the reference is at least 2^-10, and fewer than
+5% of elements differing. This is a bounded
+difference. It is not lossless and not bit-identical end to end, and over 48
+layers it can flip near-tie tokens and change MTP acceptance.
+
+**Admission and fallback.** Admission is decided once at load time from
+static facts. Each rejected layer records its first failing term, and one
+warning counts the rejected layers by reason; a rejected or unstamped layer
+makes exactly the calls it made before. Per call, batch-invariant mode, the
+MLP-internals trace, FP16 accumulation and a routed-expert capture hook keep
+the unfused path and are named once.
+
+**Measurements (switch off against on).** 4x V100-SXM2-32GB, TP4, a
+compressed-tensors Qwen3.8-Flash-Next fine-tune with NVFP4 experts and a
+channel-FP8 shared expert, MTP k=4, production flags with
+`FULL_AND_PIECEWISE` graphs, FP16 KV cache, back-to-back starts of one
+build (main d04898a6d0 merged with a deployment branch, with this change
+laid over it as Python sources). With
+the switch on, start-up admits 48 layers and logs no fallback; the KV cache
+size is unchanged. Decode step p50 of one request at 1k/16k/32k/64k/128k
+context is 13.0/13.3/13.4/13.4/13.4 ms off and 12.3/12.6/12.7/12.8/13.0 ms
+on. The start-to-start variation of one configuration is about 0.2 ms
+either way (three switch-off starts: 12.8 to 13.0 ms at 1k). Two and four
+concurrent requests are unchanged (16.2 and 16.2 ms, 21.6 and 21.8 ms):
+their M=10 and M=20 steps do not reach the M<=8 branch. Of 6 greedy
+outputs, 5 equal the switch-off text and 1 diverges at character 642 of
+712. One decode test reported a lower mean accepted length with the switch
+on (2.45-2.51 off, 2.37-2.38 on) at equal tokens per second; its generated
+text differs, so this may depend on the text. The structured-output and
+tool-call suites pass with the switch on. No larger paired quality run has
+been done, so the switch stays off by default.
