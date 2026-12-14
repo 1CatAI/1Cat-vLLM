@@ -21,7 +21,7 @@ from vllm.config.turboquant_runtime import TurboQuantDiagnostics
 from vllm.config.utils import config
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ParallelConfig
 
 
 def resolve_legacy_fields(
@@ -511,11 +511,13 @@ _SM70_BATCH_GEMM_DEFAULTS = {
 _SM70_BATCH_LAYOUT_MIN_DEVICE_BYTES = 20 * 2**30
 
 
-def _min_participating_device_bytes(cfg: "VllmConfig") -> int | None:
+def min_participating_device_bytes(
+    parallel_config: "ParallelConfig", device: "torch.device | None"
+) -> int | None:
     from vllm.platforms import current_platform
-    from vllm.platforms.runtime_defaults import _participating_cuda_device_ids
+    from vllm.platforms.runtime_defaults import participating_cuda_device_ids
 
-    devices = _participating_cuda_device_ids(cfg)
+    devices = participating_cuda_device_ids(parallel_config, device)
     try:
         return min(current_platform.get_device_total_memory(d) for d in devices)
     except Exception:

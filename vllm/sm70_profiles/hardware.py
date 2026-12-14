@@ -640,13 +640,12 @@ def probe_hardware(
             from vllm.platforms import current_platform
 
             if current_platform.is_cuda_alike():
-                cap = current_platform.get_device_capability()
-                total_bytes = current_platform.get_device_total_memory()
-                if cap is not None:
-                    import torch
+                import torch
 
-                    count = torch.accelerator.device_count()
-                    for idx in range(count):
+                for idx in range(torch.accelerator.device_count()):
+                    cap = current_platform.get_device_capability(device_id=idx)
+                    total_bytes = current_platform.get_device_total_memory(idx)
+                    if cap is not None:
                         gpus.append(
                             GpuDeviceSnapshot(
                                 index=idx,

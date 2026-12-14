@@ -1319,8 +1319,18 @@ class SpeculativeConfig:
             and draft_config.dtype == torch.float16
             and self.draft_parallel_config.tensor_parallel_size in (2, 4)
             and current_platform.is_cuda()
-            and current_platform.is_device_capability((7, 0))
+            and self._drafter_stage_in_profile()
         )
+
+    def _drafter_stage_in_profile(self) -> bool:
+        """Whether every device of the drafter's pipeline stage is a profile
+        device (see ``vllm.platforms.runtime_defaults.profile_devices``)."""
+        from vllm.platforms.runtime_defaults import profile_devices
+
+        # DeviceConfig always builds a torch.device without an index, which is
+        # what only a single-worker engine could use to pick another device,
+        # so None names the same devices as the engine's device config.
+        return profile_devices(self.target_parallel_config, None).all_drafter_stage
 
     def _verify_dspark_final_stage_ownership(self) -> None:
         """Validate the layer contract for a final-stage-local drafter."""
@@ -1742,9 +1752,7 @@ class SpeculativeConfig:
             return
         from vllm.platforms import current_platform
 
-        if not current_platform.is_cuda() or not current_platform.is_device_capability(
-            (7, 0)
-        ):
+        if not current_platform.is_cuda() or not self._drafter_stage_in_profile():
             raise ValueError("mtp_expert_quantization currently requires CUDA SM70")
         hf_config = getattr(self.draft_model_config, "hf_config", None)
         if self.method != "mtp" or getattr(hf_config, "architectures", []) != [

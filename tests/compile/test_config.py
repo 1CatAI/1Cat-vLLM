@@ -441,8 +441,8 @@ def test_cudagraph_sizes_post_init(
         patch.object(current_platform, "device_count", return_value=tp_size),
         patch.object(
             runtime_defaults,
-            "_any_participating_device_is_capability",
-            return_value=False,
+            "participating_capabilities",
+            return_value=(),
         ),
     ):
         kwargs = {}

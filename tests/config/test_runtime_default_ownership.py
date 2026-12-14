@@ -112,7 +112,7 @@ def apply(cfg, monkeypatch, capability=70):
             is_cuda=lambda: True,
             uses_host_device_handling=lambda: False,
             device_count=lambda: 8,
-            get_device_capability=lambda: cap,
+            get_device_capability=lambda device_id=None: cap,
             is_device_capability=lambda value, device_id=0: (value == tuple(cap)),
         ),
     )

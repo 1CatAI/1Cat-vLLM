@@ -500,11 +500,40 @@ def test_report_never_evaluates_legacy_getters(config, monkeypatch):
 def test_batch_gemm_default_is_ok_on_16gb_sm70(config, monkeypatch):
     from vllm.config import sm70_runtime
 
+    config.device_config = NS(device=None)
     monkeypatch.setattr(
-        sm70_runtime, "_min_participating_device_bytes", lambda _cfg: 16 * 2**30
+        sm70_runtime,
+        "min_participating_device_bytes",
+        lambda _parallel_config, _device: 16 * 2**30,
     )
     config.kernel_config.layer_execution.batch_gemm_layouts = False
     report = acc.log_and_validate(config)
     assert report["paths"]["batch_gemm"]["enabled"] is True
     assert report["paths"]["batch_gemm"]["reason"] is None
     assert not report["expected_failures"]
+
+
+def test_batch_gemm_report_uses_smallest_memory_of_the_engine_devices(
+    config, monkeypatch
+):
+    # Device 0 has 32 GiB, a later engine device only 16 GiB: the report has to
+    # follow the smallest card, as the runtime default of the engine does.
+    from tests.config.sm70_device_fakes import (
+        SM70,
+        install_cuda_platform,
+        placement_config,
+    )
+
+    install_cuda_platform(monkeypatch, [SM70] * 4, memory_gib=[32, 16, 32, 32])
+    placement = placement_config(
+        world_size=4,
+        tensor_parallel_size=4,
+        pipeline_parallel_size=1,
+    )
+    config.device_config = placement.device_config
+    for name, value in vars(placement.parallel_config).items():
+        setattr(config.parallel_config, name, value)
+    config.kernel_config.layer_execution.batch_gemm_layouts = False
+    report = acc.log_and_validate(config)
+    assert report["paths"]["batch_gemm"]["enabled"] is True
+    assert report["paths"]["batch_gemm"]["reason"] is None

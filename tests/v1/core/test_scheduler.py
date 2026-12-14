@@ -325,6 +325,24 @@ def test_async_scheduling_pp_allows_rescheduling_with_output_placeholders(monkey
     assert req.request_id in output.num_scheduled_tokens
 
 
+def test_pretended_gpus_are_not_asked_on_one_visible_card(monkeypatch):
+    # A GPU host that shows one card (CUDA_VISIBLE_DEVICES with one entry)
+    # cannot answer for device 1: NVML maps it to no visible card.
+    from vllm.platforms import current_platform
+
+    real_capability = current_platform.get_device_capability
+
+    def one_visible_card(device_id=None):
+        if device_id not in (None, 0):
+            raise IndexError(f"device {device_id} is not visible")
+        return real_capability(device_id=0)
+
+    monkeypatch.setattr(current_platform, "get_device_capability", one_visible_card)
+    pretend_gpu_count(monkeypatch, 2)
+
+    create_scheduler(async_scheduling=True, pipeline_parallel_size=2)
+
+
 def test_schedule_partial_requests():
     """Test scheduling behavior with partial requests.
 

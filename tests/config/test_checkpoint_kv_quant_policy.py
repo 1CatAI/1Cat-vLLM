@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.config.sm70_device_fakes import fake_cuda_platform as _fake_platform
 from vllm import platforms
 from vllm.config import CacheConfig, DeviceConfig, VllmConfig
 from vllm.config.vllm import checkpoint_kv_quant_allowed
@@ -21,16 +22,6 @@ SM70 = (7, 0)
 SM75 = (7, 5)
 SM80 = (8, 0)
 SM90 = (9, 0)
-
-
-def _fake_platform(capabilities: list[tuple[int, int]]):
-    return SimpleNamespace(
-        is_cuda=lambda: True,
-        device_count=lambda: len(capabilities),
-        is_device_capability=lambda capability, device_id=0: (
-            capabilities[device_id] == capability
-        ),
-    )
 
 
 def _placement_config(world_size: int):
