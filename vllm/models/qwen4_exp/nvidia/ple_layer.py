@@ -20,6 +20,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     ModelConfig,
     VllmConfig,
     get_current_vllm_config,
@@ -27,7 +28,7 @@ from vllm.config import (
 )
 from vllm.config.execution_policy import layer_policy, ple_policy
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.disk_rows import (
     MappedRowGatherKernel,
@@ -250,6 +251,30 @@ def _gather_ple_fp8_from_pinned_kernel(
     )
     scale = tl.load(scale_ptr).to(tl.float32)
     values = _e4m3fn_byte_to_float(raw) * scale
+    tl.store(output_ptr + row_idx * embedding_dim + offsets, values, mask=mask)
+
+
+@triton.jit
+def _gather_ple_raw_from_pinned_kernel(
+    weight_ptr,
+    ids_ptr,
+    output_ptr,
+    embedding_dim: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    STORAGE_DTYPE: tl.constexpr,
+):
+    """Gather one unquantized PLE row per program from pinned host memory."""
+
+    row_idx = tl.program_id(0)
+    local_idx = tl.load(ids_ptr + row_idx)
+    offsets = tl.arange(0, BLOCK_D)
+    mask = offsets < embedding_dim
+    typed_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(STORAGE_DTYPE))
+    values = tl.load(
+        typed_ptr + local_idx * embedding_dim + offsets,
+        mask=mask,
+        other=0,
+    )
     tl.store(output_ptr + row_idx * embedding_dim + offsets, values, mask=mask)
 
 
@@ -545,6 +570,75 @@ class Qwen4ExpPLEFp8EmbeddingMethod(QuantizeMethodBase):
             prepare_accelerator_weight()
 
 
+class Qwen4ExpPLERawEmbeddingMethod(QuantizeMethodBase):
+    """Unquantized PLE embedding held at the model dtype.
+
+    For checkpoints that ship the n-gram table in BF16/FP16 instead of FP8.
+    Storage doubles to 2 bytes per element; the pinned-host UVA gather path is
+    otherwise identical to the FP8 one, so decode keeps reading rows straight
+    out of host memory instead of routing through the CPU-offload process.
+    """
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size
+        weight = ModelWeightParameter(
+            data=torch.empty(
+                sum(output_partition_sizes),
+                input_size_per_partition,
+                dtype=params_dtype,
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=extra_weight_attrs.get("weight_loader"),
+        )
+        layer.register_parameter("weight", weight)
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError("PLE raw weights only support embedding lookup")
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        pinned_lookup = getattr(layer, "embedding_lookup", None)
+        if pinned_lookup is not None:
+            return pinned_lookup(input_)
+        get_accelerator_weight = getattr(layer, "get_accelerator_weight", None)
+        weight = (
+            get_accelerator_weight(input_.device)
+            if get_accelerator_weight is not None
+            else layer.weight
+        )
+        return F.embedding(input_, weight)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        prepare_accelerator_weight = getattr(layer, "prepare_accelerator_weight", None)
+        if prepare_accelerator_weight is not None:
+            prepare_accelerator_weight()
+
+
+# Unquantized pinned-host PLE storage dtypes and the names of their Triton
+# element types. The types are looked up on use: without Triton, ``tl`` is a
+# placeholder that has none of them, and this module still has to import.
+_TRITON_STORAGE_DTYPES = {
+    torch.float16: "float16",
+    torch.bfloat16: "bfloat16",
+    torch.float32: "float32",
+}
+_RAW_PLE_STORAGE_NAMES = ("", "bfloat16", "float16", "float32")
+
+
 def _get_ple_embedding_quant_method(
     quant_config: QuantizationConfig | None,
     prefix: str,
@@ -664,7 +758,14 @@ def _pin_host_tensor_exact(tensor: torch.Tensor) -> None:
 
 
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
-    """TP-sharded FP8 PLE table split between device memory and pinned host.
+    """TP-sharded PLE table split between device memory and pinned host.
+
+    Storage is FP8 with a global scale, or the checkpoint's unquantized
+    BF16/FP16 dtype; placement, loading and the UVA gather are shared and only
+    the gather kernel differs. The disk tier and the PLE offload worker's
+    remote rows carry FP8 bytes only, so unquantized storage is limited to the
+    device and pinned-host tiers and is rejected before any table is built
+    when a disk tier is requested.
 
     The base embedding is constructed on the meta device, so nothing is
     allocated up front. The real tables are built lazily on the first
@@ -691,10 +792,14 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     ) -> None:
         if not is_pin_memory_available():
             raise RuntimeError("Qwen4Exp PLE host offload requires pinned host memory")
-        if not isinstance(quant_method, Qwen4ExpPLEFp8EmbeddingMethod):
+        if not isinstance(
+            quant_method,
+            (Qwen4ExpPLEFp8EmbeddingMethod, Qwen4ExpPLERawEmbeddingMethod),
+        ):
             raise NotImplementedError(
-                "Qwen4Exp pinned-host PLE currently requires FP8 checkpoint storage"
+                "Qwen4Exp pinned-host PLE requires FP8 or unquantized storage"
             )
+        self._is_fp8_storage = isinstance(quant_method, Qwen4ExpPLEFp8EmbeddingMethod)
 
         with torch.device("meta"):
             super().__init__(
@@ -737,17 +842,30 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         )
         placeholder._vllm_keep_on_cpu = True
         self.weight = placeholder
-        self.weight_scale = create_fp8_scale_parameter(
-            PerTensorScaleParameter,
-            [self.num_embeddings_per_partition],
-            self.embedding_dim,
-            None,
-            self.weight_loader,
-            scale_dtype=params_dtype,
-        )
+        self.weight_scale: torch.Tensor | None
+        if self._is_fp8_storage:
+            self.weight_scale = create_fp8_scale_parameter(
+                PerTensorScaleParameter,
+                [self.num_embeddings_per_partition],
+                self.embedding_dim,
+                None,
+                self.weight_loader,
+                scale_dtype=params_dtype,
+            )
+        else:
+            # Unquantized storage carries no global scale.
+            self.weight_scale = None
         self._accelerator_weight_views: dict[int, torch.Tensor] = {}
         self._accelerator_weight_ptrs: dict[int, int] = {}
-        self._output_dtype = self.weight_scale.dtype
+        # FP8 rows are emitted at the scale dtype, unquantized rows as stored.
+        self._output_dtype = (
+            self.weight_scale.dtype
+            if self.weight_scale is not None
+            else self._meta_weight_dtype
+        )
+        # Every placement figure is in bytes of the storage dtype: one per
+        # element for FP8, two for an unquantized BF16/FP16 table.
+        self._row_bytes = self.embedding_dim * meta_weight.element_size()
         self._device_rows = 0
         self._host_rows = 0
         self._disk_rows = 0
@@ -839,10 +957,27 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         the rows beyond device and host are read from the mapped checkpoint on
         disk -- instead of overcommitting the device.
         """
-        row_bytes = getattr(self, "_storage_dim", self.embedding_dim)
+        # Packed GGUF tables set _storage_dim; resident tables carry their
+        # storage row bytes; anything else is one byte per element (FP8).
+        row_bytes = getattr(
+            self, "_storage_dim", getattr(self, "_row_bytes", self.embedding_dim)
+        )
         total_rows = self._meta_weight_shape[0]
         table_bytes = total_rows * row_bytes
         runtime = get_current_vllm_config_or_none()
+        if not getattr(self, "_is_fp8_storage", True) and (
+            ple_cascade_configured()
+            or (runtime is not None and runtime.kernel_config.ple_disk_only)
+        ):
+            # The disk tier is read by the PLE offload worker as raw FP8 bytes
+            # and dequantized with the global scale; an unquantized table has
+            # neither, so it must not be split onto that tier.
+            raise NotImplementedError(
+                "Qwen4Exp unquantized PLE storage "
+                f"({self._meta_weight_dtype}) supports the device and "
+                "pinned-host tiers only; disable the PLE disk tier "
+                "(kernel_config.ple_disk_cascade / ple_disk_only)."
+            )
         if runtime and runtime.kernel_config.ple_disk_only:
             return plan_ple_placement(
                 total_rows=total_rows,
@@ -896,7 +1031,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         return placement
 
     def materialize_tables(self) -> None:
-        """Allocate the device and host parts of the FP8 table (idempotent)."""
+        """Allocate the device and host parts of the table (idempotent)."""
         if self.ple_device_table is not None:
             return
         device = torch.device("cuda", torch.accelerator.current_device_index())
@@ -926,14 +1061,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         logger.info(
             "Qwen4Exp PLE table placement: %d of %d rows in device memory "
             "(%s), %d rows in pinned host memory (%s), %d rows on the disk "
-            "tier (%s)",
+            "tier (%s), storage=%s",
             placement.vram_rows,
             placement.total_rows,
-            format_gib(placement.vram_rows * self.embedding_dim),
+            format_gib(placement.vram_rows * self._row_bytes),
             placement.host_rows,
-            format_gib(placement.host_rows * self.embedding_dim),
+            format_gib(placement.host_rows * self._row_bytes),
             placement.disk_rows,
-            format_gib(placement.disk_rows * self.embedding_dim),
+            format_gib(placement.disk_rows * self._row_bytes),
+            self._meta_weight_dtype,
         )
 
     def load_shard(
@@ -945,6 +1081,20 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         tp_end: int,
     ) -> int:
         """Copy one checkpoint shard into whichever resident tier owns its rows."""
+        # The copy below would cast E4M3 rows to floating point, or the reverse,
+        # without an error and without the global scale. Stop when the metadata
+        # the table was built from does not describe the stored rows. A packed
+        # GGUF table has no such flag and loads through its own weight_loader.
+        is_fp8 = getattr(self, "_is_fp8_storage", None)
+        expected = (torch.float8_e4m3fn,) if is_fp8 else tuple(_TRITON_STORAGE_DTYPES)
+        if is_fp8 is not None and loaded_weight.dtype not in expected:
+            raise ValueError(
+                f"{self.layer_name}: the checkpoint stores PLE rows as "
+                f"{loaded_weight.dtype}, but its metadata selected a "
+                f"{self._meta_weight_dtype} table. The quantization config has "
+                "to leave an unquantized table out, and an E4M3 table has to be "
+                "declared by it or by ple_embedding_dtype='float8_e4m3fn'."
+            )
         self.materialize_tables()
         assert self.ple_device_table is not None
         assert self.ple_host_storage is not None
@@ -1035,7 +1185,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     def embedding_lookup(
         self, input_: torch.Tensor, remote_rows: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """Gather FP8 rows from the device/host split, emit scaled values.
+        """Gather rows from the device/host split (FP8 rows come out scaled).
 
         Both gathers always run: branching on whether any id falls into the
         host half would need a device-to-host sync on every decode step. The
@@ -1062,6 +1212,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 "Qwen4Exp PLE rows live on the disk tier, but the lookup got "
                 "no rows from the PLE offload worker"
             )
+        if remote_rows is not None and self.weight_scale is None:
+            raise RuntimeError(
+                "Qwen4Exp PLE offload worker rows are raw FP8 bytes; unquantized "
+                "PLE storage cannot merge them"
+            )
         flat_ids = input_.reshape(-1)
         on_remote = None
         if remote_rows is not None:
@@ -1074,14 +1229,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         )
         out_flat = output.reshape(-1, self.embedding_dim)
         if self._host_rows == 0 or self._device_rows == 0:
-            torch.ops.vllm.qwen4_exp_ple_pinned_gather(
-                flat_ids,
-                out_flat,
-                self.weight_scale,
-                self.layer_name,
-                self._host_rows != 0,
-                self.embedding_dim,
-            )
+            self._gather_rows(flat_ids, out_flat, self._host_rows != 0)
         else:
             boundary = self._device_rows
             on_host = flat_ids >= boundary
@@ -1089,22 +1237,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             device_ids = torch.where(on_host, zero, flat_ids)
             host_ids = torch.where(on_host, flat_ids - boundary, zero)
             host_out = torch.empty_like(out_flat)
-            torch.ops.vllm.qwen4_exp_ple_pinned_gather(
-                device_ids,
-                out_flat,
-                self.weight_scale,
-                self.layer_name,
-                False,
-                self.embedding_dim,
-            )
-            torch.ops.vllm.qwen4_exp_ple_pinned_gather(
-                host_ids,
-                host_out,
-                self.weight_scale,
-                self.layer_name,
-                True,
-                self.embedding_dim,
-            )
+            self._gather_rows(device_ids, out_flat, False)
+            self._gather_rows(host_ids, host_out, True)
             out_flat.copy_(torch.where(on_host.unsqueeze(-1), host_out, out_flat))
         if on_remote is not None:
             assert remote_rows is not None
@@ -1124,6 +1258,28 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             )
             out_flat.copy_(torch.where(on_remote.unsqueeze(-1), remote_out, out_flat))
         return output
+
+    def _gather_rows(
+        self, ids: torch.Tensor, out: torch.Tensor, use_host_table: bool
+    ) -> None:
+        """Gather from one half of the table with the op for its storage."""
+        if self.weight_scale is None:
+            torch.ops.vllm.qwen4_exp_ple_pinned_gather_raw(
+                ids,
+                out,
+                self.layer_name,
+                use_host_table,
+                self.embedding_dim,
+            )
+        else:
+            torch.ops.vllm.qwen4_exp_ple_pinned_gather(
+                ids,
+                out,
+                self.weight_scale,
+                self.layer_name,
+                use_host_table,
+                self.embedding_dim,
+            )
 
 
 class Qwen4ExpNGramEmbedding(PleOffloadLayer):
@@ -1216,7 +1372,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         padded_vocab_size = ((offset + divisor - 1) // divisor) * divisor
         embedding_prefix = f"{prefix}.ngram_embedding"
         ple_storage_dtype = str(
-            getattr(config, "ple_embedding_dtype", "")
+            getattr(config, "ple_embedding_dtype", "") or ""
         ).removeprefix("torch.")
         quant_method = _get_ple_embedding_quant_method(
             quant_config,
@@ -1321,9 +1477,14 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             )
         elif _should_use_pinned_host_ple(config):
             if quant_method is None:
-                raise NotImplementedError(
-                    "Qwen4Exp pinned-host PLE requires FP8 checkpoint storage"
-                )
+                if ple_storage_dtype not in _RAW_PLE_STORAGE_NAMES:
+                    raise NotImplementedError(
+                        "Qwen4Exp pinned-host PLE does not support "
+                        f"ple_embedding_dtype={ple_storage_dtype!r}"
+                    )
+                # Checkpoint ships the table unquantized: keep it on the same
+                # pinned-host UVA path at the model dtype (2 bytes/element).
+                quant_method = Qwen4ExpPLERawEmbeddingMethod()
             self.ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 padded_vocab_size,
                 self.head_dim,
@@ -1881,10 +2042,16 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
         output_buffer: torch.Tensor | None = None,
+        *,
+        ngram_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         num_tokens = input_ids.shape[0]
-        if is_offload_process():
+        if ngram_ids is not None:
+            # The caller ran qwen4_exp_compute_ple_ngram_ids for this request
+            # layout already (qwen4_exp_ple_prefetch_finish).
+            pass
+        elif is_offload_process():
             ngram_ids = self.compute_ngram_ids(
                 input_ids,
                 query_start_loc,
@@ -3234,6 +3401,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         table = getattr(ple_emb, "ngram_embedding", None)
         if not isinstance(table, Qwen4ExpPinnedHostEmbedding):
             return False
+        if _ple_prefetch_storage(table) is None:
+            # No prefetch gather reads this table's rows (packed GGUF, or an
+            # unquantized dtype other than FP16): keep the synchronous lookup.
+            return False
         if getattr(ple_emb, "_is_cpu_offloaded", False):
             return bool(
                 (ple_policy().hybrid or getattr(ple_emb, "_pinned_decode", False))
@@ -3275,12 +3446,30 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             and not hc_sequence_parallel
             and hasattr(self.ple_embedding, "embedding_dim")
         ):
+            # Without a pending prefetch the finish op takes the synchronous
+            # lookup. Its IDs depend on the request layout, which a PIECEWISE
+            # graph is not keyed by, so they stay behind the splitting op as
+            # in the lookup's own forward; the finish op, which is captured,
+            # only gathers from them. The ID op does nothing while this
+            # forward's prefetch is pending.
+            ngram_ids = input_ids.new_empty(
+                (input_ids.shape[0], self.ple_embedding.ngram_heads),
+                dtype=torch.long,
+            )
+            torch.ops.vllm.qwen4_exp_compute_ple_ngram_ids(
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                ngram_ids,
+                self.prefix,
+            )
             embeddings = torch.ops.vllm.qwen4_exp_ple_prefetch_finish(
                 prefetch_token,
                 hidden_states,
                 input_ids,
                 query_start_loc,
                 ngram_context,
+                ngram_ids,
                 self.prefix,
                 self.ple_embedding.embedding_dim,
             )
@@ -3991,6 +4180,10 @@ def qwen4_exp_compute_ple_ngram_ids(
 ) -> None:
     """Compute request-dependent PLE IDs outside PIECEWISE CUDA graphs."""
     layer = get_forward_context().no_compile_layers[layer_name]
+    if _ple_prefetch_pending(layer) is not None:
+        # This forward's prefetch gathered the rows from IDs of its own, and
+        # the finish op that follows does not read ``output``.
+        return
     ngram_ids = layer.ple_embedding.compute_ngram_ids(
         input_ids,
         query_start_loc,
@@ -4054,6 +4247,54 @@ def qwen4_exp_ple_pinned_gather_fake(
     return
 
 
+def qwen4_exp_ple_pinned_gather_raw(
+    input_ids: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+    use_host_table: bool,
+    embedding_dim: int,
+) -> None:
+    if input_ids.numel() == 0:
+        return
+    storage_dtype = _TRITON_STORAGE_DTYPES.get(output.dtype)
+    if storage_dtype is None:
+        raise NotImplementedError(
+            f"Qwen4Exp pinned-host PLE raw gather does not support {output.dtype}"
+        )
+    # Same contract as qwen4_exp_ple_pinned_gather: the table pointer is
+    # resolved here, inside the opaque op, never traced into a graph.
+    table = get_forward_context().no_compile_layers[layer_name]
+    if use_host_table:
+        device_index = (
+            torch.accelerator.current_device_index()
+            if input_ids.device.index is None
+            else input_ids.device.index
+        )
+        weight_ptr = table._accelerator_weight_ptrs[device_index]
+    else:
+        weight_ptr = table._device_table_ptr
+    block_d = triton.next_power_of_2(embedding_dim)
+    _gather_ple_raw_from_pinned_kernel[(input_ids.numel(),)](
+        weight_ptr,
+        input_ids,
+        output,
+        embedding_dim=embedding_dim,
+        BLOCK_D=block_d,
+        STORAGE_DTYPE=getattr(tl, storage_dtype),
+        num_warps=4,
+    )
+
+
+def qwen4_exp_ple_pinned_gather_raw_fake(
+    input_ids: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+    use_host_table: bool,
+    embedding_dim: int,
+) -> None:
+    return
+
+
 def qwen4_exp_ple_fp8_bytes_dequant(
     input_bytes: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -4101,6 +4342,14 @@ direct_register_custom_op(
 
 
 direct_register_custom_op(
+    op_name="qwen4_exp_ple_pinned_gather_raw",
+    op_func=qwen4_exp_ple_pinned_gather_raw,
+    mutates_args=["output"],
+    fake_impl=qwen4_exp_ple_pinned_gather_raw_fake,
+)
+
+
+direct_register_custom_op(
     op_name="qwen4_exp_ple_fp8_bytes_dequant",
     op_func=qwen4_exp_ple_fp8_bytes_dequant,
     mutates_args=["output"],
@@ -4109,6 +4358,106 @@ direct_register_custom_op(
 
 
 _PLE_PREFETCH_MAX_TOKENS = 64
+
+
+def _ple_prefetch_storage(table: object) -> str | None:
+    """Row format the async pinned-host prefetch can gather from ``table``.
+
+    "fp8": E4M3 bytes with the global checkpoint scale. "raw": unquantized
+    FP16 rows, emitted as stored. None for everything else, so the prefetch
+    declines and the synchronous lookup runs: a packed GGUF table subclasses
+    the pinned-host embedding but holds codebook bytes and no storage flag,
+    and an unquantized BF16/FP32 table is not what the FP16 prefetch buffer
+    carries. A table has to state its storage; it is never inferred from a
+    missing scale.
+    """
+    if not isinstance(table, Qwen4ExpPinnedHostEmbedding):
+        return None
+    is_fp8 = getattr(table, "_is_fp8_storage", None)
+    scale = getattr(table, "weight_scale", None)
+    if (
+        is_fp8 is True
+        and scale is not None
+        and table._meta_weight_dtype == torch.float8_e4m3fn
+    ):
+        return "fp8"
+    if (
+        is_fp8 is False
+        and scale is None
+        and table._meta_weight_dtype == torch.float16
+        and table._output_dtype == torch.float16
+    ):
+        return "raw"
+    return None
+
+
+def _ple_prefetch_admission(table: object) -> str | None:
+    """Storage of a table the async prefetch may gather now, else None.
+
+    Besides a storage a prefetch gather reads, the whole table has to sit in
+    pinned host memory (no device rows, no disk tier) and emit FP16.
+    """
+    storage = _ple_prefetch_storage(table)
+    if (
+        storage is None
+        or not isinstance(table, Qwen4ExpPinnedHostEmbedding)
+        or table._disk_rows != 0
+        or table._host_rows == 0
+        or table._device_rows != 0
+        or table._output_dtype != torch.float16
+    ):
+        return None
+    return storage
+
+
+def _ple_prefetch_gather_rows(
+    storage: str,
+    table: Qwen4ExpPinnedHostEmbedding,
+    host_ptr: int,
+    flat_ids: torch.Tensor,
+    flat_mask: torch.Tensor | None,
+    out_flat: torch.Tensor,
+) -> bool:
+    """Gather the prefetched rows with the kernel for the table's storage.
+
+    Returns True when the gather already zeroed the rows other ranks own.
+    """
+    if storage == "raw":
+        # The synchronous lookup's own gather (_gather_rows): same function,
+        # kernel and constants, so these are the rows it would have returned.
+        qwen4_exp_ple_pinned_gather_raw(
+            flat_ids, out_flat, table.layer_name, True, table.embedding_dim
+        )
+        return False
+    if storage != "fp8":
+        raise NotImplementedError(
+            f"Qwen4Exp PLE prefetch has no gather for {storage!r} storage"
+        )
+    if (
+        hasattr(torch.ops._C, "qwen38_ple_gather_pinned_fp8_sm70_out")
+        and table.embedding_dim % 16 == 0
+        and 128 % (table.embedding_dim // 16) == 0
+        and int(host_ptr) % 16 == 0
+    ):
+        torch.ops._C.qwen38_ple_gather_pinned_fp8_sm70_out(
+            int(host_ptr),
+            flat_ids,
+            flat_mask,
+            table.weight_scale,
+            out_flat,
+        )
+        return True
+    block_d = triton.next_power_of_2(table.embedding_dim)
+    _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
+        host_ptr,
+        flat_ids,
+        table.weight_scale,
+        out_flat,
+        embedding_dim=table.embedding_dim,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return False
 
 
 def _ensure_ple_prefetch_state(
@@ -4125,8 +4474,43 @@ def _ensure_ple_prefetch_state(
                 (_PLE_PREFETCH_MAX_TOKENS, emb_dim), dtype=dtype, device=device
             ),
             "active": False,
+            "owner": None,
         }
         layer._sm70_ple_prefetch_state = state
+    return state
+
+
+def _ple_prefetch_splits_across_graphs(forward_context: ForwardContext) -> bool:
+    """Whether the prefetch start and finish ops land in different CUDA graphs.
+
+    Layer 0 runs between the two ops and holds graph-splitting ops (its
+    attention), so a PIECEWISE forward captures and replays them in separate
+    graphs with eager ops in between. Work the start op forked onto the
+    auxiliary stream would still be unjoined when its graph's capture ends
+    (cudaErrorStreamCaptureUnjoined), and the n-gram IDs it computes depend
+    on the request layout, which such a graph is not keyed by. An eager
+    forward and a FULL graph, which is captured around the whole forward with
+    NONE or FULL in the context, keep both ops in one stream context.
+    """
+    return forward_context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+
+
+def _ple_prefetch_pending(layer: object) -> dict | None:
+    """State of a prefetch the current forward started and has not consumed.
+
+    Anything else is dropped: a flag another forward left behind (it never
+    reached its finish op), and any flag in a PIECEWISE forward, where the
+    start op forks nothing and its body does not run on replay to clear one.
+    """
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is None or not state.get("active", False):
+        return None
+    forward_context = get_forward_context()
+    owned = state.get("owner") is forward_context
+    if not owned or _ple_prefetch_splits_across_graphs(forward_context):
+        state["active"] = False
+        state["owner"] = None
+        return None
     return state
 
 
@@ -4138,10 +4522,18 @@ def qwen4_exp_ple_prefetch_start(
 ) -> torch.Tensor:
     """Overlap pinned-host PLE PCIe gather on an aux CUDA stream with Layer 0."""
     token = input_ids.new_empty((1,), dtype=torch.uint8)
-    layer = get_forward_context().no_compile_layers[layer_name]
+    forward_context = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
     state = getattr(layer, "_sm70_ple_prefetch_state", None)
     if state is not None:
         state["active"] = False
+        state["owner"] = None
+    if _ple_prefetch_splits_across_graphs(forward_context):
+        logger.info_once(
+            "SM70 Layer-0/Layer-1 async PLE prefetch is not used in PIECEWISE "
+            "CUDA graphs; they take the synchronous lookup."
+        )
+        return token
     ids_1d = input_ids.reshape(-1)
     m = int(ids_1d.shape[0])
     if (
@@ -4154,13 +4546,8 @@ def qwen4_exp_ple_prefetch_start(
         return token
     ple_emb = layer.ple_embedding
     table = getattr(ple_emb, "ngram_embedding", None)
-    if (
-        not isinstance(table, Qwen4ExpPinnedHostEmbedding)
-        or table._disk_rows != 0
-        or table._host_rows == 0
-        or table._device_rows != 0
-        or table._output_dtype != torch.float16
-    ):
+    storage = _ple_prefetch_admission(table)
+    if storage is None or not isinstance(table, Qwen4ExpPinnedHostEmbedding):
         return token
     # Skip if offload worker owns this forward (non-decode-graph prefill or cascade).
     if getattr(ple_emb, "_is_cpu_offloaded", False):
@@ -4211,38 +4598,19 @@ def qwen4_exp_ple_prefetch_start(
         flat_mask = (
             input_mask.reshape(-1).contiguous() if input_mask is not None else None
         )
-        if (
-            hasattr(torch.ops._C, "qwen38_ple_gather_pinned_fp8_sm70_out")
-            and table.embedding_dim % 16 == 0
-            and 128 % (table.embedding_dim // 16) == 0
-            and int(host_ptr) % 16 == 0
-        ):
-            torch.ops._C.qwen38_ple_gather_pinned_fp8_sm70_out(
-                int(host_ptr),
-                flat_ids,
-                flat_mask,
-                table.weight_scale,
-                out_flat,
+        masked = _ple_prefetch_gather_rows(
+            storage, table, host_ptr, flat_ids, flat_mask, out_flat
+        )
+        if input_mask is not None and not masked:
+            out_slice.view(m, ple_emb.ngram_heads, table.embedding_dim).masked_fill_(
+                input_mask.unsqueeze(-1), 0
             )
-        else:
-            block_d = triton.next_power_of_2(table.embedding_dim)
-            _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
-                host_ptr,
-                flat_ids,
-                table.weight_scale,
-                out_flat,
-                embedding_dim=table.embedding_dim,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            if input_mask is not None:
-                out_slice.view(
-                    m, ple_emb.ngram_heads, table.embedding_dim
-                ).masked_fill_(input_mask.unsqueeze(-1), 0)
         state["ev_done"].record(aux_stream)
     state["active"] = True
+    state["owner"] = forward_context
     logger.info_once(
-        "SM70 Layer-0/Layer-1 async PLE pinned-host gather overlap enabled."
+        "SM70 Layer-0/Layer-1 async PLE pinned-host gather overlap enabled (%s rows).",
+        storage,
     )
     return token
 
@@ -4263,14 +4631,16 @@ def qwen4_exp_ple_prefetch_finish(
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
+    ngram_ids: torch.Tensor,
     layer_name: str,
     embedding_dim: int,
 ) -> torch.Tensor:
     del prefetch_token, embedding_dim
     layer = get_forward_context().no_compile_layers[layer_name]
-    state = getattr(layer, "_sm70_ple_prefetch_state", None)
-    if state is not None and state.get("active", False):
+    state = _ple_prefetch_pending(layer)
+    if state is not None:
         state["active"] = False
+        state["owner"] = None
         m = int(input_ids.reshape(-1).shape[0])
         torch.cuda.current_stream(hidden_states.device).wait_event(state["ev_done"])
         out_slice = state["buf"][:m]
@@ -4278,11 +4648,14 @@ def qwen4_exp_ple_prefetch_finish(
         if table.tp_size > 1:
             return tensor_model_parallel_all_reduce(out_slice)
         return out_slice.clone()
+    # ngram_ids were filled by the splitting op in front of this one, so a
+    # graph that captures this lookup holds nothing of the request layout.
     return layer.ple_embedding(
         hidden_states,
         input_ids,
         query_start_loc,
         ngram_context,
+        ngram_ids=ngram_ids,
     )
 
 
@@ -4292,10 +4665,11 @@ def qwen4_exp_ple_prefetch_finish_fake(
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
+    ngram_ids: torch.Tensor,
     layer_name: str,
     embedding_dim: int,
 ) -> torch.Tensor:
-    del prefetch_token, query_start_loc, ngram_context, layer_name
+    del prefetch_token, query_start_loc, ngram_context, ngram_ids, layer_name
     return hidden_states.new_empty(
         (input_ids.reshape(-1).shape[0], embedding_dim),
         dtype=hidden_states.dtype,

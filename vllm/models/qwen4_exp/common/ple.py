@@ -3,7 +3,7 @@
 """Common Qwen4Exp PLE helpers."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
@@ -632,6 +632,7 @@ def apply_sm70_ple_defaults(
     tp_size: int,
     *,
     offload_mode: str = "auto",
+    unquantized: Callable[[], str | None] = lambda: None,
 ) -> tuple[str, float | None]:
     """Choose full pinned-host or disk-mmap PLE placement for SM70.
 
@@ -641,9 +642,24 @@ def apply_sm70_ple_defaults(
     - ``"auto"``: Use full pinned-host RAM when cgroup-aware available memory
       and RLIMIT_MEMLOCK safely accommodate it; otherwise fall back directly
       to disk-mmap offload without spilling PLE rows into GPU VRAM.
+
+    ``unquantized`` describes a table the disk tier cannot read, or returns
+    None. ``"disk"`` is refused for such a table, and ``"auto"`` falls back to
+    a split between device and pinned host memory (``"split"``, no default
+    written): measured, or by ``VLLM_QWEN4EXP_PLE_HOST_GIB`` when it is set.
     """
     mode = (offload_mode or "auto").strip().lower()
     if mode == "disk":
+        storage = unquantized()
+        if storage is not None:
+            raise ValueError(
+                "--ple-offload disk is not supported for this checkpoint: the "
+                "disk tier reads raw E4M3 or packed GGUF rows, and its PLE "
+                f"table is neither ({storage}). Use ram (the whole table in "
+                "pinned host memory) or auto (the same when host memory holds "
+                "it, else a split with device memory; "
+                "VLLM_QWEN4EXP_PLE_HOST_GIB sets the host share per rank)."
+            )
         defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
         defaults["VLLM_PLE_CPU_OFFLOAD"] = "1"
         defaults["VLLM_PLE_DISK_OFFLOAD"] = "1"
@@ -664,6 +680,15 @@ def apply_sm70_ple_defaults(
         if "VLLM_QWEN4EXP_PLE_HOST_GIB" not in defaults:
             defaults["VLLM_QWEN4EXP_PLE_HOST_GIB"] = str(full_pinned_gib)
         return "pinned", full_pinned_gib
+    if unquantized() is not None:
+        if "VLLM_QWEN4EXP_PLE_HOST_GIB" not in defaults:
+            logger.info_once(
+                "Splitting the unquantized PLE table between device and pinned "
+                "host memory (ple_offload=auto): the host cannot pin all of it "
+                "(available memory or RLIMIT_MEMLOCK), and it has no disk tier. "
+                "Set VLLM_QWEN4EXP_PLE_HOST_GIB to choose the host share per rank."
+            )
+        return "split", None
     defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
     defaults["VLLM_PLE_CPU_OFFLOAD"] = "1"
     defaults["VLLM_PLE_DISK_OFFLOAD"] = "1"

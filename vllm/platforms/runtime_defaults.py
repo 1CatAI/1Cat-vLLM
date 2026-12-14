@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.config import ParallelConfig, VllmConfig
 
 import os
@@ -119,6 +122,7 @@ def _apply_sm70_qwen38_disk_ple_defaults(
     defaults,
     model: str | None = None,
     offload_mode: str = "auto",
+    unquantized: Callable[[], str | None] = lambda: None,
 ) -> tuple[str, float | None]:
     """Select full pinned-host or disk-mmap PLE placement for SM70.
 
@@ -127,6 +131,8 @@ def _apply_sm70_qwen38_disk_ple_defaults(
     decode and prefill gather from pinned-host shards without spawning a
     disk-backed PleOffloadWorker. Otherwise falls back to disk-mmap offload
     (~1.5 GiB row cache, 0 GiB GPU VRAM) and initializes the offload IPC path.
+    A table that ``unquantized`` describes has no disk tier and is split between
+    device and pinned host memory instead.
     """
     from vllm.models.qwen4_exp.common.ple import apply_sm70_ple_defaults
 
@@ -135,8 +141,9 @@ def _apply_sm70_qwen38_disk_ple_defaults(
         model,
         parallel_config.tensor_parallel_size,
         offload_mode=offload_mode,
+        unquantized=unquantized,
     )
-    if mode != "pinned":
+    if mode == "disk":
         # ParallelConfig is validated before these model-aware defaults are
         # applied, so initialize the endpoint that its validator would have
         # created for an explicit PLE configuration.
@@ -266,6 +273,7 @@ def apply_runtime_policy_defaults(self):
     from vllm.config.policy_defaults import PolicyDefaults
     from vllm.model_executor.models.runtime_defaults import (
         _is_sm70_qwen38_decode_compile_contract,
+        unquantized_ple_storage,
     )
     from vllm.platforms import current_platform
 
@@ -488,7 +496,8 @@ def apply_runtime_policy_defaults(self):
             )
         ):
             # Host KV already holds history in pinned memory, so auto mode
-            # keeps PLE on disk unless the user explicitly requested --ple-offload ram.
+            # keeps PLE on disk unless the user explicitly requested --ple-offload ram
+            # or the table is unquantized and has no disk tier.
             host_kv = self.kernel_config.qsa_host_kv
             ple_offload_mode = getattr(self.offload_config, "ple_offload", "auto")
             ple_mode, host_gib = _apply_sm70_qwen38_disk_ple_defaults(
@@ -496,10 +505,15 @@ def apply_runtime_policy_defaults(self):
                 defaults=defaults,
                 model=(
                     None
-                    if (host_kv and ple_offload_mode == "auto")
+                    if (
+                        host_kv
+                        and ple_offload_mode == "auto"
+                        and unquantized_ple_storage(self) is None
+                    )
                     else self.model_config.model
                 ),
                 offload_mode=ple_offload_mode,
+                unquantized=partial(unquantized_ple_storage, self),
             )
             if ple_mode == "pinned":
                 logger.info_once(
@@ -509,7 +523,7 @@ def apply_runtime_policy_defaults(self):
                     ple_offload_mode,
                     host_gib if host_gib is not None else "auto",
                 )
-            else:
+            elif ple_mode == "disk":
                 logger.info_once(
                     "Enabled disk-mmap PLE (ple_offload=%s): bounded row cache "
                     "(~1.5 GiB host RAM, 0.0 GiB GPU VRAM, no pinned table).",
@@ -538,6 +552,7 @@ def apply_runtime_policy_defaults(self):
                 defaults=defaults,
                 model=self.model_config.model,
                 offload_mode=ple_offload_mode,
+                unquantized=partial(unquantized_ple_storage, self),
             )
             logger.info_once(
                 "Applied explicit --ple-offload %s placement (mode=%s, host_gib=%s).",

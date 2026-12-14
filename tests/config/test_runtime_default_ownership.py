@@ -10,6 +10,12 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+# The dual-compile defaults classify the checkpoint's PLE storage, which
+# imports the PLE layer and the quantization configs while these tests replace
+# the platform; import them first so they bind the real one.
+import vllm.model_executor.layers.quantization.gguf  # noqa: F401
+import vllm.model_executor.layers.quantization.modelopt  # noqa: F401
+import vllm.models.qwen4_exp.nvidia.ple_layer  # noqa: F401
 from vllm import envs
 from vllm.config import (
     AttentionConfig,
@@ -56,6 +62,9 @@ def engine(*, model="qwen", tp=4, pp=1, spec=None, **graph):
         head_dim=256,
         hidden_size=5120,
         ple_layer_ids=[0, 1],
+        # The dual-compile lane and its PLE defaults apply to raw E4M3 or
+        # packed GGUF tables, so the checkpoint has to declare its storage.
+        ple_embedding_dtype="float8_e4m3fn",
     )
     architecture = "Glm5NextForCausalLM" if model == "glm" else "Qwen4ExpForCausalLM"
     model_cfg = NS(
@@ -80,6 +89,8 @@ def engine(*, model="qwen", tp=4, pp=1, spec=None, **graph):
         )
     cfg = NS(
         model_config=model_cfg,
+        # No quantization config: the text config above declares the storage.
+        quant_config=None,
         speculative_config=spec,
         parallel_config=parallel,
         kernel_config=KernelConfig(),
