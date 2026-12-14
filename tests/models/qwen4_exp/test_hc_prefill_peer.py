@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -289,6 +290,40 @@ def test_peer_borrows_only_the_current_engines_owner(monkeypatch):
         )
         assert torch.all(peer._combine_norm(*args)[0] == number)
     assert calls == [1, 2, 1]
+
+
+def test_h2048_waits_for_tp_before_first_weight_gather_per_engine(monkeypatch):
+    calls = []
+    ops = Mock()
+    ops.hc_p2p_unpack_gather_weights_h2048.side_effect = lambda *args: calls.append(
+        "gather"
+    )
+    monkeypatch.setattr(torch.ops, "vllm_sm70_fn_prefill", ops)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+
+    x = torch.zeros(1, 8, dtype=torch.half)
+    for _ in range(2):
+        owner = Mock(
+            hidden_size=2048,
+            device=x.device,
+            _prev_dyn_key=None,
+            _next_dyn_after={},
+            _prefetched_dyn_key=None,
+            _w_buf_idx=0,
+            full_down_bufs=[x],
+            full_up_bufs=[x],
+            w_ptrs=(),
+            w_sync=(),
+            _w_free_events=[Mock()],
+            _async_w_enabled=False,
+        )
+        owner.group.barrier.side_effect = lambda: calls.append("barrier")
+        owner._h2048_pack_mode.return_value = 0
+        for down in (x, x, x.clone()):
+            peer.HcPrefillPeerRuntime.project_sequence_rows(
+                owner, x, down, x, (0, 1, 2, 3)
+            )
+    assert calls == ["barrier", "gather", "gather", "gather"] * 2
 
 
 def test_peer_release_closes_only_owned_ipc_mappings_once(monkeypatch):

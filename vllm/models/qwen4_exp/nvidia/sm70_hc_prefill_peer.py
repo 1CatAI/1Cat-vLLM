@@ -719,7 +719,11 @@ class HcPrefillPeerRuntime:
                 o2,
                 o3,
             )
-            if self._prev_dyn_key is not None and self._prev_dyn_key != cur_dyn_key:
+            if self._prev_dyn_key is None:
+                # AOT cache hits can reach the first gather while another TP rank
+                # is still compiling. Wait on the CPU before the GPU timeout starts.
+                self.group.barrier()
+            elif self._prev_dyn_key != cur_dyn_key:
                 self._next_dyn_after[self._prev_dyn_key] = (
                     down,
                     up,
