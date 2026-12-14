@@ -123,6 +123,28 @@ def _xml(payload):
     )
 
 
+@pytest.mark.parametrize("streamed_call", [("wire-id", "first"), ("wire-id", "second")])
+def test_finish_keeps_streamed_args_when_reconciliation_is_impossible(streamed_call):
+    """A stream that cannot be extended is closed, not turned into a 500.
+
+    Streaming and finish-time parsing may disagree (e.g. the model repeats a
+    parameter); the arguments already sent to the client cannot be rewritten,
+    so the response must keep them instead of aborting the whole stream.
+    """
+    request = _request()
+    parser = Qwen3CoderToolParser(_tokenizer(), tools=request.tools)
+    payload = {"nested": {"x": 1}}
+    streamed = '{"payload": 1}'
+    seen = {0: StreamedToolCall(streamed_call[0], streamed_call[1], [streamed])}
+
+    result, complete = flush_tool_calls(parser, _xml(payload), request, None, seen)
+
+    assert complete and result is not None
+    record_tool_calls(result.tool_calls, seen)
+    # Nothing was appended: the client keeps exactly what it already received.
+    assert "".join(seen[0].arguments) == streamed
+
+
 def test_finish_uses_actual_wire_state_after_parser_state_reset():
     request = _request()
     parser = Qwen3CoderToolParser(_tokenizer(), tools=request.tools)
