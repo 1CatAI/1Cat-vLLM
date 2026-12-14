@@ -596,14 +596,19 @@ def apply_runtime_policy_defaults(self):
                 and self.speculative_config.method == "mtp"
             )
             if self.compilation_config.cudagraph_mode is None:
-                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget) or
-                # phase-pure MTP (decode and prefill are separated so piecewise
-                # mixed graphs are unused), keep FULL decode graphs while
-                # skipping PIECEWISE graphs to save ~350-550 MiB/GPU of graph
-                # memory without hurting decode throughput.
+                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget), keep
+                # FULL decode graphs while skipping PIECEWISE graphs to save
+                # ~350-550 MiB/GPU of graph memory without hurting decode
+                # throughput.
+                # Phase-pure MTP keeps the PIECEWISE graphs when VRAM is not
+                # tight. Its decode steps never use them, but its prompt
+                # steps of a captured size do: a short new prompt, and the
+                # tail of a prompt whose prefix is in the cache. Without
+                # them those steps run uncaptured and the first token takes
+                # two to three times as long (#1783).
                 self.compilation_config.cudagraph_mode = (
                     CUDAGraphMode.FULL_DECODE_ONLY
-                    if (tight_vram or phase_pure_mtp)
+                    if tight_vram
                     else CUDAGraphMode.FULL_AND_PIECEWISE
                 )
             if self.compilation_config.cudagraph_capture_sizes is None:
