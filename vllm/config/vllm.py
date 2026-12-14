@@ -35,7 +35,11 @@ from .cache import CacheConfig
 from .compilation import CompilationConfig, CompilationMode, CUDAGraphMode
 from .device import DeviceConfig
 from .ec_transfer import ECTransferConfig
-from .kernel import KernelConfig
+from .kernel import (
+    KernelConfig,
+    check_adaptive_verify_scheduling,
+    resolve_adaptive_verify,
+)
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVTransferConfig
 from .load import LoadConfig
@@ -1444,6 +1448,16 @@ class VllmConfig:
         logger.info_once(
             "Asynchronous scheduling is %s.",
             "enabled" if self.scheduler_config.async_scheduling else "disabled",
+        )
+        check_adaptive_verify_scheduling(
+            self.kernel_config, self.scheduler_config.async_scheduling
+        )
+        # The scheduler and the CUDA graph manager resolve the plan again; this
+        # call only rejects a bad setting before the model is loaded.
+        resolve_adaptive_verify(
+            self.speculative_config,
+            self.kernel_config,
+            self.num_speculative_tokens,
         )
         if envs.VLLM_ENABLE_MAMBA_PREFIX_ASYNC:
             logger.warning_once(

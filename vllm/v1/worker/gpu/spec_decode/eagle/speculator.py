@@ -11,7 +11,7 @@ import torch.nn as nn
 
 from vllm.config import SpeculativeConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.kernel import adaptive_mtp_min_k, is_adaptive_mtp_enabled
+from vllm.config.kernel import resolve_adaptive_verify
 from vllm.config.sm70_moe import unquantized_moe_policy
 from vllm.distributed.parallel_state import GraphCaptureContext
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -218,13 +218,13 @@ class EagleSpeculator(TargetSamplingHooks):
                 decode_query_len=1,
             )
             self.multistep_cudagraph_manager.pool = self.prefill_cudagraph_manager.pool
-            if is_adaptive_mtp_enabled(
-                self.speculative_config, self.num_speculative_steps
-            ):
-                k_min = adaptive_mtp_min_k(
-                    self.num_speculative_steps, self.speculative_config
-                )
-                for k in range(max(2, k_min), self.num_speculative_steps):
+            plan = resolve_adaptive_verify(
+                self.speculative_config,
+                self.vllm_config.kernel_config,
+                self.num_speculative_steps,
+            )
+            if plan is not None and plan.rule == "mtp_bands":
+                for k in range(plan.min_tokens, self.num_speculative_steps):
                     mgr = DecodeEagleCudaGraphManager(
                         self.vllm_config,
                         self.device,
