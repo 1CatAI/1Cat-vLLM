@@ -268,7 +268,8 @@ def _qsa_mqa_paged_kernel(
         if ORDERED_HEAD_SUM:
             # The SM70 64-column reference sums the four live heads from
             # left to right. A narrower tile otherwise changes that tree.
-            # Benchmark-only: exact but slower; runtime keeps the default.
+            # The SM70 multi-row launch uses it with four warps (issue 1789);
+            # every other launch keeps the default.
             tl.static_assert(NUM_HEADS == 4)
             h0 = tl.gather(scores, tl.full((BLOCK_N, 1), 0, tl.int32), 1).reshape(
                 (BLOCK_N,)
@@ -1351,6 +1352,18 @@ def qsa_mqa_paged(
     MAX_N = max(16, triton.next_power_of_2(q.shape[1]))
     # Tuned on GB300: larger row batches provide enough parallelism to reuse Q.
     tiles_per_program = 1 if q.shape[0] <= 32 else 8
+    # On SM70 the two-warp build of the multi-row scorer keeps 4088 bytes of
+    # local memory per thread, which the driver backs with about 504 MiB of
+    # device memory outside the allocator on its first launch. Four warps
+    # need none, and the ordered head sum keeps the scores of the 4 x 128
+    # FP16 shape exactly those of the two-warp tile (issue 1789).
+    sm70_multi_row_fp16 = (
+        not sm70_single_token
+        and current_platform.is_device_capability(70)
+        and q.dtype == torch.float16
+        and q.shape[1] == 4
+        and q.shape[2] == 128
+    )
 
     def _launch_qsa_mqa_paged() -> None:
         _qsa_mqa_paged_kernel[
@@ -1388,7 +1401,8 @@ def qsa_mqa_paged(
             STAGES=2,
             MAX_N=MAX_N,
             COMPRESS_RATIO=compress_ratio,
-            num_warps=2,
+            ORDERED_HEAD_SUM=sm70_multi_row_fp16,
+            num_warps=4 if sm70_multi_row_fp16 else 2,
         )
 
     try:
