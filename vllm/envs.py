@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     VLLM_SM70_PHASE_DECODE_SHARE: float
     VLLM_SM70_PHASE_MAX_WAIT_MS: float
     VLLM_SM70_PHASE_LOG_INTERVAL: int
+    VLLM_SM70_PLE_SEM_FORCE_FALLBACK: bool
     VLLM_KV_RETENTION_ABS_CAP: float
     VLLM_KV_RETENTION_ENABLED: bool
     VLLM_KV_RETENTION_GRACE: float
@@ -1690,6 +1691,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="False",
         automatic_conditions=(),
         acceleration_paths=("SM70 scheduler phase separation",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_PLE_SEM_FORCE_FALLBACK": env_var(
+        lambda: (
+            os.getenv("VLLM_SM70_PLE_SEM_FORCE_FALLBACK", "0").strip().lower()
+            not in ("", "0", "false", "no", "off")
+        ),
+        description=(
+            "Force the PLE offload semaphore onto its kernel flag fallback "
+            "even on devices that support stream memory operations. The "
+            "fallback is selected automatically where "
+            "CAN_USE_64_BIT_STREAM_MEM_OPS is 0; this only exists so the "
+            "fallback can be tested on supported hardware. Default OFF."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 PLE offload semaphore",),
         user_visible=True,
     ),
     "VLLM_SM70_PHASE_DECODE_SHARE": env_var(
@@ -23188,6 +23208,7 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_SM70_PHASE_DECODE_SHARE",
         "VLLM_SM70_PHASE_MAX_WAIT_MS",
         "VLLM_SM70_PHASE_LOG_INTERVAL",
+        "VLLM_SM70_PLE_SEM_FORCE_FALLBACK",
         "VLLM_KV_RETENTION_ABS_CAP",
         "VLLM_KV_RETENTION_ENABLED",
         "VLLM_KV_RETENTION_GRACE",
