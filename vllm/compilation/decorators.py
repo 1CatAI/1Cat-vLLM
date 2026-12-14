@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import os
 import sys
+import uuid
 from collections.abc import Callable, Generator
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 from unittest.mock import patch
@@ -697,8 +698,14 @@ def _support_torch_compile(
         try:
             os.makedirs(self._aot_cache_dir, exist_ok=True)
             # File saving should be atomic, so we will save to a temporary location
-            # first. Should be upstreamed to PyTorch 2.12 as well.
-            tmp_file = f"{self._aot_compilation_path}.{os.getpid()}.tmp"
+            # first. Should be upstreamed to PyTorch 2.12 as well. The name has to
+            # be unique among all writers of this cache directory: a process id
+            # is not, because the worker of a rank has the same one in every
+            # container that mounts the directory, and two writers of one
+            # temporary file leave a mixed file and one failed rename.
+            tmp_file = (
+                f"{self._aot_compilation_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
             self.aot_compiled_fn.save_compiled_function(tmp_file)
             os.replace(tmp_file, self._aot_compilation_path)
             compilation_counter.num_aot_artifacts_saved += 1
