@@ -324,6 +324,165 @@ def test_dcp_draft_main_builder_suppresses_dummy_writes(
         builder.build(0, common)
 
 
+# Rows of a captured draft decode graph. A batch with fewer live requests
+# replays it when that request count has no graph of its own.
+_DRAFT_GRAPH_ROWS = 5
+
+
+@pytest.mark.parametrize("backend", ["torch", "triton"])
+@pytest.mark.parametrize("num_live", [4, 3, 2])
+def test_dcp_replicated_draft_slot_map_masks_graph_replay_padding(
+    backend: str, num_live: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A captured draft graph replays fewer live requests than it has rows.
+
+    The single-graph draft decode builds this metadata inside the graph, so
+    a replay keeps the host view of the capture: one token per row, all of
+    them counted. The rows past the live requests are padding only on the
+    device, where their queries start and end at the live count. Their
+    block-table rows are whatever the last request there left behind, so a
+    slot for one of them writes draft K/V into a block of another request,
+    or into a freed block a prefix hit or a KV connector still reads.
+    """
+    if backend == "triton" and (not HAS_TRITON or not torch.cuda.is_available()):
+        pytest.skip("Triton metadata requires CUDA")
+    device = torch.device("cuda" if backend == "triton" else "cpu")
+    if backend == "torch":
+        monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    rows = _DRAFT_GRAPH_ROWS
+    block_size = 8
+    captured_starts = torch.arange(rows + 1, dtype=torch.int32)
+    lens = torch.tensor([9, 10, 11, 12, 13], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        num_actual_tokens=rows,
+        num_reqs=rows,
+        max_query_len=1,
+        max_seq_len=13,
+        # Copies: the host offsets must not follow the device ones on CPU.
+        query_start_loc=captured_starts.to(device, copy=True),
+        query_start_loc_cpu=captured_starts,
+        seq_lens=lens.to(device, copy=True),
+        # The target's rank-local slot map, which the replicated draft ignores.
+        slot_mapping=torch.full((rows,), -1, dtype=torch.int64, device=device),
+        # No row is zero: a padding row keeps a finished request's blocks.
+        block_table_tensor=torch.tensor(
+            [[10 + row, 20 + row] for row in range(rows)],
+            dtype=torch.int32,
+            device=device,
+        ),
+    )
+    builder = (
+        qsa_cache._build_qsa_metadata_torch
+        if backend == "torch"
+        else qsa_cache.build_qsa_metadata_triton
+    )
+    token_buffer = torch.empty(rows, dtype=torch.int32, device=device)
+    position_buffer = torch.empty(rows, dtype=torch.int64, device=device)
+    slot_buffer = torch.empty(rows, dtype=torch.int64, device=device)
+
+    def build() -> torch.Tensor:
+        return builder(
+            common,
+            token_buffer,
+            position_buffer,
+            slot_buffer,
+            storage_block_size=block_size,
+            compress_ratio=1,
+            map_plain_slot=True,
+        )[2]
+
+    def set_live(live: int) -> None:
+        # What prepare_eagle_decode leaves on the device for `live` requests.
+        common.query_start_loc.copy_(captured_starts.clamp(max=live))
+        common.seq_lens.copy_(lens * (torch.arange(rows) < live))
+
+    def expected(live: int) -> list[int]:
+        # Row r writes position lens[r] - 1 = 8 + r: second block, offset r.
+        return [
+            (20 + row) * block_size + row if row < live else -1 for row in range(rows)
+        ]
+
+    assert build().tolist() == expected(rows)
+    if backend == "torch":
+        set_live(num_live)
+        assert build().tolist() == expected(num_live)
+        return
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = build()
+    graph.replay()
+    assert replayed.tolist() == expected(rows)
+    set_live(num_live)
+    graph.replay()
+    assert replayed.tolist() == expected(num_live)
+    # The same graph serves a full batch again.
+    set_live(rows)
+    graph.replay()
+    assert replayed.tolist() == expected(rows)
+
+
+@pytest.mark.parametrize("num_live", [4, 2])
+def test_dcp_draft_main_builder_gives_graph_padding_rows_no_slot(
+    monkeypatch: pytest.MonkeyPatch, num_live: int
+) -> None:
+    """The replicated draft builder as a five-row draft graph replays it.
+
+    Row 4 keeps the table of the request that last sat there, here scheduler
+    block 25: 16 draft slots from slot 400. Nothing may be mapped into that
+    page once the live batch no longer reaches the row.
+    """
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    monkeypatch.setattr(
+        "vllm.models.qwen4_exp.nvidia.qsa.build_qsa_metadata",
+        qsa_cache._build_qsa_metadata_torch,
+    )
+    monkeypatch.setattr(
+        FlashAttentionMetadataBuilder,
+        "build",
+        lambda self, *args: SimpleNamespace(slot_mapping=None),
+    )
+    rows = _DRAFT_GRAPH_ROWS
+    builder = object.__new__(Qwen4ExpQSAMetadataBuilder)
+    builder.replicated_draft = True
+    # 16-token blocks: 8 target slots per rank, 16 draft slots.
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+        scheduler_config=SimpleNamespace(max_num_seqs=rows),
+    )
+    builder.layer_names = ["mtp.layers.48.self_attn.attn"]
+    builder.block_size = 8
+    builder.draft_token_to_req = torch.empty(rows, dtype=torch.int32)
+    builder.draft_logical_positions = torch.empty(rows, dtype=torch.int64)
+    builder.draft_slot_mapping = torch.empty(rows, dtype=torch.int64)
+    builder.draft_block_table_buffer = None
+    captured_starts = torch.arange(rows + 1, dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        num_actual_tokens=rows,
+        num_reqs=rows,
+        max_query_len=1,
+        max_seq_len=30,
+        query_start_loc=captured_starts.clone(),
+        query_start_loc_cpu=captured_starts,
+        seq_lens=torch.tensor([18, 3, 9, 16, 30], dtype=torch.int32),
+        slot_mapping=torch.full((rows,), -1, dtype=torch.int64),
+        block_table_tensor=torch.tensor(
+            [[5, 6], [7, 8], [9, 10], [11, 12], [25, 26]], dtype=torch.int32
+        ),
+    )
+    # Each row writes its last position through the table expanded to two
+    # 8-slot kernel blocks per scheduler block.
+    live_slots = [97, 114, 152, 191, 429]
+    assert builder.build(0, common).slot_mapping.tolist() == live_slots
+
+    common.query_start_loc.clamp_(max=num_live)
+    common.seq_lens[num_live:] = 0
+    slots = builder.build(0, common).slot_mapping.tolist()
+    assert slots == live_slots[:num_live] + [-1] * (rows - num_live)
+    assert not any(25 * 16 <= slot < 26 * 16 for slot in slots)
+
+
 def test_qsa_canonical_block_table_accepts_partial_virtual_page() -> None:
     builder = object.__new__(qsa_cache.QSAMetadataBuilder)
     builder.block_table_buffer = torch.empty((1, 2), dtype=torch.int32)
