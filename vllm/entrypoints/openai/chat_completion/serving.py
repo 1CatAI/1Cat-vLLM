@@ -850,6 +850,11 @@ class _AssistantReasoningCache:
         nl_len = len(nl_list)
         tokens = list(prompt_token_ids)
         ctx_digests = self.prefix_digests(messages)
+        # Recorded spans come in prompt order, so their prefixes are checked
+        # against one running digest of the prompt: each token is hashed once,
+        # not once per earlier answer (quadratic on long agent conversations).
+        running = hashlib.blake2b(digest_size=16)
+        hashed = 0
         for idx in range(len(messages) - 1):
             msg = messages[idx]
             if not isinstance(msg, dict) or msg.get("role") != "assistant":
@@ -877,7 +882,15 @@ class _AssistantReasoningCache:
                 continue
             if prefix_len >= len(tokens) or tokens[prefix_len] != im_start_id:
                 continue
-            if self._token_digest(tokens[:prefix_len]) != prefix_digest:
+            if prefix_len >= hashed:
+                running.update(
+                    np.asarray(tokens[hashed:prefix_len], dtype=np.int32).tobytes()
+                )
+                hashed = prefix_len
+                digest = running.digest()
+            else:
+                digest = self._token_digest(tokens[:prefix_len])
+            if digest != prefix_digest:
                 continue
             try:
                 end_pos = tokens.index(im_end_id, prefix_len + 1)
@@ -904,7 +917,11 @@ class _AssistantReasoningCache:
                     continue
             span_list = list(assistant_span)
             if tokens[prefix_len:after_msg] != span_list:
-                tokens = tokens[:prefix_len] + span_list + tokens[after_msg:]
+                tokens[prefix_len:after_msg] = span_list
+                if prefix_len < hashed:
+                    # Changed tokens the running digest already covers.
+                    running = hashlib.blake2b(digest_size=16)
+                    hashed = 0
                 if delta != 0 and isinstance(mm_placeholders, dict) and mm_placeholders:
                     for mod_key, ranges in list(mm_placeholders.items()):
                         mm_placeholders[mod_key] = [
