@@ -89,7 +89,7 @@ def test_nonhybrid_v41_commits_the_contiguous_accepted_input_prefix(accepted):
     runner = SimpleNamespace(
         model=SimpleNamespace(commit_speculative_state=selected.append),
         speculative_config=SimpleNamespace(method="dspark"),
-        model_config=SimpleNamespace(is_hybrid=False),
+        model_config=SimpleNamespace(is_hybrid=False, get_vocab_size=lambda: 32),
     )
     # Stale output values after rejection must not extend the accepted prefix.
     tokens = torch.full((1, 6), 17, device="cuda", dtype=torch.int64)
@@ -159,7 +159,7 @@ def test_plain_decode_commits_and_legacy_model_without_hook_is_untouched():
     runner = SimpleNamespace(
         model=SimpleNamespace(commit_speculative_state=selected.append),
         speculative_config=None,
-        model_config=SimpleNamespace(is_hybrid=False),
+        model_config=SimpleNamespace(is_hybrid=False, get_vocab_size=lambda: 32),
     )
     tokens = torch.tensor([[1]], device="cuda")  # EOS still commits its input.
     GPUModelRunner._update_states_after_model_execute(

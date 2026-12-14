@@ -125,6 +125,9 @@ def _model(store):
             metadata=torch.zeros(3, dtype=torch.int32),
         ),
         layers=[],
+        stage_commit=None,
+        owns_state=True,
+        _ratio2_states=lambda: (),
         _v41_shared=types.SimpleNamespace(store=store),
         _v41_hot_refill_logged=False,
     )
