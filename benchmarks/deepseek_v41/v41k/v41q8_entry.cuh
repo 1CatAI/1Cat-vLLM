@@ -89,7 +89,7 @@ void gemm2(torch::Tensor out_a, torch::Tensor out_b, torch::Tensor input,
     fp8_qpn8_sm70_kernel<S, A, true, false, false, false, true, 1>             \
         <<<(n / 32), (32 * S), 0, stream>>>(c, s, x, ya, yb, nullptr, nullptr, \
                                             nullptr, nullptr, 0, na, n, k, m,  \
-                                            false);                            \
+                                            false, k, n);                      \
     C10_CUDA_KERNEL_LAUNCH_CHECK();                                            \
     return;                                                                    \
   }
