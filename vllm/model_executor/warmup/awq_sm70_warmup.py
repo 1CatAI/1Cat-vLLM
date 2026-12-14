@@ -1006,7 +1006,16 @@ def _warmup_nvfp4_moe_decode_layers(
                 total_slots <= compact_max_slots
             ):
                 stage_experts = total_slots
-                sorted_expert_ids = layer._nvfp4_sm70_dense_expert_ids[:total_slots]
+                # Fabricated slot ids must stay inside the layer's prepared
+                # expert table. Under expert parallelism that table holds
+                # only the local experts, which can be fewer than the slot
+                # count; wrap the identity instead of slicing past its end
+                # (the short slice silently leaves the tail of the offsets
+                # and active-id buffers uninitialized).
+                sorted_expert_ids = (
+                    torch.arange(total_slots, dtype=torch.int32, device=device)
+                    % max_experts
+                )
                 expert_offsets = torch.empty(
                     total_slots + 1, dtype=torch.int32, device=device
                 )
