@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
 
-use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Barrier, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
@@ -10,6 +11,49 @@ use onecat_models::{DeepseekV41Rank, ModelRunner};
 use onecat_ops::{
     Comm, DeviceBuffer, Event, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event,
 };
+use tracing::info;
+
+#[inline]
+fn pp_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ONECAT_PP_PROFILE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+static PP_PROF_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[allow(clippy::too_many_arguments)]
+fn log_pp_prof(
+    kind: &'static str,
+    step: &super::wire::PpStepWire,
+    t0: Option<Instant>,
+    tp: Option<Instant>,
+    tr: Option<Instant>,
+    tf: Option<Instant>,
+    every: u64,
+) {
+    if let (Some(t0), Some(tp), Some(tr), Some(tf)) = (t0, tp, tr, tf) {
+        let cnt = PP_PROF_COUNT.fetch_add(1, Ordering::Relaxed);
+        if every <= 1 || cnt.is_multiple_of(every) {
+            let now = Instant::now();
+            info!(
+                kind,
+                num_seqs = step.input.num_seqs,
+                num_tokens = step.input.num_tokens,
+                max_kv = step.input.max_kv_len,
+                prep_ms = format_args!("{:.2}", tp.duration_since(t0).as_secs_f64() * 1e3),
+                recv_ms = format_args!("{:.2}", tr.duration_since(tp).as_secs_f64() * 1e3),
+                fwd_ms = format_args!("{:.2}", tf.duration_since(tr).as_secs_f64() * 1e3),
+                tail_ms = format_args!("{:.2}", now.duration_since(tf).as_secs_f64() * 1e3),
+                tot_ms = format_args!("{:.2}", now.duration_since(t0).as_secs_f64() * 1e3),
+                "PP_PROF stage"
+            );
+        }
+    }
+}
 
 use super::adaptive_verify::{resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpIbRecvShared;
@@ -43,6 +87,9 @@ pub(super) fn execute_pp_rank_step(
     stream: OnecatStream,
     pp_send_stream: Option<OnecatStream>,
 ) -> Result<StageStepReply> {
+    let prof = rank == 0 && pp_profile_enabled();
+    let t_step0 = prof.then(Instant::now);
+
     // Ensure previous GPU-async step's host pinned H2D metadata copies (`h_kv_copy_*`, `h_pad_*`,
     // `h_token_to_seq`, `h_ctx_*`, `h_draft_meta`, Engram rows) finished reading host memory
     // before CPU overwrites them. Recorded right after prep/draft-meta H2D, so this returns
@@ -142,6 +189,7 @@ pub(super) fn execute_pp_rank_step(
         async_state.ev_prep_done.record(stream)?;
         async_state.prep_pending = true;
     }
+    let t_after_prep = prof.then(Instant::now);
 
     // 2. Upstream IB recv via Rank-0 non-blocking `PpIbRecvWorker` (`pp_recv_stream` + double-
     //    buffered `d_pp_recv_ring[2]`) -> NVLink P2P broadcast (`compute_stream`).
@@ -180,6 +228,10 @@ pub(super) fn execute_pp_rank_step(
         }
         runner.pp_broadcast_recv_tp(tp_comm, xfer_tokens, stream)?;
     }
+    if prof {
+        let _ = stream_sync(stream);
+    }
+    let t_after_recv = prof.then(Instant::now);
 
     // 3. Local stage forward pass (CUDA Graph replay or eager prefill/decode/verify).
     match use_graph_key {
@@ -203,6 +255,10 @@ pub(super) fn execute_pp_rank_step(
             }
         }
     }
+    if prof {
+        let _ = stream_sync(stream);
+    }
+    let t_after_fwd = prof.then(Instant::now);
 
     // 4. Downstream full-duplex IB send on dedicated `pp_send_stream` + double-buffered
     //    `d_pp_send_ring[2]` (Stages `0..PP-2`) OR sampling + DSpark5 (last stage).
@@ -251,6 +307,19 @@ pub(super) fn execute_pp_rank_step(
             stream_sync(stream)?;
             async_state.prep_pending = false;
         }
+        log_pp_prof(
+            if is_verify {
+                "verify"
+            } else {
+                "prefill_or_std"
+            },
+            step,
+            t_step0,
+            t_after_prep,
+            t_after_recv,
+            t_after_fwd,
+            if is_verify { 16 } else { 1 },
+        );
         return Ok(StageStepReply::Empty);
     }
 
@@ -359,6 +428,15 @@ pub(super) fn execute_pp_rank_step(
         } else {
             Vec::new()
         };
+        log_pp_prof(
+            "verify_last",
+            step,
+            t_step0,
+            t_after_prep,
+            t_after_recv,
+            t_after_fwd,
+            16,
+        );
         return Ok(if rank == 0 {
             StageStepReply::Verify6Dspark {
                 accepted_counts: acc_counts,
@@ -380,6 +458,15 @@ pub(super) fn execute_pp_rank_step(
         }
         runner.dspark_clear_aux_capture();
         stream_sync(stream)?;
+        log_pp_prof(
+            "prefill_ctx",
+            step,
+            t_step0,
+            t_after_prep,
+            t_after_recv,
+            t_after_fwd,
+            1,
+        );
         return Ok(if rank == 0 {
             StageStepReply::Standard {
                 tokens: Vec::new(),
@@ -441,12 +528,29 @@ pub(super) fn execute_pp_rank_step(
             anc_pos.push(last_pos + 1);
             anc_slots.push(step.input.state_slots[s]);
         }
-        let drafts = if b <= 16 {
-            runner.dspark_draft_5(sess, tp_comm, &host_tokens, &anc_pos, &anc_slots, stream)?
-        } else {
-            Vec::new()
-        };
+        let mut drafts = Vec::new();
+        for chunk_start in (0..b).step_by(16) {
+            let chunk_end = (chunk_start + 16).min(b);
+            let sub = runner.dspark_draft_5(
+                sess,
+                tp_comm,
+                &host_tokens[chunk_start..chunk_end],
+                &anc_pos[chunk_start..chunk_end],
+                &anc_slots[chunk_start..chunk_end],
+                stream,
+            )?;
+            drafts.extend(sub);
+        }
         runner.dspark_clear_aux_capture();
+        log_pp_prof(
+            "prefill_last",
+            step,
+            t_step0,
+            t_after_prep,
+            t_after_recv,
+            t_after_fwd,
+            1,
+        );
         return Ok(if rank == 0 {
             StageStepReply::PrefillDspark {
                 tokens: host_tokens,

@@ -247,7 +247,7 @@ fn pad_rgb_preserve_aspect(
         let dst_off = ((y0 + y) * target_w + x0) * 3;
         canvas[dst_off..dst_off + rw * 3].copy_from_slice(src_row);
     }
-    RgbImage::new(target_h, target_w, canvas)
+    RgbImage::new(target_w, target_h, canvas)
 }
 
 #[inline]
@@ -446,6 +446,44 @@ mod tests {
         assert_eq!(&out[0..9], &[10, 20, 0, 30, 40, 0, 0, 0, 0]);
         // Channel 1: [100, 200, 0, 300, 400, 0, 0, 0, 0]
         assert_eq!(&out[9..18], &[100, 200, 0, 300, 400, 0, 0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn pad_and_prepare_preserves_nonsquare_width_height_and_pixel_coords() -> Result<()> {
+        // 600x300 non-square image: left half bright red, right half bright blue.
+        let (w, h) = (600usize, 300usize);
+        let mut data = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                if x < w / 2 {
+                    data[off] = 255;
+                    data[off + 1] = 0;
+                    data[off + 2] = 0;
+                } else {
+                    data[off] = 0;
+                    data[off + 1] = 0;
+                    data[off + 2] = 255;
+                }
+            }
+        }
+        let img = RgbImage::new(w, h, data)?;
+        let cfg = DeepseekV41VisionConfig::default();
+        let prep = prepare_deepseek_v41_patches(&img, &cfg)?;
+        assert!(prep.grid.best_width > prep.grid.best_height);
+        let p = cfg.patch_size;
+        let patch_dim = 3 * p * p;
+        // Center row, near left edge -> must be red (R == +1.0 = 0x3C00, B == -1.0 = 0xBC00).
+        let mid_ph = prep.grid.n_vit_h / 2;
+        let left_pw = 2;
+        let right_pw = prep.grid.n_vit_w - 3;
+        let left_base = (mid_ph * prep.grid.n_vit_w + left_pw) * patch_dim;
+        let right_base = (mid_ph * prep.grid.n_vit_w + right_pw) * patch_dim;
+        assert_eq!(prep.patches_fp16[left_base], 0x3C00); // R = +1.0
+        assert_eq!(prep.patches_fp16[left_base + 2 * p * p], 0xBC00); // B = -1.0
+        assert_eq!(prep.patches_fp16[right_base], 0xBC00); // R = -1.0
+        assert_eq!(prep.patches_fp16[right_base + 2 * p * p], 0x3C00); // B = +1.0
         Ok(())
     }
 }

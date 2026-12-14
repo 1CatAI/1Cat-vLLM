@@ -214,7 +214,7 @@ impl PpCoordinator {
                 kv_copy_dst,
                 prefix_deltas,
             });
-            let payload = frame.encode();
+            let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
                 write_frame(sock, TAG_STEP, &payload).with_context(|| {
                     format!(
@@ -410,7 +410,7 @@ impl PpCoordinator {
                 kv_copy_dst,
                 prefix_deltas,
             });
-            let payload = frame.encode();
+            let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
                 write_frame(sock, TAG_STEP, &payload).with_context(|| {
                     format!(
@@ -443,7 +443,7 @@ impl PpCoordinator {
     }
 
     pub(super) fn send_and_run_stage0(&mut self, frame: Arc<PpWireFrame>) -> Result<()> {
-        let payload = frame.encode();
+        let payload = self.encode_frame_for_peers(&frame);
         for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
             write_frame(sock, TAG_STEP, &payload)
                 .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;
@@ -524,9 +524,6 @@ impl PpCoordinator {
         let b = step.input.num_seqs as usize;
         if !self.dspark_enabled
             || !step.input.is_pure_decode
-            || step.top_ks.iter().any(|&tk| tk > 64)
-            || step.has_token_masks()
-            || step.requests_logprobs()
             || b > DSPARK_MAX_CONCURRENCY
             || !step.input.reset_state_slots.is_empty()
         {
@@ -538,6 +535,10 @@ impl PpCoordinator {
                     step.input.state_slots[i] == seq.slot
                         && step.input.positions[i] == seq.pos
                         && step.input.token_ids[i] == seq.tok
+                        && step.top_ks.get(i).copied().unwrap_or(-1) <= 64
+                        && step.token_mask_bitmasks.get(i).is_none_or(Option::is_none)
+                        && !step.want_logprobs.get(i).copied().unwrap_or(false)
+                        && step.top_logprobs.get(i).copied().unwrap_or(0) == 0
                 });
                 if !matched {
                     return false;

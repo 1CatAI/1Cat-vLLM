@@ -6,6 +6,7 @@
 // across 4 cluster nodes over 56G FDR IB.
 
 mod adaptive_verify;
+mod block_table_sync;
 mod coordinator;
 mod dspark;
 mod ib_ring;
@@ -37,6 +38,7 @@ pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta};
 
+use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
     PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN,
@@ -184,6 +186,8 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
 
     let mut reader_aborted = false;
     let mut loop_err: Option<anyhow::Error> = None;
+    let mut bt_rx_sync = SlotBlockTableSync::default();
+    let block_size = plan.block_size.max(1);
     loop {
         if worker_failed.load(Ordering::Acquire) {
             break;
@@ -201,7 +205,12 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
                 info!(pp_stage, "received TAG_SHUTDOWN from PP master");
                 break;
             }
-            TAG_STEP => match PpWireFrame::decode(&payload) {
+            TAG_STEP => match PpWireFrame::decode_with_bt_deltas(&payload).and_then(
+                |(mut decoded, bt_deltas)| {
+                    bt_rx_sync.apply_or_record(&mut decoded.step.input, &bt_deltas, block_size)?;
+                    Ok(decoded)
+                },
+            ) {
                 Ok(decoded) => {
                     let frame = Arc::new(decoded);
                     match pool.submit_local_step(frame) {

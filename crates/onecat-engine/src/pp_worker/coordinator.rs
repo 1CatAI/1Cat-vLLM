@@ -16,6 +16,7 @@ use tracing::info;
 use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
+use super::block_table_sync::SlotBlockTableSync;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
@@ -73,6 +74,7 @@ pub(crate) struct PpCoordinator {
     pub(super) pending_kv_copy_dst: Vec<i32>,
     pub(super) radix_tracker: DistributedRadixTracker,
     pub(super) pending_prefix_deltas: Vec<PrefixControlDelta>,
+    pub(super) bt_tx_sync: SlotBlockTableSync,
     pub(super) dspark_rounds: u64,
     pub(super) dspark_accepted_tokens: u64,
     shutdown_sent: bool,
@@ -346,6 +348,7 @@ impl PpCoordinator {
                 pending_kv_copy_dst: Vec::new(),
                 radix_tracker: DistributedRadixTracker::new(plan.block_size.max(1)),
                 pending_prefix_deltas: Vec::new(),
+                bt_tx_sync: SlotBlockTableSync::default(),
                 dspark_rounds: 0,
                 dspark_accepted_tokens: 0,
                 shutdown_sent: false,
@@ -376,9 +379,19 @@ impl PpCoordinator {
     /// Queues a `ReleaseSeq` delta for a finished PP sequence slot so `StageRadixReplica`
     /// across Stages `0..P-1` promptly evicts finished sequence metadata (zero unbounded growth).
     pub fn release_finished_slot(&mut self, slot: i32) {
+        self.bt_tx_sync.release_slot(slot);
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
             self.pending_prefix_deltas.push(delta);
         }
+    }
+
+    /// Serializes `frame` for downstream PP stages `1..P-1` using lockstep per-slot `block_table`
+    /// delta compression (cutting 256K `C=32` TCP frames from 524 KB to ~120 bytes).
+    pub(super) fn encode_frame_for_peers(&mut self, frame: &PpWireFrame) -> Vec<u8> {
+        let bt_deltas = self
+            .bt_tx_sync
+            .encode_deltas(&frame.step.input, self.block_size);
+        frame.encode_with_bt_deltas(bt_deltas.as_deref())
     }
 
     pub(super) fn take_prefix_deltas(&mut self) -> Vec<PrefixControlDelta> {
@@ -395,7 +408,7 @@ impl PpCoordinator {
     }
 
     pub(super) fn dispatch_frame(&mut self, frame: Arc<PpWireFrame>) -> Result<StageStepReply> {
-        let payload = frame.encode();
+        let payload = self.encode_frame_for_peers(&frame);
         for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
             write_frame(sock, TAG_STEP, &payload)
                 .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;

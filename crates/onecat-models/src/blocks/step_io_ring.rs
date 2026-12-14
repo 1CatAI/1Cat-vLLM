@@ -178,6 +178,78 @@ impl StepDeviceStaging {
         Ok(())
     }
 
+    /// Variant of `flush_padded_h2d` that transfers only `[0..row_upload_lens[s]]` per row
+    /// (preserving `-1` tail invariants in `d_block_table` without DMA-ing unused `65536`-wide tails).
+    pub(super) fn flush_padded_h2d_sparse_bt(
+        &mut self,
+        num_tokens: usize,
+        batch_bucket: usize,
+        dst_stride: usize,
+        flags: [bool; 3],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let [copy_slots, copy_t2s, copy_state] = flags;
+        let xfer = if let (Some(cp), Some(ev_comp)) = (
+            self.copy_stream.filter(|c| !c.is_null() && *c != stream),
+            self.compute_done_event.as_ref(),
+        ) && self.h2d_ready_event.is_some()
+        {
+            ops_mem::event_record(ev_comp, stream)?;
+            ops_mem::stream_wait_event(cp, ev_comp)?;
+            cp
+        } else {
+            stream
+        };
+        let copies = [
+            (&self.d_token_ids, &self.h_pad_tokens[..num_tokens]),
+            (&self.d_positions, &self.h_pad_positions[..num_tokens]),
+            (
+                &self.d_slot_mapping,
+                opt_slice(copy_slots, &self.h_pad_slots, num_tokens),
+            ),
+            (&self.d_seq_lens, &self.h_pad_seq_lens[..batch_bucket]),
+            (
+                &self.d_query_start_loc,
+                &self.h_pad_q_start[..=batch_bucket],
+            ),
+            (
+                &self.d_token_to_seq,
+                opt_slice(copy_t2s, &self.h_pad_token_to_seq, num_tokens),
+            ),
+            (
+                &self.d_state_slots,
+                opt_slice(copy_state, &self.h_pad_state_slots, batch_bucket),
+            ),
+        ];
+        for (dst, src) in copies {
+            if !src.is_empty() {
+                dst.copy_from_host_slice(src, xfer)?;
+            }
+        }
+        for s in 0..batch_bucket {
+            let len = self.row_upload_lens[s];
+            if len == 0 {
+                continue;
+            }
+            let off = s * dst_stride;
+            let dst = DeviceMutPtr::from_buf_offset(&self.d_block_table, off * 4);
+            ops_mem::memcpy_h2d_slice_async(dst, &self.h_pad_block_table[off..off + len], xfer)?;
+        }
+        if xfer != stream
+            && let Some(ev_ready) = self.h2d_ready_event.as_ref()
+        {
+            ops_mem::event_record(ev_ready, xfer)?;
+            let idx = self.active_buf & 1;
+            if let Some(ev_slot) = self.slot_dma_done[idx].as_ref() {
+                ops_mem::event_record(ev_slot, xfer)?;
+                self.slot_dma_inflight[idx] = true;
+            }
+            ops_mem::stream_wait_event(stream, ev_ready)?;
+            self.swap_pinned_bank();
+        }
+        Ok(())
+    }
+
     /// Uploads only the active prefix of `block_table` rows into `d_block_table`.
     pub fn upload_active_block_table_row(
         &mut self,
@@ -188,6 +260,11 @@ impl StepDeviceStaging {
     ) -> Result<()> {
         let off = row_idx * self.max_blocks_per_seq_cap;
         let dst = DeviceMutPtr::from_buf_offset(&self.d_block_table, off * 4);
+        if row_idx < self.last_row_bt_len.len() {
+            self.last_row_bt_len[row_idx] = self.last_row_bt_len[row_idx]
+                .max(src_row.len().max(1))
+                .min(self.max_blocks_per_seq_cap);
+        }
         if !src_row.is_empty() {
             ops_mem::memcpy_h2d_slice_async(dst, src_row, stream)
         } else {

@@ -34,7 +34,7 @@ pub(super) const REPLY_STATUS_PREFILL_DSPARK: u8 = 2;
 pub(super) const REPLY_STATUS_VERIFY6_DSPARK: u8 = 3;
 
 pub(super) const VERIFY_GRAPH_KEY_BASE: u64 = 10_000;
-pub(super) const VERIFY_BATCH_BUCKETS: [usize; 4] = [1, 2, 4, 8];
+pub(super) const VERIFY_BATCH_BUCKETS: [usize; 5] = [1, 2, 4, 8, 16];
 
 // ============================================================================
 // Compact Binary TCP Framing Helpers (Zero Serde Overhead, TCP_NODELAY)

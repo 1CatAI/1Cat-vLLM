@@ -45,7 +45,7 @@ pub(super) const DSPARK_TOP_K: i32 = 3;
 pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
-pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 7] = [5, 6, 8, 12, 16, 24, 48];
+pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 10] = [5, 6, 8, 12, 16, 24, 32, 48, 64, 96];
 pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 256;
 
 // Coalesced DSpark5 draft metadata layout (all offsets multiples of 16 i32 = 64B aligned;

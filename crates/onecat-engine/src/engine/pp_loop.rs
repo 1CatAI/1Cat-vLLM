@@ -30,6 +30,7 @@ pub(super) fn pp_coordinator_loop(
     let mut last_decode_tps = 0.0f64;
     let mut mtp_rounds = 0u64;
     let mut mtp_accepted_tokens = 0u64;
+    let mut step_counter = 0u64;
     let mut spec_telemetry = super::telemetry::SpecTelemetryStats::default();
 
     loop {
@@ -179,7 +180,11 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
-        let allow_dspark = token_mask_bitmasks.is_empty() && !any_logprobs;
+        // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
+        // individual masked / logprobs / top_k>64 sequences per-seq without stalling other seqs.
+        let allow_dspark = true;
+        let step_offset = step_counter;
+        step_counter = step_counter.wrapping_add(1);
 
         let wire = Arc::new(PpStepWire {
             input: scheduled.input.clone(),
@@ -199,7 +204,7 @@ pub(super) fn pp_coordinator_loop(
             save_state_copies: scheduled.save_gdn_copies.clone(),
             all_greedy,
             seeds,
-            step_offset: 0,
+            step_offset,
         });
 
         let t_step = Instant::now();
@@ -221,6 +226,7 @@ pub(super) fn pp_coordinator_loop(
             let cs = scheduler.commit_pp_spec_step(
                 &scheduled,
                 &accepted_per_seq,
+                logprobs.as_deref(),
                 is_dspark_round,
                 &tokenizer,
             );

@@ -94,6 +94,17 @@ impl ChunkedRowSlab {
     }
 
     fn load_all_blocking(&self, path: &Path, label: &str) -> Result<()> {
+        if let Ok(raw) = std::env::var("ONECAT_ENGRAM_LOAD_DELAY_S")
+            && let Ok(secs) = raw.trim().parse::<u64>()
+            && secs > 0
+        {
+            info!(
+                label,
+                delay_s = secs,
+                "deferring background Engram RAM slab load so cluster .1cw boot finishes first"
+            );
+            thread::sleep(Duration::from_secs(secs));
+        }
         let file = File::open(path)
             .with_context(|| format!("failed to open Engram slab file {}", path.display()))?;
         let total_chunks = self.chunks.len();
