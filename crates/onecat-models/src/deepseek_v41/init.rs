@@ -225,7 +225,7 @@ impl DeepseekV41Rank {
             start_layer <= DSV41_CAND_SOURCE_LAYER && DSV41_CAND_SOURCE_LAYER < end_layer;
         let has_cand_consumer_stage = (start_layer..end_layer).any(dsv41_uses_cand_pruning);
         let export_cand_blocks = end_layer < total_layers
-            && start_layer <= DSV41_CAND_SOURCE_LAYER
+            && end_layer > DSV41_CAND_SOURCE_LAYER
             && (end_layer..total_layers).any(dsv41_uses_cand_pruning);
         let import_cand_blocks = start_layer > DSV41_CAND_SOURCE_LAYER && has_cand_consumer_stage;
 
@@ -385,7 +385,11 @@ impl DeepseekV41Rank {
             sess.alloc_buffer(0)?
         };
         let d_idx_topk = sess.alloc_zeroed(max_step_tokens * (idx_topk as usize) * 4, stream)?;
-        let d_cand_blocks = if has_cand_source_stage || has_cand_consumer_stage {
+        let d_cand_blocks = if has_cand_source_stage
+            || has_cand_consumer_stage
+            || export_cand_blocks
+            || import_cand_blocks
+        {
             sess.alloc_zeroed(
                 max_step_tokens * (DSV41_CAND_TOPK_BLOCKS as usize) * 4,
                 stream,
@@ -567,9 +571,9 @@ impl DeepseekV41Rank {
             bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
         }
         let dev_info = device_query(sess.device_id())?;
-        // Reserve >=4.5 GiB on the final stage for DSpark5 sidecar weights + context rings + graphs.
+        // Reserve >=5.0 GiB on the final stage for DSpark5 sidecar weights + context rings + graphs.
         let headroom_bytes: u64 = if has_lm_head {
-            4_831_838_208u64 // 4.5 GiB
+            5_368_709_120u64 // 5.0 GiB
         } else {
             2_147_483_648u64 // 2.0 GiB
         };
@@ -578,12 +582,9 @@ impl DeepseekV41Rank {
             .checked_div(bytes_per_phys_block)
             .unwrap_or(65_536);
         let max_safe_virt = max_safe_phys.saturating_sub(1).saturating_mul(dcp_size);
-        let raw_usable_virt = plan
-            .vram
-            .num_kv_blocks
-            .saturating_sub(1)
-            .min(max_safe_virt)
-            .min(2_500_000);
+        // Size INT8+DCP KV directly to actual post-load free VRAM (up to 2.25M blocks = 36M tokens),
+        // rather than clamping down to the conservative pre-load weight estimate.
+        let raw_usable_virt = max_safe_virt.min(2_250_000);
         // Align usable virtual blocks to a multiple of `dcp_size` so all shards are balanced.
         let usable_kv_blocks = (raw_usable_virt / dcp_size) * dcp_size;
         onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
