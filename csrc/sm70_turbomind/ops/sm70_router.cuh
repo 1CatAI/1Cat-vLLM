@@ -755,6 +755,186 @@ static __global__ void plan_skinny_routes_e256_kernel(
   }
 }
 
+// ---------------------------------------------------------------------------
+// U5-2: LPT (Longest Processing Time first) expert route ordering.
+//
+// The upstream planner above emits the active experts in ascending
+// `expert_id` order, which is a *random* order with respect to the amount of
+// work each group carries.  The grouped MoE kernel maps one CTA row-block
+// (`blockIdx.y`) per group, so the group order is the CTA scheduling order:
+// with a random order the last wave can be made of the heaviest groups and
+// the tail wave runs long (the "w13"/"w2" tail-wave imbalance), and the
+// per-rank arrival spread at the following HCX collective grows with it.
+//
+// U5-2 sorts the active experts by *descending* slot count (heaviest first)
+// with an ascending-`expert_id` tie break, so the tail wave only carries the
+// lightest groups.  The sort is fully deterministic and free of ordering
+// atomics: the bucket histogram is built with `__ballot_sync` inside each
+// warp (no atomic at all), and the global order comes from an exclusive
+// prefix sum over the 16 x 8 (bucket, warp) cells.  Two ranks that route the
+// same tokens therefore produce byte-identical (perm, gids, goff).
+//
+// The bucket edges below are the production geometry for Qwen4-35B-A3B
+// (256 experts, top-8, M <= 64 -> at most 512 slots): the hot experts carry
+// >= 49 slots, the tail experts 1 slot.  Experts are only *reordered*, never
+// merged or split, so the produced plan is a permutation of the upstream one
+// and the GEMM results stay bit-for-bit identical.
+// ---------------------------------------------------------------------------
+
+// 16 buckets, b = 0 is the heaviest group, b = 15 the lightest; cnt == 0
+// (inactive expert) maps to b = 16 and is never ordered.
+__device__ __forceinline__ int sm70_lpt_bucket_of(int cnt) {
+  if (cnt >= 49) return 0;
+  if (cnt >= 33) return 1;
+  if (cnt >= 25) return 2;
+  if (cnt >= 21) return 3;
+  if (cnt >= 17) return 4;
+  if (cnt >= 13) return 5;
+  if (cnt >= 11) return 6;
+  if (cnt >= 9) return 7;
+  if (cnt == 8) return 8;
+  if (cnt == 7) return 9;
+  if (cnt == 6) return 10;
+  if (cnt == 5) return 11;
+  if (cnt == 4) return 12;
+  if (cnt == 3) return 13;
+  if (cnt == 2) return 14;
+  if (cnt == 1) return 15;
+  return 16;
+}
+
+// Single-CTA LPT routing planner for E <= 256, num_slots <= 512.
+// Same contract as plan_skinny_routes_e256_kernel() except for the group
+// order: the active experts come out heaviest-first (16 count buckets,
+// ascending `expert_id` inside a bucket) instead of ascending `expert_id`.
+static __global__ void plan_skinny_routes_e256_lpt_kernel(
+    const int* __restrict__ flat_ids, int* __restrict__ perm,
+    int* __restrict__ gids, int* __restrict__ goff, int num_slots) {
+  __shared__ int s_ids[512];
+  __shared__ int s_counts[256];
+  __shared__ int s_offsets[256];
+  __shared__ int s_sorted_e[256];
+  __shared__ int s_sorted_cnt[256];
+  __shared__ int s_wcnt[16][8];   // [bucket][warp] -> experts in that cell
+  __shared__ int s_wbase[16][8];  // [bucket][warp] -> exclusive prefix
+  __shared__ int s_warp_cnt[8];
+
+  const int tid = threadIdx.x;  // 0..255, one expert per thread
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  // ---- init -------------------------------------------------------------
+  s_counts[tid] = 0;
+  s_sorted_cnt[tid] = 0;  // inactive group slots keep a count of 0
+  for (int b = tid >> 3; b < 16; b += 32) s_wcnt[b][tid & 7] = 0;
+  for (int i = tid; i < num_slots; i += 256) s_ids[i] = flat_ids[i];
+  __syncthreads();
+
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    if (e >= 0 && e < 256) atomicAdd(&s_counts[e], 1);
+  }
+  __syncthreads();
+
+  // ---- bucket histogram (warp ballot, no atomics) ----------------------
+  const int cnt = s_counts[tid];
+  const int b_me = sm70_lpt_bucket_of(cnt);
+  int my_in_warp_rank = 0;
+  const unsigned lane_mask_lt = (1u << lane) - 1u;
+#pragma unroll
+  for (int b = 0; b < 16; ++b) {
+    const unsigned mask = __ballot_sync(0xffffffffu, b_me == b);
+    if (lane == 0 && mask != 0u) s_wcnt[b][warp] = __popc(mask);
+    if (b_me == b) my_in_warp_rank = __popc(mask & lane_mask_lt);
+  }
+  __syncthreads();
+
+  // ---- exclusive prefix over the 128 (bucket, warp) cells ---------------
+  // Cell order is bucket major / warp minor, so a smaller bucket (heavier
+  // group) sorts first and, inside a bucket, a smaller `expert_id` (a
+  // smaller lane in a smaller warp) sorts first.  Warp w owns the 32 cells
+  // [32w, 32w+32) = buckets 4w..4w+3 x warps 0..7, which is exactly the
+  // bucket-major / warp-minor order.  The cross-warp part of the prefix is
+  // recomputed redundantly per warp from the already published histogram,
+  // so no extra barrier is needed here.
+  if (warp < 4) {
+    const int cell = 32 * warp + lane;
+    const int b = cell >> 3;
+    const int wid = cell & 7;
+    const int v = s_wcnt[b][wid];
+    // Cells before this warp's chunk are the buckets b' < 4w (any warp id).
+    int cross = 0;
+    for (int bb = 0; bb < 4 * warp; ++bb) {
+      int row = 0;
+#pragma unroll
+      for (int ww = 0; ww < 8; ++ww) row += s_wcnt[bb][ww];
+      cross += row;
+    }
+    int inc = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, inc, off);
+      if (lane >= off) inc += n;
+    }
+    s_wbase[b][wid] = cross + inc - v;  // exclusive
+  }
+  __syncthreads();
+
+  // ---- publish the sorted expert list ------------------------------------
+  if (cnt > 0) {
+    const int g = s_wbase[b_me][warp] + my_in_warp_rank;
+    s_sorted_e[g] = tid;
+    s_sorted_cnt[g] = cnt;
+  }
+  __syncthreads();
+
+  // ---- standard 256-thread warp + block exclusive scan of the group sizes -
+  const int gcnt = s_sorted_cnt[tid];
+  int w_cnt = gcnt;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, w_cnt, off);
+    if (lane >= off) w_cnt += n;
+  }
+  if (lane == 31) s_warp_cnt[warp] = w_cnt;
+  __syncthreads();
+
+  if (warp == 0) {
+    int bc = lane < 8 ? s_warp_cnt[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int nc = __shfl_up_sync(0xffffffffu, bc, off);
+      if (lane >= off) bc += nc;
+    }
+    if (lane < 8) s_warp_cnt[lane] = bc;
+  }
+  __syncthreads();
+
+  const int slot_off = (warp > 0 ? s_warp_cnt[warp - 1] : 0) + w_cnt - gcnt;
+
+  // ---- publish the group table ------------------------------------------
+  for (int i = tid; i < num_slots; i += 256) {
+    gids[i] = 0;
+    goff[i] = num_slots;
+  }
+  if (tid == 0) goff[num_slots] = num_slots;
+  __syncthreads();
+
+  if (gcnt > 0) {
+    gids[tid] = s_sorted_e[tid];
+    goff[tid] = slot_off;
+    s_offsets[s_sorted_e[tid]] = slot_off;
+  }
+  __syncthreads();
+  // O(1) parallel scatter into per-expert slot ranges (replaces O(num_slots)
+  // serial scan).
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    const int pos = atomicAdd(&s_offsets[e], 1);
+    perm[pos] = i;
+  }
+}
+
 // Preserve the quantizer's independent 256-column blocks. In the first
 // block of each row, one warp also produces routing results. Both outputs
 // become ready at the same kernel boundary; no cross-CTA handoff is needed.

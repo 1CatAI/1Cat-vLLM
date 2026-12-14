@@ -179,6 +179,11 @@ flashqla_sm70_chunk_gated_delta_rule_vllm_decode = (
 
 logger = init_logger(__name__)
 
+# The SM70 1-CTA-per-head full-WY GDN verify kernel keeps a whole spec-decode
+# batch inside a single CTA, allowing the triple-fused conv1d + verify +
+# gated-RMSNorm route to handle up to 32 requests.
+_SM70_GDN_TRIPLE_FUSE_MAX_REQS = 32
+
 _SM70_GDN_DUMP_COUNTS = legacy_channel("gdn_core").counts
 _SM70_GDN_PROJ_DUMP_COUNTS = legacy_channel("gdn_projection").counts
 _SM70_GDN_PACKED_COMPARE_COUNTS = legacy_channel("gdn_compare").counts
@@ -4201,7 +4206,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and ddtree_parent_ids is None
             and getattr(self, "verification_update", None) is not None
             and getattr(self, "_spec_replay", False)
-            and 1 <= attn_metadata.num_spec_decodes <= 6
+            and 1 <= attn_metadata.num_spec_decodes <= _SM70_GDN_TRIPLE_FUSE_MAX_REQS
             and self.head_k_dim == self.head_v_dim == 128
             and ssm_state.dtype == torch.float32
             and _fused_z_peek_1 is not None
@@ -5677,7 +5682,7 @@ def qwen_gdn_attention_core_spec_commit(
             not getattr(self, "_sm70_conv1d_fused_done", False)
             and getattr(self, "verification_update", None) is not None
             and getattr(self, "_spec_replay", False)
-            and attn_metadata.num_spec_decodes <= 6
+            and attn_metadata.num_spec_decodes <= _SM70_GDN_TRIPLE_FUSE_MAX_REQS
             and _fused_z_peek is not None
             and core_attn_out.is_contiguous()
             and core_attn_out.dtype == mixed_qkv.dtype

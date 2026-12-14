@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exact FP16 storage for the small DFlash2 verifier's dense projections."""
 
+
 import torch
 
 import vllm.envs as envs
@@ -9,6 +10,40 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+# For M > 32, dispatch resident FP16 DFlash2 projections to cuBLAS instead of
+# the custom M=9..64 WMMA kernel (3-8x faster on SM70 with zero extra VRAM;
+# below 32 rows the custom M8/WMMA path remains faster).
+_DFLASH2_FP16_CUBLAS_MIN_ROWS = 32
+
+
+def dflash2_fp16_m8_cublas_route(
+    output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+) -> bool:
+    """Run the FP16 projection on cuBLAS instead of the custom WMMA kernel.
+
+    Returns True when the cuBLAS route ran.  The caller must have verified
+    that the weight is a resident, contiguous FP16 matrix; the arithmetic is
+    the same product, only the accumulation order differs.
+    """
+    if x.shape[0] <= _DFLASH2_FP16_CUBLAS_MIN_ROWS:
+        return False
+    if (
+        weight.dtype != torch.float16
+        or weight.ndim != 2
+        or not weight.is_contiguous()
+        or not weight.is_cuda
+        or x.dtype != torch.float16
+        or x.ndim != 2
+        or not x.is_contiguous()
+        or weight.shape[1] != x.shape[1]
+        or weight.shape[0] != output.shape[1]
+    ):
+        return False
+    torch.mm(x, weight.t(), out=output)
+    return True
 
 # Each geometry was measured at M8 with unchanged loaded FP16 weight shards.
 _GEOMETRY = {
@@ -152,6 +187,8 @@ def apply_dflash2_fp16_m8(
     if not torch.compiler.is_compiling() and not (1 <= x.shape[0] <= 64):
         return None
     output = x.new_empty((x.shape[0], layer.weight.shape[0]))
+    if dflash2_fp16_m8_cublas_route(output, x, layer.weight):
+        return output
     tile, warps = layer._sm70_dflash2_fp16_geometry
     torch.ops._C.sm70_dflash2_fp16_dispatch_out(
         output, x, packed, layer.weight, tile, warps

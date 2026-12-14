@@ -24,6 +24,12 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
+# Above 16 rows, split the fused router+plan route into multi-CTA ops
+# (17..32: split-K router + top8 + LPT plan; 33..64: single-launch fused
+# router_shared_up + top8 + LPT plan).  For M <= 16 the fused single-CTA
+# kernel remains fastest.
+_ROUTER_SPLIT_MIN_ROWS = 16
+
 HD, KD, LORA, INJ = 2560, 10240, 320, 4
 HCX_MAX_M = 64
 # Default batch cutoff for legacy 8-row group-loop HCX (e.g. H=2560).
@@ -460,8 +466,11 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             perm = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             gids = torch.empty(num_slots, dtype=torch.int32, device=x.device)
             goff = torch.empty(num_slots + 1, dtype=torch.int32, device=x.device)
-            if m <= 64 and hasattr(
-                torch.ops._C, "qwen38_router_shared_up_plan_e256_sm70_out"
+            if (
+                m <= _ROUTER_SPLIT_MIN_ROWS
+                and hasattr(
+                    torch.ops._C, "qwen38_router_shared_up_plan_e256_sm70_out"
+                )
             ):
                 torch.ops._C.qwen38_router_shared_up_plan_e256_sm70_out(
                     router_logits,
@@ -476,12 +485,43 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     packed_shared,
                 )
             elif m <= 64:
-                torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
-                    router_logits, shared_act, x, router_w, packed_shared
-                )
-                torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
-                    topk_weights, perm, gids, goff, router_logits
-                )
+                if (
+                    m > 32
+                    and hasattr(
+                        torch.ops._C,
+                        "qwen38_router_shared_up_top8_lpt_batch_fp32_sm70_out",
+                    )
+                ):
+                    topk_ids = torch.empty(
+                        (m, 8), dtype=torch.int32, device=x.device
+                    )
+                    torch.ops._C.qwen38_router_shared_up_top8_lpt_batch_fp32_sm70_out(
+                        topk_weights,
+                        topk_ids,
+                        perm,
+                        gids,
+                        goff,
+                        shared_act,
+                        x,
+                        router_w,
+                        packed_shared,
+                    )
+                else:
+                    torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
+                        router_logits, shared_act, x, router_w, packed_shared
+                    )
+                    topk_ids = torch.empty(
+                        (m, 8), dtype=torch.int32, device=x.device
+                    )
+                    source = torch.empty(
+                        (m, 8), dtype=torch.int32, device=x.device
+                    )
+                    torch.ops.vllm_sm70_router.top8_e256_batch(
+                        topk_weights, topk_ids, source, router_logits
+                    )
+                    torch.ops.vllm_sm70_router.plan_skinny_routes_e256(
+                        perm, gids, goff, topk_ids.view(-1)
+                    )
             else:
                 raw_router_w = getattr(moe_block.gate, "weight", None)
                 if (

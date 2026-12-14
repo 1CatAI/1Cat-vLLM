@@ -75,6 +75,28 @@ __device__ __forceinline__ void int8x8_to_half2x4_fast(uint2 q, half2 out[4]) {
   }
 }
 
+// Same result as int8x8_to_half2x4_fast (bit-exact: LOP3 fuses the mask and
+// the exponent OR into a single instruction), but one ALU op less per 2 codes.
+// Used by the U4-0 coarse LM-head kernel, whose inner loop is issue bound.
+__device__ __forceinline__ void int8x8_to_half2x4_fast_lop3(uint2 q,
+                                                            half2 out[4]) {
+  constexpr unsigned kMask = 0x00ff00ffu;
+  constexpr unsigned kExp8 = 0x48004800u;
+  const half2 kNine = __float2half2_rn(9.0f);
+  unsigned permuted[4];
+  permuted[0] = __byte_perm(q.x, q.y, 0x0400u);
+  permuted[1] = __byte_perm(q.x, q.y, 0x0501u);
+  permuted[2] = __byte_perm(q.x, q.y, 0x0602u);
+  permuted[3] = __byte_perm(q.x, q.y, 0x0703u);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    unsigned v;
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(v) : "r"(permuted[i]),
+        "n"(kMask), "n"(kExp8));
+    out[i] = __hsub2(*reinterpret_cast<const half2*>(&v), kNine);
+  }
+}
+
 // Offset-binary signed INT4 (u4 = int4 + 8 in [0, 15]) -> exact FP16 int4 in
 // [-8, +7]. 0x6400 | u4 is exact FP16 (1024.0 + u4); subtracting 1032.0 yields
 // exact integer u4 - 8 with 3 instructions per half2 (zero rounding error).
@@ -2620,6 +2642,1124 @@ __global__ void __launch_bounds__(256,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Task U4-0: SM70 INT8 QPN8 coarse LM-head kernel (large N, 16 < M <= 64).
+//
+// The production `int8_qpn8_m_batch_k2048_kernel` splits K 8 ways across the
+// 8 warps of a CTA (one 32-column tile per CTA).  Every warp therefore
+// re-reads the *whole* activation matrix for its own scale groups, so a CTA
+// issues 8 x RowGroups redundant `__ldg(uint4)` activation loads and repeats
+// the same INT8->FP16 dequantization 8 times.  At N=62080/K=2048/M=64 that is
+// ~1.98 GB of L1/TEX traffic and ~994 MB of L2 traffic against only 127 MB of
+// INT8 weight codes, which makes the kernel L2-bandwidth bound (701 us/launch
+// versus a ~171 us HBM roofline).
+//
+// This kernel removes both problems:
+//   * the activation tile is staged once into shared memory (K_STEP = 64 k per
+//     step, double buffered) and read from SMEM by every warp, so each CTA
+//     pulls the activation rows exactly once from L2;
+//   * the K dimension is NOT split: each warp walks all 16 scale groups, so
+//     there is no cross-warp partial-sum reduction and no 8x barrier chain.
+//
+// Fragment layout (validated bit-exactly against the production kernel for
+// `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` on SM70):
+//   * one warp owns an 8-row x 32-column output tile;
+//   * D fragment:  row = (lane&1) + 2*((i>>1)&1) + 4*((lane>>4)&1)
+//                   col = 8*quad + 2*((lane>>1)&1) + (i&1) + 4*((i>>2)&1)
+//                  with quad = (lane>>2)&3;
+//   * B fragment:  lane `lane` holds weight column
+//                  col = 8*quad + (lane&3) + 4*((lane>>4)&1) for k = 4j..4j+3,
+//                  which is exactly the column whose codes live in
+//                  codes[tile32][k16][lane] (qpn8_lane_from_col is its
+//                  inverse), so every weight byte is read exactly once;
+//   * A fragment:  lane `lane` holds activation row
+//                  row = (lane&3) + 4*((lane>>4)&1) of the 8-row group.
+//
+// NT = number of 32-column tiles (N-warps) per CTA, MT = 8 / NT M-warps.
+// Each M-warp owns RG 8-row groups, so the CTA covers MT*RG*8 rows and
+// NT*32 columns with grid = ceil(n / (NT*32)); warps whose tile is out of
+// range clamp to the last tile and are masked out of the epilogue store.
+// ---------------------------------------------------------------------------
+template <int NT, int RG>
+__global__ void __launch_bounds__(256, 2)
+    int8_qpn8_lmhead_m64_kernel(const uint8_t* __restrict__ codes,
+                                 const half* __restrict__ group_scales,
+                                 const half* __restrict__ input,
+                                 half* __restrict__ output, int n, int k, int m) {
+  constexpr int MT = 8 / NT;                 // M-warps per CTA
+  constexpr int ROWS = MT * RG * 8;          // activation rows staged per CTA
+  constexpr int K_STEP = 64;                 // k elements staged per step
+  constexpr int SA_U4 = K_STEP / 8;          // uint4 per staged row
+  constexpr int SA_STRIDE = SA_U4 + 1;       // +1 uint4 padding (bank skew)
+  constexpr int ITEMS = ROWS * SA_U4;        // uint4 staged per step
+  constexpr int PER_T = (ITEMS + 255) / 256; // uint4 staged per thread
+  constexpr int PF = 1;                      // K=16 groups prefetched
+
+  // The activation staging buffer and the epilogue transpose buffer share one
+  // SMEM allocation (the epilogue runs after the K loop).
+  __shared__ union {
+    uint4 a[2][ROWS][SA_STRIDE];
+    half o[8][8][40];
+  } smem;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int frag_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int frag_col = quad * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int m_warp = warp / NT;
+  const int n_warp = warp % NT;
+
+  const int ntiles = n >> 5;                   // total 32-column tiles
+  int tile32 = blockIdx.x * NT + n_warp;        // global 32-column tile
+  const bool active = tile32 < ntiles;
+  if (!active) tile32 = ntiles - 1;             // keep the loads in range
+  const int col_base = tile32 * 32;             // this warp's column base
+  const int row_base = m_warp * RG * 8;          // this warp's first row
+  const int groups_k16 = k >> 4;                 // 128 for K=2048
+
+  const uint4* __restrict__ code_ptr =
+      reinterpret_cast<const uint4*>(codes) +
+      static_cast<size_t>(tile32) * groups_k16 * 32 + lane;
+  const half* __restrict__ scale_ptr = group_scales + col_base + frag_col;
+
+  float accum[RG][8];
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[mg][i] = 0.0f;
+  }
+
+  // Cooperative activation staging: every thread walks the staged rows in
+  // K_STEP chunks so the whole CTA pulls each activation row exactly once.
+  uint4 hold[PER_T];
+#pragma unroll
+  for (int p = 0; p < PER_T; ++p) {
+    const int item = tid + p * 256;
+    const int r = item / SA_U4;
+    const int u = item % SA_U4;
+    const int rc = min(r, min(ROWS, m) - 1);
+    const half* src = input + static_cast<size_t>(rc) * k + u * 8;
+    hold[p] = make_uint4(0u, 0u, 0u, 0u);
+    if (item < ITEMS && r < ROWS) {
+      hold[p] = __ldg(reinterpret_cast<const uint4*>(src));   // step 0
+      smem.a[0][r][u] = hold[p];
+      hold[p] = __ldg(reinterpret_cast<const uint4*>(src + K_STEP));  // step 1
+    }
+  }
+  __syncthreads();
+
+  half2 scale2 = __float2half2_rn(0.0f);
+  int loaded_sg = -1;
+
+  // Weight codes prefetch pipeline: PF K=16 groups in flight.
+  uint4 cw_pf[PF];
+#pragma unroll
+  for (int p = 0; p < PF; ++p) {
+    cw_pf[p] = (p < groups_k16)
+                   ? __ldcs(code_ptr + static_cast<size_t>(p) * 32)
+                   : make_uint4(0u, 0u, 0u, 0u);
+  }
+
+  const int nsteps = k / K_STEP;
+  for (int ks = 0; ks < nsteps; ++ks) {
+    const int buf = ks & 1;
+    // Issue the next activation tile early so the L2 latency is hidden by the
+    // MMA work of this step.
+    uint4 a_next[PER_T];
+#pragma unroll
+    for (int p = 0; p < PER_T; ++p) {
+      const int item = tid + p * 256;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      const int rc = min(r, min(ROWS, m) - 1);
+      a_next[p] = make_uint4(0u, 0u, 0u, 0u);
+      if (item < ITEMS && r < ROWS && (ks + 1) < nsteps) {
+        a_next[p] = __ldg(reinterpret_cast<const uint4*>(
+            input + static_cast<size_t>(rc) * k + u * 8 + (ks + 1) * K_STEP));
+      }
+    }
+
+#pragma unroll 1
+    for (int kk = 0; kk < K_STEP / 16; ++kk) {
+      const int g16 = ks * (K_STEP / 16) + kk;   // global K=16 group
+      const int sg = g16 >> 3;                    // K=128 scale group
+      if (sg != loaded_sg) {
+        const half sh = __ldg(scale_ptr + static_cast<size_t>(sg) * n);
+        scale2 = __halves2half2(sh, sh);
+        loaded_sg = sg;
+      }
+      uint4 cw;
+      if (PF == 0) {
+        cw = __ldcs(code_ptr + static_cast<size_t>(g16) * 32);
+      } else {
+        cw = cw_pf[0];
+#pragma unroll
+        for (int p = 0; p < PF - 1; ++p) cw_pf[p] = cw_pf[p + 1];
+        const int nx = g16 + PF;
+        cw_pf[PF - 1] = (nx < groups_k16)
+                            ? __ldcs(code_ptr + static_cast<size_t>(nx) * 32)
+                            : make_uint4(0u, 0u, 0u, 0u);
+      }
+      half2 w[8];
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.x, cw.y), w);
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.z, cw.w), w + 4);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) w[j] = __hmul2(w[j], scale2);
+      const unsigned* b = reinterpret_cast<const unsigned*>(w);
+      const int koff = kk * 16;
+
+#pragma unroll
+      for (int mg = 0; mg < RG; ++mg) {
+        const int grow = row_base + mg * 8 + frag_row;
+        const uint4 a01 =
+            smem.a[buf][grow][koff >> 3];            // k = koff .. koff+7
+        const uint4 a23 = smem.a[buf][grow][(koff >> 3) + 1];  // koff+8..15
+        const unsigned* a0 = reinterpret_cast<const unsigned*>(&a01);
+        const unsigned* a1 = reinterpret_cast<const unsigned*>(&a23);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[0], a0[1], b[0], b[1]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[2], a0[3], b[2], b[3]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[0], a1[1], b[4], b[5]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[2], a1[3], b[6], b[7]);
+      }
+    }
+
+#pragma unroll
+    for (int p = 0; p < PER_T; ++p) {
+      const int item = tid + p * 256;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      if (item < ITEMS && r < ROWS && (ks + 1) < nsteps) {
+        smem.a[(ks + 1) & 1][r][u] = a_next[p];
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: transpose the D fragments through SMEM (no cross-warp reduction)
+  // and store 16 B per lane so the global writes stay coalesced.
+  for (int mg = 0; mg < RG; ++mg) {
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int c = quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) |
+                                ((i >> 2) << 2));
+      smem.o[warp][r][c] = __float2half(accum[mg][i]);
+    }
+    __syncthreads();
+    const int r = lane >> 2;
+    const int grow = row_base + mg * 8 + r;
+    const int cbase = col_base + (lane & 3) * 8;
+    if (grow < m && active && cbase + 8 <= n) {
+      const uint4 v =
+          *reinterpret_cast<const uint4*>(&smem.o[warp][r][(lane & 3) * 8]);
+      *reinterpret_cast<uint4*>(&output[static_cast<size_t>(grow) * n + cbase]) =
+          v;
+    }
+  }
+}
+
+// ===========================================================================
+// U5-6c: coarse LM-head INT8 QPN8 GEMM, 4 CTAs/SM variant.
+//
+// The U4-0 kernel runs NT=8 (256 columns per CTA, 256 threads, 2 CTAs/SM),
+// so the 62080-column LM head needs 243 CTAs that only fill 1.5 waves on
+// the 80 SMs of a V100.  U5-6c halves the tile width to NT=4 (128 columns
+// per CTA) and halves the K step to K_STEP=32: the CTA count doubles to
+// 485 and 4 CTAs share an SM (4 CTAs/SM x 80 SMs = 320 CTAs per wave).
+// With K_STEP=32 the activation tile shrinks from 2 x 64 x 9 uint4 to
+// 2 x 64 x 5 uint4 (18,432 B -> 10,240 B) so 4 CTAs/SM still fit into the
+// SMEM budget, and every warp owns its epilogue slice exclusively, so the
+// epilogue only needs __syncwarp() instead of 2 x RG __syncthreads().
+//
+// The MMA order, the K=128 scale folding and the FP32 accumulation are
+// unchanged, so the result stays 0.0 ULP bit-exact with the U4-0 kernel.
+// ===========================================================================
+template <int NT, int RG, int K_STEP, int PF>
+__global__ void __launch_bounds__(NT * 32, 4)
+    int8_qpn8_lmhead_m64_u56_kernel(const uint8_t* __restrict__ codes,
+                                     const half* __restrict__ group_scales,
+                                     const half* __restrict__ input,
+                                     half* __restrict__ output, int n, int k,
+                                     int m) {
+  constexpr int THREADS = NT * 32;
+  constexpr int ROWS = RG * 8;          // activation rows staged per CTA
+  constexpr int SA_U4 = K_STEP / 8;     // uint4 per staged row
+  constexpr int SA_STRIDE = SA_U4 + 1;  // +1 uint4 padding (bank skew)
+  constexpr int ITEMS = ROWS * SA_U4;   // uint4 staged per step
+  constexpr int PER_T = (ITEMS + THREADS - 1) / THREADS;
+  static_assert(NT == 4, "U5-6c LM head is specialised for 4 N-warps");
+  static_assert(RG == 8, "U5-6c LM head stages all 64 activation rows");
+
+  // The activation staging buffer and the epilogue transpose buffer share one
+  // SMEM allocation (the epilogue runs after the K loop).
+  __shared__ union {
+    uint4 a[2][ROWS][SA_STRIDE];
+    half o[NT][8][40];
+  } smem;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int frag_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int frag_col = quad * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const int ntiles32 = n >> 5;              // total 32-column tiles
+  int tile32 = blockIdx.x * NT + warp;      // this warp's 32-column tile
+  const bool active = tile32 < ntiles32;
+  if (!active) tile32 = ntiles32 - 1;        // keep the loads in range
+  const int col_base = tile32 * 32;
+  const int groups_k16 = k >> 4;             // 128 for K=2048
+
+  const uint4* __restrict__ code_ptr =
+      reinterpret_cast<const uint4*>(codes) +
+      static_cast<size_t>(tile32) * groups_k16 * 32 + lane;
+  const half* __restrict__ scale_ptr = group_scales + col_base + frag_col;
+
+  float accum[RG][8];
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[mg][i] = 0.0f;
+  }
+
+  // Cooperative activation staging: every thread walks the staged rows in
+  // K_STEP chunks so the whole CTA pulls each activation row exactly once.
+#pragma unroll
+  for (int p = 0; p < PER_T; ++p) {
+    const int item = tid + p * THREADS;
+    const int r = item / SA_U4;
+    const int u = item % SA_U4;
+    if (item < ITEMS) {
+      const int rc = min(r, min(ROWS, m) - 1);
+      const half* src = input + static_cast<size_t>(rc) * k + u * 8;
+      smem.a[0][r][u] = __ldg(reinterpret_cast<const uint4*>(src));
+    }
+  }
+  __syncthreads();
+
+  half2 scale2 = __float2half2_rn(0.0f);
+  int loaded_sg = -1;
+
+  // Weight codes prefetch pipeline: PF K=16 groups in flight.
+  uint4 cw_pf[PF];
+#pragma unroll
+  for (int p = 0; p < PF; ++p) {
+    cw_pf[p] = (p < groups_k16)
+                   ? __ldcs(code_ptr + static_cast<size_t>(p) * 32)
+                   : make_uint4(0u, 0u, 0u, 0u);
+  }
+
+  const int nsteps = k / K_STEP;
+  for (int ks = 0; ks < nsteps; ++ks) {
+    const int buf = ks & 1;
+    // Issue the next activation tile early so the L2 latency is hidden by the
+    // MMA work of this step.
+    uint4 a_next[PER_T];
+#pragma unroll
+    for (int p = 0; p < PER_T; ++p) {
+      const int item = tid + p * THREADS;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      const int rc = min(r, min(ROWS, m) - 1);
+      a_next[p] = make_uint4(0u, 0u, 0u, 0u);
+      if (item < ITEMS && (ks + 1) < nsteps) {
+        a_next[p] = __ldg(reinterpret_cast<const uint4*>(
+            input + static_cast<size_t>(rc) * k + u * 8 + (ks + 1) * K_STEP));
+      }
+    }
+
+#pragma unroll 1
+    for (int kk = 0; kk < K_STEP / 16; ++kk) {
+      const int g16 = ks * (K_STEP / 16) + kk;   // global K=16 group
+      const int sg = g16 >> 3;                    // K=128 scale group
+      if (sg != loaded_sg) {
+        const half sh = __ldg(scale_ptr + static_cast<size_t>(sg) * n);
+        scale2 = __halves2half2(sh, sh);
+        loaded_sg = sg;
+      }
+      uint4 cw;
+      if (PF == 0) {
+        cw = __ldcs(code_ptr + static_cast<size_t>(g16) * 32);
+      } else {
+        cw = cw_pf[0];
+#pragma unroll
+        for (int p = 0; p < PF - 1; ++p) cw_pf[p] = cw_pf[p + 1];
+        const int nx = g16 + PF;
+        cw_pf[PF - 1] = (nx < groups_k16)
+                            ? __ldcs(code_ptr + static_cast<size_t>(nx) * 32)
+                            : make_uint4(0u, 0u, 0u, 0u);
+      }
+      half2 w[8];
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.x, cw.y), w);
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.z, cw.w), w + 4);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) w[j] = __hmul2(w[j], scale2);
+      const unsigned* b = reinterpret_cast<const unsigned*>(w);
+      const int koff = kk * 16;
+
+#pragma unroll
+      for (int mg = 0; mg < RG; ++mg) {
+        const int grow = mg * 8 + frag_row;
+        const uint4 a01 =
+            smem.a[buf][grow][koff >> 3];            // k = koff .. koff+7
+        const uint4 a23 =
+            smem.a[buf][grow][(koff >> 3) + 1];      // koff+8..15
+        const unsigned* a0 = reinterpret_cast<const unsigned*>(&a01);
+        const unsigned* a1 = reinterpret_cast<const unsigned*>(&a23);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[0], a0[1], b[0], b[1]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[2], a0[3], b[2], b[3]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[0], a1[1], b[4], b[5]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[2], a1[3], b[6], b[7]);
+      }
+    }
+
+#pragma unroll
+    for (int p = 0; p < PER_T; ++p) {
+      const int item = tid + p * THREADS;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      if (item < ITEMS && (ks + 1) < nsteps) {
+        smem.a[(ks + 1) & 1][r][u] = a_next[p];
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: transpose the D fragments through SMEM (no cross-warp
+  // reduction) and store 16 B per lane so the global writes stay coalesced.
+  // Every warp owns smem.o[warp] exclusively, so __syncwarp() is enough.
+  __syncthreads();
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int c = quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) |
+                                ((i >> 2) << 2));
+      smem.o[warp][r][c] = __float2half(accum[mg][i]);
+    }
+    __syncwarp();
+    const int r = lane >> 2;
+    const int grow = mg * 8 + r;
+    const int cbase = col_base + (lane & 3) * 8;
+    if (grow < m && active && cbase + 8 <= n) {
+      const uint4 v =
+          *reinterpret_cast<const uint4*>(&smem.o[warp][r][(lane & 3) * 8]);
+      *reinterpret_cast<uint4*>(&output[static_cast<size_t>(grow) * n + cbase]) =
+          v;
+    }
+    __syncwarp();
+  }
+}
+
+// ===========================================================================
+// U5-1: dense INT8 QPN8 two-stage GEMM for K=2048, 32 < M <= 64,
+//       N % 64 == 0 and 1280 <= N <= 4096 (GDN in_proj_qkvzba and QSA
+//       qkv_proj at C=8).
+//
+// Stage 1 is a 128-thread (4 N-warps) 6-way split-K kernel.  Every warp owns
+// one 32-column tile and all 64 activation rows, the activation tile is
+// staged in SMEM (double buffered) and the 128-K channel scale is folded
+// into the FP16 weights (U4-0 precedent), so the inner loop only issues the
+// MMA.  Stage 2 reduces the six FP32 partial tiles into the FP16 output and
+// computes the fused b/a projections in the leading CTAs of the same launch,
+// so the b/a work overlaps the reduction instead of adding a kernel launch.
+// ===========================================================================
+constexpr int kU51SplitK = 6;
+
+template <int NT, int SPLIT_K, int K_STEP>
+__global__ void __launch_bounds__(NT * 32, 4) int8_qpn8_u51_dense_s1_kernel(
+    const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
+    const half* __restrict__ input, float* __restrict__ g_part, int n, int k,
+    int m) {
+  constexpr int WARPS = NT;
+  constexpr int THREADS = WARPS * 32;
+  constexpr int RG = 8;                  // 8 row groups of 8 rows
+  constexpr int ROWS = RG * 8;           // 64 activation rows
+  constexpr int SA_U4 = K_STEP / 8;      // uint4 per staged row
+  constexpr int SA_STRIDE = SA_U4 + 1;   // +1 uint4 padding (bank skew)
+  constexpr int A_ITEMS = ROWS * SA_U4;   // uint4 staged per step
+  constexpr int A_PER_T = (A_ITEMS + THREADS - 1) / THREADS;
+  constexpr int G16_PER_STEP = K_STEP / 16;
+  static_assert(NT == 4, "U5-1 stage 1 is specialised for 4 N-warps");
+  static_assert(K_STEP == 32, "U5-1 stage 1 is specialised for K_STEP=32");
+
+  // The activation staging buffer and the epilogue transpose buffer share one
+  // SMEM allocation (the epilogue runs after the K loop).
+  __shared__ union {
+    uint4 a[2][ROWS][SA_STRIDE];
+    float f[WARPS][8][33];
+  } smem;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int frag_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int frag_col = quad * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const int ntiles32 = n >> 5;              // total 32-column tiles
+  int tile32 = blockIdx.x * NT + warp;      // this warp's 32-column tile
+  const bool active = tile32 < ntiles32;
+  if (!active) tile32 = ntiles32 - 1;        // keep the loads in range
+  const int col_base = tile32 * 32;
+  const int groups_k16 = k >> 4;
+
+  const uint4* __restrict__ code_ptr =
+      reinterpret_cast<const uint4*>(codes) +
+      static_cast<size_t>(tile32) * groups_k16 * 32 + lane;
+  const half* __restrict__ scale_ptr = group_scales + col_base + frag_col;
+
+  float accum[RG][8];
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[mg][i] = 0.0f;
+  }
+
+  const int total_steps = k / K_STEP;
+  const int sk = static_cast<int>(blockIdx.y);
+  const int step_begin = (sk * total_steps) / SPLIT_K;
+  const int step_end = ((sk + 1) * total_steps) / SPLIT_K;
+  const int g16_first = step_begin * G16_PER_STEP;
+  const int g16_last = step_end * G16_PER_STEP - 1;
+  const int row_cap = min(ROWS, m) - 1;
+
+  // Cooperative activation staging: every thread walks the staged rows in
+  // K_STEP chunks so the whole CTA pulls each activation row exactly once.
+#pragma unroll
+  for (int p = 0; p < A_PER_T; ++p) {
+    const int item = tid + p * THREADS;
+    const int r = item / SA_U4;
+    const int u = item % SA_U4;
+    if (item < A_ITEMS) {
+      const int rc = min(r, row_cap);
+      const half* src = input + static_cast<size_t>(rc) * k +
+                        static_cast<size_t>(step_begin) * K_STEP + u * 8;
+      smem.a[0][r][u] = __ldg(reinterpret_cast<const uint4*>(src));
+    }
+  }
+  __syncthreads();
+
+  half2 scale2 = __float2half2_rn(0.0f);
+  int loaded_sg = -1;
+
+  // Weight code prefetch: one K=16 group in flight.
+  uint4 cw_pf = (g16_first <= g16_last)
+                    ? __ldcs(code_ptr + static_cast<size_t>(g16_first) * 32)
+                    : make_uint4(0u, 0u, 0u, 0u);
+
+#pragma unroll 1
+  for (int ks = step_begin; ks < step_end; ++ks) {
+    const int buf = (ks - step_begin) & 1;
+    // Issue the next activation tile early so the L2 latency is hidden by the
+    // MMA work of this step.
+    uint4 a_next[A_PER_T];
+#pragma unroll
+    for (int p = 0; p < A_PER_T; ++p) {
+      const int item = tid + p * THREADS;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      a_next[p] = make_uint4(0u, 0u, 0u, 0u);
+      if (item < A_ITEMS && (ks + 1) < step_end) {
+        const int rc = min(r, row_cap);
+        a_next[p] = __ldg(reinterpret_cast<const uint4*>(
+            input + static_cast<size_t>(rc) * k +
+            static_cast<size_t>(ks + 1) * K_STEP + u * 8));
+      }
+    }
+
+#pragma unroll 1
+    for (int kk = 0; kk < G16_PER_STEP; ++kk) {
+      const int g16 = ks * G16_PER_STEP + kk;   // global K=16 group
+      const int sg = g16 >> 3;                 // K=128 scale group
+      if (sg != loaded_sg) {
+        const half sh = __ldg(scale_ptr + static_cast<size_t>(sg) * n);
+        scale2 = __halves2half2(sh, sh);
+        loaded_sg = sg;
+      }
+      const uint4 cw = cw_pf;
+      if (g16 + 1 <= g16_last) {
+        cw_pf = __ldcs(code_ptr + static_cast<size_t>(g16 + 1) * 32);
+      }
+      half2 w[8];
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.x, cw.y), w);
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.z, cw.w), w + 4);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) w[j] = __hmul2(w[j], scale2);
+      const unsigned* b = reinterpret_cast<const unsigned*>(w);
+      const int koff = kk * 16;
+
+#pragma unroll
+      for (int mg = 0; mg < RG; ++mg) {
+        const int grow = mg * 8 + frag_row;
+        const uint4 a01 = smem.a[buf][grow][koff >> 3];            // k=koff..+7
+        const uint4 a23 = smem.a[buf][grow][(koff >> 3) + 1];      // koff+8..15
+        const unsigned* a0 = reinterpret_cast<const unsigned*>(&a01);
+        const unsigned* a1 = reinterpret_cast<const unsigned*>(&a23);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[0], a0[1], b[0], b[1]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[2], a0[3], b[2], b[3]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[0], a1[1], b[4], b[5]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[2], a1[3], b[6], b[7]);
+      }
+    }
+
+#pragma unroll
+    for (int p = 0; p < A_PER_T; ++p) {
+      const int item = tid + p * THREADS;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      if (item < A_ITEMS && (ks + 1) < step_end) {
+        smem.a[(buf + 1) & 1][r][u] = a_next[p];
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: transpose the D fragments through SMEM (no cross-warp
+  // reduction) and store the FP32 split-K partial tile.
+  __syncthreads();
+  float* p_dst =
+      g_part + static_cast<size_t>(sk) * m * n + static_cast<size_t>(col_base);
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int c = quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) |
+                                ((i >> 2) << 2));
+      smem.f[warp][r][c] = accum[mg][i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int grow = mg * 8 + r;
+      if (grow < m && active) {
+        p_dst[static_cast<size_t>(grow) * n + lane] = smem.f[warp][r][lane];
+      }
+    }
+    __syncwarp();
+  }
+}
+
+// Stage 2: sum the split-K partials and store the FP16 output.  When
+// FusedBA is on, the leading ba_col_ctas * ba_m_groups CTAs compute the
+// fused b/a projections (8 rows x 16 columns each) in parallel with the
+// reduction, reusing the exact MMA order of the production kernel.
+template <int SPLIT_K, bool SplitOutputs, bool FusedBA>
+__global__ void __launch_bounds__(256, 4) int8_qpn8_u51_dense_s2_kernel(
+    const float* __restrict__ g_part, half* __restrict__ output,
+    half* __restrict__ z_output, const half* __restrict__ input,
+    const half* __restrict__ ba_weight, half* __restrict__ b_output,
+    half* __restrict__ a_output, int ba_n, int qkv_n, int n, int k, int m,
+    int ba_col_ctas, int ba_m_groups) {
+  const int ba_total_ctas = FusedBA ? (ba_col_ctas * ba_m_groups) : 0;
+
+  if constexpr (FusedBA) {
+    if (blockIdx.x < ba_total_ctas) {
+      // One CTA owns 8 activation rows and 16 b/a columns.  The 8 warps
+      // cover the 16 K=128 splits; the SMEM partials are reduced with the
+      // exact production accumulation order.
+      __shared__ float partials[16][8][17];
+      const int lane = threadIdx.x & 31;
+      const int warp = threadIdx.x >> 5;
+      const int quad = (lane >> 2) & 3;
+      const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+      const int mg = blockIdx.x % ba_m_groups;
+      const int ba_cta = blockIdx.x / ba_m_groups;
+      const int ba_col_base = ba_cta * 16;
+      const int half_split = quad >> 1;
+      const int local_qp = quad & 1;
+      const int split16 = warp * 2 + half_split;
+      const int group_begin = split16 * 8;
+      const int ba_col = ba_col_base + local_qp * 8 + row;
+      const bool ba_valid = (ba_col < ba_n);
+      const bool ba_aligned =
+          ((reinterpret_cast<uintptr_t>(ba_weight) & 15u) == 0);
+      const bool in_aligned =
+          ((reinterpret_cast<uintptr_t>(input) & 15u) == 0);
+
+      float ba_acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) ba_acc[i] = 0.0f;
+
+      const half* b_row_ptr =
+          ba_valid ? (ba_weight + static_cast<size_t>(ba_col) * k +
+                      group_begin * 16)
+                   : nullptr;
+
+#pragma unroll 1
+      for (int step = 0; step < 8; ++step) {
+        uint4 bw0 = make_uint4(0, 0, 0, 0);
+        uint4 bw1 = make_uint4(0, 0, 0, 0);
+        if (b_row_ptr != nullptr) {
+          const half* bp = b_row_ptr + step * 16;
+          if (ba_aligned) {
+            bw0 = __ldg(reinterpret_cast<const uint4*>(bp));
+            bw1 = __ldg(reinterpret_cast<const uint4*>(bp + 8));
+          } else {
+            half* b0h = reinterpret_cast<half*>(&bw0);
+            half* b1h = reinterpret_cast<half*>(&bw1);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              b0h[j] = __ldg(bp + j);
+              b1h[j] = __ldg(bp + 8 + j);
+            }
+          }
+        }
+        const unsigned* b0 = reinterpret_cast<const unsigned*>(&bw0);
+        const unsigned* b1 = reinterpret_cast<const unsigned*>(&bw1);
+
+        const int r_glob = mg * 8 + row;
+        uint4 in01 = make_uint4(0, 0, 0, 0);
+        uint4 in23 = make_uint4(0, 0, 0, 0);
+        if (r_glob < m) {
+          const half* xp = input + static_cast<size_t>(r_glob) * k +
+                           (group_begin + step) * 16;
+          if (in_aligned) {
+            in01 = __ldg(reinterpret_cast<const uint4*>(xp));
+            in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+          } else {
+            half* a0h = reinterpret_cast<half*>(&in01);
+            half* a1h = reinterpret_cast<half*>(&in23);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              a0h[j] = __ldg(xp + j);
+              a1h[j] = __ldg(xp + 8 + j);
+            }
+          }
+        }
+        const unsigned* a0 = reinterpret_cast<const unsigned*>(&in01);
+        const unsigned* a1 = reinterpret_cast<const unsigned*>(&in23);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a0[0], a0[1], b0[0], b0[1]);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a0[2], a0[3], b0[2], b0[3]);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a1[0], a1[1], b1[0], b1[1]);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a1[2], a1[3], b1[2], b1[3]);
+      }
+
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+        const int c = local_qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) |
+                                      ((i >> 2) << 2));
+        partials[split16][r][c] = ba_acc[i];
+      }
+      __syncthreads();
+
+      if (threadIdx.x < 128) {
+        const int r_loc = threadIdx.x >> 4;
+        const int c_loc = threadIdx.x & 15;
+        const int out_row = mg * 8 + r_loc;
+        const int out_col = ba_col_base + c_loc;
+        if (out_row < m && out_col < ba_n) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int w = 0; w < 8; ++w) {
+            sum += partials[w * 2][r_loc][c_loc] +
+                   partials[w * 2 + 1][r_loc][c_loc];
+          }
+          const half val = __float2half(sum);
+          const int half_ba = ba_n >> 1;
+          if (out_col < half_ba) {
+            b_output[static_cast<size_t>(out_row) * half_ba + out_col] = val;
+          } else {
+            a_output[static_cast<size_t>(out_row) * half_ba + out_col -
+                     half_ba] = val;
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  const int rblk = blockIdx.x - ba_total_ctas;
+  const int idx = (rblk * 256 + static_cast<int>(threadIdx.x)) * 4;
+  if (idx + 3 >= m * n) return;
+  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+  for (int s = 0; s < SPLIT_K; ++s) {
+    const float4 v = *reinterpret_cast<const float4*>(
+        g_part + static_cast<size_t>(s) * m * n + idx);
+    sum.x += v.x;
+    sum.y += v.y;
+    sum.z += v.z;
+    sum.w += v.w;
+  }
+  const half2 p0 = __floats2half2_rn(sum.x, sum.y);
+  const half2 p1 = __floats2half2_rn(sum.z, sum.w);
+  uint2 packed;
+  packed.x = *reinterpret_cast<const unsigned*>(&p0);
+  packed.y = *reinterpret_cast<const unsigned*>(&p1);
+  if constexpr (SplitOutputs) {
+    const int row = idx / n;
+    const int col = idx - row * n;
+    if (col < qkv_n) {
+      *reinterpret_cast<uint2*>(output + static_cast<size_t>(row) * qkv_n +
+                                col) = packed;
+    } else {
+      *reinterpret_cast<uint2*>(z_output + static_cast<size_t>(row) * (n - qkv_n) +
+                                col - qkv_n) = packed;
+    }
+  } else {
+    *reinterpret_cast<uint2*>(output + idx) = packed;
+  }
+}
+
+// ===========================================================================
+// U5-6a: stage-1 kernel that also carries the fused b/a projection.
+//
+// The U5-1 stage-2 kernel hosts the fused b/a CTAs (ba_col_ctas *
+// ba_m_groups of them) in the same launch as the split-K reduction, so the
+// b/a work overlaps the reduction instead of adding a kernel launch.  At
+// N=3072 the stage-1 launch has 144 CTAs and the stage-2 launch has 8 b/a
+// CTAs plus 3072 reduction CTAs; the 8 b/a CTAs still cost a full kernel
+// launch (9.15 us per GDN layer, ~140 us over 30 layers) even though they
+// only use 8 of the 80 SMs.
+//
+// U5-6a moves the b/a work INTO stage 1: the leading ba_total_ctas CTAs of
+// the stage-1 grid compute the b/a projection while the remaining CTAs run
+// the dense split-K GEMM, and stage 2 degenerates into a pure
+// "REG:35, SMEM:0" reduction.
+//
+// The b/a CTA keeps the 8-row x 16-column tile geometry and the exact MMA
+// and reduction order of the stage-2 kernel, so the result stays 0.0 ULP
+// bit-exact; the 16 K=128 splits are covered by 4 warps with 2 warp groups
+// each instead of 8 warps with 1 split pair each.  The 8,704 B partial
+// buffer is unioned into the stage-1 activation staging buffer (10,240 B),
+// so the extra SMEM is ZERO.
+// ===========================================================================
+template <int NT, int SPLIT_K, int K_STEP>
+__global__ void __launch_bounds__(NT * 32, 4) int8_qpn8_u51_dense_s1_ba_kernel(
+    const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
+    const half* __restrict__ input, float* __restrict__ g_part, int n, int k,
+    int m, const half* __restrict__ ba_weight, half* __restrict__ b_output,
+    half* __restrict__ a_output, int ba_n, int ba_col_ctas,
+    int ba_m_groups) {
+  constexpr int WARPS = NT;
+  constexpr int THREADS = WARPS * 32;
+  constexpr int RG = 8;                  // 8 row groups of 8 rows
+  constexpr int ROWS = RG * 8;           // 64 activation rows
+  constexpr int SA_U4 = K_STEP / 8;      // uint4 per staged row
+  constexpr int SA_STRIDE = SA_U4 + 1;   // +1 uint4 padding (bank skew)
+  constexpr int A_ITEMS = ROWS * SA_U4;   // uint4 staged per step
+  constexpr int A_PER_T = (A_ITEMS + THREADS - 1) / THREADS;
+  constexpr int G16_PER_STEP = K_STEP / 16;
+  static_assert(NT == 4, "U5-6a stage 1 is specialised for 4 N-warps");
+  static_assert(K_STEP == 32, "U5-6a stage 1 is specialised for K_STEP=32");
+
+  // The activation staging buffer (dense CTAs) and the b/a partial buffer
+  // (fused CTAs) share one SMEM allocation: max(10,240 B, 8,704 B).
+  __shared__ union {
+    uint4 a[2][ROWS][SA_STRIDE];
+    float f[WARPS][8][33];
+    float partials[16][8][17];
+  } smem;
+
+  const int ba_total_ctas = ba_col_ctas * ba_m_groups;
+
+  if (blockIdx.x < ba_total_ctas) {
+    // One CTA owns 8 activation rows and 16 b/a columns.  The 4 warps cover
+    // the 16 K=128 splits (2 warp groups of 2 splits each); the SMEM
+    // partials are reduced with the exact production accumulation order.
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int quad = (lane >> 2) & 3;
+    const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int mg = blockIdx.x % ba_m_groups;
+    const int ba_cta = blockIdx.x / ba_m_groups;
+    const int ba_col_base = ba_cta * 16;
+    const int half_split = quad >> 1;
+    const int local_qp = quad & 1;
+    const int ba_col = ba_col_base + local_qp * 8 + row;
+    const bool ba_valid = (ba_col < ba_n);
+    const bool ba_aligned =
+        ((reinterpret_cast<uintptr_t>(ba_weight) & 15u) == 0);
+    const bool in_aligned =
+        ((reinterpret_cast<uintptr_t>(input) & 15u) == 0);
+
+#pragma unroll
+    for (int w_sub = 0; w_sub < 2; ++w_sub) {
+      const int warp_v = warp * 2 + w_sub;
+      const int split16 = warp_v * 2 + half_split;
+      const int group_begin = split16 * 8;
+
+      float ba_acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) ba_acc[i] = 0.0f;
+
+      const half* b_row_ptr =
+          ba_valid ? (ba_weight + static_cast<size_t>(ba_col) * k +
+                      group_begin * 16)
+                   : nullptr;
+
+#pragma unroll 1
+      for (int step = 0; step < 8; ++step) {
+        uint4 bw0 = make_uint4(0, 0, 0, 0);
+        uint4 bw1 = make_uint4(0, 0, 0, 0);
+        if (b_row_ptr != nullptr) {
+          const half* bp = b_row_ptr + step * 16;
+          if (ba_aligned) {
+            bw0 = __ldg(reinterpret_cast<const uint4*>(bp));
+            bw1 = __ldg(reinterpret_cast<const uint4*>(bp + 8));
+          } else {
+            half* b0h = reinterpret_cast<half*>(&bw0);
+            half* b1h = reinterpret_cast<half*>(&bw1);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              b0h[j] = __ldg(bp + j);
+              b1h[j] = __ldg(bp + 8 + j);
+            }
+          }
+        }
+        const unsigned* b0 = reinterpret_cast<const unsigned*>(&bw0);
+        const unsigned* b1 = reinterpret_cast<const unsigned*>(&bw1);
+
+        const int r_glob = mg * 8 + row;
+        uint4 in01 = make_uint4(0, 0, 0, 0);
+        uint4 in23 = make_uint4(0, 0, 0, 0);
+        if (r_glob < m) {
+          const half* xp = input + static_cast<size_t>(r_glob) * k +
+                           (group_begin + step) * 16;
+          if (in_aligned) {
+            in01 = __ldg(reinterpret_cast<const uint4*>(xp));
+            in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+          } else {
+            half* a0h = reinterpret_cast<half*>(&in01);
+            half* a1h = reinterpret_cast<half*>(&in23);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              a0h[j] = __ldg(xp + j);
+              a1h[j] = __ldg(xp + 8 + j);
+            }
+          }
+        }
+        const unsigned* a0 = reinterpret_cast<const unsigned*>(&in01);
+        const unsigned* a1 = reinterpret_cast<const unsigned*>(&in23);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a0[0], a0[1], b0[0], b0[1]);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a0[2], a0[3], b0[2], b0[3]);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a1[0], a1[1], b1[0], b1[1]);
+        VLLM_SM70_MMA_8N8K4(ba_acc, a1[2], a1[3], b1[2], b1[3]);
+      }
+
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+        const int c = local_qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) |
+                                      ((i >> 2) << 2));
+        smem.partials[split16][r][c] = ba_acc[i];
+      }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+      const int r_loc = threadIdx.x >> 4;
+      const int c_loc = threadIdx.x & 15;
+      const int out_row = mg * 8 + r_loc;
+      const int out_col = ba_col_base + c_loc;
+      if (out_row < m && out_col < ba_n) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          sum += smem.partials[w * 2][r_loc][c_loc] +
+                 smem.partials[w * 2 + 1][r_loc][c_loc];
+        }
+        const half val = __float2half(sum);
+        const int half_ba = ba_n >> 1;
+        if (out_col < half_ba) {
+          b_output[static_cast<size_t>(out_row) * half_ba + out_col] = val;
+        } else {
+          a_output[static_cast<size_t>(out_row) * half_ba + out_col -
+                   half_ba] = val;
+        }
+      }
+    }
+    return;
+  }
+
+  const int gidx = blockIdx.x - ba_total_ctas;
+  const int n_blk = gidx % ((n + 127) / 128);
+  const int sk = gidx / ((n + 127) / 128);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int frag_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int frag_col = quad * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const int ntiles32 = n >> 5;              // total 32-column tiles
+  int tile32 = n_blk * NT + warp;           // this warp's 32-column tile
+  const bool active = tile32 < ntiles32;
+  if (!active) tile32 = ntiles32 - 1;        // keep the loads in range
+  const int col_base = tile32 * 32;
+  const int groups_k16 = k >> 4;
+
+  const uint4* __restrict__ code_ptr =
+      reinterpret_cast<const uint4*>(codes) +
+      static_cast<size_t>(tile32) * groups_k16 * 32 + lane;
+  const half* __restrict__ scale_ptr = group_scales + col_base + frag_col;
+
+  float accum[RG][8];
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[mg][i] = 0.0f;
+  }
+
+  const int total_steps = k / K_STEP;
+  const int step_begin = (sk * total_steps) / SPLIT_K;
+  const int step_end = ((sk + 1) * total_steps) / SPLIT_K;
+  const int g16_first = step_begin * G16_PER_STEP;
+  const int g16_last = step_end * G16_PER_STEP - 1;
+  const int row_cap = min(ROWS, m) - 1;
+
+  // Cooperative activation staging: every thread walks the staged rows in
+  // K_STEP chunks so the whole CTA pulls each activation row exactly once.
+#pragma unroll
+  for (int p = 0; p < A_PER_T; ++p) {
+    const int item = tid + p * THREADS;
+    const int r = item / SA_U4;
+    const int u = item % SA_U4;
+    if (item < A_ITEMS) {
+      const int rc = min(r, row_cap);
+      const half* src = input + static_cast<size_t>(rc) * k +
+                        static_cast<size_t>(step_begin) * K_STEP + u * 8;
+      smem.a[0][r][u] = __ldg(reinterpret_cast<const uint4*>(src));
+    }
+  }
+  __syncthreads();
+
+  half2 scale2 = __float2half2_rn(0.0f);
+  int loaded_sg = -1;
+
+  // Weight code prefetch: one K=16 group in flight.
+  uint4 cw_pf = (g16_first <= g16_last)
+                    ? __ldcs(code_ptr + static_cast<size_t>(g16_first) * 32)
+                    : make_uint4(0u, 0u, 0u, 0u);
+
+#pragma unroll 1
+  for (int ks = step_begin; ks < step_end; ++ks) {
+    const int buf = (ks - step_begin) & 1;
+    // Issue the next activation tile early so the L2 latency is hidden by the
+    // MMA work of this step.
+    uint4 a_next[A_PER_T];
+#pragma unroll
+    for (int p = 0; p < A_PER_T; ++p) {
+      const int item = tid + p * THREADS;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      a_next[p] = make_uint4(0u, 0u, 0u, 0u);
+      if (item < A_ITEMS && (ks + 1) < step_end) {
+        const int rc = min(r, row_cap);
+        a_next[p] = __ldg(reinterpret_cast<const uint4*>(
+            input + static_cast<size_t>(rc) * k +
+            static_cast<size_t>(ks + 1) * K_STEP + u * 8));
+      }
+    }
+
+#pragma unroll 1
+    for (int kk = 0; kk < G16_PER_STEP; ++kk) {
+      const int g16 = ks * G16_PER_STEP + kk;   // global K=16 group
+      const int sg = g16 >> 3;                 // K=128 scale group
+      if (sg != loaded_sg) {
+        const half sh = __ldg(scale_ptr + static_cast<size_t>(sg) * n);
+        scale2 = __halves2half2(sh, sh);
+        loaded_sg = sg;
+      }
+      const uint4 cw = cw_pf;
+      if (g16 + 1 <= g16_last) {
+        cw_pf = __ldcs(code_ptr + static_cast<size_t>(g16 + 1) * 32);
+      }
+      half2 w[8];
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.x, cw.y), w);
+      int8x8_to_half2x4_fast_lop3(make_uint2(cw.z, cw.w), w + 4);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) w[j] = __hmul2(w[j], scale2);
+      const unsigned* b = reinterpret_cast<const unsigned*>(w);
+      const int koff = kk * 16;
+
+#pragma unroll
+      for (int mg = 0; mg < RG; ++mg) {
+        const int grow = mg * 8 + frag_row;
+        const uint4 a01 = smem.a[buf][grow][koff >> 3];            // k=koff..+7
+        const uint4 a23 = smem.a[buf][grow][(koff >> 3) + 1];      // koff+8..15
+        const unsigned* a0 = reinterpret_cast<const unsigned*>(&a01);
+        const unsigned* a1 = reinterpret_cast<const unsigned*>(&a23);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[0], a0[1], b[0], b[1]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a0[2], a0[3], b[2], b[3]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[0], a1[1], b[4], b[5]);
+        VLLM_SM70_MMA_8N8K4(accum[mg], a1[2], a1[3], b[6], b[7]);
+      }
+    }
+
+#pragma unroll
+    for (int p = 0; p < A_PER_T; ++p) {
+      const int item = tid + p * THREADS;
+      const int r = item / SA_U4;
+      const int u = item % SA_U4;
+      if (item < A_ITEMS && (ks + 1) < step_end) {
+        smem.a[(buf + 1) & 1][r][u] = a_next[p];
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: transpose the D fragments through SMEM (no cross-warp
+  // reduction) and store the FP32 split-K partial tile.
+  __syncthreads();
+  float* p_dst =
+      g_part + static_cast<size_t>(sk) * m * n + static_cast<size_t>(col_base);
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int c = quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) |
+                                ((i >> 2) << 2));
+      smem.f[warp][r][c] = accum[mg][i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int grow = mg * 8 + r;
+      if (grow < m && active) {
+        p_dst[static_cast<size_t>(grow) * n + lane] = smem.f[warp][r][lane];
+      }
+    }
+    __syncwarp();
+  }
+}
+
+// CUDA-graph-safe per-device scratch workspace for the U5-1 split-K partials.
+// The buffer is allocated once per device with the stream capture mode
+// temporarily relaxed, so a lazy first call inside a capture cannot abort it.
+float* sm70_u51_get_part_workspace(int device, size_t min_floats) {
+  static float* s_buf[16] = {nullptr};
+  static size_t s_cap[16] = {0};
+  static std::mutex s_mu;
+  std::lock_guard<std::mutex> lock(s_mu);
+  if (device < 0 || device >= 16) return nullptr;
+  if (s_buf[device] != nullptr && s_cap[device] >= min_floats) {
+    return s_buf[device];
+  }
+  // 6 split-K partials x 64 rows x 4096 columns of FP32.
+  const size_t alloc_floats = static_cast<size_t>(kU51SplitK) * 64 * 4096;
+  cudaStreamCaptureMode prev = cudaStreamCaptureModeRelaxed;
+  cudaThreadExchangeStreamCaptureMode(&prev);
+  float* ptr = nullptr;
+  const cudaError_t err =
+      cudaMalloc(reinterpret_cast<void**>(&ptr), alloc_floats * sizeof(float));
+  cudaStreamCaptureMode restore = prev;
+  cudaThreadExchangeStreamCaptureMode(&restore);
+  if (err != cudaSuccess || ptr == nullptr) return nullptr;
+  s_buf[device] = ptr;
+  s_cap[device] = alloc_floats;
+  return ptr;
+}
+
 template <bool SplitOutputs = false, bool FusedBA = false>
 void launch_int8_qpn8_wmma_sm70(const uint8_t* codes, const half* group_scales,
                                 const half* input, half* output, half* z_output,
@@ -2628,6 +3768,61 @@ void launch_int8_qpn8_wmma_sm70(const uint8_t* codes, const half* group_scales,
                                 int k, int m, cudaStream_t stream) {
   const int ba_ctas = FusedBA ? ((ba_n + 15) / 16) : 0;
   const bool in_aligned = ((reinterpret_cast<uintptr_t>(input) & 15u) == 0);
+  if (!SplitOutputs && !FusedBA && k == 2048 && n >= 16384 && (n % 128 == 0) &&
+      m > 16 && m <= 64 && in_aligned) {
+    // Coarse SM70 INT8 QPN8 LM head: stages activation rows in SMEM once per
+    // CTA without K-split.  M <= 32 uses NT=8 (256 cols/CTA); M > 32 uses
+    // NT=4 K_STEP=32 PF=2 (485 CTAs at 4 CTAs/SM, 10 KB SMEM).
+    if (m <= 32) {
+      const int grid = (n + 255) / 256;
+      int8_qpn8_lmhead_m64_kernel<8, 4>
+          <<<grid, 256, 0, stream>>>(codes, group_scales, input, output, n, k,
+                                     m);
+    } else {
+      const int grid = (n + 127) / 128;
+      int8_qpn8_lmhead_m64_u56_kernel<4, 8, 32, 2>
+          <<<grid, 128, 0, stream>>>(codes, group_scales, input, output, n, k,
+                                     m);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+  // Two-stage split-K dense INT8 QPN8 projections (GDN in_proj_qkvzba / QSA
+  // qkv_proj) at 32 < M <= 64.  When FusedBA is enabled, b/a CTAs ride inside
+  // stage-1 so stage-2 runs as a pure REG:35 SMEM:0 reduction.
+  const bool u51_shape =
+      (k == 2048) && (n >= 1280) && (n <= 4096) && (m > 32) && (m <= 64);
+  if (u51_shape && (n % 64 == 0) && in_aligned &&
+      (!SplitOutputs || ((qkv_n % 4 == 0) && ((n - qkv_n) % 4 == 0))) &&
+      (!FusedBA || (ba_n % 2 == 0))) {
+    const int rgrid = ((m * n) / 4 + 255) / 256;
+    const int ba_col_ctas = FusedBA ? ((ba_n + 15) / 16) : 0;
+    const int ba_m_groups = FusedBA ? ((m + 7) / 8) : 0;
+    const int ba_total_ctas = FusedBA ? (ba_col_ctas * ba_m_groups) : 0;
+    float* part = sm70_u51_get_part_workspace(
+        static_cast<int>(c10::cuda::current_device()),
+        static_cast<size_t>(kU51SplitK) * static_cast<size_t>(m) *
+            static_cast<size_t>(n));
+    if (part != nullptr) {
+      if (FusedBA) {
+        const int n_blocks = (n + 127) / 128;
+        int8_qpn8_u51_dense_s1_ba_kernel<4, kU51SplitK, 32>
+            <<<dim3(n_blocks * kU51SplitK + ba_total_ctas, 1), 128, 0,
+               stream>>>(codes, group_scales, input, part, n, k, m, ba_weight,
+                         b_output, a_output, ba_n, ba_col_ctas, ba_m_groups);
+      } else {
+        int8_qpn8_u51_dense_s1_kernel<4, kU51SplitK, 32>
+            <<<dim3((n + 127) / 128, kU51SplitK), 128, 0, stream>>>(
+                codes, group_scales, input, part, n, k, m);
+      }
+      int8_qpn8_u51_dense_s2_kernel<kU51SplitK, SplitOutputs, false>
+          <<<rgrid, 256, 0, stream>>>(
+              part, output, z_output, input, nullptr, nullptr, nullptr, 0,
+              qkv_n, n, k, m, 0, 0);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
   if (k == 2048 && (n % 32 == 0) && m >= 9 && m <= 64 &&
       (!FusedBA || (ba_n % 2 == 0)) && n >= 1280) {
     // Use 16-col tiles (2-4 CTAs/SM) except when FusedBA at M>32 would push

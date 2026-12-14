@@ -1697,14 +1697,25 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                     (num_ctx, self._fused_kv_weight.shape[0])
                 )
                 tile, warps = self._sm70_fused_kv_m8_geom
-                torch.ops._C.sm70_dflash2_fp16_dispatch_out(
+                cublas_route = False
+                from vllm.model_executor.layers.quantization.sm70_dflash2_fp16 import (
+                    dflash2_fp16_m8_cublas_route,
+                )
+
+                cublas_route = dflash2_fp16_m8_cublas_route(
                     all_kv_flat,
                     normed_context_states,
-                    packed_kv,
                     self._fused_kv_weight,
-                    tile,
-                    warps,
                 )
+                if not cublas_route:
+                    torch.ops._C.sm70_dflash2_fp16_dispatch_out(
+                        all_kv_flat,
+                        normed_context_states,
+                        packed_kv,
+                        self._fused_kv_weight,
+                        tile,
+                        warps,
+                    )
             else:
                 all_kv_flat = F.linear(
                     normed_context_states, self._fused_kv_weight, self._fused_kv_bias

@@ -8,7 +8,11 @@
 #include <cuda_fp16.h>
 #include <torch/library.h>
 #include <torch/types.h>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <type_traits>
+#include "sm70_router.cuh"
 
 namespace {
 #define GDN_MMA(C, A0, A1, B0, B1)                                  \
@@ -978,6 +982,769 @@ __device__ __forceinline__ float rsp_unpack(unsigned packed) {
   const unsigned ordered = packed >> 9;
   return __half2float(__ushort_as_half(
       (ordered & 0x8000) ? (ordered ^ 0x8000) : (~ordered & 0xffff)));
+}
+
+// ===========================================================================
+// U5-3: Two-stage 128-thread split-K Tensor Core router_shared_up_batch +
+//       optional fused top8_e256 for Qwen4-35B-A3B (K=2048, 32 < M <= 64).
+//
+// Upstream `router_shared_up_batch_h2048_kernel<..., 4>` launches grid=(48, 2)
+// at M=64 (96 CTAs, REG:128 -> 2 CTAs/SM), reading rw + sw (2.1 MB) TWICE and
+// computing only 8 columns per CTA with 4 sequential epilogue barriers.
+//
+// Stage 1 (`u53_router_shared_up_s1_kernel<RowMajor, 10>`) launches 16 tiles
+// (8 router + 4 shared gate + 4 shared up, 32 cols each) x SPLIT_K=10 = 160
+// CTAs of 128 threads (4 M-warps x 1 N-warp, RG=2), reading rw + sw ONCE into
+// double-buffered SMEM alongside activations (14,336 B SMEM, REG:78, STACK:0).
+// Stage 2A reduces into (router_out, shared_out) as a drop-in for mode=1;
+// Stage 2B fuses exact bitonic `top8_e256` directly in registers (128 CTAs x
+// 64 thr, REG:64, STACK:0), eliminating the `router_logits` HBM roundtrip and
+// the standalone `top8_e256_batch` launch (mode=2).
+// ===========================================================================
+constexpr int kU53SplitK = 10;
+
+template <bool RowMajor, int SPLIT_K>
+__global__ void __launch_bounds__(128, 6)
+    u53_router_shared_up_s1_kernel(const half* __restrict__ x,
+                                   const half* __restrict__ rw,
+                                   const half* __restrict__ sw,
+                                   float* __restrict__ g_part, int m) {
+  constexpr int K = 2048;
+  constexpr int WARPS = 4;
+  constexpr int THREADS = 128;
+  constexpr int RG = 2;
+  constexpr int ROWS = 64;
+  constexpr int K_STEP = 32;
+  constexpr int SA_U4 = K_STEP / 8;     // 4
+  constexpr int SA_STRIDE = SA_U4 + 1;  // 5
+  constexpr int G16_PER_STEP = 2;
+
+  __shared__ union {
+    struct {
+      uint4 a[2][ROWS][SA_STRIDE];
+      uint4 w[2][G16_PER_STEP][2][32];
+    } st;
+    float f[WARPS][8][33];
+  } smem;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int frag_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const int tile32 = blockIdx.x;  // 0..7 router, 8..11 gate, 12..15 up
+  const int sk = blockIdx.y;
+  const int total_steps = K / K_STEP;  // 64
+  const int step_begin = (sk * total_steps) / SPLIT_K;
+  const int step_end = ((sk + 1) * total_steps) / SPLIT_K;
+  const int nsteps = step_end - step_begin;
+  const int row_base = warp * RG * 8;
+  const int row_cap = min(ROWS, m) - 1;
+
+  auto load_w = [&](int g16, int ln, uint4& lo, uint4& hi) {
+    const int q = (ln >> 2) & 3;
+    const int r = (ln & 3) + ((ln & 16) ? 4 : 0);
+    const int col = q * 8 + r;
+    if (tile32 < 8) {
+      if constexpr (RowMajor) {
+        const half* wp =
+            rw + static_cast<size_t>(tile32 * 32 + col) * K + g16 * 16;
+        lo = __ldcs(reinterpret_cast<const uint4*>(wp));
+        hi = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+      } else {
+        const int col_tile = tile32 * 4 + q;
+        const int q_split = g16 >> 5;
+        const int g_in_q = g16 & 31;
+        const half* wp =
+            rw + (static_cast<size_t>(col_tile) * 32 * 64 +
+                  static_cast<size_t>(g_in_q) * 64 + q_split * 8 + r) *
+                     8;
+        lo = __ldcs(reinterpret_cast<const uint4*>(wp));
+        hi = __ldcs(reinterpret_cast<const uint4*>(wp + 32 * 8));
+      }
+    } else {
+      const int st_tile = tile32 - 8;
+      const half* wp =
+          sw + (static_cast<size_t>(st_tile) * 128 + g16) * 512 + col * 8;
+      lo = __ldcs(reinterpret_cast<const uint4*>(wp));
+      hi = __ldcs(reinterpret_cast<const uint4*>(wp + 256));
+    }
+  };
+
+  float accum[RG][8];
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[mg][i] = 0.0f;
+  }
+
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int item = tid + p * THREADS;
+    const int r = item / SA_U4;
+    const int u = item % SA_U4;
+    const int rc = min(r, row_cap);
+    smem.st.a[0][r][u] = __ldg(reinterpret_cast<const uint4*>(
+        x + static_cast<size_t>(rc) * K +
+        static_cast<size_t>(step_begin) * K_STEP + u * 8));
+  }
+  if (tid < G16_PER_STEP * 32) {
+    const int kk = tid >> 5;
+    const int ln = tid & 31;
+    uint4 lo, hi;
+    load_w(step_begin * G16_PER_STEP + kk, ln, lo, hi);
+    smem.st.w[0][kk][0][ln] = lo;
+    smem.st.w[0][kk][1][ln] = hi;
+  }
+  __syncthreads();
+
+#pragma unroll 1
+  for (int s = 0; s < nsteps; ++s) {
+    const int cur = s & 1;
+    const int nxt = cur ^ 1;
+    const int ks = step_begin + s;
+    uint4 a_pf[2];
+    uint4 w_lo_pf = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w_hi_pf = make_uint4(0u, 0u, 0u, 0u);
+    if (s + 1 < nsteps) {
+      const int k_nxt = (ks + 1) * K_STEP;
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int item = tid + p * THREADS;
+        const int r = item / SA_U4;
+        const int u = item % SA_U4;
+        const int rc = min(r, row_cap);
+        a_pf[p] = __ldg(reinterpret_cast<const uint4*>(
+            x + static_cast<size_t>(rc) * K + k_nxt + u * 8));
+      }
+      if (tid < G16_PER_STEP * 32) {
+        const int kk = tid >> 5;
+        const int ln = tid & 31;
+        load_w((ks + 1) * G16_PER_STEP + kk, ln, w_lo_pf, w_hi_pf);
+      }
+    }
+#pragma unroll
+    for (int kk = 0; kk < G16_PER_STEP; ++kk) {
+      const uint4 lo = smem.st.w[cur][kk][0][lane];
+      const uint4 hi = smem.st.w[cur][kk][1][lane];
+#pragma unroll
+      for (int mg = 0; mg < RG; ++mg) {
+        const int grow = row_base + mg * 8 + frag_row;
+        const uint4 a01 = smem.st.a[cur][grow][kk * 2 + 0];
+        const uint4 a23 = smem.st.a[cur][grow][kk * 2 + 1];
+        GDN_MMA(accum[mg], a01.x, a01.y, lo.x, lo.y);
+        GDN_MMA(accum[mg], a01.z, a01.w, lo.z, lo.w);
+        GDN_MMA(accum[mg], a23.x, a23.y, hi.x, hi.y);
+        GDN_MMA(accum[mg], a23.z, a23.w, hi.z, hi.w);
+      }
+    }
+    if (s + 1 < nsteps) {
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int item = tid + p * THREADS;
+        const int r = item / SA_U4;
+        const int u = item % SA_U4;
+        smem.st.a[nxt][r][u] = a_pf[p];
+      }
+      if (tid < G16_PER_STEP * 32) {
+        const int kk = tid >> 5;
+        const int ln = tid & 31;
+        smem.st.w[nxt][kk][0][ln] = w_lo_pf;
+        smem.st.w[nxt][kk][1][ln] = w_hi_pf;
+      }
+      __syncthreads();
+    }
+  }
+
+  __syncthreads();
+  float* p_dst =
+      g_part + (static_cast<size_t>(sk) * m) * 512 + tile32 * 32;
+#pragma unroll
+  for (int mg = 0; mg < RG; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r_loc = (lane & 1) + ((i & 2) ? 2 : 0) + ((lane & 16) ? 4 : 0);
+      const int c_loc =
+          quad * 8 + (((lane >> 1) & 1) << 1) + (i & 1) + ((i >> 2) << 2);
+      smem.f[warp][r_loc][c_loc] = accum[mg][i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int grow = row_base + mg * 8 + r;
+      if (grow < m)
+        p_dst[static_cast<size_t>(grow) * 512 + lane] = smem.f[warp][r][lane];
+    }
+    __syncwarp();
+  }
+}
+
+template <int SPLIT_K>
+__global__ void __launch_bounds__(128, 8)
+    u53_router_shared_up_s2_out_kernel(const float* __restrict__ g_part,
+                                       half* __restrict__ router_out,
+                                       half* __restrict__ shared_out, int m) {
+  const int row = blockIdx.x / 3;
+  const int seg = blockIdx.x % 3;
+  const int tid = threadIdx.x;
+  if (row >= m) return;
+  const size_t stride = static_cast<size_t>(m) * 512;
+  if (seg < 2) {
+    const int col = seg * 128 + tid;
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) {
+      sum = __fadd_rn(
+          sum, g_part[s * stride + static_cast<size_t>(row) * 512 + col]);
+    }
+    router_out[static_cast<size_t>(row) * 256 + col] = __float2half_rn(sum);
+  } else {
+    float g = 0.0f;
+    float u = 0.0f;
+#pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) {
+      const float* row_p = g_part + s * stride + static_cast<size_t>(row) * 512;
+      g = __fadd_rn(g, row_p[256 + tid]);
+      u = __fadd_rn(u, row_p[384 + tid]);
+    }
+    const half gate_h = __float2half_rn(g);
+    const half up_h = __float2half_rn(u);
+    const float value = __half2float(gate_h);
+    const half activated =
+        __float2half_rn(value / __fadd_rn(1.f, expf(-value)));
+    shared_out[static_cast<size_t>(row) * 128 + tid] = __hmul(activated, up_h);
+  }
+}
+
+template <int SPLIT_K>
+__global__ void __launch_bounds__(64, 8)
+    u53_router_shared_up_s2_top8_kernel(const float* __restrict__ g_part,
+                                        half* __restrict__ shared_out,
+                                        float* __restrict__ topk_weights,
+                                        int* __restrict__ topk_ids, int m) {
+  const int tid = threadIdx.x;
+  const size_t stride = static_cast<size_t>(m) * 512;
+  if (blockIdx.x < m) {
+    if (tid >= 32) return;
+    const int row = blockIdx.x;
+    const int lane = tid;
+    const float* base = g_part + static_cast<size_t>(row) * 512 + lane * 8;
+    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) {
+      const float4 v0 = *reinterpret_cast<const float4*>(base + s * stride);
+      const float4 v1 = *reinterpret_cast<const float4*>(base + s * stride + 4);
+      a0.x = __fadd_rn(a0.x, v0.x);
+      a0.y = __fadd_rn(a0.y, v0.y);
+      a0.z = __fadd_rn(a0.z, v0.z);
+      a0.w = __fadd_rn(a0.w, v0.w);
+      a1.x = __fadd_rn(a1.x, v1.x);
+      a1.y = __fadd_rn(a1.y, v1.y);
+      a1.z = __fadd_rn(a1.z, v1.z);
+      a1.w = __fadd_rn(a1.w, v1.w);
+    }
+    const int base_id = lane * 8;
+    const half hs[8] = {
+        __float2half_rn(a0.x), __float2half_rn(a0.y), __float2half_rn(a0.z),
+        __float2half_rn(a0.w), __float2half_rn(a1.x), __float2half_rn(a1.y),
+        __float2half_rn(a1.z), __float2half_rn(a1.w)};
+    unsigned keys[8];
+    bool invalid = false;
+    bool finite_max = false;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const unsigned ba = __half_as_ushort(hs[i]);
+      invalid |= (ba & 0x7fffu) > 0x7c00u || ba == 0x7c00u;
+      finite_max |= ba != 0xfc00u;
+      keys[i] = rsp_key(hs[i], base_id + i);
+    }
+    invalid =
+        __any_sync(0xffffffffu, invalid) || !__any_sync(0xffffffffu, finite_max);
+    if (invalid) {
+      if (lane < 8) {
+        topk_weights[row * 8 + lane] = 0.0f;
+        topk_ids[row * 8 + lane] = lane;
+      }
+      return;
+    }
+    // Bitonic sort 8 keys per lane descending (exact match to sm70_router.cuh).
+#pragma unroll
+    for (int width = 2; width <= 8; width *= 2) {
+#pragma unroll
+      for (int distance = width / 2; distance; distance /= 2) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int other = j ^ distance;
+          if (other > j) {
+            const unsigned a = keys[j];
+            const unsigned b = keys[other];
+            const bool descending = (j & width) == 0;
+            keys[j] = descending ? max(a, b) : min(a, b);
+            keys[other] = descending ? min(a, b) : max(a, b);
+          }
+        }
+      }
+    }
+    unsigned own_winner = 0u;
+    float largest = 0.0f;
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+      const unsigned head = keys[0];
+      const unsigned winner = rsp_warp_max(head);
+      if (rank == 0) largest = rsp_unpack(winner);
+      if (lane == rank) own_winner = winner;
+      const bool pop = (head == winner);
+#pragma unroll
+      for (int j = 0; j < 7; ++j) keys[j] = pop ? keys[j + 1] : keys[j];
+      keys[7] = pop ? 0u : keys[7];
+    }
+    float exponential = 0.0f;
+    if (lane < 8) {
+      const float scaled =
+          (rsp_unpack(own_winner) - largest) * 1.4426950408889634f;
+      asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(exponential) : "f"(scaled));
+    }
+    const float e_even = __shfl_sync(0xffffffffu, exponential, (lane * 2) & 31);
+    const float e_odd =
+        __shfl_sync(0xffffffffu, exponential, (lane * 2 + 1) & 31);
+    const float pair_sum = (lane < 4) ? (e_even + e_odd) : 0.0f;
+    float denominator = rsp_warp_sum(pair_sum);
+    denominator = __shfl_sync(0xffffffffu, denominator, 0);
+    if (lane < 8) {
+      float norm_w;
+      asm("div.full.f32 %0, %1, %2;"
+          : "=f"(norm_w)
+          : "f"(exponential), "f"(denominator));
+      topk_weights[row * 8 + lane] = norm_w;
+      topk_ids[row * 8 + lane] = 511 - static_cast<int>(own_winner & 511u);
+    }
+  } else {
+    const int row = blockIdx.x - m;
+    float2 g = make_float2(0.f, 0.f);
+    float2 u = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) {
+      const float* row_p = g_part + s * stride + static_cast<size_t>(row) * 512;
+      const float2 vg = *reinterpret_cast<const float2*>(row_p + 256 + tid * 2);
+      const float2 vu = *reinterpret_cast<const float2*>(row_p + 384 + tid * 2);
+      g.x = __fadd_rn(g.x, vg.x);
+      g.y = __fadd_rn(g.y, vg.y);
+      u.x = __fadd_rn(u.x, vu.x);
+      u.y = __fadd_rn(u.y, vu.y);
+    }
+    auto swiglu_h = [](float gv, float uv) -> half {
+      const half gate_h = __float2half_rn(gv);
+      const half up_h = __float2half_rn(uv);
+      const float value = __half2float(gate_h);
+      const half activated =
+          __float2half_rn(value / __fadd_rn(1.f, expf(-value)));
+      return __hmul(activated, up_h);
+    };
+    *reinterpret_cast<half2*>(shared_out + static_cast<size_t>(row) * 128 +
+                              tid * 2) =
+        __halves2half2(swiglu_h(g.x, u.x), swiglu_h(g.y, u.y));
+  }
+}
+
+// ===========================================================================
+// U5-6b: one kernel for router_shared_up + top8 + the LPT route plan.
+//
+// U5-3 fuses the router and the shared-up projection into a two-stage
+// split-K pair and adds a fused top-8, but the LPT route plan still needs
+// a separate `plan_skinny_routes_e256` launch, so every MoE layer pays
+// three kernel launches for the route.
+//
+// U5-6b fuses all three into a single launch: one CTA per row runs the
+// top-8 on the 256 router logits (warps 0..3, 128 threads, two logits per
+// thread) *and* the shared-up gate/up projection (warps 4..7, 128 threads,
+// one column per thread), and the last CTA to finish additionally runs the
+// 256-thread LPT planner on the top-8 ids it just produced.  The planner
+// runs in the same kernel through a device-wide arrival counter (the
+// `g_gdn_verify_norm_done` pattern), so no extra launch is needed.
+//
+// The top-8 selection is the same "repeated global maximum" extraction as
+// the production kernel, only the 256 logits are spread over 128 threads
+// (2 per thread) instead of 32 threads (8 per thread), so the softmax and
+// the ids are 0.0 ULP bit-exact.  Each warp extracts its own top-8 without
+// any barrier and warp 0 merges the 32 candidates behind a single barrier,
+// which keeps the whole top-8 down to one barrier instead of nine.  The
+// shared-up gate uses the exact same FP32 accumulation and FP16 rounding as
+// the production kernel and the LPT planner is the exact same 16-bucket
+// ordering, so the route plan is bit-exact as well.
+//
+// The planner tail is the same algorithm as
+// `plan_skinny_routes_e256_lpt_kernel` with the same group order, but it
+// avoids the divergent bucket lookup, uses a fire-and-forget shared
+// reduction for the histogram, a vectorized load of the ids and one
+// barrier less in the block scan.
+// ===========================================================================
+__device__ unsigned g_u56_router_plan_done = 0u;
+
+__device__ __forceinline__ unsigned rsp_atom_add_acq_rel_u32(unsigned* p,
+                                                             unsigned v) {
+  unsigned r;
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+               : "=r"(r)
+               : "l"(p), "r"(v)
+               : "memory");
+  return r;
+}
+
+// Branchless replica of `vllm::sm70_router::sm70_lpt_bucket_of`.
+//
+// The production helper is a chain of early returns, so calling it with a
+// per-expert count diverges inside the warp and costs ~500 cycles in the
+// planner.  The bucket boundaries are the same 16 count thresholds, so the
+// bucket is the number of thresholds that the count reaches:
+//
+//   cnt >= 49 -> 0, >= 33 -> 1, >= 25 -> 2, >= 21 -> 3, >= 17 -> 4,
+//   >= 13 -> 5, >= 11 -> 6, >= 9 -> 7, == 8 -> 8, == 7 -> 9, == 6 -> 10,
+//   == 5 -> 11, == 4 -> 12, == 3 -> 13, == 2 -> 14, == 1 -> 15,
+//   cnt == 0 -> 16
+//
+// which is exactly "16 - (number of thresholds <= cnt)".  This replica MUST
+// stay in sync with sm70_router.cuh; the U5-6 bit-exactness test compares
+// the fused route plan against `plan_skinny_routes_e256` (LPT) and fails
+// loudly if the two ever disagree.
+__device__ __forceinline__ int u56_lpt_bucket_of(int cnt) {
+  int reached = 0;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int threshold = (i == 0)   ? 49
+                          : (i == 1) ? 33
+                          : (i == 2) ? 25
+                          : (i == 3) ? 21
+                          : (i == 4) ? 17
+                          : (i == 5) ? 13
+                          : (i == 6) ? 11
+                          : (i == 7) ? 9
+                          : (i == 8) ? 8
+                          : (i == 9) ? 7
+                          : (i == 10) ? 6
+                          : (i == 11) ? 5
+                          : (i == 12) ? 4
+                          : (i == 13) ? 3
+                          : (i == 14) ? 2
+                                      : 1;
+    reached += (cnt >= threshold);
+  }
+  return 16 - reached;
+}
+
+template <int SPLIT_K>
+__global__ void __launch_bounds__(256, 4)
+    u56_router_shared_up_s2_top8_lpt_kernel(const float* __restrict__ g_part,
+                                             half* __restrict__ shared_out,
+                                             float* __restrict__ topk_weights,
+                                             int* __restrict__ topk_ids,
+                                             int* __restrict__ perm,
+                                             int* __restrict__ gids,
+                                             int* __restrict__ goff, int m) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = blockIdx.x;
+  const size_t stride = static_cast<size_t>(m) * 512;
+
+  // The 4 top-8 warps publish their 8 local winners each; warp 0 merges the
+  // 32 candidates into the exact global top-8.
+  __shared__ unsigned s_cand[32];
+  __shared__ unsigned s_flags[4];
+
+  if (warp < 4) {
+    // 128 threads cover the 256 router logits: 2 consecutive elements each.
+    const int base_id = tid * 2;
+    const float* base = g_part + static_cast<size_t>(row) * 512 + base_id;
+    float2 acc = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) {
+      const float2 v = *reinterpret_cast<const float2*>(base + s * stride);
+      acc.x = __fadd_rn(acc.x, v.x);
+      acc.y = __fadd_rn(acc.y, v.y);
+    }
+    const half h0 = __float2half_rn(acc.x);
+    const half h1 = __float2half_rn(acc.y);
+    const unsigned b0 = __half_as_ushort(h0), b1 = __half_as_ushort(h1);
+    const bool inv = ((b0 & 0x7fffu) > 0x7c00u || b0 == 0x7c00u ||
+                      (b1 & 0x7fffu) > 0x7c00u || b1 == 0x7c00u);
+    const bool fin = (b0 != 0xfc00u || b1 != 0xfc00u);
+    unsigned k0 = rsp_key(h0, base_id);
+    unsigned k1 = rsp_key(h1, base_id + 1);
+    // 1 single compare-swap so k0 >= k1!
+    if (k1 > k0) {
+      const unsigned tmp = k0;
+      k0 = k1;
+      k1 = tmp;
+    }
+    // Warp-local NaN/Inf flags, then the CTA-wide OR of the 4 warps.
+    const unsigned w_flag = (__any_sync(0xffffffffu, inv) ? 2u : 0u) |
+                            (__any_sync(0xffffffffu, fin) ? 1u : 0u);
+    if (lane == 0) s_flags[warp] = w_flag;
+
+    // Exact top-8 of this warp's 64 keys, barrier free: the key packs the
+    // FP16 payload with (511 - id), so the order is the production one
+    // (value desc, id asc).  The union of the 4 warp-local top-8 sets always
+    // contains the global top-8.
+    unsigned my_local = 0u;
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+      const unsigned w = rsp_warp_max(k0);
+      if (lane == rank) my_local = w;
+      if (k0 == w) {
+        k0 = k1;
+        k1 = 0u;
+      }
+    }
+    if (lane < 8) s_cand[warp * 8 + lane] = my_local;
+
+    // ONE barrier for the whole top-8 (instead of one per rank).
+    asm volatile("bar.sync 1, 128;");
+
+    if (warp == 0) {
+      const unsigned flags = s_flags[0] | s_flags[1] | s_flags[2] | s_flags[3];
+      if ((flags & 2u) != 0u || (flags & 1u) == 0u) {
+        // NaN / +Inf / all -Inf logits: the production kernel emits zero
+        // weights and the identity top-8.
+        if (lane < 8) {
+          topk_weights[row * 8 + lane] = 0.0f;
+          asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(topk_ids + row * 8 + lane),
+                       "r"(lane)
+                       : "memory");
+        }
+      } else {
+        // 32 candidates, one per lane: extract the global top-8 in 8 rounds.
+        unsigned ck = s_cand[lane];
+        unsigned own_winner = 0u;
+        float largest = 0.0f;
+#pragma unroll
+        for (int rank = 0; rank < 8; ++rank) {
+          const unsigned winner = rsp_warp_max(ck);
+          if (rank == 0) largest = rsp_unpack(winner);
+          if (lane == rank) own_winner = winner;
+          if (ck == winner) ck = 0u;
+        }
+        float exponential = 0.0f;
+        if (lane < 8) {
+          const float scaled =
+              (rsp_unpack(own_winner) - largest) * 1.4426950408889634f;
+          asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(exponential) : "f"(scaled));
+        }
+        const float e_even =
+            __shfl_sync(0xffffffffu, exponential, (lane * 2) & 31);
+        const float e_odd =
+            __shfl_sync(0xffffffffu, exponential, (lane * 2 + 1) & 31);
+        const float pair_sum = (lane < 4) ? (e_even + e_odd) : 0.0f;
+        float denominator = rsp_warp_sum(pair_sum);
+        denominator = __shfl_sync(0xffffffffu, denominator, 0);
+        if (lane < 8) {
+          float norm_w;
+          asm("div.full.f32 %0, %1, %2;"
+              : "=f"(norm_w)
+              : "f"(exponential), "f"(denominator));
+          topk_weights[row * 8 + lane] = norm_w;
+          const int eid = 511 - static_cast<int>(own_winner & 511u);
+          asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(topk_ids + row * 8 + lane),
+                       "r"(eid)
+                       : "memory");
+        }
+      }
+    }
+  } else {
+    // Warps 4..7 (128 threads): 1 column per thread for the shared-up gate.
+    const int col = tid - 128;
+    float g = 0.0f;
+    float u = 0.0f;
+#pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) {
+      const float* rp = g_part + s * stride + static_cast<size_t>(row) * 512;
+      g = __fadd_rn(g, rp[256 + col]);
+      u = __fadd_rn(u, rp[384 + col]);
+    }
+    // Exact same FP32 accumulation and FP16 rounding as
+    // u53_router_shared_up_s2_top8_kernel.
+    const half gate_h = __float2half_rn(g);
+    const half up_h = __float2half_rn(u);
+    const float value = __half2float(gate_h);
+    const half activated =
+        __float2half_rn(value / __fadd_rn(1.f, expf(-value)));
+    shared_out[static_cast<size_t>(row) * 128 + col] = __hmul(activated, up_h);
+  }
+
+  // The last CTA to arrive runs the LPT planner on the top-8 ids.
+  __syncthreads();
+  __shared__ bool s_is_last;
+  if (tid == 0) {
+    const unsigned prev =
+        rsp_atom_add_acq_rel_u32(&g_u56_router_plan_done, 1u);
+    s_is_last = (prev == static_cast<unsigned>(m - 1));
+    if (s_is_last) {
+      asm volatile("st.global.cg.u32 [%0], 0;"
+                   :
+                   : "l"(&g_u56_router_plan_done)
+                   : "memory");
+    }
+  }
+  __syncthreads();
+  if (!s_is_last) return;
+
+  __shared__ __align__(16) int s_ids[512];
+  __shared__ int s_counts[256];
+  __shared__ int s_offsets[256];
+  __shared__ int s_sorted_e[256];
+  __shared__ int s_sorted_cnt[256];
+  __shared__ int s_wcnt[16][8];   // [bucket][warp] -> experts in that cell
+  __shared__ int s_wbase[16][8];  // [bucket][warp] -> exclusive prefix
+  __shared__ int s_warp_cnt[8];
+  __shared__ int s_bkt_sum[16];
+
+  const int num_slots = m * 8;
+  s_counts[tid] = 0;
+  s_sorted_cnt[tid] = 0;
+  if (tid < 128) s_wcnt[tid >> 3][tid & 7] = 0;
+  // Coalesced 16B load of the top-8 ids (num_slots is a multiple of 8).
+  if (tid < (num_slots >> 2)) {
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(reinterpret_cast<const uint4*>(topk_ids) + tid));
+    reinterpret_cast<uint4*>(s_ids)[tid] = v;
+  }
+  __syncthreads();
+  // Fire-and-forget shared reduction (the counts are never read back).
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    if (e >= 0 && e < 256) {
+      const unsigned addr =
+          static_cast<unsigned>(__cvta_generic_to_shared(&s_counts[e]));
+      asm volatile("red.shared.add.s32 [%0], 1;" ::"r"(addr) : "memory");
+    }
+  }
+  __syncthreads();
+
+  // ---- bucket histogram (warp match, no ballots) -----------------------
+  const int cnt = s_counts[tid];
+  const int b_me = u56_lpt_bucket_of(cnt);
+  const unsigned mask_lt = (1u << lane) - 1u;
+  const unsigned peers = __match_any_sync(0xffffffffu, b_me);
+  const int my_rank = __popc(peers & mask_lt);
+  if (b_me < 16 && lane == (__ffs(static_cast<int>(peers)) - 1)) {
+    s_wcnt[b_me][warp] = __popc(peers);
+  }
+  __syncthreads();
+
+  // ---- exclusive prefix over the 16 buckets x 8 warps -------------------
+  // Cell order is bucket major / warp minor, so a smaller bucket (heavier
+  // group) sorts first and, inside a bucket, a smaller expert id sorts
+  // first.  The 4 warps own the 8 cells of one bucket each.
+  if (warp < 4) {
+    const int cell = 32 * warp + lane;
+    const int b = cell >> 3;
+    const int wid = cell & 7;
+    const int v = s_wcnt[b][wid];
+    int inc = v;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, inc, off);
+      if (wid >= off) inc += n;
+    }
+    if (wid == 7) s_bkt_sum[b] = inc;
+    s_wbase[b][wid] = inc - v;
+  }
+  __syncthreads();
+
+  // Bucket bases (exclusive prefix over the 16 bucket totals).  Every warp
+  // recomputes them from the published totals, so no extra barrier is needed.
+  int base = 0;
+  if (lane < 16) {
+    const int bv = s_bkt_sum[lane];
+    int binc = bv;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffu, binc, off);
+      if (lane >= off) binc += n;
+    }
+    base = binc - bv;
+  }
+  const int my_base = __shfl_sync(0xffffffffu, base, b_me);
+
+  // ---- publish the sorted expert list ----------------------------------
+  if (cnt > 0) {
+    const int g = my_base + s_wbase[b_me][warp] + my_rank;
+    s_sorted_e[g] = tid;
+    s_sorted_cnt[g] = cnt;
+  }
+  __syncthreads();
+
+  // ---- standard 256-thread warp + block exclusive scan of the sizes -----
+  const int gcnt = s_sorted_cnt[tid];
+  int w_cnt = gcnt;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, w_cnt, off);
+    if (lane >= off) w_cnt += n;
+  }
+  if (lane == 31) s_warp_cnt[warp] = w_cnt;
+  __syncthreads();
+  // Block prefix over the 8 warp totals, recomputed redundantly per warp.
+  int warp_base = 0;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    if (w < warp) warp_base += s_warp_cnt[w];
+  }
+  const int slot_off = warp_base + w_cnt - gcnt;
+
+  // ---- publish the group table ------------------------------------------
+  if (tid < num_slots) {
+    const int gv = (gcnt > 0) ? s_sorted_e[tid] : 0;
+    const int ov = (gcnt > 0) ? slot_off : num_slots;
+    asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(gids + tid), "r"(gv)
+                 : "memory");
+    asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(goff + tid), "r"(ov)
+                 : "memory");
+  }
+  if (gcnt > 0) s_offsets[s_sorted_e[tid]] = slot_off;
+  for (int i = tid + 256; i < num_slots; i += 256) {
+    asm volatile("st.global.cg.s32 [%0], 0;" ::"l"(gids + i) : "memory");
+    asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(goff + i), "r"(num_slots)
+                 : "memory");
+  }
+  if (tid == 0) {
+    asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(goff + num_slots),
+                 "r"(num_slots)
+                 : "memory");
+  }
+  __syncthreads();
+  for (int i = tid; i < num_slots; i += 256) {
+    const int e = s_ids[i];
+    if (e >= 0 && e < 256) {
+      const int dst = atomicAdd(&s_offsets[e], 1);
+      asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(perm + dst), "r"(i)
+                   : "memory");
+    }
+  }
+}
+
+// CUDA-graph-safe per-device 1.25 MiB scratch workspace for split-K router.
+float* sm70_u53_get_part_workspace(int device) {
+  static float* s_buf[16] = {nullptr};
+  static std::mutex s_mu;
+  std::lock_guard<std::mutex> lock(s_mu);
+  if (device < 0 || device >= 16) return nullptr;
+  if (s_buf[device] != nullptr) return s_buf[device];
+  const size_t alloc_bytes =
+      static_cast<size_t>(kU53SplitK) * 64 * 512 * sizeof(float);
+  cudaStreamCaptureMode prev = cudaStreamCaptureModeRelaxed;
+  cudaThreadExchangeStreamCaptureMode(&prev);
+  float* ptr = nullptr;
+  const cudaError_t err =
+      cudaMalloc(reinterpret_cast<void**>(&ptr), alloc_bytes);
+  cudaStreamCaptureMode restore = prev;
+  cudaThreadExchangeStreamCaptureMode(&restore);
+  if (err != cudaSuccess || ptr == nullptr) return nullptr;
+  s_buf[device] = ptr;
+  return ptr;
 }
 __device__ __forceinline__ void rsp_cswap_desc(unsigned& a, unsigned& b) {
   const unsigned hi = max(a, b);
@@ -4623,6 +5390,24 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
     TORCH_CHECK(router_out.sizes() == at::IntArrayRef({m, 256}) &&
                     shared_out.sizes() == at::IntArrayRef({m, 128}),
                 "Invalid Qwen4 fused router+shared_up output geometry");
+    if (fp32_partials && m > 32 && m <= 64 &&
+        ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0)) {
+      float* part =
+          sm70_u53_get_part_workspace(static_cast<int>(x.get_device()));
+      if (part != nullptr) {
+        if (row_major) {
+          u53_router_shared_up_s1_kernel<true, kU53SplitK>
+              <<<dim3(16, kU53SplitK), 128, 0, stream>>>(xp, rwp, swp, part, m);
+        } else {
+          u53_router_shared_up_s1_kernel<false, kU53SplitK>
+              <<<dim3(16, kU53SplitK), 128, 0, stream>>>(xp, rwp, swp, part, m);
+        }
+        u53_router_shared_up_s2_out_kernel<kU53SplitK>
+            <<<dim3(m * 3, 1), 128, 0, stream>>>(part, rop, sop, m);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+      }
+    }
     if (m <= 8) {
       // Zero-atomic 48-CTA single-wave kernel (256 threads/CTA) avoids the
       // 96-CTA wave tail and global split-K atomic fence of 144cta_m8.
@@ -4687,6 +5472,136 @@ void router_shared_up_batch_fp32(torch::Tensor router_out,
                                  torch::Tensor shared_out, torch::Tensor x,
                                  torch::Tensor rw, torch::Tensor sw) {
   router_shared_up_batch_impl(router_out, shared_out, x, rw, sw, true);
+}
+
+void router_shared_up_top8_batch_fp32(torch::Tensor topk_weights,
+                                      torch::Tensor topk_ids,
+                                      torch::Tensor shared_out, torch::Tensor x,
+                                      torch::Tensor rw, torch::Tensor sw) {
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2048 &&
+                  x.size(0) >= 1 && x.size(0) <= 64,
+              "U5-3 fused router+shared_up+top8 requires CUDA [1..64, 2048]");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(properties->major == 7 && properties->minor == 0,
+              "SM70 required");
+  for (const auto& t : {shared_out, x, rw, sw}) {
+    TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kHalf &&
+                    t.is_contiguous() && t.device() == x.device(),
+                "Expected contiguous CUDA FP16 tensors on same device");
+  }
+  const int m = static_cast<int>(x.size(0));
+  TORCH_CHECK(topk_weights.is_cuda() &&
+                  topk_weights.scalar_type() == at::kFloat &&
+                  topk_weights.is_contiguous() &&
+                  topk_weights.device() == x.device() &&
+                  topk_weights.sizes() == at::IntArrayRef({m, 8}),
+              "Expected contiguous CUDA FP32 topk_weights [m, 8]");
+  TORCH_CHECK(topk_ids.is_cuda() && topk_ids.scalar_type() == at::kInt &&
+                  topk_ids.is_contiguous() &&
+                  topk_ids.device() == x.device() &&
+                  topk_ids.sizes() == at::IntArrayRef({m, 8}),
+              "Expected contiguous CUDA int32 topk_ids [m, 8]");
+  TORCH_CHECK(shared_out.sizes() == at::IntArrayRef({m, 128}),
+              "Expected shared_out [m, 128]");
+  const bool row_major = rw.sizes() == at::IntArrayRef({256, 2048});
+  TORCH_CHECK(row_major || rw.sizes() == at::IntArrayRef({32, 32, 2, 4, 8, 8}),
+              "Invalid Qwen4 router weight geometry");
+  TORCH_CHECK(sw.sizes() == at::IntArrayRef({8, 128, 2, 32, 8}),
+              "Invalid Qwen4 packed shared-up weight geometry");
+
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+  const auto* rwp = reinterpret_cast<const half*>(rw.data_ptr<at::Half>());
+  const auto* swp = reinterpret_cast<const half*>(sw.data_ptr<at::Half>());
+  auto* sop = reinterpret_cast<half*>(shared_out.data_ptr<at::Half>());
+  float* part = sm70_u53_get_part_workspace(static_cast<int>(x.get_device()));
+  TORCH_CHECK(part != nullptr, "Failed to allocate U5-3 scratch workspace");
+
+  if (row_major) {
+    u53_router_shared_up_s1_kernel<true, kU53SplitK>
+        <<<dim3(16, kU53SplitK), 128, 0, stream>>>(xp, rwp, swp, part, m);
+  } else {
+    u53_router_shared_up_s1_kernel<false, kU53SplitK>
+        <<<dim3(16, kU53SplitK), 128, 0, stream>>>(xp, rwp, swp, part, m);
+  }
+  u53_router_shared_up_s2_top8_kernel<kU53SplitK>
+      <<<dim3(2 * m, 1), 64, 0, stream>>>(
+          part, sop, topk_weights.data_ptr<float>(), topk_ids.data_ptr<int>(),
+          m);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void router_shared_up_top8_lpt_batch_fp32(torch::Tensor topk_weights,
+                                          torch::Tensor topk_ids,
+                                          torch::Tensor perm,
+                                          torch::Tensor gids,
+                                          torch::Tensor goff,
+                                          torch::Tensor shared_out,
+                                          torch::Tensor x, torch::Tensor rw,
+                                          torch::Tensor sw) {
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2048 &&
+                  x.size(0) >= 1 && x.size(0) <= 64,
+              "U5-6 fused router+shared_up+top8+lpt requires CUDA [1..64, 2048]");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(properties->major == 7 && properties->minor == 0,
+              "SM70 required");
+  for (const auto& t : {shared_out, x, rw, sw}) {
+    TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kHalf &&
+                    t.is_contiguous() && t.device() == x.device(),
+                "Expected contiguous CUDA FP16 tensors on same device");
+  }
+  const int m = static_cast<int>(x.size(0));
+  TORCH_CHECK(topk_weights.is_cuda() &&
+                  topk_weights.scalar_type() == at::kFloat &&
+                  topk_weights.is_contiguous() &&
+                  topk_weights.device() == x.device() &&
+                  topk_weights.sizes() == at::IntArrayRef({m, 8}),
+              "Expected contiguous CUDA FP32 topk_weights [m, 8]");
+  TORCH_CHECK(topk_ids.is_cuda() && topk_ids.scalar_type() == at::kInt &&
+                  topk_ids.is_contiguous() &&
+                  topk_ids.device() == x.device() &&
+                  topk_ids.sizes() == at::IntArrayRef({m, 8}),
+              "Expected contiguous CUDA int32 topk_ids [m, 8]");
+  TORCH_CHECK(shared_out.sizes() == at::IntArrayRef({m, 128}),
+              "Expected shared_out [m, 128]");
+  const int num_slots = m * 8;
+  TORCH_CHECK(num_slots <= 512, "U5-6 route plan needs at most 512 slots");
+  for (const auto& t : {perm, gids, goff}) {
+    TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kInt &&
+                    t.is_contiguous() && t.device() == x.device(),
+                "Expected contiguous CUDA int32 route plan tensors");
+  }
+  TORCH_CHECK(perm.numel() == num_slots && gids.numel() == num_slots &&
+                  goff.numel() == num_slots + 1,
+              "Expected perm/gids [num_slots] and goff [num_slots + 1]");
+  const bool row_major = rw.sizes() == at::IntArrayRef({256, 2048});
+  TORCH_CHECK(row_major || rw.sizes() == at::IntArrayRef({32, 32, 2, 4, 8, 8}),
+              "Invalid Qwen4 router weight geometry");
+  TORCH_CHECK(sw.sizes() == at::IntArrayRef({8, 128, 2, 32, 8}),
+              "Invalid Qwen4 packed shared-up weight geometry");
+
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+  const auto* rwp = reinterpret_cast<const half*>(rw.data_ptr<at::Half>());
+  const auto* swp = reinterpret_cast<const half*>(sw.data_ptr<at::Half>());
+  auto* sop = reinterpret_cast<half*>(shared_out.data_ptr<at::Half>());
+  float* part = sm70_u53_get_part_workspace(static_cast<int>(x.get_device()));
+  TORCH_CHECK(part != nullptr, "Failed to allocate U5-6 scratch workspace");
+
+  if (row_major) {
+    u53_router_shared_up_s1_kernel<true, kU53SplitK>
+        <<<dim3(16, kU53SplitK), 128, 0, stream>>>(xp, rwp, swp, part, m);
+  } else {
+    u53_router_shared_up_s1_kernel<false, kU53SplitK>
+        <<<dim3(16, kU53SplitK), 128, 0, stream>>>(xp, rwp, swp, part, m);
+  }
+  u56_router_shared_up_s2_top8_lpt_kernel<kU53SplitK>
+      <<<dim3(m, 1, 1), 256, 0, stream>>>(
+          part, sop, topk_weights.data_ptr<float>(), topk_ids.data_ptr<int>(),
+          perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(), m);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void router_shared_up_plan_e256(torch::Tensor router_out,
@@ -5171,6 +6086,15 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "qwen38_router_shared_up_batch_fp32_sm70_out(Tensor(a!) router_out, "
       "Tensor(b!) shared_out, Tensor x, Tensor rw, Tensor sw) -> ()");
   m.def(
+      "qwen38_router_shared_up_top8_batch_fp32_sm70_out("
+      "Tensor(a!) topk_weights, Tensor(b!) topk_ids, Tensor(c!) shared_out, "
+      "Tensor x, Tensor rw, Tensor sw) -> ()");
+  m.def(
+      "qwen38_router_shared_up_top8_lpt_batch_fp32_sm70_out("
+      "Tensor(a!) topk_weights, Tensor(b!) topk_ids, Tensor(c!) perm, "
+      "Tensor(d!) gids, Tensor(e!) goff, Tensor(f!) shared_out, "
+      "Tensor x, Tensor rw, Tensor sw) -> ()");
+  m.def(
       "qwen38_router_shared_up_plan_e256_sm70_out(Tensor(a!) router_out, "
       "Tensor(b!) shared_out, Tensor(c!) weights, Tensor(d!) perm, "
       "Tensor(e!) gids, Tensor(f!) goff, Tensor(g!) counter, "
@@ -5231,6 +6155,10 @@ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("qwen38_router_shared_up_batch_sm70_out", &router_shared_up_batch);
   m.impl("qwen38_router_shared_up_batch_fp32_sm70_out",
          &router_shared_up_batch_fp32);
+  m.impl("qwen38_router_shared_up_top8_batch_fp32_sm70_out",
+         &router_shared_up_top8_batch_fp32);
+  m.impl("qwen38_router_shared_up_top8_lpt_batch_fp32_sm70_out",
+         &router_shared_up_top8_lpt_batch_fp32);
   m.impl("qwen38_router_shared_up_plan_e256_sm70_out",
          &router_shared_up_plan_e256);
   m.impl("qwen38_router_shared_up_plan_e256_q8_sm70_out",
