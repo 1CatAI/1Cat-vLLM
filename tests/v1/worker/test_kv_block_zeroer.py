@@ -8,6 +8,7 @@ the wrong cells, so this fails before the fix and passes after.
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -488,6 +489,53 @@ def test_host_backed_layers_are_not_zeroed() -> None:
     zeroed = caches["attn.device"].flatten(1).eq(0).all(1).tolist()
     assert zeroed == [False, True, False, False]
     assert bool(caches["attn.host"].eq(1).all())
+
+
+@pytest.mark.parametrize("page_size, group_id", [(4, 0), (256, 1)])
+@pytest.mark.skip_global_cleanup
+def test_zero_block_ids_invalidates_host_pages(
+    monkeypatch: pytest.MonkeyPatch, page_size: int, group_id: int
+) -> None:
+    # Exercise host page selection on CPU, skipping only the device zeroing.
+    monkeypatch.setattr("vllm.v1.worker.utils._zero_kv_blocks_kernel", MagicMock())
+    spec = FullAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    pages_per_block = spec.block_size // page_size
+    invalidated: list[int] = []
+    host_kv = SimpleNamespace(
+        blocks=N_BLOCKS * pages_per_block,
+        page_size=page_size,
+        history=None,
+        invalidate_gpu_page_cache=invalidated.extend,
+    )
+    group = SimpleNamespace(
+        kv_cache_spec=spec,
+        kv_cache_group_id=group_id,
+        layer_names=["attn.device", "attn.host"],
+        backend=_BlockFirstAttentionBackend,
+    )
+    cache = torch.empty(N_BLOCKS, spec.block_size, 1, 8, dtype=spec.dtype)
+    zeroer = KVBlockZeroer(torch.device("cpu"), pin_memory=False)
+    zeroer.init_meta(
+        [group],
+        kernel_block_sizes=[spec.block_size] * (group_id + 1),
+        cache_dtype="auto",
+        runner_only_attn_layers=set(),
+        static_forward_context={
+            "attn.device": SimpleNamespace(kv_cache=cache),
+            "attn.host": SimpleNamespace(kv_cache=None, host_kv=host_kv),
+        },
+        host_backed_layers={"attn.host"},
+    )
+
+    zeroer.zero_block_ids([1, 3])
+
+    assert invalidated == [
+        page
+        for block in (1, 3)
+        for page in range(block * pages_per_block, (block + 1) * pages_per_block)
+    ]
 
 
 # Small fp16 layout, and the deployed Qwen3.8 DCP2 main KV: 816 local slots,

@@ -1098,7 +1098,7 @@ class KVBlockZeroer:
         # Defensive invalidation of host-KV GPU page caches and hot caches for
         # zeroed logical blocks so recycled pages never serve stale entries (#1522).
         if self._host_kv_owners:
-            for host_kv, _group_mask, host_ratio in self._host_kv_owners:
+            for host_kv, host_ratio, _group_mask in self._host_kv_owners:
                 phys_blocks: list[int] = []
                 for blk in block_ids:
                     if blk >= 0:
