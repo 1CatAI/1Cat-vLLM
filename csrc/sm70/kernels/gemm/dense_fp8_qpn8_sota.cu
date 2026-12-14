@@ -1040,8 +1040,16 @@ OnecatStatus launch_fp8_qpn8_small_m(
       launch_std.template operator()<0, 32, 16>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
+    if ((groups_k16 % 12) == 0) {
+      launch_std.template operator()<0, 32, 12>();
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
     if ((groups_k16 % 8) == 0) {
       launch_std.template operator()<0, 32, 8>();
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
+    if ((groups_k16 % 4) == 0) {
+      launch_std.template operator()<0, 32, 4>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
     return ONECAT_ERR_UNSUPPORTED;
@@ -1050,7 +1058,10 @@ OnecatStatus launch_fp8_qpn8_small_m(
   // --------------------------------------------------------------------------
   // Path 2: M = 9..40 (K16-packed cooperative batch & quadpair-split gated)
   // --------------------------------------------------------------------------
-  if ((groups_k16 % 8) != 0) {
+  const bool split8_ok = (groups_k16 % 8) == 0;
+  const bool split4_ok = !split8_ok && (groups_k16 % 4) == 0 &&
+                         !fuse_silu_mul && push_world == 0;
+  if (!split8_ok && !split4_ok) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   const half* packed_in = a_k16;
@@ -1115,6 +1126,29 @@ OnecatStatus launch_fp8_qpn8_small_m(
   }
 
   // Standard / Multi-Out M = 9..40
+  if (split4_ok) {
+    auto launch_s4 = [&]<int RtVal>() {
+      const dim3 grid(1u, static_cast<unsigned>(n_tiles));
+      if (multi_out) {
+        fp8_qpn8_coop_batch_sm70_kernel<4, RtVal, 32, 4, false, 4, true>
+            <<<grid, 128, 0, cu_stream>>>(packed_in, mw, mo, n_out, k, m, mb);
+      } else {
+        fp8_qpn8_coop_batch_sm70_kernel<4, RtVal, 32, 4, false, 4, false>
+            <<<grid, 128, 0, cu_stream>>>(packed_in, mw, mo, n_out, k, m, mb);
+      }
+    };
+    if (m <= 16) {
+      launch_s4.template operator()<2>();
+    } else if (m <= 24) {
+      launch_s4.template operator()<3>();
+    } else if (m <= 32) {
+      launch_s4.template operator()<4>();
+    } else {
+      launch_s4.template operator()<5>();
+    }
+    return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(s4)");
+  }
+
   const bool use_tile16 =
       (n_tiles < kSmCount) || ((n_out == 3072 || n_out == 3584) && k == 5120);
   auto launch_batch = [&]<int RtVal, int TcVal, int MbVal>() {

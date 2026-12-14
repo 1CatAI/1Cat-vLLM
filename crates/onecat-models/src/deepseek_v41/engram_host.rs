@@ -25,6 +25,7 @@ use super::types::{
 const DSV41_ENGRAM_PINNED_TOKENS: usize = 2048;
 const DSV41_ENGRAM_PINNED_SLOTS: usize = 4;
 
+#[derive(Clone)]
 pub(super) enum EngramPayload {
     Pinned { buf: Arc<PinnedBuf<u8>>, len: usize },
     Heap(Arc<Vec<u8>>),
@@ -56,6 +57,8 @@ struct PendingEngramTicket {
 struct EngramChannelCache {
     base_seq: u64,
     rank_seq: [u64; 8],
+    commit_seq: u64,
+    rank_commit_seq: [u64; 8],
     pending: VecDeque<PendingEngramTicket>,
     histories: Vec<[i64; 3]>,
     // Saved pre-verify history & compressed tokens per slot for exact DSpark5 rollback.
@@ -155,6 +158,8 @@ pub(super) fn load_shared_engram_host(
     let cache = Mutex::new(EngramChannelCache {
         base_seq: 0,
         rank_seq: [0u64; 8],
+        commit_seq: 0,
+        rank_commit_seq: [0u64; 8],
         pending: VecDeque::new(),
         histories: vec![[-1i64; 3]; slots_cap],
         verify_prev_hist: vec![[-1i64; 3]; slots_cap],
@@ -421,10 +426,26 @@ impl SharedEngramHost {
         Ok(out)
     }
 
-    pub(super) fn commit_verify_accept(&self, state_slots: &[i32], accept_lens: &[usize]) {
+    pub(super) fn commit_verify_accept(
+        &self,
+        rank: usize,
+        state_slots: &[i32],
+        accept_lens: &[usize],
+    ) {
         let Ok(mut guard) = self.cache.lock() else {
             return;
         };
+        if rank >= guard.rank_commit_seq.len() {
+            return;
+        }
+        let seq = guard.rank_commit_seq[rank];
+        guard.rank_commit_seq[rank] = seq + 1;
+        // Deduplicate across all TP ranks: whichever rank reaches commit `seq` first
+        // applies the rollback exactly once before advancing `commit_seq`.
+        if seq < guard.commit_seq {
+            return;
+        }
+        guard.commit_seq = seq + 1;
         for (&slot, &acc_len) in state_slots.iter().zip(accept_lens.iter()) {
             if slot < 0 || (slot as usize) >= guard.histories.len() {
                 continue;
@@ -450,8 +471,17 @@ impl SharedEngramHost {
 pub(super) fn wait_engram_ticket_and_upload(
     ticket: &EngramTicket,
     d_engram_raw: &DeviceBuffer,
+    dma_done: &onecat_ops::Event,
+    in_flight_payload: &Mutex<Option<EngramPayload>>,
     stream: OnecatStream,
 ) -> Result<()> {
+    // Release any previously retained pinned host payload ONLY after its async H2D DMA finished.
+    if let Ok(mut hold) = in_flight_payload.lock()
+        && hold.is_some()
+    {
+        dma_done.sync()?;
+        *hold = None;
+    }
     let (mu, cv) = &**ticket;
     let mut guard = mu
         .lock()
@@ -465,6 +495,12 @@ pub(super) fn wait_engram_ticket_and_upload(
             }
             EngramTicketState::Ready(payload) => {
                 d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
+                if matches!(payload, EngramPayload::Pinned { .. }) {
+                    onecat_ops::mem::event_record(dma_done, stream)?;
+                    if let Ok(mut hold) = in_flight_payload.lock() {
+                        *hold = Some(payload.clone());
+                    }
+                }
                 return Ok(());
             }
             EngramTicketState::Err(msg) => {
@@ -546,6 +582,8 @@ mod tests {
             cache: Mutex::new(EngramChannelCache {
                 base_seq: 0,
                 rank_seq: [0u64; 8],
+                commit_seq: 0,
+                rank_commit_seq: [0u64; 8],
                 pending: VecDeque::new(),
                 histories: vec![[-1i64; 3]; 16],
                 verify_prev_hist: vec![[-1i64; 3]; 16],

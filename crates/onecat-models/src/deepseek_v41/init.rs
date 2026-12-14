@@ -220,6 +220,8 @@ impl DeepseekV41Rank {
                         stream,
                     )?,
                     pending: Mutex::new(None),
+                    dma_done: Event::new(sess, false)?,
+                    in_flight_payload: Mutex::new(None),
                 });
             }
         }

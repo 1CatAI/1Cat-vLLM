@@ -333,11 +333,14 @@ impl DsmlStreamParser {
     }
 
     fn step_in_param(&mut self) -> bool {
-        let candidates = [
-            (self.dialect.param_close, true),
-            (self.dialect.param_open_prefix, false),
-            (self.dialect.invoke_close, false),
-        ];
+        let mut candidates: Vec<(&str, bool)> =
+            Vec::with_capacity(self.dialect.block_closes.len() + 3);
+        candidates.push((self.dialect.param_close, true));
+        candidates.push((self.dialect.param_open_prefix, false));
+        candidates.push((self.dialect.invoke_close, false));
+        for &bc in self.dialect.block_closes {
+            candidates.push((bc, false));
+        }
 
         let earliest = candidates
             .iter()
@@ -368,11 +371,11 @@ impl DsmlStreamParser {
             return !self.buf.is_empty();
         }
 
-        let markers = [
-            self.dialect.param_close,
-            self.dialect.param_open_prefix,
-            self.dialect.invoke_close,
-        ];
+        let mut markers: Vec<&str> = Vec::with_capacity(self.dialect.block_closes.len() + 3);
+        markers.push(self.dialect.param_close);
+        markers.push(self.dialect.param_open_prefix);
+        markers.push(self.dialect.invoke_close);
+        markers.extend_from_slice(self.dialect.block_closes);
         let keep = max_partial_tag_overlap(&self.buf, &markers);
         let take_len = self.buf.len() - keep;
         if take_len > 0 {
@@ -721,5 +724,54 @@ impl InklingToolStreamParser {
         } else {
             vec![ToolDelta::Text(cleaned.to_string())]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dsml_param_closes_cleanly_on_block_close() {
+        let mut p = DsmlStreamParser::new_v41(None);
+        let input = "<｜DSML｜ calls><｜DSML｜ invoke name=\"fs::read\"><｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/a.txt</｜DSML｜ calls>done";
+        let mut deltas = p.push(input);
+        deltas.extend(p.finish());
+        let has_call = deltas
+            .iter()
+            .any(|d| matches!(d, ToolDelta::Start { name, .. } if name == "fs::read"));
+        let has_args = deltas.iter().any(|d| {
+            matches!(d, ToolDelta::ArgsDelta { delta, .. } if delta == "{\"path\":\"/tmp/a.txt\"}")
+        });
+        let has_tail = deltas
+            .iter()
+            .any(|d| matches!(d, ToolDelta::Text(t) if t == "done"));
+        assert!(has_call && has_args && has_tail, "deltas={deltas:?}");
+    }
+
+    #[test]
+    fn dsml_strict_schema_rejects_invalid_arguments() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "calc",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": { "n": { "type": "integer" } },
+                    "required": ["n"],
+                    "additionalProperties": false
+                }
+            }
+        })];
+        let idx = ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+        let mut p = DsmlStreamParser::new_v41(idx);
+        let bad = "<｜DSML｜ calls><｜DSML｜ invoke name=\"calc\"><｜DSML｜ parameter name=\"n\" string=\"true\">not_an_int</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let deltas = p.push(bad);
+        assert!(
+            !deltas.iter().any(|d| matches!(d, ToolDelta::Start { .. })),
+            "expected strict validation rejection, got {deltas:?}"
+        );
     }
 }

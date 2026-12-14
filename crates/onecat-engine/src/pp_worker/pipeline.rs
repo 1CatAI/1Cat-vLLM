@@ -316,7 +316,11 @@ impl PpCoordinator {
                     } else {
                         Vec::new()
                     },
-                    logit_token_indices: vec![(len - 1) as i32],
+                    logit_token_indices: if is_last {
+                        vec![(len - 1) as i32]
+                    } else {
+                        Vec::new()
+                    },
                     num_seqs: 1,
                     num_tokens: len as i32,
                     max_q_len: len as i32,
@@ -373,11 +377,7 @@ impl PpCoordinator {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
             let mode = if !is_last {
-                if use_dspark {
-                    STEP_MODE_PREFILL_DSPARK_CTX_ONLY
-                } else {
-                    STEP_MODE_STANDARD
-                }
+                STEP_MODE_PREFILL_DSPARK_CTX_ONLY
             } else if use_dspark {
                 STEP_MODE_PREFILL_DSPARK
             } else {

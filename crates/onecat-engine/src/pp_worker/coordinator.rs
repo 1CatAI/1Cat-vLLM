@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
@@ -112,6 +112,8 @@ impl PpCoordinator {
         while connected < pp_size - 1 {
             let (mut sock, addr) = listener.accept()?;
             let _ = sock.set_nodelay(true);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
             let (tag, payload) = read_frame(&mut sock)?;
             if tag != TAG_HELLO {
                 bail!("unexpected handshake tag {tag} from {addr}");
@@ -248,6 +250,8 @@ impl PpCoordinator {
         }
         for sock in &mut peer_streams {
             write_frame(sock, TAG_CLUSTER_READY, &ready_w.buf)?;
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
         }
 
         let boot_s = all_reports.iter().map(|r| r.boot_s).fold(0.0_f64, f64::max);

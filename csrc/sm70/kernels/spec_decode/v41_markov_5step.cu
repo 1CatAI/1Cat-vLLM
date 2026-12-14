@@ -18,7 +18,7 @@
 
 namespace {
 
-constexpr int32_t kMkCtas = 80;
+constexpr int32_t kMkCtas = 64;
 constexpr int32_t kMkMaxR = 16;
 constexpr int32_t kTop1MaxRows = 512;
 constexpr size_t kTop1SlotStrideU4 = 4u * static_cast<size_t>(kTop1MaxRows);
@@ -483,11 +483,16 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
       }
     }
 
-    // 5. All 80 CTAs wait for step completion before starting step + 1.
+    // 5. All CTAs wait for step completion before starting step + 1.
     if (step + 1 < block_size) {
       const int32_t target_done = base_done + step + 1;
       if (tid == 0) {
+        const long long t0 = clock64();
+        unsigned iter = 0u;
         while (mk_ld_vol_i32(ctrl + 1) < target_done) {
+          if (((++iter & 0xffffu) == 0u) && (clock64() - t0 > 4000000000LL)) {
+            __trap();
+          }
         }
       }
       __syncthreads();

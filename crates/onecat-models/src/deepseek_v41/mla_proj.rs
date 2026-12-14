@@ -45,8 +45,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf(&self.d_block_in),
                 DeviceMutPtr::from_buf(&self.d_kv_latent),
                 num_tokens,
-                DeviceMutPtr::null(),
-                0,
+                DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                self.d_shared_workspace.len(),
                 self.shared_stream.raw(),
             )?;
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -201,8 +201,8 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf_offset(&self.d_attn_out, in_group_bytes),
                     DeviceMutPtr::from_buf_offset(&self.d_q_full, out_group_bytes),
                     num_tokens,
-                    DeviceMutPtr::null(),
-                    0,
+                    DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                    self.d_shared_workspace.len(),
                     self.shared_stream.raw(),
                 )?;
                 ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -212,8 +212,8 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_attn_out),
                     DeviceMutPtr::from_buf(&self.d_q_full),
                     num_tokens,
-                    DeviceMutPtr::null(),
-                    0,
+                    ws_ptr,
+                    ws_bytes,
                     stream,
                 )?;
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
@@ -253,8 +253,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf_offset(&self.d_attn_out, (g_in as usize) * 2),
                 DeviceMutPtr::from_buf_offset(&self.d_o_mid, (g_out as usize) * 2),
                 1,
-                DeviceMutPtr::null(),
-                0,
+                DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                self.d_shared_workspace.len(),
                 self.shared_stream.raw(),
             )?;
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -264,8 +264,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf(&self.d_attn_out),
                 DeviceMutPtr::from_buf(&self.d_o_mid),
                 1,
-                DeviceMutPtr::null(),
-                0,
+                ws_ptr,
+                ws_bytes,
                 stream,
             )?;
             ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;

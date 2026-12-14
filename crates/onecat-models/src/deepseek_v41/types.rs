@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
 
-use std::ptr;
-
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
@@ -42,7 +40,7 @@ pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
 pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 7] = [5, 6, 8, 12, 16, 24, 48];
-pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 64;
+pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 256;
 
 // Coalesced DSpark5 draft metadata layout (all offsets multiples of 16 i32 = 64B aligned;
 // total = 208 i32 = 832 B -> uploaded in ONE single async H2D instead of 5 small copies!).
@@ -155,8 +153,9 @@ pub(super) fn prepack_fp8_qpn8_in_place(
     Ok(true)
 }
 
-/// Returns `true` when `w` is an FP8 QPN8 weight that runs directly via custom Volta HMMA884
-/// kernels without touching cuBLAS or scratch workspace (`m <= 64`, covering all C=1..16 verify).
+/// Returns `true` when `w` is guaranteed to execute on custom Volta HMMA884 QPN8 kernels
+/// without touching `cublasHandle_t` (`m <= 256`, `n % 32 == 0`, `k % 64 == 0`), making it
+/// safe to overlap concurrently on `shared_stream` with disjoint `d_shared_workspace`.
 #[inline]
 pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
     m <= V41_QPN8_DIRECT_MAX_M
@@ -164,14 +163,18 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
             w,
             LinearWeight::Fp8 {
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                n,
+                k,
+                block_n,
+                block_k,
                 ..
-            }
+            } if (*n % 32) == 0 && (*k % 64) == 0 && (*block_n % 32) == 0 && (*block_k % 16) == 0
         )
 }
 
-/// Executes a `LinearWeight`, keeping QPN8 FP8 weights on direct Volta HMMA884 (`ws = null`)
-/// for `M <= 64` (decode & verify `C=1..16`) instead of paying 2.5x HBM traffic for dequant+cuBLAS,
-/// while preserving full workspace cuBLAS TensorCore GEMM on prefill (`M > 64`).
+/// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA
+/// FP8-QPN8 K16-packed (`M = 9..40`) and tiled Split-K HMMA884 (`M = 41..256`) kernels
+/// run at full speed before falling back to workspace-chunked cuBLAS on prefill (`M > 256`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_forward_fast(
@@ -184,18 +187,13 @@ pub(super) fn linear_forward_fast(
     ws_bytes: usize,
     stream: OnecatStream,
 ) -> Result<()> {
-    let (eff_ws, eff_ws_bytes) = if is_qpn8_direct(w, m) {
-        (ptr::null_mut(), 0)
-    } else {
-        (ws_ptr.as_mut_ptr(), ws_bytes)
-    };
     w.forward(
         sess,
         input.as_ptr(),
         output.as_mut_ptr(),
         m,
-        eff_ws,
-        eff_ws_bytes,
+        ws_ptr.as_mut_ptr(),
+        ws_bytes,
         stream,
     )
 }

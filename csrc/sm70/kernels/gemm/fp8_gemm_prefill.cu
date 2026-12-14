@@ -409,7 +409,7 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
 
   // SOTA FP8-QPN8 direct HMMA884 fast path (M <= 256, zero dequant-to-HBM!).
   if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && desc->bias == nullptr &&
-      desc->m <= 256 && (desc->n % 32) == 0 && (desc->k % 128) == 0 &&
+      desc->m <= 256 && (desc->n % 32) == 0 && (desc->k % 64) == 0 &&
       (block_n % 32) == 0 && (block_k % 16) == 0) {
     onecat::sm70::dense_detail::MultiWeightPod mw{};
     mw.codes[0] = desc->weight_codes;

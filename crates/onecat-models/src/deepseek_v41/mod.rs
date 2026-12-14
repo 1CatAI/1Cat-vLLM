@@ -45,7 +45,7 @@ pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStageConfig,
 };
 
-use engram_host::{EngramTicket, SharedEngramHost};
+use engram_host::{EngramPayload, EngramTicket, SharedEngramHost};
 use types::{DeepseekV41Layer, DsparkDrafter};
 
 /// Each Engram layer owns its input and outstanding transfer, even when
@@ -55,6 +55,8 @@ struct EngramChannel {
     host: Arc<SharedEngramHost>,
     raw: DeviceBuffer,
     pending: Mutex<Option<EngramTicket>>,
+    dma_done: Event,
+    in_flight_payload: Mutex<Option<EngramPayload>>,
 }
 
 pub struct DeepseekV41Rank {

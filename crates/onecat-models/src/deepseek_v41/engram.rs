@@ -18,7 +18,7 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::engram_host::wait_engram_ticket_and_upload;
-use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, V41_QPN8_DIRECT_MAX_M};
+use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS};
 use onecat_weights::{SafetensorsSource, WeightSource};
 
 pub(super) struct EngramGpuWeights {
@@ -143,7 +143,13 @@ impl DeepseekV41Rank {
             if async_bg {
                 *pending = Some(ticket);
             } else {
-                wait_engram_ticket_and_upload(&ticket, &channel.raw, stream)?;
+                wait_engram_ticket_and_upload(
+                    &ticket,
+                    &channel.raw,
+                    &channel.dma_done,
+                    &channel.in_flight_payload,
+                    stream,
+                )?;
                 *pending = None;
             }
         }
@@ -165,7 +171,13 @@ impl DeepseekV41Rank {
             .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
             .take();
         if let Some(ticket) = pending {
-            wait_engram_ticket_and_upload(&ticket, &channel.raw, stream)?;
+            wait_engram_ticket_and_upload(
+                &ticket,
+                &channel.raw,
+                &channel.dma_done,
+                &channel.in_flight_payload,
+                stream,
+            )?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
         ops_mhc::ngram_embed_decode_rows_fp16(
@@ -176,26 +188,10 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
-        let (wkv_layout, wkv_ws, wkv_ws_bytes) = if engram.wkv_qpn8 {
-            if num_tokens <= V41_QPN8_DIRECT_MAX_M {
-                (
-                    OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                    ptr::null_mut(),
-                    0,
-                )
-            } else {
-                (
-                    OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                    self.d_workspace.as_mut_ptr(),
-                    self.d_workspace.len(),
-                )
-            }
+        let wkv_layout = if engram.wkv_qpn8 {
+            OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
         } else {
-            (
-                OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
-                self.d_workspace.as_mut_ptr(),
-                self.d_workspace.len(),
-            )
+            OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
         };
         let wkv_desc = OnecatGemmFp8Desc {
             input: self.d_engram_emb.as_ptr(),
@@ -203,8 +199,8 @@ impl DeepseekV41Rank {
             weight_scales: engram.wkv_scales_fp32.as_ptr(),
             bias: ptr::null(),
             output: self.d_engram_local.as_mut_ptr(),
-            workspace: wkv_ws,
-            workspace_bytes: wkv_ws_bytes,
+            workspace: self.d_workspace.as_mut_ptr(),
+            workspace_bytes: self.d_workspace.len(),
             m: num_tokens,
             n: engram.local_cols,
             k: 6144,

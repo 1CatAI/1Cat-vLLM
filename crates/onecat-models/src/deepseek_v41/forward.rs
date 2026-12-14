@@ -54,6 +54,11 @@ impl DeepseekV41Rank {
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
+        if let Some(indices) = logit_token_indices
+            && indices.is_empty()
+        {
+            return Ok(ptr::null());
+        }
         ops_mhc::hc_collapse_norm_fp16(
             &OnecatHcCollapseExpandDesc {
                 hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),

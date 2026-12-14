@@ -22,6 +22,7 @@ pub(super) fn pp_coordinator_loop(
     graph_max_kv_len: i32,
     mtp_steps: usize,
 ) {
+    let _exit_guard = super::single_node_control::CoordinatorExitGuard::new(&shared);
     let vocab_size = pp_coord.vocab_size();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
@@ -178,7 +179,7 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
-        let allow_dspark = !any_token_mask_provider && !any_logprobs;
+        let allow_dspark = token_mask_bitmasks.is_empty() && !any_logprobs;
 
         let wire = Arc::new(PpStepWire {
             input: scheduled.input.clone(),
@@ -301,5 +302,9 @@ pub(super) fn pp_coordinator_loop(
         );
     }
 
+    let aborted = scheduler.abort_all_requests();
+    if aborted > 0 {
+        error!(aborted, "aborted in-flight PP requests on coordinator exit");
+    }
     pp_coord.shutdown();
 }

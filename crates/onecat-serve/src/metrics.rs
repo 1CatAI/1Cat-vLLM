@@ -665,6 +665,9 @@ pub fn render_prometheus_with_serve(
              # HELP vllm:num_requests_waiting Number of requests waiting in queue (Studio compat).\n\
              # TYPE vllm:num_requests_waiting gauge\n\
              vllm:num_requests_waiting{{model_name=\"{escaped}\"}} {}\n\
+             # HELP vllm:kv_cache_usage_perc KV cache utilization ratio [0..1] (Studio/gateway compat).\n\
+             # TYPE vllm:kv_cache_usage_perc gauge\n\
+             vllm:kv_cache_usage_perc{{model_name=\"{escaped}\"}} {:.6}\n\
              # HELP vllm:time_to_first_token_seconds TTFT histogram summary (Studio compat).\n\
              # TYPE vllm:time_to_first_token_seconds summary\n\
              vllm:time_to_first_token_seconds_sum{{model_name=\"{escaped}\"}} {:.6}\n\
@@ -693,6 +696,7 @@ pub fn render_prometheus_with_serve(
              vllm:prefix_cache_queries_total{{model_name=\"{escaped}\"}} {}",
             stats.running_reqs,
             stats.waiting_reqs,
+            stats.kv_util,
             ttft_sum_s,
             ttft_cnt,
             eff_pf_sum,

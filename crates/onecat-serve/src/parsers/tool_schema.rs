@@ -285,9 +285,8 @@ impl ToolParamSchemaIndex {
                 .collect();
             return resolve_union_call_args(tool_name, union, &entry.root_schema, &items);
         }
-        Ok(format_flat_dsml_params(
-            params,
-            |param_name, is_str| match entry
+        let formatted = format_flat_dsml_params(params, |param_name, is_str| {
+            match entry
                 .flat_hints
                 .get(param_name)
                 .copied()
@@ -301,8 +300,23 @@ impl ToolParamSchemaIndex {
                     }
                 }
                 hint => hint,
-            },
-        ))
+            }
+        });
+        if entry.strict {
+            let parsed = serde_json::from_str::<Value>(&formatted)
+                .map_err(|e| format!("tool `{tool_name}` arguments are not valid JSON: {e}"))?;
+            if !eval::validate_value_against_schema(
+                &parsed,
+                &entry.root_schema,
+                &entry.root_schema,
+                0,
+            ) {
+                return Err(format!(
+                    "tool `{tool_name}` arguments violate declared strict JSON schema"
+                ));
+            }
+        }
+        Ok(formatted)
     }
 }
 

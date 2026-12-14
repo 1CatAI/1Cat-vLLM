@@ -186,8 +186,8 @@ impl DeepseekV41Rank {
                 }
             }
         }
-        // Only rank 0 updates the shared per-node Engram channel history to avoid redundant work.
-        if self.rank == 0 && !self.engram_channels.is_empty() {
+        // Deduplicated across all TP ranks by monotonic commit_seq inside `SharedEngramHost`.
+        if !self.engram_channels.is_empty() {
             let acc_lens: Vec<usize> = accept_idx[..n]
                 .iter()
                 .map(|&a| (a.max(0) as usize) + 1)
@@ -195,7 +195,7 @@ impl DeepseekV41Rank {
             for channel in &self.engram_channels {
                 channel
                     .host
-                    .commit_verify_accept(&state_slots[..n], &acc_lens);
+                    .commit_verify_accept(self.rank, &state_slots[..n], &acc_lens);
             }
         }
         Ok(())
