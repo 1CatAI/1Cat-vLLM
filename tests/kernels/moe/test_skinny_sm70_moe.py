@@ -897,6 +897,8 @@ def _swiglu_limit_case(
     experts = _experts_with_rasters(experts_cls, s13_d, s2_d)
     experts._scale_mode = 0
     experts._fragment_order = order
+    experts._csf_planes = None
+    experts._s5 = None
     layer = SimpleNamespace(
         w13_weight=SimpleNamespace(data=w13_d),
         w2_weight=SimpleNamespace(data=w2_d),
