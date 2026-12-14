@@ -20,6 +20,7 @@ instead of embedding feature-specific logic directly.
 import contextlib
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterator
 from copy import deepcopy
@@ -249,8 +250,23 @@ def _would_align_skip_precopy(
     return True
 
 
+def _pace_output_copy(device: torch.device) -> bool:
+    """Whether speculative decode keeps the host one round behind the device.
+
+    VLLM_SM70_PACE_OUTPUT_COPY=1 forces it on, =0 off; unset means on SM70 only
+    (where it was measured, #1708).
+    """
+    value = os.environ.get("VLLM_SM70_PACE_OUTPUT_COPY")
+    if value is not None:
+        return value != "0"
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (7, 0)
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
+    _prev_output_copy_event: torch.cuda.Event | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        self._pace_output_copy = _pace_output_copy(device)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
@@ -3555,6 +3571,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._step_profiler.finish_context(
                 mtp_profile_ctx, "draft_total", mtp_draft_start
             )
+            if self._pace_output_copy:
+                # Keep the host one round behind the device: wait for the copy
+                # of the round before this one, which is the last thing that
+                # round put on the device. Without it the host queues rounds
+                # ahead and sampled decode is slower and unsteady (#1708). The
+                # event is already done whenever the host is not ahead.
+                prev_copy_event = self._prev_output_copy_event
+                if prev_copy_event is not None:
+                    prev_copy_event.synchronize()
+                self._prev_output_copy_event = async_output.copy_event
             num_draft_tokens = None
             if hasattr(self.speculator, "next_num_draft_tokens"):
                 num_draft_tokens = self.speculator.next_num_draft_tokens()
