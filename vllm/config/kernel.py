@@ -1120,7 +1120,12 @@ class KernelConfig:
     """Reason the requested host QSA storage is unavailable."""
 
     ple_disk_cascade: bool = True
-    """Allow resident FP8 PLE tiers to spill to mapped checkpoint storage."""
+    """Allow resident FP8 PLE tiers to spill to mapped checkpoint storage.
+
+    The VLLM_SM70_PLE_DISK_CASCADE environment variable overrides this
+    field when it is set (see resolve_ple_disk_cascade_env); when it is
+    unset, this field rules.
+    """
     ple_disk_release_pages: bool = False
     """Release file-backed PLE mappings after gathers to reduce resident RAM."""
     ple_disk_row_gather: bool = True
@@ -1135,6 +1140,26 @@ class KernelConfig:
     """Resolved FP8 storage, dtype and pipeline capability admission."""
     ple_disk_cascade_reason: str | None = Field(default=None, init=False)
     """Startup reason when the disk cascade cannot serve this configuration."""
+
+    ple_disk_cascade_aliases: ClassVar[dict[str, str]] = {
+        "ple_disk_cascade": "VLLM_SM70_PLE_DISK_CASCADE",
+    }
+
+    def resolve_ple_disk_cascade_env(self) -> None:
+        """Apply the VLLM_SM70_PLE_DISK_CASCADE override when it is set.
+
+        Deployments that run the engine as a service often cannot pass
+        --kernel-config; the env var is their opt-out. When the variable
+        is present it decides. When it is absent, this field's value
+        (explicit, or the historical default True) applies unchanged.
+        """
+        import os
+
+        from vllm import envs
+
+        name = self.ple_disk_cascade_aliases["ple_disk_cascade"]
+        if name in os.environ:
+            self.ple_disk_cascade = bool(envs.environment_variables[name]())
 
     ple_fast_lane: bool = True
     """Serve eligible CPU PLE requests from a native owner thread."""

@@ -1530,6 +1530,7 @@ class VllmConfig:
             if "-quant_fp8" not in custom_ops:
                 custom_ops.append("+quant_fp8")
 
+        self.kernel_config.resolve_ple_disk_cascade_env()
         if self.model_config is not None and _qwen4exp_ple_cascade_requested(
             self, defaults=defaults
         ):
