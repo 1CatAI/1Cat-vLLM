@@ -93,14 +93,28 @@ class PartialEntry:
 @dataclass
 class PartialPrefixCache:
     block_pool: BlockPool
-    # Upper bound on the physical blocks held by entries.
+    # Upper bound on the physical blocks held by entries (owned blocks when
+    # ``max_pinned_blocks`` is set separately for partitioned pools; combined
+    # owned + unique pinned blocks otherwise).
     max_blocks: int
+    # Optional separate cap on unique pinned full-block parents (used when
+    # pinned parents live in a distinct history partition from owned state).
+    max_pinned_blocks: int | None = None
     entries: "OrderedDict[PartialKey, PartialEntry]" = field(
         default_factory=OrderedDict
     )
     by_parent: dict[BlockHash | None, set[PartialKey]] = field(default_factory=dict)
     pinned_ref_counts: dict[int, int] = field(default_factory=dict)
+    num_owned_blocks: int = 0
     num_blocks: int = 0
+
+    def _over_capacity(self) -> bool:
+        if self.max_pinned_blocks is None:
+            return self.num_blocks > self.max_blocks
+        return (
+            self.num_owned_blocks > self.max_blocks
+            or len(self.pinned_ref_counts) > self.max_pinned_blocks
+        )
 
     def contains(self, key: PartialKey) -> bool:
         return key in self.entries
@@ -110,13 +124,14 @@ class PartialPrefixCache:
             self._remove(entry.key)
         self.entries[entry.key] = entry
         self.by_parent.setdefault(entry.key[0], set()).add(entry.key)
+        self.num_owned_blocks += entry.owned_blocks
         self.num_blocks += entry.owned_blocks
         for blk in entry.pinned_blocks:
             prev = self.pinned_ref_counts.get(blk.block_id, 0)
             if prev == 0:
                 self.num_blocks += 1
             self.pinned_ref_counts[blk.block_id] = prev + 1
-        while self.num_blocks > self.max_blocks and len(self.entries) > 1:
+        while self._over_capacity() and len(self.entries) > 1:
             if not self.evict_one(protected=entry):
                 break
 
@@ -127,6 +142,7 @@ class PartialPrefixCache:
             siblings.discard(key)
             if not siblings:
                 del self.by_parent[key[0]]
+        self.num_owned_blocks -= entry.owned_blocks
         self.num_blocks -= entry.owned_blocks
         for blk in entry.pinned_blocks:
             rem = self.pinned_ref_counts.get(blk.block_id, 1) - 1
@@ -172,7 +188,11 @@ class PartialPrefixCache:
         """
         if not self.entries:
             return False
-        hit_blocks = sum(e.num_blocks for e in self.entries.values() if e.hit_count)
+        hit_blocks = sum(
+            e.num_blocks if self.max_pinned_blocks is None else e.owned_blocks
+            for e in self.entries.values()
+            if e.hit_count
+        )
         hit_first = 2 * hit_blocks > self.max_blocks
         for want_hit in (hit_first, not hit_first):
             for key, entry in self.entries.items():

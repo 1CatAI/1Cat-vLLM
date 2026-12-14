@@ -523,13 +523,17 @@ class BlockPool:
             )
         return True
 
-    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+    def touch(
+        self, blocks: Sequence[KVCacheBlock], *, record_access: bool = True
+    ) -> None:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by
         another request with the same prefix.
 
         Args:
             blocks: A list of blocks to touch.
+            record_access: False for a temporary admission reservation; the
+                actual request claim will record the access once.
         """
         for block in blocks:
             # [本地 2026-11-09 重放 P-05] 命中 warm 块时把它从 warm 表摘掉。
@@ -544,7 +548,12 @@ class BlockPool:
             # Count the reuse against the content, not the block: this is what
             # lets a repeatedly-requested prefix outlive a one-shot one in the
             # trim below.
-            if self._warm_active() and not block.is_null and block.block_hash:
+            if (
+                record_access
+                and self._warm_active()
+                and not block.is_null
+                and block.block_hash
+            ):
                 self._warm_hits[block.block_hash] = (
                     self._warm_hits.get(block.block_hash, 0) + 1
                 )
@@ -553,7 +562,7 @@ class BlockPool:
             if block.ref_cnt == 0 and not block.is_null and not _in_warm:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
-            if self.metrics_collector:
+            if record_access and self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
 
     def free_blocks(
@@ -955,6 +964,36 @@ class BlockPool:
             and history
             <= self.free_block_queue.history.num_free_blocks + len(self.warm_blocks)
         )
+
+    def can_allocate_without_eviction(self, demand: dict[int, int]) -> bool:
+        """Whether the next allocations use only uncached free pages.
+
+        Ordinary admission includes reusable cached pages in ``free``. Optional
+        snapshots must not interpret those pages as spare capacity: allocating
+        them destroys full-prefix checkpoints. Aggregate groups sharing a pool
+        and inspect its actual allocation order, without promoting warm pages.
+        """
+        queue = self.free_block_queue
+        queues: tuple[tuple[FreeKVCacheBlockQueue, int], ...]
+        if isinstance(queue, _PartitionedBlockQueue):
+            state = sum(n for g, n in demand.items() if g in queue.state_group_ids)
+            queues = (
+                (queue.state, state),
+                (queue.history, sum(demand.values()) - state),
+            )
+        else:
+            queues = ((queue, sum(demand.values())),)
+        for free_queue, count in queues:
+            if count > free_queue.num_free_blocks:
+                return False
+            block = free_queue.fake_free_list_head.next_free_block
+            for _ in range(count):
+                if block is None or block is free_queue.fake_free_list_tail:
+                    return False
+                if block.block_hash is not None:
+                    return False
+                block = block.next_free_block
+        return True
 
     def get_usage(self) -> float:
         """Get the KV cache usage.

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -324,19 +324,23 @@ class KVCacheManager:
         if any(self.partial_block_size % m.block_size for m in managers):
             logger.warning("Partial prefix cache needs nested block sizes.")
             return
-        # Keep partial prefix snapshots bounded to 25% of GPU blocks (down from
-        # 40%) so active concurrent requests and full-block parents are not
-        # starved on 16/32 GB GPUs.
         state_blocks = getattr(self.block_pool, "_device_state_blocks", 0) or 0
+        max_pinned_blocks: int | None = None
         if state_blocks > 0:
             mamba_groups = max(
                 1, sum(1 for m in managers if isinstance(m, MambaManager))
             )
-            max_state_entries = max(2, state_blocks // (4 * mamba_groups))
+            max_state_entries = max(2, state_blocks // (2 * mamba_groups))
             max_partial_blocks = min(
-                self.block_pool.num_gpu_blocks // 4,
+                self.block_pool.num_gpu_blocks // 2,
                 max_state_entries * len(managers),
             )
+            # Pinned full-attention parents live in the separate history
+            # partition rather than the device state pool; cap them against
+            # history capacity instead of charging them to the state-derived
+            # owned-entry budget.
+            history_blocks = max(0, self.block_pool.num_gpu_blocks - state_blocks)
+            max_pinned_blocks = history_blocks // 2
         else:
             max_partial_blocks = self.block_pool.num_gpu_blocks // 4
         self.partial_cache = PartialPrefixCache(
@@ -344,6 +348,7 @@ class KVCacheManager:
             # Leave pool headroom for active requests and full-block prefix
             # parents while retaining active multi-turn agent snapshots.
             max_blocks=max(4 * len(managers), max_partial_blocks),
+            max_pinned_blocks=max_pinned_blocks,
         )
         self._mamba_group_ids = tuple(
             i for i, m in enumerate(managers) if isinstance(m, MambaManager)
@@ -354,13 +359,23 @@ class KVCacheManager:
             and self.partial_block_size >= 128
             and self.partial_block_size % 64 == 0
         )
-        logger.info(
-            "Partial prefix cache enabled: %d-token boundary blocks, %d groups, "
-            "up to %d entry blocks.",
-            self.partial_block_size,
-            len(managers),
-            self.partial_cache.max_blocks,
-        )
+        if max_pinned_blocks is not None:
+            logger.info(
+                "Partial prefix cache enabled: %d-token boundary blocks, "
+                "%d groups, up to %d owned entry blocks and %d pinned parent blocks.",
+                self.partial_block_size,
+                len(managers),
+                self.partial_cache.max_blocks,
+                max_pinned_blocks,
+            )
+        else:
+            logger.info(
+                "Partial prefix cache enabled: %d-token boundary blocks, %d groups, "
+                "up to %d entry blocks.",
+                self.partial_block_size,
+                len(managers),
+                self.partial_cache.max_blocks,
+            )
 
     def _partial_parent(self, request: Request, boundary: int):
         """(parent hash, start of the tail) for a boundary."""
@@ -526,6 +541,13 @@ class KVCacheManager:
             self.block_pool.can_allocate_group_blocks(demand)
         )
 
+    def _can_allocate_snapshot(self, demand: dict[int, int]) -> bool:
+        # A cache optimization must not evict ordinary prefix checkpoints just
+        # because their unreferenced pages count as "free" for mandatory work.
+        return self._can_allocate(demand) and (
+            self.block_pool.can_allocate_without_eviction(demand)
+        )
+
     def _defer_release(self, blocks: list[KVCacheBlock]) -> None:
         # Async scheduling runs up to two steps ahead of the worker; the copy
         # emitted in this step has executed once three more steps started.
@@ -617,10 +639,10 @@ class KVCacheManager:
             if len(sources) != len(managers):
                 continue
             demand = {g: len(blocks) for g, blocks in enumerate(sources)}
-            while not self._can_allocate(demand):
+            while not self._can_allocate_snapshot(demand):
                 if not cache.evict_one():
                     break
-            if not self._can_allocate(demand):
+            if not self._can_allocate_snapshot(demand):
                 continue
             targets: list[list[KVCacheBlock]] = []
             for group_id, group_sources in enumerate(sources):
@@ -671,10 +693,10 @@ class KVCacheManager:
                     self.block_pool.free_blocks(pinned_parents)
                 continue
             demand = {gid: len(blks) for gid, blks in non_mamba_sources.items()}
-            while not self._can_allocate(demand):
+            while not self._can_allocate_snapshot(demand):
                 if not cache.evict_one():
                     break
-            if not self._can_allocate(demand):
+            if not self._can_allocate_snapshot(demand):
                 self._defer_release(list(chosen_mamba.values()))
                 if pinned_parents:
                     self.block_pool.free_blocks(pinned_parents)
@@ -712,8 +734,9 @@ class KVCacheManager:
         demand = {gid: 2 for gid in self._mamba_group_ids}
         headroom = min(8, max(2, self.block_pool.num_gpu_blocks // 16))
         reserve = sum(demand.values()) + headroom
-        if self.block_pool.get_num_free_blocks() < reserve or not self._can_allocate(
-            demand
+        if (
+            self.block_pool.get_num_free_blocks() < reserve
+            or not self._can_allocate_snapshot(demand)
         ):
             cache = self.partial_cache
             while (
@@ -721,13 +744,14 @@ class KVCacheManager:
                 and len(cache.entries) > 4
                 and (
                     self.block_pool.get_num_free_blocks() < reserve
-                    or not self._can_allocate(demand)
+                    or not self._can_allocate_snapshot(demand)
                 )
                 and cache.evict_one()
             ):
                 pass
-        if self.block_pool.get_num_free_blocks() < reserve or not self._can_allocate(
-            demand
+        if (
+            self.block_pool.get_num_free_blocks() < reserve
+            or not self._can_allocate_snapshot(demand)
         ):
             return
         managers = self.coordinator.single_type_managers
@@ -912,42 +936,100 @@ class KVCacheManager:
         *,
         protected: PartialEntry | None = None,
         demand: dict[int, int] | None = None,
+        refresh_demand: Callable[[], tuple[int, dict[int, int]]] | None = None,
+        pending_hits: Sequence[KVCacheBlock] = (),
     ) -> bool:
-        """Whether ``num_blocks`` (and per-partition ``demand``) are free,
-        releasing partial entries if needed.
+        """Reclaim snapshots before reusable full prefixes, protecting this hit.
 
-        Partial entries only save recomputation, so running requests take
-        precedence over them. Never evicts ``protected`` (an entry already
-        selected as the current request's partial hit).
+        Admission counts free cached hits as capacity the request must claim.
+        Temporarily reserve those hits, then recompute demand: they are neither
+        new scratch nor eviction candidates. This also prevents releasing an
+        entry's pinned parents from invalidating the current capacity estimate.
+        Mandatory work may still evict full prefixes after snapshots run out.
         """
         cache = self.partial_cache
-        soft_reserve = min(24, self.block_pool.num_gpu_blocks // 8)
-        if cache is not None:
-            while (
-                num_blocks + soft_reserve > self.block_pool.get_num_free_blocks()
-                and (
-                    len(cache.entries) > 10
-                    or (
-                        len(cache.entries) > 2
-                        and cache.num_blocks > cache.max_blocks // 2
-                        and cache.has_cold_evictable(protected)
-                    )
-                )
-                and cache.evict_one(protected=protected)
-            ):
-                pass
-
-        def _satisfied() -> bool:
+        if cache is None:
             return num_blocks <= self.block_pool.get_num_free_blocks() and (
                 demand is None or self.block_pool.can_allocate_group_blocks(demand)
             )
+        reserved = list({b.block_id: b for b in pending_hits if not b.is_null}.values())
+        assert not reserved or refresh_demand is not None
+        self.block_pool.touch(reserved, record_access=False)
+        try:
+            if refresh_demand is not None:
+                num_blocks, demand = refresh_demand()
+            # Uncached blocks released by evict_one are prepended by free_blocks.
+            # Do not let retained optional entries force full-prefix eviction.
+            while (
+                demand is not None
+                and not self.block_pool.can_allocate_without_eviction(demand)
+                and cache.evict_one(protected=protected)
+            ):
+                if refresh_demand is not None:
+                    num_blocks, demand = refresh_demand()
 
-        if _satisfied():
-            return True
-        while cache is not None and cache.evict_one(protected=protected):
-            if _satisfied():
-                return True
-        return _satisfied()
+            def satisfied() -> bool:
+                return num_blocks <= self.block_pool.get_num_free_blocks() and (
+                    demand is None or self.block_pool.can_allocate_group_blocks(demand)
+                )
+
+            while not satisfied() and cache.evict_one(protected=protected):
+                if refresh_demand is not None:
+                    num_blocks, demand = refresh_demand()
+            return satisfied()
+        finally:
+            self.block_pool.free_blocks(reserved)
+
+    def _reclaim_request_blocks(
+        self,
+        *,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        protected: PartialEntry | None,
+        apply_admission_cap: bool = False,
+    ) -> bool:
+        def demand() -> tuple[int, dict[int, int]]:
+            count, groups = self.coordinator.get_group_blocks_to_allocate(
+                request_id=request_id,
+                num_tokens=num_tokens,
+                new_computed_blocks=new_computed_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+            )
+            if protected is not None:
+                for gid, copy in enumerate(protected.copy_last):
+                    if copy:
+                        count += 1
+                        groups[gid] = groups.get(gid, 0) + 1
+            return count, groups
+
+        # Match allocate_new_computed_blocks: skipped window prefixes are not
+        # claimed by this request and must not consume its reservation budget.
+        pending_hits = [
+            block
+            for manager, blocks in zip(
+                self.coordinator.single_type_managers, new_computed_blocks
+            )
+            for block in blocks[
+                max(0, manager.get_num_skipped_tokens(total_computed_tokens))
+                // manager.block_size :
+            ]
+            if not block.is_null
+        ]
+        count, groups = demand()
+        return self._reclaim_partial_blocks(
+            count,
+            protected=protected,
+            demand=groups,
+            refresh_demand=demand,
+            pending_hits=pending_hits,
+        )
 
     def take_block_copies(self) -> list[tuple[int, int]]:
         copies, self._block_copies = self._block_copies, []
@@ -1145,26 +1227,15 @@ class KVCacheManager:
             # per-step check below stays uncapped.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate, full_group_demand = (
-                self.coordinator.get_group_blocks_to_allocate(
-                    request_id=request.request_id,
-                    num_tokens=full_num_tokens,
-                    new_computed_blocks=new_computed_block_list,
-                    num_encoder_tokens=num_encoder_tokens,
-                    total_computed_tokens=total_computed_tokens,
-                    num_tokens_main_model=full_num_tokens,
-                    apply_admission_cap=True,
-                )
-            )
-            if partial_entry is not None:
-                for gid, copy in enumerate(partial_entry.copy_last):
-                    if copy:
-                        num_blocks_to_allocate += 1
-                        full_group_demand[gid] = full_group_demand.get(gid, 0) + 1
-            if not self._reclaim_partial_blocks(
-                num_blocks_to_allocate,
+            if not self._reclaim_request_blocks(
+                request_id=request.request_id,
+                num_tokens=full_num_tokens,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens_main_model=full_num_tokens,
+                apply_admission_cap=True,
                 protected=partial_entry,
-                demand=full_group_demand,
             ):
                 request.partial_prefix_entry = None
                 return None
@@ -1206,28 +1277,15 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate, step_group_demand = (
-            self.coordinator.get_group_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=num_tokens_need_slot,
-                new_computed_blocks=new_computed_block_list,
-                num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=num_local_computed_tokens
-                + num_external_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-            )
-        )
-        if partial_entry is not None:
-            # Private copy-on-write blocks.
-            for gid, copy in enumerate(partial_entry.copy_last):
-                if copy:
-                    num_blocks_to_allocate += 1
-                    step_group_demand[gid] = step_group_demand.get(gid, 0) + 1
-
-        if not self._reclaim_partial_blocks(
-            num_blocks_to_allocate,
+        if not self._reclaim_request_blocks(
+            request_id=request.request_id,
+            num_tokens=num_tokens_need_slot,
+            new_computed_blocks=new_computed_block_list,
+            num_encoder_tokens=num_encoder_tokens,
+            total_computed_tokens=num_local_computed_tokens
+            + num_external_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
             protected=partial_entry,
-            demand=step_group_demand,
         ):
             # Cannot allocate new blocks
             request.partial_prefix_entry = None
