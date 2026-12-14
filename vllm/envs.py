@@ -763,6 +763,10 @@ if TYPE_CHECKING:
     VLLM_SM70_UNQUANTIZED_MOE_0DOT3_FUNCTIONAL: bool = False
     VLLM_SM70_UNQUANT_DEBUG: bool = False
     VLLM_SM70_SHARED_GATE_MAX_M: int = 64
+    VLLM_SM70_MTP_PROMPT_LOOKUP: str | None = None
+    VLLM_SM70_MTP_PROMPT_LOOKUP_MIN: str | None = None
+    VLLM_SM70_MTP_PROMPT_LOOKUP_MODE: str | None = None
+    VLLM_SM70_MTP_PROMPT_LOOKUP_LOG: str | None = None
     VLLM_SM70_FP8_DEQUANT_FALLBACK: bool = True
     VLLM_SM70_FP8_TURBOMIND: bool = True
     VLLM_SM70_FP8_DENSE_GATED_SILU: bool = True
@@ -11158,6 +11162,55 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="debug",
         declared_default="False",
         effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 runtime/kernel policy",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_MTP_PROMPT_LOOKUP": env_var(
+        lambda: os.getenv("VLLM_SM70_MTP_PROMPT_LOOKUP", "0"),
+        description=(
+            "MTP speculative decode: 1 adds prompt-lookup drafts beside the MTP "
+            "chain in the same verify window (opt-in)."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 runtime/kernel policy",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_MTP_PROMPT_LOOKUP_MIN": env_var(
+        lambda: os.getenv("VLLM_SM70_MTP_PROMPT_LOOKUP_MIN", "3"),
+        description=("Prompt lookup: shortest n-gram match (tokens) that may draft."),
+        category="tuning",
+        declared_default="'3'",
+        effective_default="'3'",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 runtime/kernel policy",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_MTP_PROMPT_LOOKUP_MODE": env_var(
+        lambda: os.getenv("VLLM_SM70_MTP_PROMPT_LOOKUP_MODE", "agree"),
+        description=(
+            "Prompt lookup: 'agree' drafts the lookup only when its first token "
+            "is MTP's; 'always' whenever there is a match."
+        ),
+        category="tuning",
+        declared_default="'agree'",
+        effective_default="'agree'",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 runtime/kernel policy",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_MTP_PROMPT_LOOKUP_LOG": env_var(
+        lambda: os.getenv("VLLM_SM70_MTP_PROMPT_LOOKUP_LOG", "0"),
+        description=(
+            "Prompt lookup: rounds between statistics log lines; 0 = none "
+            "(reading the count syncs the device)."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
         automatic_conditions=(),
         acceleration_paths=("SM70 runtime/kernel policy",),
         user_visible=False,
