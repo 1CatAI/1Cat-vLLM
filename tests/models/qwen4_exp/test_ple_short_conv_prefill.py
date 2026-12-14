@@ -114,6 +114,29 @@ def _reference_prefill_batched(
     return output
 
 
+def _assert_same_prefill_state(module, state, other, before, other_before=None):
+    """Two implementations left the same state behind one prefill step.
+
+    A prefill defines the base window, the first ``conv_state_len`` columns,
+    and that is compared bit for bit. The speculative columns behind it are
+    left as they were by the SM70 kernel and by the oracle, and zeroed by the
+    layer's padded and chunked paths in the rows the step updates. The step
+    after a prefill reads the base window only (one token was accepted, so its
+    rollback offset is 0), so each of those columns must be what it was or
+    zero, and a row the step did not update must not change at all.
+    """
+    base = module.conv_state_len
+    assert torch.equal(state[..., :base], other[..., :base])
+    for after, start in (
+        (state, before),
+        (other, before if other_before is None else other_before),
+    ):
+        untouched = (after[..., :base] == start[..., :base]).flatten(1).all(dim=1)
+        assert torch.equal(after[untouched], start[untouched])
+        extra, kept = after[..., base:], start[..., base:]
+        assert bool(((extra == kept) | (extra == 0)).all())
+
+
 def _case(
     device,
     dtype,
@@ -208,6 +231,7 @@ def _devices():
 def test_prefill_short_conv_matches_padded_copy_bitwise(name, device, dtype) -> None:
     module, x_p, args = _case(device, dtype, **CASES[name])
     metadata, conv_state, *rest = args
+    initial_state = conv_state.clone()
     reference_state = conv_state.clone()
 
     expected = _reference_prefill_batched(module, x_p, metadata, reference_state, *rest)
@@ -218,7 +242,7 @@ def test_prefill_short_conv_matches_padded_copy_bitwise(name, device, dtype) -> 
     assert actual.shape == expected.shape
     assert actual.is_contiguous()
     assert torch.equal(actual, expected)
-    assert torch.equal(conv_state, reference_state)
+    _assert_same_prefill_state(module, conv_state, reference_state, initial_state)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -343,6 +367,7 @@ def test_prefill_short_conv_channel_chunks_bitwise(
 ) -> None:
     module, x_p, args = _case(device, dtype, **SKEWED_CASES[name])
     metadata, conv_state, *rest = args
+    initial_state = conv_state.clone()
     reference_state = conv_state.clone()
     single_pass_state = conv_state.clone()
 
@@ -370,7 +395,7 @@ def test_prefill_short_conv_channel_chunks_bitwise(
     assert actual.is_contiguous()
     assert torch.equal(actual, expected)
     assert torch.equal(actual, single_pass)
-    assert torch.equal(conv_state, reference_state)
+    _assert_same_prefill_state(module, conv_state, reference_state, initial_state)
     assert torch.equal(conv_state, single_pass_state)
 
 
@@ -487,13 +512,14 @@ def test_sm70_prefill_convolution_output_and_state(length, initial):
         hidden_size=10240,
     )
     metadata, state, *rest = args
+    initial_state = state.clone()
     expected_state = state.clone()
     expected = module._short_conv_dilated_prefill_batched(
         x, metadata, expected_state, *rest
     )
     module._prefill_short_conv = True
     actual = module._short_conv_dilated_prefill_batched(x, metadata, state, *rest)
-    assert torch.equal(state, expected_state)
+    _assert_same_prefill_state(module, state, expected_state, initial_state)
     assert bool(torch.isfinite(actual).all())
     # Preserve the operation-aware predeclared FP16 bound. These constructed
     # cases also record the stronger exact equality through assert_close.
@@ -537,9 +563,12 @@ def test_sm70_prefill_convolution_changed_input_graph_and_continuation(transpose
     reference_state = state.clone()
     module._prefill_short_conv = False
     for _ in range(3):
+        state_before, reference_before = state.clone(), reference_state.clone()
         expected = module._short_conv_dilated_prefill_batched(
             x, metadata, reference_state, *rest
         )
         graph.replay()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert torch.equal(state, reference_state)
+        _assert_same_prefill_state(
+            module, state, reference_state, state_before, reference_before
+        )
