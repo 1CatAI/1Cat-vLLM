@@ -225,6 +225,12 @@ impl StepDeviceStaging {
         }
     }
 
+    /// Takes staged multimodal inputs for model-specific vision towers (e.g. DeepSeek-V4.1 ViT).
+    #[inline]
+    pub fn take_staged_vision_inputs(&mut self) -> Vec<VisionStepInput> {
+        std::mem::take(&mut self.pending_vision_inputs)
+    }
+
     /// Encodes staged multimodal inputs and scatters into `text_embeds_inout`.
     pub fn encode_and_scatter_vision(
         &mut self,

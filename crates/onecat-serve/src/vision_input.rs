@@ -14,8 +14,7 @@ use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
     MAX_IMAGE_PIXELS, RgbImage, VisionModelMetadata, build_mrope_3d_positions,
-    decode_base64_data_url, decode_image_bytes, fnv1a_64_image, resize_rgb_bilinear,
-    smart_resize_grid,
+    decode_base64_data_url, decode_image_bytes, fnv1a_64_image,
 };
 use tokio::sync::Semaphore;
 
@@ -28,6 +27,8 @@ use crate::media_policy::{
 
 #[path = "audio_input.rs"]
 mod audio_input;
+#[path = "vision_expand.rs"]
+mod vision_expand;
 
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
@@ -522,72 +523,6 @@ pub async fn decode_media_part_with_policy(
     .await
 }
 
-fn split_media_placeholders(text: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut rest = text;
-    loop {
-        let next = [VISION_PLACEHOLDER, VIDEO_PLACEHOLDER, AUDIO_PLACEHOLDER]
-            .into_iter()
-            .filter_map(|ph| rest.find(ph).map(|pos| (pos, ph.len())))
-            .min_by_key(|&(pos, _)| pos);
-        match next {
-            Some((pos, len)) => {
-                segments.push(&rest[..pos]);
-                rest = &rest[pos + len..];
-            }
-            None => {
-                segments.push(rest);
-                return segments;
-            }
-        }
-    }
-}
-
-fn hash_video_frames(frames: &[RgbImage]) -> u64 {
-    let mut acc = 0xcbf2_9ce4_8422_2325u64 ^ (frames.len() as u64);
-    for frame in frames {
-        acc ^= fnv1a_64_image(frame);
-        acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    acc
-}
-
-/// Salts a media content hash with the target resized `(width, height)` and `grid_thw`
-/// so identical images requested at different pixel bounds never collide in vision/KV caches.
-fn salt_content_hash(base_hash: u64, width: usize, height: usize, grid_thw: [i32; 3]) -> u64 {
-    const PRIME: u64 = 1_099_511_628_211;
-    let mut h = base_hash;
-    for v in [
-        width as u64,
-        height as u64,
-        grid_thw[0] as u64,
-        grid_thw[1] as u64,
-        grid_thw[2] as u64,
-    ] {
-        for b in v.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(PRIME);
-        }
-    }
-    h
-}
-
-fn resize_if_needed(img: RgbImage, h: usize, w: usize) -> Result<RgbImage> {
-    if img.height == h && img.width == w {
-        Ok(img)
-    } else {
-        resize_rgb_bilinear(&img, h, w)
-    }
-}
-
-fn push_vision_span(tokens: &mut Vec<i32>, meta: &VisionModelMetadata, count: usize) -> usize {
-    tokens.push(meta.vision_start_token_id);
-    let offset = tokens.len();
-    tokens.resize(offset + count, meta.image_token_id);
-    tokens.push(meta.vision_end_token_id);
-    offset
-}
-
 /// Pure prompt expansion core for mixed images and multi-frame videos: replaces each vision/video
 /// placeholder, smart-resizes frames with optional pixel-bound overrides, builds exact 3D M-RoPE
 /// `[T, H, W]` coordinates, and records exact spans for `RadixCache` + `VisionTower`.
@@ -608,7 +543,7 @@ where
     if decoded_media.is_empty() {
         prompt_tokens.extend(encode_segment(rendered_text)?);
     } else {
-        let segments = split_media_placeholders(rendered_text);
+        let segments = vision_expand::split_media_placeholders(rendered_text);
         let placeholder_count = segments.len().saturating_sub(1);
         if placeholder_count != decoded_media.len() {
             bail!(
@@ -620,7 +555,7 @@ where
             if !segments[idx].is_empty() {
                 prompt_tokens.extend(encode_segment(segments[idx])?);
             }
-            let (is_video, mut frames, bounds) = match item {
+            let (is_video, frames, bounds) = match item {
                 DecodedMedia::Image { image, bounds } => (false, vec![image], bounds),
                 DecodedMedia::Video { frames, bounds } => (true, frames, bounds),
                 DecodedMedia::Audio(feat) => {
@@ -632,41 +567,17 @@ where
             };
             let eff = bounds.or(request_bounds).apply_to(meta)?;
             let base_hash = if is_video {
-                hash_video_frames(&frames)
+                vision_expand::hash_video_frames(&frames)
             } else {
                 fnv1a_64_image(first)
             };
-            let g = smart_resize_grid(
-                first.height,
-                first.width,
-                eff.patch_size,
-                eff.merge_size,
-                eff.min_pixels,
-                eff.max_pixels,
+            let (entry, token_offset, grid_thw) = vision_expand::expand_single_media_item(
+                is_video,
+                frames,
+                &eff,
+                base_hash,
+                &mut prompt_tokens,
             )?;
-            let grid_t = if is_video {
-                frames.len().div_ceil(eff.temporal_patch_size.max(1))
-            } else {
-                1
-            };
-            let n_tok = grid_t
-                .checked_mul(g.num_merged_tokens())
-                .context("vision token count overflow")?;
-            let grid_thw = [grid_t as i32, g.merged_h as i32, g.merged_w as i32];
-            let content_hash = salt_content_hash(base_hash, g.width, g.height, grid_thw);
-            let token_offset = push_vision_span(&mut prompt_tokens, &eff, n_tok);
-            let entry = if is_video {
-                let mut resized = Vec::with_capacity(frames.len());
-                for frame in frames {
-                    resized.push(Arc::new(resize_if_needed(frame, g.height, g.width)?));
-                }
-                VisionImageInput::new_video(resized, grid_thw, content_hash, token_offset, n_tok)?
-            } else {
-                let resized = resize_if_needed(frames.remove(0), g.height, g.width)?;
-                let mut v = VisionImageInput::new(resized, content_hash, token_offset, n_tok);
-                v.grid_thw = Some(grid_thw);
-                v
-            };
             vision_images.push(entry);
             media_spans.push((token_offset, grid_thw));
         }

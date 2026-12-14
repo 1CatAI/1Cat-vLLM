@@ -106,7 +106,12 @@ impl DeepseekV41Rank {
             est.next_multiple_of(64).min(self.idx_score_stride)
         };
 
-        let chunk = self.idx_score_chunk_rows.max(1);
+        let score_buf_elems = self.d_idx_scores.len() / 2;
+        let max_rows_by_scores = score_buf_elems
+            .checked_div(active_score_stride)
+            .unwrap_or(1)
+            .max(1);
+        let chunk = self.idx_score_chunk_rows.min(max_rows_by_scores).max(1);
         let total = num_tokens as usize;
         let mut row_start = 0usize;
         while row_start < total {

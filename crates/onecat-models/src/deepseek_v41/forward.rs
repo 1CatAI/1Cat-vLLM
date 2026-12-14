@@ -19,7 +19,9 @@ use crate::{
 };
 
 use super::DeepseekV41Rank;
-use super::types::{DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_RMS_EPS};
+use super::types::{
+    DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
+};
 
 impl DeepseekV41Rank {
     /// Warms up Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle before any CUDA Graph capture
@@ -112,6 +114,25 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        self.step_image_runs.clear();
+        if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
+            let mut run_start = 0i32;
+            let mut run_img = input.token_ids[0] == DSV41_IMAGE_TOKEN_ID;
+            for (i, &tid) in input.token_ids.iter().enumerate().skip(1) {
+                let is_img = tid == DSV41_IMAGE_TOKEN_ID;
+                if is_img != run_img {
+                    self.step_image_runs
+                        .push((run_start, (i as i32) - run_start, run_img));
+                    run_start = i as i32;
+                    run_img = is_img;
+                }
+            }
+            self.step_image_runs.push((
+                run_start,
+                (input.token_ids.len() as i32) - run_start,
+                run_img,
+            ));
+        }
         if self.is_first_stage() {
             self.step_io
                 .stage_vision_inputs(input.is_pure_decode, &input.vision_inputs);
@@ -155,6 +176,7 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
         self.step_io.prepare_decode_graph_replay(
@@ -226,12 +248,33 @@ impl ModelRunner for DeepseekV41Rank {
                 self.vocab_size,
                 stream,
             )?;
-            self.step_io.encode_and_scatter_vision(
-                sess,
-                DeviceMutPtr::from_buf(&self.d_block_in),
-                num_tokens,
-                stream,
-            )?;
+            if let Some(dv) = self.dsv41_vision.as_mut() {
+                let staged = self.step_io.take_staged_vision_inputs();
+                if !staged.is_empty() {
+                    let work: Vec<onecat_vision::deepseek_vit::DeepseekV41VisionWork<'_>> = staged
+                        .iter()
+                        .map(|vi| onecat_vision::deepseek_vit::DeepseekV41VisionWork {
+                            image: &vi.image,
+                            content_hash: vi.content_hash,
+                            step_token_positions: &vi.step_token_positions,
+                        })
+                        .collect();
+                    dv.encode_and_scatter(
+                        sess,
+                        &work,
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        stream,
+                    )?;
+                }
+            } else {
+                self.step_io.encode_and_scatter_vision(
+                    sess,
+                    DeviceMutPtr::from_buf(&self.d_block_in),
+                    num_tokens,
+                    stream,
+                )?;
+            }
             ops_mhc::hc_init_fp32(
                 DevicePtr::from_buf(&self.d_block_in),
                 DeviceMutPtr::from_buf(&self.d_hidden_fp32),

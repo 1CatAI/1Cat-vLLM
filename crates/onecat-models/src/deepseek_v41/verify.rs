@@ -139,6 +139,7 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let total_toks = batch_bucket * verify_k;
+        self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, total_toks, false, stream)?;
         self.step_io.prepare_verify_step_replay(

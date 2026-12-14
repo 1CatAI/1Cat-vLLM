@@ -105,7 +105,8 @@ __global__ __launch_bounds__(256, 4) void mla_dcp_compact_blocks_kernel(
     bool take = false;
     if (lb < scan_blocks) {
       const int32_t vb = __ldg(seq_bt + lb);
-      take = (idx_dcp_filter_block(vb, dcp_mask, dcp_shift, dcp_rank,
+      take = (vb >= 0 && vb != virtual_dummy_block) &&
+             (idx_dcp_filter_block(vb, dcp_mask, dcp_shift, dcp_rank,
                                    virtual_dummy_block, phys_dummy_block) >= 0);
     }
     const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, take);

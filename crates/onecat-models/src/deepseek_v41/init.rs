@@ -19,13 +19,12 @@ use crate::blocks::{
 
 use super::engram_host::load_shared_engram_host;
 use super::types::{
-    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_SOURCE_LAYER,
-    DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
-    DSV41_INDEX_TOPK, DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS,
-    PipelineStageConfig, dsv41_compress_ratio, dsv41_engram_channel, dsv41_is_index_source,
-    dsv41_is_kv_source, dsv41_kv_source_of, dsv41_uses_cand_pruning,
+    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
+    DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
+    DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
+    dsv41_engram_channel,
 };
-use super::weights::{BoundStageLayers, bind_stage_layers, prepack_stage_weights};
+use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
 
 impl DeepseekV41Rank {
@@ -48,6 +47,7 @@ impl DeepseekV41Rank {
         pp_cfg: Option<PipelineStageConfig>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size.max(1);
+        super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
         let (pp_recv_comm, pp_send_comm, pp_recv_peer, pp_send_peer, pp_stage, pp_size) =
@@ -182,52 +182,26 @@ impl DeepseekV41Rank {
             .min(max_comp_cap)
             .max((DSV41_CAND_TOPK_BLOCKS as usize) * 8)
             .next_multiple_of(64);
-        let idx_score_chunk_rows = (24 * 1024 * 1024 / idx_score_stride)
-            .clamp(16, DSV41_DCP_CHUNK_ROWS)
-            .min(max_step_tokens);
+        // Size Q/W/Pairs AllGather buffers for up to 192 rows (<= 12 MiB < 16 MiB NVLink P2P
+        // limit, covers C=32xK=6 verify in 1 chunk and cuts 4096-tok prefill chunks by 2.6x!).
+        // `d_idx_scores` is dynamically strided by `active_score_stride` per step.
+        let idx_score_chunk_rows = DSV41_DCP_CHUNK_ROWS.min(max_step_tokens.max(16));
+        let idx_score_buf_elems = (32 * 1024 * 1024usize).max(idx_score_stride * 96);
         let engram_gather_chunk_rows = max_batch.max(256).min(max_step_tokens);
         let idx_topk = DSV41_INDEX_TOPK;
 
-        // Cross-stage KV mirror / export / topk / Layer-20 candidate-block topology.
-        let mut comp_cache_ratios: Vec<i32> = Vec::new();
-        let mut kv_source_to_slot: Vec<(usize, usize)> = Vec::new();
-        let import_kv_source = if start_layer > 0
-            && dsv41_compress_ratio(start_layer) > 0
-            && !dsv41_is_kv_source(start_layer)
-        {
-            if let Some(src_l) = dsv41_kv_source_of(start_layer) {
-                let r = dsv41_compress_ratio(src_l);
-                let slot = comp_cache_ratios.len();
-                comp_cache_ratios.push(r);
-                kv_source_to_slot.push((src_l, slot));
-                Some((src_l, r, slot, slot))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let import_topk = start_layer > 0
-            && dsv41_compress_ratio(start_layer) > 0
-            && !dsv41_is_index_source(start_layer);
-        let export_kv_source = if end_layer < total_layers
-            && dsv41_compress_ratio(end_layer) > 0
-            && !dsv41_is_kv_source(end_layer)
-        {
-            dsv41_kv_source_of(end_layer).map(|src_l| (src_l, dsv41_compress_ratio(src_l)))
-        } else {
-            None
-        };
-        let export_topk = end_layer < total_layers
-            && dsv41_compress_ratio(end_layer) > 0
-            && !dsv41_is_index_source(end_layer);
-        let has_cand_source_stage =
-            start_layer <= DSV41_CAND_SOURCE_LAYER && DSV41_CAND_SOURCE_LAYER < end_layer;
-        let has_cand_consumer_stage = (start_layer..end_layer).any(dsv41_uses_cand_pruning);
-        let export_cand_blocks = end_layer < total_layers
-            && end_layer > DSV41_CAND_SOURCE_LAYER
-            && (end_layer..total_layers).any(dsv41_uses_cand_pruning);
-        let import_cand_blocks = start_layer > DSV41_CAND_SOURCE_LAYER && has_cand_consumer_stage;
+        let StageKvTopology {
+            mut comp_cache_ratios,
+            mut kv_source_to_slot,
+            import_kv_source,
+            import_topk,
+            export_kv_source,
+            export_topk,
+            has_cand_source_stage,
+            has_cand_consumer_stage,
+            export_cand_blocks,
+            import_cand_blocks,
+        } = StageKvTopology::resolve(start_layer, end_layer, total_layers);
 
         let stream = sess.compute_stream();
         let mut engram_channels = Vec::new();
@@ -249,12 +223,14 @@ impl DeepseekV41Rank {
 
         let BoundStageLayers {
             mut layers,
+            owned_bias_vl,
             num_c2_states,
             local_idx_heads,
             idx_dim,
         } = bind_stage_layers(
             sess,
             &arena,
+            &model_cfg.sources.model_dir,
             start_layer,
             end_layer,
             rank,
@@ -354,12 +330,12 @@ impl DeepseekV41Rank {
             sess.alloc_buffer(0)?
         };
         let d_idx_scores = if has_any_indexer {
-            sess.alloc_buffer(idx_score_chunk_rows * idx_score_stride * 2)?
+            sess.alloc_buffer(idx_score_buf_elems * 2)?
         } else {
             sess.alloc_buffer(0)?
         };
         let d_idx_blk_max = if has_cand_source_stage {
-            sess.alloc_buffer(idx_score_chunk_rows * (idx_score_stride / 8) * 2)?
+            sess.alloc_buffer((idx_score_buf_elems / 8) * 2)?
         } else {
             sess.alloc_buffer(0)?
         };
@@ -609,10 +585,19 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        let has_vision = if start_layer == 0 {
-            step_io.attach_vision_from_arena(sess, &arena, hidden_size, stream)?
+        let (has_vision, dsv41_vision) = if start_layer == 0 {
+            let mut hv = step_io.attach_vision_from_arena(sess, &arena, hidden_size, stream)?;
+            let dv = onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
+                sess,
+                &model_cfg.sources.model_dir,
+                hidden_size,
+                stream,
+            )?
+            .map(Box::new);
+            hv |= dv.is_some();
+            (hv, dv)
         } else {
-            false
+            (false, None)
         };
 
         let mut comp_kv_i8 = Vec::with_capacity(comp_cache_ratios.len());
@@ -786,6 +771,9 @@ impl DeepseekV41Rank {
             shared_stream,
             ev_shared_start,
             ev_shared_done,
+            _owned_bias_vl: owned_bias_vl,
+            step_image_runs: Vec::new(),
+            dsv41_vision,
         })
     }
 }

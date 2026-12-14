@@ -8,6 +8,7 @@
 
 pub mod arch;
 pub mod audio;
+pub mod deepseek_vit;
 pub mod gemma4_vit;
 pub mod load;
 pub mod mrope;

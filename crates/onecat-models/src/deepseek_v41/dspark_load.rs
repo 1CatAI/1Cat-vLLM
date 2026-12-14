@@ -225,6 +225,7 @@ impl DeepseekV41Rank {
                 moe: MoeWeights {
                     gate_weight,
                     gate_bias,
+                    gate_bias_vl: None,
                     w13_codes,
                     w13_scales,
                     w13_gscales,

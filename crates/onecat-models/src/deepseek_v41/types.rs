@@ -30,6 +30,7 @@ pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
 pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
 pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
 pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
+pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
@@ -249,6 +250,7 @@ pub(super) struct MlaIndexerWeights {
 pub(super) struct MoeWeights {
     pub(super) gate_weight: DevicePtr, // [num_experts, H] FP16 (GEMM with out_fp32=true)
     pub(super) gate_bias: DevicePtr,   // [num_experts] FP32
+    pub(super) gate_bias_vl: Option<DevicePtr>, // Optional [num_experts] FP32 vision routing bias
     pub(super) w13_codes: DevicePtr,
     pub(super) w13_scales: DevicePtr,
     pub(super) w13_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)

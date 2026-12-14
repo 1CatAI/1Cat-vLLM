@@ -19,6 +19,7 @@ mod dspark_load;
 mod engram;
 mod engram_host;
 mod engram_io;
+mod engram_peer;
 mod forward;
 mod init;
 mod mla;
@@ -207,6 +208,9 @@ pub struct DeepseekV41Rank {
     shared_stream: Stream,
     ev_shared_start: Event,
     ev_shared_done: Event,
+    _owned_bias_vl: Vec<DeviceBuffer>,
+    step_image_runs: Vec<(i32, i32, bool)>,
+    dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
 }
 
 impl DeepseekV41Rank {

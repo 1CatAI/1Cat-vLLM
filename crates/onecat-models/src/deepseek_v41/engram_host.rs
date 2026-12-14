@@ -17,9 +17,10 @@ use crate::StepInput;
 use super::engram_io::{
     EngramPreadPool, EngramRowRamCache, engram_paths, fill_engram_rows_cached, open_engram_rows,
 };
+use super::engram_peer::EngramRamPool;
 use super::types::{
     DSV41_ENGRAM_HEADS, DSV41_ENGRAM_PAD_TOKEN_ID, DSV41_ENGRAM_PREAD_THREADS,
-    DSV41_ENGRAM_ROW_BYTES,
+    DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID,
 };
 
 const DSV41_ENGRAM_PINNED_TOKENS: usize = 2048;
@@ -82,6 +83,7 @@ pub(super) struct SharedEngramHost {
     pub(super) small_path: PathBuf,
     pread_pool: Arc<EngramPreadPool>,
     ram_cache: Arc<Mutex<EngramRowRamCache>>,
+    ram_pool: Arc<EngramRamPool>,
     cache: Mutex<EngramChannelCache>,
 }
 
@@ -113,13 +115,17 @@ pub(super) fn load_shared_engram_host(
         "invalid Engram token map in {}",
         hash_path.display()
     );
-    let token_map: Vec<i32> = tm_bytes
+    let mut token_map: Vec<i32> = tm_bytes
         .as_chunks::<4>()
         .0
         .iter()
         .copied()
         .map(i32::from_le_bytes)
         .collect();
+    // DeepSeek-V4.1 vision contract: image token positions block Engram n-grams (`-1`).
+    if (DSV41_IMAGE_TOKEN_ID as usize) < token_map.len() {
+        token_map[DSV41_IMAGE_TOKEN_ID as usize] = -1;
+    }
     fn channel_vector<const N: usize>(
         hf: &SafetensorsSource,
         name: &str,
@@ -168,6 +174,7 @@ pub(super) fn load_shared_engram_host(
         next_pinned_slot: 0,
         pinned_slots,
     });
+    let ram_pool = Arc::new(EngramRamPool::from_env(layer, &row_path, rows as u64));
     info!(layer, row_bias, rows, path = %row_path.display(), "loaded DeepSeek-V4.1 Engram");
     let host = Arc::new(SharedEngramHost {
         token_map,
@@ -183,6 +190,7 @@ pub(super) fn load_shared_engram_host(
         cache,
         pread_pool: Arc::new(EngramPreadPool::new(DSV41_ENGRAM_PREAD_THREADS)?),
         ram_cache: Arc::new(Mutex::new(EngramRowRamCache::new())),
+        ram_pool,
     });
     hosts.push(Arc::downgrade(&host));
     Ok(host)
@@ -363,6 +371,7 @@ impl SharedEngramHost {
                 Arc::new((Mutex::new(EngramTicketState::Pending), Condvar::new()));
             let pread_pool = Arc::clone(&self.pread_pool);
             let ram_cache = Arc::clone(&self.ram_cache);
+            let ram_pool = Arc::clone(&self.ram_pool);
             let file_c = Arc::clone(&self.row_file);
             let ticket_c = Arc::clone(&ticket);
 
@@ -370,16 +379,29 @@ impl SharedEngramHost {
                 let res = if let Some(pbuf) = pinned_slot {
                     // Rotating 4-slot pinned ring guarantees disjoint slot ownership.
                     let dst = pbuf.as_host_mut_ptr().write_slice::<u8>(total_bytes);
-                    fill_engram_rows_cached(&pread_pool, &ram_cache, &file_c, &row_ids, dst).map(
-                        |()| EngramPayload::Pinned {
-                            buf: pbuf,
-                            len: total_bytes,
-                        },
+                    fill_engram_rows_cached(
+                        &pread_pool,
+                        &ram_cache,
+                        &ram_pool,
+                        &file_c,
+                        &row_ids,
+                        dst,
                     )
+                    .map(|()| EngramPayload::Pinned {
+                        buf: pbuf,
+                        len: total_bytes,
+                    })
                 } else {
                     let mut raw = vec![0u8; total_bytes];
-                    fill_engram_rows_cached(&pread_pool, &ram_cache, &file_c, &row_ids, &mut raw)
-                        .map(|()| EngramPayload::Heap(Arc::new(raw)))
+                    fill_engram_rows_cached(
+                        &pread_pool,
+                        &ram_cache,
+                        &ram_pool,
+                        &file_c,
+                        &row_ids,
+                        &mut raw,
+                    )
+                    .map(|()| EngramPayload::Heap(Arc::new(raw)))
                 };
                 let (mu, cv) = &*ticket_c;
                 if let Ok(mut st) = mu.lock() {
@@ -579,6 +601,10 @@ mod tests {
             small_path: PathBuf::new(),
             pread_pool: Arc::new(EngramPreadPool::new(2).unwrap()),
             ram_cache: Arc::new(Mutex::new(EngramRowRamCache::new())),
+            ram_pool: Arc::new(EngramRamPool {
+                local_slab: None,
+                peer: None,
+            }),
             cache: Mutex::new(EngramChannelCache {
                 base_seq: 0,
                 rank_seq: [0u64; 8],

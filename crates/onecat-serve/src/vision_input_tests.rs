@@ -60,11 +60,13 @@ fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
 
 fn test_vision_meta() -> VisionModelMetadata {
     VisionModelMetadata {
+        arch: onecat_vision::VisionArch::QwenVl,
         patch_size: 16,
         temporal_patch_size: 2,
         merge_size: 2,
         min_pixels: 32 * 32,
         max_pixels: 1280 * 32 * 32,
+        max_image_tokens: 0,
         vision_start_token_id: 248053,
         vision_end_token_id: 248054,
         image_token_id: 248056,

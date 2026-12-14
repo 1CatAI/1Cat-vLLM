@@ -187,7 +187,9 @@ impl DeepseekV41Rank {
         let is_fast_v41_router =
             (num_experts == 384 && top_k == 6) || (num_experts == 128 && top_k == 3);
         let router_pairs_bytes = (num_tokens as usize) * (num_experts as usize) * 8;
-        if num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
+        let use_bias_vl = !self.step_image_runs.is_empty() && moe.gate_bias_vl.is_some();
+        if !use_bias_vl
+            && num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
             && is_fast_v41_router
             && (self.hidden_size & 255) == 0
             && router_pairs_bytes <= self.d_router_logits.len()
@@ -228,7 +230,43 @@ impl DeepseekV41Rank {
             };
             ops_linear::gemm_fp16(sess, &gate_desc, stream)?;
 
-            if is_fast_v41_router {
+            if use_bias_vl && let Some(bias_vl) = moe.gate_bias_vl {
+                for &(run_start, run_len, is_img) in &self.step_image_runs {
+                    if run_len <= 0 || run_start >= num_tokens {
+                        continue;
+                    }
+                    let eff_len = run_len.min(num_tokens - run_start);
+                    let rs = run_start as usize;
+                    ops_moe::moe_router_topk_sqrtsoftplus_fp32(
+                        &OnecatMoeRouterSqrtSpDesc {
+                            logits_fp32: DevicePtr::from_buf_offset(
+                                &self.d_router_logits,
+                                rs * (num_experts as usize) * 4,
+                            )
+                            .as_typed_ptr::<f32>(),
+                            bias_fp32: if is_img { bias_vl } else { moe.gate_bias }
+                                .as_typed_ptr::<f32>(),
+                            out_ids: DeviceMutPtr::from_buf_offset(
+                                &self.d_expert_ids,
+                                rs * (top_k as usize) * 4,
+                            )
+                            .as_typed_mut_ptr::<i32>(),
+                            out_weights: DeviceMutPtr::from_buf_offset(
+                                &self.d_expert_weights,
+                                rs * (top_k as usize) * 4,
+                            )
+                            .as_typed_mut_ptr::<f32>(),
+                            num_tokens: eff_len,
+                            num_experts,
+                            top_k,
+                            routed_scaling_factor: DSV41_ROUTED_SCALING_FACTOR,
+                            norm_topk_prob: true,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+            } else if is_fast_v41_router {
                 ops_moe::moe_router_topk_sqrtsoftplus_fp32(
                     &OnecatMoeRouterSqrtSpDesc {
                         logits_fp32: DevicePtr::from_buf(&self.d_router_logits)
