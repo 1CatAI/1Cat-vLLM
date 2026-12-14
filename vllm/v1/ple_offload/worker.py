@@ -362,6 +362,101 @@ class PleOffloadInputBuffers:
     request_done_buf: torch.Tensor | None = None  # int64 (1,), last finished seq
 
 
+# prctl(2) option naming the one process allowed to ptrace this one.
+# The offload worker pulls file descriptors out of the GPU workers while
+# it unpickles their registrations (the CUDA IPC ref-counter transfer in
+# some torch builds resolves the sender's fd with pidfd_getfd).
+# pidfd_getfd needs PTRACE_MODE_ATTACH_REALCREDS on the fd owner, and
+# under Yama ptrace_scope=1 (the default on Ubuntu and Debian) a non-root
+# process may only ptrace its own descendants: the offload worker is a
+# child of one GPU worker and unrelated to the rest, so every pull is
+# denied and startup dies with "pidfd_getfd: Operation not permitted"
+# (issue #1815). PR_SET_PTRACER lets each GPU worker name the offload
+# worker as its allowed tracer, which is the permission pidfd_getfd
+# checks.
+_PR_SET_PTRACER = 0x59616D61
+
+_ptracer_designated: set[int] = set()
+
+
+def _designate_ptracer(pid: int) -> bool:
+    """Allow ``pid`` to ptrace this process (best effort, Linux only).
+
+    Returns True when the designation is in place. Never raises: when it
+    cannot be made, registration proceeds as before and a denied fd pull
+    surfaces the descriptive error from accept_registrations instead.
+    """
+    if pid <= 0:
+        return False
+    if pid == os.getpid() or pid in _ptracer_designated:
+        return True
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_PTRACER, ctypes.c_ulong(pid)) != 0:
+            return False
+    except (AttributeError, OSError):
+        return False
+    _ptracer_designated.add(pid)
+    return True
+
+
+def _offload_pid_path(ipc_addr: str) -> str | None:
+    """Sidecar file where the spawning worker publishes the offload pid."""
+    if not ipc_addr.startswith("ipc://"):
+        return None
+    return ipc_addr[len("ipc://"):] + ".pid"
+
+
+def _publish_offload_pid(ipc_addr: str, pid: int) -> None:
+    """Record the offload worker pid next to its IPC socket (best effort)."""
+    path = _offload_pid_path(ipc_addr)
+    if path is None:
+        return
+    with contextlib.suppress(OSError):
+        with open(path, "w") as pid_file:
+            pid_file.write(f"{pid}\n")
+
+
+def designate_offload_ptracer(ipc_addr: str) -> None:
+    """Designate the offload worker as this process's allowed tracer.
+
+    Called by every GPU worker before it sends its registration, so the
+    offload worker may pull this worker's file descriptors regardless of
+    the Yama ptrace_scope. The spawning worker designates directly in
+    make_process; the sidecar pid file is how the other local workers
+    learn the pid. Best effort and idempotent.
+    """
+    path = _offload_pid_path(ipc_addr)
+    if path is None:
+        return
+    deadline = time.monotonic() + 30.0
+    while True:
+        pid = -1
+        try:
+            with open(path) as pid_file:
+                pid = int(pid_file.read().strip())
+        except (OSError, ValueError):
+            pass
+        if pid > 0:
+            _designate_ptracer(pid)
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.1)
+
+
+def _looks_like_fd_pull_denial(error: BaseException) -> bool:
+    """True for a pidfd_getfd permission failure anywhere in the chain."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, PermissionError) or "pidfd" in str(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 @dataclass
 class PleOffloadWorkerHandle:
     """Resources owned by the GPU worker that spawned the offload process."""
@@ -373,6 +468,8 @@ class PleOffloadWorkerHandle:
     # Background thread running proc.start(), and any error it raised.
     starter: threading.Thread | None = None
     start_error: BaseException | None = None
+    # Sidecar file publishing the offload worker pid (removed on close).
+    pid_path: str | None = None
 
     def join_starter(self) -> None:
         """Wait for the background start; re-raise its error once."""
@@ -393,6 +490,10 @@ class PleOffloadWorkerHandle:
         if self.death_writer is not None:
             self.death_writer.close()
             self.death_writer = None
+        if self.pid_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(self.pid_path)
+            self.pid_path = None
         # First allow the child to exit after observing the closed death pipe.
         if self.proc.is_alive():
             self.proc.join(timeout=5)
@@ -489,6 +590,7 @@ class PleOffloadWorker:
             death_writer=death_writer,
             ready_pipe_reader=ready_reader,
         )
+        handle.pid_path = _offload_pid_path(ipc_addr)
 
         def start() -> None:
             # Python normally forbids a daemon WorkerProc from spawning
@@ -502,6 +604,16 @@ class PleOffloadWorker:
                 proc.start()
             except BaseException as error:  # surfaced by wait_for_ready
                 handle.start_error = error
+            else:
+                # The offload worker pulls this worker's file descriptors
+                # while unpickling its registration. Under Yama
+                # ptrace_scope=1 a non-root offload worker may not do that
+                # unless this worker designates it as its tracer (issue
+                # #1815). Designate here, and publish the pid so the other
+                # local workers can designate it before they register.
+                if proc.pid is not None:
+                    _designate_ptracer(proc.pid)
+                    _publish_offload_pid(ipc_addr, proc.pid)
             finally:
                 parent._config["daemon"] = saved_daemon
                 ready_writer.close()
@@ -827,7 +939,25 @@ class PleOffloadRunner:
         logger.info("Waiting for %d GPU worker registration(s) ...", num_workers)
         registrations: list[PleOffloadRegistration] = []
         for index in range(num_workers):
-            item = ForkingPickler.loads(pull_socket.recv())
+            try:
+                item = ForkingPickler.loads(pull_socket.recv())
+            except Exception as error:
+                if _looks_like_fd_pull_denial(error):
+                    raise RuntimeError(
+                        "PLE offload worker could not pull a file "
+                        "descriptor from a GPU worker: pidfd_getfd was "
+                        "denied. This happens when the engine runs as a "
+                        "non-root user under Yama ptrace_scope >= 1 "
+                        "(check /proc/sys/kernel/yama/ptrace_scope): the "
+                        "offload worker is not a descendant of the GPU "
+                        "workers, so it may not ptrace them. GPU workers "
+                        "designate the offload worker as their tracer at "
+                        "startup; if this persists, grant the service "
+                        "CAP_SYS_PTRACE (for example systemd "
+                        "AmbientCapabilities=CAP_SYS_PTRACE) or lower "
+                        "ptrace_scope."
+                    ) from error
+                raise
             if not isinstance(item, PleOffloadRegistration):
                 raise RuntimeError(
                     "Expected PleOffloadRegistration during setup, got "
