@@ -44,6 +44,10 @@ bool sm70_marlin_available() {
 #endif
 }
 
+// Only a binary that no longer reorders scales and bias in its Marlin dispatch
+// registers this op, see marlin_metadata_logical_order() in _custom_ops.py.
+bool sm70_marlin_metadata_logical() { return sm70_marlin_available(); }
+
 }  // namespace
 
 // Note on op signatures:
@@ -352,6 +356,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   // Marlin Optimized Quantized GEMM (supports GPTQ, AWQ, FP8, NVFP4, MXFP4).
   ops.def("sm70_marlin_available() -> bool");
   ops.impl("sm70_marlin_available", &sm70_marlin_available);
+  ops.def("sm70_marlin_metadata_logical() -> bool");
+  ops.impl("sm70_marlin_metadata_logical", &sm70_marlin_metadata_logical);
 
   ops.def(
       "marlin_gemm(Tensor a, Tensor? c_or_none, Tensor b_q_weight, "

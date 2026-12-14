@@ -49696,3 +49696,22 @@ syntax exit 0. No CUDA driver repair or GPU execution was attempted.
 - See [the Phase D closure](architecture/sm70_phase_d.md), its machine-readable
   counts, exact retained boundaries and operator artifacts. DDTree and full E
   documentation/workflow work remain outside this delivery.
+
+### 2026-12-12 Marlin metadata order in the SM70 build
+
+- Supersedes the "Metadata compatibility" note of entry 344 for half-precision
+  scales and bias: the SM70 dense and MoE dispatchers no longer convert them
+  on every call. `marlin_permute_scales`, `marlin_moe_permute_scales` and
+  `marlin_permute_bias` return the logical N-contiguous order when
+  `ops.marlin_metadata_logical_order()` (the SM70 Marlin build) is true and
+  Marlin's permuted order otherwise; their callers are unchanged.
+- Packed int32 zero-points still arrive in Marlin's order and are unpacked per
+  call by the zero-point adapters.
+- Both extensions answer the question: `_C` registers
+  `sm70_marlin_metadata_logical` and `_moe_C` registers
+  `sm70_marlin_moe_metadata_logical` only when they are built with the SM70
+  Marlin dispatch of this change. A binary from before it registers neither op,
+  so `ops.marlin_metadata_logical_order()` answers False and the loaders keep
+  the permuted order that binary's dispatch undoes. If the two extensions
+  disagree (one from before this change, one after), the first call raises
+  instead of computing with the wrong order.

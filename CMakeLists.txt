@@ -1465,6 +1465,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
         PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
     endif()
     list(APPEND VLLM_MOE_EXT_SRC "${MARLIN_MOE_SM70_SRC}")
+    set_property(SOURCE csrc/moe/torch_bindings.cpp APPEND PROPERTY
+      COMPILE_DEFINITIONS ENABLE_SM70_MARLIN_MOE=1)
     message(STATUS "Building SM70 Marlin MOE kernels for archs: ${MARLIN_MOE_SM70_ARCHS}")
   elseif(MARLIN_MOE_SM70_ARCHS)
     message(STATUS "Skipping SM70 Marlin MOE kernels in mixed Marlin arch build")
