@@ -166,18 +166,22 @@ impl EngramPeerClient {
         }
     }
 
-    fn take_conn(&self) -> Result<TcpStream> {
-        if let Ok(mut guard) = self.pool.lock()
-            && let Some(conn) = guard.pop()
-        {
-            return Ok(conn);
-        }
+    fn connect_new(&self) -> Result<TcpStream> {
         let conn = TcpStream::connect(&self.addr)
             .with_context(|| format!("connect Engram peer {}", self.addr))?;
         let _ = conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
         let _ = conn.set_write_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
         Ok(conn)
+    }
+
+    fn take_conn(&self) -> Result<(TcpStream, bool)> {
+        if let Ok(mut guard) = self.pool.lock()
+            && let Some(conn) = guard.pop()
+        {
+            return Ok((conn, true));
+        }
+        Ok((self.connect_new()?, false))
     }
 
     fn put_conn(&self, conn: TcpStream) {
@@ -196,18 +200,36 @@ impl EngramPeerClient {
         if count == 0 {
             return Vec::new();
         }
-        match self.fetch_rows_inner(row_ids, dst) {
-            Ok(misses) => misses,
+        let (conn, reused) = match self.take_conn() {
+            Ok(c) => c,
             Err(e) => {
-                warn!(addr = %self.addr, count, error = %e, "Engram peer fetch failed; falling back to disk");
+                warn!(addr = %self.addr, count, error = %e, "Engram peer connect failed; falling back to disk");
+                return (0..count).collect();
+            }
+        };
+        match self.fetch_rows_with_conn(conn, row_ids, dst) {
+            Ok(misses) => misses,
+            Err(first_err) => {
+                // Pooled idle TCP socket closed by peer: reconnect once before falling back to disk.
+                if reused
+                    && let Ok(fresh) = self.connect_new()
+                    && let Ok(misses) = self.fetch_rows_with_conn(fresh, row_ids, dst)
+                {
+                    return misses;
+                }
+                warn!(addr = %self.addr, count, error = %first_err, "Engram peer fetch failed; falling back to disk");
                 (0..count).collect()
             }
         }
     }
 
-    fn fetch_rows_inner(&self, row_ids: &[u64], dst: &mut [u8]) -> Result<Vec<usize>> {
+    fn fetch_rows_with_conn(
+        &self,
+        mut conn: TcpStream,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<Vec<usize>> {
         let count = row_ids.len();
-        let mut conn = self.take_conn()?;
 
         let mut req = Vec::with_capacity(8 + count * 8);
         req.extend_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
@@ -384,7 +406,7 @@ fn start_peer_server_on(
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+                let _ = stream.set_read_timeout(None);
                 let _ = stream.set_write_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
                 let slab_c = Arc::clone(&slab);
                 let pool_c = Arc::clone(&gather_pool);
@@ -420,7 +442,9 @@ fn handle_peer_connection(
         }
         id_bytes.resize(count * 8, 0);
         if count > 0 {
+            let _ = stream.set_read_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
             stream.read_exact(&mut id_bytes)?;
+            let _ = stream.set_read_timeout(None);
         }
         ids.clear();
         ids.reserve(count);

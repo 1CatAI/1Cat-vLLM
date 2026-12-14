@@ -216,7 +216,7 @@ pub(super) async fn encode_chat_prompt(
         Ok(EncodedChatPrompt {
             prompt_tokens: p.prompt_tokens,
             vision_images: p.vision_images,
-            mrope_positions: Some(p.mrope_positions),
+            mrope_positions: (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
             mrope_position_delta: p.mrope_position_delta,
         })
     } else {

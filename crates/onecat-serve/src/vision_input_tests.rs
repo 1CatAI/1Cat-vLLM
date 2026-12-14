@@ -677,3 +677,44 @@ async fn test_audio_url_ssrf_rejection_and_oversized_wav_rejection() {
     assert!(err.to_string().contains("exceeds"));
     server.abort();
 }
+
+#[test]
+fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
+    let meta = VisionModelMetadata {
+        arch: onecat_vision::VisionArch::DeepSeekVl,
+        patch_size: 14,
+        temporal_patch_size: 1,
+        merge_size: 3,
+        min_pixels: 544 * 544,
+        max_pixels: 1024 * 42 * 42,
+        max_image_tokens: 1024,
+        vision_start_token_id: -1,
+        vision_end_token_id: -1,
+        image_token_id: 129_264,
+    };
+    let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
+    let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
+    let prep = expand_media_prompt_with(
+        &text,
+        vec![DecodedMedia::Image {
+            image: img_wide,
+            bounds: VisionPixelBounds::default(),
+        }],
+        &meta,
+        VisionPixelBounds::default(),
+        |seg| Ok(seg.bytes().map(i32::from).collect()),
+    )
+    .unwrap();
+    assert!(
+        prep.mrope_positions.is_empty(),
+        "DeepSeek-V4.1 uses pure 1D RoPE and must not attach 3D M-RoPE coordinates"
+    );
+    assert_eq!(prep.mrope_position_delta, 0);
+    assert_eq!(prep.vision_images.len(), 1);
+    // 840x420 -> 60x30 ViT patches -> 20x10 LLM grid -> 10*(20+1)+2 = 212 image tokens.
+    assert_eq!(prep.vision_images[0].num_vision_tokens, 212);
+    assert_eq!(
+        prep.prompt_tokens.iter().filter(|&&t| t == 129_264).count(),
+        212
+    );
+}

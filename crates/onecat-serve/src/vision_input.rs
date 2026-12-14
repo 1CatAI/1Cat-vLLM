@@ -13,7 +13,7 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    MAX_IMAGE_PIXELS, RgbImage, VisionModelMetadata, build_mrope_3d_positions,
+    MAX_IMAGE_PIXELS, RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
     decode_base64_data_url, decode_image_bytes, fnv1a_64_image,
 };
 use tokio::sync::Semaphore;
@@ -588,7 +588,11 @@ where
         }
     }
     let (mrope_positions, mrope_position_delta) =
-        build_mrope_3d_positions(prompt_tokens.len(), &media_spans);
+        if VisionAdapterConfig::for_arch(meta.arch).use_mrope_3d {
+            build_mrope_3d_positions(prompt_tokens.len(), &media_spans)
+        } else {
+            (Vec::new(), 0)
+        };
     Ok(PreparedMultimodalPrompt {
         prompt_tokens,
         vision_images,

@@ -228,48 +228,67 @@ impl DeepseekV41Rank {
                 (false, self.engram_gather_chunk_rows.max(1))
             };
 
-        let mut start = 0usize;
-        while start < total {
-            let rows = (total - start).min(chunk);
-            let local_ptr =
-                DevicePtr::from_buf_offset(&self.d_engram_local, start * local_cols * 2);
-            let gathered_ptr = if self.tp_size > 1 {
-                let dst_buf = if use_ws_gather {
-                    &self.d_workspace
+        let run_gate_span = |range_start: usize, range_end: usize| -> Result<()> {
+            let mut start = range_start;
+            while start < range_end {
+                let rows = (range_end - start).min(chunk);
+                let local_ptr =
+                    DevicePtr::from_buf_offset(&self.d_engram_local, start * local_cols * 2);
+                let gathered_ptr = if self.tp_size > 1 {
+                    let dst_buf = if use_ws_gather {
+                        &self.d_workspace
+                    } else {
+                        &self.d_engram_gathered
+                    };
+                    ops_comm::all_gather(
+                        require_comm(comm, "DeepSeek-V4.1 Engram all_gather")?,
+                        local_ptr,
+                        DeviceMutPtr::from_buf(dst_buf),
+                        rows * local_cols,
+                        OnecatDtype::ONECAT_DTYPE_FP16,
+                        stream,
+                    )?;
+                    DevicePtr::from_buf(dst_buf)
                 } else {
-                    &self.d_engram_gathered
+                    local_ptr
                 };
-                ops_comm::all_gather(
-                    require_comm(comm, "DeepSeek-V4.1 Engram all_gather")?,
-                    local_ptr,
-                    DeviceMutPtr::from_buf(dst_buf),
-                    rows * local_cols,
-                    OnecatDtype::ONECAT_DTYPE_FP16,
+
+                let hidden_ptr =
+                    DeviceMutPtr::from_buf_offset(&self.d_hidden_fp32, start * hidden_stride_bytes);
+                ops_mhc::ngram_embed_gate_fp32(
+                    &OnecatNgramGateDesc {
+                        key: gathered_ptr.as_ptr(),
+                        q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32)
+                            .as_typed_ptr::<f32>(),
+                        k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32)
+                            .as_typed_ptr::<f32>(),
+                        hidden_inout_fp32: hidden_ptr.as_typed_mut_ptr::<f32>(),
+                        num_tokens: rows as i32,
+                        hidden_size: self.hidden_size,
+                        tp_size: self.tp_size as i32,
+                        local_cols: engram.local_cols,
+                        eps: DSV41_RMS_EPS,
+                        ..Default::default()
+                    },
                     stream,
                 )?;
-                DevicePtr::from_buf(dst_buf)
-            } else {
-                local_ptr
-            };
+                start += rows;
+            }
+            Ok(())
+        };
 
-            let hidden_ptr =
-                DeviceMutPtr::from_buf_offset(&self.d_hidden_fp32, start * hidden_stride_bytes);
-            ops_mhc::ngram_embed_gate_fp32(
-                &OnecatNgramGateDesc {
-                    key: gathered_ptr.as_ptr(),
-                    q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32).as_typed_ptr::<f32>(),
-                    k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32).as_typed_ptr::<f32>(),
-                    hidden_inout_fp32: hidden_ptr.as_typed_mut_ptr::<f32>(),
-                    num_tokens: rows as i32,
-                    hidden_size: self.hidden_size,
-                    tp_size: self.tp_size as i32,
-                    local_cols: engram.local_cols,
-                    eps: DSV41_RMS_EPS,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            start += rows;
+        if self.step_image_runs.is_empty() {
+            run_gate_span(0, total)?;
+        } else {
+            // DeepSeek-V4.1 vision contract: image token spans receive gate = 0 (skip gate completely).
+            for &(run_start, run_len, is_img) in &self.step_image_runs {
+                if is_img || run_len <= 0 || run_start >= num_tokens {
+                    continue;
+                }
+                let rs = run_start as usize;
+                let re = ((run_start + run_len).min(num_tokens)) as usize;
+                run_gate_span(rs, re)?;
+            }
         }
         Ok(())
     }

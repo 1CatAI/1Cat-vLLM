@@ -48,6 +48,7 @@ pub(super) fn pp_coordinator_loop(
             for req in inc.drain(..) {
                 scheduler.enqueue(req);
             }
+            shared.incoming_reqs.store(0, Ordering::Release);
         }
 
         if shared.shutdown.load(Ordering::Acquire) {
