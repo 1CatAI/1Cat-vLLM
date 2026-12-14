@@ -30,6 +30,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoE
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+    QpnFragmentOrder,
     qpn_prepack,
     rebase_e8m0_for_fp16,
 )
@@ -816,8 +817,9 @@ class V41NativeMoEMethod(Mxfp4SM70MoEMethod):
         layer.v41_g2 = rebase_e8m0_for_fp16(s2).to(w13.device).contiguous()
         for expert in range(w13.shape[0]):
             for codes, scales in ((w13, s13), (w2, s2)):
+                # The v41sk kernels read the m8n8k4 order on every card.
                 packed_codes, packed_scales = qpn_prepack(
-                    codes[expert], scales[expert], 32
+                    codes[expert], scales[expert], 32, QpnFragmentOrder.M8N8K4
                 )
                 codes[expert].view(-1).copy_(packed_codes)
                 scales[expert].view(-1).copy_(packed_scales)
