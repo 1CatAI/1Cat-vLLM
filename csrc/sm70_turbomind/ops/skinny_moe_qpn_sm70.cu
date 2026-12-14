@@ -6,9 +6,10 @@
 // mode added by its contributors. See LICENSE.v100-skinny in this directory
 // for the retained MIT notice.
 //
-// Weights are prepacked once at load into mma.m8n8k4 fragment order
-// ([tile N/32][group K/16][lane 32] x 8B codes, one scale byte per lane and
-// scale group); the permutation lives in
+// Weights are prepacked once at load into the fragment order of the card's
+// tensor-core MMA ([tile N/32][group K/16][lane 32] x 8B codes plus 32 scale
+// bytes per tile and scale group): mma.m8n8k4 on SM70, mma.m16n8k8 from SM75
+// on (mma_fragments_sm70.cuh). The permutation lives in
 // vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py.
 
 #include <torch/all.h>
@@ -22,7 +23,16 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "mma_fragments_sm70.cuh"
+
 namespace {
+
+using vllm::sm70::fp4x8_to_half2x4;
+using vllm::sm70::mma_m16n8k8;
+
+// Register order the expert weights were packed in (QpnFragmentOrder in
+// skinny_sm70_moe.py).
+enum FragmentOrder { ORDER_M8N8K4 = 0, ORDER_M16N8K8 = 1 };
 
 __device__ __forceinline__ half2 fp8e4m3_to_half2(unsigned char b) {
   const unsigned short hb =
@@ -341,24 +351,25 @@ __global__ void skinny_nvfp4_qpn(const uint8_t* __restrict__ qcodes,
 // offsets on the device, inactive experts exit before touching their
 // weights, CUDA-graph safe) around the QPN tensor-core dataflow (mma.m8n8k4
 // on fragment-order prepacked weights, SPLITK warps splitting K on one N=32
-// tile, NACC independent accumulator fragments). Weights are prepacked per
+// tile). Weights are prepacked per
 // expert by qpn_prepack: [E][tile N/32][group K/16][lane 32] x 8B codes plus
 // the scale bytes. A rows come through the slot indirection (token-major x
 // for w13, slot-major for w2).
-// Routing arrives COMPACT: grid.y spans slot-count-many group slots (a
-// static bound, so it captures into CUDA graphs), `gids[grp]` names the
-// group's expert and `goff[grp]..goff[grp+1]` its slot range; padding
-// groups carry an empty range and exit. This keeps the launch independent
-// of the expert count -- with a per-expert grid, many-expert models
-// (E=512, top-k 10, T=1) schedule thousands of empty blocks that cost
-// more than the actual work.
+// Routing arrives COMPACT: grid.y spans min(slots, experts) group slots (a
+// static bound, so it captures into CUDA graphs; no batch has more groups),
+// `gids[grp]` names the group's expert and `goff[grp]..goff[grp+1]` its slot
+// range; padding groups carry an empty range and exit. Either bound alone
+// schedules a flood of empty blocks: per expert at decode with many experts
+// (E=512, top-k 10, T=1), per slot in prefill (T=512, top-k 6: 3072 rows for
+// at most 256 groups, 8-47 % of the GEMM time on V100 and Turing).
 // ---------------------------------------------------------------------------
 // RB row blocks share one weight load: each group's codes are fetched and
 // dequantized once and feed the MMAs of up to RB x 8 rows, instead of one
-// re-read per 8-row pass. Every row keeps its own accumulators and the same
-// K order, so the result does not depend on RB.
+// re-read per 8-row pass. NT adjacent 32-column tiles share each staged
+// activation fragment. Every row keeps its own accumulators and the same K
+// order, so the result depends on neither RB nor NT.
 
-template <int SPLITK, int NACC, int SCALE_MODE = SCALE_NVFP4_FP8_16, int RB = 1>
+template <int SPLITK, int SCALE_MODE, int RB, int NT>
 __global__ void __launch_bounds__(32 * SPLITK)
     skinny_nvfp4_moe_qpn(const uint8_t* __restrict__ qcodes,
                          const uint8_t* __restrict__ qscales,
@@ -383,11 +394,11 @@ __global__ void __launch_bounds__(32 * SPLITK)
   // share one allocation, which keeps two 512-thread blocks resident on a
   // 64 KiB-shared Turing SM.
   constexpr int XS_BYTES = (RB == 1 ? 1 : SPLITK) * RB * MMAX * XROW * 2;
-  constexpr int CS_BYTES = SPLITK * 256 * 4;
+  constexpr int CS_BYTES = SPLITK * NT * 256 * 4;
   __shared__ __align__(
       16) unsigned char smem[XS_BYTES > CS_BYTES ? XS_BYTES : CS_BYTES];
   auto xs = reinterpret_cast<half(*)[RB][MMAX][XROW]>(smem);
-  auto cs = reinterpret_cast<float (*)[256]>(smem);
+  auto cs = reinterpret_cast<float (*)[NT][256]>(smem);
 
   const int grp = blockIdx.y;
   const int beg = goff[grp];
@@ -396,16 +407,17 @@ __global__ void __launch_bounds__(32 * SPLITK)
   const int e = gids[grp];
 
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int tile = blockIdx.x;
+  const int tile0 = blockIdx.x * NT;
   const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int G = K >> 4, Gq = G / SPLITK;
   const int g0 = warp * Gq;
+  // Tile nt of the CTA starts nt * G * 32 codes / nt * SG * 32 scales on.
   const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
-                    ((size_t)e * (N >> 5) + tile) * G * 32 + lane;
+                    ((size_t)e * (N >> 5) + tile0) * G * 32 + lane;
   // MXFP4 keeps one scale per 32 codes, so its table is half as long.
   const int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? (G >> 1) : G;
-  const uint8_t* sb = qscales + ((size_t)e * (N >> 5) + tile) * SG * 32 + lane;
+  const uint8_t* sb = qscales + ((size_t)e * (N >> 5) + tile0) * SG * 32 + lane;
   const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
 
   // An expert with more than ROWS slots (hash routing at decode, large
@@ -422,13 +434,13 @@ __global__ void __launch_bounds__(32 * SPLITK)
       xrows[m] = x + (size_t)(x_slot_major ? slot : slot / topk) * K;
     }
     __syncthreads();
-    float c[RB][NACC][8];
+    float c[NT][RB][8];
 #pragma unroll
-    for (int bl = 0; bl < RB; bl++)
+    for (int nt = 0; nt < NT; nt++)
 #pragma unroll
-      for (int a = 0; a < NACC; a++)
+      for (int bl = 0; bl < RB; bl++)
 #pragma unroll
-        for (int i = 0; i < 8; i++) c[bl][a][i] = 0.f;
+        for (int i = 0; i < 8; i++) c[nt][bl][i] = 0.f;
 
     if constexpr (RB == 1) {
       // Decode (at most 8 rows per expert): staging costs more than the
@@ -436,12 +448,18 @@ __global__ void __launch_bounds__(32 * SPLITK)
       const half* xr = r < rows ? xrows[r] : nullptr;
 #pragma unroll 4
       for (int g = g0; g < g0 + Gq; g++) {
-        const uint2 q2 = __ldcs(cb + (size_t)g * 32);
-        const half2 sc2 = __hmul2(group_scale<SCALE_MODE>(sb, g), gm2);
-        half2 bq[8];
-        dequant8_tm(q2.x, sc2, bq + 0);
-        dequant8_tm(q2.y, sc2, bq + 4);
-        const unsigned* B = reinterpret_cast<const unsigned*>(bq);
+        // Weights first, then the activation row: this order keeps the
+        // unrolled iterations' code loads ahead of their use (the reverse
+        // measured 18 % slower at decode on V100).
+        half2 bq[NT][8];
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+          const uint2 q2 = __ldcs(cb + ((size_t)nt * G + g) * 32);
+          const half2 sc2 = __hmul2(
+              group_scale<SCALE_MODE>(sb + (size_t)nt * SG * 32, g), gm2);
+          dequant8_tm(q2.x, sc2, bq[nt] + 0);
+          dequant8_tm(q2.y, sc2, bq[nt] + 4);
+        }
         uint4 a01 = make_uint4(0, 0, 0, 0), a23 = make_uint4(0, 0, 0, 0);
         if (xr) {
           a01 = *reinterpret_cast<const uint4*>(xr + g * 16);
@@ -449,10 +467,14 @@ __global__ void __launch_bounds__(32 * SPLITK)
         }
         const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
         const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
-        SKINNY_MMA_8N8K4(c[0][0], A0[0], A0[1], B[0], B[1]);
-        SKINNY_MMA_8N8K4(c[0][1 % NACC], A0[2], A0[3], B[2], B[3]);
-        SKINNY_MMA_8N8K4(c[0][2 % NACC], A1[0], A1[1], B[4], B[5]);
-        SKINNY_MMA_8N8K4(c[0][3 % NACC], A1[2], A1[3], B[6], B[7]);
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+          const unsigned* B = reinterpret_cast<const unsigned*>(bq[nt]);
+          SKINNY_MMA_8N8K4(c[nt][0], A0[0], A0[1], B[0], B[1]);
+          SKINNY_MMA_8N8K4(c[nt][0], A0[2], A0[3], B[2], B[3]);
+          SKINNY_MMA_8N8K4(c[nt][0], A1[0], A1[1], B[4], B[5]);
+          SKINNY_MMA_8N8K4(c[nt][0], A1[2], A1[3], B[6], B[7]);
+        }
       }
     } else {
       // Lane l stages 16 B of row (l >> 2) of each row block per chunk. The
@@ -465,14 +487,18 @@ __global__ void __launch_bounds__(32 * SPLITK)
       // A warp's slice may end on an odd group (K/16 = splitk, for instance),
       // so every read of a chunk's second group is bounded by gend. The guards
       // are uniform across the warp and fall away when Gq is even.
-      uint2 qv[XCH];
-      uint8_t sv[XCH];
+      uint2 qv[XCH][NT];
+      uint8_t sv[XCH][NT];
       auto load_weights = [&](int gc) {
 #pragma unroll
         for (int gi = 0; gi < XCH; gi++) {
           if (gi > 0 && gc + gi >= gend) break;
-          qv[gi] = __ldcs(cb + (size_t)(gc + gi) * 32);
-          sv[gi] = group_scale_byte<SCALE_MODE>(sb, gc + gi);
+#pragma unroll
+          for (int nt = 0; nt < NT; nt++) {
+            qv[gi][nt] = __ldcs(cb + ((size_t)nt * G + gc + gi) * 32);
+            sv[gi][nt] = group_scale_byte<SCALE_MODE>(sb + (size_t)nt * SG * 32,
+                                                      gc + gi);
+          }
         }
       };
       load_weights(g0);
@@ -489,41 +515,47 @@ __global__ void __launch_bounds__(32 * SPLITK)
             v = *reinterpret_cast<const uint4*>(xrows[row] + gc * 16 + scol);
           *reinterpret_cast<uint4*>(&xs[warp][bl][srow][scol]) = v;
         }
-        uint2 q[XCH];
-        uint8_t s[XCH];
+        uint2 q[XCH][NT];
+        uint8_t s[XCH][NT];
 #pragma unroll
         for (int gi = 0; gi < XCH; gi++) {
           if (gi > 0 && gi >= gcnt) break;
-          q[gi] = qv[gi];
-          s[gi] = sv[gi];
+#pragma unroll
+          for (int nt = 0; nt < NT; nt++) {
+            q[gi][nt] = qv[gi][nt];
+            s[gi][nt] = sv[gi][nt];
+          }
         }
         __syncwarp();
         if (gc + XCH < gend) load_weights(gc + XCH);
 #pragma unroll
         for (int gi = 0; gi < XCH; gi++) {
           if (gi > 0 && gi >= gcnt) break;
-          const uint2 q2 = q[gi];
-          const half2 sc2 = __hmul2(decode_scale<SCALE_MODE>(s[gi]), gm2);
-          half2 bq[8];
-          dequant8_tm(q2.x, sc2, bq + 0);
-          dequant8_tm(q2.y, sc2, bq + 4);
-          const unsigned* B = reinterpret_cast<const unsigned*>(bq);
 #pragma unroll
-          for (int bl = 0; bl < RB; bl++) {
-            // Block 0 always has rows; only later blocks can be empty (block-
-            // uniform), and keeping block 0 unguarded leaves RB = 1
-            // branch-free.
-            if (bl > 0 && bl >= blocks) break;
-            const uint4 a01 =
-                *reinterpret_cast<const uint4*>(&xs[warp][bl][r][gi * 16]);
-            const uint4 a23 =
-                *reinterpret_cast<const uint4*>(&xs[warp][bl][r][gi * 16 + 8]);
-            const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
-            const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
-            SKINNY_MMA_8N8K4(c[bl][0], A0[0], A0[1], B[0], B[1]);
-            SKINNY_MMA_8N8K4(c[bl][1 % NACC], A0[2], A0[3], B[2], B[3]);
-            SKINNY_MMA_8N8K4(c[bl][2 % NACC], A1[0], A1[1], B[4], B[5]);
-            SKINNY_MMA_8N8K4(c[bl][3 % NACC], A1[2], A1[3], B[6], B[7]);
+          for (int nt = 0; nt < NT; nt++) {
+            const uint2 q2 = q[gi][nt];
+            const half2 sc2 = __hmul2(decode_scale<SCALE_MODE>(s[gi][nt]), gm2);
+            half2 bq[8];
+            dequant8_tm(q2.x, sc2, bq + 0);
+            dequant8_tm(q2.y, sc2, bq + 4);
+            const unsigned* B = reinterpret_cast<const unsigned*>(bq);
+#pragma unroll
+            for (int bl = 0; bl < RB; bl++) {
+              // Block 0 always has rows; only later blocks can be empty
+              // (block-uniform), and keeping block 0 unguarded leaves RB = 1
+              // branch-free.
+              if (bl > 0 && bl >= blocks) break;
+              const uint4 a01 =
+                  *reinterpret_cast<const uint4*>(&xs[warp][bl][r][gi * 16]);
+              const uint4 a23 = *reinterpret_cast<const uint4*>(
+                  &xs[warp][bl][r][gi * 16 + 8]);
+              const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
+              const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
+              SKINNY_MMA_8N8K4(c[nt][bl], A0[0], A0[1], B[0], B[1]);
+              SKINNY_MMA_8N8K4(c[nt][bl], A0[2], A0[3], B[2], B[3]);
+              SKINNY_MMA_8N8K4(c[nt][bl], A1[0], A1[1], B[4], B[5]);
+              SKINNY_MMA_8N8K4(c[nt][bl], A1[2], A1[3], B[6], B[7]);
+            }
           }
         }
         __syncwarp();  // chunk consumed before the next one overwrites xs
@@ -536,37 +568,40 @@ __global__ void __launch_bounds__(32 * SPLITK)
 #pragma unroll
     for (int bl = 0; bl < RB; bl++) {
       if (bl > 0 && bl >= blocks) break;  // block-uniform: barriers match
-#pragma unroll
-      for (int a = 1; a < NACC; a++)
-#pragma unroll
-        for (int i = 0; i < 8; i++) c[bl][0][i] += c[bl][a][i];
       if constexpr (SPLITK == 1) {
+        // One warp holds the whole reduction: store straight from registers.
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const int row =
-              bl * MMAX + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
-          const int col =
-              qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-          if (row < rows)
-            y_slots[(size_t)slots[row] * N + (size_t)tile * 32 + col] =
-                __float2half(c[bl][0][i]);
-        }
+        for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            const int row =
+                bl * MMAX + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+            const int col =
+                qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+            if (row < rows)
+              y_slots[(size_t)slots[row] * N + (size_t)(tile0 + nt) * 32 +
+                      col] = __float2half(c[nt][bl][i]);
+          }
       } else {
         if (bl > 0) __syncthreads();  // previous block done reading cs
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-          const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-          cs[warp][row * 32 + qp * 8 + col] = c[bl][0][i];
-        }
+        for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col =
+                (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            cs[warp][nt][row * 32 + qp * 8 + col] = c[nt][bl][i];
+          }
         __syncthreads();
-        for (int t = threadIdx.x; t < 256; t += blockDim.x) {
+        for (int t = threadIdx.x; t < NT * 256; t += blockDim.x) {
+          const int nt = t >> 8, e2 = t & 255;
           float v = 0.f;
 #pragma unroll
-          for (int w = 0; w < SPLITK; w++) v += cs[w][t];
-          const int row = bl * MMAX + (t >> 5), col = t & 31;
+          for (int w = 0; w < SPLITK; w++) v += cs[w][nt][e2];
+          const int row = bl * MMAX + (e2 >> 5), col = e2 & 31;
           if (row < rows)
-            y_slots[(size_t)slots[row] * N + (size_t)tile * 32 + col] =
+            y_slots[(size_t)slots[row] * N + (size_t)(tile0 + nt) * 32 + col] =
                 __float2half(v);
         }
       }
@@ -3540,6 +3575,169 @@ __global__ void __launch_bounds__(kWarpsPerCta * 32,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Grouped MoE kernel on m16n8k8 fragment-order weights (SM75 and later): the
+// routing, grid rows, split-K warps and output of skinny_nvfp4_moe_qpn, with
+// the weights as the 16-row A operand and the expert's rows as the 8-column B
+// operand (mma_fragments_sm70.cuh). A lane's activation fragment is 8 bytes
+// of its own row, so a warp reads each row slice exactly once and needs no
+// shared-memory stage. The next group's codes, scales and activations load
+// while the current group computes (deeper rings measured slower); RB tiles
+// of 8 rows share each weight decode, and NT adjacent 32-column tiles share
+// each activation load. The decoded weights equal the m8n8k4 path's bit for
+// bit; only the tensor core's summation order differs.
+// ---------------------------------------------------------------------------
+
+template <int SPLITK, int SCALE_MODE, int RB, int NT>
+__global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_m16n8k8(
+    const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
+    const float* __restrict__ gscales, const half* __restrict__ x,
+    half* __restrict__ y_slots, const int* __restrict__ perm,
+    const int* __restrict__ gids, const int* __restrict__ goff, int N, int K,
+    int topk, int x_slot_major) {
+  constexpr int ROWS = RB * 8;
+  // 36-float rows put the C fragment stores of a warp into 32 distinct banks.
+  constexpr int CS_ROW = 36;
+  __shared__ const half* xrows[ROWS];
+  __shared__ int slots[ROWS];
+  __shared__ float cs[SPLITK][NT][8 * CS_ROW];
+
+  const int grp = blockIdx.y;
+  const int beg = goff[grp];
+  const int cnt = goff[grp + 1] - beg;
+  if (cnt <= 0) return;  // block-uniform: padding group, no weight read
+  const int e = gids[grp];
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int tile0 = blockIdx.x * NT;
+  const int row_group = lane >> 2;
+  const int k_offset = (lane & 3) * 4;
+  const int G = K >> 4, Gq = G / SPLITK;
+  const int g0 = warp * Gq, gend = g0 + Gq;
+  const size_t tile_index = (size_t)e * (N >> 5) + tile0;
+  const uint2* cb =
+      reinterpret_cast<const uint2*>(qcodes) + tile_index * G * 32 + lane;
+  // Four scale bytes per row group: columns row_group + 8j, j = 0..3.
+  const int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? (G >> 1) : G;
+  const uint32_t* sb = reinterpret_cast<const uint32_t*>(qscales) +
+                       tile_index * SG * 8 + row_group;
+  const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
+
+  for (int base = 0; base < cnt; base += ROWS) {
+    const int rows = min(ROWS, cnt - base);
+    const int blocks = (rows + 7) / 8;
+    __syncthreads();  // previous pass done with slots/xrows/cs
+    if (threadIdx.x < ROWS) {
+      const int m = threadIdx.x;
+      const int slot = m < rows ? perm[beg + base + m] : 0;
+      slots[m] = slot;
+      xrows[m] = m < rows ? x + (size_t)(x_slot_major ? slot : slot / topk) * K
+                          : nullptr;
+    }
+    __syncthreads();
+    const half* xr[RB];
+#pragma unroll
+    for (int bl = 0; bl < RB; bl++) xr[bl] = xrows[bl * 8 + row_group];
+
+    float c[NT][RB][2][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+      for (int bl = 0; bl < RB; bl++)
+#pragma unroll
+        for (int t = 0; t < 2; t++)
+#pragma unroll
+          for (int i = 0; i < 4; i++) c[nt][bl][t][i] = 0.f;
+
+    uint2 q_next[NT], a_next[RB];
+    uint32_t s_next[NT];
+    auto load_group = [&](int g) {
+#pragma unroll
+      for (int nt = 0; nt < NT; nt++) {
+        q_next[nt] = __ldcs(cb + ((size_t)nt * G + g) * 32);
+        s_next[nt] =
+            __ldg(sb + ((size_t)nt * SG +
+                        (SCALE_MODE == SCALE_MXFP4_E8M0_32 ? g >> 1 : g)) *
+                           8);
+      }
+#pragma unroll
+      for (int bl = 0; bl < RB; bl++)
+        a_next[bl] =
+            xr[bl] ? *reinterpret_cast<const uint2*>(xr[bl] + g * 16 + k_offset)
+                   : make_uint2(0, 0);
+    };
+    load_group(g0);
+    for (int g = g0; g < gend; g++) {
+      uint2 q[NT], a[RB];
+      uint32_t s[NT];
+#pragma unroll
+      for (int nt = 0; nt < NT; nt++) {
+        q[nt] = q_next[nt];
+        s[nt] = s_next[nt];
+      }
+#pragma unroll
+      for (int bl = 0; bl < RB; bl++) a[bl] = a_next[bl];
+      if (g + 1 < gend) load_group(g + 1);
+
+#pragma unroll
+      for (int nt = 0; nt < NT; nt++) {
+        // Word t holds A tile t: columns 16t + row_group (scale byte 2t) and
+        // 16t + row_group + 8 (scale byte 2t + 1), interleaved per MMA step.
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+          const half2 s_lo = __hmul2(
+              decode_scale<SCALE_MODE>((uint8_t)(s[nt] >> (16 * t))), gm2);
+          const half2 s_hi = __hmul2(
+              decode_scale<SCALE_MODE>((uint8_t)(s[nt] >> (16 * t + 8))), gm2);
+          half2 v[4];
+          fp4x8_to_half2x4(t ? q[nt].y : q[nt].x, v);
+          v[0] = __hmul2(v[0], s_lo);
+          v[1] = __hmul2(v[1], s_hi);
+          v[2] = __hmul2(v[2], s_lo);
+          v[3] = __hmul2(v[3], s_hi);
+          const uint32_t* w = reinterpret_cast<const uint32_t*>(v);
+#pragma unroll
+          for (int bl = 0; bl < RB; bl++) {
+            if (bl > 0 && bl >= blocks) break;  // block-uniform
+            mma_m16n8k8(c[nt][bl][t], w[0], w[1], a[bl].x);
+            mma_m16n8k8(c[nt][bl][t], w[2], w[3], a[bl].y);
+          }
+        }
+      }
+    }
+
+#pragma unroll
+    for (int bl = 0; bl < RB; bl++) {
+      if (bl > 0 && bl >= blocks) break;  // block-uniform: barriers match
+      if (bl > 0) __syncthreads();        // previous block done reading cs
+      // C of A tile t: column 16t + row_group (+8 for i >= 2), row
+      // (lane & 3) * 2 + (i & 1) of this 8-row block.
+#pragma unroll
+      for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+        for (int t = 0; t < 2; t++)
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            const int col = 16 * t + row_group + ((i & 2) ? 8 : 0);
+            const int row = (lane & 3) * 2 + (i & 1);
+            cs[warp][nt][row * CS_ROW + col] = c[nt][bl][t][i];
+          }
+      __syncthreads();
+      for (int idx = threadIdx.x; idx < NT * 256; idx += blockDim.x) {
+        const int nt = idx >> 8, row = (idx >> 5) & 7, col = idx & 31;
+        float v = 0.f;
+#pragma unroll
+        for (int split = 0; split < SPLITK; split++)
+          v += cs[split][nt][row * CS_ROW + col];
+        const int out_row = bl * 8 + row;
+        if (out_row < rows)
+          y_slots[(size_t)slots[out_row] * N + (size_t)(tile0 + nt) * 32 +
+                  col] = __float2half(v);
+      }
+    }
+  }
+}
+
 // y_slots[S, N] (S = tokens*topk, slot-major) = x[row(slot)] @ W[expert(slot)]
 // with W in per-expert QPN fragment order (see qpn_prepack).
 
@@ -3582,10 +3780,17 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
                          torch::Tensor perm, torch::Tensor gids,
                          torch::Tensor goff, int64_t topk,
                          torch::Tensor y_slots, bool x_slot_major,
-                         int64_t num_tokens, int64_t splitk, int64_t nacc,
-                         int64_t scale_mode) {
+                         int64_t num_tokens, int64_t splitk, int64_t scale_mode,
+                         int64_t fragment_order) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.is_contiguous());
   const c10::cuda::CUDAGuard device_guard(x.device());
+  TORCH_CHECK(fragment_order == ORDER_M8N8K4 || fragment_order == ORDER_M16N8K8,
+              "fragment_order 0 (m8n8k4) or 1 (m16n8k8)");
+  if (fragment_order == ORDER_M16N8K8) {
+    const cudaDeviceProp* props = at::cuda::getDeviceProperties(x.get_device());
+    TORCH_CHECK(props->major * 10 + props->minor >= 75,
+                "m16n8k8 fragment order needs SM75 or later");
+  }
   TORCH_CHECK(x.dim() == 2 && y_slots.dim() == 2,
               "x and output must be matrices");
   for (const auto& tensor :
@@ -3599,8 +3804,6 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
   TORCH_CHECK(splitk == 1 || splitk == 2 || splitk == 4 || splitk == 8 ||
                   splitk == 10 || splitk == 16,
               "unsupported split-K specialization");
-  TORCH_CHECK(nacc == 1 || (nacc == 2 && splitk != 10),
-              "unsupported accumulator specialization");
   TORCH_CHECK(gscales.dim() == 1 && gscales.numel() > 0,
               "expert scales must be nonempty");
   TORCH_CHECK(qcodes.is_cuda() && qcodes.dtype() == torch::kUInt8 &&
@@ -3636,18 +3839,27 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
   TORCH_CHECK(K % 64 == 0 && (K / 16) % splitk == 0,
               "K/16 must split into splitk equal slices");
   TORCH_CHECK(N % 32 == 0, "N % 32");
-  const dim3 grid((unsigned)(N / 32), (unsigned)S);
+  // The m16n8k8 kernel and the m8n8k4 kernel at split-K 8, 10 and 16 give a
+  // CTA two 32-column tiles that share each activation load (tuning sweeps
+  // 2026-10-21: RTX 8000 and V100, DSv4, GLM-5.3 and Flash-Next expert
+  // shapes); four tiles gained at most 4 % in prefill and lost 3-5 % in
+  // decode. The m8n8k4 split-K 1, 2 and 4 kernels (Qwen4 shapes, tuned on
+  // V100 before the sweep) keep one tile per CTA. The load contract is
+  // N % 32, so a matrix with N % 64 == 32 takes one tile per CTA everywhere.
+  constexpr int kColumnTiles = 2;
+  const bool two_tiles_fit = N % (32 * kColumnTiles) == 0;
   auto stream = at::cuda::getCurrentCUDAStream();
-  // Row blocks per weight load, from the mean rows per expert: one block
-  // while experts see at most 8 rows (decode), two for prefill chunks. Four
-  // need ~80 registers (halving the resident blocks per SM) and more shared
-  // memory than the static 48 KiB for SPLITK 16.
-  const int64_t mean_rows = (S + E - 1) / E;
-  const int rb = mean_rows > 8 ? 2 : 1;
+  // Experts average more than one 8-row tile in prefill chunks.
+  const bool prefill = (S + E - 1) / E > 8;
 
-#define LAUNCH_MOE_QPN_R(SPv, NAv, SMv, RBv)                                \
-  skinny_nvfp4_moe_qpn<SPv, NAv, SMv, RBv>                                  \
-      <<<grid, dim3(32 * SPv), 0, stream>>>(                                \
+  if (fragment_order == ORDER_M16N8K8) {
+    // RTX 8000: four 8-row tiles per weight decode in prefill cut the GEMMs
+    // to 0.59-0.68 of the m8n8k4 kernel on the same card; decode (one row
+    // tile) stays at parity. Deeper load rings measured slower.
+#define LAUNCH_MOE_M16N8K8_N(SPv, SMv, RBv, NTv)                            \
+  skinny_nvfp4_moe_m16n8k8<SPv, SMv, RBv, NTv>                              \
+      <<<dim3((unsigned)(N / (32 * NTv)), (unsigned)std::min(S, E)),        \
+         dim3(32 * SPv), 0, stream>>>(                                      \
           qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),          \
           gscales.data_ptr<float>(),                                        \
           reinterpret_cast<const half*>(x.data_ptr<at::Half>()),            \
@@ -3655,29 +3867,93 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
           perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(), \
           (int)N, (int)K, (int)topk, x_slot_major ? 1 : 0)
 
-#define LAUNCH_MOE_QPN_S(SPv, NAv, SMv)   \
-  do {                                    \
-    if (rb == 2)                          \
-      LAUNCH_MOE_QPN_R(SPv, NAv, SMv, 2); \
-    else                                  \
-      LAUNCH_MOE_QPN_R(SPv, NAv, SMv, 1); \
+#define LAUNCH_MOE_M16N8K8_R(SPv, SMv, RBv)              \
+  do {                                                   \
+    if (two_tiles_fit)                                   \
+      LAUNCH_MOE_M16N8K8_N(SPv, SMv, RBv, kColumnTiles); \
+    else                                                 \
+      LAUNCH_MOE_M16N8K8_N(SPv, SMv, RBv, 1);            \
   } while (0)
 
-#define LAUNCH_MOE_QPN(SPv, NAv)                       \
+#define LAUNCH_MOE_M16N8K8_S(SPv, SMv)   \
+  do {                                   \
+    if (prefill)                         \
+      LAUNCH_MOE_M16N8K8_R(SPv, SMv, 4); \
+    else                                 \
+      LAUNCH_MOE_M16N8K8_R(SPv, SMv, 1); \
+  } while (0)
+
+#define LAUNCH_MOE_M16N8K8(SPv)                       \
+  do {                                                \
+    if (scale_mode == SCALE_MXFP4_E8M0_32)            \
+      LAUNCH_MOE_M16N8K8_S(SPv, SCALE_MXFP4_E8M0_32); \
+    else                                              \
+      LAUNCH_MOE_M16N8K8_S(SPv, SCALE_NVFP4_FP8_16);  \
+  } while (0)
+
+    switch (splitk) {
+      // 4 serves short reductions (K < 2048), whose warps would otherwise get
+      // fewer than 16 groups (grouped_splitk in skinny_sm70_moe.py).
+      case 4:
+        LAUNCH_MOE_M16N8K8(4);
+        break;
+      case 8:
+        LAUNCH_MOE_M16N8K8(8);
+        break;
+      default:
+        TORCH_CHECK(false, "m16n8k8 MoE splitk in {4, 8}");
+    }
+#undef LAUNCH_MOE_M16N8K8
+#undef LAUNCH_MOE_M16N8K8_S
+#undef LAUNCH_MOE_M16N8K8_R
+#undef LAUNCH_MOE_M16N8K8_N
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+
+  // V100: two 8-row blocks per weight load in prefill (four helped DSv4 by 1 %
+  // and slowed GLM-5.3 by 6 %), with two column tiles 0.87-0.98 of the
+  // one-tile kernel in prefill and 0.80-0.97 in decode.
+#define LAUNCH_MOE_QPN_R(SPv, SMv, RBv, NTv)                                \
+  skinny_nvfp4_moe_qpn<SPv, SMv, RBv, NTv>                                  \
+      <<<dim3((unsigned)(N / (32 * NTv)), (unsigned)std::min(S, E)),        \
+         dim3(32 * SPv), 0, stream>>>(                                      \
+          qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),          \
+          gscales.data_ptr<float>(),                                        \
+          reinterpret_cast<const half*>(x.data_ptr<at::Half>()),            \
+          reinterpret_cast<half*>(y_slots.data_ptr<at::Half>()),            \
+          perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(), \
+          (int)N, (int)K, (int)topk, x_slot_major ? 1 : 0)
+
+#define LAUNCH_MOE_QPN_S(SPv, SMv, NTv)   \
+  do {                                    \
+    if (prefill)                          \
+      LAUNCH_MOE_QPN_R(SPv, SMv, 2, NTv); \
+    else                                  \
+      LAUNCH_MOE_QPN_R(SPv, SMv, 1, NTv); \
+  } while (0)
+
+#define LAUNCH_MOE_QPN(SPv, NTv)                       \
   do {                                                 \
     if (scale_mode == SCALE_MXFP4_E8M0_32)             \
-      LAUNCH_MOE_QPN_S(SPv, NAv, SCALE_MXFP4_E8M0_32); \
+      LAUNCH_MOE_QPN_S(SPv, SCALE_MXFP4_E8M0_32, NTv); \
     else                                               \
-      LAUNCH_MOE_QPN_S(SPv, NAv, SCALE_NVFP4_FP8_16);  \
+      LAUNCH_MOE_QPN_S(SPv, SCALE_NVFP4_FP8_16, NTv);  \
   } while (0)
 
-  const int key = (int)(splitk * 10 + nacc);
-  switch (key) {
-    case 11:
-      if (rb == 1 && K == 128 && N % 128 == 0 && x_slot_major &&
+#define LAUNCH_MOE_QPN_TILES(SPv)        \
+  do {                                   \
+    if (two_tiles_fit)                   \
+      LAUNCH_MOE_QPN(SPv, kColumnTiles); \
+    else                                 \
+      LAUNCH_MOE_QPN(SPv, 1);            \
+  } while (0)
+
+  switch (splitk) {
+    case 1:
+      if (!prefill && K == 128 && N % 128 == 0 && x_slot_major &&
           reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
           reinterpret_cast<uintptr_t>(y_slots.data_ptr()) % 16 == 0) {
-        const int64_t E = gscales.size(0);
         const dim3 grid_nt4((unsigned)(N / 128), (unsigned)std::min(S, E));
         if (scale_mode == SCALE_MXFP4_E8M0_32) {
           skinny_nvfp4_moe_qpn_w2_nt4<SCALE_MXFP4_E8M0_32>
@@ -3702,38 +3978,30 @@ void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
         LAUNCH_MOE_QPN(1, 1);
       }
       break;
-    case 21:
+    case 2:
       LAUNCH_MOE_QPN(2, 1);
       break;
-    case 41:
+    case 4:
       LAUNCH_MOE_QPN(4, 1);
       break;
-    case 81:
-      LAUNCH_MOE_QPN(8, 1);
-      break;
-    case 82:
-      LAUNCH_MOE_QPN(8, 2);
+    case 8:
+      LAUNCH_MOE_QPN_TILES(8);
       break;
     // SPLITK 10 serves K = 320 (K/16 = 20 = 10 slices of one 2-group chunk),
     // e.g. a 640-wide expert intermediate split over TP2, which 8 and 16
     // cannot divide.
-    case 101:
-      LAUNCH_MOE_QPN(10, 1);
+    case 10:
+      LAUNCH_MOE_QPN_TILES(10);
       break;
-    case 161:
-      LAUNCH_MOE_QPN(16, 1);
-      break;
-    case 162:
-      LAUNCH_MOE_QPN(16, 2);
+    case 16:
+      LAUNCH_MOE_QPN_TILES(16);
       break;
     // SPLITK 32 would need more than the 48 KiB of static shared memory for
     // the per-warp activation stage plus the split-K reduction.
     default:
-      TORCH_CHECK(
-          false,
-          "moe_qpn (splitk, nacc) in {(4,1), (8,1), (8,2), (10,1), (16,1), "
-          "(16,2)}");
+      TORCH_CHECK(false, "m8n8k4 MoE splitk in {1, 2, 4, 8, 10, 16}");
   }
+#undef LAUNCH_MOE_QPN_TILES
 #undef LAUNCH_MOE_QPN
 #undef LAUNCH_MOE_QPN_S
 #undef LAUNCH_MOE_QPN_R
