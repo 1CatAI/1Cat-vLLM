@@ -195,6 +195,8 @@ pub(super) fn pp_coordinator_loop(
             token_mask_bitmasks,
             want_logprobs,
             top_logprobs,
+            restore_state_copies: scheduled.restore_gdn_copies.clone(),
+            save_state_copies: scheduled.save_gdn_copies.clone(),
             all_greedy,
             seeds,
             step_offset: 0,

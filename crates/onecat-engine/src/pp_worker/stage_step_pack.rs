@@ -238,6 +238,8 @@ mod tests {
             token_mask_bitmasks: Vec::new(),
             want_logprobs: Vec::new(),
             top_logprobs: Vec::new(),
+            restore_state_copies: Vec::new(),
+            save_state_copies: Vec::new(),
             all_greedy: true,
             seeds: vec![42; num_seqs],
             step_offset: 1,

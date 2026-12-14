@@ -19,6 +19,11 @@ pub(super) const DSV41_SWIGLU_LIMIT: f32 = 10.0;
 pub(super) const DSV41_ROUTED_SCALING_FACTOR: f32 = 1.5;
 pub(super) const DSV41_INDEX_TOPK: i32 = 512;
 pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
+pub(super) const DSV41_WIN_RING_LEN: i32 = 144;
+pub(super) const DSV41_CAND_SOURCE_LAYER: usize = 20;
+pub(super) const DSV41_CAND_TOPK_BLOCKS: i32 = 2048;
+pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS: usize = 64;
+pub(super) const DSV41_DCP_CHUNK_ROWS: usize = 192;
 pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
 pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
@@ -95,6 +100,11 @@ pub(super) fn dsv41_kv_source_of(layer: usize) -> Option<usize> {
 #[inline]
 pub(super) fn dsv41_is_index_source(layer: usize) -> bool {
     matches!(layer, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36)
+}
+
+#[inline]
+pub(super) fn dsv41_uses_cand_pruning(layer: usize) -> bool {
+    matches!(layer, 24 | 28 | 32 | 36)
 }
 
 #[inline]

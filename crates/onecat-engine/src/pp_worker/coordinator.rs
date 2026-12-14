@@ -43,10 +43,19 @@ pub(super) fn is_dsv41_eos(tok: i32) -> bool {
     tok == 1 || tok == 128805
 }
 
+pub(crate) struct PpClusterGeometry {
+    pub(crate) usable_kv_blocks: usize,
+    pub(crate) usable_gdn_slots: usize,
+    pub(crate) num_prefix_slots: usize,
+    pub(crate) captured_buckets: Vec<usize>,
+    pub(crate) graph_max_kv_len: i32,
+}
+
 pub(crate) struct PpCoordinator {
     pub(super) stage0_pool: LocalPpStagePool,
     pub(super) peer_streams: Vec<TcpStream>, // ordered [stage 1, stage 2, ..., stage pp_size - 1]
     pub(super) pp_size: usize,
+    pub(super) dcp_size: usize,
     pub(super) vocab_size: usize,
     pub(super) block_size: usize,
     pub(super) graph_max_kv_len: i32,
@@ -74,7 +83,7 @@ impl PpCoordinator {
         config: &EngineConfig,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
-    ) -> Result<(Self, StartupBreakdown, usize, usize, Vec<usize>, i32)> {
+    ) -> Result<(Self, StartupBreakdown, PpClusterGeometry)> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
         let pp_size = config.pp_size;
@@ -192,6 +201,11 @@ impl PpCoordinator {
             .map(|r| r.usable_gdn_slots)
             .min()
             .unwrap_or(plan.max_concurrency);
+        let num_prefix_slots = all_reports
+            .iter()
+            .map(|r| r.num_prefix_slots)
+            .min()
+            .unwrap_or(0);
         let graph_max_kv_len = all_reports
             .iter()
             .map(|r| r.graph_max_kv_len)
@@ -208,23 +222,25 @@ impl PpCoordinator {
             captured_verify_shapes.retain(|s| rep.captured_verify_shapes.contains(s));
         }
 
+        let dcp_size = plan.dcp_size.max(1);
         let dspark_enabled =
             config.mtp_steps > 0 && all_reports.last().is_some_and(|r| r.has_dspark);
         let num_spec_slots = usable_gdn_slots.max(plan.max_concurrency).max(16) + 2;
         let (staging_per_slot, staging_reserve) = if dspark_enabled {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
-            let fallback = num_spec_slots * 2;
+            let fallback = num_spec_slots * dcp_size.max(2);
             if raw_usable_kv_blocks > ideal + 16 {
                 (STAGING_BLOCKS_PER_SLOT, ideal)
             } else if raw_usable_kv_blocks > fallback + 16 {
-                (2, fallback)
+                (dcp_size.max(2), fallback)
             } else {
                 (0, 0)
             }
         } else {
             (0, 0)
         };
-        let usable_kv_blocks = raw_usable_kv_blocks.saturating_sub(staging_reserve);
+        let usable_kv_blocks =
+            (raw_usable_kv_blocks.saturating_sub(staging_reserve) / dcp_size) * dcp_size;
         let staging_base = usable_kv_blocks as i32;
         let dspark_enabled = dspark_enabled && staging_per_slot >= 2;
 
@@ -312,6 +328,7 @@ impl PpCoordinator {
                 stage0_pool,
                 peer_streams,
                 pp_size,
+                dcp_size,
                 vocab_size: model_cfg.vocab_size,
                 block_size: plan.block_size.max(1),
                 graph_max_kv_len,
@@ -334,10 +351,13 @@ impl PpCoordinator {
                 shutdown_sent: false,
             },
             startup,
-            usable_kv_blocks,
-            usable_gdn_slots,
-            captured_buckets,
-            graph_max_kv_len,
+            PpClusterGeometry {
+                usable_kv_blocks,
+                usable_gdn_slots,
+                num_prefix_slots,
+                captured_buckets,
+                graph_max_kv_len,
+            },
         ))
     }
 

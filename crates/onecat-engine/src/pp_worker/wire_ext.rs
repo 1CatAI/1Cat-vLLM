@@ -10,7 +10,8 @@ use super::wire_codec::{PpStepWire, WireReader, WireWriter};
 const EXT_LOGIT_BIAS: u8 = 1 << 0;
 const EXT_TOKEN_MASK: u8 = 1 << 1;
 const EXT_LOGPROBS: u8 = 1 << 2;
-const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS | EXT_TOKEN_MASK | EXT_LOGPROBS;
+const EXT_STATE_COPIES: u8 = 1 << 3;
+const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS | EXT_TOKEN_MASK | EXT_LOGPROBS | EXT_STATE_COPIES;
 
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
@@ -26,6 +27,8 @@ pub(super) struct StepWireExtensions {
     pub(super) token_mask_bitmasks: Vec<Option<Vec<u32>>>,
     pub(super) want_logprobs: Vec<bool>,
     pub(super) top_logprobs: Vec<usize>,
+    pub(super) restore_state_copies: Vec<(i32, i32)>,
+    pub(super) save_state_copies: Vec<(i32, i32)>,
 }
 
 pub(super) fn step_extensions_wire_capacity(s: &PpStepWire) -> usize {
@@ -43,11 +46,15 @@ pub(super) fn step_extensions_wire_capacity(s: &PpStepWire) -> usize {
     if !s.want_logprobs.is_empty() || !s.top_logprobs.is_empty() {
         cap += 8 + s.want_logprobs.len() + s.top_logprobs.len() * 4;
     }
+    if !s.restore_state_copies.is_empty() || !s.save_state_copies.is_empty() {
+        cap += 8 + (s.restore_state_copies.len() + s.save_state_copies.len()) * 8;
+    }
     if cap > 0 { cap + 1 } else { 0 }
 }
 
 /// Appends optional trailing `PpStepWire` extension sections (`logit_bias`, `token_mask_bitmasks`,
-/// `want_logprobs`/`top_logprobs`). Writes 0 extra bytes when all extension vectors are empty.
+/// `want_logprobs`/`top_logprobs`, `restore_state_copies`/`save_state_copies`).
+/// Writes 0 extra bytes when all extension vectors are empty.
 pub(super) fn encode_step_extensions(w: &mut WireWriter, s: &PpStepWire) {
     let mut flags = 0u8;
     if !s.logit_bias.is_empty() {
@@ -58,6 +65,9 @@ pub(super) fn encode_step_extensions(w: &mut WireWriter, s: &PpStepWire) {
     }
     if !s.want_logprobs.is_empty() || !s.top_logprobs.is_empty() {
         flags |= EXT_LOGPROBS;
+    }
+    if !s.restore_state_copies.is_empty() || !s.save_state_copies.is_empty() {
+        flags |= EXT_STATE_COPIES;
     }
     if flags == 0 {
         return;
@@ -93,6 +103,18 @@ pub(super) fn encode_step_extensions(w: &mut WireWriter, s: &PpStepWire) {
         w.u32(s.top_logprobs.len() as u32);
         for &top_k in &s.top_logprobs {
             w.u32(top_k as u32);
+        }
+    }
+    if flags & EXT_STATE_COPIES != 0 {
+        w.u32(s.restore_state_copies.len() as u32);
+        for &(src, dst) in &s.restore_state_copies {
+            w.i32(src);
+            w.i32(dst);
+        }
+        w.u32(s.save_state_copies.len() as u32);
+        for &(src, dst) in &s.save_state_copies {
+            w.i32(src);
+            w.i32(dst);
         }
     }
 }
@@ -181,6 +203,33 @@ pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireE
         }
         ext.want_logprobs = want;
         ext.top_logprobs = top;
+    }
+
+    if flags & EXT_STATE_COPIES != 0 {
+        let n_restore = r.u32()? as usize;
+        if n_restore > r.remaining() / 8 {
+            bail!(
+                "wire frame truncated for restore_state_copies len {n_restore} (remaining {} bytes)",
+                r.remaining()
+            );
+        }
+        let mut restore = Vec::with_capacity(n_restore);
+        for _ in 0..n_restore {
+            restore.push((r.i32()?, r.i32()?));
+        }
+        let n_save = r.u32()? as usize;
+        if n_save > r.remaining() / 8 {
+            bail!(
+                "wire frame truncated for save_state_copies len {n_save} (remaining {} bytes)",
+                r.remaining()
+            );
+        }
+        let mut save = Vec::with_capacity(n_save);
+        for _ in 0..n_save {
+            save.push((r.i32()?, r.i32()?));
+        }
+        ext.restore_state_copies = restore;
+        ext.save_state_copies = save;
     }
 
     Ok(ext)
@@ -285,6 +334,7 @@ pub(super) fn logprobs_bits_eq(
 pub(super) struct StageReadyReport {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
+    pub(super) num_prefix_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
@@ -300,7 +350,7 @@ pub(super) struct StageReadyReport {
 
 impl StageReadyReport {
     pub(super) fn encode(&self) -> Vec<u8> {
-        let mut w = WireWriter::with_capacity(224);
+        let mut w = WireWriter::with_capacity(232);
         w.u64(self.usable_kv_blocks as u64);
         w.u64(self.usable_gdn_slots as u64);
         w.i32(self.graph_max_kv_len);
@@ -324,6 +374,7 @@ impl StageReadyReport {
         w.f64(self.repack_s);
         w.f64(self.graph_s);
         w.u64(self.total_file_bytes);
+        w.u32(self.num_prefix_slots as u32);
         w.buf
     }
 
@@ -356,9 +407,15 @@ impl StageReadyReport {
         let repack_s = r.f64()?;
         let graph_s = r.f64()?;
         let total_file_bytes = r.u64()?;
+        let num_prefix_slots = if r.remaining() >= 4 {
+            r.u32()? as usize
+        } else {
+            0
+        };
         Ok(Self {
             usable_kv_blocks,
             usable_gdn_slots,
+            num_prefix_slots,
             graph_max_kv_len,
             captured_buckets,
             captured_verify_buckets,

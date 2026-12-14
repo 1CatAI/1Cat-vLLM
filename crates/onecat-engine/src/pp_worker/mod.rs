@@ -33,7 +33,7 @@ use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
-pub(crate) use self::coordinator::PpCoordinator;
+pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta};
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Multi-Head Latent Attention (MLA), C2 compressor, indexer, and grouped wo_a.
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 MLA Compressor (C2 / INT8 Group-64) & Layer Attention Driver.
 
 use std::ptr;
 
@@ -11,15 +11,15 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatC2PoolNormDesc, OnecatDtype, OnecatGemmFp16Desc,
-    OnecatMlaAttnDesc, OnecatMlaIndexPartialDesc, OnecatMlaPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatPagedLatentWriteDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatStream, Session,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::types::{
-    CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DeepseekV41Layer, MlaIndexerWeights,
+    CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
     linear_forward_fast,
 };
 
@@ -133,7 +133,8 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        // Indexer K projection uses unrotated `d_comp_latent` -> k_norm -> RoPE(pos - (ratio-1)).
+        // Indexer K projection uses unrotated `d_comp_latent` -> k_norm -> RoPE(pos - (ratio-1))
+        // -> DCP-filtered per-64-group symmetric INT8 write.
         let pos_off = -(layer.ratio - 1);
         if let Some(idx) = &layer.indexer
             && let Some(wk) = &idx.wk
@@ -178,10 +179,12 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
-            ops_mla::attn_paged_latent_write_fp16(
-                &OnecatPagedLatentWriteDesc {
+            ops_mla::attn_paged_latent_write_int8(
+                &OnecatPagedLatentInt8WriteDesc {
                     src_fp16: self.d_idx_k.as_ptr(),
-                    kv_cache_fp16: self.k_idx_caches[idx.idx_cache_slot].as_mut_ptr(),
+                    kv_cache_i8: self.k_idx_i8[idx.idx_cache_slot].as_mut_ptr(),
+                    kv_scales_fp32: DeviceMutPtr::from_buf(&self.k_idx_scales[idx.idx_cache_slot])
+                        .as_typed_mut_ptr::<f32>(),
                     block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
                         .as_typed_ptr::<i32>(),
                     token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
@@ -192,12 +195,16 @@ impl DeepseekV41Rank {
                     block_size: self.block_size,
                     ratio: layer.ratio,
                     dim: self.idx_dim,
+                    dcp_size: self.dcp_size as i32,
+                    dcp_rank: self.dcp_rank as i32,
+                    virtual_dummy_block: self.dummy_kv_block,
+                    phys_dummy_block: self.phys_dummy_kv_block,
                 },
                 stream,
             )?;
         }
 
-        // Rotate compressed latent at `pos - (ratio-1)` and insert into compressed cache.
+        // Rotate compressed latent at `pos - (ratio-1)` and write per-64-group INT8 into DCP cache.
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
                 x_inout: self.d_comp_latent.as_mut_ptr(),
@@ -213,10 +220,12 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        ops_mla::attn_paged_latent_write_fp16(
-            &OnecatPagedLatentWriteDesc {
+        ops_mla::attn_paged_latent_write_int8(
+            &OnecatPagedLatentInt8WriteDesc {
                 src_fp16: self.d_comp_latent.as_ptr(),
-                kv_cache_fp16: self.comp_kv_caches[comp.comp_cache_slot].as_mut_ptr(),
+                kv_cache_i8: self.comp_kv_i8[comp.comp_cache_slot].as_mut_ptr(),
+                kv_scales_fp32: DeviceMutPtr::from_buf(&self.comp_kv_scales[comp.comp_cache_slot])
+                    .as_typed_mut_ptr::<f32>(),
                 block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
                 token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
                     .as_typed_ptr::<i32>(),
@@ -226,6 +235,10 @@ impl DeepseekV41Rank {
                 block_size: self.block_size,
                 ratio: layer.ratio,
                 dim: 512,
+                dcp_size: self.dcp_size as i32,
+                dcp_rank: self.dcp_rank as i32,
+                virtual_dummy_block: self.dummy_kv_block,
+                phys_dummy_block: self.phys_dummy_kv_block,
             },
             stream,
         )?;
@@ -251,149 +264,6 @@ impl DeepseekV41Rank {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_mla_indexer(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        layer: &DeepseekV41Layer,
-        idx: &MlaIndexerWeights,
-        num_tokens: i32,
-        max_kv_len: i32,
-        max_blocks_per_seq: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
-        let ws_bytes = self.d_workspace.len();
-
-        linear_forward_fast(
-            &idx.wq_b,
-            sess,
-            DevicePtr::from_buf(&self.d_q_latent),
-            DeviceMutPtr::from_buf(&self.d_idx_q),
-            num_tokens,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
-        ops_mla::rope_apply_tail64_fp16(
-            &OnecatRopeTailDesc {
-                x_inout: self.d_idx_q.as_mut_ptr(),
-                cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
-                    .as_typed_ptr::<f32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                num_tokens,
-                num_heads: self.local_idx_heads,
-                head_dim: self.idx_dim,
-                max_position: self.max_rope_pos,
-                pos_offset: 0,
-                inverse: false,
-            },
-            stream,
-        )?;
-        let wp_desc = OnecatGemmFp16Desc {
-            a: self.d_block_in.as_ptr(),
-            b: idx.weights_proj.as_ptr(),
-            bias: ptr::null(),
-            c: self.d_idx_q_weights.as_mut_ptr(),
-            m: num_tokens,
-            n: self.local_idx_heads,
-            k: self.hidden_size,
-            alpha: 1.0 / 64.0,
-            beta: 0.0,
-            out_fp32: true,
-            accumulate_fp32: true,
-        };
-        ops_linear::gemm_fp16(sess, &wp_desc, stream)?;
-
-        let ratio = layer.ratio.max(1);
-        let page_size_comp = self.block_size / ratio;
-        let max_pages_cap = max_blocks_per_seq * page_size_comp;
-        let max_comp_len = ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1);
-
-        let use_fp16_idx = num_tokens > 8 && self.local_idx_heads == 8;
-        let chunk = if use_fp16_idx {
-            (self.idx_score_chunk_rows * 2).max(1)
-        } else {
-            self.idx_score_chunk_rows.max(1)
-        };
-        let total = num_tokens as usize;
-        let mut row_start = 0usize;
-        while row_start < total {
-            let rows = (total - row_start).min(chunk);
-            let q_ptr = DevicePtr::from_buf_offset(
-                &self.d_idx_q,
-                row_start * (self.local_idx_heads as usize) * (self.idx_dim as usize) * 2,
-            );
-            let w_ptr = DevicePtr::from_buf_offset(
-                &self.d_idx_q_weights,
-                row_start * (self.local_idx_heads as usize) * 4,
-            );
-            let t2s_ptr = DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
-            let pos_ptr = DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
-            let tk_out = DeviceMutPtr::from_buf_offset(
-                &self.d_idx_topk,
-                row_start * (self.idx_topk as usize) * 4,
-            );
-
-            let score_desc = OnecatMlaIndexPartialDesc {
-                q_idx_fp16: q_ptr.as_ptr(),
-                k_idx_cache_fp16: self.k_idx_caches[idx.idx_cache_slot].as_ptr(),
-                q_weights_fp32: w_ptr.as_typed_ptr::<f32>(),
-                block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
-                token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
-                positions: pos_ptr.as_typed_ptr::<i32>(),
-                out_scores: self.d_idx_scores.as_mut_ptr(),
-                num_rows: rows as i32,
-                idx_heads: self.local_idx_heads,
-                page_size_comp,
-                max_blocks_per_seq,
-                ratio,
-                max_comp_len,
-            };
-            let topk_desc = OnecatMlaTopkCausalDesc {
-                scores: self.d_idx_scores.as_ptr(),
-                positions: pos_ptr.as_typed_ptr::<i32>(),
-                out_topk_i32: tk_out.as_typed_mut_ptr::<i32>(),
-                num_rows: rows as i32,
-                ratio,
-                max_comp_len,
-                max_pages_cap,
-                topk: self.idx_topk,
-            };
-            if use_fp16_idx {
-                ops_mla::attn_mla_index_score_partial_fp16(sess, &score_desc, stream)?;
-                if self.tp_size > 1 {
-                    ops_comm::all_reduce(
-                        require_comm(comm, "MLA FP16 indexer all_reduce")?,
-                        DevicePtr::from_buf(&self.d_idx_scores),
-                        DeviceMutPtr::from_buf(&self.d_idx_scores),
-                        rows * (max_comp_len as usize),
-                        OnecatDtype::ONECAT_DTYPE_FP16,
-                        stream,
-                    )?;
-                }
-                ops_mla::attn_mla_index_topk_causal_fp16(&topk_desc, stream)?;
-            } else {
-                ops_mla::attn_mla_index_score_partial(sess, &score_desc, stream)?;
-                if self.tp_size > 1 {
-                    ops_comm::all_reduce(
-                        require_comm(comm, "MLA FP32 indexer all_reduce")?,
-                        DevicePtr::from_buf(&self.d_idx_scores),
-                        DeviceMutPtr::from_buf(&self.d_idx_scores),
-                        rows * (max_comp_len as usize),
-                        OnecatDtype::ONECAT_DTYPE_FP32,
-                        stream,
-                    )?;
-                }
-                ops_mla::attn_mla_index_topk_causal(&topk_desc, stream)?;
-            }
-
-            row_start += rows;
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_layer_attention(
         &self,
         sess: &Session,
@@ -401,6 +271,7 @@ impl DeepseekV41Rank {
         layer: &DeepseekV41Layer,
         num_seqs: i32,
         num_tokens: i32,
+        max_q_len: i32,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         softmax_scale: f32,
@@ -414,6 +285,7 @@ impl DeepseekV41Rank {
         } else {
             DevicePtr::from_buf(&self.window_rope_cache)
         };
+        let direct_ring_write = max_q_len <= 16;
 
         // ---- MLA Q & Window KV Projections (parallel wkv || wq_a->q_norm->wq_b on QPN8) ----
         self.run_mla_qkv_proj(
@@ -425,25 +297,36 @@ impl DeepseekV41Rank {
             num_tokens,
             stream,
         )?;
-        // Fused 1-launch Attention Prep: Q RoPE + KV RMSNorm(512) + KV RoPE + paged win write!
-        ops_mla::attn_mla_prep_fp16(
-            &OnecatMlaPrepDesc {
+
+        // Fused 1-launch Window Ring Prep: Q RoPE + KV RMSNorm(512) + KV RoPE +
+        // direct win_ring[slot, pos % 144] write on decode/verify (or in-place d_kv_latent on prefill).
+        ops_mla::attn_mla_ring_prep_fp16(
+            &OnecatMlaRingPrepDesc {
                 q_inout: self.d_q_full.as_mut_ptr(),
                 kv_raw_fp16: self.d_kv_latent.as_ptr(),
                 kv_norm_w_fp16: layer.kv_norm.as_ptr(),
-                win_cache_fp16: self.win_kv_caches[layer.win_cache_slot].as_mut_ptr(),
+                kv_normed_out_fp16: if direct_ring_write {
+                    ptr::null_mut()
+                } else {
+                    self.d_kv_latent.as_mut_ptr()
+                },
+                win_ring_fp16: if direct_ring_write {
+                    self.win_ring_caches[layer.win_cache_slot].as_mut_ptr()
+                } else {
+                    ptr::null_mut()
+                },
                 cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
-                block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
                 token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
                     .as_typed_ptr::<i32>(),
+                state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
                 num_tokens,
                 num_q_heads: self.local_q_heads,
                 head_dim: self.head_dim,
-                max_blocks_per_seq,
-                block_size: self.block_size,
+                win_ring_len: DSV41_WIN_RING_LEN,
                 max_position: self.max_rope_pos,
                 norm_eps: DSV41_RMS_EPS,
+                direct_ring_write: i32::from(direct_ring_write),
             },
             stream,
         )?;
@@ -460,11 +343,12 @@ impl DeepseekV41Rank {
             )?;
         }
         if let Some(idx) = &layer.indexer {
-            self.run_mla_indexer(
+            self.run_mla_indexer_dcp(
                 sess,
                 comm,
                 layer,
                 idx,
+                num_seqs,
                 num_tokens,
                 max_kv_len,
                 max_blocks_per_seq,
@@ -472,51 +356,37 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        // ---- Exact MLA Window-128 + Compressed Top-512 + Attn-Sink Attention ----
-        let (comp_ptr, topk_ptr, topk_k) = if layer.ratio > 0 {
-            if let Some(cslot) = layer.comp_cache_slot {
-                (
-                    DevicePtr::from_buf(&self.comp_kv_caches[cslot]),
-                    DevicePtr::from_buf(&self.d_idx_topk),
-                    self.idx_topk,
-                )
-            } else {
-                (DevicePtr::null(), DevicePtr::null(), 0)
-            }
-        } else {
-            (DevicePtr::null(), DevicePtr::null(), 0)
-        };
-
-        // Volta HMMA884 MLA Attention + Fused Inverse Tail-64 RoPE!
-        ops_mla::attn_mla_invrope_fp16(
+        // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
+        self.run_mla_dcp_attention(
             sess,
-            &OnecatMlaAttnDesc {
-                q_fp16: self.d_q_full.as_ptr(),
-                win_cache_fp16: self.win_kv_caches[layer.win_cache_slot].as_ptr(),
-                comp_cache_fp16: comp_ptr.as_ptr(),
-                block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
-                token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
-                    .as_typed_ptr::<i32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                topk_indices: topk_ptr.as_typed_ptr::<i32>(),
-                attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
-                cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
-                max_position: self.max_rope_pos,
-                out_fp16: self.d_attn_out.as_mut_ptr(),
-                workspace: ws_ptr.as_mut_ptr(),
-                workspace_bytes: ws_bytes,
-                num_tokens,
-                num_q_heads: self.local_q_heads,
-                head_dim: self.head_dim,
-                max_blocks_per_seq,
-                block_size: self.block_size,
-                ratio: layer.ratio,
-                window_size: DSV41_SLIDING_WINDOW,
-                topk: topk_k,
-                softmax_scale,
-            },
+            comm,
+            layer,
+            num_tokens,
+            max_blocks_per_seq,
+            direct_ring_write,
+            rope_cache_ptr,
+            softmax_scale,
             stream,
         )?;
+
+        // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
+        if !direct_ring_write {
+            ops_mla::attn_mla_ring_commit_fp16(
+                &OnecatMlaRingCommitDesc {
+                    kv_normed_fp16: self.d_kv_latent.as_ptr(),
+                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_mut_ptr(),
+                    query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
+                        .as_typed_ptr::<i32>(),
+                    state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
+                        .as_typed_ptr::<i32>(),
+                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                    num_seqs,
+                    window_size: DSV41_SLIDING_WINDOW,
+                    win_ring_len: DSV41_WIN_RING_LEN,
+                },
+                stream,
+            )?;
+        }
 
         // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.
         self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;

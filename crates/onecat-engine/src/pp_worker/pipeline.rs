@@ -163,6 +163,8 @@ impl PpCoordinator {
             token_mask_bitmasks,
             want_logprobs,
             top_logprobs,
+            restore_state_copies: Vec::new(),
+            save_state_copies: Vec::new(),
             all_greedy: sub_all_greedy,
             seeds: indices.iter().map(|&i| base.seeds[i]).collect(),
             step_offset: base.step_offset,
@@ -363,6 +365,16 @@ impl PpCoordinator {
                 },
                 top_logprobs: if is_last {
                     step.top_logprobs.clone()
+                } else {
+                    Vec::new()
+                },
+                restore_state_copies: if c_idx == 0 {
+                    step.restore_state_copies.clone()
+                } else {
+                    Vec::new()
+                },
+                save_state_copies: if is_last {
+                    step.save_state_copies.clone()
                 } else {
                     Vec::new()
                 },
@@ -675,6 +687,7 @@ impl PpCoordinator {
                             slot,
                             self.staging_per_slot,
                             lblk,
+                            self.dcp_size,
                         )
                         .ok_or_else(|| {
                             anyhow::anyhow!(
@@ -748,6 +761,8 @@ impl PpCoordinator {
             token_mask_bitmasks: Vec::new(),
             want_logprobs: Vec::new(),
             top_logprobs: Vec::new(),
+            restore_state_copies: Vec::new(),
+            save_state_copies: Vec::new(),
             all_greedy: verify_all_greedy,
             seeds: specs.iter().map(|s| base.seeds[s.0]).collect(),
             step_offset,

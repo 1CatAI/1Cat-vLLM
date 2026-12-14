@@ -19,10 +19,11 @@ use crate::blocks::{
 
 use super::engram_host::load_shared_engram_host;
 use super::types::{
-    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS,
-    DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
-    dsv41_compress_ratio, dsv41_engram_channel, dsv41_is_index_source, dsv41_is_kv_source,
-    dsv41_kv_source_of,
+    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_SOURCE_LAYER,
+    DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
+    DSV41_INDEX_TOPK, DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS,
+    PipelineStageConfig, dsv41_compress_ratio, dsv41_engram_channel, dsv41_is_index_source,
+    dsv41_is_kv_source, dsv41_kv_source_of, dsv41_uses_cand_pruning,
 };
 use super::weights::{BoundStageLayers, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -47,6 +48,8 @@ impl DeepseekV41Rank {
         pp_cfg: Option<PipelineStageConfig>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size.max(1);
+        let dcp_size = plan.dcp_size.max(1).min(tp_size);
+        let dcp_rank = plan.dcp_rank(rank);
         let (pp_recv_comm, pp_send_comm, pp_recv_peer, pp_send_peer, pp_stage, pp_size) =
             match pp_cfg {
                 Some(cfg) => (
@@ -164,17 +167,28 @@ impl DeepseekV41Rank {
 
         let max_batch = resolve_max_batch(plan);
         let dummy_state_slot = max_batch as i32;
-        let total_state_slots = max_batch + 1;
+        let num_prefix_slots = if plan.enable_prefix_cache {
+            DSV41_PREFIX_SNAPSHOT_SLOTS
+        } else {
+            0
+        };
+        let prefix_slot_start = dummy_state_slot + 1;
+        let total_state_slots = max_batch + 1 + num_prefix_slots;
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
-        let idx_score_chunk_rows = max_batch.max(256).min(max_step_tokens);
+        let max_comp_cap = plan.max_context.max(32768);
+        let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 16) + 1024)
+            .min(max_comp_cap)
+            .max((DSV41_CAND_TOPK_BLOCKS as usize) * 8)
+            .next_multiple_of(64);
+        let idx_score_chunk_rows = (24 * 1024 * 1024 / idx_score_stride)
+            .clamp(16, DSV41_DCP_CHUNK_ROWS)
+            .min(max_step_tokens);
         let engram_gather_chunk_rows = max_batch.max(256).min(max_step_tokens);
         let idx_topk = DSV41_INDEX_TOPK;
 
-        // Cross-stage KV mirror / export / topk topology: automatically adapts to BOTH
-        // KV-boundary-aligned `8,12,12,8` packs (export_kv/export_topk=false at layers 8 & 20;
-        // export_topk=false at layer 32!) AND legacy uniform `10,10,10,10` packs!
+        // Cross-stage KV mirror / export / topk / Layer-20 candidate-block topology.
         let mut comp_cache_ratios: Vec<i32> = Vec::new();
         let mut kv_source_to_slot: Vec<(usize, usize)> = Vec::new();
         let import_kv_source = if start_layer > 0
@@ -207,6 +221,13 @@ impl DeepseekV41Rank {
         let export_topk = end_layer < total_layers
             && dsv41_compress_ratio(end_layer) > 0
             && !dsv41_is_index_source(end_layer);
+        let has_cand_source_stage =
+            start_layer <= DSV41_CAND_SOURCE_LAYER && DSV41_CAND_SOURCE_LAYER < end_layer;
+        let has_cand_consumer_stage = (start_layer..end_layer).any(dsv41_uses_cand_pruning);
+        let export_cand_blocks = end_layer < total_layers
+            && start_layer <= DSV41_CAND_SOURCE_LAYER
+            && (end_layer..total_layers).any(dsv41_uses_cand_pruning);
+        let import_cand_blocks = start_layer > DSV41_CAND_SOURCE_LAYER && has_cand_consumer_stage;
 
         let stream = sess.compute_stream();
         let mut engram_channels = Vec::new();
@@ -310,10 +331,9 @@ impl DeepseekV41Rank {
         let d_attn_out = sess.alloc_buffer(max_step_tokens * (q_flat_dim as usize) * 2)?;
         let d_o_mid = sess.alloc_buffer(max_step_tokens * (wo_a_out_dim as usize) * 2)?;
         let has_any_indexer = layers.iter().any(|l| l.indexer.is_some());
+        let idx_q_row = (local_idx_heads as usize) * (idx_dim as usize) * 2;
         let d_idx_q = if has_any_indexer {
-            sess.alloc_buffer(
-                max_step_tokens * (local_idx_heads as usize) * (idx_dim as usize) * 2,
-            )?
+            sess.alloc_buffer(max_step_tokens * idx_q_row)?
         } else {
             sess.alloc_buffer(0)?
         };
@@ -323,13 +343,73 @@ impl DeepseekV41Rank {
         } else {
             sess.alloc_buffer(0)?
         };
-        let idx_max_comp_cols = plan.max_context.max(32768);
+        let d_idx_q_ag = if has_any_indexer && dcp_size > 1 {
+            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * idx_q_row)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+        let d_idx_w_ag = if has_any_indexer && dcp_size > 1 {
+            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * (local_idx_heads as usize) * 4)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
         let d_idx_scores = if has_any_indexer {
-            sess.alloc_buffer(idx_score_chunk_rows * idx_max_comp_cols * 4)?
+            sess.alloc_buffer(idx_score_chunk_rows * idx_score_stride * 2)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+        let d_idx_blk_max = if has_cand_source_stage {
+            sess.alloc_buffer(idx_score_chunk_rows * (idx_score_stride / 8) * 2)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+        let d_idx_owned_lb = if has_any_indexer {
+            sess.alloc_buffer(max_batch * max_blocks_per_seq_cap * 4)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+        let d_idx_owned_counts = if has_any_indexer {
+            sess.alloc_buffer(max_batch * 4)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+        let max_topk_pairs = (DSV41_CAND_TOPK_BLOCKS as usize).max(idx_topk as usize);
+        let d_idx_pairs_local = if has_any_indexer && dcp_size > 1 {
+            sess.alloc_buffer(idx_score_chunk_rows * max_topk_pairs * 8)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+        let d_idx_pairs_ag = if has_any_indexer && dcp_size > 1 {
+            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * max_topk_pairs * 8)?
         } else {
             sess.alloc_buffer(0)?
         };
         let d_idx_topk = sess.alloc_zeroed(max_step_tokens * (idx_topk as usize) * 4, stream)?;
+        let d_cand_blocks = if has_cand_source_stage || has_cand_consumer_stage {
+            sess.alloc_zeroed(
+                max_step_tokens * (DSV41_CAND_TOPK_BLOCKS as usize) * 4,
+                stream,
+            )?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+
+        // Pre-allocated DCP attention scratch buffers (192-tok chunk covers C=32xK=6 in 1 chunk!).
+        let dcp_chunk = DSV41_DCP_CHUNK_ROWS.min(max_step_tokens).max(1);
+        let dcp_o_slice = dcp_chunk * (local_q_heads as usize) * (head_dim as usize) * 2;
+        let dcp_slot_bytes =
+            (dcp_o_slice + dcp_chunk * (local_q_heads as usize) * 4).next_multiple_of(16);
+        let d_dcp_q_ag = if dcp_size > 1 {
+            sess.alloc_buffer(dcp_size * dcp_o_slice)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
+        let d_dcp_o_lse_send = sess.alloc_buffer(dcp_size * dcp_slot_bytes)?;
+        let d_dcp_o_lse_recv = if dcp_size > 1 {
+            sess.alloc_buffer(dcp_size * dcp_size * dcp_slot_bytes)?
+        } else {
+            sess.alloc_buffer(0)?
+        };
 
         let d_router_logits =
             sess.alloc_buffer((max_step_tokens * 4).max(64 * 8) * (num_experts as usize))?;
@@ -368,6 +448,7 @@ impl DeepseekV41Rank {
             import_kv_source.is_some(),
             import_topk,
             idx_topk as usize,
+            import_cand_blocks,
         );
         let send_per_tok = Self::pp_bytes_per_token(
             hidden_size as usize,
@@ -375,6 +456,7 @@ impl DeepseekV41Rank {
             export_kv_source.is_some(),
             export_topk,
             idx_topk as usize,
+            export_cand_blocks,
         );
         let d_pp_recv = if has_recv && pp_size > 1 {
             sess.alloc_zeroed(max_step_tokens * recv_per_tok, stream)?
@@ -469,27 +551,46 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
-        // Allocate paged MLA KV caches safely within actual remaining free VRAM (keeping >= 2 GiB headroom).
-        let bytes_per_win_blk = (block_size as usize) * 512 * 2; // 16 KiB
-        let mut bytes_per_block_total = layers.len() * bytes_per_win_blk;
+        // Allocate fixed 144-token FP16 Sliding Window Rings (~181 MiB/GPU total across 10 layers
+        // incl. 64 prefix snapshots) FIRST, then size DCP-sharded INT8 compressed KV to free VRAM!
+        let win_ring_bytes_per_layer = total_state_slots * (DSV41_WIN_RING_LEN as usize) * 512 * 2;
+        let mut win_ring_caches = Vec::with_capacity(layers.len());
+        for _ in 0..layers.len() {
+            win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes_per_layer, stream)?);
+        }
+
+        // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
+        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row.
+        let mut bytes_per_phys_block = 0usize;
         for &r in &comp_cache_ratios {
             let comp_bs = (block_size / r.max(1)) as usize;
-            bytes_per_block_total += comp_bs * 512 * 2; // compressed latent cache
-            bytes_per_block_total += comp_bs * 128 * 2; // indexer K cache
+            bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
         }
         let dev_info = device_query(sess.device_id())?;
-        // Reserve >=5 GiB on the final stage for DSpark5 sidecar weights + context rings + graphs.
+        // Reserve >=4.5 GiB on the final stage for DSpark5 sidecar weights + context rings + graphs.
         let headroom_bytes: u64 = if has_lm_head {
-            5u64 * 1024 * 1024 * 1024
+            4_831_838_208u64 // 4.5 GiB
         } else {
-            2u64 * 1024 * 1024 * 1024
+            2_147_483_648u64 // 2.0 GiB
         };
         let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
-        let max_safe_blocks = (avail_for_kv as usize) / bytes_per_block_total.max(1);
-        let total_kv_blocks = plan.vram.num_kv_blocks.min(max_safe_blocks).min(20480);
-        onecat_plan::VramBudget::require_blocks(total_kv_blocks, 16)?;
-        let usable_kv_blocks = total_kv_blocks - 1;
+        let max_safe_phys = (avail_for_kv as usize)
+            .checked_div(bytes_per_phys_block)
+            .unwrap_or(65_536);
+        let max_safe_virt = max_safe_phys.saturating_sub(1).saturating_mul(dcp_size);
+        let raw_usable_virt = plan
+            .vram
+            .num_kv_blocks
+            .saturating_sub(1)
+            .min(max_safe_virt)
+            .min(2_500_000);
+        // Align usable virtual blocks to a multiple of `dcp_size` so all shards are balanced.
+        let usable_kv_blocks = (raw_usable_virt / dcp_size) * dcp_size;
+        onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
         let dummy_kv_block = usable_kv_blocks as i32;
+        let phys_usable_blocks = usable_kv_blocks / dcp_size;
+        let phys_dummy_kv_block = phys_usable_blocks as i32;
+        let total_phys_blocks = phys_usable_blocks + 1;
 
         let mut step_io = StepDeviceStaging::alloc(
             sess,
@@ -513,16 +614,16 @@ impl DeepseekV41Rank {
             false
         };
 
-        let mut win_kv_caches = Vec::with_capacity(layers.len());
-        for _ in 0..layers.len() {
-            win_kv_caches.push(sess.alloc_zeroed(total_kv_blocks * bytes_per_win_blk, stream)?);
-        }
-        let mut comp_kv_caches = Vec::with_capacity(comp_cache_ratios.len());
-        let mut k_idx_caches = Vec::with_capacity(comp_cache_ratios.len());
+        let mut comp_kv_i8 = Vec::with_capacity(comp_cache_ratios.len());
+        let mut comp_kv_scales = Vec::with_capacity(comp_cache_ratios.len());
+        let mut k_idx_i8 = Vec::with_capacity(comp_cache_ratios.len());
+        let mut k_idx_scales = Vec::with_capacity(comp_cache_ratios.len());
         for &r in &comp_cache_ratios {
             let comp_bs = (block_size / r.max(1)) as usize;
-            comp_kv_caches.push(sess.alloc_zeroed(total_kv_blocks * comp_bs * 512 * 2, stream)?);
-            k_idx_caches.push(sess.alloc_zeroed(total_kv_blocks * comp_bs * 128 * 2, stream)?);
+            comp_kv_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 512, stream)?);
+            comp_kv_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 8 * 4, stream)?);
+            k_idx_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 128, stream)?);
+            k_idx_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 2 * 4, stream)?);
         }
 
         ops_mem::stream_sync(stream)?;
@@ -530,19 +631,24 @@ impl DeepseekV41Rank {
             rank,
             pp_stage,
             pp_size,
+            dcp_size,
             start_layer,
             end_layer,
             local_q_heads,
             usable_kv_blocks,
+            phys_kv_blocks = total_phys_blocks,
             kv_tokens = usable_kv_blocks * (block_size as usize),
+            num_prefix_slots,
             has_stage_engram,
             has_vision,
             import_kv = import_kv_source.is_some(),
             import_topk,
+            import_cand_blocks,
             export_kv = export_kv_source.is_some(),
             export_topk,
+            export_cand_blocks,
             qpn8_prepacked_count,
-            "initialized exact DeepseekV41Rank"
+            "initialized exact DeepseekV41Rank (INT8+DCP+Ring+L20Prune)"
         );
 
         let mut accel = plan.accel.clone();
@@ -557,6 +663,8 @@ impl DeepseekV41Rank {
             _arena: arena,
             rank,
             tp_size,
+            dcp_size,
+            dcp_rank,
             pp_stage,
             pp_size,
             start_layer,
@@ -569,8 +677,10 @@ impl DeepseekV41Rank {
             accel,
             import_kv_source,
             import_topk,
+            import_cand_blocks,
             export_kv_source,
             export_topk,
+            export_cand_blocks,
             vocab_size,
             hidden_size,
             hc_count,
@@ -591,11 +701,15 @@ impl DeepseekV41Rank {
             block_size,
             max_rope_pos,
             dummy_state_slot,
+            prefix_slot_start,
+            num_prefix_slots,
             graph_max_kv_len,
             idx_score_chunk_rows,
+            idx_score_stride,
             engram_gather_chunk_rows,
             usable_kv_blocks,
             dummy_kv_block,
+            phys_dummy_kv_block,
             embed_tokens,
             final_norm,
             lm_head,
@@ -604,9 +718,11 @@ impl DeepseekV41Rank {
             engram_channels,
             window_rope_cache,
             compressed_rope_cache,
-            win_kv_caches,
-            comp_kv_caches,
-            k_idx_caches,
+            win_ring_caches,
+            comp_kv_i8,
+            comp_kv_scales,
+            k_idx_i8,
+            k_idx_scales,
             comp_cache_ratios,
             c2_partial_states,
             c2_verify_hists,
@@ -635,8 +751,19 @@ impl DeepseekV41Rank {
             d_idx_q,
             d_idx_k,
             d_idx_q_weights,
+            d_idx_q_ag,
+            d_idx_w_ag,
             d_idx_scores,
+            d_idx_blk_max,
+            d_idx_owned_lb,
+            d_idx_owned_counts,
+            d_idx_pairs_local,
+            d_idx_pairs_ag,
             d_idx_topk,
+            d_cand_blocks,
+            d_dcp_q_ag,
+            d_dcp_o_lse_send,
+            d_dcp_o_lse_recv,
             d_router_logits,
             d_expert_ids,
             d_expert_weights,

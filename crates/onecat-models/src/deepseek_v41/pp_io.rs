@@ -5,12 +5,12 @@ use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentWriteDesc, OnecatStream};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, OnecatStream};
 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::types::PP_RING_SLOTS;
+use super::types::{DSV41_CAND_TOPK_BLOCKS, PP_RING_SLOTS};
 
 impl DeepseekV41Rank {
     #[inline]
@@ -20,6 +20,7 @@ impl DeepseekV41Rank {
         has_kv_mirror: bool,
         has_topk: bool,
         topk: usize,
+        has_cand_blocks: bool,
     ) -> usize {
         let mut bytes = hc_count * hidden_size * 4 + 4 * 4;
         if has_kv_mirror {
@@ -27,6 +28,9 @@ impl DeepseekV41Rank {
         }
         if has_topk {
             bytes += topk * 4;
+        }
+        if has_cand_blocks {
+            bytes += (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
         }
         bytes
     }
@@ -91,6 +95,7 @@ impl DeepseekV41Rank {
             self.import_kv_source.is_some(),
             self.import_topk,
             self.idx_topk as usize,
+            self.import_cand_blocks,
         )
     }
 
@@ -115,6 +120,7 @@ impl DeepseekV41Rank {
                 self.export_kv_source.is_some(),
                 self.export_topk,
                 self.idx_topk as usize,
+                self.export_cand_blocks,
             )
     }
 
@@ -309,10 +315,12 @@ impl DeepseekV41Rank {
             if let Some((_, ratio, comp_slot, idx_slot)) = self.import_kv_source {
                 let kv_bytes = (num_tokens as usize) * 512 * 2;
                 let ik_bytes = (num_tokens as usize) * 128 * 2;
-                ops_mla::attn_paged_latent_write_fp16(
-                    &OnecatPagedLatentWriteDesc {
+                ops_mla::attn_paged_latent_write_int8(
+                    &OnecatPagedLatentInt8WriteDesc {
                         src_fp16: DevicePtr::from_buf_offset(&self.d_pp_recv, off).as_ptr(),
-                        kv_cache_fp16: self.comp_kv_caches[comp_slot].as_mut_ptr(),
+                        kv_cache_i8: self.comp_kv_i8[comp_slot].as_mut_ptr(),
+                        kv_scales_fp32: DeviceMutPtr::from_buf(&self.comp_kv_scales[comp_slot])
+                            .as_typed_mut_ptr::<f32>(),
                         block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
                             .as_typed_ptr::<i32>(),
                         token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
@@ -324,14 +332,20 @@ impl DeepseekV41Rank {
                         block_size: self.block_size,
                         ratio,
                         dim: 512,
+                        dcp_size: self.dcp_size as i32,
+                        dcp_rank: self.dcp_rank as i32,
+                        virtual_dummy_block: self.dummy_kv_block,
+                        phys_dummy_block: self.phys_dummy_kv_block,
                     },
                     stream,
                 )?;
                 off += kv_bytes;
-                ops_mla::attn_paged_latent_write_fp16(
-                    &OnecatPagedLatentWriteDesc {
+                ops_mla::attn_paged_latent_write_int8(
+                    &OnecatPagedLatentInt8WriteDesc {
                         src_fp16: DevicePtr::from_buf_offset(&self.d_pp_recv, off).as_ptr(),
-                        kv_cache_fp16: self.k_idx_caches[idx_slot].as_mut_ptr(),
+                        kv_cache_i8: self.k_idx_i8[idx_slot].as_mut_ptr(),
+                        kv_scales_fp32: DeviceMutPtr::from_buf(&self.k_idx_scales[idx_slot])
+                            .as_typed_mut_ptr::<f32>(),
                         block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
                             .as_typed_ptr::<i32>(),
                         token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
@@ -343,6 +357,10 @@ impl DeepseekV41Rank {
                         block_size: self.block_size,
                         ratio,
                         dim: 128,
+                        dcp_size: self.dcp_size as i32,
+                        dcp_rank: self.dcp_rank as i32,
+                        virtual_dummy_block: self.dummy_kv_block,
+                        phys_dummy_block: self.phys_dummy_kv_block,
                     },
                     stream,
                 )?;
@@ -354,6 +372,16 @@ impl DeepseekV41Rank {
                     DeviceMutPtr::from_buf(&self.d_idx_topk),
                     DevicePtr::from_buf_offset(&self.d_pp_recv, off),
                     tk_bytes,
+                    stream,
+                )?;
+                off += tk_bytes;
+            }
+            if self.import_cand_blocks {
+                let cb_bytes = (num_tokens as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf(&self.d_cand_blocks),
+                    DevicePtr::from_buf_offset(&self.d_pp_recv, off),
+                    cb_bytes,
                     stream,
                 )?;
             }
@@ -371,6 +399,15 @@ impl DeepseekV41Rank {
                     DeviceMutPtr::from_buf(&self.d_idx_topk),
                     0,
                     tk_bytes,
+                    stream,
+                )?;
+            }
+            if self.import_cand_blocks {
+                let cb_bytes = (num_tokens as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
+                ops_mem::memset_async(
+                    DeviceMutPtr::from_buf(&self.d_cand_blocks),
+                    0xFF,
+                    cb_bytes,
                     stream,
                 )?;
             }
@@ -426,6 +463,16 @@ impl DeepseekV41Rank {
                     DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
                     DevicePtr::from_buf(&self.d_idx_topk),
                     tk_bytes,
+                    stream,
+                )?;
+                off += tk_bytes;
+            }
+            if self.export_cand_blocks {
+                let cb_bytes = (num_tokens as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
+                    DevicePtr::from_buf(&self.d_cand_blocks),
+                    cb_bytes,
                     stream,
                 )?;
             }

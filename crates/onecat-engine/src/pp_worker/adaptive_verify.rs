@@ -8,9 +8,9 @@ use super::wire::{PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE};
 /// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..16`).
 pub(super) const DSPARK_MAX_CONCURRENCY: usize = 16;
 
-/// Number of reserved physical staging blocks per sequence slot so cross-round prelaunch
-/// NEVER aborts when crossing 16-token KV block boundaries while prior blocks drain.
-pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 4;
+/// Number of reserved physical staging blocks per sequence slot (multiple of DCP=4 so each slot
+/// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
+pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 
 /// `#1690` batch-adaptive draft-width breakpoints `(min_total_batch, draft_k)`:
 /// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2` (`verify_k = 1 + draft_k`).
@@ -141,13 +141,15 @@ impl SpecSlotState {
     }
 
     /// Allocates an unused physical staging block from `[staging_base + slot * cap .. + cap]`
-    /// in round-robin order without evicting still-live staged logical blocks.
+    /// without evicting still-live staged logical blocks. Under `dcp_size > 1`, prefers a candidate
+    /// whose DCP shard matches `lblk % dcp_size` so later `sblk -> real_blk` copies stay local.
     pub(super) fn allocate_staging_block(
         &mut self,
         staging_base: i32,
         slot: i32,
         cap: usize,
         lblk: usize,
+        dcp_size: usize,
     ) -> Option<i32> {
         if let Some(existing) = self.staged_block_for(lblk) {
             return Some(existing);
@@ -156,6 +158,21 @@ impl SpecSlotState {
             return None;
         }
         let base = staging_base + slot * (cap as i32);
+        let dcp = dcp_size.max(1);
+        if dcp > 1 {
+            let want_shard = lblk % dcp;
+            for off in 0..cap {
+                let idx = (self.staging_parity + off) % cap;
+                let cand = base + (idx as i32);
+                if (cand as usize) % dcp == want_shard
+                    && !self.staged_blocks.iter().any(|&(_, sb)| sb == cand)
+                {
+                    self.staging_parity = (idx + 1) % cap;
+                    self.staged_blocks.push((lblk, cand));
+                    return Some(cand);
+                }
+            }
+        }
         for off in 0..cap {
             let idx = (self.staging_parity + off) % cap;
             let cand = base + (idx as i32);

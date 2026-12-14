@@ -305,6 +305,8 @@ mod tests {
                 token_mask_bitmasks: Vec::new(),
                 want_logprobs: Vec::new(),
                 top_logprobs: Vec::new(),
+                restore_state_copies: Vec::new(),
+                save_state_copies: Vec::new(),
                 all_greedy: false,
                 seeds: vec![99],
                 step_offset: 7,
@@ -368,6 +370,8 @@ mod tests {
                 token_mask_bitmasks: token_mask_bitmasks.clone(),
                 want_logprobs: want_logprobs.clone(),
                 top_logprobs: top_logprobs.clone(),
+                restore_state_copies: vec![(65, 0), (66, 2)],
+                save_state_copies: vec![(0, 67)],
                 all_greedy: true,
                 seeds: vec![1234, u64::MAX, 987],
                 step_offset: 88,
@@ -394,6 +398,8 @@ mod tests {
         assert_eq!(dec.step.token_mask_bitmasks, token_mask_bitmasks);
         assert_eq!(dec.step.want_logprobs, want_logprobs);
         assert_eq!(dec.step.top_logprobs, top_logprobs);
+        assert_eq!(dec.step.restore_state_copies, vec![(65, 0), (66, 2)]);
+        assert_eq!(dec.step.save_state_copies, vec![(0, 67)]);
         assert_eq!(dec.step.logit_bias.len(), logit_bias.len());
         for (got_seq, exp_seq) in dec.step.logit_bias.iter().zip(logit_bias.iter()) {
             assert_eq!(got_seq.len(), exp_seq.len());
@@ -427,6 +433,8 @@ mod tests {
                 token_mask_bitmasks: Vec::new(),
                 want_logprobs: Vec::new(),
                 top_logprobs: Vec::new(),
+                restore_state_copies: Vec::new(),
+                save_state_copies: Vec::new(),
                 all_greedy: true,
                 seeds: vec![42],
                 step_offset: 1,

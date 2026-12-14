@@ -72,7 +72,7 @@ pub(super) fn execute_pp_rank_step(
         }
     }
     if !frame.kv_copy_src.is_empty() {
-        runner.copy_kv_blocks(&frame.kv_copy_src, &frame.kv_copy_dst, stream)?;
+        runner.copy_kv_blocks(tp_comm, &frame.kv_copy_src, &frame.kv_copy_dst, stream)?;
     }
 
     let step = &frame.step;
@@ -130,6 +130,10 @@ pub(super) fn execute_pp_rank_step(
                 }
             }
         }
+    }
+
+    if !step.restore_state_copies.is_empty() {
+        runner.restore_gdn_states(&step.restore_state_copies, stream)?;
     }
 
     // Record completion of pinned host->device metadata copies BEFORE forward so the next
@@ -232,6 +236,9 @@ pub(super) fn execute_pp_rank_step(
         if is_verify && runner.has_c2_states() {
             runner.snapshot_verify_c2_by_slot(&step.input.state_slots, verify_k, stream)?;
         }
+        if !step.save_state_copies.is_empty() {
+            runner.save_gdn_states(&step.save_state_copies, stream)?;
+        }
         if !is_async_xfer
             || (rank == 0 && !used_send_ring && runner.pp_send_nbytes(xfer_tokens) > 0)
         {
@@ -247,9 +254,12 @@ pub(super) fn execute_pp_rank_step(
         return Ok(StageStepReply::Empty);
     }
 
-    // Last stage (Stage PP-1): snapshot C2 if any (no-op on Stage 3), then sample / DSpark5.
+    // Last stage (Stage PP-1): snapshot C2 if any (no-op on Stage 3), save prefix tail states, then sample / DSpark5.
     if is_verify && runner.has_c2_states() {
         runner.snapshot_verify_c2_by_slot(&step.input.state_slots, verify_k, stream)?;
+    }
+    if !step.save_state_copies.is_empty() {
+        runner.save_gdn_states(&step.save_state_copies, stream)?;
     }
     if !step.input.reset_state_slots.is_empty() {
         reset_sparse_slots_tls(&step.input.reset_state_slots);

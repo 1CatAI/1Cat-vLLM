@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — L2 Capability-Family SM70 C ABI: MLA Window Ring,
+// Per-64-Group INT8 Paged Latent KV, DCP-Sharded HMMA884 Indexer & Candidate
+// Pruning, and DCP-Sharded INT8 MLA Attention + LSE/InvRoPE Combine.
+#ifndef ONECAT_OPS_ATTENTION_MLA_H
+#define ONECAT_OPS_ATTENTION_MLA_H
+
+#include "onecat/types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---- Sliding Window FP16 Ring Prep & Prefill Tail Commit ----
+
+typedef struct OnecatMlaRingPrepDesc {
+  void* q_inout;                   // [num_tokens, num_q_heads, head_dim] FP16
+  const void* kv_raw_fp16;         // [num_tokens, 512] FP16 (may alias kv_normed_out_fp16)
+  const void* kv_norm_w_fp16;      // [512] FP16
+  void* kv_normed_out_fp16;        // Optional [num_tokens, 512] FP16
+  void* win_ring_fp16;             // Optional [total_slots, win_ring_len, 512] FP16
+  const float* cos_sin_cache;      // [max_position, 64] FP32
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* state_slots;      // [num_seqs]
+  const int32_t* positions;        // [num_tokens]
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t head_dim;
+  int32_t win_ring_len;
+  int32_t max_position;
+  float norm_eps;
+  int32_t direct_ring_write;       // 1: write win_ring directly (max_q_len <= 16); 0: defer to commit
+} OnecatMlaRingPrepDesc;
+
+OnecatStatus onecat_attn_mla_ring_prep_fp16(const OnecatMlaRingPrepDesc* desc,
+                                            OnecatStream stream);
+
+typedef struct OnecatMlaRingCommitDesc {
+  const void* kv_normed_fp16;      // [num_tokens, 512] FP16
+  void* win_ring_fp16;             // [total_slots, win_ring_len, 512] FP16
+  const int32_t* query_start_loc;  // [num_seqs + 1]
+  const int32_t* state_slots;      // [num_seqs]
+  const int32_t* positions;        // [num_tokens]
+  int32_t num_seqs;
+  int32_t window_size;
+  int32_t win_ring_len;
+} OnecatMlaRingCommitDesc;
+
+OnecatStatus onecat_attn_mla_ring_commit_fp16(
+    const OnecatMlaRingCommitDesc* desc, OnecatStream stream);
+
+// ---- Per-64-Group Symmetric INT8 Paged Latent Write & Byte Block Copy ----
+
+typedef struct OnecatPagedLatentInt8WriteDesc {
+  const void* src_fp16;            // [num_tokens, dim] FP16
+  void* kv_cache_i8;               // [phys_blocks, comp_bs, dim] INT8
+  float* kv_scales_fp32;           // [phys_blocks, comp_bs, dim / 64] FP32
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] virtual block IDs
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* positions;        // [num_tokens]
+  int32_t num_tokens;
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t ratio;                   // 1 or 2
+  int32_t dim;                     // 512 or 128 (multiple of 64)
+  int32_t dcp_size;                // 1, 2, 4, 8
+  int32_t dcp_rank;                // [0, dcp_size)
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+} OnecatPagedLatentInt8WriteDesc;
+
+OnecatStatus onecat_attn_paged_latent_write_int8(
+    const OnecatPagedLatentInt8WriteDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_kv_block_copy_bytes(void* cache_bytes,
+                                        const int32_t* src_vblocks,
+                                        const int32_t* dst_vblocks,
+                                        int32_t num_pairs,
+                                        int32_t bytes_per_block,
+                                        int32_t dcp_size, int32_t dcp_rank,
+                                        int32_t virtual_dummy_block,
+                                        int32_t phys_dummy_block,
+                                        OnecatStream stream);
+
+// ---- DCP-Sharded INT8 HMMA884 MLA Indexer + Two-Stage Candidate Pruning ----
+
+typedef struct OnecatMlaIndexInt8Desc {
+  const void* q_idx_fp16;          // [num_rows, idx_heads, 128] or [dcp_size, num_rows, H/dcp, 128]
+  const void* k_idx_cache_i8;      // [phys_blocks, page_size_comp, 128] INT8
+  const float* k_idx_scales_fp32;  // [phys_blocks, page_size_comp, 2] FP32
+  const float* q_weights_fp32;     // [num_rows, idx_heads] or [dcp_size, num_rows, H/dcp]
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] virtual block IDs
+  const int32_t* token_to_seq;     // [num_rows]
+  const int32_t* positions;        // [num_rows]
+  const int32_t* cand_blocks;      // Optional [num_rows, num_cand_blocks] global 8-tok block IDs
+  void* out_scores_fp16;           // [num_rows, score_stride] FP16
+  void* out_blk_max_fp16;          // Optional [num_rows, score_stride / 8] FP16 (ratio == 1)
+  int32_t* out_owned_lb;           // Mode A: [num_seqs, max_owned_blocks] compacted logical blocks
+  int32_t* out_owned_counts;       // Mode A: [num_seqs] count of owned logical blocks
+  int32_t num_seqs;
+  int32_t num_rows;
+  int32_t idx_heads;               // 8 or 32
+  int32_t page_size_comp;          // block_size / ratio (8 or 16)
+  int32_t max_blocks_per_seq;
+  int32_t max_owned_blocks;
+  int32_t ratio;                   // 1 or 2
+  int32_t max_comp_len;
+  int32_t score_stride;
+  int32_t num_cand_blocks;         // Mode B count (e.g. 2048); 0 in Mode A
+  int32_t dcp_size;                // 1, 2, 4, 8
+  int32_t dcp_rank;                // [0, dcp_size)
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+  int32_t q_is_ag_layout;          // 0: [num_rows, H, 128]; 1: [dcp_size, num_rows, H/dcp, 128]
+} OnecatMlaIndexInt8Desc;
+
+OnecatStatus onecat_attn_mla_index_score_int8_dcp(
+    OnecatSession sess, const OnecatMlaIndexInt8Desc* desc,
+    OnecatStream stream);
+
+typedef struct OnecatMlaTopkLocalDesc {
+  const void* scores_fp16;         // [num_rows, score_stride] FP16
+  const int32_t* token_to_seq;     // [num_rows]
+  const int32_t* positions;        // [num_rows]
+  const int32_t* owned_lb;         // Mode A: [num_seqs, max_owned_blocks]
+  const int32_t* owned_counts;     // Mode A: [num_seqs]
+  const int32_t* cand_blocks;      // Mode B: [num_rows, num_cand_blocks] (NULL in Mode A)
+  int32_t* out_topk_i32;           // Optional [num_rows, topk] global IDs (-1 padded)
+  uint64_t* out_pairs_u64;         // Optional [num_rows, topk] packed (ordered_u16 << 32 | id)
+  int32_t num_rows;
+  int32_t score_stride;
+  int32_t max_owned_blocks;
+  int32_t page_size_comp;          // 8 or 16 (tokens), or 2 (8-tok blocks when elem_group_size == 8)
+  int32_t ratio;                   // 1 or 2
+  int32_t elem_group_size;         // 1 (tokens) or 8 (8-tok candidate blocks)
+  int32_t num_cand_blocks;         // Mode B count (0 in Mode A)
+  int32_t topk;                    // 512 or 2048
+} OnecatMlaTopkLocalDesc;
+
+OnecatStatus onecat_attn_mla_index_topk_local(
+    const OnecatMlaTopkLocalDesc* desc, OnecatStream stream);
+
+typedef struct OnecatMlaTopkMergeDesc {
+  const uint64_t* gathered_pairs_u64;  // [dcp_size, num_rows, topk]
+  int32_t* out_topk_i32;               // [num_rows, topk] global IDs (-1 padded)
+  int32_t num_rows;
+  int32_t dcp_size;                    // 2, 4, 8
+  int32_t topk;                        // 512 or 2048
+  int32_t sort_ascending;              // 1: sort valid global IDs ascending
+} OnecatMlaTopkMergeDesc;
+
+OnecatStatus onecat_attn_mla_index_topk_merge(
+    const OnecatMlaTopkMergeDesc* desc, OnecatStream stream);
+
+// ---- DCP-Sharded INT8 MLA Attention + FP32 LSE / Sink / InvRoPE Combine ----
+
+typedef struct OnecatMlaDcpInt8AttnDesc {
+  const void* q_fp16;              // [dcp_size, num_tokens, local_q_heads, 512] FP16
+  const void* win_ring_fp16;       // [total_slots, win_ring_len, 512] FP16
+  const void* kv_normed_fp16;      // Optional [total_step_tokens, 512] FP16 (prefill wp >= first_pos)
+  const void* comp_cache_i8;       // Optional [phys_blocks, comp_bs, 512] INT8
+  const float* comp_scales_fp32;   // Optional [phys_blocks, comp_bs, 8] FP32
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] virtual block IDs
+  const int32_t* token_to_seq;     // [num_tokens] (current chunk slice)
+  const int32_t* query_start_loc;  // [num_seqs + 1] (full step)
+  const int32_t* state_slots;      // [num_seqs]
+  const int32_t* positions;        // [total_step_tokens] (full step; chunk begins at token_offset)
+  const int32_t* topk_indices;     // Optional [num_tokens, topk] global comp indices
+  void* out_local_fp16;            // [dcp_size] slots @ peer_stride_bytes: [num_tokens, local_q_heads, 512]
+  float* lse_local_fp32;           // [dcp_size] slots @ peer_stride_bytes: [num_tokens, local_q_heads]
+  void* workspace;                 // Split-K scratch
+  size_t workspace_bytes;
+  int64_t peer_stride_bytes;
+  int32_t num_tokens;
+  int32_t token_offset;
+  int32_t local_q_heads;
+  int32_t head_dim;
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t ratio;                   // 0, 1, or 2
+  int32_t window_size;             // 128
+  int32_t win_ring_len;            // 144
+  int32_t topk;                    // 512 (or 0 when ratio == 0)
+  int32_t dcp_size;                // 1, 2, 4, 8
+  int32_t dcp_rank;                // [0, dcp_size)
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+  float softmax_scale;
+} OnecatMlaDcpInt8AttnDesc;
+
+OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
+                                      const OnecatMlaDcpInt8AttnDesc* desc,
+                                      OnecatStream stream);
+
+typedef struct OnecatMlaDcpCombineDesc {
+  const void* out_partials_fp16;   // Shard 0 base (stride peer_stride_bytes across shards)
+  const float* lse_partials_fp32;  // Shard 0 LSE base (stride peer_stride_bytes across shards)
+  const float* attn_sink_fp32;     // [num_q_heads] FP32
+  const float* cos_sin_cache;      // Optional [max_position, 64] FP32
+  const int32_t* positions;        // [num_tokens] (current chunk slice)
+  void* out_fp16;                  // [num_tokens, H, 512] or [2, out_group_stride_tokens, 8, 512]
+  int64_t peer_stride_bytes;
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t head_dim;
+  int32_t num_shards;
+  int32_t max_position;
+  int32_t group2_layout;
+  int32_t out_group_stride_tokens;
+  int32_t out_token_offset;
+} OnecatMlaDcpCombineDesc;
+
+OnecatStatus onecat_attn_mla_dcp_combine_invrope(
+    const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // ONECAT_OPS_ATTENTION_MLA_H

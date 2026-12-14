@@ -201,9 +201,9 @@ impl ModelRunner for DeepseekV41Rank {
         let GraphCaptureDims {
             num_seqs,
             num_tokens,
+            max_q_len,
             max_kv_len,
             max_blocks_per_seq,
-            ..
         } = dims;
         // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
         let single_stage = self.is_first_stage() && self.is_last_stage();
@@ -313,13 +313,14 @@ impl ModelRunner for DeepseekV41Rank {
                 )?;
             }
 
-            // ---- MLA Attention (Q/KV + Compressor + Indexer + Window/Comp Attn + wo_a/wo_b + AR) ----
+            // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b + AR) ----
             self.run_layer_attention(
                 sess,
                 comm,
                 layer,
                 num_seqs,
                 num_tokens,
+                max_q_len,
                 max_kv_len,
                 max_blocks_per_seq,
                 softmax_scale,
@@ -455,6 +456,22 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn usable_gdn_slots(&self) -> usize {
         self.step_io.max_batch
+    }
+
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.num_prefix_slots
+    }
+
+    fn gdn_prefix_slot_start(&self) -> i32 {
+        self.prefix_slot_start
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.copy_prefix_state_slots(copies, stream)
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.copy_prefix_state_slots(copies, stream)
     }
 
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
