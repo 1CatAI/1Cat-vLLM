@@ -137,6 +137,39 @@ def detect_sm70_model_family(model_config: Any) -> str:
     return "generic_sm70"
 
 
+_QWEN4_MOE_ARCHITECTURES = frozenset(
+    {
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+    }
+)
+
+
+def is_qwen4_moe_model(model_config: Any) -> bool:
+    """True when the target is Qwen4-MoE rather than Qwen4Exp/Flash-Next."""
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    if architectures & _QWEN4_MOE_ARCHITECTURES:
+        return True
+    text = getattr(model_config, "hf_text_config", None)
+    model_type = str(getattr(text, "model_type", "") or "").lower()
+    return "qwen4_moe" in model_type
+
+
+def _model_vocab_size(model_config: Any) -> int:
+    text = getattr(model_config, "hf_text_config", None)
+    for candidate in (
+        getattr(text, "vocab_size", None),
+        getattr(model_config, "vocab_size", None),
+    ):
+        try:
+            value = int(candidate or 0)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return 0
+
+
 def _infer_draft_method(draft_model_path: str) -> str | None:
     """Best-effort inference of speculative method from a local draft config.json."""
     try:
@@ -311,18 +344,12 @@ def resolve_sm70_auto_profile(
         in ("1", "true", "yes", "on")
     )
     _text_cfg_spec = getattr(model_config, "hf_text_config", None)
-    _is_qwen4_moe_spec = bool(
-        set(getattr(model_config, "architectures", ()) or ())
-        & {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}
-        or "qwen4_moe" in str(getattr(_text_cfg_spec, "model_type", "") or "").lower()
-    )
+    _is_qwen4_moe_spec = is_qwen4_moe_model(model_config)
     if (
         spec_cfg is None
         and not has_spec_cli
-        and (
-            (family == "qwen38_27b" and not getattr(model_config, "is_moe", False))
-            or (family == "qwen38_flash_next" and _is_qwen4_moe_spec)
-        )
+        and family == "qwen38_27b"
+        and not getattr(model_config, "is_moe", False)
         and is_server
         and not mtp_opt_out
         and "speculative_config" not in explicit_flags
@@ -343,6 +370,28 @@ def resolve_sm70_auto_profile(
             }
             engine_args.speculative_config = spec_cfg
             report.applied_defaults["speculative_config"] = "mtp4"
+    elif (
+        spec_cfg is None
+        and not has_spec_cli
+        and family == "qwen38_flash_next"
+        and _is_qwen4_moe_spec
+        and is_server
+        and not mtp_opt_out
+        and "speculative_config" not in explicit_flags
+    ):
+        # Native Qwen4-MoE MTP plus the SM70 greedy/local-argmax and
+        # 147456-id hot-vocab defaults produced deterministic garbage
+        # (#1741). Require an explicit --speculative-config.
+        text_cfg = _text_cfg_spec
+        mtp_layers = int(
+            getattr(text_cfg, "mtp_num_hidden_layers", 0)
+            or getattr(text_cfg, "num_nextn_predict_layers", 0)
+            or 0
+        )
+        if mtp_layers > 0:
+            report.degradations.append(
+                "qwen4_moe: skipped auto MTP4; pass --speculative-config to opt in"
+            )
     elif (
         spec_cfg is None
         and family == "inkling2"
@@ -685,11 +734,7 @@ def resolve_sm70_auto_profile(
             _apply_kc("qsa_host_kv_draft_dtype", "int8_per_token_head", "float16")
             _apply_kc("qsa_host_kv_hot_dtype", "int8_per_token_head", "auto")
             _apply_kc("qsa_host_kv_trim_warmup_cache", True, None)
-        is_qwen4_moe = bool(
-            set(getattr(model_config, "architectures", ()) or ())
-            & {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}
-            or "qwen4_moe" in str(getattr(text, "model_type", "") or "").lower()
-        )
+        is_qwen4_moe = _is_qwen4_moe_spec
         spec_cfg_cur = getattr(engine_args, "speculative_config", None)
         is_dflash_spec = isinstance(spec_cfg_cur, dict) and spec_cfg_cur.get(
             "method"
@@ -765,15 +810,20 @@ def resolve_sm70_auto_profile(
                         ] = v
             _apply_kc("qsa_dense_short_context", True, False)
         if vram_tier == "32gb" and tp in (2, 4) and not is_dflash_spec:
-            # Lossless on target verification (full 248K FP16 head); trims
-            # draft-only QPN8 lm_head GEMM. For Qwen4 tiktoken.model, Chinese
-            # BPE IDs span up to ~144K, so keep 147456 (36864 rows/rank @ TP4:
-            # 100% EN+ZH+Code coverage, 40.6% smaller draft head, zero acc_len drop).
+            # Draft-only trim. Never auto-apply a hot table smaller than the
+            # model vocab: Qwen4 BPE is 248320, and 147456 plus greedy
+            # local-argmax corrupted native MTP (#1741). Explicit
+            # kernel_config.sm70_draft_hot_vocab still opts in.
+            vocab = _model_vocab_size(model_config)
             if is_qwen4_moe:
-                _apply_kc("sm70_draft_hot_vocab", 147456, 0)
-                _apply_kc("sm70_draft_hot_vocab_ids", "qwen4_bpe_special", "")
+                hot, ids = 147456, "qwen4_bpe_special"
+                if vocab > 0 and hot >= vocab:
+                    _apply_kc("sm70_draft_hot_vocab", hot, 0)
+                    _apply_kc("sm70_draft_hot_vocab_ids", ids, "")
             else:
-                _apply_kc("sm70_draft_hot_vocab", 65536, 0)
+                hot = 65536
+                if vocab <= 0 or hot >= vocab:
+                    _apply_kc("sm70_draft_hot_vocab", hot, 0)
 
         if tp == 4 and hw.interconnect == "nvlink" and is_sharded_hc_shape:
             if hw.tp4_nvlink_hc_qualified is False:
