@@ -248,6 +248,8 @@ def test_auto_profile_flash_next_tiers_and_pcie_degradation(
     assert args_hi.speculative_config["method"] == "mtp"
     assert args_hi.speculative_config["num_speculative_tokens"] == 5
     assert os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == "spawn"
+    # Flash-Next keeps the stepped concurrent-prefill cap.
+    assert getattr(args_hi, "split_mtp_flat_prefill_cap", 0) == 0
 
     # 4x16GB NVLink host with hidden_size=2560 retains 2048/4 bounds
     args_16g_nvlink = _make_engine_args()
@@ -723,6 +725,92 @@ def test_auto_profile_qwen4_35b_dflash2_zero_config_16gb_and_32gb(
     assert cfg_32g.max_model_len == 262144
     assert args_32g.max_num_batched_tokens == 8192
     assert args_32g.max_num_seqs == 8
+
+    # Prefill beside resident decoders: one flat cap at every context length
+    # on the tier it was measured on, the stepped cap elsewhere.
+    assert args_32g.split_mtp_flat_prefill_cap == 3072
+    assert getattr(args_16g, "split_mtp_flat_prefill_cap", 0) == 0
+    assert getattr(args_16g_pcie, "split_mtp_flat_prefill_cap", 0) == 0
+
+    # Either cap named on the command line keeps the stepped cap, also when
+    # the flat one names its default: that is the switch back.
+    for name, value in (
+        ("split_mtp_flat_prefill_cap", 0),
+        ("split_mtp_prefill_cap", 1024),
+        ("split_mtp_prefill_cap", 2048),
+    ):
+        args_32g_stepped = _make_engine_args(
+            max_model_len=None,
+            language_model_only=False,
+            speculative_config={"model": str(draft_dir)},
+            **{name: value},
+        )
+        resolve_sm70_auto_profile(
+            args_32g_stepped,
+            _make_qwen4_cfg(),
+            usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+            hardware=_make_hw(gpu_count=4, vram_gib=32.0, interconnect="nvlink"),
+            argv=[
+                "/models/Qwen4-35B-A3B-NVFP4",
+                "-tp",
+                "4",
+                "--" + name.replace("_", "-"),
+                str(value),
+            ],
+        )
+        assert getattr(args_32g_stepped, "split_mtp_flat_prefill_cap", 0) == 0
+        assert getattr(args_32g_stepped, name) == value
+
+    # A stepped cap set without the command line (EngineArgs in code) too.
+    args_32g_in_code = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+        split_mtp_prefill_cap=1024,
+    )
+    resolve_sm70_auto_profile(
+        args_32g_in_code,
+        _make_qwen4_cfg(),
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=_make_hw(gpu_count=4, vram_gib=32.0, interconnect="nvlink"),
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "4"],
+    )
+    assert getattr(args_32g_in_code, "split_mtp_flat_prefill_cap", 0) == 0
+
+    # Eight cards share the rest of this profile but were not measured.
+    args_32g_tp8 = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+        tensor_parallel_size=8,
+    )
+    resolve_sm70_auto_profile(
+        args_32g_tp8,
+        _make_qwen4_cfg(),
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=_make_hw(gpu_count=8, vram_gib=32.0, interconnect="nvlink"),
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "8"],
+    )
+    assert args_32g_tp8.max_num_batched_tokens == 8192
+    assert getattr(args_32g_tp8, "split_mtp_flat_prefill_cap", 0) == 0
+
+    # Hardware that is not SM70 gets no profile, so no flat cap either.
+    args_other_hw = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+    )
+    hw_other = _make_hw(gpu_count=4, vram_gib=32.0, interconnect="nvlink")
+    hw_other.is_sm70 = False
+    rep_other = resolve_sm70_auto_profile(
+        args_other_hw,
+        _make_qwen4_cfg(),
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=hw_other,
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "4"],
+    )
+    assert rep_other.skipped_reason == "non_sm70_hardware"
+    assert getattr(args_other_hw, "split_mtp_flat_prefill_cap", 0) == 0
 
 
 def test_dflash_combine_aux_hidden_states_tiles_2048_into_out():

@@ -106,6 +106,7 @@ def create_scheduler(
     device_config: DeviceConfig | None = None,
     split_mtp_phase_pure: bool | None = None,
     split_mtp_prefill_cap: int = 2048,
+    split_mtp_flat_prefill_cap: int = 0,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -148,6 +149,7 @@ def create_scheduler(
         is_encoder_decoder=model_config.is_encoder_decoder,
         split_mtp_phase_pure=split_mtp_phase_pure,
         split_mtp_prefill_cap=split_mtp_prefill_cap,
+        split_mtp_flat_prefill_cap=split_mtp_flat_prefill_cap,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(

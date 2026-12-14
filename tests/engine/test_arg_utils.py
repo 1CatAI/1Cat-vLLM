@@ -999,6 +999,11 @@ def test_engine_args_defaults_to_non_mixed_phase_pure_scheduling():
     assert (
         parser.parse_args(["--no-split-mtp-phase-pure"]).split_mtp_phase_pure is False
     )
+    # The stepped concurrent-prefill cap is the default; a flat one is opt-in.
+    assert parsed.split_mtp_prefill_cap == 2048
+    assert parsed.split_mtp_flat_prefill_cap == 0
+    flat = parser.parse_args(["--split-mtp-flat-prefill-cap", "3072"])
+    assert flat.split_mtp_flat_prefill_cap == 3072
 
 
 def test_sm70_hybrid_prefix_cache_applies_even_when_mtp_defaults_disabled(monkeypatch):

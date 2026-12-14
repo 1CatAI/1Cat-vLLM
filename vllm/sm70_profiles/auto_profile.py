@@ -25,6 +25,9 @@ logger = init_logger(__name__)
 
 _GIB = 1024**3
 _DEFAULT_BLOCK_SIZE = 2048
+# Qwen4-35B-A3B on 4x32 GiB NVLink: prefill tokens in one step beside resident
+# decoders, at every context length (split_mtp_flat_prefill_cap).
+_QWEN4_TP4_FLAT_PREFILL_CAP = 3072
 
 
 def _cpu_supports_mwaitx() -> bool:
@@ -666,6 +669,32 @@ def resolve_sm70_auto_profile(
                     else (8 if vram_tier == "16gb" else 16)
                 )
             _apply("max_num_seqs", target_seqs)
+
+        # Qwen4-35B-A3B on TP4 NVLink: a prefill step beside resident decoders
+        # costs mostly kernel launches, not tokens. It takes ~205 ms for 1024
+        # tokens at any context, ~222 ms for 2048 and 228-247 ms for 3072
+        # (0-64K context; 4096 takes 270-306 ms). The stepped cap (2048, then
+        # 1024 from 16K) therefore prefills a cold 64K prompt in 57 steps
+        # where 3072 takes 23, each of them a decode stall: 19 s against 8.5 s
+        # to the first token beside four streams. Measured on 4x32 GiB with
+        # TP4 only, so the 16 GiB tier and TP8 keep the stepped cap, and so
+        # does anyone who names either cap on the command line.
+        if (
+            is_compact_qwen4_tp4_nvlink
+            and tp == 4
+            and vram_tier == "32gb"
+            and _can_set(
+                "split_mtp_flat_prefill_cap",
+                getattr(engine_args, "split_mtp_flat_prefill_cap", 0),
+                0,
+            )
+            and _can_set(
+                "split_mtp_prefill_cap",
+                getattr(engine_args, "split_mtp_prefill_cap", 2048),
+                2048,
+            )
+        ):
+            _apply("split_mtp_flat_prefill_cap", _QWEN4_TP4_FLAT_PREFILL_CAP)
 
         if (
             is_server
