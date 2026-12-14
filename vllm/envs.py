@@ -743,6 +743,7 @@ if TYPE_CHECKING:
     VLLM_V41_TUNE_PREFILL_PASSES: str = "0"
     VLLM_V41_WARM_TORCH_NCCL: str = "0"
     VLLM_V41_WINDOW_RING: str = "1"
+    VLLM_V41_WINDOW_RING_ROWS: str = "256"
     VLLM_V41_WOA_VIEWS: str = "1"
     VLLM_EXPERT_CACHE_STACKS: bool = False
     VLLM_TM_COLD_DMA: bool = True
@@ -10754,6 +10755,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="'1'",
         effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_WINDOW_RING_ROWS": env_var(
+        lambda: os.getenv("VLLM_V41_WINDOW_RING_ROWS", "256"),
+        description=(
+            "DS-V4.1: rows per window ring of the single-request route "
+            "(VLLM_V41_WINDOW_RING); a power of two, at least 256. A larger ring "
+            "lets a follow-up request resume (VLLM_V41_SESSION_PREFIX) after a "
+            "longer previous answer: reach = rows - 128 - (draft tokens - 1). Costs "
+            "39 KiB of GPU memory per row and rank (39 rings x 512 x 2 bytes)."
+        ),
+        category="tuning",
+        declared_default="'256'",
+        effective_default="'256'",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=False,
@@ -23452,6 +23469,7 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_V41_TUNE_PREFILL_PASSES",
         "VLLM_V41_WARM_TORCH_NCCL",
         "VLLM_V41_WINDOW_RING",
+        "VLLM_V41_WINDOW_RING_ROWS",
         "VLLM_V41_WOA_VIEWS",
         "MAX_JOBS",
         "VLLM_RPC_BASE_PATH",
