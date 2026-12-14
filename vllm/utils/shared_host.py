@@ -11,8 +11,10 @@ import ctypes
 import fcntl
 import mmap
 import os
+import platform
 import socket
 import struct
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -23,6 +25,29 @@ _F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 _F_SEAL_SEAL = getattr(fcntl, "F_SEAL_SEAL", 0x0001)
 _F_SEAL_SHRINK = getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
 _F_SEAL_GROW = getattr(fcntl, "F_SEAL_GROW", 0x0004)
+_MFD_CLOEXEC = getattr(os, "MFD_CLOEXEC", 0x0001)
+_MFD_ALLOW_SEALING = getattr(os, "MFD_ALLOW_SEALING", 0x0002)
+# The same builds have no ``os.memfd_create`` (glibc gained the wrapper in 2.27,
+# the kernel has had the call since 3.17); the call is then made by number.
+_SYS_MEMFD_CREATE = {"x86_64": 319}
+
+
+def memfd_create(name: str, flags: int = _MFD_CLOEXEC | _MFD_ALLOW_SEALING) -> int:
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    number = _SYS_MEMFD_CREATE.get(platform.machine())
+    if not sys.platform.startswith("linux") or number is None:
+        raise RuntimeError("Shared host arenas require Linux memfd_create")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    fd = libc.syscall(
+        ctypes.c_long(number), ctypes.c_char_p(name.encode()), ctypes.c_uint(flags)
+    )
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), "memfd_create")
+    return fd
+
 
 _HANDLE = struct.Struct("!IQQQ")
 _VERSION = 1
@@ -69,10 +94,8 @@ class SharedHostArena:
     def create(cls, size: int, name: str = "vllm-shared-host") -> "SharedHostArena":
         if size <= 0:
             raise ValueError("Shared host arena size must be positive")
-        if not hasattr(os, "memfd_create"):
-            raise RuntimeError("Shared host arenas require Linux memfd_create")
         size = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
-        fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        fd = memfd_create(name)
         try:
             os.ftruncate(fd, size)
             fcntl.fcntl(

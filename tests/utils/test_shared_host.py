@@ -6,15 +6,20 @@ import fcntl
 import mmap
 import multiprocessing as mp
 import os
+import platform
 import socket
 import struct
+import sys
 
 import pytest
 
+from vllm.utils import shared_host
 from vllm.utils.shared_host import SharedHostArena
 
 pytestmark = pytest.mark.skipif(
-    not hasattr(os, "memfd_create"), reason="shared host arena requires Linux"
+    not sys.platform.startswith("linux")
+    or not (hasattr(os, "memfd_create") or platform.machine() == "x86_64"),
+    reason="shared host arena requires Linux memfd_create",
 )
 
 
@@ -95,8 +100,22 @@ def test_invalid_handle_closes_received_descriptor(version, wrong_identity):
         assert len(os.listdir("/proc/self/fd")) == before
 
 
+@pytest.mark.skipif(platform.machine() != "x86_64", reason="call number of x86_64")
+def test_arena_is_created_without_os_memfd_create(monkeypatch):
+    # A Python built against a glibc older than 2.27 (conda's) has no
+    # os.memfd_create; the arena must still come from the kernel's call.
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    with SharedHostArena.create(mmap.PAGESIZE) as arena:
+        assert arena.size == mmap.PAGESIZE
+        arena.buffer[:4] = b"seed"
+        assert arena.buffer[:4] == b"seed"
+        with pytest.raises(OSError):
+            os.ftruncate(arena._fd, arena.size * 2)
+        assert fcntl.fcntl(arena._fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
+
+
 def test_unsealed_file_is_rejected():
-    fd = os.memfd_create("unsealed", os.MFD_ALLOW_SEALING)
+    fd = shared_host.memfd_create("unsealed", shared_host._MFD_ALLOW_SEALING)
     os.ftruncate(fd, mmap.PAGESIZE)
     with pytest.raises(ValueError, match="not sealed"):
         SharedHostArena(fd)
