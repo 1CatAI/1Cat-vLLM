@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import os
+from itertools import pairwise
 from typing import Any, ClassVar, cast
 
 import torch
@@ -134,6 +135,31 @@ def _dump_prefill_inputs(
         os.path.join(str(_QSA_DUMP_DIR), f"qsa_prefill_{order}.pt"),
     )
     logger.info("Dumped QSA prefill reader inputs of target layer %d.", order)
+
+
+def _host_kv_request_segments(
+    query_start_loc: list[int], row_threshold: int
+) -> list[tuple[int, int, int | None]]:
+    """Partition a multi-request batch into contiguous short runs and
+    individual long requests for host-KV staged prefill."""
+    segments: list[tuple[int, int, int | None]] = []
+    short_start: int | None = None
+    short_end = 0
+    for request, (start, end) in enumerate(pairwise(query_start_loc)):
+        if end <= start:
+            continue
+        if end - start > row_threshold:
+            if short_start is not None:
+                segments.append((short_start, short_end, None))
+                short_start = None
+            segments.append((start, end, request))
+        else:
+            if short_start is None:
+                short_start = start
+            short_end = end
+    if short_start is not None:
+        segments.append((short_start, short_end, None))
+    return segments
 
 
 def _prefetch_next_prefix(order, plan, new_tokens, capacity_tokens, stage_slots=2):
@@ -1511,7 +1537,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             lse_chunk = lse[:, h0 : h0 + 6] if lse is not None else None
             for number, plan in enumerate(windows):
                 history, scales, staged_table = state.stage_history(
-                    table, lengths, self.host_kv_prefill_stage_tokens, plan
+                    table,
+                    lengths,
+                    self.host_kv_prefill_stage_tokens,
+                    plan,
+                    use_gpu_cache=False,
                 )
                 first = number == 0
                 if history.dtype in (torch.uint8, torch.int8):
@@ -1894,6 +1924,298 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             metadata=metadata,
         )
 
+    def _host_kv_forward_direct(
+        self,
+        query,
+        indices,
+        table,
+        requests,
+        positions,
+        lengths,
+        output,
+        gate,
+        *,
+        lse=None,
+    ) -> None:
+        from .ops.host_kv_attention import host_qsa_attention
+
+        state = self.host_kv
+        if (
+            state.device_history_workspace is not None
+            and state.device_history_hot
+            and indices.shape[1] == state.width
+        ):
+            # The native reader needs no staging: one resolve and one launch per
+            # resolve_rows slice. Rows are independent, so slicing does not
+            # change the arithmetic.
+            step = state.resolve_rows
+            for start in range(0, query.shape[0], step):
+                stop = min(start + step, query.shape[0])
+                host_qsa_attention(
+                    query[start:stop],
+                    state,
+                    indices[start:stop],
+                    table,
+                    requests[start:stop],
+                    positions[start:stop],
+                    lengths,
+                    output[start:stop],
+                    gate[start:stop] if gate is not None else None,
+                    lse=lse[start:stop] if lse is not None else None,
+                )
+            return
+        # Preserve the default 32-row grouping and its arithmetic while
+        # subdividing only the shared host-miss staging allocation.
+        for base in range(0, query.shape[0], 32):
+            end = min(base + 32, query.shape[0])
+            for start in range(base, end, state.rows):
+                stop = min(start + state.rows, end)
+                host_qsa_attention(
+                    query[start:stop],
+                    state,
+                    indices[start:stop],
+                    table,
+                    requests[start:stop],
+                    positions[start:stop],
+                    lengths,
+                    output[start:stop],
+                    gate[start:stop] if gate is not None else None,
+                    launch_rows=end - base,
+                    lse=lse[start:stop] if lse is not None else None,
+                )
+
+    def _host_kv_forward_staged(
+        self,
+        query,
+        indices,
+        table,
+        requests,
+        positions,
+        lengths,
+        output,
+        gate,
+        workspace,
+        *,
+        plans: dict,
+        host_inputs,
+        query_lens: list[int] | None,
+        new_kv: tuple[torch.Tensor, ...] | None,
+        write_deferred: bool = False,
+        plan_tag=None,
+        allow_prefetch: bool = True,
+        lse=None,
+    ) -> bool:
+        from .ops.device_kv_attention import PREFILL_ROWS
+
+        state = self.host_kv
+        plan_key = (
+            state.page_size,
+            state.blocks,
+            state.history.dtype,
+            query_lens is not None,
+            plan_tag,
+        )
+        if plan_key not in plans:
+            plans[plan_key] = state.stage_plan(
+                table,
+                lengths,
+                self.host_kv_prefill_stage_tokens,
+                query_lens=query_lens,
+                host_inputs=host_inputs,
+            )
+        plan = plans[plan_key]
+        # Target layers reuse the configured stage buffers. The previous
+        # layer staged this layer's prefix pages (written before this
+        # step) on a side stream; only the rest is copied here, after
+        # this step's writes.
+        order = (
+            _TARGET_HOST_KV.index(state)
+            if not self.host_kv_is_draft and state in _TARGET_HOST_KV
+            else -1
+        )
+        stage_slots = getattr(self, "host_kv_prefill_stage_slots", 2)
+        slot = order % stage_slots if order >= 0 else 0
+        staged_pages = 0
+        pending = _PREFETCH["pending"].pop(id(state), None)
+        if plan and pending is not None and pending[0] is plan:
+            torch.cuda.current_stream().wait_event(pending[1])
+            staged_pages = pending[2]
+        # Pages holding only this step's tokens are written into the stage
+        # buffer directly (write_staged) instead of being copied back from
+        # the host they were just written to.
+        upto = None
+        if plan and new_kv is not None:
+            if len(plan) >= 7 and plan[6] is not None:
+                upto = int(plan[6])
+            elif len(plan[4]) == 1 and not getattr(self, "qsa_dcp_sharded", False):
+                old_tokens = max(0, plan[4][0] - query.shape[0])
+                upto = -(-old_tokens // state.page_size)
+        staged = (
+            state.stage_history(
+                table,
+                lengths,
+                self.host_kv_prefill_stage_tokens,
+                plan,
+                slot=slot,
+                staged_pages=staged_pages,
+                upto=upto,
+            )
+            if plan
+            else None
+        )
+        if staged is not None:
+            history, scales, staged_table = staged
+            if upto is not None and new_kv is not None:
+                new_key, new_value, new_slots = new_kv
+                state.write_staged(new_key, new_value, new_slots, plan, history, scales)
+                persist_from = (
+                    int(plan[5]) if (len(plan) >= 6 and plan[5] is not None) else 0
+                )
+                if write_deferred:
+                    if _PREFETCH["d2h_stream"] is None:
+                        _PREFETCH["d2h_stream"] = torch.cuda.Stream()
+                    state.cache_and_persist_staged_pages(
+                        plan,
+                        history,
+                        scales,
+                        persist_from,
+                        _PREFETCH["d2h_stream"],
+                    )
+                elif not torch.cuda.is_current_stream_capturing():
+                    state.cache_staged_pages_only(
+                        plan,
+                        history,
+                        scales,
+                        persist_from,
+                    )
+            elif write_deferred and new_kv is not None:
+                state.write(*new_kv)
+            if state.device_history_hot:
+                state.warm_hot_staged(table, staged_table, history, scales, lengths)
+            gate_rows = gate.view_as(query) if gate is not None else None
+            if history.dtype in (torch.uint8, torch.int8):
+                from vllm._sm70_flashnext_prefill_ops import (
+                    has_sm70_flashnext_prefill_ops,
+                )
+
+                if (
+                    query.shape[1] == 12
+                    and has_sm70_flashnext_prefill_ops()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    torch.ops.vllm_sm70_fn_prefill.run_rows_h12(
+                        query,
+                        history,
+                        scales,
+                        indices,
+                        staged_table,
+                        requests,
+                        positions,
+                        lengths,
+                        output,
+                        gate_rows,
+                        lse,
+                    )
+                else:
+                    # One CTA per row over all its keys (tensor-core QK/PV,
+                    # 2 CTAs per SM): no partial workspace, no merge pass.
+                    torch.ops.vllm_sm70_qsa_device.run_rows(
+                        query,
+                        history,
+                        scales,
+                        indices,
+                        staged_table,
+                        requests,
+                        positions,
+                        lengths,
+                        output,
+                        gate_rows,
+                        12,
+                        lse,
+                    )
+            else:
+                torch.ops.vllm_sm70_qsa_device.run_tiled(
+                    query,
+                    history,
+                    scales,
+                    indices,
+                    staged_table,
+                    requests,
+                    positions,
+                    lengths,
+                    output,
+                    gate_rows,
+                    *workspace,
+                    PREFILL_ROWS,
+                    1,
+                    lse,
+                )
+            if allow_prefetch and order >= 0:
+                _prefetch_next_prefix(
+                    order,
+                    plan,
+                    query.shape[0],
+                    self.host_kv_prefill_stage_tokens,
+                    stage_slots,
+                )
+            if _QSA_DUMP_DIR and order in (0, 5, 11):
+                _dump_prefill_inputs(
+                    order,
+                    query,
+                    history,
+                    scales,
+                    indices,
+                    staged_table,
+                    requests,
+                    positions,
+                    lengths,
+                    output,
+                    gate,
+                )
+            logger.info_once(
+                "QSA prefill reads host history staged on device (draft=%s).",
+                self.host_kv_is_draft,
+            )
+            return True
+        if write_deferred and new_kv is not None:
+            # No single stage called write_staged for the new rows. Persist
+            # them before any window or direct reader reads physical pages.
+            state.write(*new_kv)
+            state.clear_gpu_page_cache()
+        if plan is None and query.shape[0] > 0:
+            # Longer than the stage buffer: stage it window by window and
+            # merge the windows' softmax states instead of falling back to
+            # per-row host reads.
+            window_key = plan_key + ("windows",)
+            if window_key not in plans:
+                plans[window_key] = state.stage_window_plans(
+                    table,
+                    lengths,
+                    self.host_kv_prefill_stage_tokens,
+                    host_inputs=host_inputs,
+                )
+            windows = plans[window_key]
+            if windows:
+                self._windowed_rows(
+                    windows,
+                    query,
+                    indices,
+                    table,
+                    requests,
+                    positions,
+                    lengths,
+                    output,
+                    gate,
+                    workspace,
+                    lse=lse,
+                )
+                logger.info_once(
+                    "QSA prefill stages host history in %d windows.",
+                    len(windows),
+                )
+                return True
+        return False
+
     def _host_kv_forward_local(
         self,
         query,
@@ -1907,31 +2229,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         metadata=None,
         lse=None,
     ) -> None:
-        from .ops.host_kv_attention import host_qsa_attention
-
         state = self.host_kv
+        new_kv = getattr(self, "_host_kv_new", None)
+        self._host_kv_new: tuple[torch.Tensor, ...] | None = None
+        write_deferred = bool(getattr(self, "_host_kv_write_deferred", False))
+        self._host_kv_write_deferred = False
+        row_threshold = max(state.resolve_rows, self.host_kv_decode_rows)
         workspace = None
         if (
             self.host_kv_prefill_stage_tokens
-            and query.shape[0] > max(state.resolve_rows, self.host_kv_decode_rows)
+            and query.shape[0] > row_threshold
             and query.shape[1] > 0
             and query.shape[1] % 6 == 0
             and query.shape[2] == 256
             and indices.shape[1] <= state.width
         ):
-            from .ops.device_kv_attention import (
-                PREFILL_ROWS,
-                prefill_history_workspace,
-            )
+            from .ops.device_kv_attention import prefill_history_workspace
 
             workspace = prefill_history_workspace(state)
-        if (
-            workspace is None
-            and getattr(self, "_host_kv_write_deferred", False)
-            and self._host_kv_new is not None
-        ):
-            state.write(*self._host_kv_new)
-            self._host_kv_write_deferred = False
+        if workspace is None and write_deferred and new_kv is not None:
+            state.write(*new_kv)
 
         if workspace is not None:
             # Prefill: one DMA of the whole history per layer, then device
@@ -1944,6 +2261,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 if metadata is not None:
                     metadata._qsa_stage_plans = plans
             qsl_cpu = getattr(metadata, "_qsa_query_start_loc_cpu", None)
+            qsl_list: list[int] | None = None
             global_query_lens: list[int] | None = None
             if (
                 qsl_cpu is not None
@@ -1951,10 +2269,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 and not qsl_cpu.is_cuda
                 and qsl_cpu.numel() >= table.shape[0] + 1
             ):
-                qsl_list = [int(v) for v in qsl_cpu[: table.shape[0] + 1].tolist()]
-                if qsl_list[0] == 0 and qsl_list[-1] == query.shape[0]:
+                candidate = [int(v) for v in qsl_cpu[: table.shape[0] + 1].tolist()]
+                if candidate[0] == 0 and candidate[-1] == query.shape[0]:
+                    qsl_list = candidate
                     global_query_lens = [
-                        qsl_list[i + 1] - qsl_list[i] for i in range(table.shape[0])
+                        candidate[i + 1] - candidate[i] for i in range(table.shape[0])
                     ]
             host_key = (
                 "_host_inputs",
@@ -2026,261 +2345,132 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                             extra = min(max(rem - rank_off, 0), interleave)
                             loc_old = (g_old // cycle) * interleave + extra
                             query_lens.append(max(0, loc_tot - loc_old))
-            plan_key = (
-                state.page_size,
-                state.blocks,
-                state.history.dtype,
-                query_lens is not None,
+            segments = (
+                _host_kv_request_segments(qsl_list, row_threshold)
+                if qsl_list is not None and table.shape[0] >= 2
+                else None
             )
-            if plan_key not in plans:
-                plans[plan_key] = state.stage_plan(
-                    table,
-                    lengths,
-                    self.host_kv_prefill_stage_tokens,
-                    query_lens=query_lens,
-                    host_inputs=host_inputs,
-                )
-            plan = plans[plan_key]
-            # Target layers reuse the configured stage buffers. The previous
-            # layer staged this layer's prefix pages (written before this
-            # step) on a side stream; only the rest is copied here, after
-            # this step's writes.
-            order = (
-                _TARGET_HOST_KV.index(state)
-                if not self.host_kv_is_draft and state in _TARGET_HOST_KV
-                else -1
-            )
-            stage_slots = getattr(self, "host_kv_prefill_stage_slots", 2)
-            slot = order % stage_slots if order >= 0 else 0
-            staged_pages = 0
-            pending = _PREFETCH["pending"].pop(id(state), None)
-            if plan and pending is not None and pending[0] is plan:
-                torch.cuda.current_stream().wait_event(pending[1])
-                staged_pages = pending[2]
-            # Pages holding only this step's tokens are written into the stage
-            # buffer directly (write_staged) instead of being copied back from
-            # the host they were just written to.
-            new_kv = getattr(self, "_host_kv_new", None)
-            self._host_kv_new: tuple[torch.Tensor, ...] | None = None
-            upto = None
-            if plan and new_kv is not None:
-                if len(plan) >= 7 and plan[6] is not None:
-                    upto = int(plan[6])
-                elif len(plan[4]) == 1 and not getattr(self, "qsa_dcp_sharded", False):
-                    old_tokens = max(0, plan[4][0] - query.shape[0])
-                    upto = -(-old_tokens // state.page_size)
-            staged = plan and state.stage_history(
-                table,
-                lengths,
-                self.host_kv_prefill_stage_tokens,
-                plan,
-                slot=slot,
-                staged_pages=staged_pages,
-                upto=upto,
-            )
-            if staged is not None:
-                history, scales, staged_table = staged
-                if upto is not None and new_kv is not None:
-                    new_key, new_value, new_slots = new_kv
-                    state.write_staged(
-                        new_key, new_value, new_slots, plan, history, scales
-                    )
-                    persist_from = (
-                        int(plan[5]) if (len(plan) >= 6 and plan[5] is not None) else 0
-                    )
-                    if getattr(self, "_host_kv_write_deferred", False):
-                        self._host_kv_write_deferred = False
-                        if _PREFETCH["d2h_stream"] is None:
-                            _PREFETCH["d2h_stream"] = torch.cuda.Stream()
-                        state.cache_and_persist_staged_pages(
-                            plan,
-                            history,
-                            scales,
-                            persist_from,
-                            _PREFETCH["d2h_stream"],
+            if (
+                segments is not None
+                and any(req is None for _, _, req in segments)
+                and any(req is not None for _, _, req in segments)
+            ):
+                # Mixed decode + prefill batch: keep short (decode/MTP) rows on
+                # the hot-cache reader and stage only the long prefill request's
+                # history so a long decoding neighbor is never re-staged across
+                # PCIe on every prefill chunk.
+                long_count = sum(1 for _, _, req in segments if req is not None)
+                for start, end, req in segments:
+                    q_seg = query[start:end]
+                    idx_seg = indices[start:end]
+                    pos_seg = positions[start:end]
+                    out_seg = output[start:end]
+                    gate_seg = gate[start:end] if gate is not None else None
+                    lse_seg = lse[start:end] if lse is not None else None
+                    seg_new_kv = (
+                        (
+                            new_kv[0][start:end],
+                            new_kv[1][start:end],
+                            new_kv[2][start:end],
                         )
-                    elif not torch.cuda.is_current_stream_capturing():
-                        state.cache_staged_pages_only(
-                            plan,
-                            history,
-                            scales,
-                            persist_from,
-                        )
-                elif (
-                    getattr(self, "_host_kv_write_deferred", False)
-                    and new_kv is not None
-                ):
-                    self._host_kv_write_deferred = False
-                    state.write(*new_kv)
-                if state.device_history_hot:
-                    state.warm_hot_staged(table, staged_table, history, scales, lengths)
-                gate_rows = gate.view_as(query) if gate is not None else None
-                if history.dtype in (torch.uint8, torch.int8):
-                    from vllm._sm70_flashnext_prefill_ops import (
-                        has_sm70_flashnext_prefill_ops,
+                        if new_kv is not None
+                        else None
                     )
-
-                    if (
-                        query.shape[1] == 12
-                        and has_sm70_flashnext_prefill_ops()
-                        and not torch.cuda.is_current_stream_capturing()
+                    if req is None:
+                        if write_deferred and seg_new_kv is not None:
+                            state.write(*seg_new_kv)
+                        Qwen4ExpQSAAttention._host_kv_forward_direct(
+                            self,
+                            q_seg,
+                            idx_seg,
+                            table,
+                            requests[start:end],
+                            pos_seg,
+                            lengths,
+                            out_seg,
+                            gate_seg,
+                            lse=lse_seg,
+                        )
+                        continue
+                    req_table = table[req : req + 1]
+                    req_lengths = lengths[req : req + 1]
+                    req_ids = torch.zeros_like(requests[start:end])
+                    req_host_inputs = (
+                        host_inputs[0][req : req + 1],
+                        [host_inputs[1][req]],
+                    )
+                    req_query_lens = (
+                        [query_lens[req]] if query_lens is not None else None
+                    )
+                    if not Qwen4ExpQSAAttention._host_kv_forward_staged(
+                        self,
+                        q_seg,
+                        idx_seg,
+                        req_table,
+                        req_ids,
+                        pos_seg,
+                        req_lengths,
+                        out_seg,
+                        gate_seg,
+                        workspace,
+                        plans=plans,
+                        host_inputs=req_host_inputs,
+                        query_lens=req_query_lens,
+                        new_kv=seg_new_kv,
+                        write_deferred=write_deferred,
+                        plan_tag=("req", req),
+                        allow_prefetch=long_count == 1,
+                        lse=lse_seg,
                     ):
-                        torch.ops.vllm_sm70_fn_prefill.run_rows_h12(
-                            query,
-                            history,
-                            scales,
-                            indices,
-                            staged_table,
-                            requests,
-                            positions,
-                            lengths,
-                            output,
-                            gate_rows,
-                            lse,
+                        Qwen4ExpQSAAttention._host_kv_forward_direct(
+                            self,
+                            q_seg,
+                            idx_seg,
+                            req_table,
+                            req_ids,
+                            pos_seg,
+                            req_lengths,
+                            out_seg,
+                            gate_seg,
+                            lse=lse_seg,
                         )
-                    else:
-                        # One CTA per row over all its keys (tensor-core QK/PV,
-                        # 2 CTAs per SM): no partial workspace, no merge pass.
-                        torch.ops.vllm_sm70_qsa_device.run_rows(
-                            query,
-                            history,
-                            scales,
-                            indices,
-                            staged_table,
-                            requests,
-                            positions,
-                            lengths,
-                            output,
-                            gate_rows,
-                            12,
-                            lse,
-                        )
-                else:
-                    torch.ops.vllm_sm70_qsa_device.run_tiled(
-                        query,
-                        history,
-                        scales,
-                        indices,
-                        staged_table,
-                        requests,
-                        positions,
-                        lengths,
-                        output,
-                        gate_rows,
-                        *workspace,
-                        PREFILL_ROWS,
-                        1,
-                        lse,
-                    )
-                if order >= 0:
-                    _prefetch_next_prefix(
-                        order,
-                        plan,
-                        query.shape[0],
-                        self.host_kv_prefill_stage_tokens,
-                        stage_slots,
-                    )
-                if _QSA_DUMP_DIR and order in (0, 5, 11):
-                    _dump_prefill_inputs(
-                        order,
-                        query,
-                        history,
-                        scales,
-                        indices,
-                        staged_table,
-                        requests,
-                        positions,
-                        lengths,
-                        output,
-                        gate,
-                    )
                 logger.info_once(
-                    "QSA prefill reads host history staged on device (draft=%s).",
-                    self.host_kv_is_draft,
+                    "QSA host KV split mixed prefill+decode batch by request."
                 )
                 return
-            if staged is None and getattr(self, "_host_kv_write_deferred", False):
-                # No single stage called write_staged for the new rows. Persist
-                # them before any window reads this step's physical pages.
-                assert new_kv is not None
-                state.write(*new_kv)
-                self._host_kv_write_deferred = False
-                state.clear_gpu_page_cache()
-            if plan is None and query.shape[0] > 0:
-                # Longer than the stage buffer: stage it window by window and
-                # merge the windows' softmax states instead of falling back to
-                # per-row host reads.
-                window_key = plan_key + ("windows",)
-                if window_key not in plans:
-                    plans[window_key] = state.stage_window_plans(
-                        table,
-                        lengths,
-                        self.host_kv_prefill_stage_tokens,
-                        host_inputs=host_inputs,
-                    )
-                windows = plans[window_key]
-                if windows:
-                    self._windowed_rows(
-                        windows,
-                        query,
-                        indices,
-                        table,
-                        requests,
-                        positions,
-                        lengths,
-                        output,
-                        gate,
-                        workspace,
-                        lse=lse,
-                    )
-                    logger.info_once(
-                        "QSA prefill stages host history in %d windows.",
-                        len(windows),
-                    )
-                    return
-        if (
-            state.device_history_workspace is not None
-            and state.device_history_hot
-            and indices.shape[1] == state.width
-        ):
-            # The native reader needs no staging: one resolve and one launch per
-            # resolve_rows slice. Rows are independent, so slicing does not
-            # change the arithmetic.
-            step = state.resolve_rows
-            for start in range(0, query.shape[0], step):
-                stop = min(start + step, query.shape[0])
-                host_qsa_attention(
-                    query[start:stop],
-                    state,
-                    indices[start:stop],
-                    table,
-                    requests[start:stop],
-                    positions[start:stop],
-                    lengths,
-                    output[start:stop],
-                    gate[start:stop] if gate is not None else None,
-                    lse=lse[start:stop] if lse is not None else None,
-                )
-            return
-        # Preserve the default 32-row grouping and its arithmetic while
-        # subdividing only the shared host-miss staging allocation.
-        for base in range(0, query.shape[0], 32):
-            end = min(base + 32, query.shape[0])
-            for start in range(base, end, state.rows):
-                stop = min(start + state.rows, end)
-                host_qsa_attention(
-                    query[start:stop],
-                    state,
-                    indices[start:stop],
-                    table,
-                    requests[start:stop],
-                    positions[start:stop],
-                    lengths,
-                    output[start:stop],
-                    gate[start:stop] if gate is not None else None,
-                    launch_rows=end - base,
-                    lse=lse[start:stop] if lse is not None else None,
-                )
+            if Qwen4ExpQSAAttention._host_kv_forward_staged(
+                self,
+                query,
+                indices,
+                table,
+                requests,
+                positions,
+                lengths,
+                output,
+                gate,
+                workspace,
+                plans=plans,
+                host_inputs=host_inputs,
+                query_lens=query_lens,
+                new_kv=new_kv,
+                write_deferred=write_deferred,
+                plan_tag=None,
+                allow_prefetch=True,
+                lse=lse,
+            ):
+                return
+        Qwen4ExpQSAAttention._host_kv_forward_direct(
+            self,
+            query,
+            indices,
+            table,
+            requests,
+            positions,
+            lengths,
+            output,
+            gate,
+            lse=lse,
+        )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         block_size, _, dcp_sharded = qsa_dcp_block_geometry(
