@@ -1093,6 +1093,14 @@ class KernelConfig:
     MiB units; zero retains the existing allocator policy. This reservation
     limit preserves active tensors and graph pools and may reject workloads
     whose retained allocations cannot fit. It does not change computation."""
+    qsa_host_kv_host_reserved_gib: float | None = Field(default=None, ge=0)
+    """Host RAM in GiB left unpinned when sizing the optional extra host-KV
+    history blocks requested by ``qsa_host_kv_history_blocks``. ``None`` keeps
+    the automatic reserve (25 % of physical memory, clamped to 16-20 GiB).
+    Dedicated inference hosts can lower it to trade OS page cache and
+    headroom for history capacity; the pinned budget stays bounded by
+    MemAvailable at startup. This process resource limit does not change
+    computation."""
     qsa_host_indexer_history: bool = False
     """Keep the FP16 compressed indexer history and its co-owned compressor
     state in mapped host storage when QSA host KV is active. Exact score
@@ -1490,6 +1498,7 @@ class KernelConfig:
             "qsa_host_kv_reason",
             "qsa_host_kv_trim_warmup_cache",  # Startup allocator hygiene only.
             "qsa_host_kv_allocator_headroom_mib",  # Process resource limit only.
+            "qsa_host_kv_host_reserved_gib",  # Host RAM sizing limit only.
             # Collective transport chosen outside the compiled graph.
             "host_reduce",
         }
