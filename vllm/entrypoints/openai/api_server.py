@@ -58,6 +58,7 @@ from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import is_valid_ipv6_address
 from vllm.utils.system_utils import decorate_logs, set_ulimit
+from vllm.v1.weight_variants import variant_names
 from vllm.version import __version__ as VLLM_VERSION
 
 prometheus_multiproc_dir: tempfile.TemporaryDirectory
@@ -410,6 +411,11 @@ async def init_app_state(
         served_model_names = args.served_model_name
     else:
         served_model_names = [args.model]
+    # Weight variants are served under their own names (--weight-variants).
+    served_model_names = [
+        *served_model_names,
+        *variant_names(vllm_config.model_config),
+    ]
 
     if args.enable_log_requests:
         request_logger = RequestLogger(max_log_len=args.max_log_len)
@@ -562,7 +568,10 @@ async def init_render_app_state(
     from vllm.entrypoints.serve.render.serving import OpenAIServingRender
     from vllm.renderers import renderer_from_config
 
-    served_model_names = args.served_model_name or [args.model]
+    served_model_names = [
+        *(args.served_model_name or [args.model]),
+        *variant_names(vllm_config.model_config),
+    ]
     model_registry = OpenAIModelRegistry(
         model_config=vllm_config.model_config,
         base_model_paths=[

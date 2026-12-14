@@ -30,6 +30,7 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.prompt_logprobs_limits import validate_prompt_logprobs_output
+from vllm.v1.weight_variants import weight_variant_cache_salt
 
 logger = init_logger(__name__)
 
@@ -391,7 +392,9 @@ class InputProcessor:
             pooling_params=pooling_params,
             arrival_time=arrival_time,
             lora_request=lora_request,
-            cache_salt=decoder_inputs.get("cache_salt"),
+            cache_salt=weight_variant_cache_salt(
+                sampling_params, decoder_inputs.get("cache_salt"), self.model_config
+            ),
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             trace_headers=trace_headers,

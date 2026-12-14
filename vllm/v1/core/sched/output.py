@@ -302,6 +302,10 @@ class SchedulerOutput:
     # the next decode step (None uses the configured num_speculative_tokens).
     next_spec_steps: int | None = None
 
+    # Weight variant (vllm/v1/weight_variants.py) every request of this step
+    # runs with; None leaves the resident weights alone.
+    weight_variant: int | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

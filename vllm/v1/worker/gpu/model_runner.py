@@ -83,6 +83,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.spec_decode.profiling import create_step_profiler
+from vllm.v1.weight_variants import (
+    WeightVariantManager,
+    create_weight_variant_manager,
+)
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.async_utils import AsyncOutput, AsyncPoolingOutput
 from vllm.v1.worker.gpu.attn_utils import (
@@ -271,6 +275,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         from vllm.v1.worker.mixed_prefill import MixedPrefillTimer
 
         self.mixed_prefill_timer = MixedPrefillTimer()
+        # Merges --weight-variants adapters in place; built after weight load.
+        self.weight_variants: WeightVariantManager | None = None
         self.dtype = self.model_config.dtype
         self.kv_cache_dtype = self.dtype
         if self.cache_config.cache_dtype != "auto":
@@ -583,6 +589,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 eplb_models_added = self.eplb.maybe_register_speculator(
                     self.speculator, self.speculative_config, load_dummy_weights
                 )
+        if self.model_config.weight_variants and not load_dummy_weights:
+            self.weight_variants = create_weight_variant_manager(
+                self.model, self.vllm_config, self.device
+            )
         time_after_load = time.perf_counter()
         # Pinned expert staging is only needed while converting checkpoints.
         from vllm.model_executor.layers.quantization.gguf_turbomind_moe import (
@@ -2874,6 +2884,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 return empty_output
+            if self.weight_variants is not None:
+                self.weight_variants.set_variant(scheduler_output.weight_variant)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)

@@ -306,6 +306,17 @@ class ModelConfig:
     that this name(s) will also be used in `model_name` tag content of
     prometheus metrics, if multiple names provided, metrics tag will take the
     first one."""
+    weight_variants: dict[str, str] | None = None
+    """Per-request weight variants: a mapping from a variant name to the
+    directory of a plain PEFT LoRA adapter. Each name is added to the served
+    model names; a request whose `model` is a variant name runs with that
+    adapter merged into the model weights in place, every other request runs
+    on the base weights. Only models that declare a weight variant manager
+    support this. Accepts a JSON object or `name=/path/to/adapter` items."""
+    weight_variant_turn_steps: int = Field(default=32, ge=1)
+    """When requests of several weight variants are waiting, the number of
+    scheduler steps with work that the resident variant keeps before the next
+    variant takes over."""
     config_format: str | ConfigFormat = "auto"
     """The format of the model config to load:
 
@@ -427,6 +438,8 @@ class ModelConfig:
             "disable_cascade_attn",
             "skip_tokenizer_init",
             "served_model_name",
+            "weight_variants",
+            "weight_variant_turn_steps",
             "config_format",
             "hf_token",
             "hf_overrides",
@@ -528,6 +541,8 @@ class ModelConfig:
         video_pruning_rate: float | None,
         mm_tensor_ipc: MMTensorIPC,
     ) -> None:
+        if self.weight_variants:
+            self._validate_weight_variants()
         # Keep set served_model_name before maybe_model_redirect(self.model)
         self.served_model_name = get_served_model_name(
             self.model, self.served_model_name
@@ -789,6 +804,35 @@ class ModelConfig:
         self._verify_quantization()
         self._verify_cuda_graph()
         self._verify_bnb_config()
+        if self.weight_variants:
+            self._verify_weight_variant_support()
+
+    def _validate_weight_variants(self) -> None:
+        """Check the variant names and adapters before any model work.
+
+        Runs before `served_model_name` is reduced to its first entry, so a
+        variant name cannot shadow any served name.
+        """
+        from vllm.config.weight_variants import validate_weight_variants
+
+        served = self.served_model_name
+        if isinstance(served, str):
+            served = [served]
+        self.weight_variants = validate_weight_variants(
+            self.weight_variants or {},
+            reserved_names=[self.model, *(served or [])],
+        )
+
+    def _verify_weight_variant_support(self) -> None:
+        """Reject models without a weight variant manager at startup."""
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+        config_cls = MODELS_CONFIG_MAP.get(self.architecture)
+        if getattr(config_cls, "weight_variant_manager", None) is None:
+            raise ValueError(
+                f"--weight-variants is not supported for {self.architecture}; "
+                "the model does not declare a weight variant manager."
+            )
 
     def get_model_arch_config(
         self,

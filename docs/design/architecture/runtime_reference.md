@@ -55,7 +55,7 @@ identify initialization/hash code; they do not evaluate its semantics.
 | `vllm.config.lora.LoRAConfig` | lora_config | compute_hash: [vllm/config/lora.py](../../../vllm/config/lora.py#L81) | [vllm/config/lora.py](../../../vllm/config/lora.py#L31) |
 | `vllm.config.mamba.MambaBackendEnum` | mamba_config.backend |  | [vllm/config/mamba.py](../../../vllm/config/mamba.py#L25) |
 | `vllm.config.mamba.MambaConfig` | mamba_config | __post_init__: [vllm/config/mamba.py](../../../vllm/config/mamba.py#L56) | [vllm/config/mamba.py](../../../vllm/config/mamba.py#L33) |
-| `vllm.config.model.ModelConfig` | model_config, speculative_config.draft_model_config, speculative_config.target_model_config | compute_hash: [vllm/config/model.py](../../../vllm/config/model.py#L402); __post_init__: [vllm/config/model.py](../../../vllm/config/model.py#L507) | [vllm/config/model.py](../../../vllm/config/model.py#L145) |
+| `vllm.config.model.ModelConfig` | model_config, speculative_config.draft_model_config, speculative_config.target_model_config | compute_hash: [vllm/config/model.py](../../../vllm/config/model.py#L413); __post_init__: [vllm/config/model.py](../../../vllm/config/model.py#L520) | [vllm/config/model.py](../../../vllm/config/model.py#L145) |
 | `vllm.config.multimodal.MultiModalConfig` | model_config.multimodal_config, speculative_config.draft_model_config.multimodal_config, speculative_config.target_model_config.multimodal_config | compute_hash: [vllm/config/multimodal.py](../../../vllm/config/multimodal.py#L296) | [vllm/config/multimodal.py](../../../vllm/config/multimodal.py#L77) |
 | `vllm.config.observability.ObservabilityConfig` | observability_config | compute_hash: [vllm/config/observability.py](../../../vllm/config/observability.py#L119) | [vllm/config/observability.py](../../../vllm/config/observability.py#L25) |
 | `vllm.config.offload.OffloadConfig` | offload_config | compute_hash: [vllm/config/offload.py](../../../vllm/config/offload.py#L159) | [vllm/config/offload.py](../../../vllm/config/offload.py#L85) |
@@ -94,7 +94,7 @@ identify initialization/hash code; they do not evaluate its semantics.
 | `vllm.config.turboquant_runtime.TurboQuantRuntimePolicy` | attention_config.flash_v100.turboquant | resolve: [vllm/config/turboquant_runtime.py](../../../vllm/config/turboquant_runtime.py#L66); compute_hash: [vllm/config/execution_policy_base.py](../../../vllm/config/execution_policy_base.py#L37) | [vllm/config/turboquant_runtime.py](../../../vllm/config/turboquant_runtime.py#L44) |
 | `vllm.config.utils.SupportsHash` | additional_config | compute_hash: [vllm/config/utils.py](../../../vllm/config/utils.py#L207) | [vllm/config/utils.py](../../../vllm/config/utils.py#L206) |
 | `vllm.config.vllm.OptimizationLevel` | optimization_level |  | [vllm/config/vllm.py](../../../vllm/config/vllm.py#L122) |
-| `vllm.config.vllm.VllmConfig` | (root) | compute_hash: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L553); __post_init__: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L1159) | [vllm/config/vllm.py](../../../vllm/config/vllm.py#L437) |
+| `vllm.config.vllm.VllmConfig` | (root) | compute_hash: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L553); __post_init__: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L1179) | [vllm/config/vllm.py](../../../vllm/config/vllm.py#L437) |
 | `vllm.config.weight_transfer.WeightTransferConfig` | weight_transfer_config |  | [vllm/config/weight_transfer.py](../../../vllm/config/weight_transfer.py#L9) |
 
 ## KV codecs
