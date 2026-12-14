@@ -76,6 +76,32 @@ __device__ __forceinline__ float fast_exp2(float x) {
   return r;
 }
 
+// SAW-INT4 inverse block-diagonal Hadamard on the decoded 8 halves (4 half2).
+// Unnormalized 8-pt WHT; self-inverse up to 1/8, which is folded into the decode
+// global scale (gs_x256) at the kernel-launch wrapper.
+__device__ __forceinline__ half2 hadamard2_half2(half2 x) {
+  // (a, b) -> (a+b, a-b)
+  const half2 t = __hadd2(x, __halves2half2(__high2half(x), -__low2half(x)));
+  return __hmul2(t, __halves2half2(__float2half(1.0f), __float2half(-1.0f)));
+}
+__device__ __forceinline__ uint4 hadamard8_half2(uint4 r) {
+  half2 x0 = *reinterpret_cast<half2*>(&r.x);
+  half2 x1 = *reinterpret_cast<half2*>(&r.y);
+  half2 x2 = *reinterpret_cast<half2*>(&r.z);
+  half2 x3 = *reinterpret_cast<half2*>(&r.w);
+  // stage 1: within each half2
+  x0 = hadamard2_half2(x0); x1 = hadamard2_half2(x1);
+  x2 = hadamard2_half2(x2); x3 = hadamard2_half2(x3);
+  // stage 2: (x0,x1), (x2,x3)
+  const half2 t0 = __hadd2(x0, x1), t1 = __hsub2(x0, x1);
+  const half2 t2 = __hadd2(x2, x3), t3 = __hsub2(x2, x3);
+  // stage 3: (t0,t2) -> sum/diff ; (t1,t3) -> sum/diff
+  const half2 u0 = __hadd2(t0, t2), u1 = __hsub2(t0, t2);
+  const half2 u2 = __hadd2(t1, t3), u3 = __hsub2(t1, t3);
+  return make_uint4(*reinterpret_cast<const unsigned*>(&u0), *reinterpret_cast<const unsigned*>(&u2),
+                    *reinterpret_cast<const unsigned*>(&u1), *reinterpret_cast<const unsigned*>(&u3));
+}
+
 __device__ __forceinline__ uint4 decode_e2m1x8_u4(unsigned packed,
                                                   half2 scale) {
   constexpr unsigned sign = 0x80008000u, em = 0x0e000e00u;
@@ -885,6 +911,7 @@ __global__ __launch_bounds__(320, 2) void fn_nvfp4_w13_m64_n160_kernel(
   const float gs_b_x256 =
       __ldg(global_scales + static_cast<size_t>(expert) * 2 + (t32_b & 1)) *
       256.0f;
+
 
   {
     const uint4 av0 = x_ptr0 ? __ldg(reinterpret_cast<const uint4*>(x_ptr0))
@@ -16603,10 +16630,10 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
           nvfp4_kv_hmma_scale(static_cast<uint8_t>(sc2 & 0xffu), gs_x256));
       const half2 s1 = __half2half2(
           nvfp4_kv_hmma_scale(static_cast<uint8_t>(sc2 >> 8), gs_x256));
-      r4[0] = decode_e2m1x8_u4(packed32.x, s0);
-      r4[1] = decode_e2m1x8_u4(packed32.y, s0);
-      r4[2] = decode_e2m1x8_u4(packed32.z, s1);
-      r4[3] = decode_e2m1x8_u4(packed32.w, s1);
+      r4[0] = hadamard8_half2(decode_e2m1x8_u4(packed32.x, s0));
+      r4[1] = hadamard8_half2(decode_e2m1x8_u4(packed32.y, s0));
+      r4[2] = hadamard8_half2(decode_e2m1x8_u4(packed32.z, s1));
+      r4[3] = hadamard8_half2(decode_e2m1x8_u4(packed32.w, s1));
     } else {
       r4[0] = make_uint4(0, 0, 0, 0);
       r4[1] = make_uint4(0, 0, 0, 0);
@@ -16990,8 +17017,10 @@ void qsa_sparse_page4_fwd_d256_nvfp4_sm70_out(
   const int max_pages = static_cast<int>(group_pages.size(1));
   const float log2_scale_x16 =
       static_cast<float>(softmax_scale * 16.0 * 1.4426950408889634);
-  const float k_gs_x256 = static_cast<float>(k_global_scale * 256.0);
-  const float v_gs_x256 = static_cast<float>(v_global_scale * 256.0);
+  // SAW-INT4: the decode-side inverse Hadamard is unnormalized (self-inverse up to
+  // 1/8); fold that 1/8 into the global scale so decoded K/V are recovered exactly.
+  const float k_gs_x256 = static_cast<float>(k_global_scale * 256.0 / 8.0);
+  const float v_gs_x256 = static_cast<float>(v_global_scale * 256.0 / 8.0);
   auto stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(static_cast<unsigned>(num_groups),
                   static_cast<unsigned>(num_kv_heads));
