@@ -81,6 +81,7 @@ class HostReduceCommunicator:
             reason=reason,
             max_bytes=self.policy.max_bytes,
             copy_engine_max_bytes=self.policy.copy_engine_max_bytes,
+            copy_engine_send_delay_cycles=self.policy.copy_engine_send_delay_cycles,
         )
         if cfg:
             cfg.kernel_config.collective_kernel_selections[name] = self.status
@@ -131,6 +132,8 @@ class HostReduceCommunicator:
         if tensor.numel() * tensor.element_size() <= self.policy.max_bytes:
             torch.ops._C.host_reduce_out(output, tensor, self.handle)
         else:
+            if self.rank == 1 and self.policy.copy_engine_send_delay_cycles:
+                torch.cuda._sleep(self.policy.copy_engine_send_delay_cycles)
             torch.ops._C.host_reduce_copy_engine_out(output, tensor, self.handle)
         return output
 

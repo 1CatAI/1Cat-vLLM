@@ -160,3 +160,58 @@ def test_copy_engine_limit_must_exceed_the_kernel_limit():
     HostReduceConfig(max_bytes=262144, copy_engine_max_bytes=262160)
     with pytest.raises(ValueError, match="copy_engine_max_bytes"):
         HostReduceConfig(max_bytes=262144, copy_engine_max_bytes=262144)
+
+
+def test_copy_engine_send_delay_must_not_be_negative():
+    assert HostReduceConfig().copy_engine_send_delay_cycles == 0
+    HostReduceConfig(copy_engine_send_delay_cycles=20000)
+    with pytest.raises(ValueError, match="copy_engine_send_delay_cycles"):
+        HostReduceConfig(copy_engine_send_delay_cycles=-1)
+
+
+def _delay_probe(
+    monkeypatch, rank: int, delay_cycles: int, numel: int = 262144
+) -> list:
+    """Run one all_reduce on a communicator without a device (fp16 payload)."""
+    calls: list = []
+    comm = HostReduceCommunicator.__new__(HostReduceCommunicator)
+    comm.rank = rank
+    comm.handle = object()
+    comm.policy = HostReduceConfig(
+        max_bytes=262144,
+        copy_engine_max_bytes=1 << 20,
+        copy_engine_send_delay_cycles=delay_cycles,
+    )
+    monkeypatch.setattr(comm, "rejection_reason", lambda tensor: None)
+    monkeypatch.setattr(
+        torch.cuda, "_sleep", lambda cycles: calls.append(("sleep", cycles))
+    )
+    monkeypatch.setattr(
+        torch.ops,
+        "_C",
+        SimpleNamespace(
+            host_reduce_out=lambda *args: calls.append(("kernel",)),
+            host_reduce_copy_engine_out=lambda *args: calls.append(("copy",)),
+        ),
+    )
+    comm.all_reduce(torch.zeros(numel, dtype=torch.float16))
+    return calls
+
+
+def test_copy_engine_send_delay_applies_to_rank_one_before_the_copy(monkeypatch):
+    assert _delay_probe(monkeypatch, rank=1, delay_cycles=20000) == [
+        ("sleep", 20000),
+        ("copy",),
+    ]
+
+
+def test_copy_engine_send_delay_skips_rank_zero_and_zero_delay(monkeypatch):
+    assert _delay_probe(monkeypatch, rank=0, delay_cycles=20000) == [("copy",)]
+    assert _delay_probe(monkeypatch, rank=1, delay_cycles=0) == [("copy",)]
+
+
+def test_copy_engine_send_delay_does_not_touch_the_kernel_path(monkeypatch):
+    # 2048 bytes is below max_bytes: the kernel path, which never sleeps.
+    assert _delay_probe(monkeypatch, rank=1, delay_cycles=20000, numel=1024) == [
+        ("kernel",)
+    ]

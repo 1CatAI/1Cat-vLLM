@@ -740,6 +740,13 @@ class HostReduceConfig:
     this size in shared host memory. 0 leaves payloads above max_bytes on
     NCCL."""
 
+    copy_engine_send_delay_cycles: int = Field(default=0, ge=0)
+    """SM clock cycles rank 1 idles before each copy-engine all-reduce. In TP2
+    prefills a process was seen to run its copies in a slow or a fast state
+    for its whole lifetime; a small fixed offset made the fast state the usual
+    one in our boots (the cause of the slow state is not established). 0
+    disables the offset."""
+
     def __post_init__(self) -> None:
         # The copy-engine mode serves payloads above max_bytes; a smaller limit
         # would never be reached.
