@@ -21,18 +21,311 @@ __global__ void p2p_device_barrier_kernel(const P2PDevTable* __restrict__ tbl,
   }
 }
 
+// ---- Kernel 2: Host-Free On-Device NVLink P2P Push-Write Broadcast ----
+// Replaces 3 CPU barriers + remote-read cudaMemcpyPeerAsync with 16 MiB chunked
+// push-writes (`st_cg_v4_u32`) + local reads (`ld_global_cv_v4_u32`).
+template <int WORLD_SIZE>
+__global__ __launch_bounds__(256, 4) void p2p_broadcast_push_kernel(const P2PDevTable* __restrict__ tbl,
+                                          uint8_t* __restrict__ buf,
+                                          size_t nbytes, int self,
+                                          int root_rank, int world_size) {
+  uint32_t cur_gen = ld_global_cv_u32(tbl->local_gen) + 1u;
+  const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  for (size_t off = 0; off < nbytes; off += kStageSlotBytes) {
+    const size_t chunk = (nbytes - off > kStageSlotBytes) ? kStageSlotBytes
+                                                          : (nbytes - off);
+    const size_t n16 = chunk >> 4;
+    const uint32_t slot = cur_gen & 1u;
+    if (self == root_rank) {
+      const uint4* src_v = reinterpret_cast<const uint4*>(buf + off);
+      for (size_t i = tid; i < n16; i += stride) {
+        const uint4 v = src_v[i];
+        for (int step = 1; step < W; ++step) {
+          const int p = (self + step < W) ? (self + step) : (self + step - W);
+          st_cg_v4_u32(reinterpret_cast<uint4*>(tbl->stage_in[slot][p]) + i, v);
+        }
+      }
+    }
+    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+                                  cur_gen);
+    if (self != root_rank) {
+      const uint4* my_box =
+          reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+      uint4* dst_v = reinterpret_cast<uint4*>(buf + off);
+      for (size_t i = tid; i < n16; i += stride) {
+        dst_v[i] = ld_global_cv_v4_u32(&my_box[i]);
+      }
+    }
+    ++cur_gen;
+  }
+  p2p_commit_generation(tbl, cur_gen - 1u);
+}
+
+// ---- Kernel 3: 1-RTT Zero-Barrier NVLink P2P LL All-to-All (<= 256 KiB/peer) ----
+// Shares monotonic `pair_flags[1][self][64 + blockIdx.x]` and double-buffered
+// `pair_buf[0/1] + kAgLlOff` with `p2p_allgather_ll_kernel`.
+template <int W>
+__global__ __launch_bounds__(128, 4) void p2p_alltoall_ll_kernel(
+    const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
+    uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self) {
+  static_assert(W == 2 || W == 4);
+  uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
+  uint32_t gen = ld_global_cv_u32(ag_ptr);
+  gen = (gen == 0xFFFFFFFFu) ? 1u : (gen + 1u);
+  const size_t tid = static_cast<size_t>(blockIdx.x) * 128u + threadIdx.x;
+  constexpr size_t stride = static_cast<size_t>(kAgLlBlocks) * 128u;
+  const size_t n8 = slice_bytes >> 3;
+  const bool src_a8 = ((reinterpret_cast<uintptr_t>(send_buf) & 7u) == 0u);
+  const bool recv_a8 = ((reinterpret_cast<uintptr_t>(recv_buf) & 7u) == 0u);
+  const uint32_t slot = gen & 1u;
+  const uint4* my_ag = reinterpret_cast<const uint4*>(
+      static_cast<const uint8_t*>(tbl->pair_buf[slot][self]) + kAgLlOff);
+  const uint8_t* self_src = send_buf + static_cast<size_t>(self) * slice_bytes;
+  uint8_t* self_dst = recv_buf + static_cast<size_t>(self) * slice_bytes;
+
+  for (size_t i = tid; i < n8; i += stride) {
+    if (self_dst != self_src) {
+      p2p_st_u2(self_dst, i, p2p_ld_u2(self_src, i, src_a8), recv_a8);
+    }
+#pragma unroll
+    for (int step = 1; step < W; ++step) {
+      const int p = (self + step < W) ? (self + step) : (self + step - W);
+      const uint2 d = p2p_ld_u2(
+          send_buf + static_cast<size_t>(p) * slice_bytes, i, src_a8);
+      const uint4 pkt = make_uint4(d.x, gen, d.y, gen);
+      uint4* pb = reinterpret_cast<uint4*>(
+          static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
+      st_volatile_v4_u32(pb + static_cast<size_t>(self) * kAgLlChanU4 + i, pkt);
+    }
+  }
+  if (static_cast<size_t>(blockIdx.x) * 128u >= n8 && threadIdx.x == 0) {
+    const uint4 spkt = make_uint4(0u, gen, 0u, gen);
+    const size_t sb = 4u * kAgLlChanU4 + static_cast<size_t>(blockIdx.x) * 128u;
+#pragma unroll
+    for (int step = 1; step < W; ++step) {
+      const int p = (self + step < W) ? (self + step) : (self + step - W);
+      uint4* pa = reinterpret_cast<uint4*>(
+          static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
+      st_volatile_v4_u32(pa + sb + static_cast<size_t>(self) * stride, spkt);
+    }
+#pragma unroll
+    for (int step = 1; step < W; ++step) {
+      const int p = (self + step < W) ? (self + step) : (self + step - W);
+      (void)p2p_ll_poll(my_ag + sb + static_cast<size_t>(p) * stride, gen);
+    }
+  }
+  for (size_t i = tid; i < n8; i += stride) {
+#pragma unroll
+    for (int step = 1; step < W; ++step) {
+      const int p = (self + step < W) ? (self + step) : (self + step - W);
+      p2p_st_u2(
+          recv_buf + static_cast<size_t>(p) * slice_bytes, i,
+          p2p_ll_poll(my_ag + static_cast<size_t>(p) * kAgLlChanU4 + i, gen),
+          recv_a8);
+    }
+  }
+  if (threadIdx.x == 0) *ag_ptr = gen;
+}
+
+// ---- Kernel 4: Chunked Push-Write NVLink P2P All-to-All (arbitrary size) ----
+template <int WORLD_SIZE>
+__global__ __launch_bounds__(256, 4) void p2p_alltoall_chunked_kernel(
+    const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
+    uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self,
+    int world_size) {
+  uint32_t cur_gen = ld_global_cv_u32(tbl->local_gen) + 1u;
+  const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const size_t max_chunk =
+      (kStageSlotBytes / static_cast<size_t>(W)) & ~size_t(15u);
+  const bool a16 = ((slice_bytes & 15u) == 0u) &&
+                   ((reinterpret_cast<uintptr_t>(send_buf) & 15u) == 0u) &&
+                   ((reinterpret_cast<uintptr_t>(recv_buf) & 15u) == 0u);
+
+  for (size_t off = 0; off < slice_bytes; off += max_chunk) {
+    const size_t chunk = (slice_bytes - off > max_chunk) ? max_chunk
+                                                         : (slice_bytes - off);
+    const uint32_t slot = cur_gen & 1u;
+    if (a16) {
+      const size_t n16 = chunk >> 4;
+      const uint4* self_src = reinterpret_cast<const uint4*>(
+          send_buf + static_cast<size_t>(self) * slice_bytes + off);
+      uint4* self_dst = reinterpret_cast<uint4*>(
+          recv_buf + static_cast<size_t>(self) * slice_bytes + off);
+      if constexpr (WORLD_SIZE == 4) {
+        const int p1 = (self + 1) & 3, p2 = (self + 2) & 3, p3 = (self + 3) & 3;
+        const uint4* s1 = reinterpret_cast<const uint4*>(
+            send_buf + static_cast<size_t>(p1) * slice_bytes + off);
+        const uint4* s2 = reinterpret_cast<const uint4*>(
+            send_buf + static_cast<size_t>(p2) * slice_bytes + off);
+        const uint4* s3 = reinterpret_cast<const uint4*>(
+            send_buf + static_cast<size_t>(p3) * slice_bytes + off);
+        uint4* b1 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p1]) +
+                    static_cast<size_t>(self) * n16;
+        uint4* b2 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p2]) +
+                    static_cast<size_t>(self) * n16;
+        uint4* b3 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p3]) +
+                    static_cast<size_t>(self) * n16;
+        // Simultaneous 3-link NVLink 2.0 push (all 3 NV2 peers active at once!).
+        for (size_t i = tid; i < n16; i += stride) {
+          const uint4 v1 = s1[i], v2 = s2[i], v3 = s3[i];
+          st_cg_v4_u32(b1 + i, v1);
+          st_cg_v4_u32(b2 + i, v2);
+          st_cg_v4_u32(b3 + i, v3);
+          if (self_dst != self_src) self_dst[i] = self_src[i];
+        }
+        p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+                                      cur_gen);
+        const uint4* my_box =
+            reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+        const uint4* r1 = my_box + static_cast<size_t>(p1) * n16;
+        const uint4* r2 = my_box + static_cast<size_t>(p2) * n16;
+        const uint4* r3 = my_box + static_cast<size_t>(p3) * n16;
+        uint4* d1 = reinterpret_cast<uint4*>(
+            recv_buf + static_cast<size_t>(p1) * slice_bytes + off);
+        uint4* d2 = reinterpret_cast<uint4*>(
+            recv_buf + static_cast<size_t>(p2) * slice_bytes + off);
+        uint4* d3 = reinterpret_cast<uint4*>(
+            recv_buf + static_cast<size_t>(p3) * slice_bytes + off);
+        for (size_t i = tid; i < n16; i += stride) {
+          d1[i] = ld_global_cv_v4_u32(r1 + i);
+          d2[i] = ld_global_cv_v4_u32(r2 + i);
+          d3[i] = ld_global_cv_v4_u32(r3 + i);
+        }
+      } else {
+        if (self_dst != self_src) {
+          for (size_t i = tid; i < n16; i += stride) self_dst[i] = self_src[i];
+        }
+        for (int step = 1; step < W; ++step) {
+          const int p = (self + step < W) ? (self + step) : (self + step - W);
+          const uint4* src_p = reinterpret_cast<const uint4*>(
+              send_buf + static_cast<size_t>(p) * slice_bytes + off);
+          uint4* peer_box = reinterpret_cast<uint4*>(tbl->stage_in[slot][p]) +
+                            static_cast<size_t>(self) * n16;
+          for (size_t i = tid; i < n16; i += stride) {
+            st_cg_v4_u32(peer_box + i, src_p[i]);
+          }
+        }
+        p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+                                      cur_gen);
+        const uint4* my_box =
+            reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+        for (int step = 1; step < W; ++step) {
+          const int p = (self + step < W) ? (self + step) : (self + step - W);
+          const size_t base_v = static_cast<size_t>(p) * n16;
+          uint4* dst_p = reinterpret_cast<uint4*>(
+              recv_buf + static_cast<size_t>(p) * slice_bytes + off);
+          for (size_t i = tid; i < n16; i += stride) {
+            dst_p[i] = ld_global_cv_v4_u32(&my_box[base_v + i]);
+          }
+        }
+      }
+    } else {
+      const uint8_t* self_src =
+          send_buf + static_cast<size_t>(self) * slice_bytes + off;
+      uint8_t* self_dst =
+          recv_buf + static_cast<size_t>(self) * slice_bytes + off;
+      if (self_dst != self_src) {
+        for (size_t i = tid; i < chunk; i += stride) self_dst[i] = self_src[i];
+      }
+      for (int step = 1; step < W; ++step) {
+        const int p = (self + step < W) ? (self + step) : (self + step - W);
+        const uint8_t* src_p =
+            send_buf + static_cast<size_t>(p) * slice_bytes + off;
+        uint8_t* peer_box = static_cast<uint8_t*>(tbl->stage_in[slot][p]) +
+                            static_cast<size_t>(self) * max_chunk;
+        for (size_t i = tid; i < chunk; i += stride) peer_box[i] = src_p[i];
+      }
+      p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+                                    cur_gen);
+      const uint8_t* my_box =
+          static_cast<const uint8_t*>(tbl->stage_in[slot][self]);
+      for (int step = 1; step < W; ++step) {
+        const int p = (self + step < W) ? (self + step) : (self + step - W);
+        const uint8_t* peer_src = my_box + static_cast<size_t>(p) * max_chunk;
+        uint8_t* dst_p =
+            recv_buf + static_cast<size_t>(p) * slice_bytes + off;
+        for (size_t i = tid; i < chunk; i += stride) {
+          dst_p[i] = ld_global_cv_u8(&peer_src[i]);
+        }
+      }
+    }
+    ++cur_gen;
+  }
+  p2p_commit_generation(tbl, cur_gen - 1u);
+}
+
+void dispatch_broadcast_push(int world_size, int blocks, int threads,
+                             cudaStream_t stream, const P2PDevTable* tbl,
+                             uint8_t* buf, size_t nbytes, int self,
+                             int root_rank) {
+  switch (world_size) {
+    case 2:
+      p2p_broadcast_push_kernel<2>
+          <<<blocks, threads, 0, stream>>>(tbl, buf, nbytes, self, root_rank, 2);
+      break;
+    case 4:
+      p2p_broadcast_push_kernel<4>
+          <<<blocks, threads, 0, stream>>>(tbl, buf, nbytes, self, root_rank, 4);
+      break;
+    case 8:
+      p2p_broadcast_push_kernel<8>
+          <<<blocks, threads, 0, stream>>>(tbl, buf, nbytes, self, root_rank, 8);
+      break;
+    default:
+      p2p_broadcast_push_kernel<0><<<blocks, threads, 0, stream>>>(
+          tbl, buf, nbytes, self, root_rank, world_size);
+      break;
+  }
+}
+
+void dispatch_alltoall_chunked(int world_size, int blocks, int threads,
+                               cudaStream_t stream, const P2PDevTable* tbl,
+                               const uint8_t* send_buf, uint8_t* recv_buf,
+                               size_t slice_bytes, int self) {
+  switch (world_size) {
+    case 2:
+      p2p_alltoall_chunked_kernel<2><<<blocks, threads, 0, stream>>>(
+          tbl, send_buf, recv_buf, slice_bytes, self, 2);
+      break;
+    case 4:
+      p2p_alltoall_chunked_kernel<4><<<blocks, threads, 0, stream>>>(
+          tbl, send_buf, recv_buf, slice_bytes, self, 4);
+      break;
+    case 8:
+      p2p_alltoall_chunked_kernel<8><<<blocks, threads, 0, stream>>>(
+          tbl, send_buf, recv_buf, slice_bytes, self, 8);
+      break;
+    default:
+      p2p_alltoall_chunked_kernel<0><<<blocks, threads, 0, stream>>>(
+          tbl, send_buf, recv_buf, slice_bytes, self, world_size);
+      break;
+  }
+}
+
 }  // namespace
 
 static void preload_comm_init_module(int world_size) {
   cudaFuncAttributes attr{};
+  auto touch = [&]<int W>() {
+    (void)cudaFuncGetAttributes(&attr, p2p_device_barrier_kernel<W>);
+    (void)cudaFuncGetAttributes(&attr, p2p_broadcast_push_kernel<W>);
+    (void)cudaFuncGetAttributes(&attr, p2p_alltoall_chunked_kernel<W>);
+  };
   if (world_size == 2) {
-    (void)cudaFuncGetAttributes(&attr, p2p_device_barrier_kernel<2>);
+    touch.template operator()<2>();
+    (void)cudaFuncGetAttributes(&attr, p2p_alltoall_ll_kernel<2>);
   } else if (world_size == 4) {
-    (void)cudaFuncGetAttributes(&attr, p2p_device_barrier_kernel<4>);
+    touch.template operator()<4>();
+    (void)cudaFuncGetAttributes(&attr, p2p_alltoall_ll_kernel<4>);
   } else if (world_size == 8) {
-    (void)cudaFuncGetAttributes(&attr, p2p_device_barrier_kernel<8>);
+    touch.template operator()<8>();
   } else {
-    (void)cudaFuncGetAttributes(&attr, p2p_device_barrier_kernel<0>);
+    touch.template operator()<0>();
   }
 }
 
@@ -54,6 +347,20 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+
+  // On-device push-write P2P broadcast (zero CPU barriers, full Volta NVLink
+  // write bandwidth, safe for CUDA Graphs!).
+  if (g.all_p2p && nbytes >= 16u && (nbytes & 15u) == 0u &&
+      ((reinterpret_cast<uintptr_t>(buf) & 15u) == 0u)) {
+    const int blocks = (nbytes <= 4096u) ? 1 : choose_ar_blocks(nbytes, 16);
+    const int threads =
+        (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
+    dispatch_broadcast_push(W, blocks, threads, cu_stream, g.dev_tables[self],
+                            static_cast<uint8_t*>(buf), nbytes, self,
+                            root_rank);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    return ONECAT_OK;
+  }
 
   // Barrier 0 ensures all previous round's shared root pointers are retired.
   const uint64_t gen0 = g.bcast_barrier.arrive_and_wait(W);
@@ -209,6 +516,121 @@ OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream) {
   return ONECAT_OK;
 }
 
+OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
+                            void* recv_buf, size_t slice_count,
+                            OnecatDtype dtype, OnecatStream stream) {
+  if (slice_count == 0) {
+    return ONECAT_OK;
+  }
+  const size_t elem_bytes = dtype_element_bytes(dtype);
+  if (elem_bytes == 0) {
+    detail::set_last_error("onecat_comm_all_to_all: unsupported dtype %d",
+                           static_cast<int>(dtype));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  auto& g = *comm->p2p_group;
+  const int32_t W = g.world_size;
+  const int32_t self = comm->rank;
+  const size_t slice_bytes = slice_count * elem_bytes;
+  cudaStream_t cu_stream = detail::unwrap_stream(stream);
+
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+
+  if (g.all_p2p) {
+    const P2PDevTable* tbl = g.dev_tables[self];
+    const auto* sb = static_cast<const uint8_t*>(send_buf);
+    auto* rb = static_cast<uint8_t*>(recv_buf);
+    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
+        (slice_bytes >> 3) <= kAgLlChanU4) {
+      if (W == 4) {
+        p2p_alltoall_ll_kernel<4>
+            <<<kAgLlBlocks, 128, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+      } else {
+        p2p_alltoall_ll_kernel<2>
+            <<<kAgLlBlocks, 128, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+      }
+      ONECAT_CUDA_CHECK(cudaGetLastError());
+      return ONECAT_OK;
+    }
+    const int blocks =
+        (slice_bytes <= 4096u) ? 1 : choose_ar_blocks(slice_bytes, 16);
+    const int threads = (slice_bytes <= 128u)
+                            ? 32
+                            : ((slice_bytes <= 4096u) ? 128 : kThreadsPerBlock);
+    dispatch_alltoall_chunked(W, blocks, threads, cu_stream, tbl, sb, rb,
+                              slice_bytes, self);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    return ONECAT_OK;
+  }
+
+  // Non-P2P host-coordinated fallback.
+  const int ev_slot = static_cast<int>(g.gather_barrier.arrive_and_wait(W) & 1u);
+  g.gather_send_ptrs[self] = send_buf;
+  ONECAT_CUDA_CHECK(
+      cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
+  (void)g.gather_barrier.arrive_and_wait(W);
+  uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
+  for (int32_t p = 0; p < W; ++p) {
+    uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
+    if (p == self) {
+      const uint8_t* src_slice =
+          static_cast<const uint8_t*>(send_buf) +
+          static_cast<size_t>(self) * slice_bytes;
+      if (dst_slice != src_slice) {
+        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, src_slice, slice_bytes,
+                                          cudaMemcpyDeviceToDevice, cu_stream));
+      }
+    } else {
+      const uint8_t* peer_src =
+          static_cast<const uint8_t*>(g.gather_send_ptrs[p]) +
+          static_cast<size_t>(self) * slice_bytes;
+      ONECAT_CUDA_CHECK(
+          cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
+      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id,
+                                            peer_src, g.device_ids[p],
+                                            slice_bytes, cu_stream));
+    }
+  }
+  ONECAT_CUDA_CHECK(
+      cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
+  (void)g.gather_barrier.arrive_and_wait(W);
+  for (int32_t p = 0; p < W; ++p) {
+    if (p != self) {
+      ONECAT_CUDA_CHECK(
+          cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
+    }
+  }
+  return ONECAT_OK;
+}
+
+bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
+                        const void* out_p0[kMaxP2PRanks],
+                        void* out_p1[kMaxP2PRanks],
+                        void* out_p2[kMaxP2PRanks]) {
+  if (!comm || comm->backend != CommBackend::LOCAL_P2P || !comm->p2p_group) {
+    return false;
+  }
+  auto& g = *comm->p2p_group;
+  const int32_t W = g.world_size;
+  if (!g.all_p2p || W <= 1 || W > kMaxP2PRanks || comm->rank < 0 ||
+      comm->rank >= W) {
+    return false;
+  }
+  g.xchg_p0[comm->rank] = p0;
+  g.xchg_p1[comm->rank] = p1;
+  g.xchg_p2[comm->rank] = p2;
+  (void)g.gather_barrier.arrive_and_wait(W);
+  for (int32_t r = 0; r < W; ++r) {
+    out_p0[r] = g.xchg_p0[r];
+    out_p1[r] = g.xchg_p1[r];
+    out_p2[r] = g.xchg_p2[r];
+  }
+  (void)g.gather_barrier.arrive_and_wait(W);
+  return true;
+}
+
 }  // namespace onecat::comm
 
 extern "C" {
@@ -321,6 +743,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
           cudaMalloc(&group->stage_out[s][r], onecat::comm::kStageSlotBytes));
       ONECAT_CUDA_CHECK(
           cudaMalloc(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes));
+      ONECAT_CUDA_CHECK(
+          cudaMemset(group->pair_buf[s][r], 0, onecat::comm::kPairSlotBytes));
       if (world_size == 2 || world_size == 4) {
         ONECAT_CUDA_CHECK(cudaMalloc(&group->push_buf[s][r], push_slot_bytes));
         // Pre-fill sentinel 0x7F7F across every 16-bit half slot.

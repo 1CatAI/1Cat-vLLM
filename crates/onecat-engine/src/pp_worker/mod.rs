@@ -13,6 +13,7 @@ mod ib_ring;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
+mod prefill_pipe;
 mod radix_sync;
 mod stage_sparse_state;
 mod stage_step;

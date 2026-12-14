@@ -101,7 +101,9 @@ where
             let is_async = (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
             return (Some((verify_graph_key(vb, verify_k), vb)), xfer, is_async);
         }
-        return (None, step.input.num_tokens, false);
+        let xfer = step.input.num_tokens;
+        let is_async = xfer > 0 && (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
+        return (None, xfer, is_async);
     }
 
     if let Some(b) = step.graph_bucket
@@ -111,7 +113,9 @@ where
         let is_async = (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
         return (Some((b as u64, b)), xfer, is_async);
     }
-    (None, step.input.num_tokens, false)
+    let xfer = step.input.num_tokens;
+    let is_async = xfer > 0 && (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
+    (None, xfer, is_async)
 }
 
 #[derive(Debug, Clone)]

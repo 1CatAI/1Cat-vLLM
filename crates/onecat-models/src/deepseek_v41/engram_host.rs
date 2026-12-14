@@ -23,7 +23,7 @@ use super::types::{
     DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID,
 };
 
-const DSV41_ENGRAM_PINNED_TOKENS: usize = 2048;
+const DSV41_ENGRAM_PINNED_TOKENS: usize = 4096;
 const DSV41_ENGRAM_PINNED_SLOTS: usize = 4;
 
 #[derive(Clone)]

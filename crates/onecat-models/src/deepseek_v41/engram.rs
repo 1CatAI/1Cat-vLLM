@@ -214,8 +214,8 @@ impl DeepseekV41Rank {
         let local_cols = engram.local_cols as usize;
         let hidden_stride_bytes = (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let gathered_bytes_per_row = self.tp_size * local_cols * 2;
-        // Borrow `d_workspace` when prefilling, capped to the 16 MiB NVLink P2P oneshot
-        // window when TP > 1 so Engram AllGather never falls back to slow NCCL!
+        // Borrow `d_workspace` when prefilling, capped to a single 4 MiB/rank NVLink
+        // push-write slot (16 MiB total for TP4 -> <= 320 rows) for 1-barrier AllGather!
         let max_ws_bytes = if self.tp_size > 1 {
             self.d_workspace.len().min(16 * 1024 * 1024)
         } else {
@@ -223,7 +223,13 @@ impl DeepseekV41Rank {
         };
         let (use_ws_gather, chunk) =
             if total > self.engram_gather_chunk_rows && max_ws_bytes >= gathered_bytes_per_row {
-                (true, (max_ws_bytes / gathered_bytes_per_row).max(1))
+                let max_rows = (max_ws_bytes / gathered_bytes_per_row).max(1);
+                let chunk_rows = if self.tp_size > 1 {
+                    max_rows.min(320)
+                } else {
+                    max_rows
+                };
+                (true, chunk_rows)
             } else {
                 (false, self.engram_gather_chunk_rows.max(1))
             };

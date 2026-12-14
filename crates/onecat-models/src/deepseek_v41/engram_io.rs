@@ -189,12 +189,88 @@ pub(super) fn fill_engram_rows_cached(
         return Ok(());
     }
 
+    let local_slab = ram_pool.local_slab.as_deref();
+
+    // Fast path (steady-state 100% RAM + IB peer): overlap parallel 16-thread local RAM gather
+    // directly into `dst` with 4-stripe parallel IB peer fetch for `rid >= split_row`!
+    if active_rows >= 1024
+        && let Some(slab) = local_slab
+        && let Some(peer) = ram_pool.peer.as_deref()
+        && slab.is_fully_loaded()
+        && slab.covers_range(0, peer.split_row)
+    {
+        let split_row = peer.split_row;
+        let dst_active = &mut dst[..active_bytes];
+        let (_, (peer_ids, peer_refs, mut peer_raw, peer_misses)) = pread_pool.0.join(
+            || {
+                dst_active
+                    .par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
+                    .zip(row_ids.par_iter())
+                    .for_each(|(out, &rid)| {
+                        if rid < split_row
+                            && let Some(hit) = slab.get_row(rid)
+                        {
+                            out.copy_from_slice(hit);
+                        }
+                    });
+            },
+            || {
+                let mut peer_map: HashMap<u64, usize> = HashMap::with_capacity(active_rows / 2);
+                let mut peer_ids: Vec<u64> = Vec::with_capacity(active_rows / 2);
+                let mut peer_refs: Vec<(usize, usize)> = Vec::with_capacity(active_rows / 2);
+                for (idx, &rid) in row_ids.iter().enumerate() {
+                    if rid >= split_row {
+                        let u_idx = match peer_map.entry(rid) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let id = peer_ids.len();
+                                e.insert(id);
+                                peer_ids.push(rid);
+                                id
+                            }
+                        };
+                        peer_refs.push((idx, u_idx));
+                    }
+                }
+                let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+                let peer_misses = if peer_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    peer.fetch_rows(&peer_ids, &mut peer_raw)
+                };
+                (peer_ids, peer_refs, peer_raw, peer_misses)
+            },
+        );
+        if !peer_misses.is_empty() {
+            let mut disk_pos: Vec<(usize, u64)> = peer_misses
+                .into_iter()
+                .map(|p_idx| (p_idx, peer_ids[p_idx]))
+                .collect();
+            disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
+            let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
+            let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+            pread_pool.read_rows(file, &sorted_ids, &mut disk_raw)?;
+            for (d_idx, &(p_idx, _)) in disk_pos.iter().enumerate() {
+                let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
+                let dst_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
+                peer_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
+                    .copy_from_slice(&disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+            }
+        }
+        for &(dst_idx, p_idx) in &peer_refs {
+            let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
+            let dst_off = dst_idx * DSV41_ENGRAM_ROW_BYTES;
+            dst_active[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
+                .copy_from_slice(&peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+        }
+        return Ok(());
+    }
+
     // 1. Tier 0 (wait-free local 44 GiB RAM slab) -> Tier 1 (1M direct-mapped gap cache),
     //    deduplicating remaining unique misses.
     let mut miss_positions: Vec<(usize, u64)> = Vec::new();
     let mut unique_map: HashMap<u64, usize> = HashMap::new();
     let mut unique_ids: Vec<u64> = Vec::new();
-    let local_slab = ram_pool.local_slab.as_deref();
     {
         let cache = ram_cache_mu
             .lock()

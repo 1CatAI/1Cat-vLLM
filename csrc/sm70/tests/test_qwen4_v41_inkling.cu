@@ -2768,8 +2768,12 @@ bool test_hc_prefill_peer_up_mix_tp4(int32_t dev_count) {
   return ok;
 }
 
-bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
-  std::printf("\n=== 2d. MLA INT8 Group-64 + DCP4 + FP16 Ring + L20 Pruning ===\n");
+bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream,
+                                    int32_t kQ = 4, int32_t check_grp = 0) {
+  std::printf(
+      "\n=== 2d. MLA INT8 Group-64 + DCP4 + FP16 Ring + L20 Pruning (kQ=%d, "
+      "grp=%d) ===\n",
+      kQ, check_grp);
   constexpr int32_t kDcp = 4;
   constexpr int32_t kBlockSize = 16;
   constexpr int32_t kNumBlocks = 80;      // 1280 tokens (160 8-tok blocks, ratio=1)
@@ -2796,8 +2800,7 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
   for (auto& v : h_win_raw) v = __float2half(dist(rng));
   for (auto& v : h_kv_norm) v = __float2half(1.0f + 0.1f * dist(rng));
 
-  // Query batch: T=4 tokens at positions 636, 637, 638, 639.
-  constexpr int32_t kQ = 4;
+  // Query batch: T=kQ tokens at positions [kTotalTok-kQ .. kTotalTok-1].
   std::vector<__half> h_q_all(static_cast<size_t>(kDcp) * kQ * kLocalH * 512);
   std::vector<__half> h_q_idx_ag(static_cast<size_t>(kDcp) * kQ * 8 * 128);
   std::vector<float> h_w_idx_ag(static_cast<size_t>(kDcp) * kQ * 8);
@@ -2813,7 +2816,8 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
   std::vector<int32_t> h_all_pos(kTotalTok);
   for (int32_t i = 0; i < kTotalTok; ++i) h_all_pos[i] = i;
   std::vector<int32_t> h_q_t2s(kQ, 0);
-  std::vector<int32_t> h_q_pos = {kTotalTok - 4, kTotalTok - 3, kTotalTok - 2, kTotalTok - 1};
+  std::vector<int32_t> h_q_pos(kQ);
+  for (int32_t i = 0; i < kQ; ++i) h_q_pos[i] = kTotalTok - kQ + i;
   std::vector<int32_t> h_q_start = {0, kQ};
   std::vector<int32_t> h_pf_start = {0, kTotalTok - kQ};
   std::vector<int32_t> h_slots = {0};
@@ -2857,7 +2861,10 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
   cudaMemcpy(d_win_raw, h_win_raw.data(), h_win_raw.size() * sizeof(__half), cudaMemcpyHostToDevice);
   cudaMemcpy(d_kv_norm, h_kv_norm.data(), h_kv_norm.size() * sizeof(__half), cudaMemcpyHostToDevice);
   cudaMemcpy(d_q_all, h_q_all.data(), h_q_all.size() * sizeof(__half), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_q_ref, h_q_all.data(), static_cast<size_t>(kQ) * kLocalH * 512 * sizeof(__half), cudaMemcpyHostToDevice);
+  cudaMemcpy(d_q_ref,
+             h_q_all.data() + static_cast<size_t>(check_grp) * kQ * kLocalH * 512,
+             static_cast<size_t>(kQ) * kLocalH * 512 * sizeof(__half),
+             cudaMemcpyHostToDevice);
   cudaMemcpy(d_q_idx_ag, h_q_idx_ag.data(), h_q_idx_ag.size() * sizeof(__half), cudaMemcpyHostToDevice);
   cudaMemcpy(d_w_idx_ag, h_w_idx_ag.data(), h_w_idx_ag.size() * sizeof(float), cudaMemcpyHostToDevice);
   cudaMemcpy(d_sink, h_sink.data(), h_sink.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -2924,14 +2931,16 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
   ring_commit.win_ring_len = kWinRingLen;
   CHECK_OK(onecat_attn_mla_ring_commit_fp16(&ring_commit, stream));
 
-  // Verify step: direct_ring_write = 1 for the final kQ=4 tokens [kTotalTok-4 .. kTotalTok-1]
+  // Verify/prefill step for the final kQ tokens [kTotalTok-kQ .. kTotalTok-1]
+  // Match production mla.rs: direct_ring_write=1 iff kQ <= 16 (128+16==144 ring).
+  const int32_t direct_rw = (kQ <= 16) ? 1 : 0;
   OnecatMlaRingPrepDesc ver_prep = ring_prep;
   ver_prep.kv_raw_fp16 = d_win_raw + static_cast<size_t>(kTotalTok - kQ) * 512;
-  ver_prep.kv_normed_out_fp16 = nullptr;
+  ver_prep.kv_normed_out_fp16 = direct_rw ? nullptr : d_kv_normed;
   ver_prep.token_to_seq = d_q_t2s;
   ver_prep.positions = d_q_pos;
   ver_prep.num_tokens = kQ;
-  ver_prep.direct_ring_write = 1;
+  ver_prep.direct_ring_write = direct_rw;
   CHECK_OK(onecat_attn_mla_ring_prep_fp16(&ver_prep, stream));
 
   // Populate reference FP16 compressed cache
@@ -3069,6 +3078,7 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
   mcb.gathered_pairs_u64 = d_pairs_cb;
   mcb.out_topk_i32 = d_global_cand;
   mcb.topk = kCandBlocks;
+  mcb.sort_ascending = (kQ >= 16) ? 0 : 1;
   CHECK_OK(onecat_attn_mla_index_topk_merge(&mcb, stream));
 
   // Run Mode B pruned indexer using Layer-20 `d_global_cand` across all 4 DCP ranks
@@ -3176,6 +3186,7 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
     OnecatMlaDcpInt8AttnDesc ad{};
     ad.q_fp16 = d_q_all;
     ad.win_ring_fp16 = d_win_ring;
+    ad.kv_normed_fp16 = direct_rw ? nullptr : d_kv_normed;
     ad.comp_cache_i8 = d_comp_i8[r];
     ad.comp_scales_fp32 = d_comp_sc[r];
     ad.block_table = d_bt;
@@ -3207,10 +3218,11 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
     CHECK_OK(onecat_attn_mla_dcp_int8(sess, &ad, stream));
   }
 
-  // Combine for rank 0's 16 heads (grp = 0 across all 4 shards at stride `send_bytes`)
+  // Combine for `check_grp`'s 16 heads across all 4 shards at stride `send_bytes`
   OnecatMlaDcpCombineDesc cd{};
-  cd.out_partials_fp16 = d_ol_recv;
-  cd.lse_partials_fp32 = reinterpret_cast<const float*>(d_ol_recv + o_slice);
+  cd.out_partials_fp16 = d_ol_recv + static_cast<size_t>(check_grp) * slot_bytes;
+  cd.lse_partials_fp32 = reinterpret_cast<const float*>(
+      d_ol_recv + static_cast<size_t>(check_grp) * slot_bytes + o_slice);
   cd.attn_sink_fp32 = d_sink;
   cd.cos_sin_cache = d_rope;
   cd.positions = d_q_pos;
@@ -3316,6 +3328,186 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream) {
   return true;
 }
 
+bool test_mla_dcp_int8_p2p_multigpu(int32_t dev_count) {
+  if (dev_count < 4) {
+    std::printf("[SKIP] test_mla_dcp_int8_p2p_multigpu (only %d GPU detected)\n",
+                dev_count);
+    return true;
+  }
+  std::printf("\n=== Test 5: 4-GPU Direct-P2P MLA DCP INT8 Parity ===\n");
+  constexpr int W = 4, M = 64, H = 16, D = 512, TOPK = 256;
+  const size_t q_bytes = static_cast<size_t>(M) * H * D * sizeof(__half);
+  const size_t l_bytes = static_cast<size_t>(M) * H * sizeof(float);
+  const size_t slot = (q_bytes + l_bytes + 15u) & ~size_t(15u);
+
+  OnecatSession sess[W] = {};
+  OnecatStream st[W] = {};
+  OnecatComm comm[W] = {};
+  for (int r = 0; r < W; ++r) {
+    CHECK_OK(onecat_session_create(r, &sess[r]));
+    st[r] = onecat_session_compute_stream(sess[r]);
+  }
+  CHECK_OK(onecat_comm_create_local_p2p(sess, W, comm));
+
+  __half *d_q[W] = {}, *d_q_ag[W] = {}, *d_win[W] = {};
+  uint8_t *d_o_send[W] = {}, *d_o_ref[W] = {}, *d_o_p2p[W] = {};
+  int8_t* d_comp[W] = {};
+  float* d_sc[W] = {};
+  int32_t *d_bt[W] = {}, *d_t2s[W] = {}, *d_qsl[W] = {}, *d_ss[W] = {},
+          *d_pos[W] = {}, *d_tk[W] = {};
+  void* d_ws[W] = {};
+
+  for (int r = 0; r < W; ++r) {
+    cudaSetDevice(r);
+    cudaMalloc(&d_q[r], q_bytes);
+    cudaMalloc(&d_q_ag[r], q_bytes * W);
+    cudaMalloc(&d_o_send[r], slot * W);
+    cudaMalloc(&d_o_ref[r], slot * W);
+    cudaMalloc(&d_o_p2p[r], slot * W);
+    cudaMalloc(&d_win[r], static_cast<size_t>(256) * D * sizeof(__half));
+    cudaMalloc(&d_comp[r], static_cast<size_t>(1024) * D);
+    cudaMalloc(&d_sc[r], static_cast<size_t>(1024) * 8 * sizeof(float));
+    cudaMalloc(&d_ws[r], 8u * 1024u * 1024u);
+    cudaMalloc(&d_bt[r], 256 * sizeof(int32_t));
+    cudaMalloc(&d_t2s[r], M * sizeof(int32_t));
+    cudaMalloc(&d_qsl[r], 2 * sizeof(int32_t));
+    cudaMalloc(&d_ss[r], sizeof(int32_t));
+    cudaMalloc(&d_pos[r], M * sizeof(int32_t));
+    cudaMalloc(&d_tk[r], static_cast<size_t>(M) * TOPK * sizeof(int32_t));
+
+    std::vector<__half> h_q(M * H * D), h_win(256 * D);
+    std::vector<int8_t> h_comp(1024 * D);
+    std::vector<float> h_sc(1024 * 8, 0.01f);
+    for (size_t i = 0; i < h_q.size(); ++i)
+      h_q[i] = __float2half_rn(((int)((i * 17 + r * 31) % 23) - 11) * 0.05f);
+    for (size_t i = 0; i < h_win.size(); ++i)
+      h_win[i] = __float2half_rn(((int)((i * 13 + r * 7) % 19) - 9) * 0.04f);
+    for (size_t i = 0; i < h_comp.size(); ++i)
+      h_comp[i] = static_cast<int8_t>(((i * 29 + r * 11) % 201) - 100);
+    std::vector<int32_t> h_bt(256), h_t2s(M, 0), h_qsl{0, M}, h_ss{0},
+        h_pos(M), h_tk(M * TOPK);
+    std::iota(h_bt.begin(), h_bt.end(), 0);
+    for (int i = 0; i < M; ++i) h_pos[i] = 2048 + i;
+    for (int t = 0; t < M; ++t)
+      for (int k = 0; k < TOPK; ++k) h_tk[t * TOPK + k] = (t + k * 7) % 2048;
+
+    cudaMemcpy(d_q[r], h_q.data(), q_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_win[r], h_win.data(), h_win.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_comp[r], h_comp.data(), h_comp.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sc[r], h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_bt[r], h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_t2s[r], h_t2s.data(), h_t2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_qsl[r], h_qsl.data(), h_qsl.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ss[r], h_ss.data(), h_ss.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_pos[r], h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tk[r], h_tk.data(), h_tk.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+  }
+
+  std::atomic<int> err_flag{0};
+  std::atomic<bool> unsupported{false};
+  float max_o_diff[W] = {}, max_lse_diff[W] = {};
+  std::vector<std::thread> th;
+  for (int r = 0; r < W; ++r) {
+    th.emplace_back([&, r]() {
+      cudaSetDevice(r);
+      OnecatMlaDcpInt8AttnDesc d{};
+      d.q_fp16 = d_q_ag[r];
+      d.win_ring_fp16 = d_win[r];
+      d.comp_cache_i8 = d_comp[r];
+      d.comp_scales_fp32 = d_sc[r];
+      d.block_table = d_bt[r];
+      d.token_to_seq = d_t2s[r];
+      d.query_start_loc = d_qsl[r];
+      d.state_slots = d_ss[r];
+      d.positions = d_pos[r];
+      d.topk_indices = d_tk[r];
+      d.out_local_fp16 = d_o_send[r];
+      d.lse_local_fp32 = reinterpret_cast<float*>(d_o_send[r] + q_bytes);
+      d.workspace = d_ws[r];
+      d.workspace_bytes = 8u * 1024u * 1024u;
+      d.peer_stride_bytes = static_cast<int64_t>(slot);
+      d.num_tokens = M;
+      d.local_q_heads = H;
+      d.head_dim = D;
+      d.max_blocks_per_seq = 256;
+      d.block_size = 16;
+      d.ratio = 1;
+      d.window_size = 128;
+      d.win_ring_len = 256;
+      d.topk = TOPK;
+      d.dcp_size = W;
+      d.dcp_rank = r;
+      d.virtual_dummy_block = 999999;
+      d.phys_dummy_block = 999999;
+      d.softmax_scale = 1.0f / std::sqrt(512.0f);
+
+      if (onecat_comm_all_gather(comm[r], d_q[r], d_q_ag[r], M * H * D,
+                                 ONECAT_DTYPE_FP16, st[r]) != ONECAT_OK ||
+          onecat_attn_mla_dcp_int8(sess[r], &d, st[r]) != ONECAT_OK ||
+          onecat_comm_all_to_all(comm[r], d_o_send[r], d_o_ref[r], slot,
+                                 ONECAT_DTYPE_UINT8, st[r]) != ONECAT_OK) {
+        err_flag.store(1);
+        return;
+      }
+      d.q_fp16 = d_q[r];
+      d.out_local_fp16 = d_o_p2p[r];
+      d.lse_local_fp32 = reinterpret_cast<float*>(d_o_p2p[r] + q_bytes);
+      OnecatStatus pst = onecat_attn_mla_dcp_int8_p2p(sess[r], comm[r], &d, st[r]);
+      if (pst == ONECAT_ERR_UNSUPPORTED) {
+        unsupported.store(true);
+        return;
+      }
+      if (pst != ONECAT_OK || onecat_stream_sync(st[r]) != ONECAT_OK) {
+        err_flag.store(2);
+        return;
+      }
+      std::vector<uint8_t> href(slot * W), hp2p(slot * W);
+      cudaMemcpy(href.data(), d_o_ref[r], slot * W, cudaMemcpyDeviceToHost);
+      cudaMemcpy(hp2p.data(), d_o_p2p[r], slot * W, cudaMemcpyDeviceToHost);
+      float lo = 0.0f, ll = 0.0f;
+      for (int s = 0; s < W; ++s) {
+        const auto* orf = reinterpret_cast<const __half*>(href.data() + s * slot);
+        const auto* op2 = reinterpret_cast<const __half*>(hp2p.data() + s * slot);
+        for (int i = 0; i < M * H * D; ++i)
+          lo = std::max(lo, std::abs(__half2float(orf[i]) - __half2float(op2[i])));
+        const auto* lrf = reinterpret_cast<const float*>(href.data() + s * slot + q_bytes);
+        const auto* lp2 = reinterpret_cast<const float*>(hp2p.data() + s * slot + q_bytes);
+        for (int i = 0; i < M * H; ++i)
+          ll = std::max(ll, std::abs(lrf[i] - lp2[i]));
+      }
+      max_o_diff[r] = lo;
+      max_lse_diff[r] = ll;
+    });
+  }
+  for (auto& t : th) t.join();
+
+  for (int r = 0; r < W; ++r) {
+    cudaSetDevice(r);
+    cudaFree(d_q[r]); cudaFree(d_q_ag[r]); cudaFree(d_o_send[r]);
+    cudaFree(d_o_ref[r]); cudaFree(d_o_p2p[r]); cudaFree(d_win[r]);
+    cudaFree(d_comp[r]); cudaFree(d_sc[r]); cudaFree(d_ws[r]);
+    cudaFree(d_bt[r]); cudaFree(d_t2s[r]); cudaFree(d_qsl[r]);
+    cudaFree(d_ss[r]); cudaFree(d_pos[r]); cudaFree(d_tk[r]);
+    onecat_comm_destroy(comm[r]);
+    onecat_session_destroy(sess[r]);
+  }
+  if (unsupported.load()) {
+    std::printf("  [SKIP] Direct-P2P MLA unsupported (no 4-GPU full-mesh NVLink)\n");
+    return true;
+  }
+  CHECK_COND(err_flag.load() == 0, "4-GPU Direct-P2P MLA execution succeeded");
+  float g_o = 0.0f, g_l = 0.0f;
+  for (int r = 0; r < W; ++r) {
+    g_o = std::max(g_o, max_o_diff[r]);
+    g_l = std::max(g_l, max_lse_diff[r]);
+  }
+  std::printf("  4-GPU Direct-P2P MLA vs AG+Attn+A2A: max_o_diff=%.6f max_lse_diff=%.6f\n",
+              g_o, g_l);
+  CHECK_COND(g_o == 0.0f && g_l == 0.0f,
+             "4-GPU Direct-P2P MLA bit-exact parity");
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -3344,7 +3536,9 @@ int main() {
   OnecatStream stream = onecat_session_compute_stream(sess);
 
   test_mla_indexer(sess, stream);
-  test_mla_dcp_int8_ring_pruning(sess, stream);
+  test_mla_dcp_int8_ring_pruning(sess, stream, 4, 0);
+  test_mla_dcp_int8_ring_pruning(sess, stream, 32, 1);
+  test_mla_dcp_int8_ring_pruning(sess, stream, 32, 3);
   test_dsv41_router_and_mxfp4_moe(sess, stream);
   test_inkling2_ops(sess, stream);
   test_inkling2_prefill_tc(sess, stream);
@@ -3356,6 +3550,7 @@ int main() {
   // Run multi-GPU tests after releasing single-GPU session 0 cleanly.
   test_nccl_multigpu(dev_count);
   test_hc_prefill_peer_up_mix_tp4(dev_count);
+  test_mla_dcp_int8_p2p_multigpu(dev_count);
 
   if (g_failures == 0) {
     std::printf("\n[ALL PASSED] test_qwen4_v41_inkling (0 failures)\n");

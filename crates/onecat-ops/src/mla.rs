@@ -9,7 +9,7 @@ use onecat_sys::ffi::{
     OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
     OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
-use onecat_sys::{Session, check, ffi};
+use onecat_sys::{Comm, Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
@@ -279,6 +279,17 @@ pub fn attn_mla_dcp_int8(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_dcp_int8(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_dcp_int8_p2p(
+    sess: &Session,
+    comm: &Comm,
+    desc: &OnecatMlaDcpInt8AttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_dcp_int8_p2p(sess.raw(), comm.raw(), desc, stream) })?;
     Ok(())
 }
 

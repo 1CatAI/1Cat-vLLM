@@ -174,7 +174,7 @@ pub(super) fn stage_rank_init(
     if plan.enable_cudagraph && enable_dspark_cfg {
         graph_abort.store(false, Ordering::Release);
         tp_barrier.wait();
-        for &(vb, vk) in &verify_capture_shapes(plan.spec_dynamic) {
+        for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
             if vb > runner.max_batch_cap() {
                 continue;
             }

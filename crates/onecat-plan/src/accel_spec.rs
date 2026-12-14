@@ -217,7 +217,11 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
 }
 
 fn has_dspark_sidecar(pack_dir: &Path) -> bool {
+    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let candidates = [
+        explicit,
         Some(pack_dir.join("dspark")),
         Some(pack_dir.join("dsv41_dspark")),
         pack_dir.parent().map(|p| p.join("dspark")),

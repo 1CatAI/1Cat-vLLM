@@ -192,6 +192,14 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
                                       const OnecatMlaDcpInt8AttnDesc* desc,
                                       OnecatStream stream);
 
+// Direct-P2P fused DCP INT8 MLA attention: exchanges Q and O+LSE directly over
+// local full-mesh NVLink inside the kernel (zero AG Q / A2A O+LSE launches or
+// staging HBM traffic). `desc->q_fp16` is this rank's local Q slice;
+// `desc->out_local_fp16` & `desc->lse_local_fp32` receive all peer partials.
+OnecatStatus onecat_attn_mla_dcp_int8_p2p(
+    OnecatSession sess, OnecatComm comm,
+    const OnecatMlaDcpInt8AttnDesc* desc, OnecatStream stream);
+
 typedef struct OnecatMlaDcpCombineDesc {
   const void* out_partials_fp16;   // Shard 0 base (stride peer_stride_bytes across shards)
   const float* lse_partials_fp32;  // Shard 0 LSE base (stride peer_stride_bytes across shards)

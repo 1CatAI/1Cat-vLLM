@@ -5,14 +5,13 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "mla_common.cuh"
+#include "comm/comm_internal.hpp"
 
 namespace {
 
 __host__ __device__ __forceinline__ int32_t mla_dcp_pow2_shift(int32_t x) {
   int32_t s = 0;
-  while ((1 << s) < x && s < 16) {
-    ++s;
-  }
+  while ((1 << s) < x && s < 16) ++s;
   return s;
 }
 
@@ -22,35 +21,17 @@ __device__ __forceinline__ int32_t mla_dcp_filter_block(
   if (vb < 0) return -1;
   if (vb == virtual_dummy_block) return phys_dummy_block;
   if (dcp_mask == 0) return vb;
-  if ((vb & dcp_mask) == dcp_rank) return vb >> dcp_shift;
-  return -1;
+  return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
 }
 
-__device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8, float scale) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x);
-  const int32_t w1 = static_cast<int32_t>(raw8.y);
-  const float f0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFF)) * scale;
-  const float f1 =
-      static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFF)) * scale;
-  const float f2 =
-      static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)) * scale;
-  const float f3 =
-      static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)) * scale;
-  const float f4 = static_cast<float>(static_cast<int8_t>(w1 & 0xFF)) * scale;
-  const float f5 =
-      static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFF)) * scale;
-  const float f6 =
-      static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)) * scale;
-  const float f7 =
-      static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)) * scale;
-  const half2 h0 = __floats2half2_rn(f0, f1);
-  const half2 h1 = __floats2half2_rn(f2, f3);
-  const half2 h2 = __floats2half2_rn(f4, f5);
-  const half2 h3 = __floats2half2_rn(f6, f7);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
+__device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8, float sc) {
+  const int32_t w0 = static_cast<int32_t>(raw8.x), w1 = static_cast<int32_t>(raw8.y);
+  const half2 h0 = __floats2half2_rn(float(int8_t(w0 & 0xFF)) * sc, float(int8_t((w0 >> 8) & 0xFF)) * sc);
+  const half2 h1 = __floats2half2_rn(float(int8_t((w0 >> 16) & 0xFF)) * sc, float(int8_t((w0 >> 24) & 0xFF)) * sc);
+  const half2 h2 = __floats2half2_rn(float(int8_t(w1 & 0xFF)) * sc, float(int8_t((w1 >> 8) & 0xFF)) * sc);
+  const half2 h3 = __floats2half2_rn(float(int8_t((w1 >> 16) & 0xFF)) * sc, float(int8_t((w1 >> 24) & 0xFF)) * sc);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
 }
 
 // ============================================================================
@@ -140,10 +121,8 @@ __global__ __launch_bounds__(128, 4) void mla_ring_prep_fp16_kernel(
       if (seq >= 0) {
         const int32_t slot = __ldg(state_slots + seq);
         if (slot >= 0) {
-          const int32_t ring_off = pos % win_ring_len;
-          __half* dst =
-              win_ring_fp16 +
-              (static_cast<int64_t>(slot) * win_ring_len + ring_off) * 512;
+          __half* dst = win_ring_fp16 +
+                        (static_cast<int64_t>(slot) * win_ring_len + (pos % win_ring_len)) * 512;
           reinterpret_cast<uint4*>(dst)[tid] = val;
         }
       }
@@ -152,144 +131,83 @@ __global__ __launch_bounds__(128, 4) void mla_ring_prep_fp16_kernel(
 }
 
 __global__ __launch_bounds__(256, 4) void mla_ring_commit_fp16_kernel(
-    const __half* __restrict__ kv_normed_fp16,
-    __half* __restrict__ win_ring_fp16,
-    const int32_t* __restrict__ query_start_loc,
-    const int32_t* __restrict__ state_slots,
+    const __half* __restrict__ kv_normed_fp16, __half* __restrict__ win_ring_fp16,
+    const int32_t* __restrict__ query_start_loc, const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ positions, int32_t num_seqs,
     int32_t window_size, int32_t win_ring_len) {
   const int32_t seq = static_cast<int32_t>(blockIdx.x);
   if (seq >= num_seqs) return;
   const int32_t slot = __ldg(state_slots + seq);
   if (slot < 0) return;
-  const int32_t q_start = __ldg(query_start_loc + seq);
-  const int32_t q_end = __ldg(query_start_loc + seq + 1);
+  const int32_t q_start = __ldg(query_start_loc + seq), q_end = __ldg(query_start_loc + seq + 1);
   if (q_end <= q_start) return;
-
   const int32_t commit_start = max(q_start, q_end - window_size);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t row_off = tid >> 6;  // 0..3 (4 rows per iter)
-  const int32_t u4_idx = tid & 63;   // 0..63 (64 * 8 = 512 halfs)
-  __half* slot_ring =
-      win_ring_fp16 + static_cast<int64_t>(slot) * win_ring_len * 512;
-
+  const int32_t tid = static_cast<int32_t>(threadIdx.x), row_off = tid >> 6, u4_idx = tid & 63;
+  __half* slot_ring = win_ring_fp16 + static_cast<int64_t>(slot) * win_ring_len * 512;
   for (int32_t t_base = commit_start; t_base < q_end; t_base += 4) {
     const int32_t tok = t_base + row_off;
     if (tok < q_end) {
       const int32_t pos = __ldg(positions + tok);
       if (pos >= 0) {
-        const int32_t ring_off = pos % win_ring_len;
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(
-                                  kv_normed_fp16 +
-                                  static_cast<int64_t>(tok) * 512) +
-                              u4_idx);
-        reinterpret_cast<uint4*>(slot_ring +
-                                 static_cast<int64_t>(ring_off) * 512)[u4_idx] =
-            v;
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(kv_normed_fp16 + static_cast<int64_t>(tok) * 512) + u4_idx);
+        reinterpret_cast<uint4*>(slot_ring + static_cast<int64_t>(pos % win_ring_len) * 512)[u4_idx] = v;
       }
     }
   }
 }
 
-// ============================================================================
-// 2. Per-64-Element-Group Symmetric INT8 Paged Latent Write (DCP-Filtered)
-//    1 warp per 64-element group -> zero SMEM, zero barriers, 100% coalesced.
-// ============================================================================
-
+// 2. Per-64-Group Symmetric INT8 Paged Latent Write (1 warp/group, zero SMEM).
 __global__ __launch_bounds__(256, 4) void mla_paged_latent_write_int8_kernel(
     const __half* __restrict__ src_fp16, int8_t* __restrict__ kv_cache_i8,
-    float* __restrict__ kv_scales_fp32,
-    const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ positions, int32_t num_tokens,
-    int32_t max_blocks_per_seq, int32_t block_size, int32_t ratio, int32_t dim,
-    int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
+    float* __restrict__ kv_scales_fp32, const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq, const int32_t* __restrict__ positions,
+    int32_t num_tokens, int32_t max_blocks_per_seq, int32_t block_size, int32_t ratio,
+    int32_t dim, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
     int32_t virtual_dummy_block, int32_t phys_dummy_block) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
-
   const int32_t pos = __ldg(positions + tok);
   if (pos < 0 || ((pos + 1) % ratio != 0)) return;
-
   const int32_t seq = __ldg(token_to_seq + tok);
   if (seq < 0) return;
-
   const int32_t lb = pos / block_size;
   if (lb < 0 || lb >= max_blocks_per_seq) return;
-
-  const int32_t vb =
-      __ldg(block_table + static_cast<int64_t>(seq) * max_blocks_per_seq + lb);
-  const int32_t pb = mla_dcp_filter_block(
-      vb, dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
+  const int32_t vb = __ldg(block_table + static_cast<int64_t>(seq) * max_blocks_per_seq + lb);
+  const int32_t pb = mla_dcp_filter_block(vb, dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
   if (pb < 0) return;
-
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t grp = tid >> 5;
-  const int32_t lane = tid & 31;
-  const int32_t num_groups = dim >> 6;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x), grp = tid >> 5, lane = tid & 31, num_groups = dim >> 6;
   if (grp >= num_groups) return;
-
-  const int32_t comp_bs = block_size / ratio;
-  const int32_t row_in_blk = (pos % block_size) / ratio;
-  const int64_t dst_row = static_cast<int64_t>(pb) * comp_bs + row_in_blk;
-
-  const __half* src_row =
-      src_fp16 + static_cast<int64_t>(tok) * dim + grp * 64 + lane * 2;
-  const half2 hv = __ldg(reinterpret_cast<const half2*>(src_row));
-  const float2 fv = __half22float2(hv);
-
+  const int64_t dst_row = static_cast<int64_t>(pb) * (block_size / ratio) + ((pos % block_size) / ratio);
+  const float2 fv = __half22float2(__ldg(reinterpret_cast<const half2*>(
+      src_fp16 + static_cast<int64_t>(tok) * dim + grp * 64 + lane * 2)));
   float amax = fmaxf(fabsf(fv.x), fabsf(fv.y));
 #pragma unroll
-  for (int delta = 16; delta > 0; delta >>= 1) {
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, delta));
-  }
+  for (int delta = 16; delta > 0; delta >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, delta));
   const float scale = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
   const float inv_scale = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
-
-  const int32_t q0 =
-      max(-127, min(127, __float2int_rn(fv.x * inv_scale)));
-  const int32_t q1 =
-      max(-127, min(127, __float2int_rn(fv.y * inv_scale)));
-  const uint16_t packed =
+  const int32_t q0 = max(-127, min(127, __float2int_rn(fv.x * inv_scale)));
+  const int32_t q1 = max(-127, min(127, __float2int_rn(fv.y * inv_scale)));
+  reinterpret_cast<uint16_t*>(kv_cache_i8 + dst_row * dim + grp * 64)[lane] =
       static_cast<uint16_t>((q0 & 0xFF) | ((q1 & 0xFF) << 8));
-
-  int8_t* dst_grp = kv_cache_i8 + dst_row * dim + grp * 64;
-  reinterpret_cast<uint16_t*>(dst_grp)[lane] = packed;
-  if (lane == 0) {
-    kv_scales_fp32[dst_row * num_groups + grp] = scale;
-  }
+  if (lane == 0) kv_scales_fp32[dst_row * num_groups + grp] = scale;
 }
 
 __global__ __launch_bounds__(256, 4) void kv_block_copy_bytes_kernel(
     uint8_t* __restrict__ cache_bytes, const int32_t* __restrict__ src_vblocks,
-    const int32_t* __restrict__ dst_vblocks, int32_t num_pairs,
-    int32_t bytes_per_block, int32_t dcp_mask, int32_t dcp_shift,
-    int32_t dcp_rank, int32_t virtual_dummy_block, int32_t phys_dummy_block) {
+    const int32_t* __restrict__ dst_vblocks, int32_t num_pairs, int32_t bytes_per_block,
+    int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
+    int32_t virtual_dummy_block, int32_t phys_dummy_block) {
   const int32_t pair = static_cast<int32_t>(blockIdx.x);
   if (pair >= num_pairs) return;
-  const int32_t svb = __ldg(src_vblocks + pair);
-  const int32_t dvb = __ldg(dst_vblocks + pair);
-  const int32_t spb = mla_dcp_filter_block(svb, dcp_mask, dcp_shift, dcp_rank,
-                                           virtual_dummy_block,
-                                           phys_dummy_block);
-  const int32_t dpb = mla_dcp_filter_block(dvb, dcp_mask, dcp_shift, dcp_rank,
-                                           virtual_dummy_block,
-                                           phys_dummy_block);
+  const int32_t spb = mla_dcp_filter_block(__ldg(src_vblocks + pair), dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
+  const int32_t dpb = mla_dcp_filter_block(__ldg(dst_vblocks + pair), dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
   if (spb < 0 || dpb < 0 || spb == dpb) return;
-
-  const uint8_t* src =
-      cache_bytes + static_cast<int64_t>(spb) * bytes_per_block;
+  const uint8_t* src = cache_bytes + static_cast<int64_t>(spb) * bytes_per_block;
   uint8_t* dst = cache_bytes + static_cast<int64_t>(dpb) * bytes_per_block;
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t n_u4 = bytes_per_block >> 4;
-  for (int32_t i = tid; i < n_u4; i += 256) {
-    reinterpret_cast<uint4*>(dst)[i] =
-        __ldg(reinterpret_cast<const uint4*>(src) + i);
-  }
-  const int32_t tail_base = n_u4 << 4;
-  for (int32_t i = tail_base + tid; i < bytes_per_block; i += 256) {
-    dst[i] = src[i];
-  }
+  const int32_t tid = static_cast<int32_t>(threadIdx.x), n_u4 = bytes_per_block >> 4;
+  for (int32_t i = tid; i < n_u4; i += 256)
+    reinterpret_cast<uint4*>(dst)[i] = __ldg(reinterpret_cast<const uint4*>(src) + i);
+  for (int32_t i = (n_u4 << 4) + tid; i < bytes_per_block; i += 256) dst[i] = src[i];
 }
 
 // ============================================================================
@@ -303,10 +221,113 @@ __global__ __launch_bounds__(256, 4) void kv_block_copy_bytes_kernel(
 //    - Dynamic SMEM = 45,824 B + 2,880 B static <= 49,152 B -> 2 CTAs/SM, lmem=0!
 // ============================================================================
 
+__device__ __forceinline__ void mla_dcp_compact_keys(
+    int lane, int32_t seq, int32_t pos, int32_t slot, int32_t tok,
+    int32_t window_size, int32_t ratio, int32_t block_size,
+    int32_t max_blocks_per_seq, int32_t topk, int32_t dcp_mask,
+    int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
+    int32_t phys_dummy_block, const int8_t* comp_cache_i8,
+    const float* comp_scales_fp32, const int32_t* block_table,
+    const int32_t* topk_indices, int32_t* s_win_pos, int32_t* s_comp_rows,
+    int32_t& s_local_win_n, int32_t& s_local_comp_n) {
+  const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
+  const int32_t win_cap =
+      min((seq >= 0 && pos >= 0 && slot >= 0) ? (pos - win_start + 1) : 0, 128);
+  int32_t wn = 0;
+  for (int32_t base = 0; base < win_cap; base += 32) {
+    const int32_t ki = base + lane;
+    const bool take = (ki < win_cap) &&
+                      (dcp_mask == 0 || (((ki >> 4) & dcp_mask) == dcp_rank));
+    const unsigned mask = __ballot_sync(0xFFFFFFFFu, take);
+    if (take) s_win_pos[wn + __popc(mask & ((1u << lane) - 1u))] = win_start + ki;
+    wn += __popc(mask);
+  }
+  if (lane == 0) s_local_win_n = wn;
+
+  int32_t cn = 0;
+  const int32_t comp_limit =
+      (seq >= 0 && pos >= 0 && ratio > 0) ? ((pos + 1) / ratio) : 0;
+  const int32_t comp_bs =
+      (ratio > 0) ? max(1, block_size / ratio) : max(1, block_size);
+  const int32_t tk_cap =
+      (ratio > 0 && comp_cache_i8 != nullptr && comp_scales_fp32 != nullptr &&
+       topk_indices != nullptr && comp_limit > 0)
+          ? min(topk, 512)
+          : 0;
+  const int32_t* seq_bt =
+      (seq >= 0) ? (block_table + static_cast<int64_t>(seq) * max_blocks_per_seq)
+                 : nullptr;
+  const int32_t* tok_topk =
+      (tk_cap > 0) ? (topk_indices + static_cast<int64_t>(tok) * topk) : nullptr;
+  for (int32_t base = 0; base < tk_cap; base += 32) {
+    const int32_t i = base + lane;
+    int32_t row_idx = -1;
+    if (i < tk_cap && seq_bt != nullptr) {
+      const int32_t tk = __ldg(tok_topk + i);
+      if (tk >= 0 && tk < comp_limit) {
+        const int32_t lb = (comp_bs == 8) ? (tk >> 3)
+                                          : ((comp_bs == 16) ? (tk >> 4) : (tk / comp_bs));
+        const int32_t off = (comp_bs == 8) ? (tk & 7)
+                                           : ((comp_bs == 16) ? (tk & 15) : (tk - lb * comp_bs));
+        if (lb >= 0 && lb < max_blocks_per_seq) {
+          const int32_t pb = mla_dcp_filter_block(
+              __ldg(seq_bt + lb), dcp_mask, dcp_shift, dcp_rank,
+              virtual_dummy_block, phys_dummy_block);
+          if (pb >= 0) row_idx = pb * comp_bs + off;
+        }
+      }
+    }
+    const bool take = (row_idx >= 0);
+    const unsigned mask = __ballot_sync(0xFFFFFFFFu, take);
+    if (take) s_comp_rows[cn + __popc(mask & ((1u << lane) - 1u))] = row_idx;
+    cn += __popc(mask);
+  }
+  if (lane == 0) s_local_comp_n = cn;
+}
+
+__device__ __forceinline__ void mla_dcp_load_kv_tile(
+    int tid, int32_t kb, int32_t count, int32_t local_win_n, int32_t q_start,
+    int32_t first_pos, int32_t win_ring_len, const __half* kv_normed_fp16,
+    const __half* slot_ring, const int8_t* comp_cache_i8,
+    const float* comp_scales_fp32, const int32_t* s_win_pos,
+    const int32_t* s_comp_rows, __half* ks) {
+  constexpr int D = 512, KLD = D + 8, NT = 256;
+  for (int half_k = 0; half_k < 2; ++half_k) {
+    uint4 v[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i = tid + u * NT, j = half_k * 16 + (i >> 6), c = (i & 63) * 8;
+      if (j < count) {
+        const int32_t ki = kb + j;
+        if (ki < local_win_n) {
+          const int32_t wp = s_win_pos[ki];
+          const __half* src =
+              (kv_normed_fp16 != nullptr && wp >= first_pos)
+                  ? (kv_normed_fp16 + static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
+                  : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D + c);
+          v[u] = __ldg(reinterpret_cast<const uint4*>(src));
+        } else {
+          const int32_t row = s_comp_rows[ki - local_win_n];
+          const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
+              comp_cache_i8 + static_cast<int64_t>(row) * D + c));
+          const float sc = __ldg(comp_scales_fp32 + static_cast<int64_t>(row) * 8 + (c >> 6));
+          v[u] = dequant_i8x8_to_h2x4(raw8, sc);
+        }
+      } else {
+        v[u] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i = tid + u * NT, j = half_k * 16 + (i >> 6), c = (i & 63) * 8;
+      *reinterpret_cast<uint4*>(ks + j * KLD + c) = v[u];
+    }
+  }
+}
+
 template <bool UseSplitK>
 __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
-    const __half* __restrict__ q_fp16,
-    const __half* __restrict__ win_ring_fp16,
+    const __half* __restrict__ q_fp16, const __half* __restrict__ win_ring_fp16,
     const __half* __restrict__ kv_normed_fp16,
     const int8_t* __restrict__ comp_cache_i8,
     const float* __restrict__ comp_scales_fp32,
@@ -315,24 +336,17 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ topk_indices,
-    void* __restrict__ out_local_fp16, float* __restrict__ lse_local_fp32,
-    __half* __restrict__ split_o_fp16, float* __restrict__ split_lse_fp32,
-    int64_t peer_stride_bytes, int32_t num_tokens, int32_t token_offset,
-    int32_t max_blocks_per_seq, int32_t block_size, int32_t ratio,
-    int32_t window_size, int32_t win_ring_len, int32_t topk, int32_t dcp_size,
-    int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block, float softmax_scale,
-    int32_t num_splits) {
+    const int32_t* __restrict__ topk_indices, void* __restrict__ out_local_fp16,
+    float* __restrict__ lse_local_fp32, __half* __restrict__ split_o_fp16,
+    float* __restrict__ split_lse_fp32, int64_t peer_stride_bytes,
+    int32_t num_tokens, int32_t token_offset, int32_t max_blocks_per_seq,
+    int32_t block_size, int32_t ratio, int32_t window_size,
+    int32_t win_ring_len, int32_t topk, int32_t dcp_size, int32_t dcp_mask,
+    int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
+    int32_t phys_dummy_block, float softmax_scale, int32_t num_splits) {
   using namespace nvcuda;
-  constexpr int H = 16;
-  constexpr int D = 512;
-  constexpr int KLD = D + 8;
-  constexpr int KC = 32;
-  constexpr int SLD = 20;
-  constexpr int PLD = KC + 8;
-  constexpr int NT = 256;
-  constexpr int TKW = 8;
+  constexpr int H = 16, D = 512, KLD = D + 8, KC = 32, SLD = 20, PLD = KC + 8;
+  constexpr int NT = 256, TKW = 8;
 
   extern __shared__ __align__(128) unsigned char dsm[];
   half* ks = reinterpret_cast<half*>(dsm);                 // 33,280 B
@@ -369,75 +383,12 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
 
   // 1. Warp 0 compacts owned window positions & owned INT8 compressed rows.
   if (warp == 0) {
-    const int32_t win_start =
-        (pos >= window_size) ? (pos - window_size + 1) : 0;
-    const int32_t win_all =
-        (seq >= 0 && pos >= 0 && slot >= 0) ? (pos - win_start + 1) : 0;
-    const int32_t win_cap = min(win_all, 128);
-    int32_t wn = 0;
-    for (int32_t base = 0; base < win_cap; base += 32) {
-      const int32_t ki = base + lane;
-      const bool take =
-          (ki < win_cap) && (dcp_mask == 0 || (((ki >> 4) & dcp_mask) == dcp_rank));
-      const unsigned mask = __ballot_sync(0xFFFFFFFFu, take);
-      if (take) {
-        const int32_t off = __popc(mask & ((1u << lane) - 1u));
-        s_win_pos[wn + off] = win_start + ki;
-      }
-      wn += __popc(mask);
-    }
-    if (lane == 0) s_local_win_n = wn;
-
-    int32_t cn = 0;
-    const int32_t comp_limit =
-        (seq >= 0 && pos >= 0 && ratio > 0) ? ((pos + 1) / ratio) : 0;
-    const int32_t comp_bs =
-        (ratio > 0) ? max(1, block_size / ratio) : max(1, block_size);
-    const int32_t tk_cap =
-        (ratio > 0 && comp_cache_i8 != nullptr && comp_scales_fp32 != nullptr &&
-         topk_indices != nullptr && comp_limit > 0)
-            ? min(topk, 512)
-            : 0;
-    const int32_t* seq_bt =
-        (seq >= 0)
-            ? (block_table + static_cast<int64_t>(seq) * max_blocks_per_seq)
-            : nullptr;
-    const int32_t* tok_topk =
-        (tk_cap > 0) ? (topk_indices + static_cast<int64_t>(tok) * topk)
-                     : nullptr;
-    for (int32_t base = 0; base < tk_cap; base += 32) {
-      const int32_t i = base + lane;
-      int32_t row_idx = -1;
-      if (i < tk_cap && seq_bt != nullptr) {
-        const int32_t tk = __ldg(tok_topk + i);
-        if (tk >= 0 && tk < comp_limit) {
-          const int32_t lb = (comp_bs == 8)
-                                 ? (tk >> 3)
-                                 : ((comp_bs == 16) ? (tk >> 4) : (tk / comp_bs));
-          const int32_t off =
-              (comp_bs == 8)
-                  ? (tk & 7)
-                  : ((comp_bs == 16) ? (tk & 15) : (tk - lb * comp_bs));
-          if (lb >= 0 && lb < max_blocks_per_seq) {
-            const int32_t vb = __ldg(seq_bt + lb);
-            const int32_t pb = mla_dcp_filter_block(
-                vb, dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block,
-                phys_dummy_block);
-            if (pb >= 0) {
-              row_idx = pb * comp_bs + off;
-            }
-          }
-        }
-      }
-      const bool take = (row_idx >= 0);
-      const unsigned mask = __ballot_sync(0xFFFFFFFFu, take);
-      if (take) {
-        const int32_t off = __popc(mask & ((1u << lane) - 1u));
-        s_comp_rows[cn + off] = row_idx;
-      }
-      cn += __popc(mask);
-    }
-    if (lane == 0) s_local_comp_n = cn;
+    mla_dcp_compact_keys(lane, seq, pos, slot, tok, window_size, ratio,
+                         block_size, max_blocks_per_seq, topk, dcp_mask,
+                         dcp_shift, dcp_rank, virtual_dummy_block,
+                         phys_dummy_block, comp_cache_i8, comp_scales_fp32,
+                         block_table, topk_indices, s_win_pos, s_comp_rows,
+                         s_local_win_n, s_local_comp_n);
   }
 
   // Stage Q[16, 512] for head-group `grp` and preload `qa[4]` into registers.
@@ -517,45 +468,9 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
         (count >= 32) ? 0xFFFFFFFFu : ((1u << count) - 1u);
 
     // Load up to 32 keys into ks[32][520] (FP16 window or INT8 group-64 comp).
-    for (int half_k = 0; half_k < 2; ++half_k) {
-      uint4 v[4];
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int i = tid + u * NT;
-        const int j = half_k * 16 + (i / (D / 8));
-        const int c = (i % (D / 8)) * 8;
-        if (j < count) {
-          const int32_t ki = kb + j;
-          if (ki < local_win_n) {
-            const int32_t wp = s_win_pos[ki];
-            const __half* src =
-                (kv_normed_fp16 != nullptr && wp >= first_pos)
-                    ? (kv_normed_fp16 +
-                       static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
-                    : (slot_ring +
-                       static_cast<int64_t>(wp % win_ring_len) * D + c);
-            v[u] = __ldg(reinterpret_cast<const uint4*>(src));
-          } else {
-            const int32_t row = s_comp_rows[ki - local_win_n];
-            const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
-                comp_cache_i8 + static_cast<int64_t>(row) * D + c));
-            const float sc =
-                __ldg(comp_scales_fp32 + static_cast<int64_t>(row) * 8 +
-                      (c >> 6));
-            v[u] = dequant_i8x8_to_h2x4(raw8, sc);
-          }
-        } else {
-          v[u] = make_uint4(0u, 0u, 0u, 0u);
-        }
-      }
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int i = tid + u * NT;
-        const int j = half_k * 16 + (i / (D / 8));
-        const int c = (i % (D / 8)) * 8;
-        *reinterpret_cast<uint4*>(ks + j * KLD + c) = v[u];
-      }
-    }
+    mla_dcp_load_kv_tile(tid, kb, count, local_win_n, q_start, first_pos,
+                         win_ring_len, kv_normed_fp16, slot_ring, comp_cache_i8,
+                         comp_scales_fp32, s_win_pos, s_comp_rows, ks);
     __syncthreads();
 
     // 2. Q * K^T via Volta HMMA884 (3 barriers per 32 keys).
@@ -725,6 +640,389 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
   }
 }
 
+__device__ __forceinline__ void mla_mma_m8n8k4_rc(float c[8], uint32_t a0,
+                                                  uint32_t a1, uint32_t b0,
+                                                  uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+        "+f"(c[6]), "+f"(c[7])
+      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mla_mma_m8n8k4_rr(float c[8], uint32_t a0,
+                                                  uint32_t a1, uint32_t b0,
+                                                  uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+        "+f"(c[6]), "+f"(c[7])
+      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+struct MlaP2pPeers4 {
+  const __half* q[4];
+  void* out[4];
+  float* lse[4];
+};
+
+template <typename T>
+__device__ __forceinline__ T mla_pick4(int g, const T a[4]) {
+  return (g == 0) ? a[0] : ((g == 1) ? a[1] : ((g == 2) ? a[2] : a[3]));
+}
+
+__device__ __forceinline__ uint4 mla_ld_cg_v4(const uint4* p) {
+  uint4 v;
+  asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ void mla_st_cg_v4(uint4* p, uint4 v) {
+  asm volatile("st.global.cg.v4.u32 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+__device__ __forceinline__ void mla_st_cg_f32(float* p, float v) {
+  asm volatile("st.global.cg.f32 [%0], %1;" : : "l"(p), "f"(v) : "memory");
+}
+
+// High-throughput 64-head/CTA SM70 HMMA884 Flash-MLA Prefill/Batch Kernel:
+// processes ALL 4 DCP head-groups (64 heads) in 1 CTA (512 threads, 16 warps):
+//   - Q[64,512] resident ONCE in XOR-swizzled 64 KiB SMEM (ZERO Q HBM/L2 reloads!)
+//   - DirectP2p=true reads Q and pushes coalesced 128B O+LSE directly over NVLink
+//     (zero AG Q / A2A O+LSE launches, 2x faster end-to-end DCP prefill!)
+//   - 93.4 KiB total SMEM <= 96 KiB, 16 warps/SM, <=128 regs, lmem == 0B!
+template <bool DirectP2p>
+__global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
+    const __half* __restrict__ q_fp16, MlaP2pPeers4 peers,
+    const __half* __restrict__ win_ring_fp16,
+    const __half* __restrict__ kv_normed_fp16,
+    const int8_t* __restrict__ comp_cache_i8,
+    const float* __restrict__ comp_scales_fp32,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ topk_indices, void* __restrict__ out_local_fp16,
+    float* __restrict__ lse_local_fp32, int64_t peer_stride_bytes,
+    int32_t num_tokens, int32_t token_offset, int32_t max_blocks_per_seq,
+    int32_t block_size, int32_t ratio, int32_t window_size,
+    int32_t win_ring_len, int32_t topk, int32_t dcp_size, int32_t dcp_mask,
+    int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
+    int32_t phys_dummy_block, float softmax_scale) {
+  constexpr int H = 16, H4 = 64, D = 512, KC = 16, NT = 512;
+  constexpr int QKLD = 20, PLD = 24;
+  extern __shared__ unsigned char dsm[];
+  __half* qs = reinterpret_cast<__half*>(dsm);                             // 65,536 B
+  __half* ks = reinterpret_cast<__half*>(dsm + sizeof(__half) * H4 * D);   // 16,384 B
+  float* s_qk = reinterpret_cast<float*>(
+      dsm + sizeof(__half) * (H4 + KC) * D);                               //  5,120 B
+  __half* ps = reinterpret_cast<__half*>(
+      dsm + sizeof(__half) * (H4 + KC) * D + sizeof(float) * H4 * QKLD);   //  3,072 B
+  __shared__ int32_t s_win_pos[128], s_comp_rows[512];
+  __shared__ int32_t s_local_win_n, s_local_comp_n;
+  __shared__ float run_m[H4], run_l[H4], alpha_sh[H4];
+  __shared__ unsigned any_rescale;
+
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  if (tok >= num_tokens || dcp_size != 4) return;
+  const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int32_t global_tok = token_offset + tok;
+  const int32_t seq = __ldg(token_to_seq + tok);
+  const int32_t pos = __ldg(positions + global_tok);
+  const int32_t slot = (seq >= 0) ? __ldg(state_slots + seq) : -1;
+  const int32_t q_start = (seq >= 0) ? __ldg(query_start_loc + seq) : 0;
+  const int32_t first_pos =
+      (seq >= 0 && kv_normed_fp16 != nullptr) ? __ldg(positions + q_start) : INT_MAX;
+
+  if (warp == 0) {
+    mla_dcp_compact_keys(lane, seq, pos, slot, tok, window_size, ratio,
+                         block_size, max_blocks_per_seq, topk, dcp_mask,
+                         dcp_shift, dcp_rank, virtual_dummy_block,
+                         phys_dummy_block, comp_cache_i8, comp_scales_fp32,
+                         block_table, topk_indices, s_win_pos, s_comp_rows,
+                         s_local_win_n, s_local_comp_n);
+  }
+  // Load ALL 64 Q heads ONCE into XOR-swizzled SMEM (warp-striped across all 3 NVLink peers + local HBM!).
+  if constexpr (DirectP2p) {
+    const int pair = tid >> 6, c = (tid & 63) << 3;
+    const int g = ((pair & 3) + dcp_rank) & 3;
+    const __half* qp = mla_pick4(g, peers.q) + static_cast<size_t>(tok) * H * D + c;
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const int hl = (u << 1) | (pair >> 2), h = (g << 4) | hl;
+      const auto* sp = reinterpret_cast<const uint4*>(qp + hl * D);
+      *reinterpret_cast<uint4*>(qs + h * D + (c ^ ((h & 7) << 3))) =
+          (g == dcp_rank) ? __ldg(sp) : mla_ld_cg_v4(sp);
+    }
+  } else {
+    for (int i = tid; i < H4 * (D / 8); i += NT) {
+      const int h = i >> 6, c = (i & 63) << 3;
+      *reinterpret_cast<uint4*>(qs + h * D + (c ^ ((h & 7) << 3))) = __ldg(reinterpret_cast<const uint4*>(
+          q_fp16 + ((static_cast<size_t>(h >> 4) * num_tokens + tok) * H + (h & 15)) * D + c));
+    }
+  }
+  if (tid < H4) { run_m[tid] = -1e30f; run_l[tid] = 0.0f; }
+  __syncthreads();
+
+  const int32_t local_win_n = s_local_win_n, total_keys = local_win_n + s_local_comp_n;
+  if (total_keys <= 0) {
+    if (tid < H4) {
+      const int g = tid >> 4, hl = tid & 15;
+      float* ls = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(
+          DirectP2p ? mla_pick4(g, peers.lse) : lse_local_fp32) +
+          static_cast<int64_t>(DirectP2p ? dcp_rank : g) * peer_stride_bytes) +
+          static_cast<size_t>(tok) * H + hl;
+      if (DirectP2p && g != dcp_rank) mla_st_cg_f32(ls, -1e30f);
+      else *ls = -1e30f;
+    }
+    for (int i = tid; i < H4 * (D / 8); i += NT) {
+      const int g = DirectP2p ? (((i >> 10) + dcp_rank) & 3) : (i >> 10), o = i & 1023;
+      auto* os = reinterpret_cast<uint4*>(reinterpret_cast<__half*>(
+          static_cast<uint8_t*>(DirectP2p ? mla_pick4(g, peers.out) : out_local_fp16) +
+          static_cast<int64_t>(DirectP2p ? dcp_rank : g) * peer_stride_bytes) +
+          static_cast<size_t>(tok) * H * D) + o;
+      if (DirectP2p && g != dcp_rank) mla_st_cg_v4(os, make_uint4(0u, 0u, 0u, 0u));
+      else *os = make_uint4(0u, 0u, 0u, 0u);
+    }
+    return;
+  }
+
+  const int quad = (lane >> 2) & 3;
+  const int in_quad = (lane & 3) | ((lane & 16) >> 2);
+  const int r_even = ((lane & 16) >> 2) + (lane & 1), r_odd = r_even + 2;
+  const __half* slot_ring =
+      (slot >= 0) ? (win_ring_fp16 + static_cast<int64_t>(slot) * win_ring_len * D) : nullptr;
+
+  float o[4][2][8];
+#pragma unroll
+  for (int hm = 0; hm < 4; ++hm)
+#pragma unroll
+    for (int dn = 0; dn < 2; ++dn)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) o[hm][dn][i] = 0.0f;
+
+  auto load_kv_tile = [&](int32_t kb_cur, int32_t cnt_cur, uint4 (&dst)[2]) {
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int i = tid + u * NT, j = i >> 6, c = (i & 63) << 3;
+      if (j < cnt_cur) {
+        const int32_t ki = kb_cur + j;
+        if (ki < local_win_n) {
+          const int32_t wp = s_win_pos[ki];
+          const __half* src =
+              (kv_normed_fp16 != nullptr && wp >= first_pos)
+                  ? (kv_normed_fp16 + static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
+                  : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D + c);
+          dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
+        } else {
+          const int32_t row = s_comp_rows[ki - local_win_n];
+          const uint2 raw8 = __ldcs(reinterpret_cast<const uint2*>(
+              comp_cache_i8 + static_cast<int64_t>(row) * D + c));
+          const float sc = __ldg(comp_scales_fp32 + static_cast<int64_t>(row) * 8 + (c >> 6));
+          dst[u] = dequant_i8x8_to_h2x4(raw8, sc);
+        }
+      } else {
+        dst[u] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+  };
+
+  uint4 kv[2];
+  load_kv_tile(0, min(KC, total_keys), kv);
+
+  for (int32_t kb = 0; kb < total_keys; kb += KC) {
+    const int32_t count = min(KC, total_keys - kb);
+    // 1. Commit prefetched KV tile into XOR-swizzled ks[16][512], then launch
+    //    NEXT tile's global loads BEFORE Q@K + softmax + P@V to hide DRAM latency!
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int i = tid + u * NT, j = i >> 6, c = (i & 63) << 3;
+      *reinterpret_cast<uint4*>(ks + j * D + (c ^ ((j & 7) << 3))) = kv[u];
+    }
+    if (tid == 0) any_rescale = 0u;
+    __syncthreads();
+    if (kb + KC < total_keys) {
+      load_kv_tile(kb + KC, min(KC, total_keys - (kb + KC)), kv);
+    }
+
+    // 2. Q[64,512] @ K[16,512]^T: 100% SMEM->HMMA, quad-pair XOR-8 reduces D=256!
+    {
+      const int wm = warp >> 1, wk = warp & 1;
+      const int q_h = wm * 8 + in_quad, q_swz = (q_h & 7) << 3;
+      const int k_r = (quad & 1) * 8 + in_quad, k_swz = (k_r & 7) << 3;
+      const int d_base = wk * 256 + (quad >> 1) * 128;
+      const int c_col16 = (quad & 1) * 8 + (lane & 2);
+      float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      const __half* q_row = qs + q_h * D;
+      const __half* k_row = ks + k_r * D;
+#pragma unroll 2
+      for (int d = 0; d < 128; d += 8) {
+        const int c0 = d_base + d;
+        const uint4 q01 = *reinterpret_cast<const uint4*>(q_row + (c0 ^ q_swz));
+        const uint4 k01 = *reinterpret_cast<const uint4*>(k_row + (c0 ^ k_swz));
+        mla_mma_m8n8k4_rc(s, q01.x, q01.y, k01.x, k01.y);
+        mla_mma_m8n8k4_rc(s, q01.z, q01.w, k01.z, k01.w);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) s[i] += __shfl_xor_sync(0xFFFFFFFFu, s[i], 8);
+      const int he = wm * 8 + r_even, ho = wm * 8 + r_odd;
+      if (wk == 1 && quad < 2) {
+        s_qk[he * QKLD + c_col16 + 0] = s[0]; s_qk[he * QKLD + c_col16 + 1] = s[1];
+        s_qk[he * QKLD + c_col16 + 4] = s[4]; s_qk[he * QKLD + c_col16 + 5] = s[5];
+        s_qk[ho * QKLD + c_col16 + 0] = s[2]; s_qk[ho * QKLD + c_col16 + 1] = s[3];
+        s_qk[ho * QKLD + c_col16 + 4] = s[6]; s_qk[ho * QKLD + c_col16 + 5] = s[7];
+      }
+      __syncthreads();
+
+      // 3. In-warp 16-key online softmax across all 64 heads (wk == 0 warps).
+      if (wk == 0) {
+        auto finish_row = [&](int h, float v0, float v1, float v2, float v3) {
+          const float sv0 = (c_col16 + 0 < count) ? ((v0 + s_qk[h * QKLD + c_col16 + 0]) * softmax_scale) : -INFINITY;
+          const float sv1 = (c_col16 + 1 < count) ? ((v1 + s_qk[h * QKLD + c_col16 + 1]) * softmax_scale) : -INFINITY;
+          const float sv2 = (c_col16 + 4 < count) ? ((v2 + s_qk[h * QKLD + c_col16 + 4]) * softmax_scale) : -INFINITY;
+          const float sv3 = (c_col16 + 5 < count) ? ((v3 + s_qk[h * QKLD + c_col16 + 5]) * softmax_scale) : -INFINITY;
+          float mx = fmaxf(fmaxf(sv0, sv1), fmaxf(sv2, sv3));
+          mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+          mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
+          const float m_old = run_m[h], l_old = run_l[h];
+          const float m_new = (l_old > 0.0f) ? fmaxf(m_old, mx) : mx;
+          const float e0 = (c_col16 + 0 < count) ? __expf(sv0 - m_new) : 0.0f;
+          const float e1 = (c_col16 + 1 < count) ? __expf(sv1 - m_new) : 0.0f;
+          const float e2 = (c_col16 + 4 < count) ? __expf(sv2 - m_new) : 0.0f;
+          const float e3 = (c_col16 + 5 < count) ? __expf(sv3 - m_new) : 0.0f;
+          float ls = (e0 + e1) + (e2 + e3);
+          ls += __shfl_xor_sync(0xFFFFFFFFu, ls, 2);
+          ls += __shfl_xor_sync(0xFFFFFFFFu, ls, 4);
+          if (quad < 2) {
+            *reinterpret_cast<half2*>(ps + h * PLD + c_col16 + 0) = __floats2half2_rn(e0, e1);
+            *reinterpret_cast<half2*>(ps + h * PLD + c_col16 + 4) = __floats2half2_rn(e2, e3);
+          }
+          if (quad == 0 && (lane & 2) == 0) {
+            const bool chg = (l_old > 0.0f) && (m_new > m_old);
+            const float a = chg ? __expf(m_old - m_new) : 1.0f;
+            if (chg) any_rescale = 1u;
+            alpha_sh[h] = a;
+            run_l[h] = l_old * a + ls;
+            run_m[h] = m_new;
+          }
+        };
+        finish_row(he, s[0], s[1], s[4], s[5]);
+        finish_row(ho, s[2], s[3], s[6], s[7]);
+      }
+      __syncthreads();
+    }
+
+    // 4. Conditional rescale + P[64,16] @ V[16,512] (bank-free XOR-swizzled ks!).
+    {
+      const int wh = warp >> 3, d_warp = (warp & 7) * 64;
+      const int v_k_sub = lane & 3, v_col_sub = quad * 8 + ((lane & 16) >> 2);
+      if (any_rescale) {
+#pragma unroll
+        for (int hm = 0; hm < 4; ++hm) {
+          const float ae = alpha_sh[wh * 32 + hm * 8 + r_even];
+          const float ao = alpha_sh[wh * 32 + hm * 8 + r_odd];
+#pragma unroll
+          for (int dn = 0; dn < 2; ++dn) {
+            o[hm][dn][0] *= ae; o[hm][dn][1] *= ae; o[hm][dn][4] *= ae; o[hm][dn][5] *= ae;
+            o[hm][dn][2] *= ao; o[hm][dn][3] *= ao; o[hm][dn][6] *= ao; o[hm][dn][7] *= ao;
+          }
+        }
+      }
+      const int k_lim = (count + 3) & ~3;
+      for (int ks_sub = 0; ks_sub < k_lim; ks_sub += 4) {
+        const int vr = ks_sub + v_k_sub, v_swz = (vr & 7) << 3;
+        const uint2 vv0 = *reinterpret_cast<const uint2*>(ks + vr * D + ((d_warp + v_col_sub) ^ v_swz));
+        const uint2 vv1 = *reinterpret_cast<const uint2*>(ks + vr * D + ((d_warp + 32 + v_col_sub) ^ v_swz));
+#pragma unroll
+        for (int hm = 0; hm < 4; ++hm) {
+          const uint2 pa = *reinterpret_cast<const uint2*>(ps + (wh * 32 + hm * 8 + in_quad) * PLD + ks_sub);
+          mla_mma_m8n8k4_rr(o[hm][0], pa.x, pa.y, vv0.x, vv0.y);
+          mla_mma_m8n8k4_rr(o[hm][1], pa.x, pa.y, vv1.x, vv1.y);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  // 5. Epilogue: DirectP2p stages O in qs[] SMEM -> coalesced 128-bit NVLink
+  //    push straight to peers; local mode writes half2 directly to out_local.
+  if (tid < H4) {
+    const int g = tid >> 4, hl = tid & 15;
+    const float lv = run_l[tid], lse_v = (lv > 0.0f) ? (run_m[tid] + logf(lv)) : -1e30f;
+    float* lb = DirectP2p ? mla_pick4(g, peers.lse) : lse_local_fp32;
+    float* ls = reinterpret_cast<float*>(
+        reinterpret_cast<uint8_t*>(lb) +
+        static_cast<int64_t>(DirectP2p ? dcp_rank : g) * peer_stride_bytes) +
+        static_cast<size_t>(tok) * H + hl;
+    if (DirectP2p && g != dcp_rank) mla_st_cg_f32(ls, lse_v);
+    else *ls = lse_v;
+  }
+  const int wh = warp >> 3, d_warp = (warp & 7) * 64, c_col32 = quad * 8 + (lane & 2);
+  if constexpr (DirectP2p) {
+#pragma unroll
+    for (int hm = 0; hm < 4; ++hm) {
+      const int h0 = wh * 32 + hm * 8 + r_even, h2 = wh * 32 + hm * 8 + r_odd;
+      const float inv0 = (run_l[h0] > 0.0f) ? (1.0f / run_l[h0]) : 0.0f;
+      const float inv2 = (run_l[h2] > 0.0f) ? (1.0f / run_l[h2]) : 0.0f;
+      __half* s0 = qs + h0 * D + d_warp + c_col32;
+      __half* s2 = qs + h2 * D + d_warp + c_col32;
+#pragma unroll
+      for (int dn = 0; dn < 2; ++dn) {
+        const int doff = dn * 32;
+        *reinterpret_cast<half2*>(s0 + doff + 0) = __floats2half2_rn(o[hm][dn][0] * inv0, o[hm][dn][1] * inv0);
+        *reinterpret_cast<half2*>(s0 + doff + 4) = __floats2half2_rn(o[hm][dn][4] * inv0, o[hm][dn][5] * inv0);
+        *reinterpret_cast<half2*>(s2 + doff + 0) = __floats2half2_rn(o[hm][dn][2] * inv2, o[hm][dn][3] * inv2);
+        *reinterpret_cast<half2*>(s2 + doff + 4) = __floats2half2_rn(o[hm][dn][6] * inv2, o[hm][dn][7] * inv2);
+      }
+    }
+    __syncthreads();
+    const int pair = tid >> 6, c = (tid & 63) << 3;
+    const int g = ((pair & 3) + dcp_rank) & 3;
+    __half* dst_b = reinterpret_cast<__half*>(
+        static_cast<uint8_t*>(mla_pick4(g, peers.out)) +
+        static_cast<int64_t>(dcp_rank) * peer_stride_bytes) +
+        static_cast<size_t>(tok) * H * D + c;
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const int hl = (u << 1) | (pair >> 2), h = (g << 4) | hl;
+      const uint4 v = *reinterpret_cast<const uint4*>(qs + h * D + c);
+      auto* dp = reinterpret_cast<uint4*>(dst_b + hl * D);
+      if (g == dcp_rank) *dp = v;
+      else mla_st_cg_v4(dp, v);
+    }
+  } else {
+    const int g_base = wh * 2;
+    __half* o_dst0 = reinterpret_cast<__half*>(static_cast<uint8_t*>(out_local_fp16) + static_cast<int64_t>(g_base) * peer_stride_bytes) + static_cast<size_t>(tok) * H * D;
+    __half* o_dst1 = reinterpret_cast<__half*>(static_cast<uint8_t*>(out_local_fp16) + static_cast<int64_t>(g_base + 1) * peer_stride_bytes) + static_cast<size_t>(tok) * H * D;
+#pragma unroll
+    for (int hm = 0; hm < 4; ++hm) {
+      const int h0 = wh * 32 + hm * 8 + r_even, h2 = wh * 32 + hm * 8 + r_odd;
+      const float inv0 = (run_l[h0] > 0.0f) ? (1.0f / run_l[h0]) : 0.0f;
+      const float inv2 = (run_l[h2] > 0.0f) ? (1.0f / run_l[h2]) : 0.0f;
+      __half* dst0 = (hm < 2 ? o_dst0 : o_dst1) + (h0 & 15) * D + d_warp + c_col32;
+      __half* dst2 = (hm < 2 ? o_dst0 : o_dst1) + (h2 & 15) * D + d_warp + c_col32;
+#pragma unroll
+      for (int dn = 0; dn < 2; ++dn) {
+        const int doff = dn * 32;
+        *reinterpret_cast<half2*>(dst0 + doff + 0) = __floats2half2_rn(o[hm][dn][0] * inv0, o[hm][dn][1] * inv0);
+        *reinterpret_cast<half2*>(dst0 + doff + 4) = __floats2half2_rn(o[hm][dn][4] * inv0, o[hm][dn][5] * inv0);
+        *reinterpret_cast<half2*>(dst2 + doff + 0) = __floats2half2_rn(o[hm][dn][2] * inv2, o[hm][dn][3] * inv2);
+        *reinterpret_cast<half2*>(dst2 + doff + 4) = __floats2half2_rn(o[hm][dn][6] * inv2, o[hm][dn][7] * inv2);
+      }
+    }
+  }
+}
+
 __global__ __launch_bounds__(128, 4) void mla_dcp_splitk_reduce_kernel(
     const __half* __restrict__ split_o_fp16,
     const float* __restrict__ split_lse_fp32, void* __restrict__ out_local_fp16,
@@ -884,22 +1182,22 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_kernel(
     v3 = r3;
   }
 
-  const size_t out_off =
-      (group2_layout != 0 && num_q_heads == 16)
-          ? ((static_cast<size_t>(h >> 3) * out_group_stride_tokens +
-              (out_token_offset + tok)) *
-                 8 +
-             (h & 7)) *
-                    D +
-                d
-          : (static_cast<size_t>(out_token_offset + tok) * num_q_heads + h) *
-                    D +
-                d;
+  const size_t out_off = (group2_layout != 0 && num_q_heads == 16)
+      ? ((static_cast<size_t>(h >> 3) * out_group_stride_tokens + (out_token_offset + tok)) * 8 + (h & 7)) * D + d
+      : (static_cast<size_t>(out_token_offset + tok) * num_q_heads + h) * D + d;
   auto* dst = reinterpret_cast<half2*>(out_fp16 + out_off);
   dst[0] = __floats2half2_rn(v0, v1);
   dst[1] = __floats2half2_rn(v2, v3);
 }
 
+template <typename KernelFn>
+void ensure_max_smem(KernelFn fn, std::atomic<uint32_t>& mask, uint32_t bit, int bytes) {
+  if (bit == 0u || (mask.load(std::memory_order_relaxed) & bit) == 0u) {
+    cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (bit != 0u) mask.fetch_or(bit, std::memory_order_relaxed);
+  }
+}
 }  // namespace
 
 // ============================================================================
@@ -910,10 +1208,7 @@ extern "C" {
 
 OnecatStatus onecat_attn_mla_ring_prep_fp16(const OnecatMlaRingPrepDesc* desc,
                                             OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error("onecat_attn_mla_ring_prep_fp16: null desc");
-    return ONECAT_ERR_INVALID_ARG;
-  }
+  if (!desc) { onecat::detail::set_last_error("onecat_attn_mla_ring_prep_fp16: null desc"); return ONECAT_ERR_INVALID_ARG; }
   if (desc->num_tokens <= 0) return ONECAT_OK;
   if (!desc->q_inout || !desc->kv_raw_fp16 || !desc->kv_norm_w_fp16 ||
       !desc->cos_sin_cache || !desc->positions || desc->num_q_heads <= 0 ||
@@ -921,117 +1216,77 @@ OnecatStatus onecat_attn_mla_ring_prep_fp16(const OnecatMlaRingPrepDesc* desc,
       (desc->direct_ring_write != 0 &&
        (!desc->win_ring_fp16 || !desc->token_to_seq || !desc->state_slots ||
         desc->win_ring_len <= 0))) {
-    onecat::detail::set_last_error(
-        "onecat_attn_mla_ring_prep_fp16: invalid args");
+    onecat::detail::set_last_error("onecat_attn_mla_ring_prep_fp16: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_attn_mla_ring_prep_fp16");
-  }
-  const int32_t q_y = (desc->num_q_heads + 3) / 4;
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_ring_prep_fp16");
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
-                  static_cast<unsigned int>(1 + q_y));
-  mla_ring_prep_fp16_kernel<<<grid, 128, 0,
-                              onecat::detail::unwrap_stream(stream)>>>(
-      static_cast<__half*>(desc->q_inout),
-      static_cast<const __half*>(desc->kv_raw_fp16),
-      static_cast<const __half*>(desc->kv_norm_w_fp16),
-      static_cast<__half*>(desc->kv_normed_out_fp16),
-      static_cast<__half*>(desc->win_ring_fp16), desc->cos_sin_cache,
-      desc->token_to_seq, desc->state_slots, desc->positions, desc->num_tokens,
-      desc->num_q_heads, desc->win_ring_len, desc->max_position, desc->norm_eps,
-      desc->direct_ring_write);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_ring_prep_fp16");
+                  static_cast<unsigned int>(1 + (desc->num_q_heads + 3) / 4));
+  mla_ring_prep_fp16_kernel<<<grid, 128, 0, onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<__half*>(desc->q_inout), static_cast<const __half*>(desc->kv_raw_fp16),
+      static_cast<const __half*>(desc->kv_norm_w_fp16), static_cast<__half*>(desc->kv_normed_out_fp16),
+      static_cast<__half*>(desc->win_ring_fp16), desc->cos_sin_cache, desc->token_to_seq,
+      desc->state_slots, desc->positions, desc->num_tokens, desc->num_q_heads,
+      desc->win_ring_len, desc->max_position, desc->norm_eps, desc->direct_ring_write);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_ring_prep_fp16");
 }
 
-OnecatStatus onecat_attn_mla_ring_commit_fp16(
-    const OnecatMlaRingCommitDesc* desc, OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error(
-        "onecat_attn_mla_ring_commit_fp16: null desc");
-    return ONECAT_ERR_INVALID_ARG;
-  }
+OnecatStatus onecat_attn_mla_ring_commit_fp16(const OnecatMlaRingCommitDesc* desc,
+                                              OnecatStream stream) {
+  if (!desc) { onecat::detail::set_last_error("onecat_attn_mla_ring_commit_fp16: null desc"); return ONECAT_ERR_INVALID_ARG; }
   if (desc->num_seqs <= 0) return ONECAT_OK;
   if (!desc->kv_normed_fp16 || !desc->win_ring_fp16 || !desc->query_start_loc ||
-      !desc->state_slots || !desc->positions || desc->window_size <= 0 ||
-      desc->win_ring_len <= 0) {
-    onecat::detail::set_last_error(
-        "onecat_attn_mla_ring_commit_fp16: invalid args");
+      !desc->state_slots || !desc->positions || desc->window_size <= 0 || desc->win_ring_len <= 0) {
+    onecat::detail::set_last_error("onecat_attn_mla_ring_commit_fp16: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_attn_mla_ring_commit_fp16");
-  }
-  mla_ring_commit_fp16_kernel<<<static_cast<unsigned int>(desc->num_seqs), 256,
-                                0, onecat::detail::unwrap_stream(stream)>>>(
-      static_cast<const __half*>(desc->kv_normed_fp16),
-      static_cast<__half*>(desc->win_ring_fp16), desc->query_start_loc,
-      desc->state_slots, desc->positions, desc->num_seqs, desc->window_size,
-      desc->win_ring_len);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_ring_commit_fp16");
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_ring_commit_fp16");
+  mla_ring_commit_fp16_kernel<<<static_cast<unsigned int>(desc->num_seqs), 256, 0,
+                                onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<const __half*>(desc->kv_normed_fp16), static_cast<__half*>(desc->win_ring_fp16),
+      desc->query_start_loc, desc->state_slots, desc->positions, desc->num_seqs,
+      desc->window_size, desc->win_ring_len);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_ring_commit_fp16");
 }
 
-OnecatStatus onecat_attn_paged_latent_write_int8(
-    const OnecatPagedLatentInt8WriteDesc* desc, OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error(
-        "onecat_attn_paged_latent_write_int8: null desc");
-    return ONECAT_ERR_INVALID_ARG;
-  }
+OnecatStatus onecat_attn_paged_latent_write_int8(const OnecatPagedLatentInt8WriteDesc* desc,
+                                                 OnecatStream stream) {
+  if (!desc) { onecat::detail::set_last_error("onecat_attn_paged_latent_write_int8: null desc"); return ONECAT_ERR_INVALID_ARG; }
   if (desc->num_tokens <= 0) return ONECAT_OK;
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
-  if (!desc->src_fp16 || !desc->kv_cache_i8 || !desc->kv_scales_fp32 ||
-      !desc->block_table || !desc->token_to_seq || !desc->positions ||
-      desc->max_blocks_per_seq <= 0 || desc->block_size <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
-      (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 ||
-      (desc->dim % 64) != 0 || desc->dim > 512 ||
-      (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
+  if (!desc->src_fp16 || !desc->kv_cache_i8 || !desc->kv_scales_fp32 || !desc->block_table ||
+      !desc->token_to_seq || !desc->positions || desc->max_blocks_per_seq <= 0 ||
+      desc->block_size <= 0 || (desc->ratio != 1 && desc->ratio != 2) ||
+      (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 || (desc->dim % 64) != 0 ||
+      desc->dim > 512 || (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size) {
-    onecat::detail::set_last_error(
-        "onecat_attn_paged_latent_write_int8: invalid args");
+    onecat::detail::set_last_error("onecat_attn_paged_latent_write_int8: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_attn_paged_latent_write_int8");
-  }
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_paged_latent_write_int8");
   const int32_t threads = (desc->dim >> 6) * 32;  // 256 for 512, 64 for 128
-  const int32_t dcp_mask = dcp_size - 1;
-  const int32_t dcp_shift = mla_dcp_pow2_shift(dcp_size);
-  mla_paged_latent_write_int8_kernel<<<
-      static_cast<unsigned int>(desc->num_tokens),
-      static_cast<unsigned int>(threads), 0,
-      onecat::detail::unwrap_stream(stream)>>>(
-      static_cast<const __half*>(desc->src_fp16),
-      static_cast<int8_t*>(desc->kv_cache_i8), desc->kv_scales_fp32,
-      desc->block_table, desc->token_to_seq, desc->positions, desc->num_tokens,
-      desc->max_blocks_per_seq, desc->block_size, desc->ratio, desc->dim,
-      dcp_mask, dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-      desc->phys_dummy_block);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_paged_latent_write_int8");
+  mla_paged_latent_write_int8_kernel<<<static_cast<unsigned int>(desc->num_tokens),
+                                       static_cast<unsigned int>(threads), 0,
+                                       onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<const __half*>(desc->src_fp16), static_cast<int8_t*>(desc->kv_cache_i8),
+      desc->kv_scales_fp32, desc->block_table, desc->token_to_seq, desc->positions,
+      desc->num_tokens, desc->max_blocks_per_seq, desc->block_size, desc->ratio, desc->dim,
+      dcp_size - 1, mla_dcp_pow2_shift(dcp_size), desc->dcp_rank,
+      desc->virtual_dummy_block, desc->phys_dummy_block);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_paged_latent_write_int8");
 }
 
-OnecatStatus onecat_kv_block_copy_bytes(void* cache_bytes,
-                                        const int32_t* src_vblocks,
-                                        const int32_t* dst_vblocks,
-                                        int32_t num_pairs,
-                                        int32_t bytes_per_block,
-                                        int32_t dcp_size, int32_t dcp_rank,
-                                        int32_t virtual_dummy_block,
-                                        int32_t phys_dummy_block,
-                                        OnecatStream stream) {
+OnecatStatus onecat_kv_block_copy_bytes(void* cache_bytes, const int32_t* src_vblocks,
+                                        const int32_t* dst_vblocks, int32_t num_pairs,
+                                        int32_t bytes_per_block, int32_t dcp_size,
+                                        int32_t dcp_rank, int32_t virtual_dummy_block,
+                                        int32_t phys_dummy_block, OnecatStream stream) {
   if (num_pairs <= 0 || bytes_per_block <= 0) return ONECAT_OK;
   const int32_t ds = (dcp_size > 0) ? dcp_size : 1;
   if (!cache_bytes || !src_vblocks || !dst_vblocks || (ds & (ds - 1)) != 0 ||
@@ -1039,194 +1294,198 @@ OnecatStatus onecat_kv_block_copy_bytes(void* cache_bytes,
     onecat::detail::set_last_error("onecat_kv_block_copy_bytes: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_kv_block_copy_bytes");
-  }
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_kv_block_copy_bytes");
   kv_block_copy_bytes_kernel<<<static_cast<unsigned int>(num_pairs), 256, 0,
                                onecat::detail::unwrap_stream(stream)>>>(
       static_cast<uint8_t*>(cache_bytes), src_vblocks, dst_vblocks, num_pairs,
       bytes_per_block, ds - 1, mla_dcp_pow2_shift(ds), dcp_rank,
       virtual_dummy_block, phys_dummy_block);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_kv_block_copy_bytes");
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_kv_block_copy_bytes");
 }
 
 OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
                                       const OnecatMlaDcpInt8AttnDesc* desc,
                                       OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error("onecat_attn_mla_dcp_int8: null desc");
-    return ONECAT_ERR_INVALID_ARG;
-  }
+  if (!desc) { onecat::detail::set_last_error("onecat_attn_mla_dcp_int8: null desc"); return ONECAT_ERR_INVALID_ARG; }
   if (desc->num_tokens <= 0) return ONECAT_OK;
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
   if (!desc->q_fp16 || !desc->win_ring_fp16 || !desc->token_to_seq ||
       !desc->query_start_loc || !desc->state_slots || !desc->positions ||
-      !desc->out_local_fp16 || !desc->lse_local_fp32 ||
-      desc->local_q_heads != 16 || desc->head_dim != 512 ||
-      desc->block_size <= 0 || desc->window_size <= 0 ||
-      desc->win_ring_len <= 0 ||
-      (desc->ratio != 0 && desc->ratio != 1 && desc->ratio != 2) ||
-      (desc->ratio > 0 &&
-       (!desc->block_table || desc->max_blocks_per_seq <= 0)) ||
+      !desc->out_local_fp16 || !desc->lse_local_fp32 || desc->local_q_heads != 16 ||
+      desc->head_dim != 512 || desc->block_size <= 0 || desc->window_size <= 0 ||
+      desc->win_ring_len <= 0 || (desc->ratio != 0 && desc->ratio != 1 && desc->ratio != 2) ||
+      (desc->ratio > 0 && (!desc->block_table || desc->max_blocks_per_seq <= 0)) ||
       (dcp_size & (dcp_size - 1)) != 0 || dcp_size > 8 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size) {
     onecat::detail::set_last_error("onecat_attn_mla_dcp_int8: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const int target_dev = (sess != nullptr)
-                             ? onecat::detail::unwrap_device(sess)
-                             : onecat::detail::unwrap_stream_device(stream);
+  const int target_dev = (sess != nullptr) ? onecat::detail::unwrap_device(sess)
+                                           : onecat::detail::unwrap_stream_device(stream);
   onecat::detail::ScopedDevice dev_guard(target_dev);
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_attn_mla_dcp_int8");
-  }
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_dcp_int8");
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  constexpr int kDynSmem =
-      static_cast<int>(sizeof(half) * (32 * 520) +
-                       sizeof(float) * (8 * 16 * 20 + 16 * 16) +
-                       sizeof(half) * (16 * 40));
-
-  const int32_t dcp_mask = dcp_size - 1;
-  const int32_t dcp_shift = mla_dcp_pow2_shift(dcp_size);
-
-  // Split-K saturates all 80 V100 SMs on low-token decode/verify batches.
+  constexpr int kDynSmem = static_cast<int>(
+      sizeof(half) * (32 * 520) + sizeof(float) * (8 * 16 * 20 + 16 * 16) +
+      sizeof(half) * (16 * 40));
+  const int32_t dcp_mask = dcp_size - 1, dcp_shift = mla_dcp_pow2_shift(dcp_size);
   int32_t num_splits = 1;
   const int32_t base_ctas = desc->num_tokens * dcp_size;
   if (desc->ratio > 0 && base_ctas < 64 && desc->workspace != nullptr) {
     const int32_t desired = (base_ctas <= 8) ? 8 : ((base_ctas <= 32) ? 4 : 2);
     const size_t total_slots = static_cast<size_t>(base_ctas) * desired;
-    const size_t lse_bytes =
-        ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
-    const size_t o_bytes = total_slots * 16u * 512u * sizeof(__half);
-    if (lse_bytes + o_bytes <= desc->workspace_bytes) {
+    const size_t lse_bytes = ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
+    if (lse_bytes + total_slots * 16u * 512u * sizeof(__half) <= desc->workspace_bytes)
       num_splits = desired;
-    }
   }
-
-  static std::atomic<uint32_t> smem_mask_0{0u};
-  static std::atomic<uint32_t> smem_mask_1{0u};
-  const uint32_t dev_bit =
-      (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-
+  static std::atomic<uint32_t> smem_mask_0{0u}, smem_mask_1{0u}, smem_mask_f64{0u};
+  const uint32_t dev_bit = (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
+  if (num_splits == 1 && dcp_size == 4 && desc->num_tokens >= 16) {
+    constexpr int kDynSmem64 = static_cast<int>(
+        sizeof(half) * ((64 + 16) * 512) + sizeof(float) * (64 * 20) + sizeof(half) * (64 * 24));
+    ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<false>, smem_mask_f64, dev_bit, kDynSmem64);
+    const MlaP2pPeers4 empty_peers{};
+    mla_dcp_int8_fused64_hmma_kernel<false><<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64, cu_stream>>>(
+        static_cast<const __half*>(desc->q_fp16), empty_peers, static_cast<const __half*>(desc->win_ring_fp16),
+        static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
+        desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
+        desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
+        desc->lse_local_fp32, desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
+        desc->max_blocks_per_seq, desc->block_size, desc->ratio, desc->window_size,
+        desc->win_ring_len, desc->topk, dcp_size, dcp_mask, dcp_shift, desc->dcp_rank,
+        desc->virtual_dummy_block, desc->phys_dummy_block, desc->softmax_scale);
+    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(fused64)");
+  }
   if (num_splits > 1) {
-    if (dev_bit == 0u ||
-        (smem_mask_1.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-      cudaFuncSetAttribute(mla_dcp_int8_hmma_kernel<true>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           kDynSmem);
-      cudaFuncSetAttribute(mla_dcp_int8_hmma_kernel<true>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout,
-                           cudaSharedmemCarveoutMaxShared);
-      if (dev_bit != 0u) {
-        smem_mask_1.fetch_or(dev_bit, std::memory_order_relaxed);
-      }
-    }
+    ensure_max_smem(mla_dcp_int8_hmma_kernel<true>, smem_mask_1, dev_bit, kDynSmem);
     const size_t total_slots = static_cast<size_t>(base_ctas) * num_splits;
-    const size_t lse_bytes =
-        ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
+    const size_t lse_bytes = ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
     auto* ws = static_cast<uint8_t*>(desc->workspace);
     auto* split_lse = reinterpret_cast<float*>(ws);
     auto* split_o = reinterpret_cast<__half*>(ws + lse_bytes);
     const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
-                    static_cast<unsigned int>(dcp_size),
-                    static_cast<unsigned int>(num_splits));
+                    static_cast<unsigned int>(dcp_size), static_cast<unsigned int>(num_splits));
     mla_dcp_int8_hmma_kernel<true><<<grid, 256, kDynSmem, cu_stream>>>(
-        static_cast<const __half*>(desc->q_fp16),
-        static_cast<const __half*>(desc->win_ring_fp16),
-        static_cast<const __half*>(desc->kv_normed_fp16),
-        static_cast<const int8_t*>(desc->comp_cache_i8), desc->comp_scales_fp32,
-        desc->block_table, desc->token_to_seq, desc->query_start_loc,
-        desc->state_slots, desc->positions, desc->topk_indices,
-        desc->out_local_fp16, desc->lse_local_fp32, split_o, split_lse,
-        desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
-        desc->max_blocks_per_seq, desc->block_size, desc->ratio,
-        desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
-        dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-        desc->phys_dummy_block, desc->softmax_scale, num_splits);
-    OnecatStatus st = onecat::detail::check_cuda(
-        cudaGetLastError(), "onecat_attn_mla_dcp_int8(splitk)");
+        static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
+        static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
+        desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
+        desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
+        desc->lse_local_fp32, split_o, split_lse, desc->peer_stride_bytes, desc->num_tokens,
+        desc->token_offset, desc->max_blocks_per_seq, desc->block_size, desc->ratio,
+        desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask, dcp_shift,
+        desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block, desc->softmax_scale,
+        num_splits);
+    OnecatStatus st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(splitk)");
     if (st != ONECAT_OK) return st;
-
-    const dim3 rgrid(static_cast<unsigned int>(base_ctas), 16u);
-    mla_dcp_splitk_reduce_kernel<<<rgrid, 128, 0, cu_stream>>>(
+    mla_dcp_splitk_reduce_kernel<<<dim3(static_cast<unsigned int>(base_ctas), 16u), 128, 0, cu_stream>>>(
         split_o, split_lse, desc->out_local_fp16, desc->lse_local_fp32,
         desc->peer_stride_bytes, desc->num_tokens, dcp_size, num_splits);
-    return onecat::detail::check_cuda(cudaGetLastError(),
-                                      "onecat_attn_mla_dcp_int8(reduce)");
+    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(reduce)");
   }
-
-  if (dev_bit == 0u ||
-      (smem_mask_0.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-    cudaFuncSetAttribute(mla_dcp_int8_hmma_kernel<false>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmem);
-    cudaFuncSetAttribute(mla_dcp_int8_hmma_kernel<false>,
-                         cudaFuncAttributePreferredSharedMemoryCarveout,
-                         cudaSharedmemCarveoutMaxShared);
-    if (dev_bit != 0u) {
-      smem_mask_0.fetch_or(dev_bit, std::memory_order_relaxed);
-    }
-  }
-  const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
-                  static_cast<unsigned int>(dcp_size));
+  ensure_max_smem(mla_dcp_int8_hmma_kernel<false>, smem_mask_0, dev_bit, kDynSmem);
+  const dim3 grid(static_cast<unsigned int>(desc->num_tokens), static_cast<unsigned int>(dcp_size));
   mla_dcp_int8_hmma_kernel<false><<<grid, 256, kDynSmem, cu_stream>>>(
-      static_cast<const __half*>(desc->q_fp16),
-      static_cast<const __half*>(desc->win_ring_fp16),
-      static_cast<const __half*>(desc->kv_normed_fp16),
-      static_cast<const int8_t*>(desc->comp_cache_i8), desc->comp_scales_fp32,
-      desc->block_table, desc->token_to_seq, desc->query_start_loc,
-      desc->state_slots, desc->positions, desc->topk_indices,
-      desc->out_local_fp16, desc->lse_local_fp32, nullptr, nullptr,
-      desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
-      desc->max_blocks_per_seq, desc->block_size, desc->ratio,
-      desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
-      dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-      desc->phys_dummy_block, desc->softmax_scale, 1);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_dcp_int8");
+      static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
+      static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
+      desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
+      desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
+      desc->lse_local_fp32, nullptr, nullptr, desc->peer_stride_bytes, desc->num_tokens,
+      desc->token_offset, desc->max_blocks_per_seq, desc->block_size, desc->ratio,
+      desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask, dcp_shift,
+      desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block, desc->softmax_scale, 1);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8");
 }
 
-OnecatStatus onecat_attn_mla_dcp_combine_invrope(
-    const OnecatMlaDcpCombineDesc* desc, OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error(
-        "onecat_attn_mla_dcp_combine_invrope: null desc");
+OnecatStatus onecat_attn_mla_dcp_int8_p2p(
+    OnecatSession sess, OnecatComm comm,
+    const OnecatMlaDcpInt8AttnDesc* desc, OnecatStream stream) {
+  if (!desc) { onecat::detail::set_last_error("onecat_attn_mla_dcp_int8_p2p: null desc"); return ONECAT_ERR_INVALID_ARG; }
+  if (desc->num_tokens <= 0) return ONECAT_OK;
+  if (!comm || !desc->q_fp16 || !desc->win_ring_fp16 || !desc->token_to_seq ||
+      !desc->query_start_loc || !desc->state_slots || !desc->positions ||
+      !desc->out_local_fp16 || !desc->lse_local_fp32 || desc->local_q_heads != 16 ||
+      desc->head_dim != 512 || desc->dcp_size != 4 || desc->num_tokens < 16 ||
+      desc->dcp_rank < 0 || desc->dcp_rank >= 4 || desc->block_size <= 0 ||
+      desc->window_size <= 0 || desc->win_ring_len <= 0 ||
+      (desc->ratio != 0 && desc->ratio != 1 && desc->ratio != 2) ||
+      (desc->ratio > 0 && (!desc->block_table || desc->max_blocks_per_seq <= 0))) {
+    onecat::detail::set_last_error("onecat_attn_mla_dcp_int8_p2p: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const int target_dev = (sess != nullptr) ? onecat::detail::unwrap_device(sess)
+                                           : onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(target_dev);
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_dcp_int8_p2p");
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+      cap_st != cudaStreamCaptureStatusNone) {
+    onecat::detail::set_last_error("onecat_attn_mla_dcp_int8_p2p: unsupported during CUDA graph capture");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  // Preload module + set SMEM attribute BEFORE any cross-GPU barrier (CUDA 12 lazy-load safe!).
+  static std::atomic<uint32_t> smem_mask_p2p{0u};
+  const uint32_t dev_bit = (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
+  constexpr int kDynSmem64 = static_cast<int>(
+      sizeof(half) * ((64 + 16) * 512) + sizeof(float) * (64 * 20) + sizeof(half) * (64 * 24));
+  ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true>, smem_mask_p2p, dev_bit, kDynSmem64);
+  const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
+  void* o_arr[onecat::comm::kMaxP2PRanks] = {};
+  void* l_arr[onecat::comm::kMaxP2PRanks] = {};
+  if (!onecat::comm::p2p_exchange_3ptrs(comm, desc->q_fp16, desc->out_local_fp16,
+                                        desc->lse_local_fp32, q_arr, o_arr, l_arr)) {
+    onecat::detail::set_last_error("onecat_attn_mla_dcp_int8_p2p: requires 4-GPU local full-mesh NVLink P2P");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  MlaP2pPeers4 peers{};
+  for (int r = 0; r < 4; ++r) {
+    peers.q[r] = static_cast<const __half*>(q_arr[r]);
+    peers.out[r] = o_arr[r];
+    peers.lse[r] = static_cast<float*>(l_arr[r]);
+  }
+  OnecatStatus st = onecat::comm::p2p_barrier(comm, stream);
+  if (st != ONECAT_OK) return st;
+  mla_dcp_int8_fused64_hmma_kernel<true><<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64, cu_stream>>>(
+      nullptr, peers, static_cast<const __half*>(desc->win_ring_fp16),
+      static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
+      desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
+      desc->state_slots, desc->positions, desc->topk_indices, nullptr, nullptr,
+      desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
+      desc->max_blocks_per_seq, desc->block_size, desc->ratio, desc->window_size,
+      desc->win_ring_len, desc->topk, 4, 3, 2, desc->dcp_rank,
+      desc->virtual_dummy_block, desc->phys_dummy_block, desc->softmax_scale);
+  st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8_p2p");
+  if (st != ONECAT_OK) return st;
+  return onecat::comm::p2p_barrier(comm, stream);
+}
+
+OnecatStatus onecat_attn_mla_dcp_combine_invrope(const OnecatMlaDcpCombineDesc* desc,
+                                                 OnecatStream stream) {
+  if (!desc) { onecat::detail::set_last_error("onecat_attn_mla_dcp_combine_invrope: null desc"); return ONECAT_ERR_INVALID_ARG; }
   if (desc->num_tokens <= 0) return ONECAT_OK;
   if (!desc->out_partials_fp16 || !desc->lse_partials_fp32 || !desc->out_fp16 ||
-      desc->num_q_heads <= 0 || desc->head_dim != 512 ||
-      desc->num_shards <= 0 || desc->num_shards > 8 ||
-      (desc->cos_sin_cache != nullptr &&
-       (!desc->positions || desc->max_position <= 0))) {
-    onecat::detail::set_last_error(
-        "onecat_attn_mla_dcp_combine_invrope: invalid args");
+      desc->num_q_heads <= 0 || desc->head_dim != 512 || desc->num_shards <= 0 ||
+      desc->num_shards > 8 || (desc->cos_sin_cache && (!desc->positions || desc->max_position <= 0))) {
+    onecat::detail::set_last_error("onecat_attn_mla_dcp_combine_invrope: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_attn_mla_dcp_combine_invrope");
-  }
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_dcp_combine_invrope");
   const int32_t grp_stride =
-      (desc->out_group_stride_tokens > 0) ? desc->out_group_stride_tokens
-                                          : desc->num_tokens;
+      (desc->out_group_stride_tokens > 0) ? desc->out_group_stride_tokens : desc->num_tokens;
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                   static_cast<unsigned int>(desc->num_q_heads));
-  mla_dcp_combine_invrope_kernel<<<grid, 128, 0,
-                                   onecat::detail::unwrap_stream(stream)>>>(
+  mla_dcp_combine_invrope_kernel<<<grid, 128, 0, onecat::detail::unwrap_stream(stream)>>>(
       desc->out_partials_fp16, desc->lse_partials_fp32, desc->attn_sink_fp32,
-      desc->cos_sin_cache, desc->positions,
-      static_cast<__half*>(desc->out_fp16), desc->peer_stride_bytes,
-      desc->num_tokens, desc->num_q_heads, desc->num_shards, desc->max_position,
-      desc->group2_layout, grp_stride, desc->out_token_offset);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_dcp_combine_invrope");
+      desc->cos_sin_cache, desc->positions, static_cast<__half*>(desc->out_fp16),
+      desc->peer_stride_bytes, desc->num_tokens, desc->num_q_heads, desc->num_shards,
+      desc->max_position, desc->group2_layout, grp_stride, desc->out_token_offset);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_combine_invrope");
 }
 
 }  // extern "C"

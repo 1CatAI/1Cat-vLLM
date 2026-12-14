@@ -39,9 +39,19 @@ inline constexpr int32_t kTop1xMaxRows = 512;
 inline constexpr int32_t kLlArBlocks = 16;
 inline constexpr int32_t kLlArThreads = 512;
 inline constexpr size_t kLlArMaxBytes = 256u * 1024u;
-// Dedicated 1-hop bidirectional pair-exchange slot (2 MiB/slot = 4 MiB/GPU;
-// covers DCP=2 Q & (O,LSE) for M<=512 in 1 chunk and loops in-kernel above).
-inline constexpr size_t kPairSlotBytes = 2u * 1024u * 1024u;
+// Dedicated 1-hop pair-exchange & 1-RTT LL AllGather/AllToAll slot (4 MiB/slot
+// = 8 MiB/GPU): [0..1MiB) pair chunked, [1MiB..1.5MiB) pair LL, [1.5MiB..4MiB)
+// shared 1-RTT LL AllGather/AllToAll up to 256 KiB per rank!
+inline constexpr size_t kPairSlotBytes = 4u * 1024u * 1024u;
+inline constexpr size_t kPairChunkBytes = 1024u * 1024u;
+inline constexpr size_t kPairLlOff = 1024u * 1024u;
+inline constexpr size_t kPairLlBytes = 512u * 1024u;
+inline constexpr size_t kPairLlMaxPayload = 13u * 2304u * 8u;
+inline constexpr size_t kAgLlOff = 1536u * 1024u;
+inline constexpr size_t kAgLlBytes = 2560u * 1024u;
+inline constexpr size_t kAgLlChanU4 = 32768u;  // 256 KiB payload per peer rank
+inline constexpr int kPairLlBlocks = 9;
+inline constexpr int kAgLlBlocks = 16;
 
 struct P2PDevTable {
   void* stage_in[2][kMaxP2PRanks];
@@ -136,9 +146,12 @@ struct P2PGroup {
   cudaEvent_t bcast_ready_ev[2][kMaxP2PRanks] = {};
   cudaEvent_t bcast_done_ev[2][kMaxP2PRanks] = {};
 
-  // AllGather coordination (parallel P2P cudaMemcpyPeerAsync over NVLink).
+  // AllGather & Direct-P2P pointer exchange coordination.
   CpuBarrier gather_barrier;
   const void* gather_send_ptrs[kMaxP2PRanks] = {};
+  const void* xchg_p0[kMaxP2PRanks] = {};
+  void* xchg_p1[kMaxP2PRanks] = {};
+  void* xchg_p2[kMaxP2PRanks] = {};
   cudaEvent_t gather_ready_ev[2][kMaxP2PRanks] = {};
   cudaEvent_t gather_done_ev[2][kMaxP2PRanks] = {};
 
@@ -263,6 +276,54 @@ static __device__ __forceinline__ uint4 ld_volatile_v4_u32(const uint4* ptr) {
                : "l"(ptr)
                : "memory");
   return v;
+}
+
+static __device__ __forceinline__ uint2 p2p_ld_u2(const uint8_t* base,
+                                                  size_t idx, bool a8) {
+  if (a8) return reinterpret_cast<const uint2*>(base)[idx];
+  const uint8_t* p = base + (idx << 3);
+  return make_uint2(uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+                        (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24),
+                    uint32_t(p[4]) | (uint32_t(p[5]) << 8) |
+                        (uint32_t(p[6]) << 16) | (uint32_t(p[7]) << 24));
+}
+
+static __device__ __forceinline__ void p2p_st_u2(uint8_t* base, size_t idx,
+                                                 uint2 v, bool a8) {
+  if (a8) {
+    reinterpret_cast<uint2*>(base)[idx] = v;
+    return;
+  }
+  uint8_t* p = base + (idx << 3);
+  p[0] = uint8_t(v.x);
+  p[1] = uint8_t(v.x >> 8);
+  p[2] = uint8_t(v.x >> 16);
+  p[3] = uint8_t(v.x >> 24);
+  p[4] = uint8_t(v.y);
+  p[5] = uint8_t(v.y >> 8);
+  p[6] = uint8_t(v.y >> 16);
+  p[7] = uint8_t(v.y >> 24);
+}
+
+static __device__ __forceinline__ uint2 p2p_ll_poll(const uint4* addr,
+                                                    uint32_t gen) {
+  uint4 v;
+  do {
+    v = ld_volatile_v4_u32(addr);
+  } while (v.y != gen || v.w != gen);
+  return make_uint2(v.x, v.z);
+}
+
+static __device__ __forceinline__ void p2p_zero_ll(void* b0, void* b1,
+                                                   size_t off, size_t bytes,
+                                                   size_t tid, size_t stride) {
+  uint4* z0 = reinterpret_cast<uint4*>(static_cast<uint8_t*>(b0) + off);
+  uint4* z1 = reinterpret_cast<uint4*>(static_cast<uint8_t*>(b1) + off);
+  const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+  for (size_t i = tid; i < (bytes >> 4); i += stride) {
+    z0[i] = zero;
+    z1[i] = zero;
+  }
 }
 
 static __device__ __forceinline__ bool push_has_sentinel_u4(uint4 b) {
@@ -654,10 +715,10 @@ static __device__ __forceinline__ uint4 norm_scale_u4(uint4 x_u4, uint4 w_u4,
 }
 
 inline int32_t choose_ar_blocks(size_t count, int elems_per_thread_step) {
-  // Cap spin-barrier collective grids at 16 CTAs so every CTA is guaranteed
-  // simultaneously resident even inside a 16-SM Restricted Green Context
-  // partition (16 CTAs x 256 threads = 4,096 threads still saturates V100 NVLink 2.0).
-  constexpr size_t kPartitionSafeMaxBlocks = 16;
+  // With __launch_bounds__(256, 4) (<=64 regs, 0B SMEM), Volta SM70 guarantees
+  // >=4 resident CTAs/SM -> up to 64 CTAs are simultaneously resident even inside
+  // a 16-SM Restricted Green Context while saturating 80-SM V100 NVLink 2.0!
+  constexpr size_t kPartitionSafeMaxBlocks = 64;
   const size_t work = (count + static_cast<size_t>(elems_per_thread_step) - 1) /
                       static_cast<size_t>(elems_per_thread_step);
   const size_t blocks = (work + static_cast<size_t>(kThreadsPerBlock) - 1) /

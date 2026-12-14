@@ -68,6 +68,7 @@ pub(crate) struct PpCoordinator {
     pub(super) staging_per_slot: usize,
     pub(super) spec_slots: Vec<SpecSlotState>,
     pub(super) in_flight: VecDeque<InFlightMb>,
+    pub(super) in_flight_prefill_replies: usize,
     pub(super) pending_commit_slots: Vec<i32>,
     pub(super) pending_commit_accept_idx: Vec<i32>,
     pub(super) pending_kv_copy_src: Vec<i32>,
@@ -246,10 +247,11 @@ impl PpCoordinator {
         let staging_base = usable_kv_blocks as i32;
         let dspark_enabled = dspark_enabled && staging_per_slot >= 2;
 
+        let spec_dynamic = config.spec_dynamic && dspark_enabled;
         if dspark_enabled {
             info!(
                 pp_size,
-                spec_dynamic = plan.spec_dynamic,
+                spec_dynamic,
                 verify_shapes = ?captured_verify_shapes,
                 usable_kv_blocks,
                 staging_base,
@@ -337,11 +339,12 @@ impl PpCoordinator {
                 captured_buckets: captured_buckets.clone(),
                 captured_verify_shapes,
                 dspark_enabled,
-                spec_dynamic: plan.spec_dynamic,
+                spec_dynamic,
                 staging_base,
                 staging_per_slot,
                 spec_slots: vec![SpecSlotState::default(); num_spec_slots],
                 in_flight: VecDeque::new(),
+                in_flight_prefill_replies: 0,
                 pending_commit_slots: Vec::new(),
                 pending_commit_accept_idx: Vec::new(),
                 pending_kv_copy_src: Vec::new(),
@@ -379,6 +382,7 @@ impl PpCoordinator {
     /// Queues a `ReleaseSeq` delta for a finished PP sequence slot so `StageRadixReplica`
     /// across Stages `0..P-1` promptly evicts finished sequence metadata (zero unbounded growth).
     pub fn release_finished_slot(&mut self, slot: i32) {
+        let _ = self.drain_in_flight_prefill();
         self.bt_tx_sync.release_slot(slot);
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
             self.pending_prefix_deltas.push(delta);
@@ -434,6 +438,7 @@ impl PpCoordinator {
         if !self.in_flight.is_empty() {
             let _ = self.drain_in_flight();
         }
+        let _ = self.drain_in_flight_prefill();
         if self.dspark_rounds > 0 {
             let avg = self.dspark_accepted_tokens as f64 / self.dspark_rounds as f64;
             info!(

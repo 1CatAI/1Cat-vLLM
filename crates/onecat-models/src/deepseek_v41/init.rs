@@ -386,7 +386,7 @@ impl DeepseekV41Rank {
         };
         let d_dcp_o_lse_send = sess.alloc_buffer(dcp_size * dcp_slot_bytes)?;
         let d_dcp_o_lse_recv = if dcp_size > 1 {
-            sess.alloc_buffer(dcp_size * dcp_size * dcp_slot_bytes)?
+            sess.alloc_buffer(dcp_size * dcp_slot_bytes)?
         } else {
             sess.alloc_buffer(0)?
         };

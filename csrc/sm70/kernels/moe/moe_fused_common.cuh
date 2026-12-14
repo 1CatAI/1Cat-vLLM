@@ -51,8 +51,8 @@ OnecatStatus launch_moe_count_experts(const int32_t* expert_ids,
 
 OnecatStatus launch_moe_scatter_slots(const int32_t* expert_ids,
                                       int32_t* cursors, int32_t* perm,
-                                      int total_slots, int num_experts,
-                                      cudaStream_t cu_stream);
+                                      int32_t* inv_perm, int total_slots,
+                                      int num_experts, cudaStream_t cu_stream);
 
 OnecatStatus launch_moe_qpn_decode_fused(
     const half* hidden, const uint8_t* w13_qcodes, const uint8_t* w13_qscales,

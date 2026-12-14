@@ -68,6 +68,16 @@ impl ChunkedRowSlab {
     }
 
     #[inline]
+    pub(super) fn is_fully_loaded(&self) -> bool {
+        !self.chunks.is_empty() && self.loaded_chunks.load(Ordering::Acquire) == self.chunks.len()
+    }
+
+    #[inline]
+    pub(super) fn covers_range(&self, start: u64, end: u64) -> bool {
+        self.start_row <= start && self.start_row.saturating_add(self.num_rows) >= end
+    }
+
+    #[inline]
     pub(super) fn get_row(&self, row_id: u64) -> Option<&[u8]> {
         if !self.contains(row_id) {
             return None;
@@ -128,6 +138,9 @@ impl ChunkedRowSlab {
             file.read_exact_at(&mut buf, file_off).with_context(|| {
                 format!("read_exact_at failed at chunk {cid} (off={file_off}, len={nbytes})")
             })?;
+            // Immediately drop the raw file chunk from Linux page cache so 47 GiB anonymous RAM
+            // slabs never collide with 47 GiB page cache and push slab pages into disk swap!
+            onecat_ops::host::fadvise_dontneed(&file, file_off as i64, nbytes as i64);
             let _ = self.chunks[cid].set(buf);
             let done = self.loaded_chunks.fetch_add(1, Ordering::Release) + 1;
             let pct = (done * 100) / total_chunks;
@@ -196,6 +209,48 @@ impl EngramPeerClient {
     /// `row_ids` that were NOT satisfied (e.g. peer still loading or temporarily unreachable),
     /// which the caller transparently satisfies from local disk `pread`.
     pub(super) fn fetch_rows(&self, row_ids: &[u64], dst: &mut [u8]) -> Vec<usize> {
+        let count = row_ids.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        if count < 4096 {
+            return self.fetch_rows_single(row_ids, dst);
+        }
+        let stripes = 4usize.min(ENGRAM_PEER_MAX_CONNS);
+        let chunk = count.div_ceil(stripes);
+        let mut stripe_misses: Vec<(usize, Vec<usize>)> = Vec::with_capacity(stripes);
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(stripes);
+            let mut rem_ids = row_ids;
+            let mut rem_dst = dst;
+            let mut base = 0usize;
+            while !rem_ids.is_empty() {
+                let take = rem_ids.len().min(chunk);
+                let (id_part, rest_ids) = rem_ids.split_at(take);
+                let (dst_part, rest_dst) = rem_dst.split_at_mut(take * DSV41_ENGRAM_ROW_BYTES);
+                rem_ids = rest_ids;
+                rem_dst = rest_dst;
+                let part_base = base;
+                base += take;
+                handles
+                    .push(s.spawn(move || (part_base, self.fetch_rows_single(id_part, dst_part))));
+            }
+            for h in handles {
+                if let Ok(res) = h.join() {
+                    stripe_misses.push(res);
+                }
+            }
+        });
+        let mut misses = Vec::new();
+        for (part_base, local_misses) in stripe_misses {
+            for m in local_misses {
+                misses.push(part_base + m);
+            }
+        }
+        misses
+    }
+
+    fn fetch_rows_single(&self, row_ids: &[u64], dst: &mut [u8]) -> Vec<usize> {
         let count = row_ids.len();
         if count == 0 {
             return Vec::new();
@@ -452,7 +507,11 @@ fn handle_peer_connection(
             ids.push(u64::from_le_bytes(chunk));
         }
 
-        let all_hit = ids.iter().all(|&rid| slab.get_row(rid).is_some());
+        let all_hit = if slab.is_fully_loaded() {
+            ids.iter().all(|&rid| slab.contains(rid))
+        } else {
+            ids.iter().all(|&rid| slab.get_row(rid).is_some())
+        };
         if all_hit {
             let payload_bytes = count * DSV41_ENGRAM_ROW_BYTES;
             out_buf.resize(12 + payload_bytes, 0);

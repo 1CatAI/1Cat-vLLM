@@ -968,6 +968,21 @@ impl Comm {
         })
     }
 
+    /// # Safety
+    /// `send_buf` and `recv_buf` must each point to valid device buffers of `world_size * slice_count` elements.
+    pub unsafe fn all_to_all(
+        &self,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_count: usize,
+        dtype: OnecatDtype,
+        stream: ffi::OnecatStream,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::onecat_comm_all_to_all(self.raw, send_buf, recv_buf, slice_count, dtype, stream)
+        })
+    }
+
     pub fn all_reduce_rms_norm_fp16(
         &self,
         desc: &OnecatCommRmsNormDesc,

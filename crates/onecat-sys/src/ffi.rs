@@ -5755,6 +5755,14 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_all_to_all(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_pair_exchange(
         comm: OnecatComm,
         send_buf: *const c_void,
@@ -6688,6 +6696,12 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_dcp_int8(
         sess: OnecatSession,
+        desc: *const OnecatMlaDcpInt8AttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_int8_p2p(
+        sess: OnecatSession,
+        comm: OnecatComm,
         desc: *const OnecatMlaDcpInt8AttnDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;

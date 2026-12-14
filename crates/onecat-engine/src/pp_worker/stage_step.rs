@@ -185,7 +185,7 @@ pub(super) fn execute_pp_rank_step(
 
     // Record completion of pinned host->device metadata copies BEFORE forward so the next
     // micro-batch can safely overwrite host pinned buffers while this micro-batch computes.
-    if !runner.is_last_stage() && use_graph_key.is_some() {
+    if !runner.is_last_stage() && (use_graph_key.is_some() || is_async_xfer) {
         async_state.ev_prep_done.record(stream)?;
         async_state.prep_pending = true;
     }

@@ -449,6 +449,77 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                     "ncclAllGather");
 }
 
+OnecatStatus onecat_comm_all_to_all(OnecatComm comm, const void* send_buf,
+                                    void* recv_buf, size_t slice_count,
+                                    OnecatDtype dtype, OnecatStream stream) {
+  if (!comm) {
+    onecat::detail::set_last_error("onecat_comm_all_to_all: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (slice_count == 0) {
+    return ONECAT_OK;
+  }
+  if (!send_buf || !recv_buf) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_to_all: send_buf or recv_buf is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const size_t elem_bytes = onecat::comm::dtype_element_bytes(dtype);
+  if (elem_bytes == 0) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_to_all: unsupported dtype %d",
+        static_cast<int>(dtype));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const size_t slice_bytes = slice_count * elem_bytes;
+
+  if (comm->backend == onecat::comm::CommBackend::SINGLE_GPU) {
+    if (send_buf != recv_buf) {
+      return onecat_memcpy_d2d_async(recv_buf, send_buf, slice_bytes, stream);
+    }
+    return ONECAT_OK;
+  }
+
+  if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
+    return onecat::comm::p2p_all_to_all(comm, send_buf, recv_buf, slice_count,
+                                        dtype, stream);
+  }
+
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  ncclComm_t nc = static_cast<ncclComm_t>(comm->nccl_comm);
+  const auto* sb = static_cast<const uint8_t*>(send_buf);
+  auto* rb = static_cast<uint8_t*>(recv_buf);
+  if (send_buf != recv_buf) {
+    const size_t self_off = static_cast<size_t>(comm->rank) * slice_bytes;
+    OnecatStatus st = onecat_memcpy_d2d_async(rb + self_off, sb + self_off,
+                                              slice_bytes, stream);
+    if (st != ONECAT_OK) return st;
+  }
+  OnecatStatus st = check_nccl(g_nccl.groupStart(), "ncclGroupStart");
+  if (st != ONECAT_OK) return st;
+  for (int32_t p = 0; p < comm->world_size; ++p) {
+    if (p == comm->rank) continue;
+    const size_t off = static_cast<size_t>(p) * slice_bytes;
+    st = check_nccl(
+        g_nccl.send(sb + off, slice_bytes, ncclUint8, p, nc, cu_stream),
+        "ncclSend");
+    if (st != ONECAT_OK) {
+      (void)g_nccl.groupEnd();
+      return st;
+    }
+    st = check_nccl(
+        g_nccl.recv(rb + off, slice_bytes, ncclUint8, p, nc, cu_stream),
+        "ncclRecv");
+    if (st != ONECAT_OK) {
+      (void)g_nccl.groupEnd();
+      return st;
+    }
+  }
+  return check_nccl(g_nccl.groupEnd(), "ncclGroupEnd");
+}
+
 OnecatStatus onecat_comm_pair_exchange(OnecatComm comm, const void* send_buf,
                                        void* recv_buf, void* self_dst,
                                        size_t nbytes, int32_t peer_rank,

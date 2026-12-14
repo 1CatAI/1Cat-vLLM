@@ -12,8 +12,9 @@ use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_dspark_verify_k};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
 use super::radix_sync::plan_micro_batches;
 use super::wire::{
-    PpStepResult, PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_STANDARD,
-    STEP_MODE_VERIFY6_DSPARK, StageStepReply,
+    PpStepResult, PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK,
+    STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
+    StageStepReply,
 };
 
 impl PpCoordinator {
@@ -37,10 +38,13 @@ impl PpCoordinator {
         let use_dspark = self.dspark_enabled && allow_dspark;
 
         // 1. Prefill / Jump-Forward step: drain any speculatively pre-launched decode micro-batches
-        // first so GPU/TCP state is 100% synchronized, then run pipelined long prefill untouched.
+        // first so GPU/TCP state is 100% synchronized, then run continuous cross-chunk pipelining.
         if !step.input.is_pure_decode {
             if !self.in_flight.is_empty() {
                 self.drain_in_flight()?;
+            }
+            if !step.input.reset_state_slots.is_empty() {
+                self.drain_in_flight_prefill()?;
             }
             for &slot in &step.input.reset_state_slots {
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
@@ -52,30 +56,38 @@ impl PpCoordinator {
                     self.spec_slots[slot as usize].clear();
                 }
             }
-            let reply =
-                if step.input.num_seqs == 1 && step.input.num_tokens >= 2048 && self.pp_size >= 2 {
-                    self.run_pipelined_prefill(&step, use_dspark)?
+            let is_output_step = !step.input.logit_token_indices.is_empty();
+            let should_pipeline = self.pp_size >= 2
+                && step.input.num_seqs >= 1
+                && (step.input.num_tokens >= 2048
+                    || !is_output_step
+                    || self.in_flight_prefill_replies > 0);
+            let reply = if should_pipeline {
+                self.run_pipelined_prefill(&step, use_dspark)?
+            } else {
+                self.drain_in_flight_prefill()?;
+                let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
+                    self.take_maintenance();
+                let prefix_deltas = self.take_prefix_deltas();
+                let mode = if !is_output_step {
+                    STEP_MODE_PREFILL_DSPARK_CTX_ONLY
+                } else if use_dspark {
+                    STEP_MODE_PREFILL_DSPARK
                 } else {
-                    let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
-                        self.take_maintenance();
-                    let prefix_deltas = self.take_prefix_deltas();
-                    let mode = if use_dspark {
-                        STEP_MODE_PREFILL_DSPARK
-                    } else {
-                        STEP_MODE_STANDARD
-                    };
-                    let frame = Arc::new(PpWireFrame {
-                        step: (*step).clone(),
-                        mode,
-                        micro_batch_id: 0,
-                        commit_slots,
-                        commit_accept_idx,
-                        kv_copy_src,
-                        kv_copy_dst,
-                        prefix_deltas,
-                    });
-                    self.dispatch_frame(frame)?
+                    STEP_MODE_STANDARD
                 };
+                let frame = Arc::new(PpWireFrame {
+                    step: (*step).clone(),
+                    mode,
+                    micro_batch_id: 0,
+                    commit_slots,
+                    commit_accept_idx,
+                    kv_copy_src,
+                    kv_copy_dst,
+                    prefix_deltas,
+                });
+                self.dispatch_frame(frame)?
+            };
             match reply {
                 StageStepReply::Standard { tokens, logprobs } => {
                     return Ok(PpStepResult {
@@ -120,7 +132,8 @@ impl PpCoordinator {
             }
         }
 
-        // 2. Pure decode step: validate any speculatively pre-launched in-flight micro-batches.
+        // 2. Pure decode step: drain any continuous prefill replies and validate in-flight decode micro-batches.
+        self.drain_in_flight_prefill()?;
         if !self.in_flight.is_empty() && (!use_dspark || !self.in_flight_matches_step(&step)) {
             self.drain_in_flight()?;
         }
