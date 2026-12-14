@@ -202,9 +202,17 @@ class FastLaneRequest:
 class FastLaneOwner:
     """Runs the native lane in the PLE owner and surfaces its failures."""
 
-    def __init__(self, request: torch.Tensor, handle: int, report_s: float = 60):
+    def __init__(
+        self,
+        request: torch.Tensor,
+        handle: int,
+        report_s: float = 60,
+        *,
+        trellis: bool = False,
+    ):
         self._request = request
         self._handle = handle
+        self._trellis = trellis
         self._report_s = report_s
         self._stop = threading.Event()
         self._last: dict[str, int] = {}
@@ -215,7 +223,11 @@ class FastLaneOwner:
         self._thread.start()
 
     def stats(self) -> dict[str, int]:
-        values = torch.ops._C.ple_fast_lane_stats(self._handle).tolist()
+        values = (
+            torch.ops._C.ple_fast_lane_trellis_stats
+            if self._trellis
+            else torch.ops._C.ple_fast_lane_stats
+        )(self._handle).tolist()
         return dict(zip(_STAT_NAMES, values))
 
     def _monitor(self) -> None:
@@ -262,4 +274,8 @@ class FastLaneOwner:
     def close(self) -> None:
         self._stop.set()
         self._request[_ACTIVE] = 0
-        torch.ops._C.ple_fast_lane_stop(self._handle)
+        (
+            torch.ops._C.ple_fast_lane_trellis_stop
+            if self._trellis
+            else torch.ops._C.ple_fast_lane_stop
+        )(self._handle)

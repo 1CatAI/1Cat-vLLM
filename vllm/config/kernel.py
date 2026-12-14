@@ -722,15 +722,34 @@ class TopologyAllReduceConfig:
 
 @config
 class HostReduceConfig:
-    """Two-rank FP16 all-reduce through pinned host memory for GPU pairs without
-    peer access; exact, the same bits as NCCL's two-rank sum."""
+    """Two-rank and four-rank FP16 all-reduce through pinned host memory for GPU
+    groups without peer access (deterministic FP32 sum for world_size=4)."""
 
     enabled: bool = True
-    """Admit the operator for two-rank groups whose GPUs NCCL cannot connect
-    peer to peer."""
+    """Admit the operator for two-rank or four-rank groups whose GPUs NCCL
+    cannot connect peer to peer."""
 
-    max_bytes: int = Field(default=262144, gt=0, le=4194304, multiple_of=16)
+    max_bytes: int = Field(default=262144, gt=0, le=33554432, multiple_of=16)
     """Largest payload; larger all-reduces stay on NCCL."""
+
+    enable_tp4: bool = False
+    """Enable the four-rank transport on eligible single-node groups."""
+
+    striped_min_bytes: int = Field(default=98304, ge=0)
+    """Payload threshold for the four-rank striped exchange."""
+
+
+@config
+class Exl3KernelConfig:
+    """SM70 EXL3 routed-expert dispatch and workspace limits."""
+
+    group_min_tokens: int = Field(default=16, gt=0)
+    m16_min_tokens: int = Field(default=512, gt=0)
+    m32_min_tokens: int | None = Field(default=None, gt=0)
+    m64_min_tokens: int | None = Field(default=None, gt=0)
+    split_k_max_tokens: int = Field(default=48, ge=0)
+    chunk_tokens: int = Field(default=1024, gt=0)
+    consolidate_ple_state: bool = False
 
 
 @config
@@ -868,7 +887,10 @@ class KernelConfig:
     """Read the FP16 checkpoint router directly or retain its packed duplicate."""
 
     host_reduce: HostReduceConfig = Field(default_factory=HostReduceConfig)
-    """Two-rank host-memory all-reduce policy, resolved from peer access."""
+    """Host-memory all-reduce policy, resolved from group size and peer access."""
+
+    exl3: Exl3KernelConfig | None = None
+    """Optional tuning for EXL3 routed experts and their PLE state."""
 
     collective_kernel_selections: dict[str, Any] = Field(
         default_factory=dict, init=False
@@ -1316,7 +1338,10 @@ class KernelConfig:
                 and getattr(draft, "dtype", None) == torch.float16
                 and getattr(spec, "mtp_expert_quantization", None) is None
                 and not self.sm70_mtp_lossless_storage
-                and not getattr(parallel, "enable_expert_parallel", False)
+                and (
+                    not getattr(parallel, "enable_expert_parallel", False)
+                    or getattr(cfg.model_config, "quantization", None) == "exl3"
+                )
                 and int(getattr(parallel, "data_parallel_size", 1) or 1) == 1
                 and hidden_size > 0
                 and hidden_size % 32 == 0
@@ -1493,6 +1518,8 @@ class KernelConfig:
             # Collective transport chosen outside the compiled graph.
             "host_reduce",
         }
+        if self.exl3 is None:
+            ignored_factors.add("exl3")
         if not self.qsa_host_kv_prefill_stage_tokens or not (
             self.qsa_host_kv or self.qsa_host_kv_active
         ):

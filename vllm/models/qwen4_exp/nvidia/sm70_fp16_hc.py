@@ -897,7 +897,14 @@ def enable_qwen38_sm70_fp16_fused_hc(
         )
         # Only HC's packed collective owns exactly four TP shards. Local router
         # and shared-expert kernels use the independent MTP admission above.
-        if tp4 and (
+        # EXL3 checkpoints carry heavier K=4/5 routed experts and FP16 MTP drafter;
+        # on PCIe-only GPUs (non-sharded HC), duplicating all 96 replicated HC layers
+        # into _sm70_qwen38_hc_batch_packed consumes ~1.23 GiB/rank of KV headroom.
+        skip_exl3_dup_hc = (
+            getattr(config.model_config, "quantization", None) == "exl3"
+            and getattr(config.kernel_config, "hc_weight_storage", None) != "sharded"
+        )
+        if tp4 and not skip_exl3_dup_hc and (
             concurrent_batch
             or (
                 layer_policy().hc_mtp_batch and _mtp_batch_runtime_contract(vllm_config)

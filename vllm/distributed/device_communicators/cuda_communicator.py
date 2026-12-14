@@ -318,7 +318,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 "graph_safe": True,
             }
         self.host_reduce_comm = None
-        if "tp" in self.unique_name and self.world_size == 2:
+        if "tp" in self.unique_name and self.world_size in (2, 4):
             from .host_reduce import HostReduceCommunicator
 
             self.host_reduce_comm = HostReduceCommunicator(
@@ -613,6 +613,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if out is not None:
                 self._collective_trace.record("custom_sum2", input_a)
                 return out
+        if self.host_reduce_comm is not None:
+            host_out = self.host_reduce_comm.all_reduce_sum2(input_a, input_b)
+            if host_out is not None:
+                self._collective_trace.record("host_reduce_sum2", input_a)
+                return host_out
         return self.all_reduce(input_a + input_b)
 
     def all_reduce_gemma_rms_norm(

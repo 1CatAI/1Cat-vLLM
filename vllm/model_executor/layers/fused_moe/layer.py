@@ -255,6 +255,7 @@ class FusedMoE(PluggableLayer):
             enable_eplb=enable_eplb,
             num_fused_shared_experts=self.num_fused_shared_experts,
             rocm_aiter_enabled=self.rocm_aiter_fmoe_enabled,
+            exl3_experts=quant_config is not None and quant_config.get_name() == "exl3",
         )
 
         self.update_expert_map_info()
@@ -1189,15 +1190,19 @@ class FusedMoE(PluggableLayer):
             qual_name = f"{self.layer_name}.{expert_name}"
             for (
                 param_name,
-                weight_name,
+                checkpoint_name,
                 expert_id,
                 shard_id,
             ) in self._matching_expert_entries(expert_mapping, qual_name):
-                weight_name = qual_name.replace(weight_name, param_name)
+                weight_name = qual_name.replace(checkpoint_name, param_name)
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
                 param = getattr(self, param_name)
                 # Fused expert weights can be identified by their 3D tensors
-                if loaded_weight.dim() == 3:
+                if loaded_weight.dim() == 3 and not (
+                    self.quant_config is not None
+                    and self.quant_config.get_name() == "exl3"
+                    and self._EXPERT_ENTRY.fullmatch(checkpoint_name)
+                ):
                     # Repurpose expert_id as shard_idx for deconcatenating w1 and w3
                     if shard_id in {"w1", "w3"}:
                         shard_idx = expert_id

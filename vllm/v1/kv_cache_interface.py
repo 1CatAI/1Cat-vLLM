@@ -1075,7 +1075,15 @@ class KVCacheConfig:
 
     @property
     def has_mamba_layers(self) -> bool:
-        return any(isinstance(g.kv_cache_spec, MambaSpec) for g in self.kv_cache_groups)
+        for g in self.kv_cache_groups:
+            spec = g.kv_cache_spec
+            if isinstance(spec, MambaSpec):
+                return True
+            if isinstance(spec, UniformTypeKVCacheSpecs) and any(
+                isinstance(s, MambaSpec) for s in spec.kv_cache_specs.values()
+            ):
+                return True
+        return False
 
     @property
     def needs_kv_cache_zeroing(self) -> bool:

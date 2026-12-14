@@ -22,7 +22,12 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 from vllm.v1.worker.lora_model_runner_mixin import GPUInputBatch
@@ -312,18 +317,36 @@ def warmup_batch_memcpy_kernel(device: torch.device) -> bool:
 MambaStateCopyFuncsInput = MambaStateCopyFuncs | MambaStateCopyFuncsByType
 
 
+def _iter_group_mamba_specs(
+    group: KVCacheGroupSpec,
+) -> list[tuple[str, MambaSpec]]:
+    kv_cache_spec = group.kv_cache_spec
+    if isinstance(kv_cache_spec, MambaSpec):
+        return [(name, kv_cache_spec) for name in group.layer_names]
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        inner = kv_cache_spec.kv_cache_specs
+        if inner and all(isinstance(s, MambaSpec) for s in inner.values()):
+            return [
+                (name, inner[name])
+                for name in group.layer_names
+                if isinstance(inner.get(name), MambaSpec)
+            ]
+    return []
+
+
 def get_mamba_groups(kv_cache_config: KVCacheConfig) -> tuple[list[int], MambaSpec]:
     mamba_group_ids: list[int] = []
     mamba_specs: list[MambaSpec] = []
-    for i in range(len(kv_cache_config.kv_cache_groups)):
-        kv_cache_spec = kv_cache_config.kv_cache_groups[i].kv_cache_spec
-        if isinstance(kv_cache_spec, MambaSpec):
+    for i, group in enumerate(kv_cache_config.kv_cache_groups):
+        layer_specs = _iter_group_mamba_specs(group)
+        if layer_specs:
             mamba_group_ids.append(i)
-            mamba_specs.append(kv_cache_spec)
+            mamba_specs.extend(spec for _, spec in layer_specs)
     assert len(mamba_group_ids) > 0, "no mamba layers in the model"
     # State shapes, dtypes, backend types, and TP replication may differ across
-    # groups (for example Qwen4Exp GDN versus its PLE short-conv state). The
-    # align scheduler and copy kernels only require shared block semantics.
+    # groups or layers inside a consolidated UniformTypeKVCacheSpecs group (for
+    # example Qwen4Exp GDN versus its PLE short-conv state). The align scheduler
+    # and copy kernels only require shared block semantics.
     for field in ("block_size", "mamba_cache_mode", "num_speculative_blocks"):
         values = {getattr(spec, field) for spec in mamba_specs}
         assert len(values) == 1, f"all mamba groups must share {field}, got {values}"
@@ -336,19 +359,16 @@ def get_mamba_types(
     mamba_group_ids, _ = get_mamba_groups(kv_cache_config)
     mamba_types: set[MambaAttentionBackendEnum] = set()
     for group_id in mamba_group_ids:
-        spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
-        assert isinstance(spec, MambaSpec)
-        mamba_types.add(spec.mamba_type)
+        group = kv_cache_config.kv_cache_groups[group_id]
+        for _, spec in _iter_group_mamba_specs(group):
+            mamba_types.add(spec.mamba_type)
     return mamba_types
 
 
-def _get_copy_funcs_for_group(
-    kv_cache_config: KVCacheConfig,
-    mamba_group_id: int,
+def _get_copy_funcs_for_spec(
+    spec: MambaSpec,
     copy_funcs: MambaStateCopyFuncsInput,
 ) -> MambaStateCopyFuncs:
-    spec = kv_cache_config.kv_cache_groups[mamba_group_id].kv_cache_spec
-    assert isinstance(spec, MambaSpec)
     if isinstance(copy_funcs, dict):
         group_copy_funcs = copy_funcs[spec.mamba_type]
         assert len(group_copy_funcs) == len(spec.shapes), (
@@ -365,6 +385,16 @@ def _get_copy_funcs_for_group(
         f"{len(copy_funcs)} copy functions"
     )
     return copy_funcs[: len(spec.shapes)]
+
+
+def _get_copy_funcs_for_group(
+    kv_cache_config: KVCacheConfig,
+    mamba_group_id: int,
+    copy_funcs: MambaStateCopyFuncsInput,
+) -> MambaStateCopyFuncs:
+    spec = kv_cache_config.kv_cache_groups[mamba_group_id].kv_cache_spec
+    assert isinstance(spec, MambaSpec)
+    return _get_copy_funcs_for_spec(spec, copy_funcs)
 
 
 @dataclasses.dataclass
@@ -387,9 +417,9 @@ class MambaCopyBuffers:
     ) -> "MambaCopyBuffers":
         mamba_group_ids, mamba_spec = get_mamba_groups(kv_cache_config)
         entries_per_req = sum(
-            len(kv_cache_config.kv_cache_groups[gid].layer_names)
-            * len(_get_copy_funcs_for_group(kv_cache_config, gid, copy_funcs))
+            len(_get_copy_funcs_for_spec(spec, copy_funcs))
             for gid in mamba_group_ids
+            for _, spec in _iter_group_mamba_specs(kv_cache_config.kv_cache_groups[gid])
         )
         n = max_num_reqs * entries_per_req * copies_per_req
         return cls(
@@ -477,11 +507,9 @@ class MambaSpecDecodeGPUContext:
             for gid in mamba_group_ids
         )
         num_states = sum(
-            len(kv_cache_config.kv_cache_groups[gid].layer_names)
-            * len(
-                _get_copy_funcs_for_group(kv_cache_config, gid, mamba_state_copy_funcs)
-            )
+            len(_get_copy_funcs_for_spec(spec, mamba_state_copy_funcs))
             for gid in mamba_group_ids
+            for _, spec in _iter_group_mamba_specs(kv_cache_config.kv_cache_groups[gid])
         )
 
         return cls(
@@ -563,19 +591,19 @@ class MambaSpecDecodeGPUContext:
 
         idx = 0
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
-            layer_names = kv_cache_config.kv_cache_groups[mamba_group_id].layer_names
-            group_copy_funcs = _get_copy_funcs_for_group(
-                kv_cache_config, mamba_group_id, mamba_state_copy_funcs
-            )
-            for layer_name in layer_names:
+            group = kv_cache_config.kv_cache_groups[mamba_group_id]
+            for layer_name, spec in _iter_group_mamba_specs(group):
+                layer_copy_funcs = _get_copy_funcs_for_spec(
+                    spec, mamba_state_copy_funcs
+                )
                 attention = forward_context[layer_name]
                 kv_caches: list[torch.Tensor] = attention.kv_cache
-                assert len(kv_caches) == len(group_copy_funcs), (
+                assert len(kv_caches) == len(layer_copy_funcs), (
                     f"{layer_name} has {len(kv_caches)} state tensors but "
-                    f"{len(group_copy_funcs)} copy functions"
+                    f"{len(layer_copy_funcs)} copy functions"
                 )
 
-                for state, copy_func in zip(kv_caches, group_copy_funcs):
+                for state, copy_func in zip(kv_caches, layer_copy_funcs):
                     # Base address
                     self.state_base_addrs[idx] = state.data_ptr()
 
@@ -844,20 +872,18 @@ def collect_mamba_copy_meta(
     offset = copy_bufs.offset
 
     for mamba_group_id in mamba_group_ids:
-        group_copy_funcs = _get_copy_funcs_for_group(
-            kv_cache_config, mamba_group_id, mamba_state_copy_funcs
-        )
+        group = kv_cache_config.kv_cache_groups[mamba_group_id]
         block_ids = req_state.block_ids[mamba_group_id]
         dest_block_id = block_ids[dest_block_idx]
-        layer_names = kv_cache_config.kv_cache_groups[mamba_group_id].layer_names
-        for layer_name in layer_names:
+        for layer_name, spec in _iter_group_mamba_specs(group):
+            layer_copy_funcs = _get_copy_funcs_for_spec(spec, mamba_state_copy_funcs)
             attention = forward_context[layer_name]
             kv_caches: list[torch.Tensor] = attention.kv_cache
-            assert len(kv_caches) == len(group_copy_funcs), (
+            assert len(kv_caches) == len(layer_copy_funcs), (
                 f"{layer_name} has {len(kv_caches)} state tensors but "
-                f"{len(group_copy_funcs)} copy functions"
+                f"{len(layer_copy_funcs)} copy functions"
             )
-            for state, state_copy_func in zip(kv_caches, group_copy_funcs):
+            for state, state_copy_func in zip(kv_caches, layer_copy_funcs):
                 copy_src_block_idx = src_block_idx
                 copy_num_accepted_tokens = accept_token_bias + 1
                 if state_slot_bias != accept_token_bias:

@@ -56,6 +56,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from vllm.model_executor.layers.quantization.exl3 import Exl3Config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     create_fp8_scale_parameter,
@@ -564,6 +565,13 @@ def _get_ple_embedding_quant_method(
 
     if force_fp8_storage:
         return Qwen4ExpPLEFp8EmbeddingMethod()
+    if isinstance(quant_config, Exl3Config):
+        # EXL3 checkpoints store the n-gram table as trellis rings
+        # (shard_N.trellis), decoded on the fly by the PLE offload process.
+        from .ngram_trellis_embedding import Qwen4ExpPLENgramTrellisMethod
+
+        return Qwen4ExpPLENgramTrellisMethod()
+
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
     )
@@ -1126,6 +1134,14 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         return output
 
 
+# ngram_embedding.<name> of an exl3_ngram_trellis checkpoint -> this layer's buffer
+_EXL3_NGRAM_HEADER_BUFFERS = {
+    "ngram_embedding.layer_multipliers": "layer_multipliers",
+    "ngram_embedding.head_offsets": "ngram_heads_offsets",
+    "ngram_embedding.head_vocab_sizes": "ngram_heads_vocab_sizes",
+}
+
+
 class Qwen4ExpNGramEmbedding(PleOffloadLayer):
     def __init__(
         self,
@@ -1263,7 +1279,23 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         )
 
         self._packed_gguf = isinstance(quant_method, Qwen4ExpPLEGGUFEmbeddingMethod)
-        if self._packed_gguf:
+        self._ngram_trellis = False
+        if isinstance(quant_config, Exl3Config) and quant_config.ngram_bits is not None:
+            from .ngram_trellis_embedding import Qwen4ExpNgramTrellisEmbedding
+
+            self._ngram_trellis = True
+            # Only the CPU PLE offload process decodes the trellis rows; every
+            # GPU worker keeps the empty placeholder.
+            self.ngram_embedding = Qwen4ExpNgramTrellisEmbedding(
+                padded_vocab_size,
+                self.head_dim,
+                params_dtype,
+                divisor,
+                embedding_prefix,
+                num_shards=quant_config.ngram_shards,
+                K=quant_config.ngram_bits,
+            )
+        elif self._packed_gguf:
             self._file_backed_shards = False
             self.ngram_embedding = Qwen4ExpPackedGGUFEmbedding(
                 padded_vocab_size,
@@ -1925,7 +1957,11 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                 if output.dtype == torch.uint8
                 else output
             )
-            if self._packed_gguf:
+            if getattr(self, "_ngram_trellis", False):
+                rows = self.ngram_embedding.embedding_lookup(ngram_ids.reshape(-1))
+                target = embedding_output.reshape(-1, self.head_dim)
+                target.copy_(rows.to(device=target.device, dtype=target.dtype))
+            elif self._packed_gguf:
                 ids = ngram_ids.reshape(-1)
                 target = embedding_output.reshape(-1, self.head_dim)
                 if self._cascade:
@@ -2041,6 +2077,14 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         # GPU workers keep only the scale required to dequantize the FP8 rows
         # returned by the CPU process. The embedding weights live exclusively
         # in that process.
+        if getattr(self, "_ngram_trellis", False) and not is_offload_process():
+            # The GPU workers hold only the placeholder; the offload process
+            # owns the trellis table.
+            if not ple_offload_enabled():
+                raise NotImplementedError(
+                    "EXL3 n-gram PLE requires VLLM_PLE_CPU_OFFLOAD"
+                )
+            return set()
         if (
             ple_offload_enabled()
             and not ple_policy().hybrid
@@ -2076,9 +2120,37 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         regular_weights: list[tuple[str, torch.Tensor]] = []
         shard_prefix = PLE_SHARD_PREFIX
 
+        trellis = getattr(self, "_ngram_trellis", False)
         for name, loaded_weight in weights:
             leaf_name = name.rsplit(".", 1)[-1]
             if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
+                continue
+            if trellis and name in _EXL3_NGRAM_HEADER_BUFFERS:
+                # The exl3_ngram_trellis file names the hashing constants
+                # after the embedding module; they are the same buffers the
+                # FP8/BF16 checkpoints carry as layer_multipliers etc.
+                buffer = persistent_buffers[_EXL3_NGRAM_HEADER_BUFFERS[name]]
+                if buffer.shape != loaded_weight.shape:
+                    raise ValueError(
+                        f"Shape mismatch for {name}: expected "
+                        f"{tuple(buffer.shape)}, got {tuple(loaded_weight.shape)}"
+                    )
+                buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
+                if name.endswith(".head_offsets"):
+                    self.ngram_embedding.set_head_offsets(self.ngram_heads_offsets)
+                loaded.add(name)
+                continue
+            if trellis and leaf_name == "head_bias":
+                self.ngram_embedding.load_header(loaded_weight)
+                loaded.add(name)
+                continue
+            if trellis and name.startswith(shard_prefix) and leaf_name == "trellis":
+                shard_text = name[len(shard_prefix) : -len(".trellis")]
+                if not shard_text.isdigit():
+                    raise ValueError(f"Unexpected EXL3 n-gram tensor {name}")
+                _advise_random_file_access(loaded_weight)
+                self.ngram_embedding.load_trellis_shard(loaded_weight, int(shard_text))
+                loaded.add("ngram_embedding.weight")
                 continue
             if name in persistent_buffers:
                 buffer = persistent_buffers[name]

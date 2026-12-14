@@ -36,6 +36,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.layers.ple_offload_layer import is_offload_process
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.exl3 import Exl3Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -2167,6 +2168,10 @@ class Qwen4ExpForCausalLM(
         return is_ple_checkpoint_shard(name)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if isinstance(self.quant_config, Exl3Config):
+            # Dense EXL3 linears (linear_attn, shared experts, QSA attention)
+            # become FP16 ``.weight`` tensors before the mapper stacks them.
+            weights = self.quant_config.dequantize_dense(weights)
         loader = AutoWeightsLoader(
             self,
             skip_substrs=["mtp."],

@@ -487,6 +487,39 @@ void sm70_glm_kda_fg_b_out(torch::Tensor f_out, torch::Tensor g_out,
 void sm70_glm53_fp16_gemv_out(torch::Tensor output, torch::Tensor input,
                               torch::Tensor weight);
 
+void exl3_moe_pre_out(torch::Tensor out, std::optional<torch::Tensor> out2,
+                      torch::Tensor x, torch::Tensor topk_ids,
+                      torch::Tensor suh, std::optional<torch::Tensor> suh2);
+
+void exl3_moe_gemv_out(torch::Tensor y, std::optional<torch::Tensor> y2,
+                       torch::Tensor x, std::optional<torch::Tensor> x2,
+                       torch::Tensor trellis,
+                       std::optional<torch::Tensor> trellis2,
+                       torch::Tensor expert_ids,
+                       std::optional<torch::Tensor> group_rows, bool colmajor,
+                       int64_t codebook);
+
+void exl3_moe_gemv_mixed_out(torch::Tensor y, std::optional<torch::Tensor> y2,
+                             torch::Tensor x, std::optional<torch::Tensor> x2,
+                             torch::Tensor trellis,
+                             std::optional<torch::Tensor> trellis2,
+                             torch::Tensor offsets, torch::Tensor kbits,
+                             torch::Tensor expert_ids,
+                             std::optional<torch::Tensor> group_rows,
+                             bool colmajor, int64_t codebook, int64_t n,
+                             int64_t ksplit);
+
+void exl3_moe_mid_out(torch::Tensor out, torch::Tensor yg, torch::Tensor yu,
+                      torch::Tensor topk_ids, torch::Tensor g_svh,
+                      torch::Tensor u_svh, torch::Tensor d_suh,
+                      double limit, int64_t ksplit);
+
+void exl3_moe_post_out(torch::Tensor out, torch::Tensor yd,
+                       torch::Tensor topk_ids, torch::Tensor topk_weights,
+                       torch::Tensor d_svh, int64_t ksplit);
+void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
+                        torch::Tensor topk_ids, int64_t num_experts);
+
 void sm70_glm53_moe_permute_q8_out(torch::Tensor input, torch::Tensor topk_ids,
                                    torch::Tensor permuted_input,
                                    torch::Tensor sorted_row_idx,
@@ -1040,6 +1073,22 @@ std::vector<torch::Tensor> gguf_dmv13_decode_pack(torch::Tensor raw,
                                                   int64_t num_threads);
 void ple_fast_lane_stop(int64_t handle);
 void ple_fast_lane_publish_seq(torch::Tensor request, int64_t seq);
+
+int64_t ple_fast_lane_trellis_start(
+    torch::Tensor request, int64_t max_reqs, int64_t max_tokens,
+    std::vector<int64_t> shard_ptrs, int64_t shard_rows, int64_t src_row_bytes,
+    int64_t num_rows, int64_t K, torch::Tensor head_bias,
+    std::vector<int64_t> multipliers, std::vector<int64_t> sizes,
+    std::vector<int64_t> offsets, int64_t eos, std::vector<int64_t> result_ptrs,
+    std::vector<int64_t> flag_ptrs, int64_t cache_bytes, int64_t idle_spin_us,
+    bool clamp_tokens, std::optional<torch::Tensor> draft_ring,
+    int64_t ring_reqs, int64_t ring_spec, int64_t num_threads);
+torch::Tensor ple_fast_lane_trellis_stats(int64_t handle);
+void ple_fast_lane_trellis_stop(int64_t handle);
+torch::Tensor exl3_ngram_trellis_decode_rows_cpu(
+    std::vector<int64_t> shard_ptrs, int64_t shard_rows, int64_t src_row_bytes,
+    int64_t num_rows, int64_t K, torch::Tensor head_bias,
+    torch::Tensor head_offsets, torch::Tensor row_ids, int64_t num_threads);
 
 void gguf_lattice_dequantize_sm70_out(torch::Tensor out, torch::Tensor weight,
                                       torch::Tensor stats, int64_t source_type,
