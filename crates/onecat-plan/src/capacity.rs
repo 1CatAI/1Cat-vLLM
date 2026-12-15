@@ -7,7 +7,17 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::{EngineConfig, SM70ExecutionPlan};
+use crate::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
+
+/// Pre-load KV context bounds distinguishing the conservative pre-load estimate from the
+/// provable hard upper bound that post-load `reconcile_context` can never exceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextCapacityBounds {
+    /// Conservative pre-load KV token capacity estimate (`plan.vram.kv_capacity_tokens`).
+    pub conservative_est_tokens: usize,
+    /// Provable pre-load upper bound on resident post-load usable KV tokens for this model family.
+    pub hard_max_tokens: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VramBudget {
@@ -54,6 +64,127 @@ impl VramBudget {
             );
         }
         Ok(blocks)
+    }
+
+    /// Computes both the conservative pre-load KV token estimate and the provable hard upper bound
+    /// on post-load usable KV tokens across all 5 supported model families:
+    /// - `Qwen35Dense` / `Inkling2`: rank init caps KV bytes by `self.kv_cache_bytes` via
+    ///   `for_loaded_rank` and excludes 1 graph-padding block, so `self.kv_capacity_tokens` is exact.
+    /// - `DeepseekV41`: same `for_loaded_rank` cap plus the 20,480-block MLA arena ceiling.
+    /// - `Qwen4Moe`: rank init computes exact post-load KV blocks after optional PLE host eviction
+    ///   without capping at `self.num_kv_blocks`; its hard ceiling is bounded by fitting full-attn
+    ///   KV pages alone within `usable_vram_bytes` (never rejecting a runnable boundary).
+    /// - `Gemma4`: rank init caps KV bytes by `self.kv_cache_bytes`, while YOCO KV sharing can
+    ///   reduce active KV layers below `num_kv_layers`; its hard ceiling uses a 1-layer minimum.
+    pub fn context_capacity_bounds(
+        &self,
+        config: &EngineConfig,
+        model_cfg: &ModelConfig,
+        dcp_size: usize,
+    ) -> ContextCapacityBounds {
+        let conservative = self.kv_capacity_tokens;
+        let block_size = config.block_size.max(1);
+        let max_indexable = (i32::MAX as usize) / block_size - 1;
+        let hard_max = match model_cfg.family {
+            ModelFamily::Qwen35Dense | ModelFamily::Inkling2 => conservative,
+            ModelFamily::DeepseekV41 => conservative.min(20_479usize.saturating_mul(block_size)),
+            ModelFamily::Qwen4Moe => {
+                let local_full_layers = model_cfg
+                    .num_kv_layers()
+                    .div_ceil(config.pp_size.max(1))
+                    .max(1) as u64;
+                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let blk = block_size as u64;
+                let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
+                let data_per_kv =
+                    (blk * local_kv_heads * (model_cfg.head_dim as u64) * kv_bpe_x2) / 2;
+                let scale_per_kv = if config.kv_codec.has_scales() {
+                    blk * local_kv_heads * 4
+                } else {
+                    0
+                };
+                let min_block_bytes = ((local_full_layers * 2 * (data_per_kv + scale_per_kv))
+                    / (dcp_size.max(1) as u64))
+                    .max(1);
+                let phys_blocks = (self.usable_vram_bytes / min_block_bytes) as usize;
+                phys_blocks
+                    .min(max_indexable)
+                    .saturating_sub(1)
+                    .saturating_mul(block_size)
+                    .max(conservative)
+            }
+            ModelFamily::Gemma4 => {
+                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let blk = block_size as u64;
+                let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
+                let data_per_kv =
+                    (blk * local_kv_heads * (model_cfg.head_dim as u64) * kv_bpe_x2) / 2;
+                let scale_per_kv = if config.kv_codec.has_scales() {
+                    blk * local_kv_heads * 4
+                } else {
+                    0
+                };
+                let min_layer_blk = (2 * (data_per_kv + scale_per_kv)).max(1);
+                let max_blocks = (self.kv_cache_bytes / min_layer_blk) as usize;
+                max_blocks
+                    .min(max_indexable)
+                    .saturating_sub(1)
+                    .saturating_mul(block_size)
+                    .max(conservative)
+            }
+        };
+        ContextCapacityBounds {
+            conservative_est_tokens: conservative,
+            hard_max_tokens: hard_max,
+        }
+    }
+
+    /// Enforces pre-load `--max-context` feasibility shared by `onecat plan`, `serve`, and `bench`.
+    ///
+    /// - Rejects only provably impossible requests (`max_context > hard_max_tokens`) under
+    ///   `strict_plan=true`, preserving runnable boundaries and `--no-strict` clamping semantics.
+    /// - Emits a warning (without failing) when `max_context` exceeds the conservative pre-load
+    ///   estimate (`conservative_est_tokens`) while remaining within `hard_max_tokens`.
+    pub fn validate_requested_max_context(
+        &self,
+        config: &EngineConfig,
+        model_cfg: &ModelConfig,
+        dcp_size: usize,
+    ) -> Result<()> {
+        if config.max_context == 0 {
+            return Ok(());
+        }
+        let bounds = self.context_capacity_bounds(config, model_cfg, dcp_size);
+        if config.max_context > bounds.hard_max_tokens {
+            let est_blocks = self.num_kv_blocks.saturating_sub(1);
+            let msg = format!(
+                "requested max_context={} exceeds maximum possible GPU KV capacity of {} tokens \
+                 (pre-load hard ceiling; conservative pre-load estimate: {} tokens, {est_blocks} blocks x {} tokens; \
+                 actual resident capacity is still verified after weight load). \
+                 Lower --max-context to <= {}, omit --max-context for auto, reduce --max-concurrency, \
+                 increase --tp, switch --kv-codec int8, or pass --no-strict to clamp after load",
+                config.max_context,
+                bounds.hard_max_tokens,
+                bounds.conservative_est_tokens,
+                config.block_size,
+                bounds.hard_max_tokens,
+            );
+            if config.strict_plan {
+                bail!("{msg}");
+            }
+            warn!(
+                "{msg} [strict_plan=false; runtime will clamp to actual resident GPU KV capacity]"
+            );
+        } else if config.max_context > bounds.conservative_est_tokens {
+            warn!(
+                requested_max_context = config.max_context,
+                conservative_est_tokens = bounds.conservative_est_tokens,
+                hard_max_tokens = bounds.hard_max_tokens,
+                "requested --max-context exceeds conservative pre-load KV estimate; \
+                 startup will enforce exact post-load resident GPU KV capacity"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -183,5 +314,189 @@ impl SM70ExecutionPlan {
 impl fmt::Display for SM70ExecutionPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.manifest_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use onecat_ops::DeviceInfo;
+    use serde_json::json;
+
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
+        let all_bits = (1u32 << n) - 1;
+        (0..n as i32)
+            .map(|id| DeviceInfo {
+                device_id: id,
+                sm_major: 7,
+                sm_minor: 0,
+                sm_count: 80,
+                sm_clock_mhz: 1530,
+                mem_clock_mhz: 877,
+                total_vram_bytes: 32 * GIB,
+                free_vram_bytes: 31 * GIB,
+                nvlink_peers_mask: all_bits & !(1u32 << id),
+                ecc_uncorrected: 0,
+                name: "Tesla V100-SXM2-32GB".to_string(),
+            })
+            .collect()
+    }
+
+    fn qwen25_7b_fp16_cfg() -> ModelConfig {
+        ModelConfig::from_json_value(&json!({
+            "architectures": ["Qwen2ForCausalLM"],
+            "model_type": "qwen2",
+            "vocab_size": 152064,
+            "hidden_size": 3584,
+            "intermediate_size": 18944,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 28,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "max_position_embeddings": 32768,
+            "tie_word_embeddings": false
+        }))
+        .unwrap()
+    }
+
+    fn qwen4_moe_cfg() -> ModelConfig {
+        ModelConfig::from_json_value(&json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "intermediate_size": 4096,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "full_attention_interval": 4,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rsi0093_dense_max_context_rejects_impossible_preserves_boundary_and_no_strict() {
+        let hw2 = full_mesh_v100s(2);
+        let model = qwen25_7b_fp16_cfg();
+
+        // 1. Auto context succeeds.
+        let base_cfg = EngineConfig {
+            tp_size: 2,
+            max_context: 0,
+            max_concurrency: 64,
+            ..EngineConfig::default()
+        };
+        let auto_plan = SM70ExecutionPlan::resolve(&base_cfg, &hw2, &model).unwrap();
+        assert_eq!(auto_plan.max_context, 32_768);
+
+        // 2. Provably impossible 1M context rejected under strict_plan=true.
+        let too_big_cfg = EngineConfig {
+            max_context: 1_048_576,
+            strict_plan: true,
+            ..base_cfg.clone()
+        };
+        let err = SM70ExecutionPlan::resolve(&too_big_cfg, &hw2, &model)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requested max_context=1048576"));
+        assert!(err.contains("pre-load hard ceiling"));
+        assert!(err.contains("--no-strict"));
+
+        // 3. Same 1M context succeeds with warning under --no-strict (`strict_plan=false`),
+        //    and post-load reconcile_context clamps cleanly.
+        let no_strict_cfg = EngineConfig {
+            strict_plan: false,
+            ..too_big_cfg
+        };
+        let mut relaxed = SM70ExecutionPlan::resolve(&no_strict_cfg, &hw2, &model).unwrap();
+        let cap = relaxed.vram.kv_capacity_tokens;
+        assert!(cap < 1_048_576);
+        relaxed
+            .reconcile_context(&no_strict_cfg, cap / relaxed.block_size)
+            .unwrap();
+        assert_eq!(relaxed.max_context, cap);
+
+        // 4. Exact runnable ceiling succeeds in plan, while +1 token over ceiling is rejected.
+        let boundary_cfg = EngineConfig {
+            max_context: cap,
+            strict_plan: true,
+            ..base_cfg.clone()
+        };
+        let mut boundary_plan = SM70ExecutionPlan::resolve(&boundary_cfg, &hw2, &model).unwrap();
+        assert_eq!(boundary_plan.max_context, cap);
+        // Pre-load estimate is never a guarantee: fewer post-load blocks still fail reconcile.
+        assert!(
+            boundary_plan
+                .reconcile_context(&boundary_cfg, (cap / boundary_plan.block_size) - 1)
+                .is_err()
+        );
+
+        let over_by_one_cfg = EngineConfig {
+            max_context: cap + 1,
+            strict_plan: true,
+            ..base_cfg
+        };
+        assert!(SM70ExecutionPlan::resolve(&over_by_one_cfg, &hw2, &model).is_err());
+    }
+
+    #[test]
+    fn rsi0093_qwen4_moe_separates_conservative_estimate_from_physical_ceiling() {
+        let hw4 = full_mesh_v100s(4);
+        let model = qwen4_moe_cfg();
+        let base_cfg = EngineConfig {
+            tp_size: 4,
+            max_context: 0,
+            max_concurrency: 64,
+            ..EngineConfig::default()
+        };
+        let plan = SM70ExecutionPlan::resolve(&base_cfg, &hw4, &model).unwrap();
+        let bounds = plan
+            .vram
+            .context_capacity_bounds(&base_cfg, &model, plan.dcp_size);
+        assert!(
+            bounds.hard_max_tokens > bounds.conservative_est_tokens,
+            "Qwen4Moe must separate conservative estimate ({}) from physical ceiling ({})",
+            bounds.conservative_est_tokens,
+            bounds.hard_max_tokens
+        );
+
+        // Above conservative estimate but below physical ceiling -> allowed (with warning),
+        // preserving runnable boundaries when post-load PLE eviction frees extra KV VRAM.
+        let mid_ctx = bounds.conservative_est_tokens + 16_384;
+        assert!(mid_ctx <= bounds.hard_max_tokens);
+        let mid_cfg = EngineConfig {
+            max_context: mid_ctx,
+            strict_plan: true,
+            ..base_cfg.clone()
+        };
+        assert!(SM70ExecutionPlan::resolve(&mid_cfg, &hw4, &model).is_ok());
+
+        // Above physical ceiling (impossible even at zero weights) -> rejected under strict.
+        let impossible_cfg = EngineConfig {
+            max_context: bounds.hard_max_tokens + 16,
+            strict_plan: true,
+            ..base_cfg
+        };
+        assert!(SM70ExecutionPlan::resolve(&impossible_cfg, &hw4, &model).is_err());
+        let impossible_relaxed = EngineConfig {
+            strict_plan: false,
+            ..impossible_cfg
+        };
+        assert!(SM70ExecutionPlan::resolve(&impossible_relaxed, &hw4, &model).is_ok());
     }
 }

@@ -16,7 +16,7 @@ use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concu
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
-pub use crate::capacity::VramBudget;
+pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSelection {
@@ -422,6 +422,7 @@ impl SM70ExecutionPlan {
                 vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
+        vram.validate_requested_max_context(config, model_cfg, dcp_size)?;
 
         let graph_buckets = if config.enable_cudagraph {
             DEFAULT_GRAPH_BUCKETS

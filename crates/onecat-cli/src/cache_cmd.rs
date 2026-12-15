@@ -33,7 +33,7 @@ pub(crate) fn resolve_auto_tp(
     pack_dir: Option<&Path>,
 ) -> usize {
     if let Some(tp) = explicit_tp {
-        return tp.max(1);
+        return tp;
     }
     if !devices.is_empty() {
         return devices.len();

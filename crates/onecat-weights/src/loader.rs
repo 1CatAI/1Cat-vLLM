@@ -121,13 +121,8 @@ impl WeightArena {
             ) != (rank, tp, tp, pp, stage)
             {
                 bail!(
-                    "{} has rank {} of {}, TP={}, PP={}, stage={} (expected rank {rank} of {tp}, TP={tp}, PP={pp}, stage={stage})",
-                    path.display(),
-                    h.rank,
-                    h.world_size,
-                    h.tp_size,
-                    h.pp_size,
-                    h.reserved
+                    "{}",
+                    crate::preflight::format_pack_mismatch_error(&path, &h, rank, tp, pp, stage)
                 );
             }
         }

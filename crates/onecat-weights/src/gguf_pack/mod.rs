@@ -660,7 +660,18 @@ pub(super) fn can_pack_native_gguf(
     (col_start.is_multiple_of(blk) && col_count.is_multiple_of(blk)).then_some(tag)
 }
 
-fn write_gguf_config_json(out_dir: &Path, spec: &GgufModelSpec) -> Result<()> {
+/// Read-only GGUF metadata inspection that synthesizes HuggingFace `config.json` in memory
+/// without writing any `.1cw` pack files or loading tensor payloads (used by `onecat plan`).
+pub fn synthesize_gguf_config_json(gguf_path: &Path, tp_size: usize) -> Result<Value> {
+    if !matches!(tp_size, 1 | 2 | 4 | 8) {
+        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
+    }
+    let src = GgufSource::open(gguf_path)?;
+    let spec = extract_gguf_spec(&src, tp_size)?;
+    Ok(build_gguf_config_json(&spec))
+}
+
+fn build_gguf_config_json(spec: &GgufModelSpec) -> Value {
     let mut obj = Map::new();
     obj.insert("architectures".into(), json!([spec.hf_arch]));
     obj.insert("model_type".into(), json!(spec.model_type));
@@ -747,9 +758,14 @@ fn write_gguf_config_json(out_dir: &Path, spec: &GgufModelSpec) -> Result<()> {
     } else if !spec.eos_token_ids.is_empty() {
         obj.insert("eos_token_id".into(), json!(spec.eos_token_ids));
     }
+    Value::Object(obj)
+}
+
+fn write_gguf_config_json(out_dir: &Path, spec: &GgufModelSpec) -> Result<()> {
+    let val = build_gguf_config_json(spec);
     fs::write(
         out_dir.join("config.json"),
-        serde_json::to_vec_pretty(&Value::Object(obj))?,
+        serde_json::to_vec_pretty(&val)?,
     )
     .context("failed to write synthesized config.json from GGUF metadata")
 }

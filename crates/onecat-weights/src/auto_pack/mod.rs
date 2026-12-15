@@ -105,6 +105,14 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     cache_root: Option<&Path>,
     opts: &HfPackOptions,
 ) -> Result<PathBuf> {
+    crate::preflight::validate_overlays_for_source(
+        model_path,
+        explicit_pack_dir,
+        opts.dflash2_dir.as_deref(),
+        opts.dspark_dir.as_deref(),
+        opts.embed_from.as_deref(),
+        None,
+    )?;
     if let Some(p) = explicit_pack_dir {
         return Ok(p.to_path_buf());
     }
@@ -118,6 +126,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         } else {
             model_path.to_path_buf()
         };
+        crate::loader::WeightArena::validate_pack(&dir, opts.tp_size, opts.pp_size, opts.pp_stage)?;
         info!(pack_dir = %dir.display(), "using pre-packed .1cw directory directly");
         return Ok(dir);
     }
