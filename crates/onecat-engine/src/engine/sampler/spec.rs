@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — GPU-fused sparse Top-K speculative rejection sampling for MTP-4 / DFlash2-7.
+// 1Cat-vLLM 2.0.0 — Target sampling for deterministic speculative drafts for MTP-4 / DFlash2-7.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
-use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
+use onecat_ops::spec::{self as ops_spec, OnecatTpMergeSampleDesc};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSampleDesc, OnecatStream,
     Session, stream_sync,
@@ -17,13 +17,13 @@ use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMa
 use crate::scheduler::PenaltyHistoryCsr;
 
 use super::{
-    SEED_STEP_MIX, SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask,
-    run_local_topk_and_gather, shard_vocab_range, supports_sparse_sampling, validate_seeds,
+    SEED_STEP_MIX, SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask, shard_vocab_range,
+    try_gather_shortlist, validate_seeds,
 };
 
 const FULL_VOCAB_SPEC_MAX_CHUNK_ROWS: usize = 32;
 
-/// GPU-fused penalties + sparse Top-K stochastic rejection sampling for MTP-4 / DFlash2-7 rounds.
+/// Target sampling and verification for MTP-4 / DFlash2-7 rounds.
 pub(in crate::engine) type SpecRejectionOutput =
     (Vec<i32>, Vec<i32>, Option<Vec<Option<TokenLogprobInfo>>>);
 
@@ -65,8 +65,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection(
     )
 }
 
-/// GPU-fused penalties + per-verify-row grammar bitmasks + sparse Top-K stochastic rejection
-/// sampling for MTP-4 / DFlash2-7 rounds (zero 1-token fallback for constrained generation!).
+/// Apply penalties and per-row grammar masks before drawing target tokens.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     sess: &Session,
@@ -118,281 +117,29 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         stream,
     )?;
 
-    if !supports_sparse_sampling(sampling) {
-        return execute_full_vocab_spec_rejection(
-            sess,
-            rank,
-            world_size,
-            comm,
-            logits_ptr,
-            sharded,
-            sb,
-            draft_tokens,
-            sampling,
-            num_seqs,
-            verify_k,
-            local_vocab,
-            vocab_size,
-            seq_seeds,
-            stream,
-        );
-    }
-
-    let temperatures: Vec<f32> = sampling.iter().map(|s| s.temperature).collect();
-    let gathered_ptr = run_local_topk_and_gather(
+    // MTP and DFlash propose deterministic tokens. Draw from the target at
+    // each absolute output position, just as in standard decoding. Accept
+    // matching drafts up to the first mismatch and emit that draw (or the
+    // bonus token). This keeps the random draws independent of round width.
+    let gathered = try_gather_shortlist(
         rank,
         world_size,
         comm,
         logits_ptr,
         sharded,
         sb,
-        &temperatures,
+        sampling,
         total_rows as i32,
         verify_k,
         local_vocab,
         vocab_offset,
         stream,
     )?;
-
-    if rank == 0 {
-        let top_ps: Vec<f32> = sampling.iter().map(|s| s.top_p).collect();
-        let top_ks: Vec<i32> = sampling.iter().map(|s| s.top_k).collect();
-        let min_ps: Vec<f32> = sampling.iter().map(|s| s.min_p).collect();
-        let want_logprobs = sampling.iter().any(|s| s.logprobs || s.top_logprobs > 0);
-        let max_top_lp = sampling
-            .iter()
-            .map(|s| s.top_logprobs)
-            .max()
-            .unwrap_or(0)
-            .min(MAX_TOP_LOGPROBS);
-        let d_top_p = sb
-            .d_top_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ps"))?;
-        let d_top_k = sb
-            .d_top_ks
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ks"))?;
-        let d_min_p = sb
-            .d_min_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_min_ps"))?;
-        let d_seeds = sb
-            .d_seeds
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_seeds"))?;
-        let d_acc_cnt = sb
-            .d_accepted_counts
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_accepted_counts"))?;
-        let d_acc_tok = sb
-            .d_accepted_tokens
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_accepted_tokens"))?;
-        let d_acc_lp = sb
-            .d_out_logprobs
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_logprobs"))?;
-        d_top_p.copy_from_host_slice(&top_ps, stream)?;
-        d_top_k.copy_from_host_slice(&top_ks, stream)?;
-        d_min_p.copy_from_host_slice(&min_ps, stream)?;
-        d_seeds.copy_from_host_slice(seq_seeds, stream)?;
-        if !draft_tokens.is_empty() {
-            sb.d_draft_tokens
-                .copy_from_host_slice(draft_tokens, stream)?;
-        }
-        let tp_size = if sharded { world_size as i32 } else { 1 };
-        let rej_desc = OnecatSpecRejectionTopkDesc {
-            gathered_packed: gathered_ptr,
-            draft_tokens: if draft_tokens.is_empty() {
-                ptr::null()
-            } else {
-                sb.d_draft_tokens.as_ptr() as *const i32
-            },
-            temperatures: sb.d_temperatures.as_ptr() as *const f32,
-            top_ps: d_top_p.as_ptr() as *const f32,
-            top_ks: d_top_k.as_ptr() as *const i32,
-            min_ps: d_min_p.as_ptr() as *const f32,
-            out_accepted_counts: d_acc_cnt.as_mut_ptr() as *mut i32,
-            out_accepted_tokens: d_acc_tok.as_mut_ptr() as *mut i32,
-            out_accepted_logprobs: if want_logprobs {
-                d_acc_lp.as_mut_ptr() as *mut f32
-            } else {
-                ptr::null_mut()
-            },
-            seed: 0,
-            step_offset: 0,
-            tp_size,
-            num_seqs,
-            verify_k,
-            k: SPARSE_TOPK_K as i32,
-            draft_row_stride: (verify_k - 1).max(0),
-            draft_col_offset: 0,
-            seeds: d_seeds.as_ptr() as *const u64,
-            ..OnecatSpecRejectionTopkDesc::default()
-        };
-        ops_spec::spec_rejection_sample_topk(&rej_desc, stream)?;
-        let mut counts = vec![0i32; num_seqs as usize];
-        let mut tokens = vec![0i32; total_rows];
-        let mut lp_vals = if want_logprobs {
-            vec![0.0f32; total_rows]
-        } else {
-            Vec::new()
-        };
-        let mut top_vals = if max_top_lp > 0 {
-            vec![0.0f32; total_rows * max_top_lp]
-        } else {
-            Vec::new()
-        };
-        let mut top_ids = if max_top_lp > 0 {
-            vec![-1i32; total_rows * max_top_lp]
-        } else {
-            Vec::new()
-        };
-        if max_top_lp > 0 {
-            let d_row_temps = sb
-                .d_spec_row_temps
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_row_temps"))?;
-            let d_scratch_tok = sb
-                .d_spec_scratch_tokens
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_scratch_tokens"))?;
-            let d_tlp_v = sb
-                .d_out_top_lp_vals
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_vals"))?;
-            let d_tlp_i = sb
-                .d_out_top_lp_ids
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?;
-            let row_temps = expand_row_temperatures(sampling, verify_k as usize);
-            let row_seeds = expand_row_seeds(seq_seeds, verify_k as usize);
-            d_row_temps.copy_from_host_slice(&row_temps, stream)?;
-            d_seeds.copy_from_host_slice(&row_seeds, stream)?;
-            let merge_desc = OnecatTpMergeSampleDesc {
-                gathered_packed: gathered_ptr,
-                temperatures: d_row_temps.as_ptr() as *const f32,
-                out_token_ids: d_scratch_tok.as_mut_ptr() as *mut i32,
-                out_top_logprob_vals: d_tlp_v.as_mut_ptr() as *mut f32,
-                out_top_logprob_ids: d_tlp_i.as_mut_ptr() as *mut i32,
-                seed: 0,
-                step_offset: 0,
-                tp_size,
-                num_rows: total_rows as i32,
-                k: SPARSE_TOPK_K as i32,
-                top_logprobs_n: max_top_lp as i32,
-                seeds: d_seeds.as_ptr() as *const u64,
-                ..OnecatTpMergeSampleDesc::default()
-            };
-            ops_spec::tp_merge_topk_and_sample(&merge_desc, stream)?;
-            d_tlp_v.copy_to_host_slice(&mut top_vals, stream)?;
-            d_tlp_i.copy_to_host_slice(&mut top_ids, stream)?;
-        }
-        d_acc_cnt.copy_to_host_slice(&mut counts, stream)?;
-        d_acc_tok.copy_to_host_slice(&mut tokens, stream)?;
-        if want_logprobs {
-            d_acc_lp.copy_to_host_slice(&mut lp_vals, stream)?;
-        }
-        stream_sync(stream)?;
-        let logprobs = want_logprobs.then(|| {
-            build_spec_logprob_infos(
-                sampling,
-                verify_k as usize,
-                &lp_vals,
-                &top_vals,
-                &top_ids,
-                max_top_lp,
-            )
-        });
-        Ok((counts, tokens, logprobs))
-    } else {
-        stream_sync(stream)?;
-        Ok((Vec::new(), Vec::new(), None))
-    }
-}
-
-struct Rank0FullVocabBufs<'a> {
-    row_temps: &'a DeviceBuffer,
-    top_ps: &'a DeviceBuffer,
-    top_ks: &'a DeviceBuffer,
-    min_ps: &'a DeviceBuffer,
-    seeds: &'a DeviceBuffer,
-    out_tokens: &'a DeviceBuffer,
-    out_lp: &'a DeviceBuffer,
-    out_tlp_v: &'a DeviceBuffer,
-    out_tlp_i: &'a DeviceBuffer,
-}
-
-fn resolve_rank0_full_vocab_bufs(sb: &SamplerBuffers) -> Result<Rank0FullVocabBufs<'_>> {
-    Ok(Rank0FullVocabBufs {
-        row_temps: sb
-            .d_spec_row_temps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_row_temps"))?,
-        top_ps: sb
-            .d_top_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ps"))?,
-        top_ks: sb
-            .d_top_ks
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ks"))?,
-        min_ps: sb
-            .d_min_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_min_ps"))?,
-        seeds: sb
-            .d_seeds
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_seeds"))?,
-        out_tokens: sb
-            .d_spec_scratch_tokens
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_scratch_tokens"))?,
-        out_lp: sb
-            .d_out_logprobs
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_logprobs"))?,
-        out_tlp_v: sb
-            .d_out_top_lp_vals
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_vals"))?,
-        out_tlp_i: sb
-            .d_out_top_lp_ids
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?,
-    })
-}
-
-/// Exact speculative verification when a row needs the full target distribution.
-/// Draws `X_j ~ p_target_j` via `onecat_sample_tokens` across `[num_seqs * verify_k]` rows
-/// (gathering TP-sharded logits in bounded-VRAM chunks) and accepts deterministic drafts while
-/// `X_j == d_j` — mathematically identical to exact Leviathan/Chen rejection sampling for
-/// deterministic point-mass drafts `q = delta_{d_j}`.
-#[allow(clippy::too_many_arguments)]
-fn execute_full_vocab_spec_rejection(
-    sess: &Session,
-    rank: usize,
-    world_size: usize,
-    comm: Option<&Comm>,
-    logits_ptr: *const c_void,
-    sharded: bool,
-    sb: &SamplerBuffers,
-    draft_tokens: &[i32],
-    sampling: &[SamplingParams],
-    num_seqs: i32,
-    verify_k: i32,
-    local_vocab: i32,
-    vocab_size: i32,
-    seq_seeds: &[u64],
-    stream: OnecatStream,
-) -> Result<SpecRejectionOutput> {
+    let sparse = gathered.is_some();
     let n_seqs = num_seqs as usize;
     let vk = verify_k.max(1) as usize;
-    let total_rows = n_seqs * vk;
     if (sharded || rank == 0) && logits_ptr.is_null() {
-        bail!("full-vocab spec rejection: null logits_ptr on active rank {rank}");
+        bail!("spec rejection: null logits_ptr on active rank {rank}");
     }
     let want_logprobs = sampling.iter().any(|s| s.logprobs || s.top_logprobs > 0);
     let max_top_lp = sampling
@@ -402,7 +149,7 @@ fn execute_full_vocab_spec_rejection(
         .unwrap_or(0)
         .min(MAX_TOP_LOGPROBS);
 
-    let need_gather = sharded && world_size > 1;
+    let need_gather = !sparse && sharded && world_size > 1;
     let chunk_rows_cap = if need_gather {
         FULL_VOCAB_SPEC_MAX_CHUNK_ROWS.max(vk).min(total_rows)
     } else {
@@ -417,12 +164,12 @@ fn execute_full_vocab_spec_rejection(
     };
 
     let r0_bufs = if rank == 0 {
-        let b0 = resolve_rank0_full_vocab_bufs(sb)?;
+        let b0 = resolve_rank0_spec_bufs(sb)?;
         let row_temps = expand_row_temperatures(sampling, vk);
         let row_top_ps = expand_row_f32(sampling, vk, |p| p.top_p);
         let row_top_ks = expand_row_i32(sampling, vk, |p| p.top_k);
         let row_min_ps = expand_row_f32(sampling, vk, |p| p.min_p);
-        let row_seeds = expand_full_vocab_spec_row_seeds(sampling, seq_seeds, vk);
+        let row_seeds = expand_spec_row_seeds(sampling, seq_seeds, vk);
         b0.row_temps.copy_from_host_slice(&row_temps, stream)?;
         b0.top_ps.copy_from_host_slice(&row_top_ps, stream)?;
         b0.top_ks.copy_from_host_slice(&row_top_ks, stream)?;
@@ -434,8 +181,42 @@ fn execute_full_vocab_spec_rejection(
     };
 
     let dt = OnecatDtype::ONECAT_DTYPE_FP16;
+    if let (Some(gathered_ptr), Some(b0)) = (gathered, &r0_bufs) {
+        // The standard sparse sampler also returns the requested logprobs.
+        // Avoid a second merge and an independent draw for the same row.
+        let merge = OnecatTpMergeSampleDesc {
+            gathered_packed: gathered_ptr,
+            temperatures: b0.row_temps.as_ptr() as *const f32,
+            top_ps: b0.top_ps.as_ptr() as *const f32,
+            top_ks: b0.top_ks.as_ptr() as *const i32,
+            min_ps: b0.min_ps.as_ptr() as *const f32,
+            seeds: b0.seeds.as_ptr() as *const u64,
+            out_token_ids: b0.out_tokens.as_mut_ptr() as *mut i32,
+            out_token_logprobs: if want_logprobs {
+                b0.out_lp.as_mut_ptr() as *mut f32
+            } else {
+                ptr::null_mut()
+            },
+            out_top_logprob_vals: if max_top_lp > 0 {
+                b0.out_tlp_v.as_mut_ptr() as *mut f32
+            } else {
+                ptr::null_mut()
+            },
+            out_top_logprob_ids: if max_top_lp > 0 {
+                b0.out_tlp_i.as_mut_ptr() as *mut i32
+            } else {
+                ptr::null_mut()
+            },
+            top_logprobs_n: max_top_lp as i32,
+            tp_size: if sharded { world_size as i32 } else { 1 },
+            num_rows: total_rows as i32,
+            k: SPARSE_TOPK_K as i32,
+            ..OnecatTpMergeSampleDesc::default()
+        };
+        ops_spec::tp_merge_topk_and_sample(&merge, stream)?;
+    }
     let mut row_start = 0usize;
-    while row_start < total_rows {
+    while !sparse && row_start < total_rows {
         let chunk_rows = (total_rows - row_start).min(chunk_rows_cap);
         let chunk_logits_ptr = if let Some(ref full_buf) = d_full_tmp {
             let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
@@ -520,7 +301,7 @@ fn execute_full_vocab_spec_rejection(
         stream_sync(stream)?;
         drop(d_full_tmp);
         let (counts, accepted_tokens) =
-            match_full_vocab_spec_samples(draft_tokens, &sampled_tokens, n_seqs, vk);
+            match_spec_samples(draft_tokens, &sampled_tokens, n_seqs, vk);
         let logprobs = want_logprobs.then(|| {
             build_spec_logprob_infos(sampling, vk, &lp_vals, &top_vals, &top_ids, max_top_lp)
         });
@@ -530,6 +311,59 @@ fn execute_full_vocab_spec_rejection(
         drop(d_full_tmp);
         Ok((Vec::new(), Vec::new(), None))
     }
+}
+
+struct Rank0SpecBufs<'a> {
+    row_temps: &'a DeviceBuffer,
+    top_ps: &'a DeviceBuffer,
+    top_ks: &'a DeviceBuffer,
+    min_ps: &'a DeviceBuffer,
+    seeds: &'a DeviceBuffer,
+    out_tokens: &'a DeviceBuffer,
+    out_lp: &'a DeviceBuffer,
+    out_tlp_v: &'a DeviceBuffer,
+    out_tlp_i: &'a DeviceBuffer,
+}
+
+fn resolve_rank0_spec_bufs(sb: &SamplerBuffers) -> Result<Rank0SpecBufs<'_>> {
+    Ok(Rank0SpecBufs {
+        row_temps: sb
+            .d_spec_row_temps
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_row_temps"))?,
+        top_ps: sb
+            .d_top_ps
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ps"))?,
+        top_ks: sb
+            .d_top_ks
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ks"))?,
+        min_ps: sb
+            .d_min_ps
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_min_ps"))?,
+        seeds: sb
+            .d_seeds
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_seeds"))?,
+        out_tokens: sb
+            .d_spec_scratch_tokens
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_scratch_tokens"))?,
+        out_lp: sb
+            .d_out_logprobs
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_logprobs"))?,
+        out_tlp_v: sb
+            .d_out_top_lp_vals
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_vals"))?,
+        out_tlp_i: sb
+            .d_out_top_lp_ids
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?,
+    })
 }
 
 /// Expands per-sequence float sampling parameter `[num_seqs]` into `[num_seqs * verify_k]`.
@@ -565,8 +399,8 @@ pub(super) fn expand_row_i32(
 }
 
 /// Derives independent per-verify-position deterministic PRNG seeds `[num_seqs * verify_k]` for
-/// `onecat_sample_tokens` (batch-position invariant; `j == 0` preserves exact `seq_seeds[s]`).
-pub(super) fn expand_full_vocab_spec_row_seeds(
+/// the GPU samplers (batch-position invariant; `j == 0` preserves exact `seq_seeds[s]`).
+pub(super) fn expand_spec_row_seeds(
     sampling: &[SamplingParams],
     seq_seeds: &[u64],
     verify_k: usize,
@@ -585,8 +419,8 @@ pub(super) fn expand_full_vocab_spec_row_seeds(
 }
 
 /// Exact deterministic-draft speculative acceptance over target-distribution draws
-/// `[num_seqs * verify_k]` from `onecat_sample_tokens`.
-pub(super) fn match_full_vocab_spec_samples(
+/// `[num_seqs * verify_k]` from either GPU sampler.
+pub(super) fn match_spec_samples(
     draft_tokens: &[i32],
     sampled_tokens: &[i32],
     num_seqs: usize,
@@ -624,17 +458,6 @@ pub(super) fn expand_row_temperatures(sampling: &[SamplingParams], verify_k: usi
     for p in sampling {
         for _ in 0..verify_k {
             out.push(p.temperature);
-        }
-    }
-    out
-}
-
-/// Expands per-sequence PRNG seeds `[num_seqs]` into per-verify-row `[num_seqs * verify_k]`.
-pub(super) fn expand_row_seeds(seeds: &[u64], verify_k: usize) -> Vec<u64> {
-    let mut out = Vec::with_capacity(seeds.len().saturating_mul(verify_k));
-    for &seed in seeds {
-        for _ in 0..verify_k {
-            out.push(seed);
         }
     }
     out
