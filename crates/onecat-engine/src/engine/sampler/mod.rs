@@ -550,7 +550,8 @@ pub(in crate::engine) fn sample_standard_step(
         .unwrap_or(0)
         .min(MAX_TOP_LOGPROBS);
 
-    if let Some(gathered_ptr) = try_gather_shortlist(
+    // Standard decoding gathers full logits as one batch when required.
+    if let Some(gathered) = try_gather_shortlist(
         rank,
         world_size,
         comm,
@@ -563,7 +564,9 @@ pub(in crate::engine) fn sample_standard_step(
         local_vocab,
         vocab_offset,
         stream,
-    )? {
+    )?
+    .filter(|batch| batch.uncovered.is_empty())
+    {
         if rank == 0 {
             let d_top_p = sb
                 .d_top_ps
@@ -598,7 +601,7 @@ pub(in crate::engine) fn sample_standard_step(
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?;
             let merge_desc = OnecatTpMergeSampleDesc {
-                gathered_packed: gathered_ptr,
+                gathered_packed: gathered.packed,
                 temperatures: sb.d_temperatures.as_ptr() as *const f32,
                 top_ps: d_top_p.as_ptr() as *const f32,
                 top_ks: d_top_k.as_ptr() as *const i32,

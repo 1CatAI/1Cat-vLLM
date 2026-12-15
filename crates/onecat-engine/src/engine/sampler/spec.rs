@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — Target sampling for deterministic speculative drafts for MTP-4 / DFlash2-7.
 
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
 
@@ -22,6 +23,17 @@ use super::{
 };
 
 const FULL_VOCAB_SPEC_MAX_CHUNK_ROWS: usize = 32;
+
+pub(super) fn full_vocab_chunks(
+    runs: &[Range<usize>],
+    capacity: usize,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    runs.iter().flat_map(move |run| {
+        run.clone()
+            .step_by(capacity)
+            .map(move |start| (start, (run.end - start).min(capacity)))
+    })
+}
 
 /// Target sampling and verification for MTP-4 / DFlash2-7 rounds.
 pub(in crate::engine) type SpecRejectionOutput =
@@ -135,7 +147,10 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         vocab_offset,
         stream,
     )?;
-    let sparse = gathered.is_some();
+    let (packed, full_rows) = match gathered {
+        Some(batch) => (Some(batch.packed), batch.uncovered),
+        None => (None, std::iter::once(0..total_rows).collect()),
+    };
     let n_seqs = num_seqs as usize;
     let vk = verify_k.max(1) as usize;
     if (sharded || rank == 0) && logits_ptr.is_null() {
@@ -149,9 +164,10 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         .unwrap_or(0)
         .min(MAX_TOP_LOGPROBS);
 
-    let need_gather = !sparse && sharded && world_size > 1;
+    let need_gather = !full_rows.is_empty() && sharded && world_size > 1;
     let chunk_rows_cap = if need_gather {
-        FULL_VOCAB_SPEC_MAX_CHUNK_ROWS.max(vk).min(total_rows)
+        let longest = full_rows.iter().map(Range::len).max().unwrap_or(total_rows);
+        FULL_VOCAB_SPEC_MAX_CHUNK_ROWS.max(vk).min(longest)
     } else {
         total_rows
     };
@@ -181,7 +197,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     };
 
     let dt = OnecatDtype::ONECAT_DTYPE_FP16;
-    if let (Some(gathered_ptr), Some(b0)) = (gathered, &r0_bufs) {
+    if let (Some(gathered_ptr), Some(b0)) = (packed, &r0_bufs) {
         // The standard sparse sampler also returns the requested logprobs.
         // Avoid a second merge and an independent draw for the same row.
         let merge = OnecatTpMergeSampleDesc {
@@ -215,9 +231,9 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         };
         ops_spec::tp_merge_topk_and_sample(&merge, stream)?;
     }
-    let mut row_start = 0usize;
-    while !sparse && row_start < total_rows {
-        let chunk_rows = (total_rows - row_start).min(chunk_rows_cap);
+    // On the same stream overwrite provisional samples and logprobs only
+    // where the shortlist could not certify the requested probability mass.
+    for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_rows_cap) {
         let chunk_logits_ptr = if let Some(ref full_buf) = d_full_tmp {
             let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
             for r in 0..chunk_rows {
@@ -269,7 +285,6 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
             };
             ops_spec::sample_tokens(&sample_desc, stream)?;
         }
-        row_start += chunk_rows;
     }
 
     if let Some(b0) = r0_bufs {
