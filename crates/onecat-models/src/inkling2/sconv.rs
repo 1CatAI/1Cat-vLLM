@@ -116,6 +116,65 @@ impl Inkling2Rank {
         };
 
         if let Some(vctx) = verify_sconv {
+            // Fast path: fused 1-launch batched verify kernel for kernel_size==4 (eliminates
+            // actual_b * k1 * 2 = up to 128x per-token memcpy + kernel launches per SConv op!).
+            if op.kernel_size == 4 {
+                let state_slots = self.step_io.d_state_slots.as_ptr() as *const i32;
+                let query_start_loc = self.step_io.d_query_start_loc.as_ptr() as *const i32;
+                let out_slots_ptr = self.d_verify_out_slots.as_ptr() as *const i32;
+                match &op.kind {
+                    SConvOpKind::Dynamic {
+                        static_w,
+                        num_heads,
+                        head_dim,
+                        ..
+                    } => {
+                        return ops_ssm::sconv_dynamic_verify(
+                            sess,
+                            &OnecatSconvDynamicDesc {
+                                input: input.as_ptr(),
+                                static_weight: static_w.as_ptr(),
+                                dyn_weight: dyn_ptr.as_ptr(),
+                                conv_state: st.conv_state.as_mut_ptr(),
+                                state_slots,
+                                query_start_loc,
+                                output: output.as_mut_ptr(),
+                                num_seqs: vctx.actual_b as i32,
+                                num_tokens: (vctx.actual_b * vctx.k1) as i32,
+                                num_heads: *num_heads,
+                                head_dim: *head_dim,
+                                kernel_size: op.kernel_size,
+                                output_scale: 0.0,
+                            },
+                            out_slots_ptr,
+                            stream,
+                        );
+                    }
+                    SConvOpKind::Static { weight, .. } if op.is_residual_scaled => {
+                        return ops_ssm::sconv_residual_verify(
+                            sess,
+                            &OnecatSconvResidualDesc {
+                                input: input.as_ptr(),
+                                weight: weight.as_ptr(),
+                                residual: residual.as_ptr(),
+                                addend: addend.as_ptr(),
+                                conv_state: st.conv_state.as_mut_ptr(),
+                                state_slots,
+                                query_start_loc,
+                                output: output.as_mut_ptr(),
+                                num_seqs: vctx.actual_b as i32,
+                                num_tokens: (vctx.actual_b * vctx.k1) as i32,
+                                channels: op.channels,
+                                kernel_size: op.kernel_size,
+                                output_scale: 0.0,
+                            },
+                            out_slots_ptr,
+                            stream,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             let token_bytes = (op.channels as usize) * 2;
             let dyn_tok_bytes = match &op.kind {
                 SConvOpKind::Dynamic { num_heads, .. } => {
