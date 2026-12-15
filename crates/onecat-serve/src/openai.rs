@@ -473,7 +473,6 @@ pub async fn completions_handler(
         },
     );
     let n_per_prompt = sampling.n.max(1);
-    let seeds = derive_choice_seeds(req.seed, n_per_prompt);
 
     let want_logprobs = sampling.logprobs || sampling.top_logprobs > 0;
     let t_submit = Instant::now();
@@ -481,9 +480,10 @@ pub async fn completions_handler(
     let prompt_batch = prompt_entries
         .into_iter()
         .map(|(prompt_tokens, max_toks)| {
+            let seeds = derive_choice_seeds(req.seed, n_per_prompt);
             let choice_specs = seeds
-                .iter()
-                .map(|&seed| {
+                .into_iter()
+                .map(|seed| {
                     let mut s = sampling.clone();
                     s.max_tokens = max_toks;
                     s.n = 1;

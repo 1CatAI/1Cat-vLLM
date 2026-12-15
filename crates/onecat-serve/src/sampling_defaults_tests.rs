@@ -236,3 +236,36 @@ fn family_close_think_token_and_step0_open_and_spec_verify() {
     assert_eq!(post[0].as_deref(), Some(&[1u32 << 5][..]));
     assert_eq!(post[1].as_deref(), Some(&[1u32 << 5][..]));
 }
+
+#[test]
+fn omitted_seed_varies_across_requests_while_explicit_seed_stays_deterministic() {
+    let make_input = |seed: Option<u64>| SamplingInput {
+        temperature: Some(0.8),
+        top_p: Some(0.95),
+        top_k: None,
+        max_tokens: 64,
+        stop_strings: Vec::new(),
+        seed,
+        repetition_penalty: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+        min_p: None,
+        logit_bias: None,
+        logprobs: None,
+        top_logprobs: None,
+        n: Some(1),
+    };
+
+    let fixed_a = build_sampling_params(make_input(Some(12345)));
+    let fixed_b = build_sampling_params(make_input(Some(12345)));
+    assert_eq!(fixed_a.seed, 12345);
+    assert_eq!(fixed_b.seed, 12345);
+
+    let seeds: std::collections::HashSet<u64> = (0..8)
+        .map(|_| build_sampling_params(make_input(None)).seed)
+        .collect();
+    assert!(
+        seeds.len() >= 2,
+        "omitted seed must not collapse to a constant default across requests"
+    );
+}

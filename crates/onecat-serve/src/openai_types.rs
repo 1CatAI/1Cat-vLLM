@@ -511,10 +511,11 @@ pub(crate) fn inject_constraint_instruction(
     messages.insert(0, TemplateMessage::simple("system", instruction));
 }
 
-/// Derives deterministic per-choice seeds (`base_seed + choice_idx`) for `n >= 1` choices.
+/// Derives per-choice seeds (`base + choice_idx`) for `n >= 1` choices.
+/// Uses the caller's explicit `base_seed` deterministically, or a fresh random base when omitted.
 pub fn derive_choice_seeds(base_seed: Option<u64>, n: usize) -> Vec<u64> {
     let count = n.clamp(1, 16);
-    let base = base_seed.unwrap_or(42);
+    let base = base_seed.unwrap_or_else(crate::sampling_defaults::random_request_seed);
     (0..count).map(|i| base.wrapping_add(i as u64)).collect()
 }
 
