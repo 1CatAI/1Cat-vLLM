@@ -1879,7 +1879,195 @@ bool test_inkling2_prefill_tc(OnecatSession sess, OnecatStream stream) {
 }
 
 // ============================================================================
-// Test 4: 4-GPU Dynamic-dlopen NCCL Collectives & PP4 P2P Send/Recv
+// Test 3e: Inkling-2 FP8 Bounded SWA Ring vs Full-Allocation Parity (4.5x wraps)
+// ============================================================================
+// Verifies bit-exact parity between current V2 full-length FP8 KV allocation
+// and proposed modulo-mapped bounded SWA ring allocation (R = (W+chunk)/16 + 1)
+// across 4.5x 1024-token window wraps under chunked prefill AND decode.
+
+bool test_inkling2_fp8_swa_ring_vs_full(OnecatSession sess,
+                                        OnecatStream stream) {
+  std::printf(
+      "\n=== Test 3e: Inkling-2 FP8 Bounded SWA Ring vs Full-Alloc (4.5x wraps) ===\n");
+  constexpr int32_t kWin = 1024;
+  constexpr int32_t kBlk = 16;
+  constexpr int32_t kD = 128;
+  constexpr int32_t kHq = 12;
+  constexpr int32_t kHkv = 4;
+  constexpr int32_t kDRel = 16;
+  constexpr int32_t kRelExt = 1024;
+  constexpr int32_t kChunk = 1024;
+  constexpr int32_t kPrefillT = 4608;   // 4.5x window wraps (288 logical blocks)
+  constexpr int32_t kDecodeSteps = 16;  // crosses block 288 -> 289
+  constexpr int32_t kTotalT = kPrefillT + kDecodeSteps;
+  constexpr int32_t kFullBlks = (kTotalT + kBlk - 1) / kBlk;          // 289
+  constexpr int32_t kRingBlks = (kWin + kChunk) / kBlk + 1;           // 129 (fixed O(1)!)
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  std::mt19937 rng(20261215);
+  std::normal_distribution<float> dist(0.0f, 0.4f);
+  auto mk_h = [&](size_t n) {
+    std::vector<half> v(n);
+    for (auto& x : v) x = f32_to_h(dist(rng));
+    return v;
+  };
+  auto h_q_all = mk_h(static_cast<size_t>(kTotalT) * kHq * kD);
+  auto h_k_all = mk_h(static_cast<size_t>(kTotalT) * kHkv * kD);
+  auto h_v_all = mk_h(static_cast<size_t>(kTotalT) * kHkv * kD);
+  auto h_r_all = mk_h(static_cast<size_t>(kTotalT) * kHq * kDRel);
+  auto h_gate_all = mk_h(static_cast<size_t>(kTotalT) * kHq * kD);
+  auto h_sinks_all = mk_h(static_cast<size_t>(kTotalT) * kHq);
+  auto h_rp = mk_h(static_cast<size_t>(kRelExt) * kDRel);
+
+  DevBuf d_q(sess, h_q_all.size() * 2);
+  DevBuf d_k(sess, h_k_all.size() * 2);
+  DevBuf d_v(sess, h_v_all.size() * 2);
+  DevBuf d_r(sess, h_r_all.size() * 2);
+  DevBuf d_gate(sess, h_gate_all.size() * 2);
+  DevBuf d_sinks(sess, h_sinks_all.size() * 2);
+  DevBuf d_rp(sess, h_rp.size() * 2);
+  DevBuf d_out_full(sess, static_cast<size_t>(kChunk) * kHq * kD * 2);
+  DevBuf d_out_ring(sess, static_cast<size_t>(kChunk) * kHq * kD * 2);
+  DevBuf d_ws(sess, 64 * 1024 * 1024);
+  DevBuf d_k_full(sess, static_cast<size_t>(kFullBlks) * kBlk * kHkv * kD);
+  DevBuf d_v_full(sess, static_cast<size_t>(kFullBlks) * kBlk * kHkv * kD);
+  DevBuf d_ks_full(sess, static_cast<size_t>(kFullBlks) * kBlk * kHkv * 4);
+  DevBuf d_vs_full(sess, static_cast<size_t>(kFullBlks) * kBlk * kHkv * 4);
+  DevBuf d_k_ring(sess, static_cast<size_t>(kRingBlks) * kBlk * kHkv * kD);
+  DevBuf d_v_ring(sess, static_cast<size_t>(kRingBlks) * kBlk * kHkv * kD);
+  DevBuf d_ks_ring(sess, static_cast<size_t>(kRingBlks) * kBlk * kHkv * 4);
+  DevBuf d_vs_ring(sess, static_cast<size_t>(kRingBlks) * kBlk * kHkv * 4);
+  DevBuf d_bt_full(sess, kFullBlks * 4);
+  DevBuf d_bt_ring(sess, kFullBlks * 4);
+  DevBuf d_slots_full(sess, kChunk * 4);
+  DevBuf d_slots_ring(sess, kChunk * 4);
+  DevBuf d_sl(sess, 4);
+  DevBuf d_qsl(sess, 8);
+
+  CHECK_OK(copy_h2d(d_q.ptr, h_q_all, stream));
+  CHECK_OK(copy_h2d(d_k.ptr, h_k_all, stream));
+  CHECK_OK(copy_h2d(d_v.ptr, h_v_all, stream));
+  CHECK_OK(copy_h2d(d_r.ptr, h_r_all, stream));
+  CHECK_OK(copy_h2d(d_gate.ptr, h_gate_all, stream));
+  CHECK_OK(copy_h2d(d_sinks.ptr, h_sinks_all, stream));
+  CHECK_OK(copy_h2d(d_rp.ptr, h_rp, stream));
+
+  std::vector<int32_t> h_bt_full(kFullBlks), h_bt_ring(kFullBlks);
+  for (int32_t lb = 0; lb < kFullBlks; ++lb) {
+    h_bt_full[lb] = lb;
+    h_bt_ring[lb] = lb % kRingBlks;
+  }
+  CHECK_OK(copy_h2d(d_bt_full.ptr, h_bt_full, stream));
+  CHECK_OK(copy_h2d(d_bt_ring.ptr, h_bt_ring, stream));
+
+  auto run_step = [&](int32_t pos_start, int32_t q_len, const char* tag) -> bool {
+    const int32_t kv_len = pos_start + q_len;
+    std::vector<int32_t> sf(q_len), sr(q_len), sl{kv_len}, qsl{0, q_len};
+    for (int32_t i = 0; i < q_len; ++i) {
+      int32_t pos = pos_start + i;
+      int32_t lb = pos / kBlk, off = pos % kBlk;
+      sf[i] = lb * kBlk + off;
+      sr[i] = (lb % kRingBlks) * kBlk + off;
+    }
+    CHECK_OK(copy_h2d(d_slots_full.ptr, sf, stream));
+    CHECK_OK(copy_h2d(d_slots_ring.ptr, sr, stream));
+    CHECK_OK(copy_h2d(d_sl.ptr, sl, stream));
+    CHECK_OK(copy_h2d(d_qsl.ptr, qsl, stream));
+
+    auto* k_ptr = static_cast<const half*>(d_k.ptr) +
+                  static_cast<size_t>(pos_start) * kHkv * kD;
+    auto* v_ptr = static_cast<const half*>(d_v.ptr) +
+                  static_cast<size_t>(pos_start) * kHkv * kD;
+    auto* q_ptr = static_cast<const half*>(d_q.ptr) +
+                  static_cast<size_t>(pos_start) * kHq * kD;
+    auto* r_ptr = static_cast<const half*>(d_r.ptr) +
+                  static_cast<size_t>(pos_start) * kHq * kDRel;
+    auto* g_ptr = static_cast<const half*>(d_gate.ptr) +
+                  static_cast<size_t>(pos_start) * kHq * kD;
+    auto* s_ptr = static_cast<const half*>(d_sinks.ptr) +
+                  static_cast<size_t>(pos_start) * kHq;
+
+    OnecatKvClipNormWriteDesc wf{};
+    wf.k = k_ptr; wf.v = v_ptr;
+    wf.slot_mapping = static_cast<const int32_t*>(d_slots_full.ptr);
+    wf.k_cache = d_k_full.ptr; wf.v_cache = d_v_full.ptr;
+    wf.k_scales = static_cast<float*>(d_ks_full.ptr);
+    wf.v_scales = static_cast<float*>(d_vs_full.ptr);
+    wf.num_tokens = q_len; wf.num_kv_heads = kHkv; wf.head_dim = kD;
+    wf.block_size = kBlk; wf.qk_clip_threshold = 22.627417f; wf.eps = 1e-6f;
+    wf.normalize_v_no_gamma = true; wf.kv_codec = ONECAT_KV_FP8_E4M3;
+    CHECK_OK(onecat_attn_kv_clip_norm_write(&wf, stream));
+
+    OnecatKvClipNormWriteDesc wr = wf;
+    wr.slot_mapping = static_cast<const int32_t*>(d_slots_ring.ptr);
+    wr.k_cache = d_k_ring.ptr; wr.v_cache = d_v_ring.ptr;
+    wr.k_scales = static_cast<float*>(d_ks_ring.ptr);
+    wr.v_scales = static_cast<float*>(d_vs_ring.ptr);
+    CHECK_OK(onecat_attn_kv_clip_norm_write(&wr, stream));
+
+    OnecatRelPagedAttnDesc af{};
+    af.q = q_ptr; af.r = r_ptr; af.rel_logits_proj = d_rp.ptr;
+    af.k_cache = d_k_full.ptr; af.v_cache = d_v_full.ptr;
+    af.k_scales = static_cast<const float*>(d_ks_full.ptr);
+    af.v_scales = static_cast<const float*>(d_vs_full.ptr);
+    af.block_table = static_cast<const int32_t*>(d_bt_full.ptr);
+    af.seq_lens = static_cast<const int32_t*>(d_sl.ptr);
+    af.query_start_loc = static_cast<const int32_t*>(d_qsl.ptr);
+    af.gate = g_ptr; af.sinks = s_ptr; af.output = d_out_full.ptr;
+    af.workspace = d_ws.ptr; af.workspace_bytes = d_ws.bytes;
+    af.num_seqs = 1; af.num_tokens = q_len; af.max_q_len = q_len;
+    af.max_kv_len = kv_len; af.max_blocks_per_seq = kFullBlks;
+    af.num_q_heads = kHq; af.num_kv_heads = kHkv; af.head_dim = kD;
+    af.d_rel = kDRel; af.rel_extent = kRelExt; af.block_size = kBlk;
+    af.sliding_window = kWin; af.softmax_scale = scale;
+    af.kv_codec = ONECAT_KV_FP8_E4M3;
+    CHECK_OK(onecat_rel_paged_attention(sess, &af, stream));
+
+    OnecatRelPagedAttnDesc ar = af;
+    ar.k_cache = d_k_ring.ptr; ar.v_cache = d_v_ring.ptr;
+    ar.k_scales = static_cast<const float*>(d_ks_ring.ptr);
+    ar.v_scales = static_cast<const float*>(d_vs_ring.ptr);
+    ar.block_table = static_cast<const int32_t*>(d_bt_ring.ptr);
+    ar.output = d_out_ring.ptr;
+    CHECK_OK(onecat_rel_paged_attention(sess, &ar, stream));
+
+    const size_t n = static_cast<size_t>(q_len) * kHq * kD;
+    std::vector<uint16_t> of(n), oring(n);
+    CHECK_OK(copy_d2h(of, d_out_full.ptr, stream));
+    CHECK_OK(copy_d2h(oring, d_out_ring.ptr, stream));
+    int64_t bit_diffs = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (of[i] != oring[i]) ++bit_diffs;
+    }
+    if (bit_diffs != 0) {
+      std::fprintf(stderr, "[FAIL] %s pos=%d q=%d bit_diffs=%lld\n", tag,
+                   pos_start, q_len, static_cast<long long>(bit_diffs));
+      ++g_failures;
+      return false;
+    }
+    return true;
+  };
+
+  // 1. Chunked prefill across 4.5x 1024-token wraps (chunks: 1024,1024,1024,1024,512)
+  int32_t pos = 0;
+  int chunks = 0;
+  while (pos < kPrefillT) {
+    int32_t q = std::min(kChunk, kPrefillT - pos);
+    if (!run_step(pos, q, "swa_chunk_prefill")) return false;
+    pos += q;
+    ++chunks;
+  }
+  std::printf("[PASS] inkling2_fp8_swa_ring_chunked_prefill (T=%d, chunks=%d, full_blks=%d vs ring_blks=%d) bit_diffs=0\n",
+              kPrefillT, chunks, kFullBlks, kRingBlks);
+
+  // 2. 16-step decode continuation across block boundary 288 -> 289
+  for (int32_t s = 0; s < kDecodeSteps; ++s) {
+    if (!run_step(kPrefillT + s, 1, "swa_decode")) return false;
+  }
+  std::printf("[PASS] inkling2_fp8_swa_ring_decode_16steps (pos=%d..%d) bit_diffs=0\n",
+              kPrefillT, kTotalT - 1);
+  return true;
+}
 // ============================================================================
 
 bool test_nccl_multigpu(int32_t dev_count) {
@@ -3624,6 +3812,7 @@ int main() {
   test_dsv41_router_and_mxfp4_moe(sess, stream);
   test_inkling2_ops(sess, stream);
   test_inkling2_prefill_tc(sess, stream);
+  test_inkling2_fp8_swa_ring_vs_full(sess, stream);
   test_hc_h2560_and_generic(sess, stream);
   test_spec_greedy_pack_draft_meta(sess, stream);
 
