@@ -80,6 +80,7 @@ pub(super) struct Inkling2DSparkState {
     pub(super) cos_sin_cache: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
     pub(super) swa_kv_arena: Option<PagedKvArena>,
+    pub(super) prefix_swa_kv_arena: Option<PagedKvArena>,
     /// Softmax-normalized `fuse_alpha` `[num_draft_layers + 1, num_taps]` FP32.
     pub(super) d_fuse_alpha: DeviceBuffer,
     /// Contiguous target feature taps `[num_taps, max_step_tokens, H]` FP16.
@@ -212,6 +213,7 @@ impl Inkling2DSparkState {
         max_blocks_per_seq_cap: usize,
         total_kv_blocks: usize,
         swa_ring_total_blocks: usize,
+        swa_prefix_total_blocks: usize,
         rank: usize,
         lm_head_fp16: Option<DevicePtr>,
         vocab_local: i32,
@@ -387,6 +389,20 @@ impl Inkling2DSparkState {
         } else {
             None
         };
+        let prefix_swa_kv_arena = if num_swa_draft_layers > 0 && swa_prefix_total_blocks > 0 {
+            Some(PagedKvArena::alloc(
+                sess,
+                num_swa_draft_layers,
+                swa_prefix_total_blocks,
+                plan.block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                plan.kv_codec,
+                stream,
+            )?)
+        } else {
+            None
+        };
 
         let max_draft_tokens = max_batch * draft_block_size;
         let max_tok = max_step_tokens.max(max_draft_tokens);
@@ -489,6 +505,7 @@ impl Inkling2DSparkState {
             cos_sin_cache,
             kv_arena,
             swa_kv_arena,
+            prefix_swa_kv_arena,
             d_fuse_alpha,
             d_aux_taps,
             d_aux_mixed,

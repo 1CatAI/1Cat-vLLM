@@ -369,11 +369,29 @@ impl ModelRunner for Inkling2Rank {
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_sconv_state_slots(copies, stream)
+        self.copy_sconv_state_slots(copies, stream)?;
+        if let Some(ref mut swa) = self.swa_ring {
+            let dspark_arenas = self.dspark.as_ref().and_then(|ds| {
+                Some((
+                    ds.prefix_swa_kv_arena.as_ref()?,
+                    ds.swa_kv_arena.as_ref()?,
+                ))
+            });
+            swa.restore_prefix_tails(copies, dspark_arenas, stream)?;
+        }
+        Ok(())
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_sconv_state_slots(copies, stream)
+        self.copy_sconv_state_slots(copies, stream)?;
+        if let Some(ref mut swa) = self.swa_ring {
+            let defer_dspark = self
+                .dspark
+                .as_ref()
+                .is_some_and(|ds| ds.prefix_swa_kv_arena.is_some());
+            swa.save_prefix_tails(copies, defer_dspark, stream)?;
+        }
+        Ok(())
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {

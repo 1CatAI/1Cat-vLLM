@@ -67,6 +67,13 @@ impl Inkling2Rank {
                 stream,
             )?;
         }
+        if let (Some(swa), Some(ds_src), Some(ds_prefix)) = (
+            self.swa_ring.as_mut(),
+            dspark.swa_kv_arena.as_ref(),
+            dspark.prefix_swa_kv_arena.as_ref(),
+        ) {
+            swa.flush_dspark_prefix_saves(ds_src, ds_prefix, stream)?;
+        }
         Ok(())
     }
 

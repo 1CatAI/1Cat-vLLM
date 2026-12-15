@@ -11,20 +11,102 @@
 use std::collections::VecDeque;
 
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::KvCodecKind;
 
 use crate::blocks::PagedKvArena;
 use crate::{MtpRoundInput, StepInput};
 
-/// Per-rank bounded SWA modulo-ring KV storage and device metadata staging.
+/// Splits a `[start_blk .. end_blk)` logical block range into at most 2 contiguous physical
+/// runs inside a modulo-`ring_blocks` ring starting at `ring_base`.
+#[inline]
+fn ring_tail_runs(
+    ring_base: usize,
+    ring_blocks: usize,
+    start_blk: usize,
+    count: usize,
+) -> [(usize, usize, usize); 2] {
+    if count == 0 || ring_blocks == 0 {
+        return [(0, 0, 0), (0, 0, 0)];
+    }
+    let ring_off = start_blk % ring_blocks;
+    let first = count.min(ring_blocks - ring_off);
+    let second = count - first;
+    [(ring_base + ring_off, 0, first), (ring_base, first, second)]
+}
+
+/// Copies `num_blks` contiguous blocks across every layer from `src[src_blk..]` to `dst[dst_blk..]`.
+fn copy_kv_blocks_d2d(
+    src: &PagedKvArena,
+    src_blk: usize,
+    dst: &PagedKvArena,
+    dst_blk: usize,
+    num_blks: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    if num_blks == 0 {
+        return Ok(());
+    }
+    let data_bytes = num_blks * src.data_bytes_per_block;
+    let scale_bytes = num_blks * src.scale_bytes_per_block;
+    let src_data_off = src_blk * src.data_bytes_per_block;
+    let dst_data_off = dst_blk * dst.data_bytes_per_block;
+    let src_scale_off = src_blk * src.scale_bytes_per_block;
+    let dst_scale_off = dst_blk * dst.scale_bytes_per_block;
+    for (sl, dl) in src.layers.iter().zip(dst.layers.iter()) {
+        if data_bytes > 0 {
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&dl.k_cache, dst_data_off),
+                DevicePtr::from_buf_offset(&sl.k_cache, src_data_off),
+                data_bytes,
+                stream,
+            )?;
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&dl.v_cache, dst_data_off),
+                DevicePtr::from_buf_offset(&sl.v_cache, src_data_off),
+                data_bytes,
+                stream,
+            )?;
+        }
+        if scale_bytes > 0
+            && let (Some(sk), Some(dk)) = (sl.k_scales.as_ref(), dl.k_scales.as_ref())
+        {
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(dk, dst_scale_off),
+                DevicePtr::from_buf_offset(sk, src_scale_off),
+                scale_bytes,
+                stream,
+            )?;
+        }
+        if scale_bytes > 0
+            && let (Some(sv), Some(dv)) = (sl.v_scales.as_ref(), dl.v_scales.as_ref())
+        {
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(dv, dst_scale_off),
+                DevicePtr::from_buf_offset(sv, src_scale_off),
+                scale_bytes,
+                stream,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Per-rank bounded SWA modulo-ring KV storage, prefix tail snapshots, and device metadata staging.
 pub(super) struct SwaRingManager {
     pub(super) arena: PagedKvArena,
+    prefix_arena: Option<PagedKvArena>,
     pub(super) ring_blocks: usize,
+    pub(super) tail_blocks: usize,
     pub(super) block_size: usize,
     pub(super) num_active_rings: usize,
     pub(super) dummy_ring: usize,
     pub(super) dummy_state_slot: i32,
+    prefix_slot_start: i32,
+    num_prefix_slots: usize,
+    prefix_end_block: Vec<usize>,
+    pending_dspark_prefix_saves: Vec<(i32, i32)>,
     slot_to_ring: Vec<Option<usize>>,
     slot_end_block: Vec<usize>,
     free_rings: VecDeque<usize>,
@@ -79,18 +161,44 @@ impl SwaRingManager {
         num_swa_layers * total_blocks * 2 * (data + scale)
     }
 
+    /// Computes exact fixed VRAM bytes needed by `num_swa_layers` prefix tail snapshots.
+    pub(super) fn estimate_prefix_bytes(
+        num_swa_layers: usize,
+        num_prefix_slots: usize,
+        tail_blocks: usize,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+        kv_codec: KvCodecKind,
+    ) -> usize {
+        if num_swa_layers == 0 || num_prefix_slots == 0 || tail_blocks == 0 {
+            return 0;
+        }
+        let total_blocks = num_prefix_slots * tail_blocks + 1;
+        let data = (block_size * local_kv_heads * head_dim * kv_codec.bytes_per_elem_x2()) / 2;
+        let scale = if kv_codec.has_scales() {
+            block_size * local_kv_heads * std::mem::size_of::<f32>()
+        } else {
+            0
+        };
+        num_swa_layers * total_blocks * 2 * (data + scale)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn alloc(
         sess: &Session,
         num_swa_layers: usize,
         num_active_rings: usize,
         ring_blocks: usize,
+        tail_blocks: usize,
         block_size: usize,
         local_kv_heads: usize,
         head_dim: usize,
         kv_codec: KvCodecKind,
         total_state_slots: usize,
         dummy_state_slot: i32,
+        prefix_slot_start: i32,
+        num_prefix_slots: usize,
         max_batch: usize,
         max_step_tokens: usize,
         max_blocks_per_seq_cap: usize,
@@ -109,6 +217,20 @@ impl SwaRingManager {
             kv_codec,
             stream,
         )?;
+        let prefix_arena = if num_prefix_slots > 0 && tail_blocks > 0 {
+            Some(PagedKvArena::alloc(
+                sess,
+                num_swa_layers,
+                num_prefix_slots * tail_blocks + 1,
+                block_size,
+                local_kv_heads,
+                head_dim,
+                kv_codec,
+                stream,
+            )?)
+        } else {
+            None
+        };
         let mut free_rings = VecDeque::with_capacity(num_active_rings);
         for r in 0..num_active_rings {
             free_rings.push_back(r);
@@ -119,11 +241,17 @@ impl SwaRingManager {
         let d_slot_mapping = sess.alloc_zeroed(tok_elems * 4, stream)?;
         Ok(Self {
             arena,
+            prefix_arena,
             ring_blocks,
+            tail_blocks,
             block_size,
             num_active_rings,
             dummy_ring,
             dummy_state_slot,
+            prefix_slot_start,
+            num_prefix_slots,
+            prefix_end_block: vec![0; num_prefix_slots.max(1)],
+            pending_dspark_prefix_saves: Vec::new(),
             slot_to_ring: vec![None; total_state_slots.max(1)],
             slot_end_block: vec![0; total_state_slots.max(1)],
             free_rings,
@@ -477,5 +605,205 @@ impl SwaRingManager {
                 self.migrate_slot(old_slot, chosen);
             }
         }
+    }
+
+    #[inline]
+    fn prefix_slot_index(&self, slot: i32) -> Option<usize> {
+        if self.num_prefix_slots == 0 || slot < self.prefix_slot_start {
+            return None;
+        }
+        let idx = (slot - self.prefix_slot_start) as usize;
+        (idx < self.num_prefix_slots).then_some(idx)
+    }
+
+    /// Saves the live `<= tail_blocks` SWA tail from each `(src_active, dst_prefix)` ring into
+    /// the disjoint `prefix_arena` snapshot pool so private active rings never overwrite cached
+    /// forks. Queues `(src_active, dst_prefix)` for deferred DSpark SWA tail save after
+    /// `dspark_prefill_sync_impl` commits the current chunk's DFlare context K/V.
+    pub(super) fn save_prefix_tails(
+        &mut self,
+        copies: &[(i32, i32)],
+        defer_dspark: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(ref prefix_arena) = self.prefix_arena else {
+            return Ok(());
+        };
+        for &(src_active, dst_prefix) in copies {
+            let Some(p_idx) = self.prefix_slot_index(dst_prefix) else {
+                continue;
+            };
+            if src_active < 0 || src_active == self.dummy_state_slot {
+                continue;
+            }
+            let su = src_active as usize;
+            let Some(src_ring) = self.slot_to_ring.get(su).copied().flatten() else {
+                continue;
+            };
+            let end_blk = self.slot_end_block.get(su).copied().unwrap_or(0);
+            self.prefix_end_block[p_idx] = end_blk;
+            let count = end_blk.min(self.tail_blocks);
+            let start_blk = end_blk.saturating_sub(count);
+            let dst_base = p_idx * self.tail_blocks;
+            let runs = ring_tail_runs(
+                src_ring * self.ring_blocks,
+                self.ring_blocks,
+                start_blk,
+                count,
+            );
+            for (ring_phys, snap_off, len) in runs {
+                copy_kv_blocks_d2d(
+                    &self.arena,
+                    ring_phys,
+                    prefix_arena,
+                    dst_base + snap_off,
+                    len,
+                    stream,
+                )?;
+            }
+            if defer_dspark {
+                self.pending_dspark_prefix_saves
+                    .push((src_active, dst_prefix));
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes deferred DSpark SWA tail snapshots right after `dspark_prefill_sync_impl` commits
+    /// the current chunk's DFlare context K/V into `dspark_src`.
+    pub(super) fn flush_dspark_prefix_saves(
+        &mut self,
+        dspark_src: &PagedKvArena,
+        dspark_prefix: &PagedKvArena,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_dspark_prefix_saves);
+        for (src_active, dst_prefix) in pending {
+            let Some(p_idx) = self.prefix_slot_index(dst_prefix) else {
+                continue;
+            };
+            let su = src_active as usize;
+            let Some(src_ring) = self.slot_to_ring.get(su).copied().flatten() else {
+                continue;
+            };
+            let end_blk = self.prefix_end_block[p_idx];
+            let count = end_blk.min(self.tail_blocks);
+            let start_blk = end_blk.saturating_sub(count);
+            let dst_base = p_idx * self.tail_blocks;
+            let runs = ring_tail_runs(
+                src_ring * self.ring_blocks,
+                self.ring_blocks,
+                start_blk,
+                count,
+            );
+            for (ring_phys, snap_off, len) in runs {
+                copy_kv_blocks_d2d(
+                    dspark_src,
+                    ring_phys,
+                    dspark_prefix,
+                    dst_base + snap_off,
+                    len,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the saved `<= tail_blocks` SWA tail from each `(src_prefix, dst_active)` snapshot
+    /// into `dst_active`'s private ring at the exact modulo-aligned block indices `lb % R`.
+    pub(super) fn restore_prefix_tails(
+        &mut self,
+        copies: &[(i32, i32)],
+        dspark_arenas: Option<(&PagedKvArena, &PagedKvArena)>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.prefix_arena.is_none() {
+            return Ok(());
+        }
+        for &(src_prefix, dst_active) in copies {
+            let Some(p_idx) = self.prefix_slot_index(src_prefix) else {
+                continue;
+            };
+            if dst_active < 0 || dst_active == self.dummy_state_slot {
+                continue;
+            }
+            let dst_ring = self.bind_slot(dst_active)?;
+            let end_blk = self.prefix_end_block[p_idx];
+            let du = dst_active as usize;
+            if du < self.slot_end_block.len() {
+                self.slot_end_block[du] = end_blk;
+            }
+            let count = end_blk.min(self.tail_blocks);
+            let start_blk = end_blk.saturating_sub(count);
+            let src_base = p_idx * self.tail_blocks;
+            let runs = ring_tail_runs(
+                dst_ring * self.ring_blocks,
+                self.ring_blocks,
+                start_blk,
+                count,
+            );
+            if let Some(ref prefix_arena) = self.prefix_arena {
+                for (ring_phys, snap_off, len) in runs {
+                    copy_kv_blocks_d2d(
+                        prefix_arena,
+                        src_base + snap_off,
+                        &self.arena,
+                        ring_phys,
+                        len,
+                        stream,
+                    )?;
+                }
+            }
+            if let Some((dspark_prefix, dspark_dst)) = dspark_arenas {
+                for (ring_phys, snap_off, len) in runs {
+                    copy_kv_blocks_d2d(
+                        dspark_prefix,
+                        src_base + snap_off,
+                        dspark_dst,
+                        ring_phys,
+                        len,
+                        stream,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swa_ring_tail_runs_handles_contiguous_and_wraparound_ranges() {
+        // Contiguous: ring_base=193, R=193, start_blk=100, count=64 -> [193+100..193+164)
+        let r1 = ring_tail_runs(193, 193, 100, 64);
+        assert_eq!(r1[0], (293, 0, 64));
+        assert_eq!(r1[1].2, 0);
+
+        // Wrap-around: ring_base=193, R=193, start_blk=180, count=64 -> 13 blocks [373..386), 51 blocks [193..244)
+        let r2 = ring_tail_runs(193, 193, 180, 64);
+        assert_eq!(r2[0], (373, 0, 13));
+        assert_eq!(r2[1], (193, 13, 51));
+        assert_eq!(r2[0].2 + r2[1].2, 64);
+
+        // Multi-wrap: start_blk=15000 (15000 % 193 = 139), count=64 -> 54 + 10
+        let r3 = ring_tail_runs(0, 193, 15_000, 64);
+        assert_eq!(r3[0], (139, 0, 54));
+        assert_eq!(r3[1], (0, 54, 10));
+    }
+
+    #[test]
+    fn swa_ring_budget_math_matches_inkling2_fp8_geometry() {
+        let r = SwaRingManager::compute_ring_blocks(1024, 2048, 16);
+        assert_eq!(r, 193);
+        let active_bytes =
+            SwaRingManager::estimate_fixed_bytes(40, 18, r, 16, 4, 128, KvCodecKind::Fp8E4m3);
+        assert_eq!(active_bytes, 40 * (19 * 193 + 1) * 16_896);
+        let prefix_bytes =
+            SwaRingManager::estimate_prefix_bytes(40, 16, 64, 16, 4, 128, KvCodecKind::Fp8E4m3);
+        assert_eq!(prefix_bytes, 40 * (16 * 64 + 1) * 16_896);
     }
 }

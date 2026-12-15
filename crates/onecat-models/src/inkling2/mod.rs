@@ -210,6 +210,13 @@ impl Inkling2Rank {
         } else {
             None
         };
+        let num_prefix_state_slots =
+            if plan.enable_prefix_cache && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
+            {
+                16usize
+            } else {
+                0usize
+            };
         let max_swa_window = resolved
             .max_swa_window
             .max(dspark_kv_budget.map_or(0, |b| b.swa_window));
@@ -223,8 +230,18 @@ impl Inkling2Rank {
         } else {
             0
         };
+        let swa_tail_blocks = if max_swa_window > 0 {
+            max_swa_window.div_ceil((block_size as usize).max(1))
+        } else {
+            0
+        };
         let swa_ring_total_blocks = if swa_ring_blocks > 0 {
             (num_swa_active_rings + 1) * swa_ring_blocks + 1
+        } else {
+            0
+        };
+        let swa_prefix_total_blocks = if num_prefix_state_slots > 0 && swa_tail_blocks > 0 {
+            num_prefix_state_slots * swa_tail_blocks + 1
         } else {
             0
         };
@@ -236,12 +253,28 @@ impl Inkling2Rank {
             local_kv_heads as usize,
             head_dim as usize,
             plan.kv_codec,
+        ) + SwaRingManager::estimate_prefix_bytes(
+            num_swa_kv_layers,
+            num_prefix_state_slots,
+            swa_tail_blocks,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+            plan.kv_codec,
         );
         let dspark_swa_fixed_bytes = dspark_kv_budget.map_or(0, |b| {
             SwaRingManager::estimate_fixed_bytes(
                 b.num_swa_layers,
                 num_swa_active_rings,
                 swa_ring_blocks,
+                block_size as usize,
+                b.local_kv_heads,
+                b.head_dim,
+                plan.kv_codec,
+            ) + SwaRingManager::estimate_prefix_bytes(
+                b.num_swa_layers,
+                num_prefix_state_slots,
+                swa_tail_blocks,
                 block_size as usize,
                 b.local_kv_heads,
                 b.head_dim,
@@ -298,6 +331,7 @@ impl Inkling2Rank {
                 max_blocks_per_seq_cap,
                 total_kv_blocks,
                 swa_ring_total_blocks,
+                swa_prefix_total_blocks,
                 rank,
                 lm_head_fp16_ptr,
                 resolved.lm_head_vocab_local,
@@ -331,14 +365,9 @@ impl Inkling2Rank {
         let active_spec_batch = dspark_max_b.max(ngram_max_batch);
         let max_verify_tokens = active_spec_batch * (active_spec_k + 1);
 
-        let num_prefix_state_slots = if plan.enable_prefix_cache && !resolved.sconv_specs.is_empty()
-        {
-            16usize
-        } else {
-            0usize
-        };
         let usable_state_slots = max_batch + 2 + max_verify_tokens;
         let dummy_state_slot = usable_state_slots as i32;
+        let prefix_slot_start = (usable_state_slots + 1) as i32;
         let total_state_slots = usable_state_slots + 1 + num_prefix_state_slots;
 
         let mut sconv_states = Vec::with_capacity(num_sconv_ops);
@@ -372,12 +401,15 @@ impl Inkling2Rank {
                 num_swa_kv_layers,
                 num_swa_active_rings,
                 swa_ring_blocks,
+                swa_tail_blocks,
                 block_size as usize,
                 local_kv_heads as usize,
                 head_dim as usize,
                 plan.kv_codec,
                 total_state_slots,
                 dummy_state_slot,
+                prefix_slot_start,
+                num_prefix_state_slots,
                 max_batch,
                 max_step_tokens,
                 max_blocks_per_seq_cap,
