@@ -571,6 +571,21 @@ where
             } else {
                 fnv1a_64_image(first)
             };
+            if !is_video && eff.image_token_id == onecat_vision::INKLING2_IMAGE_TOKEN_ID {
+                let tile = onecat_vision::INKLING2_TILE_SIZE;
+                let max_toks = (eff.max_pixels / (tile * tile)).max(1);
+                let (prepped, grid_thw, n_tok) =
+                    onecat_vision::prepare_inkling2_image(first, max_toks)?;
+                let content_hash =
+                    salt_content_hash(base_hash, prepped.width, prepped.height, grid_thw);
+                let token_offset = push_vision_span(&mut prompt_tokens, &eff, n_tok);
+                let mut v = VisionImageInput::new(prepped, content_hash, token_offset, n_tok);
+                v.grid_thw = Some(grid_thw);
+                vision_images.push(v);
+                // Inkling-2 uses 1D positions (no 3D M-RoPE), so do not push to media_spans
+                // (keeps mrope_position_delta == 0 and exact 1D positions during decode).
+                continue;
+            }
             let (entry, token_offset, grid_thw) = vision_expand::expand_single_media_item(
                 is_video,
                 frames,

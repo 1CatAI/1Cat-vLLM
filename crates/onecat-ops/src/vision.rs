@@ -91,3 +91,26 @@ pub fn scatter_embed_fp16(
     })?;
     Ok(())
 }
+
+/// Fused LayerScale + residual add: `residual_inout[t, d] += gamma[d] * x[t, d]` (FP32 acc).
+#[inline]
+pub fn layerscale_add_fp16(
+    residual_inout: DeviceMutPtr,
+    x: DevicePtr,
+    gamma: DevicePtr,
+    num_tokens: i32,
+    hidden_size: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_vision_layerscale_add_fp16(
+            residual_inout.as_mut_ptr(),
+            x.as_ptr(),
+            gamma.as_ptr(),
+            num_tokens,
+            hidden_size,
+            stream,
+        )
+    })?;
+    Ok(())
+}

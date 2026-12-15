@@ -7139,6 +7139,14 @@ unsafe extern "C" {
         hidden_size: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_vision_layerscale_add_fp16(
+        residual_inout: *mut c_void,
+        x: *const c_void,
+        gamma: *const c_void,
+        num_tokens: i32,
+        hidden_size: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 
     // --- trace.h ---
     pub fn onecat_tracer_create(
