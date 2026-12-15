@@ -17,14 +17,63 @@ use tracing::info;
 const PLE_WARM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const PLE_WARM_READ_SLICE: usize = 1024 * 1024;
 const PLE_YIELD_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const PLE_FG_COOLDOWN_MS: u64 = 250;
+const PLE_EVICT_PROBE_SAMPLES: usize = 512;
+const PLE_EVICT_MIN_FILE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const PLE_EVICT_WINDOW_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WarmupOutcome {
+    completed: bool,
+    eviction_capped: bool,
+}
+
+enum PrefetchEntry {
+    Running(JoinHandle<WarmupOutcome>),
+    Finished { eviction_capped: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefetchCheck {
+    NotStarted,
+    Running,
+    FinishedClean,
+    FinishedEvictionCapped,
+}
+
+struct EvictionMonitor {
+    baseline_res: usize,
+    baseline_read_bytes: u64,
+    next_check_read_bytes: u64,
+}
 
 static PLE_PREFETCH_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PLE_PREFETCH_YIELD_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static PLE_PREFETCH_LAST_FG_MS: AtomicU64 = AtomicU64::new(0);
+static PLE_PREFETCH_EPOCH: OnceLock<Instant> = OnceLock::new();
 static PLE_PREFETCH_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
 static PLE_PREFETCH_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PLE_PREFETCH_TRACKED: AtomicBool = AtomicBool::new(false);
 static PLE_PREFETCH_COMPLETED_ONCE: AtomicBool = AtomicBool::new(false);
-static PLE_PREFETCH_HANDLES: OnceLock<Mutex<HashMap<PathBuf, JoinHandle<()>>>> = OnceLock::new();
+static PLE_PREFETCH_HANDLES: OnceLock<Mutex<HashMap<PathBuf, PrefetchEntry>>> = OnceLock::new();
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    let epoch = PLE_PREFETCH_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+#[inline]
+fn should_yield_to_foreground(cooldown_ms: u64) -> bool {
+    if PLE_PREFETCH_YIELD_DEPTH.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    if cooldown_ms == 0 {
+        return false;
+    }
+    let last_fg = PLE_PREFETCH_LAST_FG_MS.load(Ordering::Acquire);
+    last_fg > 0 && monotonic_ms().saturating_sub(last_fg) < cooldown_ms
+}
 
 /// Snapshot of asynchronous PLE page-cache warm-up progress for `/v1/1cat/status` and routers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +122,8 @@ pub fn ple_warmup_status() -> Option<PleWarmupSnapshot> {
 }
 
 /// RAII guard that pauses background PLE warm-up I/O while a foreground request decodes its needed
-/// PLE rows. Zero-cost single atomic load when warm (`!ple_prefetch_active()`).
+/// PLE rows and extends a short foreground cooldown across consecutive decode rounds. Zero-cost
+/// single atomic load when warm (`!ple_prefetch_active()`).
 pub(crate) struct PlePrefetchYieldGuard {
     entered: bool,
 }
@@ -85,6 +135,7 @@ impl PlePrefetchYieldGuard {
             return Self { entered: false };
         }
         PLE_PREFETCH_YIELD_DEPTH.fetch_add(1, Ordering::AcqRel);
+        PLE_PREFETCH_LAST_FG_MS.store(monotonic_ms(), Ordering::Release);
         Self { entered: true }
     }
 
@@ -98,6 +149,7 @@ impl Drop for PlePrefetchYieldGuard {
     #[inline]
     fn drop(&mut self) {
         if self.entered {
+            PLE_PREFETCH_LAST_FG_MS.store(monotonic_ms(), Ordering::Release);
             PLE_PREFETCH_YIELD_DEPTH.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -217,24 +269,81 @@ fn resolve_ple_bin_path(pack_dir: &Path) -> Option<PathBuf> {
 }
 
 #[inline]
-fn wait_while_yielded() -> u64 {
+fn wait_while_yielded(cooldown_ms: u64) -> u64 {
     let mut waited_ms = 0u64;
     let step_ms = PLE_YIELD_POLL_INTERVAL.as_millis() as u64;
-    while PLE_PREFETCH_YIELD_DEPTH.load(Ordering::Acquire) > 0 {
+    while should_yield_to_foreground(cooldown_ms) {
         thread::sleep(PLE_YIELD_POLL_INTERVAL);
         waited_ms = waited_ms.saturating_add(step_ms);
     }
     waited_ms
 }
 
-fn warm_ple_file_with_slice(path: &Path, chunk_bytes: usize, read_slice: usize) -> bool {
-    let Ok(file) = File::open(path) else {
+/// Returns `true` when reading `window_read_bytes` of non-resident slices failed to raise
+/// global file residency by at least 25% of expected gain (indicating OS/cgroup page-cache
+/// self-eviction where further sequential reads only evict earlier PLE pages).
+pub(super) fn is_self_evicting(
+    window_read_bytes: u64,
+    file_len: u64,
+    samples: usize,
+    prev_res: usize,
+    cur_res: usize,
+) -> bool {
+    if window_read_bytes == 0 || file_len == 0 || samples == 0 {
         return false;
+    }
+    // Never cut off a pass that is already near 100% resident.
+    if cur_res.saturating_mul(100) >= samples.saturating_mul(96) {
+        return false;
+    }
+    let expected_gain = ((window_read_bytes as u128) * (samples as u128)) / (file_len as u128);
+    if expected_gain < 8 {
+        return false;
+    }
+    let actual_gain = cur_res.saturating_sub(prev_res) as u128;
+    actual_gain.saturating_mul(4) < expected_gain
+}
+
+fn eviction_check_window_bytes(file_len: usize) -> u64 {
+    if file_len < PLE_EVICT_MIN_FILE_BYTES {
+        return 0;
+    }
+    let min_window = (file_len as u64 / 32).max(512 * 1024 * 1024);
+    PLE_EVICT_WINDOW_BYTES.max(min_window)
+}
+
+fn warm_ple_file_with_slice(
+    path: &Path,
+    chunk_bytes: usize,
+    read_slice: usize,
+    cooldown_ms: u64,
+) -> WarmupOutcome {
+    let Ok(file) = File::open(path) else {
+        return WarmupOutcome {
+            completed: false,
+            eviction_capped: false,
+        };
     };
     let file_len = file.metadata().map_or(0, |m| m.len() as usize);
     if file_len < 4096 {
-        return false;
+        return WarmupOutcome {
+            completed: false,
+            eviction_capped: false,
+        };
     }
+    let mmap = MmapReadOnly::open_random(path).ok();
+    let (start_res, start_sampled) = mmap
+        .as_ref()
+        .map_or((0, 0), |m| m.sampled_residency(PLE_EVICT_PROBE_SAMPLES));
+    let check_window = eviction_check_window_bytes(file_len);
+    let monitor = Mutex::new(EvictionMonitor {
+        baseline_res: start_res,
+        baseline_read_bytes: 0,
+        next_check_read_bytes: check_window,
+    });
+    let next_check_atomic = AtomicU64::new(check_window);
+    let last_res = AtomicUsize::new(start_res);
+
     let chunk_bytes = chunk_bytes.max(4096);
     let read_slice = read_slice.clamp(4096, chunk_bytes);
     let t0 = Instant::now();
@@ -246,14 +355,32 @@ fn warm_ple_file_with_slice(path: &Path, chunk_bytes: usize, read_slice: usize) 
         .min(num_chunks.max(1));
     let next_chunk = AtomicUsize::new(0);
     let had_error = AtomicBool::new(false);
+    let self_evicted = AtomicBool::new(false);
     let total_yield_ms = AtomicU64::new(0);
+    let read_bytes = AtomicU64::new(0);
+    let skipped_bytes = AtomicU64::new(0);
+
     thread::scope(|s| {
-        let (file_ref, next_ref, err_ref, yield_ref) =
-            (&file, &next_chunk, &had_error, &total_yield_ms);
+        let file_ref = &file;
+        let mmap_ref = &mmap;
+        let next_ref = &next_chunk;
+        let err_ref = &had_error;
+        let evict_ref = &self_evicted;
+        let yield_ref = &total_yield_ms;
+        let read_ref = &read_bytes;
+        let skip_ref = &skipped_bytes;
+        let mon_ref = &monitor;
+        let next_chk_ref = &next_check_atomic;
+        let last_res_ref = &last_res;
+
         for _ in 0..threads {
             s.spawn(move || {
+                let _ = ops_mem::set_thread_numa_interleave_all();
                 let mut buf = vec![0u8; read_slice];
                 loop {
+                    if evict_ref.load(Ordering::Acquire) || err_ref.load(Ordering::Acquire) {
+                        return;
+                    }
                     let ci = next_ref.fetch_add(1, Ordering::Relaxed);
                     if ci >= num_chunks {
                         return;
@@ -261,18 +388,37 @@ fn warm_ple_file_with_slice(path: &Path, chunk_bytes: usize, read_slice: usize) 
                     let mut cur = ci * chunk_bytes;
                     let end = (cur + chunk_bytes).min(file_len);
                     while cur < end {
-                        let waited = wait_while_yielded();
+                        let waited = wait_while_yielded(cooldown_ms);
                         if waited > 0 {
                             yield_ref.fetch_add(waited, Ordering::Relaxed);
                         }
+                        if evict_ref.load(Ordering::Acquire) || err_ref.load(Ordering::Acquire) {
+                            return;
+                        }
                         let take = (end - cur).min(buf.len());
                         let next_cur = cur + take;
-                        let yielded = PLE_PREFETCH_YIELD_DEPTH.load(Ordering::Acquire) > 0;
+                        if mmap_ref
+                            .as_ref()
+                            .is_some_and(|m| m.is_range_resident(cur, take))
+                        {
+                            skip_ref.fetch_add(take as u64, Ordering::Relaxed);
+                            PLE_PREFETCH_BYTES_DONE.fetch_add(take as u64, Ordering::Relaxed);
+                            cur = next_cur;
+                            continue;
+                        }
+                        let yielded = should_yield_to_foreground(cooldown_ms);
                         if next_cur < end && !yielded {
                             let next_take = (end - next_cur).min(buf.len());
-                            let off = next_cur as i64;
-                            let len = next_take as i64;
-                            ops_mem::fadvise_willneed(file_ref, off, len);
+                            let next_resident = mmap_ref
+                                .as_ref()
+                                .is_some_and(|m| m.is_range_resident(next_cur, next_take));
+                            if !next_resident {
+                                ops_mem::fadvise_willneed(
+                                    file_ref,
+                                    next_cur as i64,
+                                    next_take as i64,
+                                );
+                            }
                         }
                         if file_ref
                             .read_exact_at(&mut buf[..take], cur as u64)
@@ -281,7 +427,34 @@ fn warm_ple_file_with_slice(path: &Path, chunk_bytes: usize, read_slice: usize) 
                             err_ref.store(true, Ordering::Release);
                             return;
                         }
+                        let new_read =
+                            read_ref.fetch_add(take as u64, Ordering::Relaxed) + take as u64;
                         PLE_PREFETCH_BYTES_DONE.fetch_add(take as u64, Ordering::Relaxed);
+                        if check_window > 0
+                            && new_read >= next_chk_ref.load(Ordering::Relaxed)
+                            && let Some(ref m) = *mmap_ref
+                            && let Ok(mut mon) = mon_ref.try_lock()
+                            && new_read >= mon.next_check_read_bytes
+                        {
+                            let (cur_res, cur_sampled) =
+                                m.sampled_residency(PLE_EVICT_PROBE_SAMPLES);
+                            last_res_ref.store(cur_res, Ordering::Relaxed);
+                            let window_read = new_read.saturating_sub(mon.baseline_read_bytes);
+                            if is_self_evicting(
+                                window_read,
+                                file_len as u64,
+                                cur_sampled,
+                                mon.baseline_res,
+                                cur_res,
+                            ) {
+                                evict_ref.store(true, Ordering::Release);
+                                return;
+                            }
+                            mon.baseline_res = cur_res;
+                            mon.baseline_read_bytes = new_read;
+                            mon.next_check_read_bytes = new_read.saturating_add(check_window);
+                            next_chk_ref.store(mon.next_check_read_bytes, Ordering::Relaxed);
+                        }
                         cur = next_cur;
                     }
                 }
@@ -289,48 +462,102 @@ fn warm_ple_file_with_slice(path: &Path, chunk_bytes: usize, read_slice: usize) 
         }
     });
     if had_error.load(Ordering::Acquire) {
-        return false;
+        return WarmupOutcome {
+            completed: false,
+            eviction_capped: false,
+        };
     }
+    let mut eviction_capped = self_evicted.load(Ordering::Acquire);
     let elapsed_s = t0.elapsed().as_secs_f64();
+    let total_read = read_bytes.load(Ordering::Relaxed);
+    let total_skipped = skipped_bytes.load(Ordering::Relaxed);
     let gb_s = if elapsed_s > 0.0 {
-        (file_len as f64 / 1e9) / elapsed_s
+        (total_read as f64 / 1e9) / elapsed_s
     } else {
         0.0
     };
     let yield_ms = total_yield_ms.load(Ordering::Relaxed);
+    let (end_res, end_sampled) = if eviction_capped {
+        (last_res.load(Ordering::Relaxed), start_sampled)
+    } else {
+        mmap.as_ref()
+            .map_or((0, 0), |m| m.sampled_residency(PLE_EVICT_PROBE_SAMPLES))
+    };
+    // If we just read every missing slice to EOF (>= 512 MiB read) and residency is still < 95%,
+    // the OS/cgroup reclaimed earlier PLE pages near the end of the pass — mark eviction-capped
+    // so Phase-2 `init_ple_state` does not respawn a thrashing full-table rescan at READY.
+    if !eviction_capped
+        && total_read >= (file_len as u64 / 16).max(512 * 1024 * 1024)
+        && end_sampled > 0
+        && end_res.saturating_mul(100) < end_sampled.saturating_mul(95)
+    {
+        eviction_capped = true;
+    }
+    let resident_pct = if end_sampled > 0 {
+        (end_res as f64 * 100.0) / (end_sampled as f64)
+    } else {
+        100.0
+    };
     info!(
         table = %path.display(),
         threads,
         gb = format_args!("{:.2}", file_len as f64 / 1e9),
+        read_gb = format_args!("{:.2}", total_read as f64 / 1e9),
+        skipped_gb = format_args!("{:.2}", total_skipped as f64 / 1e9),
+        resident_pct = format_args!("{:.1}", resident_pct),
+        eviction_capped,
         elapsed_s = format_args!("{:.3}", elapsed_s),
         gb_per_s = format_args!("{:.2}", gb_s),
         yield_ms,
         "completed parallel PLE page-cache warm-up"
     );
-    true
+    WarmupOutcome {
+        completed: true,
+        eviction_capped,
+    }
 }
 
-fn is_inflight_or_reap(key: &Path) -> bool {
+fn check_or_reap(key: &Path) -> PrefetchCheck {
     let Some(lock) = PLE_PREFETCH_HANDLES.get() else {
-        return false;
+        return PrefetchCheck::NotStarted;
     };
-    let stale = {
+    let finished_handle = {
         let Ok(mut map) = lock.lock() else {
-            return false;
+            return PrefetchCheck::NotStarted;
         };
-        let finished = match map.get(key) {
-            Some(h) => h.is_finished(),
-            None => return false,
-        };
-        if !finished {
-            return true;
+        match map.get(key) {
+            None => return PrefetchCheck::NotStarted,
+            Some(PrefetchEntry::Finished { eviction_capped }) => {
+                return if *eviction_capped {
+                    PrefetchCheck::FinishedEvictionCapped
+                } else {
+                    PrefetchCheck::FinishedClean
+                };
+            }
+            Some(PrefetchEntry::Running(h)) if !h.is_finished() => {
+                return PrefetchCheck::Running;
+            }
+            Some(PrefetchEntry::Running(_)) => match map.remove(key) {
+                Some(PrefetchEntry::Running(h)) => h,
+                _ => return PrefetchCheck::NotStarted,
+            },
         }
-        map.remove(key)
     };
-    if let Some(h) = stale {
-        let _ = h.join();
+    let outcome = finished_handle.join().unwrap_or(WarmupOutcome {
+        completed: false,
+        eviction_capped: false,
+    });
+    if let Ok(mut map) = lock.lock() {
+        map.entry(key.to_path_buf())
+            .or_insert(PrefetchEntry::Finished {
+                eviction_capped: outcome.eviction_capped,
+            });
     }
-    false
+    if outcome.eviction_capped {
+        PrefetchCheck::FinishedEvictionCapped
+    } else {
+        PrefetchCheck::FinishedClean
+    }
 }
 
 fn record_already_warm(file_len: u64) {
@@ -347,18 +574,25 @@ fn spawn_ple_prefetch_with_slice(
     file_len: u64,
     chunk_bytes: usize,
     read_slice: usize,
+    cooldown_ms: u64,
 ) -> bool {
     let lock = PLE_PREFETCH_HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
     let stale = {
         let Ok(mut map) = lock.lock() else {
             return false;
         };
-        let done = match map.get(&key) {
-            Some(h) if !h.is_finished() => return false,
-            Some(_) => true,
-            None => false,
+        let removed = match map.get(&key) {
+            Some(PrefetchEntry::Running(h)) if !h.is_finished() => return false,
+            Some(PrefetchEntry::Running(_)) => match map.remove(&key) {
+                Some(PrefetchEntry::Running(h)) => Some(h),
+                _ => None,
+            },
+            Some(PrefetchEntry::Finished { .. }) => {
+                let _ = map.remove(&key);
+                None
+            }
+            None => None,
         };
-        let removed = if done { map.remove(&key) } else { None };
         PLE_PREFETCH_BYTES_TOTAL.store(file_len, Ordering::Release);
         PLE_PREFETCH_BYTES_DONE.store(0, Ordering::Release);
         PLE_PREFETCH_INFLIGHT.fetch_add(1, Ordering::AcqRel);
@@ -372,11 +606,14 @@ fn spawn_ple_prefetch_with_slice(
                     file_len,
                     completed: false,
                 };
-                guard.completed = warm_ple_file_with_slice(&spawn_path, chunk_bytes, read_slice);
+                let outcome =
+                    warm_ple_file_with_slice(&spawn_path, chunk_bytes, read_slice, cooldown_ms);
+                guard.completed = outcome.completed;
+                outcome
             });
         match spawned {
             Ok(handle) => {
-                map.insert(key, handle);
+                map.insert(key, PrefetchEntry::Running(handle));
                 removed
             }
             Err(_) => {
@@ -400,8 +637,17 @@ pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
         return;
     }
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if is_inflight_or_reap(&key) {
-        return;
+    match check_or_reap(&key) {
+        PrefetchCheck::Running => return,
+        PrefetchCheck::FinishedEvictionCapped => {
+            record_already_warm(mmap.len() as u64);
+            info!(
+                table = %path.display(),
+                "skipping PLE re-warm after earlier pass reached host page-cache ceiling"
+            );
+            return;
+        }
+        PrefetchCheck::NotStarted | PrefetchCheck::FinishedClean => {}
     }
     // Sample 256 pages across the full table and require >= 99% residency: even 5% cold
     // pages causes near-100% probability of a 40ms+ major fault per 8-token verify step.
@@ -415,6 +661,7 @@ pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
         mmap.len() as u64,
         PLE_WARM_CHUNK_BYTES,
         PLE_WARM_READ_SLICE,
+        PLE_FG_COOLDOWN_MS,
     );
 }
 
@@ -435,281 +682,26 @@ pub fn join_ple_prefetch() {
     let Some(lock) = PLE_PREFETCH_HANDLES.get() else {
         return;
     };
-    let handles: Vec<JoinHandle<()>> = {
+    let handles: Vec<(PathBuf, JoinHandle<WarmupOutcome>)> = {
         let Ok(mut map) = lock.lock() else {
             return;
         };
         if map.is_empty() {
             return;
         }
-        map.drain().map(|(_, h)| h).collect()
+        let mut out = Vec::new();
+        for (k, entry) in map.drain() {
+            if let PrefetchEntry::Running(h) = entry {
+                out.push((k, h));
+            }
+        }
+        out
     };
-    for h in handles {
+    for (_, h) in handles {
         let _ = h.join();
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    static TEST_FILE_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempFile(PathBuf);
-
-    impl TempFile {
-        fn new(label: &str, data: &[u8]) -> Self {
-            let seq = TEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "onecat_ple_prefetch_{label}_{}_{seq}.bin",
-                std::process::id()
-            ));
-            fs::write(&path, data).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
-    struct TestYieldHold;
-
-    impl TestYieldHold {
-        fn enter() -> Self {
-            PLE_PREFETCH_YIELD_DEPTH.fetch_add(1, Ordering::AcqRel);
-            Self
-        }
-    }
-
-    impl Drop for TestYieldHold {
-        fn drop(&mut self) {
-            PLE_PREFETCH_YIELD_DEPTH.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    fn reset_global_state() {
-        join_ple_prefetch();
-        PLE_PREFETCH_INFLIGHT.store(0, Ordering::Release);
-        PLE_PREFETCH_YIELD_DEPTH.store(0, Ordering::Release);
-        PLE_PREFETCH_BYTES_DONE.store(0, Ordering::Release);
-        PLE_PREFETCH_BYTES_TOTAL.store(0, Ordering::Release);
-        PLE_PREFETCH_TRACKED.store(false, Ordering::Release);
-        PLE_PREFETCH_COMPLETED_ONCE.store(false, Ordering::Release);
-    }
-
-    #[test]
-    fn ple_warmup_snapshot_progress_pct_bounds() {
-        let starting = PleWarmupSnapshot {
-            active: true,
-            bytes_done: 0,
-            bytes_total: 20_000_000_000,
-            completed_once: false,
-        };
-        assert!((starting.progress_pct() - 0.0).abs() < 1e-9);
-
-        let quarter = PleWarmupSnapshot {
-            active: true,
-            bytes_done: 5_000_000_000,
-            bytes_total: 20_000_000_000,
-            completed_once: false,
-        };
-        assert!((quarter.progress_pct() - 25.0).abs() < 1e-9);
-
-        let clamped = PleWarmupSnapshot {
-            active: false,
-            bytes_done: 25_000_000_000,
-            bytes_total: 20_000_000_000,
-            completed_once: true,
-        };
-        assert!((clamped.progress_pct() - 100.0).abs() < 1e-9);
-
-        let zero_inactive = PleWarmupSnapshot {
-            active: false,
-            bytes_done: 0,
-            bytes_total: 0,
-            completed_once: true,
-        };
-        assert!((zero_inactive.progress_pct() - 100.0).abs() < 1e-9);
-
-        let zero_active = PleWarmupSnapshot {
-            active: true,
-            bytes_done: 0,
-            bytes_total: 0,
-            completed_once: false,
-        };
-        assert!((zero_active.progress_pct() - 0.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn prefetch_yields_to_foreground_read_and_completes_without_join() {
-        let _guard = TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_global_state();
-
-        assert!(ple_warmup_status().is_none());
-        assert!(!ple_prefetch_active());
-        {
-            let noop = PlePrefetchYieldGuard::enter();
-            assert!(!noop.is_active());
-            assert_eq!(PLE_PREFETCH_YIELD_DEPTH.load(Ordering::Acquire), 0);
-        }
-
-        let file_len = 256 * 1024usize;
-        let data: Vec<u8> = (0..file_len)
-            .map(|i| ((i.wrapping_mul(31) + 7) & 0xFF) as u8)
-            .collect();
-        let tmp = TempFile::new("yield_and_complete", &data);
-        let key = fs::canonicalize(&tmp.0).unwrap_or_else(|_| tmp.0.clone());
-
-        let total = file_len as u64;
-        {
-            let _hold = TestYieldHold::enter();
-            let started = spawn_ple_prefetch_with_slice(key.clone(), total, 64 * 1024, 4096);
-            assert!(started);
-            // Duplicate spawn for the same in-flight file must be skipped.
-            let dup = spawn_ple_prefetch_with_slice(key.clone(), total, 64 * 1024, 4096);
-            assert!(!dup);
-            assert!(ple_prefetch_active());
-
-            {
-                let fg_yield = PlePrefetchYieldGuard::enter();
-                assert!(fg_yield.is_active());
-                assert_eq!(PLE_PREFETCH_YIELD_DEPTH.load(Ordering::Acquire), 2);
-
-                // Foreground mmap read completes immediately without joining prefetch.
-                let mmap = MmapReadOnly::open_random(&tmp.0).unwrap();
-                let slice = mmap.as_slice();
-                assert_eq!(slice.len(), file_len);
-                assert_eq!(slice[0], data[0]);
-                assert_eq!(slice[file_len / 2], data[file_len / 2]);
-                assert_eq!(slice[file_len - 1], data[file_len - 1]);
-            }
-            assert_eq!(PLE_PREFETCH_YIELD_DEPTH.load(Ordering::Acquire), 1);
-
-            // While foreground yield is held, background I/O remains paused at 0 bytes.
-            thread::sleep(Duration::from_millis(15));
-            let snap = ple_warmup_status().unwrap();
-            assert!(snap.active);
-            assert_eq!(snap.bytes_done, 0);
-            assert_eq!(snap.bytes_total, file_len as u64);
-            assert!(!snap.completed_once);
-            assert!((snap.progress_pct() - 0.0).abs() < 1e-9);
-        }
-        assert_eq!(PLE_PREFETCH_YIELD_DEPTH.load(Ordering::Acquire), 0);
-
-        // Background warm-up resumes and flips active -> false on its own without join().
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while ple_prefetch_active() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(!ple_prefetch_active());
-
-        let done = ple_warmup_status().unwrap();
-        assert!(!done.active);
-        assert_eq!(done.bytes_done, file_len as u64);
-        assert_eq!(done.bytes_total, file_len as u64);
-        assert!(done.completed_once);
-        assert!((done.progress_pct() - 100.0).abs() < 1e-9);
-
-        join_ple_prefetch();
-        assert!(!ple_prefetch_active());
-        reset_global_state();
-    }
-
-    #[test]
-    fn start_ple_prefetch_if_cold_skips_when_already_warm() {
-        let _guard = TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_global_state();
-
-        let data = vec![0x5Au8; 16 * 1024];
-        let tmp = TempFile::new("already_warm", &data);
-        let mmap = MmapReadOnly::open_random(&tmp.0).unwrap();
-        // Touch every page so the temp file is resident in the OS page cache.
-        let mut sum = 0usize;
-        for &b in mmap.as_slice().iter().step_by(4096) {
-            sum += b as usize;
-        }
-        assert!(sum > 0);
-
-        start_ple_prefetch_if_cold(&tmp.0, &mmap);
-        assert!(!ple_prefetch_active());
-        let snap = ple_warmup_status().unwrap();
-        assert!(!snap.active);
-        assert_eq!(snap.bytes_done, data.len() as u64);
-        assert_eq!(snap.bytes_total, data.len() as u64);
-        assert!(snap.completed_once);
-        assert!((snap.progress_pct() - 100.0).abs() < 1e-9);
-
-        reset_global_state();
-    }
-
-    #[test]
-    fn decode_ple_rows_parallel_matches_serial_across_token_counts() {
-        let num_rows = 256usize;
-        let row_dim = 128usize;
-        let table: Vec<u8> = (0..num_rows * row_dim)
-            .map(|i| ((i.wrapping_mul(17) + 3) & 0xFF) as u8)
-            .collect();
-        let mut lut = [0u16; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            *slot = ((i as u16).wrapping_mul(257)) ^ 0x3C00;
-        }
-
-        for n in [0usize, 1, 16, 17, 36, 64, 512, 513, 2071] {
-            let total_rows = n * 16;
-            let row_offs: Vec<usize> = (0..total_rows)
-                .map(|r| ((r.wrapping_mul(29) + 11) % num_rows) * row_dim)
-                .collect();
-            let mut serial = vec![0u16; total_rows * row_dim];
-            let mut par = vec![0u16; total_rows * row_dim];
-
-            decode_ple_rows_serial(&table, &row_offs, row_dim, &lut, &mut serial);
-            decode_ple_rows_parallel(&table, &row_offs, row_dim, &lut, &mut par, n);
-            assert_eq!(par, serial, "parity mismatch at num_tokens={n}");
-        }
-    }
-
-    #[test]
-    fn rsi_0066_prefetch_resolves_local_sidecar_and_never_falls_back_externally() {
-        let seq = TEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "onecat_ple_prefetch_reloc_{}_{seq}",
-            std::process::id()
-        ));
-        let old_dir = root.join("old");
-        let new_dir = root.join("new");
-        fs::create_dir_all(&old_dir).unwrap();
-        fs::create_dir_all(&new_dir).unwrap();
-
-        let old_bin = old_dir.join("ple_ngram_fp8.bin");
-        let new_bin = new_dir.join("ple_ngram_fp8.bin");
-        fs::write(&old_bin, vec![1u8; 64]).unwrap();
-        fs::write(&new_bin, vec![2u8; 64]).unwrap();
-        let meta = serde_json::json!({
-            "table_file": old_bin.to_string_lossy(),
-            "num_rows": 16,
-            "row_dim": 4
-        });
-        fs::write(new_dir.join("ple_meta.json"), meta.to_string()).unwrap();
-
-        // Relocated legacy pack uses new_dir's local sidecar, NOT old_dir's.
-        assert_eq!(resolve_ple_bin_path(&new_dir), Some(new_bin.clone()));
-
-        // Truncated local sidecar must not be prefetched.
-        fs::write(&new_bin, vec![2u8; 16]).unwrap();
-        assert_eq!(resolve_ple_bin_path(&new_dir), None);
-
-        // Missing local sidecar must NOT fall back to old_bin even though old_bin exists.
-        fs::remove_file(&new_bin).unwrap();
-        assert_eq!(resolve_ple_bin_path(&new_dir), None);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+#[path = "ple_prefetch_tests.rs"]
+mod tests;

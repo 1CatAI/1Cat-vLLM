@@ -12,7 +12,7 @@ use onecat_sys::{DeviceBuffer, Event, OnecatStream, PinnedRing, check, ffi};
 
 pub use crate::host::{
     HostMutPtr, HostPtr, MmapReadOnly, decode_fp8_row_lut, fadvise_dontneed, fadvise_willneed,
-    prefetch_t0,
+    prefetch_t0, set_thread_numa_interleave_all,
 };
 
 // ============================================================================

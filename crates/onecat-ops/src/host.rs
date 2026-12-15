@@ -336,6 +336,120 @@ impl MmapReadOnly {
             (samples, samples)
         }
     }
+
+    /// Returns `true` if every 4 KiB page overlapping `[offset .. offset + len)` is
+    /// currently resident in the OS page cache (`mincore(2)`). Returns `false` on
+    /// non-Linux, out-of-bounds offsets, or if `mincore(2)` fails.
+    pub fn is_range_resident(&self, offset: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if self.ptr.is_null() || offset >= self.len {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const PAGE_SZ: usize = 4096;
+            const BATCH_PAGES: usize = 256; // 1 MiB per stack-allocated mincore batch
+            let start = offset & !(PAGE_SZ - 1);
+            let end = offset.saturating_add(len).min(self.len);
+            if end <= start {
+                return false;
+            }
+            let mut flags = [0 as libc::c_uchar; BATCH_PAGES];
+            let mut cur = start;
+            while cur < end {
+                let remaining = end - cur;
+                let batch_pages = remaining.div_ceil(PAGE_SZ).min(BATCH_PAGES);
+                let batch_bytes = (batch_pages * PAGE_SZ).min(self.len - cur);
+                let rc = unsafe {
+                    libc::mincore(
+                        self.ptr.add(cur) as *mut c_void,
+                        batch_bytes,
+                        flags.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    return false;
+                }
+                if flags[..batch_pages].iter().any(|&f| (f & 1) == 0) {
+                    return false;
+                }
+                cur = cur.saturating_add(batch_pages * PAGE_SZ);
+            }
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
+/// Parses Linux `/sys/devices/system/node/online` (e.g. `"0-1\n"` or `"0,2-3"`) into a
+/// bitmask of online NUMA node indices in `0..63`. Returns `None` when empty or invalid.
+#[cfg(any(target_os = "linux", test))]
+fn parse_numa_online_mask(text: &str) -> Option<usize> {
+    let mut mask = 0usize;
+    let max_node = (usize::BITS as usize).saturating_sub(1);
+    for token in text.trim().split(',') {
+        let part = token.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((lo_s, hi_s)) = part.split_once('-') {
+            let lo = lo_s.trim().parse::<usize>().ok()?;
+            let hi = hi_s.trim().parse::<usize>().ok()?;
+            if lo > hi {
+                return None;
+            }
+            for node in lo..=hi.min(max_node.saturating_sub(1)) {
+                mask |= 1usize << node;
+            }
+        } else {
+            let node = part.parse::<usize>().ok()?;
+            if node < max_node {
+                mask |= 1usize << node;
+            }
+        }
+    }
+    (mask != 0).then_some(mask)
+}
+
+/// Best-effort per-thread NUMA interleaving (`MPOL_INTERLEAVE`) across all online NUMA
+/// nodes so large multi-tens-of-GB page-cache warm-up spreads evenly across sockets on
+/// dual-socket hosts instead of overflowing one socket's local LRU. No-op on single-node
+/// hosts or when blocked by container seccomp.
+pub fn set_thread_numa_interleave_all() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        const MPOL_INTERLEAVE: libc::c_int = 3;
+        static ONLINE_MASK: OnceLock<Option<usize>> = OnceLock::new();
+        let Some(mask) = *ONLINE_MASK.get_or_init(|| {
+            let text = std::fs::read_to_string("/sys/devices/system/node/online").ok()?;
+            parse_numa_online_mask(&text)
+        }) else {
+            return false;
+        };
+        if mask.count_ones() <= 1 {
+            return false;
+        }
+        let maxnode = usize::BITS as usize;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_set_mempolicy,
+                MPOL_INTERLEAVE,
+                &mask as *const usize,
+                maxnode,
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 impl Drop for MmapReadOnly {
@@ -403,5 +517,46 @@ pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
             *dp.add(d) = *lut.get_unchecked(*sp.add(d) as usize);
             d += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MmapReadOnly, parse_numa_online_mask};
+
+    #[test]
+    fn parse_numa_online_mask_handles_ranges_lists_and_invalid() {
+        assert_eq!(parse_numa_online_mask("0\n"), Some(0b1));
+        assert_eq!(parse_numa_online_mask("0-1\n"), Some(0b11));
+        assert_eq!(parse_numa_online_mask("0,2-3\n"), Some(0b1101));
+        assert_eq!(parse_numa_online_mask(""), None);
+        assert_eq!(parse_numa_online_mask("3-1"), None);
+        assert_eq!(parse_numa_online_mask("abc"), None);
+    }
+
+    #[test]
+    fn mmap_is_range_resident_bounds_and_touched_pages() {
+        let path = std::env::temp_dir().join(format!(
+            "onecat_host_mincore_test_{}.bin",
+            std::process::id()
+        ));
+        let data = vec![0x3Cu8; 16 * 1024];
+        std::fs::write(&path, &data).unwrap();
+        let mmap = MmapReadOnly::open_random(&path).unwrap();
+        assert!(mmap.is_range_resident(0, 0));
+        assert!(!mmap.is_range_resident(data.len(), 4096));
+        let sum: usize = mmap
+            .as_slice()
+            .iter()
+            .step_by(4096)
+            .map(|&b| b as usize)
+            .sum();
+        assert!(sum > 0);
+        #[cfg(target_os = "linux")]
+        assert!(mmap.is_range_resident(0, data.len()));
+        #[cfg(not(target_os = "linux"))]
+        assert!(!mmap.is_range_resident(0, data.len()));
+        drop(mmap);
+        let _ = std::fs::remove_file(&path);
     }
 }
