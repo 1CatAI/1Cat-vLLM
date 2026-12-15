@@ -560,6 +560,15 @@ impl OnecatEngine {
             .map_err(|e| anyhow::anyhow!("tokenizer raw decode failed: {e}"))
     }
 
+    /// Decodes one token ID into `(raw_label, raw_content_bytes)` for OpenAI Chat `logprobs`,
+    /// preserving split-UTF-8 byte fragments and returning `None` bytes for special tokens.
+    pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
+        if token_id < 0 {
+            return (String::new(), None);
+        }
+        crate::scheduler::decode_token_with_raw_bytes(&self.tokenizer, token_id as u32)
+    }
+
     pub fn stats(&self) -> EngineStats {
         self.shared.snapshot_stats()
     }

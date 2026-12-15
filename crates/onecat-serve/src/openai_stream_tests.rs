@@ -51,9 +51,12 @@ fn test_chat_sse_driver_reasoning_and_tool_calls() {
             .iter()
             .any(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "ping")
     );
-    let last = chunks.last().unwrap();
-    assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
-    assert_eq!(last["usage"]["total_tokens"], 16);
+    let finish_chunk = &chunks[chunks.len() - 2];
+    assert_eq!(finish_chunk["choices"][0]["finish_reason"], "tool_calls");
+    assert!(finish_chunk["usage"].is_null());
+    let usage_chunk = chunks.last().unwrap();
+    assert_eq!(usage_chunk["choices"], json!([]));
+    assert_eq!(usage_chunk["usage"]["total_tokens"], 16);
 }
 
 #[test]
@@ -498,12 +501,12 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
 
     // 1. Emoji sequence with unmatched cross-token stop "🚀🧊❌" flushing "🚀🧊🍋" on token 3.
     let emoji_decode = |tid: i32| match tid {
-        1 => "🦊".to_string(),
-        2 => "🚀".to_string(),
-        3 => "🧊".to_string(),
-        4 => "🍋".to_string(),
-        5 => "<|im_end|>".to_string(),
-        _ => String::new(),
+        1 => ("🦊".to_string(), Some("🦊".as_bytes().to_vec())),
+        2 => ("🚀".to_string(), Some("🚀".as_bytes().to_vec())),
+        3 => ("🧊".to_string(), Some("🧊".as_bytes().to_vec())),
+        4 => ("🍋".to_string(), Some("🍋".as_bytes().to_vec())),
+        5 => ("<|im_end|>".to_string(), None),
+        _ => (String::new(), Some(Vec::new())),
     };
     let emoji_steps = [
         (1, "🦊", None),
@@ -609,7 +612,12 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
             }),
             matched_stop: None,
         };
-        let chat_lp = format_chat_token_logprob_with(&tok, utf_decode).unwrap();
+        let chat_lp = format_chat_token_logprob_with(&tok, |id| {
+            let s = utf_decode(id);
+            let b = s.as_bytes().to_vec();
+            (s, Some(b))
+        })
+        .unwrap();
         let (lbl, off) = tracker.next_token_label_and_offset(&tok, utf_decode, utf_slice);
         assert_eq!(chat_lp["token"], lbl);
         assert_eq!(chat_lp["bytes"], json!(lbl.as_bytes().to_vec()));
@@ -619,7 +627,8 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
     assert_eq!(utf_labels, vec!["春", "雨", "🌧", "\u{fe0f}", "青山", "🦊"]);
     assert_eq!(utf_offsets, vec![0, 1, 2, 3, 4, 6]);
 
-    // 3. EOS flushing held-back stop prefix ("99-OMEGA") must still label EOS as "<|im_end|>".
+    // 3. EOS flushing held-back stop prefix ("99-OMEGA") must still label EOS as "<|im_end|>"
+    //    with `bytes: null` to distinguish special stop tokens from visible text (RSI-0089).
     let eos_tok = TokenOutput {
         token_id: 5,
         text_delta: "99-OMEGA".to_string(),
@@ -635,7 +644,7 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
     };
     let eos_lp = format_chat_token_logprob_with(&eos_tok, emoji_decode).unwrap();
     assert_eq!(eos_lp["token"], "<|im_end|>");
-    assert_eq!(eos_lp["bytes"], json!("<|im_end|>".as_bytes().to_vec()));
+    assert!(eos_lp["bytes"].is_null());
 }
 
 #[test]

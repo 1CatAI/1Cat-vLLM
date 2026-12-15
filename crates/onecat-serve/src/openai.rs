@@ -36,7 +36,7 @@ use crate::parsers::{
 };
 pub(crate) use crate::sampling_defaults::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
-    validate_sampling_input,
+    validate_completion_compat, validate_sampling_input,
 };
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
@@ -74,6 +74,9 @@ pub async fn chat_completions_handler(
         logit_bias: req.logit_bias.as_ref(),
         max_tokens: validated_max_tokens,
         n: req.n,
+        top_logprobs: req.top_logprobs,
+        logprobs_count: None,
+        vocab_size: Some(state.engine.model_config().vocab_size),
     }) {
         return bad_request(guard, err);
     }
@@ -376,6 +379,11 @@ pub async fn completions_handler(
         Ok(a) => a,
         Err(resp) => return *resp,
     };
+    let vocab_size = state.engine.model_config().vocab_size;
+    let logprobs_count = match req.logprobs {
+        Some(CompletionLogprobsParam::Count(c)) => Some(c),
+        _ => None,
+    };
     if let Err(err) = validate_sampling_input(&SamplingValidationInput {
         temperature: req.temperature,
         top_p: req.top_p,
@@ -387,28 +395,40 @@ pub async fn completions_handler(
         logit_bias: req.logit_bias.as_ref(),
         max_tokens: req.max_tokens,
         n: req.n,
+        top_logprobs: req.top_logprobs,
+        logprobs_count,
+        vocab_size: Some(vocab_size),
     }) {
+        return bad_request(guard, err);
+    }
+    if let Err(err) = validate_completion_compat(req.suffix.as_deref(), req.best_of, req.n) {
         return bad_request(guard, err);
     }
     let raw_prompts = match req.prompt.resolve_all() {
         Ok(p) => p,
         Err(msg) => return bad_request(guard, msg),
     };
-    let vocab_size = state.engine.model_config().vocab_size;
+    let echo = req.echo.unwrap_or(false);
     let max_ctx = state.engine.plan().max_context;
     let default_max_toks = state.ops.config.default_max_tokens;
     let mut prompt_entries: Vec<(Vec<i32>, usize)> = Vec::with_capacity(raw_prompts.len());
+    let mut echo_prefixes: Vec<String> = if echo {
+        Vec::with_capacity(raw_prompts.len())
+    } else {
+        Vec::new()
+    };
     for (p_idx, item) in raw_prompts.into_iter().enumerate() {
-        let toks = match item {
+        let (toks, echo_text) = match item {
             crate::openai_types::ResolvedPrompt::Text(prompt_text) => {
                 let t_tok = Instant::now();
-                match state.engine.encode(&prompt_text) {
+                let toks = match state.engine.encode(&prompt_text) {
                     Ok(t) => {
                         span.record_tokenize(t_tok.elapsed());
                         t
                     }
                     Err(e) => return bad_request(guard, e.to_string()),
-                }
+                };
+                (toks, echo.then_some(prompt_text))
             }
             crate::openai_types::ResolvedPrompt::TokenIds(ids) => {
                 if let Some(&bad) = ids.iter().find(|&&t| t < 0 || (t as usize) >= vocab_size) {
@@ -417,7 +437,8 @@ pub async fn completions_handler(
                         format!("prompt[{p_idx}] token id {bad} is out of range [0, {vocab_size})"),
                     );
                 }
-                ids
+                let decoded = echo.then(|| state.engine.decode_raw(&ids).unwrap_or_default());
+                (ids, decoded)
             }
         };
         if toks.is_empty() {
@@ -436,6 +457,9 @@ pub async fn completions_handler(
         }
         state.metrics.observe_prompt_prefix(&toks);
         prompt_entries.push((toks, max_toks));
+        if let Some(prefix) = echo_text {
+            echo_prefixes.push(prefix);
+        }
     }
 
     let prompt_count = prompt_entries.len();
@@ -514,6 +538,7 @@ pub async fn completions_handler(
                     continuous_usage_stats,
                     want_logprobs,
                     return_token_ids,
+                    echo_prefix: echo_prefixes.into_iter().next(),
                     t_submit,
                     prompt_len,
                     request_timeout: req_timeout,
@@ -536,6 +561,7 @@ pub async fn completions_handler(
                 n_per_prompt,
                 want_logprobs,
                 return_token_ids,
+                echo_prefixes,
                 t_submit,
                 request_timeout: req_timeout,
                 span,
@@ -543,13 +569,18 @@ pub async fn completions_handler(
         );
     }
 
-    let futs = handles.into_iter().map(|h| {
+    let futs = handles.into_iter().enumerate().map(|(choice_idx, h)| {
+        let p_idx = choice_idx / n_per_prompt;
+        let initial_offset = echo_prefixes
+            .get(p_idx)
+            .map_or(0, |prefix| prefix.chars().count());
         collect_completion_handle(
             h,
             Arc::clone(&state.engine),
             Arc::clone(&state.metrics),
             want_logprobs,
             return_token_ids,
+            initial_offset,
             t_submit,
         )
     });
@@ -596,9 +627,13 @@ pub async fn completions_handler(
                 )
             })
             .flatten();
+        let text = match echo_prefixes.get(p_idx) {
+            Some(prefix) => format!("{prefix}{}", item.full_text),
+            None => item.full_text,
+        };
         let token_ids = (return_token_ids && !item.token_ids.is_empty()).then_some(item.token_ids);
         choices.push(CompletionChoice {
-            text: item.full_text,
+            text,
             index,
             logprobs: comp_logprobs,
             token_ids,
@@ -655,3 +690,7 @@ fn bad_request(guard: ActiveRequestGuard, msg: impl Into<String>) -> Response {
 #[cfg(test)]
 #[path = "openai_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "openai_protocol_compat_tests.rs"]
+mod protocol_compat_tests;

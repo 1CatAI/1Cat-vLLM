@@ -34,8 +34,8 @@ use crate::request::{
 };
 
 pub use self::adaptive_spec::AdaptiveSpecController;
-pub use self::detokenizer::DeferredToken;
 use self::detokenizer::SeqDetokState;
+pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
 pub use self::lane::LaneChunkTask;
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.

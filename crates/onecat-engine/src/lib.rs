@@ -17,4 +17,4 @@ pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
     SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
 };
-pub use scheduler::ContinuousScheduler;
+pub use scheduler::{ContinuousScheduler, decode_token_with_raw_bytes};

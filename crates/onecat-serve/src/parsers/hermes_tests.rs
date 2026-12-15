@@ -613,9 +613,12 @@ fn rsi_0033_qwen4_disabled_thinking_strips_orphan_leading_close_tag_with_api_par
         .filter_map(Value::as_i64)
         .collect();
     assert_eq!(all_token_ids, vec![248_069, 762, 25_365, 12, 17, 248_046]);
-    let last = chunks.last().expect("final chunk");
-    assert_eq!(last["choices"][0]["finish_reason"], "stop");
-    assert_eq!(last["usage"]["completion_tokens"], 6);
+    let finish_chunk = &chunks[chunks.len() - 2];
+    assert_eq!(finish_chunk["choices"][0]["finish_reason"], "stop");
+    assert!(finish_chunk["usage"].is_null());
+    let usage_chunk = chunks.last().expect("standalone usage chunk");
+    assert_eq!(usage_chunk["choices"], serde_json::json!([]));
+    assert_eq!(usage_chunk["usage"]["completion_tokens"], 6);
 
     // 2. Non-streaming `parse_complete` matches exact streamed content with `reasoning == None`.
     let non_stream = parse_complete(ParserFamily::Qwen4, "</think>RETRY-2", false, false, false);

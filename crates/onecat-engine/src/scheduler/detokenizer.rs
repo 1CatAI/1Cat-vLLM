@@ -140,28 +140,41 @@ fn parse_byte_fallback_piece(piece: &str) -> Option<u8> {
     }
 }
 
-/// Recovers the raw pre-UTF8 bytes for a single non-special token across ByteLevel BPE,
-/// SentencePiece ByteFallback (`<0xHH>`), and plain UTF-8 vocabularies.
-fn token_raw_bytes(tokenizer: &Tokenizer, id: u32) -> Vec<u8> {
+/// Decodes a single token ID into `(raw_label, raw_content_bytes)`:
+/// - Special tokens (`decode(skip_special=true)` empty while `decode(skip_special=false)`
+///   non-empty, such as `<|im_end|>`) return `(dec_raw, None)` so callers can clearly distinguish
+///   special stop/EOS IDs (OpenAI Chat `bytes: null`) from visible text tokens.
+/// - Visible tokens (including split UTF-8 ByteLevel BPE fragments, SentencePiece `<0xHH>`
+///   ByteFallback tokens, combining marks, and literal `U+FFFD`) return `(dec_raw, Some(bytes))`
+///   containing the exact pre-UTF-8 byte sequence.
+pub fn decode_token_with_raw_bytes(tokenizer: &Tokenizer, id: u32) -> (String, Option<Vec<u8>>) {
     let dec_skip = tokenizer.decode(&[id], true).unwrap_or_default();
     let dec_raw = tokenizer.decode(&[id], false).unwrap_or_default();
     if dec_skip.is_empty() && !dec_raw.is_empty() {
-        return Vec::new();
+        return (dec_raw, None);
     }
     let Some(piece) = tokenizer.id_to_token(id) else {
-        return dec_skip.into_bytes();
+        return (dec_raw, Some(dec_skip.into_bytes()));
     };
     if let Some(byte) = parse_byte_fallback_piece(&piece)
         && dec_skip != piece
     {
-        return vec![byte];
+        return (dec_raw, Some(vec![byte]));
     }
     if let Some(bytes) = decode_gpt2_byte_level_piece(&piece)
         && dec_skip == String::from_utf8_lossy(&bytes)
     {
-        return bytes;
+        return (dec_raw, Some(bytes));
     }
-    dec_skip.into_bytes()
+    (dec_raw, Some(dec_skip.into_bytes()))
+}
+
+/// Recovers the raw pre-UTF8 bytes for a single non-special token across ByteLevel BPE,
+/// SentencePiece ByteFallback (`<0xHH>`), and plain UTF-8 vocabularies.
+fn token_raw_bytes(tokenizer: &Tokenizer, id: u32) -> Vec<u8> {
+    decode_token_with_raw_bytes(tokenizer, id)
+        .1
+        .unwrap_or_default()
 }
 
 /// Splits `bytes` into `(complete_prefix, trailing_incomplete_len)`:
