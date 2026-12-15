@@ -261,6 +261,7 @@ pub enum OnecatBackendCaps {
     ONECAT_CAP_LORA_BGMV = 1 << 6,
     ONECAT_CAP_MOE_GEGLU = 1 << 7,
     ONECAT_CAP_GREEN_CTX_LANE = 1 << 8,
+    ONECAT_CAP_KV_TQ4_NC = 1 << 9,
 }
 
 #[repr(C)]

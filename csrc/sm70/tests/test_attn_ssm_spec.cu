@@ -5683,30 +5683,107 @@ bool test_seeds_minp_and_full_vocab_logprobs(OnecatSession sess,
 }
 
 bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
-  std::printf("[TEST] TQ4-NC KV Write + v37 FA2 Prefill + Paged/QSA Decode (D=256)...\n");
-  constexpr int32_t kT = 512;
+  std::printf("[TEST] TQ4-NC Encoder Oracle + Reconstructed-Cache FP32 Attention Oracle + Negatives (D=256)...\n");
+  constexpr int32_t kT = 513;  // Non-multiple-of-16 tail (32 full blocks + 1 tail token)
   constexpr int32_t kHq = 4;
   constexpr int32_t kHkv = 1;
   constexpr int32_t kD = 256;
   constexpr int32_t kBlk = 16;
-  constexpr int32_t kPages = kT / kBlk;
+  constexpr int32_t kPages = (kT + kBlk - 1) / kBlk;  // 33 pages
   const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  // Independent CPU canonical codebook & H_8/sqrt(8) reference (separate from CUDA header)
+  static constexpr float kRefC[16] = {
+      -2.732578f, -2.069017f, -1.618026f, -1.256262f,
+      -0.942388f, -0.656817f, -0.388097f, -0.128428f,
+      +0.128428f, +0.388097f, +0.656817f, +0.942388f,
+      +1.256262f, +1.618026f, +2.069017f, +2.732578f,
+  };
+  static constexpr float kInvS8 = 0.3535533905932737622f;
+  auto cpu_h8_vec = [&](std::vector<float>& v) {
+    for (int32_t g = 0; g < kD; g += 8) {
+      float x[8];
+      for (int i = 0; i < 8; ++i) x[i] = v[g + i];
+      for (int step = 1; step < 8; step <<= 1) {
+        for (int i = 0; i < 8; i += 2 * step) {
+          for (int j = 0; j < step; ++j) {
+            float a = x[i + j], b = x[i + j + step];
+            x[i + j] = a + b;
+            x[i + j + step] = a - b;
+          }
+        }
+      }
+      for (int i = 0; i < 8; ++i) v[g + i] = x[i] * kInvS8;
+    }
+  };
+  auto cpu_decode_vec = [&](const uint8_t* bytes, float sc) {
+    std::vector<float> v(kD);
+    for (int i = 0; i < kD; i += 2) {
+      uint8_t b = bytes[i >> 1];
+      v[i + 0] = kRefC[b & 15u];
+      v[i + 1] = kRefC[(b >> 4) & 15u];
+    }
+    cpu_h8_vec(v);
+    for (float& x : v) x *= sc;
+    return v;
+  };
+  auto cpu_encode_vec = [&](const std::vector<float>& in, std::vector<uint8_t>& out_b, float& out_sc) {
+    std::vector<float> r = in;
+    cpu_h8_vec(r);
+    double nsq = 0.0;
+    for (float x : r) nsq += double(x) * double(x);
+    float inv_rms = 1.0f / std::sqrt(std::max(float(nsq / kD), 1e-12f));
+    out_b.assign(kD / 2, 0u);
+    double qsq = 0.0;
+    for (int i = 0; i < kD; ++i) {
+      float z = r[i] * inv_rms;
+      int best = 0;
+      float best_d = std::fabs(z - kRefC[0]);
+      for (int c = 1; c < 16; ++c) {
+        float d = std::fabs(z - kRefC[c]);
+        if (d < best_d || (d == best_d && z >= 0.0f)) { best_d = d; best = c; }
+      }
+      qsq += double(kRefC[best]) * double(kRefC[best]);
+      if ((i & 1) == 0) out_b[i >> 1] = static_cast<uint8_t>(best & 15);
+      else out_b[i >> 1] |= static_cast<uint8_t>((best & 15) << 4);
+    }
+    out_sc = (nsq > 1e-12) ? std::sqrt(float(nsq / std::max(qsq, 1e-12))) : 0.0f;
+  };
 
   std::mt19937 rng(424242);
   std::normal_distribution<float> dist(0.0f, 0.5f);
   std::vector<__half> h_q(kT * kHq * kD), h_k(kT * kHkv * kD), h_v(kT * kHkv * kD);
   for (auto& x : h_q) x = __float2half(dist(rng));
-  for (auto& x : h_k) x = __float2half(dist(rng));
-  for (auto& x : h_v) x = __float2half(dist(rng));
+  // Distinct K/V scales: K ~ 4x larger, V ~ 0.25x smaller
+  for (auto& x : h_k) x = __float2half(dist(rng) * 4.0f);
+  for (auto& x : h_v) x = __float2half(dist(rng) * 0.25f);
+  // Special edge-case V vectors at slots 0, 1, 2, 3:
+  // slot 0: all 16 centroids cycled (exercises every nibble 0..15)
+  // slot 1: exact zero vector
+  // slot 2: coherent vector (all +1.5)
+  // slot 3: extreme outlier (+32.0 on dim 0, 0.05 elsewhere)
+  {
+    std::vector<float> v0(kD);
+    for (int d = 0; d < kD; ++d) v0[d] = kRefC[d & 15];
+    cpu_h8_vec(v0);  // pre-unrotate so H8(v0) hits every centroid!
+    for (int d = 0; d < kD; ++d) {
+      h_v[0 * kD + d] = __float2half(v0[d]);
+      h_v[1 * kD + d] = __float2half(0.0f);
+      h_v[2 * kD + d] = __float2half(1.5f);
+      h_v[3 * kD + d] = __float2half(d == 0 ? 32.0f : 0.05f);
+    }
+  }
   std::vector<__half> h_wn(kD, __float2half(1.0f));
-  std::vector<int32_t> h_pos(kT), h_slots(kT), h_bt(kPages), h_seq{kT}, h_qsl{0, kT};
+  // Non-monotonic physical block permutation!
+  std::vector<int32_t> h_bt(kPages);
+  for (int32_t p = 0; p < kPages; ++p) h_bt[p] = (p * 13 + 7) % kPages;
+  std::vector<int32_t> h_pos(kT), h_slots(kT), h_seq{kT}, h_qsl{0, kT};
   for (int32_t i = 0; i < kT; ++i) {
     h_pos[i] = i;
-    h_slots[i] = i;
+    int32_t lb = i / kBlk, off = i % kBlk;
+    h_slots[i] = h_bt[lb] * kBlk + off;
   }
-  for (int32_t p = 0; p < kPages; ++p) h_bt[p] = p;
 
-  // Initialize RoPE cache
   std::vector<float> h_cs(kT * 64, 0.0f);
   for (int32_t i = 0; i < kT; ++i) {
     for (int32_t j = 0; j < 32; ++j) {
@@ -5714,6 +5791,7 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
       h_cs[i * 64 + 32 + j] = 0.0f;
     }
   }
+  const size_t kCacheToks = static_cast<size_t>(kPages) * kBlk;
   void *d_q_fp16 = nullptr, *d_k_fp16 = nullptr, *d_q_tq4 = nullptr, *d_k_tq4 = nullptr;
   void *d_v = nullptr, *d_wn = nullptr, *d_cs = nullptr;
   void *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr, *d_seq = nullptr, *d_qsl = nullptr;
@@ -5732,12 +5810,12 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   CHECK_OK(onecat_vram_alloc(sess, kPages * 4, &d_bt));
   CHECK_OK(onecat_vram_alloc(sess, 4, &d_seq));
   CHECK_OK(onecat_vram_alloc(sess, 8, &d_qsl));
-  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * kD * 2, &d_kc_fp16));
-  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * kD * 2, &d_vc_fp16));
-  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * (kD / 2), &d_kc_tq4));
-  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * (kD / 2), &d_vc_tq4));
-  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * 4, &d_ks_tq4));
-  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * 4, &d_vs_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, kCacheToks * kHkv * kD * 2, &d_kc_fp16));
+  CHECK_OK(onecat_vram_alloc(sess, kCacheToks * kHkv * kD * 2, &d_vc_fp16));
+  CHECK_OK(onecat_vram_alloc(sess, kCacheToks * kHkv * (kD / 2), &d_kc_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, kCacheToks * kHkv * (kD / 2), &d_vc_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, kCacheToks * kHkv * 4, &d_ks_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, kCacheToks * kHkv * 4, &d_vs_tq4));
   CHECK_OK(onecat_vram_alloc(sess, h_q.size() * 2, &d_out_fp16));
   CHECK_OK(onecat_vram_alloc(sess, h_q.size() * 2, &d_out_tq4));
   CHECK_OK(onecat_vram_alloc(sess, 64 * 1024 * 1024, &d_ws));
@@ -5773,26 +5851,111 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   w_tq4.kv_codec = ONECAT_KV_TQ4_NC;
   CHECK_OK(onecat_qk_norm_rope_kv_write(&w_tq4, st));
 
-  auto check_cos = [&](const char* label, size_t n_elems, double min_cos) -> bool {
-    std::vector<__half> a(n_elems), b(n_elems);
-    CHECK_OK(onecat_memcpy_d2h_async(a.data(), d_out_fp16, n_elems * 2, st));
-    CHECK_OK(onecat_memcpy_d2h_async(b.data(), d_out_tq4, n_elems * 2, st));
-    CHECK_OK(onecat_stream_sync(st));
-    double dot = 0.0, na = 0.0, nb = 0.0;
-    int nans = 0;
-    for (size_t i = 0; i < n_elems; ++i) {
-      double fa = __half2float(a[i]), fb = __half2float(b[i]);
-      if (!std::isfinite(fb)) ++nans;
-      dot += fa * fb; na += fa * fa; nb += fb * fb;
+  // Read back GPU-written TQ4 cache & scales + post-RoPE Q for independent CPU oracles
+  std::vector<uint8_t> h_kc_tq4(kCacheToks * (kD / 2)), h_vc_tq4(kCacheToks * (kD / 2));
+  std::vector<float> h_ks_tq4(kCacheToks), h_vs_tq4(kCacheToks);
+  std::vector<__half> h_q_post(kT * kHq * kD);
+  CHECK_OK(onecat_memcpy_d2h_async(h_kc_tq4.data(), d_kc_tq4, h_kc_tq4.size(), st));
+  CHECK_OK(onecat_memcpy_d2h_async(h_vc_tq4.data(), d_vc_tq4, h_vc_tq4.size(), st));
+  CHECK_OK(onecat_memcpy_d2h_async(h_ks_tq4.data(), d_ks_tq4, h_ks_tq4.size() * 4, st));
+  CHECK_OK(onecat_memcpy_d2h_async(h_vs_tq4.data(), d_vs_tq4, h_vs_tq4.size() * 4, st));
+  CHECK_OK(onecat_memcpy_d2h_async(h_q_post.data(), d_q_tq4, h_q_post.size() * 2, st));
+  CHECK_OK(onecat_stream_sync(st));
+
+  bool ok = true;
+  // A. Independent Encoder Oracle on edge-case V slots 0..3 (all-16-nibbles, zero, coherent, outlier)
+  int32_t enc_nibble_mismatches = 0;
+  float enc_max_scale_err = 0.0f;
+  for (int t = 0; t < 4; ++t) {
+    std::vector<float> vin(kD);
+    for (int d = 0; d < kD; ++d) vin[d] = __half2float(h_v[t * kD + d]);
+    std::vector<uint8_t> exp_b;
+    float exp_sc = 0.0f;
+    cpu_encode_vec(vin, exp_b, exp_sc);
+    const int32_t sl = h_slots[t];
+    for (int b = 0; b < kD / 2; ++b) {
+      uint8_t got = h_vc_tq4[sl * (kD / 2) + b];
+      if ((got & 15u) != (exp_b[b] & 15u)) ++enc_nibble_mismatches;
+      if (((got >> 4) & 15u) != ((exp_b[b] >> 4) & 15u)) ++enc_nibble_mismatches;
     }
-    const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
-    std::printf("       [%s] cos=%.6f nans=%d\n", label, cos_sim, nans);
+    enc_max_scale_err = std::max(enc_max_scale_err, std::fabs(h_vs_tq4[sl] - exp_sc));
+  }
+  std::printf("       [encoder_oracle_v0..3] nibble_mismatches=%d max_scale_err=%.2e\n",
+              enc_nibble_mismatches, enc_max_scale_err);
+  CHECK_TRUE(enc_nibble_mismatches == 0, "TQ4-NC encoder nibble mismatch vs CPU oracle");
+  CHECK_TRUE(enc_max_scale_err < 1e-4f, "TQ4-NC encoder scale mismatch vs CPU oracle");
+  ok &= (enc_nibble_mismatches == 0 && enc_max_scale_err < 1e-4f);
+
+  // Reconstruct all K_hat, V_hat in logical token order [0..kT) from GPU bytes
+  std::vector<std::vector<float>> k_hat(kT), v_hat(kT);
+  for (int t = 0; t < kT; ++t) {
+    int32_t sl = h_slots[t];
+    k_hat[t] = cpu_decode_vec(&h_kc_tq4[sl * (kD / 2)], h_ks_tq4[sl]);
+    v_hat[t] = cpu_decode_vec(&h_vc_tq4[sl * (kD / 2)], h_vs_tq4[sl]);
+  }
+  auto cpu_attn_row = [&](int q_tok, int qh, int kv_len) {
+    std::vector<double> logits(kv_len);
+    double m = -1e30;
+    for (int j = 0; j < kv_len; ++j) {
+      double dot = 0.0;
+      for (int d = 0; d < kD; ++d) {
+        dot += double(__half2float(h_q_post[(q_tok * kHq + qh) * kD + d])) * double(k_hat[j][d]);
+      }
+      logits[j] = dot * double(scale);
+      if (logits[j] > m) m = logits[j];
+    }
+    double l = 0.0;
+    std::vector<double> out(kD, 0.0);
+    for (int j = 0; j < kv_len; ++j) {
+      double w = std::exp(logits[j] - m);
+      l += w;
+      for (int d = 0; d < kD; ++d) out[d] += w * double(v_hat[j][d]);
+    }
+    std::vector<float> res(kD);
+    for (int d = 0; d < kD; ++d) res[d] = float(out[d] / l);
+    return res;
+  };
+  auto check_vs_oracle = [&](const char* label, int q_tok_start, int n_q, int kv_len,
+                             bool causal, double min_cos_recon, float max_abs_recon) -> bool {
+    const size_t n_elems = static_cast<size_t>(n_q) * kHq * kD;
+    std::vector<__half> got(n_elems), unq(n_elems);
+    CHECK_OK(onecat_memcpy_d2h_async(got.data(), d_out_tq4, n_elems * 2, st));
+    CHECK_OK(onecat_memcpy_d2h_async(unq.data(), d_out_fp16, n_elems * 2, st));
+    CHECK_OK(onecat_stream_sync(st));
+    double dot_r = 0.0, na_r = 0.0, nb_r = 0.0, dot_u = 0.0, na_u = 0.0, nb_u = 0.0;
+    float max_abs = 0.0f;
+    int nans = 0;
+    // Check sample of rows (all rows if n_q <= 8, else first 4 + last 4)
+    for (int qi = 0; qi < n_q; ++qi) {
+      if (n_q > 8 && qi >= 4 && qi < n_q - 4) continue;
+      int cur_kv = causal ? std::min(kv_len, q_tok_start + qi + 1) : kv_len;
+      for (int qh = 0; qh < kHq; ++qh) {
+        auto ref = cpu_attn_row(q_tok_start + qi, qh, cur_kv);
+        for (int d = 0; d < kD; ++d) {
+          size_t idx = (static_cast<size_t>(qi) * kHq + qh) * kD + d;
+          float fg = __half2float(got[idx]);
+          float fu = __half2float(unq[idx]);
+          if (!std::isfinite(fg)) ++nans;
+          max_abs = std::max(max_abs, std::fabs(fg - ref[d]));
+          dot_r += double(fg) * double(ref[d]); na_r += double(fg) * fg; nb_r += double(ref[d]) * ref[d];
+          dot_u += double(fg) * double(fu); na_u += double(fg) * fg; nb_u += double(fu) * fu;
+        }
+      }
+    }
+    const double cos_r = dot_r / (std::sqrt(na_r * nb_r) + 1e-12);
+    const double cos_u = dot_u / (std::sqrt(na_u * nb_u) + 1e-12);
+    std::printf("       [%s] recon_oracle(cos=%.6f max_abs=%.2e) vs_fp16(cos=%.6f) nans=%d\n",
+                label, cos_r, max_abs, cos_u, nans);
     CHECK_TRUE(nans == 0, "TQ4-NC produced non-finite output");
-    CHECK_TRUE(cos_sim >= min_cos, "TQ4-NC cosine below threshold");
-    return nans == 0 && cos_sim >= min_cos;
+    CHECK_TRUE(cos_r >= min_cos_recon && max_abs <= max_abs_recon,
+               "TQ4-NC kernel mismatch vs reconstructed-cache FP32 oracle");
+    return nans == 0 && cos_r >= min_cos_recon && max_abs <= max_abs_recon;
   };
 
-  // 1. Prefill (v37 128x128 Q/O-Hadamard FA2)
+  // B1. One-valid-key fixture (seq_len=1 -> output MUST equal reconstructed V_hat[0] regardless of Q!)
+  std::vector<int32_t> h_seq1{1}, h_qsl1{0, 1};
+  CHECK_OK(onecat_memcpy_h2d_async(d_seq, h_seq1.data(), 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_qsl, h_qsl1.data(), 8, st));
   OnecatPagedAttnDesc pa_fp16{};
   pa_fp16.q = d_q_fp16; pa_fp16.k_cache = d_kc_fp16; pa_fp16.v_cache = d_vc_fp16;
   pa_fp16.block_table = static_cast<const int32_t*>(d_bt);
@@ -5800,29 +5963,38 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   pa_fp16.query_start_loc = static_cast<const int32_t*>(d_qsl);
   pa_fp16.output = d_out_fp16; pa_fp16.workspace = d_ws;
   pa_fp16.workspace_bytes = 64 * 1024 * 1024;
-  pa_fp16.num_seqs = 1; pa_fp16.num_tokens = kT; pa_fp16.max_blocks_per_seq = kPages;
+  pa_fp16.num_seqs = 1; pa_fp16.num_tokens = 1; pa_fp16.max_blocks_per_seq = kPages;
   pa_fp16.num_q_heads = kHq; pa_fp16.num_kv_heads = kHkv; pa_fp16.head_dim = kD;
-  pa_fp16.block_size = kBlk; pa_fp16.max_q_len = kT; pa_fp16.max_kv_len = kT;
+  pa_fp16.block_size = kBlk; pa_fp16.max_q_len = 1; pa_fp16.max_kv_len = 1;
   pa_fp16.softmax_scale = scale; pa_fp16.is_causal = true; pa_fp16.kv_codec = ONECAT_KV_FP16;
-  CHECK_OK(onecat_paged_attention(sess, &pa_fp16, st));
-
   OnecatPagedAttnDesc pa_tq4 = pa_fp16;
   pa_tq4.q = d_q_tq4; pa_tq4.k_cache = d_kc_tq4; pa_tq4.v_cache = d_vc_tq4;
   pa_tq4.k_scales = d_ks_tq4; pa_tq4.v_scales = d_vs_tq4;
   pa_tq4.output = d_out_tq4; pa_tq4.kv_codec = ONECAT_KV_TQ4_NC;
-  CHECK_OK(onecat_paged_attention(sess, &pa_tq4, st));
-  bool ok = check_cos("v37_fa2_prefill_512", kT * kHq * kD, 0.990);
-
-  // 2. Paged Decode (q_len=1, kv_len=512)
-  std::vector<int32_t> h_qsl1{0, 1};
-  CHECK_OK(onecat_memcpy_h2d_async(d_qsl, h_qsl1.data(), 8, st));
-  pa_fp16.num_tokens = 1; pa_fp16.max_q_len = 1;
-  pa_tq4.num_tokens = 1; pa_tq4.max_q_len = 1;
   CHECK_OK(onecat_paged_attention(sess, &pa_fp16, st));
   CHECK_OK(onecat_paged_attention(sess, &pa_tq4, st));
-  ok &= check_cos("paged_decode_512", kHq * kD, 0.990);
+  ok &= check_vs_oracle("one_valid_key_v0", 0, 1, 1, false, 0.9999, 5e-3f);
 
-  // 3. QSA Sparse Decode (Q/O-Hadamard split-K with workspace)
+  // B2. v37 128x128 Q/O-Hadamard FA2 Prefill (T=512, non-monotonic block table!)
+  std::vector<int32_t> h_seq512{512}, h_qsl512{0, 512};
+  CHECK_OK(onecat_memcpy_h2d_async(d_seq, h_seq512.data(), 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_qsl, h_qsl512.data(), 8, st));
+  pa_fp16.num_tokens = 512; pa_fp16.max_q_len = 512; pa_fp16.max_kv_len = 512;
+  pa_tq4.num_tokens = 512; pa_tq4.max_q_len = 512; pa_tq4.max_kv_len = 512;
+  CHECK_OK(onecat_paged_attention(sess, &pa_fp16, st));
+  CHECK_OK(onecat_paged_attention(sess, &pa_tq4, st));
+  ok &= check_vs_oracle("v37_fa2_prefill_512", 0, 512, 512, true, 0.9995, 1.5e-2f);
+
+  // B3. Paged Decode on tail length T=513 (non-monotonic block table + 1-token tail page!)
+  CHECK_OK(onecat_memcpy_h2d_async(d_seq, h_seq.data(), 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_qsl, h_qsl1.data(), 8, st));
+  pa_fp16.num_tokens = 1; pa_fp16.max_q_len = 1; pa_fp16.max_kv_len = kT;
+  pa_tq4.num_tokens = 1; pa_tq4.max_q_len = 1; pa_tq4.max_kv_len = kT;
+  CHECK_OK(onecat_paged_attention(sess, &pa_fp16, st));
+  CHECK_OK(onecat_paged_attention(sess, &pa_tq4, st));
+  ok &= check_vs_oracle("paged_decode_513_tail", 0, 1, kT, false, 0.9999, 5e-3f);
+
+  // B4. QSA Sparse Decode (multi-split AND single-split on T=513 tail!)
   void *d_topk = nullptr, *d_t2s = nullptr, *d_qpos = nullptr;
   std::vector<int32_t> h_topk(kPages), h_t2s{0}, h_qpos{kT - 1};
   for (int32_t p = 0; p < kPages; ++p) h_topk[p] = p;
@@ -5846,21 +6018,39 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   qs_fp16.max_blocks_per_seq = kPages; qs_fp16.num_q_heads = kHq;
   qs_fp16.num_kv_heads = kHkv; qs_fp16.head_dim = kD; qs_fp16.block_size = kBlk;
   qs_fp16.softmax_scale = scale; qs_fp16.kv_codec = ONECAT_KV_FP16;
-  CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_fp16, st));
-
   OnecatQsaSparseAttnDesc qs_tq4 = qs_fp16;
   qs_tq4.q = d_q_tq4; qs_tq4.k_cache = d_kc_tq4; qs_tq4.v_cache = d_vc_tq4;
   qs_tq4.k_scales = d_ks_tq4; qs_tq4.v_scales = d_vs_tq4;
   qs_tq4.output = d_out_tq4; qs_tq4.kv_codec = ONECAT_KV_TQ4_NC;
+  CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_fp16, st));
   CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_tq4, st));
-  ok &= check_cos("qsa_sparse_splitk_512", kHq * kD, 0.990);
+  ok &= check_vs_oracle("qsa_sparse_splitk_513", 0, 1, kT, false, 0.9999, 5e-3f);
 
-  // Also test single-split path (workspace == nullptr)
   qs_fp16.workspace = nullptr; qs_fp16.workspace_bytes = 0;
   qs_tq4.workspace = nullptr; qs_tq4.workspace_bytes = 0;
   CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_fp16, st));
   CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_tq4, st));
-  ok &= check_cos("qsa_sparse_1split_512", kHq * kD, 0.990);
+  ok &= check_vs_oracle("qsa_sparse_1split_513", 0, 1, kT, false, 0.9999, 5e-3f);
+
+  // C. Negative fail-closed tests: head_dim=128 & invalid codec discriminant must fail cleanly!
+  OnecatPagedAttnDesc bad_pa = pa_tq4;
+  bad_pa.head_dim = 128;
+  CHECK_TRUE(onecat_paged_attention(sess, &bad_pa, st) == ONECAT_ERR_UNSUPPORTED,
+             "TQ4-NC paged_attention must reject head_dim=128");
+  OnecatQsaSparseAttnDesc bad_qs = qs_tq4;
+  bad_qs.head_dim = 128;
+  CHECK_TRUE(onecat_qsa_sparse_attention(sess, &bad_qs, st) == ONECAT_ERR_UNSUPPORTED,
+             "TQ4-NC qsa_sparse_attention must reject head_dim=128");
+  OnecatQsaSparseAttnDesc bad_disc = qs_tq4;
+  bad_disc.kv_codec = static_cast<OnecatKvCodec>(99);
+  CHECK_TRUE(onecat_qsa_sparse_attention(sess, &bad_disc, st) == ONECAT_ERR_UNSUPPORTED,
+             "qsa_sparse_attention must reject invalid kv_codec discriminant");
+
+  // Verify backend capability bit ONECAT_CAP_KV_TQ4_NC is advertised
+  OnecatBackendInfo binfo{};
+  CHECK_OK(onecat_query_backend_info(&binfo));
+  CHECK_TRUE((binfo.caps_mask & ONECAT_CAP_KV_TQ4_NC) != 0u,
+             "lib1cat_sm70.so must advertise ONECAT_CAP_KV_TQ4_NC");
 
   for (void* p : {d_q_fp16, d_k_fp16, d_q_tq4, d_k_tq4, d_v, d_wn, d_cs,
                   d_pos, d_slots, d_bt, d_seq, d_qsl, d_kc_fp16, d_vc_fp16,
@@ -5873,7 +6063,8 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool tq4_only = (argc > 1 && std::strcmp(argv[1], "--tq4-only") == 0);
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_attn_ssm_spec.\n");
@@ -5889,23 +6080,27 @@ int main() {
   OnecatStream st = onecat_session_compute_stream(sess);
 
   bool ok = true;
-  ok &= test_rope_init_fp64_cache(sess, st);
-  ok &= test_qk_norm_rope_kv_write(sess, st);
-  ok &= test_qk_norm_mrope_kv_write(sess, st);
-  ok &= test_paged_attention_all(sess, st);
-  ok &= test_qsa_index_score(sess, st);
-  ok &= test_gdn_split_and_forward(sess, st);
-  ok &= test_gdn_spec_verify(sess, st);
-  ok &= test_gdn_verify_3in1_f32_scratch(sess, st);
-  ok &= test_gdn_chunked_wy_prefill(sess, st);
-  ok &= test_argmax_and_sampler(sess, st);
-  ok &= test_tp_argmax_split_concat(sess, st);
-  ok &= test_penalties_mask_topk_and_spec_rejection(sess, st);
-  ok &= test_decode_ring_advance(sess, st);
-  ok &= test_qsa_batched_b1_to_16_and_dflash_g4(sess, st);
-  ok &= test_dcp_sharded_attention_and_lse_combine(sess, st);
-  ok &= test_seeds_minp_and_full_vocab_logprobs(sess, st);
-  ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
+  if (tq4_only) {
+    ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
+  } else {
+    ok &= test_rope_init_fp64_cache(sess, st);
+    ok &= test_qk_norm_rope_kv_write(sess, st);
+    ok &= test_qk_norm_mrope_kv_write(sess, st);
+    ok &= test_paged_attention_all(sess, st);
+    ok &= test_qsa_index_score(sess, st);
+    ok &= test_gdn_split_and_forward(sess, st);
+    ok &= test_gdn_spec_verify(sess, st);
+    ok &= test_gdn_verify_3in1_f32_scratch(sess, st);
+    ok &= test_gdn_chunked_wy_prefill(sess, st);
+    ok &= test_argmax_and_sampler(sess, st);
+    ok &= test_tp_argmax_split_concat(sess, st);
+    ok &= test_penalties_mask_topk_and_spec_rejection(sess, st);
+    ok &= test_decode_ring_advance(sess, st);
+    ok &= test_qsa_batched_b1_to_16_and_dflash_g4(sess, st);
+    ok &= test_dcp_sharded_attention_and_lse_combine(sess, st);
+    ok &= test_seeds_minp_and_full_vocab_logprobs(sess, st);
+    ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
+  }
 
   onecat_session_destroy(sess);
 
