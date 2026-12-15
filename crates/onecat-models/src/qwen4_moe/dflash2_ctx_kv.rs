@@ -37,6 +37,7 @@ impl Qwen4DFlash2Shared {
         rms_eps: f32,
         d_workspace: &DeviceBuffer,
         num_tokens: i32,
+        max_q_len: i32,
         positions_ptr: DevicePtr,
         slot_mapping_ptr: DevicePtr,
         stream: OnecatStream,
@@ -90,8 +91,11 @@ impl Qwen4DFlash2Shared {
                 stream,
             )?;
 
+            let allow_qpn8_ctx =
+                qwen4_allow_qpn8_ctx_gemm(scratch.allow_global_bss, sub_t, max_q_len);
+
             // Project fc [2048, 10240] + BF16-RNE RMSNorm(hidden_norm) -> d_ctx_hidden [sub_t, 2048]
-            let m8_fc = if scratch.allow_global_bss {
+            let m8_fc = if allow_qpn8_ctx {
                 self.m8_fc.as_ref()
             } else {
                 None
@@ -126,11 +130,9 @@ impl Qwen4DFlash2Shared {
             // Fast 2-launch fused 5-layer context KV path for unscaled FP16 MTP_SYNC:
             //   1) Single 80-CTA QPN8 GEMM [sub_t, H] -> [sub_t, 5 * 2 * kv_dim]
             //   2) Single 5-layer K-Norm + NeoX RoPE + KV cache write
-            // Uses `d_ctx_kv_all` when sized (preserving exact CUDA Graph pointers) and falls
-            // back to idle `ws_ptr` for larger prefill chunks (`sub_t <= 512`) or Prefill Lane.
+            // Strictly gated on decode/verify (`allow_qpn8_ctx`) so prefill chunks always use FP16.
             if !kv_codec_kind.has_scales()
-                && sub_t <= 512
-                && qwen4_allow_qpn8_ctx_gemm(scratch.allow_global_bss, sub_t)
+                && allow_qpn8_ctx
                 && self.num_layers == 5
                 && self.head_dim == 128
                 && let Some(pw) = self.m8_all_ctx_kv.as_ref()
@@ -208,10 +210,7 @@ impl Qwen4DFlash2Shared {
             for d in 0..self.num_layers {
                 let l = &self.layers[d];
                 let mut kv_fused = false;
-                if sub_t <= 512
-                    && qwen4_allow_qpn8_ctx_gemm(scratch.allow_global_bss, sub_t)
-                    && let Some(ref pw) = l.m8_kv_ctx
-                {
+                if allow_qpn8_ctx && let Some(ref pw) = l.m8_kv_ctx {
                     let outs_arr = [
                         DeviceMutPtr::from_buf(scratch.d_draft_k),
                         DeviceMutPtr::from_buf(scratch.d_draft_v),
@@ -238,6 +237,7 @@ impl Qwen4DFlash2Shared {
                 }
                 if !kv_fused
                     && sub_t <= 8
+                    && max_q_len <= 8
                     && let (
                         LinearWeight::Fp16 {
                             weight: kw,
@@ -354,6 +354,7 @@ impl Qwen4MoeRank {
         &self,
         sess: &Session,
         num_tokens: i32,
+        max_q_len: i32,
         positions_ptr: DevicePtr,
         slot_mapping_ptr: DevicePtr,
         stream: OnecatStream,
@@ -369,6 +370,7 @@ impl Qwen4MoeRank {
             self.shared.rms_eps,
             &self.scratch.d_workspace,
             num_tokens,
+            max_q_len,
             positions_ptr,
             slot_mapping_ptr,
             stream,

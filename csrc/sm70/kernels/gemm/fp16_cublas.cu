@@ -524,11 +524,26 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
     cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
         sizeof(ws_bytes));
+    const uint32_t red_mask =
+        CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask,
+        sizeof(red_mask));
     constexpr int kMax = 64;
     cublasLtMatmulHeuristicResult_t res[kMax];
     int nFound = 0;
-    cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC, d.layC,
-                                   pref, kMax, res, &nFound);
+    if (cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC,
+                                       d.layC, pref, kMax, res, &nFound) !=
+            CUBLAS_STATUS_SUCCESS ||
+        nFound <= 0) {
+      const uint32_t all_red = CUBLASLT_REDUCTION_SCHEME_MASK;
+      cublasLtMatmulPreferenceSetAttribute(
+          pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &all_red,
+          sizeof(all_red));
+      nFound = 0;
+      cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC,
+                                     d.layC, pref, kMax, res, &nFound);
+    }
     cublasLtMatmulPreferenceDestroy(pref);
 
     if (nFound > 0) {
@@ -716,7 +731,7 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     const float beta = desc->beta;
     const int cur_dev = onecat::sm70::resolve_device(sess, stream);
     const bool use_lt = !desc->out_fp32 && beta == 0.0f && desc->m >= 9 &&
-                        desc->n >= 64 && desc->k >= 64 &&
+                        desc->n >= 8 && desc->k >= 64 &&
                         (desc->n & 7) == 0 && (desc->k & 7) == 0;
     if (!(use_lt &&
           try_fp16_cublaslt_tn(sess, cur_dev, desc->n, desc->m, desc->k, alpha,

@@ -240,6 +240,9 @@ pub struct CompletionRequest {
     pub logprobs: Option<CompletionLogprobsParam>,
     pub top_logprobs: Option<usize>,
     pub n: Option<usize>,
+    pub echo: Option<bool>,
+    pub suffix: Option<String>,
+    pub best_of: Option<usize>,
     pub return_token_ids: Option<bool>,
 }
 
@@ -514,41 +517,45 @@ pub(crate) fn inject_constraint_instruction(
 /// Derives per-choice seeds (`base + choice_idx`) for `n >= 1` choices.
 /// Uses the caller's explicit `base_seed` deterministically, or a fresh random base when omitted.
 pub fn derive_choice_seeds(base_seed: Option<u64>, n: usize) -> Vec<u64> {
-    let count = n.clamp(1, 16);
+    let count = n.clamp(1, crate::sampling_defaults::MAX_CHOICES_N);
     let base = base_seed.unwrap_or_else(crate::sampling_defaults::random_request_seed);
     (0..count).map(|i| base.wrapping_add(i as u64)).collect()
 }
 
-/// Formats a single sampled token's logprobs entry for OpenAI Chat Completions using a caller decoder.
+/// Formats a single sampled token's logprobs entry for OpenAI Chat Completions using a caller
+/// decoder that yields `(raw_label, raw_content_bytes)` (`None` bytes for special tokens).
 pub(crate) fn format_chat_token_logprob_with(
     tok: &TokenOutput,
-    mut decode_token: impl FnMut(i32) -> String,
+    mut decode_token: impl FnMut(i32) -> (String, Option<Vec<u8>>),
 ) -> Option<Value> {
     let lp = tok.logprob_info.as_ref()?;
     let top_list: Vec<Value> = lp
         .top_logprobs
         .iter()
         .map(|&(tid, v)| {
-            let s = decode_token(tid);
-            json!({ "token": s, "logprob": v, "bytes": s.as_bytes().to_vec() })
+            let (s, bytes) = decode_token(tid);
+            json!({ "token": s, "logprob": v, "bytes": bytes })
         })
         .collect();
-    let chosen_tok = if tok.token_id >= 0 {
+    let (chosen_tok, chosen_bytes) = if tok.token_id >= 0 {
         decode_token(tok.token_id)
     } else {
-        tok.text_delta.clone()
+        (
+            tok.text_delta.clone(),
+            Some(tok.text_delta.as_bytes().to_vec()),
+        )
     };
     Some(json!({
         "token": chosen_tok,
         "logprob": lp.logprob,
-        "bytes": chosen_tok.as_bytes().to_vec(),
+        "bytes": chosen_bytes,
         "top_logprobs": top_list,
     }))
 }
 
 /// Formats a single sampled token's logprobs entry for OpenAI Chat Completions (sync & SSE).
 pub(crate) fn format_chat_token_logprob(engine: &OnecatEngine, tok: &TokenOutput) -> Option<Value> {
-    format_chat_token_logprob_with(tok, |tid| engine.decode_raw(&[tid]).unwrap_or_default())
+    format_chat_token_logprob_with(tok, |tid| engine.decode_token_with_raw_bytes(tid))
 }
 
 /// Builds the per-token `{ token_str: logprob }` map for OpenAI `/v1/completions` `top_logprobs`.
@@ -656,7 +663,7 @@ pub(crate) async fn collect_chat_handle(
         want_logprobs,
         want_token_ids,
         t_submit,
-        |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
+        |tid| engine.decode_token_with_raw_bytes(tid),
     )
     .await
 }
@@ -667,7 +674,7 @@ pub(crate) async fn collect_chat_handle_with(
     want_logprobs: bool,
     want_token_ids: bool,
     t_submit: Instant,
-    mut decode: impl FnMut(i32) -> String,
+    mut decode: impl FnMut(i32) -> (String, Option<Vec<u8>>),
 ) -> CollectedChatChoice {
     let mut out = CollectedChatChoice::default();
     while let Some(tok) = handle.next_token().await {
@@ -718,6 +725,7 @@ pub(crate) async fn collect_completion_handle(
     metrics: Arc<ServeMetrics>,
     want_logprobs: bool,
     want_token_ids: bool,
+    initial_offset: usize,
     t_submit: Instant,
 ) -> CollectedCompletionChoice {
     collect_completion_handle_with(
@@ -725,6 +733,7 @@ pub(crate) async fn collect_completion_handle(
         metrics,
         want_logprobs,
         want_token_ids,
+        initial_offset,
         t_submit,
         |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
         |ids| engine.decode(ids).unwrap_or_default(),
@@ -732,17 +741,19 @@ pub(crate) async fn collect_completion_handle(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn collect_completion_handle_with(
     mut handle: GenerationHandle,
     metrics: Arc<ServeMetrics>,
     want_logprobs: bool,
     want_token_ids: bool,
+    initial_offset: usize,
     t_submit: Instant,
     mut raw: impl FnMut(i32) -> String,
     mut slice: impl FnMut(&[i32]) -> String,
 ) -> CollectedCompletionChoice {
     let mut out = CollectedCompletionChoice::default();
-    let mut offset_tracker = CompletionOffsetTracker::new();
+    let mut offset_tracker = CompletionOffsetTracker::with_initial_offset(initial_offset);
     while let Some(tok) = handle.next_token().await {
         observe_tok_timing(
             &metrics,

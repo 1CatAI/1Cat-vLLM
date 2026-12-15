@@ -32,6 +32,7 @@ pub mod pack_vision;
 pub mod pack_wna16;
 mod pack_wna16_pack;
 mod pack_wna16_unpack;
+pub mod preflight;
 pub mod rebalance_pp;
 pub mod safetensors;
 mod slice_io;
@@ -59,7 +60,7 @@ pub use gguf::{
 pub use gguf_pack::{
     GGUF_TOKENIZER_SCHEMA_VERSION, detect_stale_gguf_tokenizer_pack,
     is_gguf_pack_tokenizer_current, pack_gguf_to_onecw, pack_gguf_to_onecw_with_dflash2,
-    refresh_gguf_tokenizer_in_pack, synthesize_gguf_tokenizer_json,
+    refresh_gguf_tokenizer_in_pack, synthesize_gguf_config_json, synthesize_gguf_tokenizer_json,
 };
 pub use loader::{
     LoadOptions, LoadTimings, LoadedTensor, WeightArena, resolve_local_ple_sidecar_path,
@@ -90,6 +91,10 @@ pub use pack_vision::{
 pub use pack_wna16::{
     Wna16Config, Wna16Linear, Wna16Method, detect_wna16_config, extract_wna16_linear,
     pack_wna16_to_onecw, prepack_wna16_to_qpn,
+};
+pub use preflight::{
+    ExternalDraftKind, ValidatedOverlays, format_pack_mismatch_error, validate_onecw_pack_for_plan,
+    validate_overlays_for_source,
 };
 pub use rebalance_pp::{
     RebalanceRankSummary, RebalanceStageRequest, RebalanceSummary, rebalance_onecw_pp4,

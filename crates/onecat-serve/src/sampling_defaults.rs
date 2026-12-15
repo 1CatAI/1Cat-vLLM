@@ -9,11 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine as _;
-use onecat_engine::SamplingParams;
 use onecat_engine::request::TokenMaskProvider;
+use onecat_engine::{MAX_TOP_LOGPROBS, SamplingParams};
 use serde_json::Value;
 
 use crate::parsers::ParserFamily;
+
+/// Maximum supported candidate choices (`n`) per OpenAI request.
+pub const MAX_CHOICES_N: usize = 16;
 
 /// Raw client-supplied sampling fields validated before defaults or clamping are applied.
 #[derive(Debug, Default)]
@@ -28,6 +31,9 @@ pub struct SamplingValidationInput<'a> {
     pub logit_bias: Option<&'a HashMap<String, f32>>,
     pub max_tokens: Option<usize>,
     pub n: Option<usize>,
+    pub top_logprobs: Option<usize>,
+    pub logprobs_count: Option<usize>,
+    pub vocab_size: Option<usize>,
 }
 
 /// Parses a client-supplied `logit_bias` key as a non-negative 32-bit integer token ID.
@@ -106,6 +112,14 @@ pub fn validate_sampling_input(inp: &SamplingValidationInput<'_>) -> Result<(), 
                 ));
             }
             let tok_id = parse_logit_bias_token_id(k)?;
+            if let Some(vocab_size) = inp.vocab_size
+                && vocab_size > 0
+                && (tok_id as usize) >= vocab_size
+            {
+                return Err(format!(
+                    "`logit_bias` token ID {tok_id} is out of vocab range [0, {vocab_size})"
+                ));
+            }
             if let Some(prev_key) = seen.insert(tok_id, k) {
                 return Err(format!(
                     "`logit_bias` contains duplicate entries for token ID {tok_id} (keys '{prev_key}' and '{k}')"
@@ -116,8 +130,48 @@ pub fn validate_sampling_input(inp: &SamplingValidationInput<'_>) -> Result<(), 
     if inp.max_tokens == Some(0) {
         return Err("`max_tokens` must be >= 1 (got 0)".to_string());
     }
-    if inp.n == Some(0) {
-        return Err("`n` must be >= 1 (got 0)".to_string());
+    if let Some(n) = inp.n
+        && !(1..=MAX_CHOICES_N).contains(&n)
+    {
+        return Err(format!("`n` must be in [1, {MAX_CHOICES_N}] (got {n})"));
+    }
+    if let Some(tlp) = inp.top_logprobs
+        && tlp > MAX_TOP_LOGPROBS
+    {
+        return Err(format!(
+            "`top_logprobs` must be in [0, {MAX_TOP_LOGPROBS}] (got {tlp})"
+        ));
+    }
+    if let Some(lpc) = inp.logprobs_count
+        && lpc > MAX_TOP_LOGPROBS
+    {
+        return Err(format!(
+            "`logprobs` must be in [0, {MAX_TOP_LOGPROBS}] (got {lpc})"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `/v1/completions`-specific compatibility parameters (`suffix`, `best_of`) before
+/// prompt encoding so unsupported non-default options fail fast with HTTP 400.
+pub fn validate_completion_compat(
+    suffix: Option<&str>,
+    best_of: Option<usize>,
+    n: Option<usize>,
+) -> Result<(), String> {
+    if suffix.is_some_and(|s| !s.is_empty()) {
+        return Err("`suffix` is not supported on `/v1/completions`".to_string());
+    }
+    if let Some(best_of) = best_of {
+        let eff_n = n.unwrap_or(1);
+        if best_of < eff_n {
+            return Err(format!("`best_of` ({best_of}) must be >= `n` ({eff_n})"));
+        }
+        if best_of > eff_n {
+            return Err(format!(
+                "`best_of` > `n` is not supported on `/v1/completions` (got best_of={best_of}, n={eff_n})"
+            ));
+        }
     }
     Ok(())
 }
@@ -182,8 +236,8 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         min_p: inp.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
         logit_bias,
         logprobs: want_logprobs,
-        top_logprobs: inp.top_logprobs.unwrap_or(0).min(20),
-        n: inp.n.unwrap_or(1).clamp(1, 16),
+        top_logprobs: inp.top_logprobs.unwrap_or(0).min(MAX_TOP_LOGPROBS),
+        n: inp.n.unwrap_or(1).clamp(1, MAX_CHOICES_N),
     }
 }
 

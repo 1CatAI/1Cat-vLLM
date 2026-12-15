@@ -5,9 +5,9 @@
 use anyhow::Result;
 use onecat_models::{ModelRunner, SpecGpuTiming};
 use onecat_ops::{Event, OnecatStream, Session};
-use onecat_plan::SM70ExecutionPlan;
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, format_tight_capacity_warning};
 use serde::Serialize;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::types::RankInitReport;
 
@@ -246,7 +246,12 @@ pub(super) fn finish_rank_spec_timing(
 }
 
 /// Emits both the READY startup breakdown and the post-load resident KV capacity line.
-pub(super) fn print_ready_and_kv_banner(startup: &StartupBreakdown) {
+pub(super) fn print_ready_and_kv_banner(
+    startup: &StartupBreakdown,
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+) {
     let ver = env!("CARGO_PKG_VERSION");
     println!("[1Cat-vLLM {ver} READY] {}", startup.summary_line());
     println!(
@@ -273,41 +278,38 @@ pub(super) fn print_ready_and_kv_banner(startup: &StartupBreakdown) {
         kv_full_ctx_slots = kv.kv_full_ctx_slots,
         "reconciled post-load resident GPU KV capacity"
     );
+    if let Some(msg) = format_tight_capacity_warning(
+        model_cfg.num_gdn_layers() > 0,
+        plan.enable_prefix_cache,
+        config.max_concurrency > 0,
+        kv.configured_max_concurrency,
+        config.max_context,
+        model_cfg.max_position_embeddings,
+        kv.effective_max_context,
+        kv.prefix_gdn_slots,
+        plan.kv_codec,
+    ) {
+        warn!("{msg}");
+    }
 }
 
-/// Monotonic speculative & regular-decode accounting counters snapshotted inside `EngineStats`.
-/// Every field is strictly monotonic so per-tier bench deltas are exact (`after.delta(&before)`).
+/// Monotonic speculative & regular-decode counters snapshotted inside `EngineStats`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecTelemetryStats {
-    /// Total speculative GPU batch dispatches (`+1` per `MtpRound` GPU step).
     pub spec_batch_rounds: u64,
-    /// Total speculative sequence-rounds (`+1` per sequence in each `MtpRound`).
     pub spec_seq_rounds: u64,
-    /// Exact number of draft tokens proposed by the drafter (`sum(k)` per seq-round).
     pub draft_proposed: u64,
-    /// Exact number of draft tokens accepted by the target BEFORE tail truncation (`sum(j)`).
     pub draft_accepted: u64,
-    /// Exact number of accepted drafts actually delivered to users AFTER EOS/stop/budget trimming.
     pub draft_delivered: u64,
-    /// Pre-truncation verified tokens (`sum(j + 1)`, i.e. accepted drafts + 1 bonus/correction).
     pub verified_tokens: u64,
-    /// User-delivered speculative tokens (`sum(emitted)`, preserves `RSI-0019`).
     pub delivered_tokens: u64,
-    /// Tail tokens trimmed by EOS, stop tokens/strings, `max_tokens`, or `max_context`.
     pub trimmed_tokens: u64,
-    /// Sequence-rounds bucketed by active draft width `k` (`index = k - 1` for `k in 1..=8`).
     pub rounds_by_k: [u64; 8],
-    /// Speculative GPU batch rounds bucketed by active draft width `k` (`index = k - 1`).
     pub batch_rounds_by_k: [u64; 8],
-    /// Active sequence-count histogram for speculative GPU rounds (`1..=64`; index `0` = `>64`).
     pub spec_active_batch_hist: [u64; 65],
-    /// Summed coordinator wall time (microseconds) across speculative GPU batch rounds only.
     pub spec_round_wall_us: u64,
-    /// Pure non-speculative regular decode GPU steps (`prefill_tokens == 0 && decode_tokens > 0`).
     pub regular_decode_steps: u64,
-    /// Tokens delivered by pure non-speculative regular decode steps.
     pub regular_decode_tokens: u64,
-    /// Summed coordinator wall time (microseconds) across pure regular decode GPU steps.
     pub regular_decode_wall_us: u64,
     /// Active sequence-count histogram for pure regular decode GPU steps (`1..=64`; `0` = `>64`).
     pub regular_decode_batch_hist: [u64; 65],

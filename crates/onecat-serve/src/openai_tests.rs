@@ -175,7 +175,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     )
     .await;
     assert_eq!(chat_zero.finish, None);
@@ -189,6 +189,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         Arc::clone(&metrics),
         false,
         false,
+        0,
         Instant::now(),
         |_| String::new(),
         |_| String::new(),
@@ -208,7 +209,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     )
     .await;
     assert_eq!(chat_partial.finish, None);
@@ -223,6 +224,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         Arc::clone(&metrics),
         false,
         false,
+        0,
         Instant::now(),
         |_| String::new(),
         |_| String::new(),
@@ -244,7 +246,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     )
     .await;
     assert_eq!(chat_stop.finish, Some(FinishReason::Stop));
@@ -260,6 +262,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         Arc::clone(&metrics),
         false,
         false,
+        0,
         Instant::now(),
         |_| String::new(),
         |_| String::new(),
@@ -310,7 +313,7 @@ async fn test_rsi0011_nonstream_multi_choice_anthropic_eof_503_and_client_cancel
             false,
             false,
             Instant::now(),
-            |_| String::new(),
+            |_| (String::new(), None),
         )
     }))
     .await;
@@ -357,6 +360,7 @@ async fn test_rsi0011_nonstream_multi_choice_anthropic_eof_503_and_client_cancel
             Arc::clone(&metrics),
             false,
             false,
+            0,
             Instant::now(),
             |_| String::new(),
             |_| String::new(),
@@ -424,7 +428,7 @@ async fn test_rsi0011_nonstream_multi_choice_anthropic_eof_503_and_client_cancel
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     ));
     assert!(fut.as_mut().now_or_never().is_none());
     assert!(!cancel.is_cancelled());

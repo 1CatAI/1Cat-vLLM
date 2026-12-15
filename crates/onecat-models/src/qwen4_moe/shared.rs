@@ -250,21 +250,40 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) sp_hc_graph_safe: bool,
 }
 
-/// Returns `true` when `run_skinny_*_single_pass` is free of cross-stream process-global
-/// `__device__` BSS contention: always allowed on Main Path (`allow_global_bss == true`), and on
-/// the concurrent Same-GPU Mini-PD Prefill Lane (`allow_global_bss == false`) only for
-/// `num_tokens > 16` (where `moe_router_m512` + workspace-backed `w2_ws` use zero static BSS).
+/// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /
+/// speculative-verify steps (`allow_global_bss && max_q_len <= 8 && 1 <= num_tokens <= 512`),
+/// never on multi-token prefill chunks (`max_q_len > 8`) or concurrent `PrefillLane` chunks,
+/// so all prefill chunk sizes (`16, 112, 512, 1024, 2032, 4096`) share the exact same
+/// zero-BSS prefill MoE path (FP16 router + FP16 shared expert + FP32 SwiGLU).
 #[inline]
-pub(super) fn qwen4_allow_skinny_single_pass_moe(allow_global_bss: bool, num_tokens: i32) -> bool {
-    num_tokens > 0 && num_tokens <= 512 && (allow_global_bss || num_tokens > 16)
+pub(super) fn qwen4_allow_skinny_single_pass_moe(
+    allow_global_bss: bool,
+    num_tokens: i32,
+    max_q_len: i32,
+) -> bool {
+    allow_global_bss && max_q_len <= 8 && num_tokens > 0 && num_tokens <= 512
 }
 
-/// Returns `true` when `gemm_int8_qpn8_sm70` is safe from cross-stream global BSS contention
-/// (`g_qpn8_ctask_*` for `m <= 8` and `g_qpn8_wmma_*` for `9 <= m <= 64`). For `65..=512`,
-/// `onecat_gemm_int8_qpn8_sm70` dispatches the zero-BSS `dense_tiled_hmma` path.
+/// Returns `true` when QPN8 INT8-quantized DFlash2 context KV projections (`m8_fc`,
+/// `m8_all_ctx_kv`, `m8_kv_ctx`) are eligible: strictly on Main Path decode / speculative-verify
+/// steps (`allow_global_bss && max_q_len <= 8 && 1 <= num_tokens <= 512`), never on multi-token
+/// prefill chunks (`max_q_len > 8`) or concurrent `PrefillLane` chunks, so `PrefillLane`
+/// (`sub_t <= 512`) and Main Path (`sub_t <= 1024`) populate bit-identical FP16 DFlash2 context KV.
 #[inline]
-pub(super) fn qwen4_allow_qpn8_ctx_gemm(allow_global_bss: bool, num_tokens: i32) -> bool {
-    allow_global_bss || num_tokens > 64
+pub(super) fn qwen4_allow_qpn8_ctx_gemm(
+    allow_global_bss: bool,
+    num_tokens: i32,
+    max_q_len: i32,
+) -> bool {
+    allow_global_bss && max_q_len <= 8 && num_tokens > 0 && num_tokens <= 512
+}
+
+/// Returns `true` when 1-hop TP4 HCX (`p2p_ll`) is eligible on Main Path: strictly on decode /
+/// speculative-verify steps (`max_q_len <= 8`), never on multi-token prefill chunks (`max_q_len > 8`),
+/// so pre-SP layers (`Layer 0`) at `M <= 512` match both `M > 512` and `PrefillLane` bit-for-bit.
+#[inline]
+pub(super) fn qwen4_allow_hc_1hop_tp4(max_q_len: i32) -> bool {
+    max_q_len <= 8
 }
 
 /// Returns `true` when QPN8 INT8-quantized decode projection shortcuts (`m8_in_proj`,
@@ -600,51 +619,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen4_skinny_single_pass_moe_blocks_global_bss_on_prefill_lane() {
-        // Main Path (`allow_global_bss == true`) keeps full 1..=512 fast path (Track A parity).
-        assert!(!qwen4_allow_skinny_single_pass_moe(true, 0));
-        for m in [1, 4, 8, 9, 16, 17, 32, 64, 128, 256, 512] {
-            assert!(
-                qwen4_allow_skinny_single_pass_moe(true, m),
-                "Main Path must allow skinny single-pass MoE at m={m}"
-            );
+    fn qwen4_skinny_single_pass_moe_blocks_prefill_and_prefill_lane() {
+        // Main Path decode/verify (`allow_global_bss == true`, `max_q_len <= 8`) keeps full 1..=512.
+        assert!(!qwen4_allow_skinny_single_pass_moe(true, 0, 1));
+        for q in [1, 4, 8] {
+            for m in [1, 4, 8, 9, 16, 17, 32, 64, 128, 256, 512] {
+                assert!(
+                    qwen4_allow_skinny_single_pass_moe(true, m, q),
+                    "Main Path decode/verify must allow skinny single-pass MoE at m={m}, q={q}"
+                );
+            }
+            assert!(!qwen4_allow_skinny_single_pass_moe(true, 513, q));
         }
-        assert!(!qwen4_allow_skinny_single_pass_moe(true, 513));
 
-        // Concurrent Prefill Lane (`allow_global_bss == false`) MUST skip `m <= 16`
-        // (`g_rsp_done_counter` / `g_rsp_m16_done_counter` / `g_skinny_w2_tile_*` BSS),
-        // while keeping zero-BSS `moe_router_m512` + `w2_ws` for `17..=512`.
-        for m in [0, 1, 4, 8, 9, 15, 16] {
-            assert!(
-                !qwen4_allow_skinny_single_pass_moe(false, m),
-                "Prefill Lane must skip skinny single-pass MoE at m={m}"
-            );
+        // Prefill chunks (`max_q_len > 8`) on Main Path MUST use prefill MoE so 16/112/512
+        // match 1024/2032/4096 bit-identically (RSI-0092).
+        for q in [9, 16, 112, 512] {
+            for m in [16, 64, 112, 256, 512] {
+                assert!(
+                    !qwen4_allow_skinny_single_pass_moe(true, m, q),
+                    "Prefill must skip skinny single-pass MoE at m={m}, q={q}"
+                );
+            }
         }
-        for m in [17, 32, 64, 128, 256, 512] {
-            assert!(
-                qwen4_allow_skinny_single_pass_moe(false, m),
-                "Prefill Lane should keep zero-BSS skinny single-pass MoE at m={m}"
-            );
+
+        // Concurrent Prefill Lane (`allow_global_bss == false`) MUST always use zero-BSS prefill MoE.
+        for q in [1, 8, 16, 512] {
+            for m in [0, 1, 8, 16, 17, 64, 256, 512, 513] {
+                assert!(
+                    !qwen4_allow_skinny_single_pass_moe(false, m, q),
+                    "Prefill Lane must skip skinny single-pass MoE at m={m}, q={q}"
+                );
+            }
         }
-        assert!(!qwen4_allow_skinny_single_pass_moe(false, 513));
     }
 
     #[test]
-    fn qwen4_qpn8_ctx_gemm_blocks_m_le_64_on_prefill_lane() {
-        for m in [1, 8, 16, 32, 64, 65, 128, 256] {
-            assert!(qwen4_allow_qpn8_ctx_gemm(true, m));
+    fn qwen4_qpn8_ctx_gemm_blocks_prefill_and_prefill_lane() {
+        // Main Path decode/verify MTP_SYNC (`max_q_len <= 8`, `m <= 512`) keeps QPN8 fast path.
+        for q in [1, 6, 8] {
+            for m in [1, 8, 16, 32, 64, 128, 256, 512] {
+                assert!(qwen4_allow_qpn8_ctx_gemm(true, m, q));
+            }
+            assert!(!qwen4_allow_qpn8_ctx_gemm(true, 0, q));
+            assert!(!qwen4_allow_qpn8_ctx_gemm(true, 513, q));
         }
-        for m in [1, 8, 9, 16, 32, 64] {
-            assert!(
-                !qwen4_allow_qpn8_ctx_gemm(false, m),
-                "Prefill Lane must skip global-BSS QPN8 GEMM at m={m}"
-            );
+        // Multi-token prefill chunks (`max_q_len > 8`) and Prefill Lane (`allow_global_bss == false`)
+        // MUST use FP16 context KV so 512-token and 1024-token chunks match bit-identically.
+        for q in [9, 16, 112, 512, 1024] {
+            for m in [16, 64, 112, 256, 512] {
+                assert!(!qwen4_allow_qpn8_ctx_gemm(true, m, q));
+            }
         }
-        for m in [65, 128, 256, 512] {
-            assert!(
-                qwen4_allow_qpn8_ctx_gemm(false, m),
-                "Prefill Lane can use zero-BSS dense_tiled_hmma QPN8 at m={m}"
-            );
+        for q in [1, 8, 512] {
+            for m in [1, 8, 16, 64, 65, 128, 256, 512] {
+                assert!(!qwen4_allow_qpn8_ctx_gemm(false, m, q));
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_hc_1hop_tp4_blocks_multi_token_prefill() {
+        for q in [1, 2, 4, 6, 8] {
+            assert!(qwen4_allow_hc_1hop_tp4(q));
+        }
+        for q in [9, 16, 112, 512, 1024, 4096] {
+            assert!(!qwen4_allow_hc_1hop_tp4(q));
         }
     }
 }

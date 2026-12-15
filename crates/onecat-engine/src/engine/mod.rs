@@ -167,7 +167,7 @@ impl OnecatEngine {
                 usable_gdn_slots,
                 num_prefix_slots,
             );
-            print_ready_and_kv_banner(&startup);
+            print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
             let shared = Arc::new(SharedState::new(EngineStats {
                 ready_secs: startup.total_ready_s,
@@ -414,7 +414,7 @@ impl OnecatEngine {
             usable_gdn_slots,
             num_gdn_prefix_slots,
         );
-        print_ready_and_kv_banner(&startup);
+        print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
         let lane_pool = lane_boot::try_boot_prefill_lane(&mut plan, &devices, &starting.txs);
         let shared = Arc::new(SharedState::new(EngineStats {
@@ -558,6 +558,15 @@ impl OnecatEngine {
         self.tokenizer
             .decode(&ids, false)
             .map_err(|e| anyhow::anyhow!("tokenizer raw decode failed: {e}"))
+    }
+
+    /// Decodes one token ID into `(raw_label, raw_content_bytes)` for OpenAI Chat `logprobs`,
+    /// preserving split-UTF-8 byte fragments and returning `None` bytes for special tokens.
+    pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
+        if token_id < 0 {
+            return (String::new(), None);
+        }
+        crate::scheduler::decode_token_with_raw_bytes(&self.tokenizer, token_id as u32)
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -778,18 +787,4 @@ impl Drop for OnecatEngine {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-/// Derives HuggingFace `mrope_position_deltas = max_coord + 1 - seq_len` from prompt 3D M-RoPE
-/// coordinates for backward-compatible callers of `submit_multimodal_mrope`.
-fn derive_mrope_position_delta(positions: &[[i32; 3]]) -> i32 {
-    if positions.is_empty() {
-        return 0;
-    }
-    let max_coord = positions
-        .iter()
-        .flat_map(|p| p.iter().copied())
-        .max()
-        .unwrap_or(0);
-    max_coord + 1 - positions.len() as i32
 }

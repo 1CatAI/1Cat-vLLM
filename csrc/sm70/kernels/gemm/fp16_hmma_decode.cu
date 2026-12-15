@@ -819,22 +819,28 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
     return check_kernel_launch("fp16_gemv_skinny_sm70_kernel");
   }
 
-  // Batched tiny-N decode (e.g. C8/C16/C32 M=40..256, N=24, K=5120): Volta
-  // HMMA884 when N%8==0 && K%512==0 (8x less L2 A-traffic), else scalar GEMV.
-  if (desc->m > 8 && desc->m <= 256 && desc->n <= 64 && desc->k >= 1024 &&
+  // Batched tiny-N decode & prefill (e.g. GDN in_proj_ba N=16/24 K=2048/5120,
+  // HC inject N=4 K=8192, shared gate N=1 K=2048): Volta HMMA884 when
+  // N%8==0 && K%512==0 (split_k=1 for M>256 so zero scratch & 0-bit row
+  // invariance across all prefill chunk sizes), else scalar FP32 GEMV for
+  // decode (M<=256) and ultra-tiny N<=16 prefill (avoids cublasGemmEx INPLACE
+  // FP16 split-K drift on N<64).
+  if (desc->m > 8 && desc->m <= 65536 && desc->n <= 64 && desc->k >= 1024 &&
       (desc->k & 7) == 0 && aligned16) {
     if ((desc->n & 7) == 0 && (desc->k & 511) == 0) {
       float* tiny_partial = nullptr;
       unsigned int* tiny_done = nullptr;
-      onecat::detail::unwrap_fp16_tiny_n_scratch(sess, &tiny_partial,
-                                                 &tiny_done);
+      if (desc->m <= 256) {
+        onecat::detail::unwrap_fp16_tiny_n_scratch(sess, &tiny_partial,
+                                                   &tiny_done);
+      }
       const int nx = desc->n >> 3;
       const int ny = ceil_div(desc->m, 8);
       const int base_tiles = nx * ny;
       const int groups = desc->k >> 4;
       int split_k = 1;
-      if (tiny_partial != nullptr && tiny_done != nullptr && base_tiles > 0 &&
-          base_tiles <= 64) {
+      if (desc->m <= 256 && tiny_partial != nullptr && tiny_done != nullptr &&
+          base_tiles > 0 && base_tiles <= 64) {
         const int want = std::min<int>(8, std::max<int>(1, 80 / base_tiles));
         for (int cand = want; cand >= 2; --cand) {
           if ((groups % (cand * 32)) == 0) {
@@ -862,21 +868,25 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
       *handled = true;
       return check_kernel_launch("fp16_hmma_tiny_n_sm70_kernel");
     }
-    const dim3 grid(static_cast<unsigned int>(desc->n),
-                    static_cast<unsigned int>(ceil_div(desc->m, 8)));
-    if (desc->out_fp32) {
-      fp16_gemv_tiny_nm8_sm70_kernel<true><<<grid, 256, 0, cu_stream>>>(
-          static_cast<const half*>(desc->a), static_cast<const half*>(desc->b),
-          static_cast<const half*>(desc->bias), desc->c, desc->m, desc->n,
-          desc->k, desc->alpha, desc->beta);
-    } else {
-      fp16_gemv_tiny_nm8_sm70_kernel<false><<<grid, 256, 0, cu_stream>>>(
-          static_cast<const half*>(desc->a), static_cast<const half*>(desc->b),
-          static_cast<const half*>(desc->bias), desc->c, desc->m, desc->n,
-          desc->k, desc->alpha, desc->beta);
+    if (desc->m <= 256 || desc->n <= 16) {
+      const dim3 grid(static_cast<unsigned int>(desc->n),
+                      static_cast<unsigned int>(ceil_div(desc->m, 8)));
+      if (desc->out_fp32) {
+        fp16_gemv_tiny_nm8_sm70_kernel<true><<<grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(desc->a),
+            static_cast<const half*>(desc->b),
+            static_cast<const half*>(desc->bias), desc->c, desc->m, desc->n,
+            desc->k, desc->alpha, desc->beta);
+      } else {
+        fp16_gemv_tiny_nm8_sm70_kernel<false><<<grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(desc->a),
+            static_cast<const half*>(desc->b),
+            static_cast<const half*>(desc->bias), desc->c, desc->m, desc->n,
+            desc->k, desc->alpha, desc->beta);
+      }
+      *handled = true;
+      return check_kernel_launch("fp16_gemv_tiny_nm8_sm70_kernel");
     }
-    *handled = true;
-    return check_kernel_launch("fp16_gemv_tiny_nm8_sm70_kernel");
   }
   return ONECAT_OK;
 }

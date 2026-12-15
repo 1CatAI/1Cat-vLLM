@@ -31,8 +31,16 @@ pub(crate) struct CompletionOffsetTracker {
 }
 
 impl CompletionOffsetTracker {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_initial_offset(text_offset: usize) -> Self {
+        Self {
+            text_offset,
+            pending_utf8_ids: Vec::new(),
+        }
     }
 
     pub(crate) fn next_token_label_and_offset(
@@ -510,6 +518,7 @@ pub(crate) struct MultiCompletionMeta {
     pub(crate) n_per_prompt: usize,
     pub(crate) want_logprobs: bool,
     pub(crate) return_token_ids: bool,
+    pub(crate) echo_prefixes: Vec<String>,
     pub(crate) t_submit: Instant,
     pub(crate) request_timeout: Duration,
     pub(crate) span: ActiveRequestSpan,
@@ -536,10 +545,17 @@ pub(crate) fn stream_multi_completion_sse(
         let created = meta.created;
         let want_logprobs = meta.want_logprobs;
         let return_token_ids = meta.return_token_ids;
+        let echo_prefix = meta
+            .echo_prefixes
+            .get(prompt_idx)
+            .cloned()
+            .filter(|s| !s.is_empty());
+        let initial_offset = echo_prefix.as_deref().map_or(0, |s| s.chars().count());
         let t_submit = meta.t_submit;
         tokio::spawn(async move {
             let mut last_tok_t: Option<Instant> = None;
-            let mut offset_tracker = CompletionOffsetTracker::new();
+            let mut pending_echo = echo_prefix;
+            let mut offset_tracker = CompletionOffsetTracker::with_initial_offset(initial_offset);
             let mut completion_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut error: Option<MultiChoiceError> = None;
@@ -571,6 +587,28 @@ pub(crate) fn stream_multi_completion_sse(
                         {
                             error = Some(MultiChoiceError::CAPACITY_EXCEEDED);
                             break;
+                        }
+                        if let Some(prefix) = pending_echo.take() {
+                            let echo_chunk = CompletionResponse {
+                                id: req_id_c.clone(),
+                                object: "text_completion",
+                                created,
+                                model: model_c.clone(),
+                                choices: vec![CompletionChoice {
+                                    text: prefix,
+                                    index: choice_idx,
+                                    logprobs: None,
+                                    token_ids: None,
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            if let Ok(p) = serde_json::to_string(&echo_chunk)
+                                && tx_c.send(MultiSseMsg::Payload(p)).is_err()
+                            {
+                                handle.cancel();
+                                return;
+                            }
                         }
                         let finish_str = tok.finish_reason.map(FinishReason::as_openai_str);
                         let logprobs = want_logprobs

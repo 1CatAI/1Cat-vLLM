@@ -16,6 +16,7 @@ mod media_parse;
 pub mod media_policy;
 pub mod metrics;
 pub mod openai;
+mod openai_completion_stream;
 mod openai_multi_stream;
 mod openai_stream;
 mod openai_types;

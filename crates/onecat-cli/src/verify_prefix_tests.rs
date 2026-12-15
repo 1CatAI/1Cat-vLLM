@@ -10,7 +10,7 @@ use crate::verify_prefix_fixture::{
 
 use super::{
     ProbeOutcome, check_status_drain, evaluate_real_domain_probe, evaluate_same_chunk_exact,
-    evaluate_synthetic_fixture,
+    evaluate_synthetic_fixture, summarize_real_lp_deltas,
 };
 
 fn mk_probe(cached: u64, id: i64, lp: f64) -> ProbeOutcome {
@@ -136,4 +136,16 @@ fn status_drain_catches_in_flight_or_kv_leak() {
         &mut fails,
     );
     assert_eq!(fails.len(), 1);
+}
+
+#[test]
+fn unpaired_real_lp_deltas_summarize_to_null_instead_of_zero() {
+    assert_eq!(summarize_real_lp_deltas(&[]), None);
+    assert_eq!(summarize_real_lp_deltas(&[None; 6]), None);
+    assert_eq!(json!(summarize_real_lp_deltas(&[None; 6])), json!(null));
+    assert_eq!(summarize_real_lp_deltas(&[Some(0.0)]), Some(0.0));
+    assert_eq!(
+        summarize_real_lp_deltas(&[Some(0.0012), None, Some(0.0145), Some(0.0031)]),
+        Some(0.0145)
+    );
 }

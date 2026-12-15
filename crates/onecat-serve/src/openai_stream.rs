@@ -14,12 +14,10 @@ use serde_json::{Value, json};
 
 use crate::metrics::ActiveRequestGuard;
 use crate::openai::openai_prompt::{KV_CAPACITY_ERR_MSG, KV_CAPACITY_ERR_TYPE};
-use crate::openai_multi_stream::{
-    CompletionOffsetTracker, format_completion_token_logprob_tracked,
-};
+pub(crate) use crate::openai_completion_stream::{CompletionSseMeta, stream_completion_sse};
 use crate::openai_types::{
-    ChatChunkChoice, ChatCompletionChunk, ChatDelta, CompletionChoice, CompletionResponse,
-    OpenAiFunctionCallDelta, OpenAiToolCallDelta, Usage, format_chat_token_logprob,
+    ChatChunkChoice, ChatCompletionChunk, ChatDelta, OpenAiFunctionCallDelta, OpenAiToolCallDelta,
+    Usage, format_chat_token_logprob,
 };
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::{OutputStreamParser, ParsedEvent};
@@ -235,15 +233,34 @@ impl ChatSseDriver {
         frames
     }
 
+    fn emit_usage_chunk(&self, out: &mut Vec<String>) {
+        if !self.include_usage || self.continuous_usage_stats {
+            return;
+        }
+        let chunk = ChatCompletionChunk {
+            id: self.req_id.clone(),
+            object: "chat.completion.chunk",
+            created: self.created,
+            model: self.model.clone(),
+            choices: Vec::new(),
+            usage: Some(Usage::with_cache(
+                self.prompt_tokens,
+                self.cached_tokens,
+                self.completion_tokens,
+            )),
+        };
+        if let Ok(s) = serde_json::to_string(&chunk) {
+            out.push(s);
+        }
+    }
+
     fn flush_truncated(&mut self, frames: &mut Vec<String>) {
         for ev in self.parser.finish_truncated() {
             self.emit_parsed_event(ev, frames);
         }
         let logprobs = self.take_pending_logprobs();
         let token_ids = self.take_pending_token_ids();
-        let emit_usage = self.include_usage || self.continuous_usage_stats;
-        if emit_usage || logprobs.is_some() || token_ids.is_some() {
-            let usage = self.usage_if(emit_usage);
+        if self.continuous_usage_stats || logprobs.is_some() || token_ids.is_some() {
             let chunk = ChatCompletionChunk {
                 id: self.req_id.clone(),
                 object: "chat.completion.chunk",
@@ -261,12 +278,13 @@ impl ChatSseDriver {
                     token_ids,
                     finish_reason: None,
                 }],
-                usage,
+                usage: self.usage_if(self.continuous_usage_stats),
             };
             if let Ok(s) = serde_json::to_string(&chunk) {
                 frames.push(s);
             }
         }
+        self.emit_usage_chunk(frames);
     }
 
     fn take_pending_logprobs(&mut self) -> Option<Value> {
@@ -373,7 +391,7 @@ impl ChatSseDriver {
         } else {
             finish.as_openai_str()
         };
-        let usage = self.usage_if(self.include_usage || self.continuous_usage_stats);
+        let usage = self.usage_if(self.continuous_usage_stats);
         let logprobs = self.take_pending_logprobs();
         let token_ids = self.take_pending_token_ids();
         let chunk = ChatCompletionChunk {
@@ -398,6 +416,7 @@ impl ChatSseDriver {
         if let Ok(s) = serde_json::to_string(&chunk) {
             out.push(s);
         }
+        self.emit_usage_chunk(out);
     }
 }
 
@@ -547,222 +566,6 @@ pub(crate) fn stream_chat_sse(
                         .metrics()
                         .record_tokens(st.prompt_tokens, st.completion_tokens);
                     st.guard.mark_err();
-                    st.pending.push_back(Event::default().data("[DONE]"));
-                    st.sent_done = true;
-                }
-            }
-        }
-    });
-
-    Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
-}
-
-pub(crate) struct CompletionSseMeta {
-    pub(crate) engine: Arc<OnecatEngine>,
-    pub(crate) req_id: String,
-    pub(crate) model: String,
-    pub(crate) created: u64,
-    pub(crate) include_usage: bool,
-    pub(crate) continuous_usage_stats: bool,
-    pub(crate) want_logprobs: bool,
-    pub(crate) return_token_ids: bool,
-    pub(crate) t_submit: Instant,
-    pub(crate) prompt_len: usize,
-    pub(crate) request_timeout: Duration,
-    pub(crate) span: ActiveRequestSpan,
-}
-
-pub(crate) fn stream_completion_sse(
-    handle: GenerationHandle,
-    guard: ActiveRequestGuard,
-    meta: CompletionSseMeta,
-) -> Response {
-    struct SseCompState {
-        handle: GenerationHandle,
-        guard: ActiveRequestGuard,
-        meta: CompletionSseMeta,
-        offset_tracker: CompletionOffsetTracker,
-        pending: VecDeque<Event>,
-        deadline: tokio::time::Instant,
-        first_tok_t: Option<Instant>,
-        last_tok_t: Option<Instant>,
-        sent_done: bool,
-        prompt_tokens: usize,
-        cached_tokens: usize,
-        completion_tokens: usize,
-    }
-
-    let deadline = tokio::time::Instant::now() + meta.request_timeout;
-    let prompt_tokens = meta.prompt_len;
-    let init = SseCompState {
-        handle,
-        guard,
-        meta,
-        offset_tracker: CompletionOffsetTracker::new(),
-        pending: VecDeque::new(),
-        deadline,
-        first_tok_t: None,
-        last_tok_t: None,
-        sent_done: false,
-        prompt_tokens,
-        cached_tokens: 0,
-        completion_tokens: 0,
-    };
-
-    let sse_stream = stream::unfold(init, |mut st| async move {
-        loop {
-            if let Some(ev) = st.pending.pop_front() {
-                return Some((Ok::<Event, Infallible>(ev), st));
-            }
-            if st.sent_done {
-                return None;
-            }
-            match tokio::time::timeout_at(st.deadline, st.handle.next_token()).await {
-                Ok(Some(tok)) => {
-                    let now = Instant::now();
-                    match st.last_tok_t {
-                        None => {
-                            st.first_tok_t = Some(now);
-                            let ttft = now.duration_since(st.meta.t_submit);
-                            st.guard.metrics().observe_ttft(ttft);
-                            st.meta.span.record_prefill(ttft);
-                        }
-                        Some(prev) => {
-                            let tpot = now.duration_since(prev);
-                            st.guard.metrics().observe_tpot(tpot);
-                            st.meta.span.record_decode(tpot);
-                        }
-                    }
-                    st.last_tok_t = Some(now);
-                    st.prompt_tokens = tok.prompt_tokens;
-                    st.cached_tokens = st.cached_tokens.max(tok.cached_tokens);
-                    st.completion_tokens = tok.completion_tokens;
-                    st.meta
-                        .span
-                        .record_tokens(st.prompt_tokens, st.completion_tokens);
-
-                    if tok
-                        .finish_reason
-                        .is_some_and(FinishReason::is_capacity_error)
-                    {
-                        st.guard
-                            .metrics()
-                            .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        st.guard.mark_err();
-                        let err = json!({"error":{"type":KV_CAPACITY_ERR_TYPE,"message":KV_CAPACITY_ERR_MSG}}).to_string();
-                        st.pending.push_back(Event::default().data(err));
-                        st.pending.push_back(Event::default().data("[DONE]"));
-                        st.sent_done = true;
-                        continue;
-                    }
-                    let finish_str = tok.finish_reason.map(FinishReason::as_openai_str);
-                    let logprobs = st
-                        .meta
-                        .want_logprobs
-                        .then(|| {
-                            format_completion_token_logprob_tracked(
-                                &st.meta.engine,
-                                &tok,
-                                &mut st.offset_tracker,
-                            )
-                        })
-                        .flatten();
-                    let token_ids =
-                        (st.meta.return_token_ids && tok.token_id >= 0).then(|| vec![tok.token_id]);
-                    let chunk = CompletionResponse {
-                        id: st.meta.req_id.clone(),
-                        object: "text_completion",
-                        created: st.meta.created,
-                        model: st.meta.model.clone(),
-                        choices: vec![CompletionChoice {
-                            text: tok.text_delta,
-                            index: 0,
-                            logprobs,
-                            token_ids,
-                            finish_reason: finish_str,
-                        }],
-                        usage: st.meta.continuous_usage_stats.then(|| {
-                            Usage::with_cache(
-                                st.prompt_tokens,
-                                st.cached_tokens,
-                                st.completion_tokens,
-                            )
-                        }),
-                    };
-                    if let Ok(payload) = serde_json::to_string(&chunk) {
-                        st.pending.push_back(Event::default().data(payload));
-                    }
-                    if finish_str.is_some() {
-                        if let Some(ft) = st.first_tok_t {
-                            let pf = ft.duration_since(st.meta.t_submit);
-                            let dec = st
-                                .last_tok_t
-                                .map_or(Duration::ZERO, |lt| lt.saturating_duration_since(ft));
-                            st.guard.metrics().record_request_timing(pf, dec);
-                        }
-                        st.guard
-                            .metrics()
-                            .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        st.guard.mark_ok();
-                        if st.meta.include_usage && !st.meta.continuous_usage_stats {
-                            let usage_chunk = CompletionResponse {
-                                id: st.meta.req_id.clone(),
-                                object: "text_completion",
-                                created: st.meta.created,
-                                model: st.meta.model.clone(),
-                                choices: Vec::new(),
-                                usage: Some(Usage::with_cache(
-                                    st.prompt_tokens,
-                                    st.cached_tokens,
-                                    st.completion_tokens,
-                                )),
-                            };
-                            if let Ok(payload) = serde_json::to_string(&usage_chunk) {
-                                st.pending.push_back(Event::default().data(payload));
-                            }
-                        }
-                        st.pending.push_back(Event::default().data("[DONE]"));
-                        st.sent_done = true;
-                    }
-                }
-                Ok(None) => {
-                    st.meta
-                        .span
-                        .record_tokens(st.prompt_tokens, st.completion_tokens);
-                    st.guard
-                        .metrics()
-                        .record_tokens(st.prompt_tokens, st.completion_tokens);
-                    st.guard.mark_err();
-                    let err = json!({
-                        "error": {
-                            "type": "stream_eof",
-                            "message": "generation stream ended unexpectedly before completion"
-                        }
-                    })
-                    .to_string();
-                    st.pending.push_back(Event::default().data(err));
-                    st.pending.push_back(Event::default().data("[DONE]"));
-                    st.sent_done = true;
-                }
-                Err(_) => {
-                    st.handle.cancel();
-                    st.meta
-                        .span
-                        .record_tokens(st.prompt_tokens, st.completion_tokens);
-                    st.guard
-                        .metrics()
-                        .record_tokens(st.prompt_tokens, st.completion_tokens);
-                    st.guard.mark_err();
-                    let err = json!({
-                        "error": {
-                            "type": "timeout_error",
-                            "message": "request exceeded configured timeout"
-                        }
-                    })
-                    .to_string();
-                    st.pending.push_back(Event::default().data(err));
                     st.pending.push_back(Event::default().data("[DONE]"));
                     st.sent_done = true;
                 }

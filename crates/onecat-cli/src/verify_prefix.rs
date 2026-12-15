@@ -514,6 +514,14 @@ async fn prime_prefix(
     Ok(())
 }
 
+pub(crate) fn summarize_real_lp_deltas(deltas: &[Option<f64>]) -> Option<f64> {
+    deltas
+        .iter()
+        .copied()
+        .flatten()
+        .fold(None, |acc, d| Some(acc.map_or(d, |cur| cur.max(d))))
+}
+
 pub(crate) async fn run_prefix_numerical_contract(
     cfg: &PrefixContractConfig<'_>,
     fails: &mut Vec<String>,
@@ -552,7 +560,7 @@ pub(crate) async fn run_prefix_numerical_contract(
         ),
     ];
     let mut domain_rows = Vec::with_capacity(domain_specs.len());
-    let mut max_real_lp_delta = 0.0f64;
+    let mut real_lp_deltas = Vec::with_capacity(domain_specs.len());
     for (idx, (name, instr)) in domain_specs.iter().enumerate() {
         let (_, tokens) = build_exact_len_chat(
             &client,
@@ -579,9 +587,7 @@ pub(crate) async fn run_prefix_numerical_contract(
             cfg.max_logprob_delta,
             fails,
         );
-        if let Some(d) = delta {
-            max_real_lp_delta = max_real_lp_delta.max(d);
-        }
+        real_lp_deltas.push(delta);
         domain_rows.push(json!({
             "name": name,
             "cold_id": cold.as_ref().map(|c| c.top1_id),
@@ -735,8 +741,16 @@ pub(crate) async fn run_prefix_numerical_contract(
         check_status_drain(label, &st, fails);
     }
 
+    let max_real_lp_delta = summarize_real_lp_deltas(&real_lp_deltas);
+    let cold_warm_comparison = if cold_base.is_some() {
+        "measured"
+    } else {
+        "unmeasured_no_cold_server"
+    };
+
     Ok(json!({
         "paired_cold_server": cold_base.is_some(),
+        "cold_warm_comparison": cold_warm_comparison,
         "max_allowed_real_lp_delta": cfg.max_logprob_delta,
         "observed_max_real_lp_delta": max_real_lp_delta,
         "real_domains": domain_rows,
