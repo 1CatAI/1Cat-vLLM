@@ -400,6 +400,7 @@ impl Qwen4ExecView<'_> {
             attn_oproj_fused_qpn8,
             mtp_sc.d_out_multi,
             n_fin,
+            1,
             ws_ptr,
             ws_bytes,
             stream,

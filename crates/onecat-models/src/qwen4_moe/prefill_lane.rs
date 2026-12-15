@@ -430,6 +430,7 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
                 self.shared.rms_eps,
                 &self.scratch.d_workspace,
                 dims.num_tokens,
+                dims.max_q_len,
                 ptrs.rope_positions,
                 ptrs.slot_mapping,
                 stream,

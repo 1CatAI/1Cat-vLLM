@@ -13,7 +13,7 @@ use onecat_ops::{
 use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
 use super::Qwen4MoeRank;
-use super::shared::Qwen4ExecView;
+use super::shared::{Qwen4ExecView, qwen4_allow_hc_1hop_tp4};
 use super::types::{HcWeights, Qwen4AttnBlock, TargetStepPtrs};
 
 impl Qwen4ExecView<'_> {
@@ -39,6 +39,14 @@ impl Qwen4ExecView<'_> {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<bool> {
+        // Gate 1-hop TP4 HCX (`p2p_ll`) strictly to decode / speculative verify (`max_q_len <= 8`)
+        // so Main Path prefill (`M <= 512`) matches both larger prefill chunks (`M > 512`) and
+        // `PrefillLane` (`p2p_ll == None`) bit-for-bit at pre-SP layers (RSI-0092).
+        let p2p_ll = if qwen4_allow_hc_1hop_tp4(max_q_len) {
+            p2p_ll
+        } else {
+            None
+        };
         let sh = self.shared;
         let sc = self.scratch;
         let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
@@ -450,6 +458,7 @@ impl Qwen4ExecView<'_> {
                 sp_my_rows,
                 sp_lt,
                 num_tokens,
+                max_q_len,
                 ws_ptr,
                 ws_bytes,
                 stream,

@@ -166,7 +166,7 @@ impl Qwen4MoeRank {
             )
         };
         let num_tokens = (bucket_size * k1) as i32;
-        self.populate_dflash2_context_kv(sess, num_tokens, pos_ptr, slot_ptr, stream)
+        self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
     }
 
     pub(super) fn mtp_prefill_sync_impl(
@@ -191,6 +191,7 @@ impl Qwen4MoeRank {
         self.populate_dflash2_context_kv(
             sess,
             input.num_tokens,
+            input.max_q_len,
             pos_ptr,
             DevicePtr::from_buf(&self.step_io.d_slot_mapping),
             stream,
@@ -228,7 +229,8 @@ impl Qwen4MoeRank {
         let max_k = df.shared.steps;
         let verified_k = df.last_verify_k.clamp(1, max_k);
         let eff_b = df.last_verify_eff_b.max(actual_b);
-        let num_tokens = (eff_b * (verified_k + 1)) as i32;
+        let k1 = verified_k + 1;
+        let num_tokens = (eff_b * k1) as i32;
         let pos_ptr = if self.has_rope_pos_delta {
             df.ver_slot_ptr(12)
         } else {
@@ -241,7 +243,7 @@ impl Qwen4MoeRank {
             graph_cache.launch(sync_key, stream)?;
             return Ok(());
         }
-        self.populate_dflash2_context_kv(sess, num_tokens, pos_ptr, slot_ptr, stream)
+        self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
     }
 
     /// Commits GDN verify accept, skips GPU launch if `MTP_SYNC_GRAPH` was already overlapped

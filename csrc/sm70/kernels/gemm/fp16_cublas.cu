@@ -731,7 +731,7 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     const float beta = desc->beta;
     const int cur_dev = onecat::sm70::resolve_device(sess, stream);
     const bool use_lt = !desc->out_fp32 && beta == 0.0f && desc->m >= 9 &&
-                        desc->n >= 64 && desc->k >= 64 &&
+                        desc->n >= 8 && desc->k >= 64 &&
                         (desc->n & 7) == 0 && (desc->k & 7) == 0;
     if (!(use_lt &&
           try_fp16_cublaslt_tn(sess, cur_dev, desc->n, desc->m, desc->k, alpha,

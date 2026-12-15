@@ -16,11 +16,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "onecat/comm.h"
 #include "onecat/ops_attention.h"
 #include "onecat/ops_gemm.h"
+#include "onecat/ops_norm_quant.h"
 #include "onecat/ops_ssm.h"
 #include "onecat/runtime.h"
 
@@ -676,14 +678,20 @@ bool test_fp16_gemm_batch_invariance_bounds(OnecatSession sess,
       {256, 2048, "fp16 gemm 256x2048"},
       {256, 8192, "fp16 gemm 256x8192"},
       {8192, 256, "fp16 gemm 8192x256"},
+      {16, 2048, "fp16 tiny-N gdn_ba 16x2048"},
+      {24, 5120, "fp16 tiny-N gdn_ba 24x5120"},
+      {4, 8192, "fp16 tiny-N hc_inj 4x8192"},
+      {1, 2048, "fp16 tiny-N sh_gate 1x2048"},
   };
-  const int32_t ms[] = {16, 32, 48, 64, 128, 512, 1024};
+  const int32_t ms[] = {512, 1008, 1024, 2032, 4096, 16, 32, 48, 64, 112, 128, 256};
   bool ok = true;
   std::mt19937 rng(777);
   std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
   for (const Shape& sh : shapes) {
-    constexpr int32_t kMaxM = 1024;
+    constexpr int32_t kMaxM = 4096;
+    const bool tiny_n_splitk_decode =
+        (sh.n <= 64) && ((sh.n & 7) == 0) && ((sh.k & 511) == 0) && (sh.k >= 1024);
     std::vector<__half> ha(static_cast<size_t>(kMaxM) * sh.k);
     std::vector<__half> hb(static_cast<size_t>(sh.n) * sh.k);
     for (auto& x : ha) x = __float2half_rn(dist(rng));
@@ -723,14 +731,172 @@ bool test_fp16_gemm_batch_invariance_bounds(OnecatSession sess,
         ref = rows;
       } else {
         char name[96];
-        std::snprintf(name, sizeof(name), "%s M=16 vs M=%d", sh.label, m);
+        std::snprintf(name, sizeof(name), "%s M=512 vs M=%d", sh.label, m);
+        const bool allow_1ulp_splitk = tiny_n_splitk_decode && (m <= 256);
         ok &= check_bound(name, compare_fp16(ref.data(), rows.data(), rows.size()),
-                          0.0, 0.0);
+                          allow_1ulp_splitk ? 1e-5 : 0.0,
+                          allow_1ulp_splitk ? 2e-3 : 0.0);
       }
     }
     cudaFree(da);
     cudaFree(db);
     cudaFree(dc);
+  }
+  return ok;
+}
+
+// Verifies TP4 SP-HC `onecat_hc_prefill_peer_reduce_combine_norm` produces
+// bit-identical `out_hyper` and `out_normed` for every token regardless of
+// which rank owns it across `M = 512 / 1024 / 2032` (RSI-0092 canonical
+// `(r0 + r1) + (r2 + r3)` reduction).
+bool test_hc_prefill_peer_rank_order_bounds(int32_t dev_count) {
+  if (dev_count < 4) {
+    std::printf("  [SKIP] SP-HC TP4 rank-order invariance (requires >= 4 GPUs)\n");
+    return true;
+  }
+  constexpr int32_t kWorld = 4;
+  constexpr int32_t kH = 2048;
+  constexpr int32_t kHc = 4;
+  constexpr int32_t kMaxM = 2048;
+  OnecatSession sess[kWorld] = {};
+  OnecatComm comms[kWorld] = {};
+  OnecatStream streams[kWorld] = {};
+  OnecatHcPeerPool pools[kWorld] = {};
+  for (int r = 0; r < kWorld; ++r) {
+    EXPECT_OK(onecat_session_create(r, &sess[r]));
+    EXPECT_OK(onecat_stream_create(sess[r], 0, &streams[r]));
+  }
+  EXPECT_OK(onecat_comm_create_local_p2p(sess, kWorld, comms));
+  if (!onecat_comm_has_nvlink_p2p(comms[0])) {
+    std::printf("  [SKIP] SP-HC TP4 rank-order invariance (NVLink P2P unavailable)\n");
+    for (int r = 0; r < kWorld; ++r) {
+      onecat_comm_destroy(comms[r]);
+      onecat_stream_destroy(streams[r]);
+      onecat_session_destroy(sess[r]);
+    }
+    return true;
+  }
+
+  OnecatStatus pool_st[kWorld] = {};
+  {
+    std::thread th[kWorld];
+    for (int r = 0; r < kWorld; ++r) {
+      th[r] = std::thread([&, r]() {
+        pool_st[r] = onecat_hc_prefill_peer_create(sess[r], comms[r], kMaxM, kH,
+                                                   streams[r], &pools[r]);
+      });
+    }
+    for (int r = 0; r < kWorld; ++r) th[r].join();
+  }
+  bool pools_ok = true;
+  for (int r = 0; r < kWorld; ++r) {
+    if (pool_st[r] != ONECAT_OK) pools_ok = false;
+  }
+  if (!pools_ok) {
+    std::printf("  [SKIP] SP-HC TP4 rank-order invariance (peer pool unsupported)\n");
+    for (int r = 0; r < kWorld; ++r) {
+      if (pools[r]) onecat_hc_prefill_peer_destroy(pools[r]);
+      onecat_comm_destroy(comms[r]);
+      onecat_stream_destroy(streams[r]);
+      onecat_session_destroy(sess[r]);
+    }
+    return true;
+  }
+
+  std::mt19937 rng(9204);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+  std::uniform_real_distribution<float> wdist(0.5f, 1.5f);
+  std::vector<__half> hp[kWorld];
+  for (int r = 0; r < kWorld; ++r) {
+    hp[r].resize(static_cast<size_t>(kMaxM) * kH);
+    for (auto& x : hp[r]) x = __float2half_rn(dist(rng));
+  }
+  std::vector<__half> h_res(static_cast<size_t>(kMaxM) * kHc * kH);
+  std::vector<__half> h_inj(static_cast<size_t>(kMaxM) * kHc);
+  std::vector<__half> h_nw(kH);
+  for (auto& x : h_res) x = __float2half_rn(dist(rng));
+  for (auto& x : h_inj) x = __float2half_rn(dist(rng));
+  for (auto& x : h_nw) x = __float2half_rn(wdist(rng));
+
+  __half *d_p[kWorld] = {}, *d_res[kWorld] = {}, *d_inj[kWorld] = {},
+         *d_nw[kWorld] = {}, *d_out_h[kWorld] = {}, *d_out_n[kWorld] = {};
+  for (int r = 0; r < kWorld; ++r) {
+    EXPECT_CUDA(cudaSetDevice(r));
+    EXPECT_CUDA(cudaMalloc(&d_p[r], hp[r].size() * 2));
+    EXPECT_CUDA(cudaMalloc(&d_res[r], h_res.size() * 2));
+    EXPECT_CUDA(cudaMalloc(&d_inj[r], h_inj.size() * 2));
+    EXPECT_CUDA(cudaMalloc(&d_nw[r], h_nw.size() * 2));
+    EXPECT_CUDA(cudaMalloc(&d_out_h[r], h_res.size() * 2));
+    EXPECT_CUDA(cudaMalloc(&d_out_n[r], h_res.size() * 2));
+    EXPECT_CUDA(cudaMemcpy(d_p[r], hp[r].data(), hp[r].size() * 2, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaMemcpy(d_res[r], h_res.data(), h_res.size() * 2, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaMemcpy(d_inj[r], h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaMemcpy(d_nw[r], h_nw.data(), h_nw.size() * 2, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaDeviceSynchronize());
+  }
+
+  auto run_m = [&](int32_t m, std::vector<__half>& full_h,
+                   std::vector<__half>& full_n) -> bool {
+    const int32_t sp_lt = (m + 3) / 4;
+    for (int r = 0; r < kWorld; ++r) {
+      const int32_t row_start = r * sp_lt;
+      const int32_t local_rows = std::max(0, std::min(sp_lt, m - row_start));
+      OnecatHcPeerReduceDesc d{};
+      d.first = d_p[r];
+      d.x_residual = d_res[r] + static_cast<size_t>(row_start) * kHc * kH;
+      d.inj_logits = d_inj[r] + static_cast<size_t>(row_start) * kHc;
+      d.norm_w = d_nw[r];
+      d.out_hyper = d_out_h[r] + static_cast<size_t>(row_start) * kHc * kH;
+      d.out_normed = d_out_n[r] + static_cast<size_t>(row_start) * kHc * kH;
+      d.valid_rows = m;
+      d.stride_rows = sp_lt;
+      d.local_rows = local_rows;
+      d.eps = 1e-6f;
+      EXPECT_OK(onecat_hc_prefill_peer_reduce_combine_norm(pools[r], &d, streams[r]));
+    }
+    for (int r = 0; r < kWorld; ++r) EXPECT_OK(onecat_stream_sync(streams[r]));
+    full_h.resize(static_cast<size_t>(m) * kHc * kH);
+    full_n.resize(static_cast<size_t>(m) * kHc * kH);
+    for (int r = 0; r < kWorld; ++r) {
+      const int32_t row_start = r * sp_lt;
+      const int32_t local_rows = std::max(0, std::min(sp_lt, m - row_start));
+      if (local_rows <= 0) continue;
+      const size_t off = static_cast<size_t>(row_start) * kHc * kH;
+      const size_t elems = static_cast<size_t>(local_rows) * kHc * kH;
+      EXPECT_CUDA(cudaSetDevice(r));
+      EXPECT_CUDA(cudaMemcpy(full_h.data() + off, d_out_h[r] + off, elems * 2,
+                             cudaMemcpyDeviceToHost));
+      EXPECT_CUDA(cudaMemcpy(full_n.data() + off, d_out_n[r] + off, elems * 2,
+                             cudaMemcpyDeviceToHost));
+    }
+    return true;
+  };
+
+  std::vector<__half> h512, n512, h1024, n1024, h2032, n2032;
+  bool ok = run_m(512, h512, n512) && run_m(1024, h1024, n1024) &&
+            run_m(2032, h2032, n2032);
+  if (ok) {
+    // Compare all 512 shared tokens: tokens [0..128) on r0/r0/r0, [128..256) on r1/r0/r0,
+    // [256..384) on r2/r1/r0, [384..512) on r3/r1/r0 across M=512/1024/2032.
+    const size_t n512_elems = static_cast<size_t>(512) * kHc * kH;
+    ok &= check_bound("sp-hc TP4 hyper M=512 vs M=1024 (all 4 ranks)",
+                      compare_fp16(h512.data(), h1024.data(), n512_elems), 0.0, 0.0);
+    ok &= check_bound("sp-hc TP4 normed M=512 vs M=1024 (all 4 ranks)",
+                      compare_fp16(n512.data(), n1024.data(), n512_elems), 0.0, 0.0);
+    ok &= check_bound("sp-hc TP4 hyper M=512 vs M=2032 (all 4 ranks)",
+                      compare_fp16(h512.data(), h2032.data(), n512_elems), 0.0, 0.0);
+    ok &= check_bound("sp-hc TP4 normed M=512 vs M=2032 (all 4 ranks)",
+                      compare_fp16(n512.data(), n2032.data(), n512_elems), 0.0, 0.0);
+  }
+
+  for (int r = 0; r < kWorld; ++r) {
+    EXPECT_CUDA(cudaSetDevice(r));
+    cudaFree(d_p[r]); cudaFree(d_res[r]); cudaFree(d_inj[r]);
+    cudaFree(d_nw[r]); cudaFree(d_out_h[r]); cudaFree(d_out_n[r]);
+    onecat_hc_prefill_peer_destroy(pools[r]);
+    onecat_comm_destroy(comms[r]);
+    onecat_stream_destroy(streams[r]);
+    onecat_session_destroy(sess[r]);
   }
   return ok;
 }
@@ -760,6 +926,7 @@ int main() {
   onecat_session_destroy(sess);
 
   ok &= test_comm_sp_vs_1stage_bounds(dev_count);
+  ok &= test_hc_prefill_peer_rank_order_bounds(dev_count);
 
   if (!ok || g_failures > 0) {
     std::fprintf(stderr, "=== FAILED (%d failure(s)) ===\n", g_failures);

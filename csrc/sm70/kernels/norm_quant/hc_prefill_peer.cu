@@ -251,14 +251,20 @@ hc_peer_reduce_combine_norm_kernel(
     const float f_inj3 =
         2.0f * __fdividef(1.0f, 1.0f + __expf(-__high2float(ih23) * 0.25f));
 
-    auto reduce_h2 = [](uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3,
-                        float& out_lo, float& out_hi) {
+    // Canonical rank-independent 4-way FP32 tree `(r0 + r1) + (r2 + r3)` across
+    // ring-rotated P2P loads (`p_i = (my_rank + i) & 3`) so token ownership
+    // changes across prefill chunk sizes never introduce 1-ULP sum drift.
+    const bool odd_rank = (my_rank & 1) != 0;
+    auto reduce_h2 = [odd_rank](uint32_t x0, uint32_t x1, uint32_t x2,
+                                uint32_t x3, float& out_lo, float& out_hi) {
       const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&x0));
       const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&x1));
       const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&x2));
       const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&x3));
-      float sl = (f0.x + f1.x) + (f2.x + f3.x);
-      float sh = (f0.y + f1.y) + (f2.y + f3.y);
+      float sl = odd_rank ? ((f3.x + f0.x) + (f1.x + f2.x))
+                          : ((f0.x + f1.x) + (f2.x + f3.x));
+      float sh = odd_rank ? ((f3.y + f0.y) + (f1.y + f2.y))
+                          : ((f0.y + f1.y) + (f2.y + f3.y));
       if constexpr (SCALED8) {
         sl *= 8.0f;
         sh *= 8.0f;

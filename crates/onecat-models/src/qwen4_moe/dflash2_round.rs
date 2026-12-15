@@ -499,7 +499,14 @@ impl Qwen4MoeRank {
                 };
                 (p, df.ver_slot_ptr(2))
             };
-            self.populate_dflash2_context_kv(sess, (eff_b * k1) as i32, pos_ptr, slot_ptr, stream)?;
+            self.populate_dflash2_context_kv(
+                sess,
+                (eff_b * k1) as i32,
+                k1 as i32,
+                pos_ptr,
+                slot_ptr,
+                stream,
+            )?;
         }
 
         let out_verify = {
