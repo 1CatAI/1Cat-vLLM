@@ -23,7 +23,7 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure and build AOT sm_70 lib1cat_sm70.so
         run: |
