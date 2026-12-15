@@ -109,9 +109,9 @@ pub(super) fn stage_rank_init(
         }
     }
 
-    // Pre-warm Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle in lockstep before any graph capture
-    // so both standard decode and verify graphs use the lock-free 1-hop broadcast path.
-    let _ = runner.ensure_lm_head_p2p_ll_ready(tp_comm)?;
+    // Pre-warm NVLink P2P-LL handles & pin Direct-P2P MLA peer pointers in lockstep before any
+    // graph capture so both standard decode and verify graphs use zero-AG/zero-A2A P2P paths.
+    runner.warmup_comm(sess, tp_comm, stream)?;
     tp_barrier.wait();
 
     let graph_cache = GraphCache::new(sess)?;

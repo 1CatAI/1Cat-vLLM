@@ -6330,6 +6330,11 @@ unsafe extern "C" {
         desc: *const OnecatHcTransitionDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_ll_ar_mhc_transition_fp32(
+        comm: OnecatComm,
+        desc: *const OnecatHcTransitionDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_tensor_aux_capture_fp16(
         hidden_fp32: *const f32,
         src_tok_indices: *const i32,

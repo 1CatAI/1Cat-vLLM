@@ -12,87 +12,8 @@ namespace {
 // all-ones NaN sentinel (0xFFFF for FP16, 0xFFFFFFFF for FP32): zero
 // __threadfence_system(), zero flag barrier RTT, bit-exact rank 0..W-1 sum,
 // CUDA-Graph safe via per-block parity counter, strictly lmem == 0.
-
-template <bool HALF>
-__device__ __forceinline__ uint32_t ll_ar_escape(uint32_t w) {
-  if constexpr (HALF) {
-    if ((w & 0xFFFFu) == 0xFFFFu) w = (w & 0xFFFF0000u) | 0x7E00u;
-    if ((w >> 16) == 0xFFFFu) w = (w & 0x0000FFFFu) | 0x7E000000u;
-    return w;
-  } else {
-    return (w == 0xFFFFFFFFu) ? 0x7FC00000u : w;
-  }
-}
-
-template <bool HALF>
-__device__ __forceinline__ uint4 ll_ar_escape_u4(uint4 v) {
-  v.x = ll_ar_escape<HALF>(v.x);
-  v.y = ll_ar_escape<HALF>(v.y);
-  v.z = ll_ar_escape<HALF>(v.z);
-  v.w = ll_ar_escape<HALF>(v.w);
-  return v;
-}
-
-template <bool HALF>
-__device__ __forceinline__ bool ll_ar_ready_u4(uint4 v) {
-  if constexpr (HALF) {
-    return (__vcmpeq2(v.x, 0xFFFFFFFFu) | __vcmpeq2(v.y, 0xFFFFFFFFu) |
-            __vcmpeq2(v.z, 0xFFFFFFFFu) | __vcmpeq2(v.w, 0xFFFFFFFFu)) == 0u;
-  } else {
-    return (v.x != 0xFFFFFFFFu) && (v.y != 0xFFFFFFFFu) &&
-           (v.z != 0xFFFFFFFFu) && (v.w != 0xFFFFFFFFu);
-  }
-}
-
-template <bool HALF>
-__device__ __forceinline__ uint4 ll_ar_poll_peer(const uint4* addr) {
-  uint4 v;
-  do {
-    v = ld_volatile_v4_u32(addr);
-  } while (!ll_ar_ready_u4<HALF>(v));
-  return v;
-}
-
-template <bool HALF>
-__device__ __forceinline__ uint4 ll_ar_sum2(uint4 v0, uint4 v1) {
-  if constexpr (HALF) {
-    float a0, a1, a2, a3, a4, a5, a6, a7;
-    unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
-    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
-    return pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
-  } else {
-    return make_uint4(
-        __float_as_uint(__uint_as_float(v0.x) + __uint_as_float(v1.x)),
-        __float_as_uint(__uint_as_float(v0.y) + __uint_as_float(v1.y)),
-        __float_as_uint(__uint_as_float(v0.z) + __uint_as_float(v1.z)),
-        __float_as_uint(__uint_as_float(v0.w) + __uint_as_float(v1.w)));
-  }
-}
-
-template <bool HALF>
-__device__ __forceinline__ uint4 ll_ar_sum4(uint4 v0, uint4 v1, uint4 v2,
-                                            uint4 v3) {
-  if constexpr (HALF) {
-    float a0, a1, a2, a3, a4, a5, a6, a7;
-    unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
-    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
-    add_u4_to_f8(v2, a0, a1, a2, a3, a4, a5, a6, a7);
-    add_u4_to_f8(v3, a0, a1, a2, a3, a4, a5, a6, a7);
-    return pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
-  } else {
-    const float x = __uint_as_float(v0.x) + __uint_as_float(v1.x) +
-                    __uint_as_float(v2.x) + __uint_as_float(v3.x);
-    const float y = __uint_as_float(v0.y) + __uint_as_float(v1.y) +
-                    __uint_as_float(v2.y) + __uint_as_float(v3.y);
-    const float z = __uint_as_float(v0.z) + __uint_as_float(v1.z) +
-                    __uint_as_float(v2.z) + __uint_as_float(v3.z);
-    const float w = __uint_as_float(v0.w) + __uint_as_float(v1.w) +
-                    __uint_as_float(v2.w) + __uint_as_float(v3.w);
-    return make_uint4(__float_as_uint(x), __float_as_uint(y),
-                      __float_as_uint(z), __float_as_uint(w));
-  }
-}
-
+// Single-pass push+poll loop avoids double HBM reads and overlaps NVLink flight
+// across waves (all kLlArBlocks = 80 CTAs are simultaneously resident on V100).
 template <int WORLD_SIZE, bool HALF>
 __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
     const P2PDevTable* __restrict__ tbl, const uint4* __restrict__ in_v,
@@ -102,7 +23,7 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
   const uint32_t parity = ld_global_cv_u32(tbl->ll_ar_counter + blockIdx.x) & 1u;
   const int first = static_cast<int>(blockIdx.x) * kLlArThreads +
                     static_cast<int>(threadIdx.x);
-  const int stride = kLlArBlocks * kLlArThreads;
+  constexpr int stride = kLlArBlocks * kLlArThreads;
   uint4* const mine = tbl->ll_ar_buf[parity][self];
   const uint4 kEmpty =
       make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
@@ -110,6 +31,7 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
   const int p1 = (WORLD_SIZE == 2) ? (self ^ 1) : ((self + 1) & 3);
   const int p2 = (WORLD_SIZE == 4) ? ((self + 2) & 3) : 0;
   const int p3 = (WORLD_SIZE == 4) ? ((self + 3) & 3) : 0;
+  const size_t blk_off = static_cast<size_t>(blockIdx.x) * kLlArBlockStrideU4;
   uint4* const tx1 =
       tbl->ll_ar_buf[parity][p1] + static_cast<size_t>(self) * kChanU4;
   uint4* const tx2 = (WORLD_SIZE == 4)
@@ -121,74 +43,65 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
                             static_cast<size_t>(self) * kChanU4)
                          : nullptr;
 
-  if (npack <= stride) {
-    if (first < npack) {
-      const uint4 own_v = ll_ar_escape_u4<HALF>(in_v[first]);
-      st_volatile_v4_u32(tx1 + first, own_v);
+  if (static_cast<int>(blockIdx.x) * kLlArThreads >= npack) {
+    if (threadIdx.x == 0) {
+      const size_t s_off = blk_off + kLlArSentinelSlot;
+      const uint4 zero_v = make_uint4(0u, 0u, 0u, 0u);
+      st_volatile_v4_u32(tx1 + s_off, zero_v);
       if constexpr (WORLD_SIZE == 4) {
-        st_volatile_v4_u32(tx2 + first, own_v);
-        st_volatile_v4_u32(tx3 + first, own_v);
+        st_volatile_v4_u32(tx2 + s_off, zero_v);
+        st_volatile_v4_u32(tx3 + s_off, zero_v);
       }
-      if constexpr (WORLD_SIZE == 2) {
-        const uint4 r0 = (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + first);
-        const uint4 r1 = (self == 1)
-                             ? own_v
-                             : ll_ar_poll_peer<HALF>(mine + kChanU4 + first);
-        out_v[first] = ll_ar_sum2<HALF>(r0, r1);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + first,
+      (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p1) * kChanU4 +
+                                  s_off);
+      st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + s_off,
+                         kEmpty);
+      if constexpr (WORLD_SIZE == 4) {
+        (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p2) * kChanU4 +
+                                    s_off);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + s_off,
                            kEmpty);
-      } else {
-        const uint4 r0 =
-            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + first);
-        const uint4 r1 = (self == 1)
-                             ? own_v
-                             : ll_ar_poll_peer<HALF>(mine + kChanU4 + first);
-        const uint4 r2 =
-            (self == 2) ? own_v
-                        : ll_ar_poll_peer<HALF>(mine + 2u * kChanU4 + first);
-        const uint4 r3 =
-            (self == 3) ? own_v
-                        : ll_ar_poll_peer<HALF>(mine + 3u * kChanU4 + first);
-        out_v[first] = ll_ar_sum4<HALF>(r0, r1, r2, r3);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + first,
-                           kEmpty);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + first,
-                           kEmpty);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + first,
+        (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p3) * kChanU4 +
+                                    s_off);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + s_off,
                            kEmpty);
       }
     }
   } else {
-    for (int p = first; p < npack; p += stride) {
+    size_t loc = blk_off + static_cast<size_t>(threadIdx.x);
+    for (int p = first; p < npack; p += stride, loc += kLlArThreads) {
       const uint4 own_v = ll_ar_escape_u4<HALF>(in_v[p]);
-      st_volatile_v4_u32(tx1 + p, own_v);
+      st_volatile_v4_u32(tx1 + loc, own_v);
       if constexpr (WORLD_SIZE == 4) {
-        st_volatile_v4_u32(tx2 + p, own_v);
-        st_volatile_v4_u32(tx3 + p, own_v);
+        st_volatile_v4_u32(tx2 + loc, own_v);
+        st_volatile_v4_u32(tx3 + loc, own_v);
       }
-    }
-    for (int p = first; p < npack; p += stride) {
-      const uint4 own_v = ll_ar_escape_u4<HALF>(in_v[p]);
       if constexpr (WORLD_SIZE == 2) {
-        const uint4 r0 = (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + p);
+        const uint4 r0 =
+            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + loc);
         const uint4 r1 =
-            (self == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + p);
+            (self == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + loc);
         out_v[p] = ll_ar_sum2<HALF>(r0, r1);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + p, kEmpty);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
+                           kEmpty);
       } else {
-        const uint4 r0 = (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + p);
+        const uint4 r0 =
+            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + loc);
         const uint4 r1 =
-            (self == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + p);
+            (self == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + loc);
         const uint4 r2 = (self == 2)
                              ? own_v
-                             : ll_ar_poll_peer<HALF>(mine + 2u * kChanU4 + p);
+                             : ll_ar_poll_peer<HALF>(mine + 2u * kChanU4 + loc);
         const uint4 r3 = (self == 3)
                              ? own_v
-                             : ll_ar_poll_peer<HALF>(mine + 3u * kChanU4 + p);
+                             : ll_ar_poll_peer<HALF>(mine + 3u * kChanU4 + loc);
         out_v[p] = ll_ar_sum4<HALF>(r0, r1, r2, r3);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + p, kEmpty);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + p, kEmpty);
-        st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + p, kEmpty);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
+                           kEmpty);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + loc,
+                           kEmpty);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + loc,
+                           kEmpty);
       }
     }
   }
@@ -783,15 +696,18 @@ void p2p_allreduce_rs_ag_fp32_kernel(
 // ---- Kernel 5b: Host-Free On-Device NVLink P2P AllGather (1-RTT LL + Push Chunked) ----
 
 template <int W>
-__global__ __launch_bounds__(128, 4) void p2p_allgather_ll_kernel(
+__global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
     const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
     uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self) {
   static_assert(W == 2 || W == 4);
   uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
   uint32_t gen = ld_global_cv_u32(ag_ptr);
   gen = (gen == 0xFFFFFFFFu) ? 1u : (gen + 1u);
-  const size_t tid = static_cast<size_t>(blockIdx.x) * 128u + threadIdx.x;
-  constexpr size_t stride = static_cast<size_t>(kAgLlBlocks) * 128u;
+  const size_t tid =
+      static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kAgLlThreads) +
+      threadIdx.x;
+  constexpr size_t stride =
+      static_cast<size_t>(kAgLlBlocks) * static_cast<size_t>(kAgLlThreads);
   const size_t n8 = slice_bytes >> 3;
   const bool src_a8 = ((reinterpret_cast<uintptr_t>(send_buf) & 7u) == 0u);
   const bool recv_a8 = ((reinterpret_cast<uintptr_t>(recv_buf) & 7u) == 0u);
@@ -811,9 +727,13 @@ __global__ __launch_bounds__(128, 4) void p2p_allgather_ll_kernel(
       st_volatile_v4_u32(pb + static_cast<size_t>(self) * kAgLlChanU4 + i, pkt);
     }
   }
-  if (static_cast<size_t>(blockIdx.x) * 128u >= n8 && threadIdx.x == 0) {
+  if (static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kAgLlThreads) >=
+          n8 &&
+      threadIdx.x == 0) {
     const uint4 spkt = make_uint4(0u, gen, 0u, gen);
-    const size_t sb = 4u * kAgLlChanU4 + static_cast<size_t>(blockIdx.x) * 128u;
+    const size_t sb = 4u * kAgLlChanU4 +
+                      static_cast<size_t>(blockIdx.x) *
+                          static_cast<size_t>(kAgLlThreads);
 #pragma unroll
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
@@ -1145,10 +1065,10 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
       count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
 
   // 1-RTT zero-barrier sentinel-push LL AllReduce for small/medium TP2/TP4
-  // tensors (<= 256 KiB, 16B aligned): cuts NVLink latency in half on all
+  // tensors (<= 1,920 KiB, 16B aligned): cuts NVLink latency in half on all
   // decode/verify FP16 & FP32 AllReduces with zero __threadfence_system().
-  if ((W == 2 || W == 4) && ptrs_vec16 && total_bytes <= kLlArMaxBytes &&
-      (total_bytes & 15u) == 0u) {
+  if ((W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
+      (total_bytes >> 4) <= kLlArMaxPayloadU4) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const uint4* in_v = static_cast<const uint4*>(send_buf);
     uint4* out_v = static_cast<uint4*>(recv_buf);
@@ -1277,10 +1197,12 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
         (slice_bytes >> 3) <= kAgLlChanU4) {
       if (W == 4)
         p2p_allgather_ll_kernel<4>
-            <<<kAgLlBlocks, 128, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+            <<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb,
+                                                          slice_bytes, self);
       else
         p2p_allgather_ll_kernel<2>
-            <<<kAgLlBlocks, 128, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+            <<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb,
+                                                          slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }

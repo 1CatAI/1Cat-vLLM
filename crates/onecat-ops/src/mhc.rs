@@ -6,7 +6,7 @@ use onecat_sys::ffi::{
     OnecatHcCollapseExpandDesc, OnecatHcMixesDesc, OnecatHcTransitionDesc, OnecatNgramGateDesc,
     OnecatStream,
 };
-use onecat_sys::{check, ffi};
+use onecat_sys::{Comm, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
@@ -68,6 +68,16 @@ pub fn hc_mixes_split80_fp32(desc: &OnecatHcMixesDesc, stream: OnecatStream) -> 
 #[inline]
 pub fn hc_transition_fp32(desc: &OnecatHcTransitionDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_hc_transition_fp32(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn comm_ll_ar_mhc_transition_fp32(
+    comm: &Comm,
+    desc: &OnecatHcTransitionDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_ll_ar_mhc_transition_fp32(comm.raw(), desc, stream) })?;
     Ok(())
 }
 

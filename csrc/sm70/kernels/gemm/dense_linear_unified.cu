@@ -352,16 +352,27 @@ OnecatStatus launch_fp8_qpn8_dense(
   if (ba_handled != nullptr) {
     *ba_handled = false;
   }
-  if (m <= 40) {
+  const int32_t bk = (mw.block_k > 0) ? mw.block_k : 128;
+  const bool bk_pow2 = ((bk & (bk - 1)) == 0);
+  const bool tiled_eligible =
+      (m >= 17 && m <= 512 && a_fp16 != nullptr && bk_pow2 &&
+       ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) && (k % 64) == 0);
+  // Route small/L2-hot weights (<= 4 MiB or N < 1024) at M <= 48 and medium
+  // weights at M <= 32 to small-M direct coop_batch; route large weights
+  // (> 4 MiB, N >= 1024) at M >= 33 (or deep K > 8192 at M >= 17) to
+  // SMEM-staged dense_tiled_hmma.
+  const bool prefer_tiled_mid_m =
+      tiled_eligible && !fuse_silu_mul && n_ba <= 0 && n_out >= 1024 &&
+      ((m >= 33 &&
+        static_cast<size_t>(n_out) * static_cast<size_t>(k) > (4u << 20)) ||
+       (m >= 17 && k > 8192));
+  if (m <= 16 || (m <= 48 && !prefer_tiled_mid_m)) {
     return launch_fp8_qpn8_small_m(
         a_fp16, a_k16, mw, mo, out_k16, ba_fp16_weight, out_ba, n_ba, workspace,
         workspace_bytes, mb, push_world, fuse_silu_mul, m, n_out, k, ba_handled,
         cu_stream);
   }
-  const int32_t bk = (mw.block_k > 0) ? mw.block_k : 128;
-  const bool bk_pow2 = ((bk & (bk - 1)) == 0);
-  if (m <= 512 && a_fp16 != nullptr && bk_pow2 &&
-      ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) && (k % 64) == 0) {
+  if (tiled_eligible) {
     return launch_dense_tiled_hmma_typed<wload::Fp8Qpn8Tag>(
         a_fp16, mw, mo, out_k16, workspace, workspace_bytes, mb, push_world,
         fuse_silu_mul, m, n_out, k, cu_stream);

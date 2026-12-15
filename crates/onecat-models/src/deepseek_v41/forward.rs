@@ -7,10 +7,12 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
+use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc,
+    OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -380,7 +382,9 @@ impl ModelRunner for DeepseekV41Rank {
                 )?;
             }
 
-            // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b + AR) ----
+            // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
+            let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
+            let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
             self.run_layer_attention(
                 sess,
                 comm,
@@ -392,11 +396,13 @@ impl ModelRunner for DeepseekV41Rank {
                 max_blocks_per_seq,
                 softmax_scale,
                 hidden_elems,
+                fuse_ll_ar_mhc,
                 stream,
             )?;
 
-            // ---- Fused Post-Attention FP32 mHC Transition (Expand + Collapse + Pre-FFN Mixes) ----
+            // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
             self.run_mhc_transition(
+                fused_ar_comm,
                 DevicePtr::from_buf(&self.d_block_out_fp16),
                 DevicePtr::from_buf(&self.d_pre_b),
                 layer.ffn_norm,
@@ -407,7 +413,10 @@ impl ModelRunner for DeepseekV41Rank {
                 stream,
             )?;
 
-            // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert + TP4 FP32 AR ----
+            // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
+            let can_fuse_next_attn =
+                li + 1 < self.layers.len() && self.layers[li + 1].engram.is_none();
+            let fuse_moe_ar = can_fuse_next_attn && fuse_ll_ar_mhc;
             self.run_moe_block(
                 sess,
                 comm,
@@ -416,15 +425,15 @@ impl ModelRunner for DeepseekV41Rank {
                 self.top_k,
                 num_tokens,
                 hidden_elems,
+                fuse_moe_ar,
                 stream,
             )?;
 
-            // ---- Post-FFN FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
-            let can_fuse_next_attn =
-                li + 1 < self.layers.len() && self.layers[li + 1].engram.is_none();
+            // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
             if can_fuse_next_attn {
                 let next_layer = &self.layers[li + 1];
                 self.run_mhc_transition(
+                    fuse_moe_ar.then_some(comm).flatten(),
                     DevicePtr::from_buf(&self.d_block_out_fp32),
                     DevicePtr::from_buf(&self.d_pre_a),
                     next_layer.attn_norm,
@@ -547,11 +556,34 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn warmup_comm(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         comm: Option<&Comm>,
-        _stream: OnecatStream,
+        stream: OnecatStream,
     ) -> Result<()> {
         let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
+        if self.dcp_size == 4
+            && let Some(tp_comm) = comm
+            && tp_comm.has_nvlink_p2p()
+        {
+            for out_ptr in [
+                self.d_dcp_o_lse_recv.as_mut_ptr(),
+                self.d_workspace.as_mut_ptr(),
+            ] {
+                if !out_ptr.is_null() {
+                    ops_mla::attn_mla_dcp_int8_p2p(
+                        sess,
+                        tp_comm,
+                        &OnecatMlaDcpInt8AttnDesc {
+                            q_fp16: self.d_q_full.as_ptr(),
+                            out_local_fp16: out_ptr,
+                            num_tokens: 0,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 }

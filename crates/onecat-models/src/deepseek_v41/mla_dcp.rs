@@ -500,109 +500,132 @@ impl DeepseekV41Rank {
         };
 
         let total = num_tokens as usize;
-        // Direct-P2P zero-AG / zero-A2A prefill fast path (TP4 full-mesh NVLink,
-        // non-graph-captured prefill chunks >= DSV41_DCP_CHUNK_ROWS): exchanges Q
-        // and coalesced 128B O+LSE straight over NVLink inside fused64 using the
-        // idle MoE `d_workspace` as recv buffer (0 extra VRAM, ~2x faster DCP!).
-        let use_direct_p2p = use_dcp
-            && active_dcp == 4
-            && total >= DSV41_DCP_CHUNK_ROWS
-            && comm.is_some_and(|c| c.has_nvlink_p2p());
-        let p2p_max_rows = if use_direct_p2p {
-            let per_row_all = active_dcp * (q_row_bytes + lse_row_bytes + 16);
-            ws_bytes.checked_div(per_row_all).unwrap_or(0)
-        } else {
-            0
-        };
+        // Direct-P2P zero-AG / zero-A2A fast path (TP4 full-mesh NVLink, M >= 16,
+        // 100% CUDA-Graph capturable via pinned peer pointers registered in warmup_comm!):
+        //   - M <= 15 fits inside 256 KiB 32x256 1-RTT LL AG/A2A (faster than 2x P2P barrier).
+        //   - M = 16..240 uses fixed `d_dcp_o_lse_recv` (+ `d_workspace` for M<=20 Split-K=2).
+        //   - M > 240 (prefill) uses `d_workspace` for multi-hundred-row fused64 chunks.
+        let use_direct_p2p =
+            use_dcp && active_dcp == 4 && total >= 16 && comm.is_some_and(|c| c.has_nvlink_p2p());
         let mut row_start = 0usize;
-        if use_direct_p2p && p2p_max_rows >= 16 {
+        if use_direct_p2p {
             let tp_comm = require_comm(comm, "DCP MLA direct-P2P attention")?;
-            while total.saturating_sub(row_start) >= 16 {
-                let rows = (total - row_start).min(p2p_max_rows);
-                let o_slice_bytes = rows * q_row_bytes;
-                let lse_slice_bytes = rows * lse_row_bytes;
-                let slot_bytes = (o_slice_bytes + lse_slice_bytes).next_multiple_of(16);
-                let q_chunk = DevicePtr::from_buf_offset(&self.d_q_full, row_start * q_row_bytes);
-                let t2s_chunk =
-                    DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
-                let pos_chunk =
-                    DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
-                let topk_chunk = DevicePtr::from_buf_offset(
-                    &self.d_idx_topk,
-                    row_start * (self.idx_topk as usize) * 4,
-                )
-                .as_typed_ptr::<i32>();
-                let recv_out = DeviceMutPtr::from_buf(&self.d_workspace);
-                let recv_lse = DeviceMutPtr::from_buf_offset(&self.d_workspace, o_slice_bytes);
+            let use_recv_buf = total <= DSV41_DCP_CHUNK_ROWS && !self.d_dcp_o_lse_recv.is_empty();
+            let per_row_all = active_dcp * (q_row_bytes + lse_row_bytes + 16);
+            let p2p_max_rows = if use_recv_buf {
+                DSV41_DCP_CHUNK_ROWS
+            } else {
+                ws_bytes.checked_div(per_row_all).unwrap_or(0)
+            };
+            if p2p_max_rows >= 1 {
+                while row_start < total {
+                    let rows = (total - row_start).min(p2p_max_rows);
+                    let o_slice_bytes = rows * q_row_bytes;
+                    let lse_slice_bytes = rows * lse_row_bytes;
+                    let slot_bytes = (o_slice_bytes + lse_slice_bytes).next_multiple_of(16);
+                    let q_chunk =
+                        DevicePtr::from_buf_offset(&self.d_q_full, row_start * q_row_bytes);
+                    let t2s_chunk =
+                        DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
+                    let pos_chunk =
+                        DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
+                    let topk_chunk = DevicePtr::from_buf_offset(
+                        &self.d_idx_topk,
+                        row_start * (self.idx_topk as usize) * 4,
+                    )
+                    .as_typed_ptr::<i32>();
+                    let (recv_out, recv_lse, p2p_ws_ptr, p2p_ws_bytes) = if use_recv_buf {
+                        (
+                            DeviceMutPtr::from_buf(&self.d_dcp_o_lse_recv),
+                            DeviceMutPtr::from_buf_offset(&self.d_dcp_o_lse_recv, o_slice_bytes),
+                            ws_ptr.as_mut_ptr(),
+                            ws_bytes,
+                        )
+                    } else {
+                        (
+                            DeviceMutPtr::from_buf(&self.d_workspace),
+                            DeviceMutPtr::from_buf_offset(&self.d_workspace, o_slice_bytes),
+                            ptr::null_mut(),
+                            0,
+                        )
+                    };
 
-                ops_mla::attn_mla_dcp_int8_p2p(
-                    sess,
-                    tp_comm,
-                    &OnecatMlaDcpInt8AttnDesc {
-                        q_fp16: q_chunk.as_ptr(),
-                        win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
-                        kv_normed_fp16: kv_normed_ptr,
-                        comp_cache_i8: comp_i8_ptr.as_ptr(),
-                        comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
-                        block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
-                            .as_typed_ptr::<i32>(),
-                        token_to_seq: t2s_chunk.as_typed_ptr::<i32>(),
-                        query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                            .as_typed_ptr::<i32>(),
-                        state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
-                            .as_typed_ptr::<i32>(),
-                        positions: DevicePtr::from_buf(&self.step_io.d_positions)
-                            .as_typed_ptr::<i32>(),
-                        topk_indices: topk_chunk,
-                        out_local_fp16: recv_out.as_mut_ptr(),
-                        lse_local_fp32: recv_lse.as_typed_mut_ptr::<f32>(),
-                        workspace: ptr::null_mut(),
-                        workspace_bytes: 0,
-                        peer_stride_bytes: slot_bytes as i64,
-                        num_tokens: rows as i32,
-                        token_offset: row_start as i32,
-                        local_q_heads: self.local_q_heads,
-                        head_dim: self.head_dim,
-                        max_blocks_per_seq,
-                        block_size: self.block_size,
-                        ratio: layer.ratio,
-                        window_size: DSV41_SLIDING_WINDOW,
-                        win_ring_len: DSV41_WIN_RING_LEN,
-                        topk: self.idx_topk,
-                        dcp_size: 4,
-                        dcp_rank: active_rank as i32,
-                        virtual_dummy_block: self.dummy_kv_block,
-                        phys_dummy_block: self.phys_dummy_kv_block,
-                        softmax_scale,
-                    },
-                    stream,
-                )?;
+                    ops_mla::attn_mla_dcp_int8_p2p(
+                        sess,
+                        tp_comm,
+                        &OnecatMlaDcpInt8AttnDesc {
+                            q_fp16: q_chunk.as_ptr(),
+                            win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
+                            kv_normed_fp16: kv_normed_ptr,
+                            comp_cache_i8: comp_i8_ptr.as_ptr(),
+                            comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
+                            block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
+                                .as_typed_ptr::<i32>(),
+                            token_to_seq: t2s_chunk.as_typed_ptr::<i32>(),
+                            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
+                                .as_typed_ptr::<i32>(),
+                            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
+                                .as_typed_ptr::<i32>(),
+                            positions: DevicePtr::from_buf(&self.step_io.d_positions)
+                                .as_typed_ptr::<i32>(),
+                            topk_indices: topk_chunk,
+                            out_local_fp16: recv_out.as_mut_ptr(),
+                            lse_local_fp32: recv_lse.as_typed_mut_ptr::<f32>(),
+                            workspace: p2p_ws_ptr,
+                            workspace_bytes: p2p_ws_bytes,
+                            peer_stride_bytes: slot_bytes as i64,
+                            num_tokens: rows as i32,
+                            token_offset: row_start as i32,
+                            local_q_heads: self.local_q_heads,
+                            head_dim: self.head_dim,
+                            max_blocks_per_seq,
+                            block_size: self.block_size,
+                            ratio: layer.ratio,
+                            window_size: DSV41_SLIDING_WINDOW,
+                            win_ring_len: DSV41_WIN_RING_LEN,
+                            topk: self.idx_topk,
+                            dcp_size: 4,
+                            dcp_rank: active_rank as i32,
+                            virtual_dummy_block: self.dummy_kv_block,
+                            phys_dummy_block: self.phys_dummy_kv_block,
+                            softmax_scale,
+                        },
+                        stream,
+                    )?;
 
-                let recv_out_ro = DevicePtr::from_buf(&self.d_workspace);
-                let recv_lse_ro = DevicePtr::from_buf_offset(&self.d_workspace, o_slice_bytes);
-                ops_mla::attn_mla_dcp_combine_invrope(
-                    &OnecatMlaDcpCombineDesc {
-                        out_partials_fp16: recv_out_ro.as_ptr(),
-                        lse_partials_fp32: recv_lse_ro.as_typed_ptr::<f32>(),
-                        attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
-                        cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
-                        positions: pos_chunk.as_typed_ptr::<i32>(),
-                        out_fp16: self.d_attn_out.as_mut_ptr(),
-                        peer_stride_bytes: slot_bytes as i64,
-                        num_tokens: rows as i32,
-                        num_q_heads: self.local_q_heads,
-                        head_dim: self.head_dim,
-                        num_shards: 4,
-                        max_position: self.max_rope_pos,
-                        group2_layout,
-                        out_group_stride_tokens: num_tokens,
-                        out_token_offset: row_start as i32,
-                    },
-                    stream,
-                )?;
-                row_start += rows;
-            }
-            if row_start >= total {
+                    let (recv_out_ro, recv_lse_ro) = if use_recv_buf {
+                        (
+                            DevicePtr::from_buf(&self.d_dcp_o_lse_recv),
+                            DevicePtr::from_buf_offset(&self.d_dcp_o_lse_recv, o_slice_bytes),
+                        )
+                    } else {
+                        (
+                            DevicePtr::from_buf(&self.d_workspace),
+                            DevicePtr::from_buf_offset(&self.d_workspace, o_slice_bytes),
+                        )
+                    };
+                    ops_mla::attn_mla_dcp_combine_invrope(
+                        &OnecatMlaDcpCombineDesc {
+                            out_partials_fp16: recv_out_ro.as_ptr(),
+                            lse_partials_fp32: recv_lse_ro.as_typed_ptr::<f32>(),
+                            attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
+                            cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+                            positions: pos_chunk.as_typed_ptr::<i32>(),
+                            out_fp16: self.d_attn_out.as_mut_ptr(),
+                            peer_stride_bytes: slot_bytes as i64,
+                            num_tokens: rows as i32,
+                            num_q_heads: self.local_q_heads,
+                            head_dim: self.head_dim,
+                            num_shards: 4,
+                            max_position: self.max_rope_pos,
+                            group2_layout,
+                            out_group_stride_tokens: num_tokens,
+                            out_token_offset: row_start as i32,
+                        },
+                        stream,
+                    )?;
+                    row_start += rows;
+                }
                 return Ok(());
             }
         }

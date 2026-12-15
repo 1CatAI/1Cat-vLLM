@@ -680,25 +680,25 @@ __global__ __launch_bounds__(192, 2) void moe_qpn_w2_route_i576_kernel(
 }
 
 // Mid-batch W2 + Fused Route Sum + Optional Shared Expert Fold
-// (8 < T <= 64, S <= 384, I = 576): 160 CTAs (2 full waves on 80 V100 SMs),
-// software-pipelined expert weight prefetch, direct L1/L2 __ldg activation
-// reads (zero xs SMEM -> <= 17.4 KiB SMEM even for T=64), multi-chunk (cnt > 8)
-// hot-expert weight reuse in registers, ZERO down_slots HBM traffic, ZERO
-// atomics, lmem == 0, regs <= 128, and 100% deterministic FP32 accumulation.
-template <int MAX_TOK, int MAX_GRP>
-__global__ __launch_bounds__(192, 3) void moe_qpn_w2_route_mid_i576_kernel(
+// (T <= 64, S <= 384, I in {576 (W2SK=6), 640 (W2SK=10)}): 160 CTAs (exact 2
+// CTAs/SM on 80 V100 SMs), software-pipelined expert weight prefetch, direct
+// L1/L2 __ldg activation reads, hot-expert weight reuse in registers, ZERO
+// down_slots HBM traffic, ZERO atomics, lmem == 0, 100% deterministic FP32 sum.
+template <int K_DIM, int W2SK, int MAX_TOK, int MAX_GRP>
+__global__ __launch_bounds__(W2SK * 32, (W2SK == 10) ? 2 : 3) void
+moe_qpn_w2_route_mid_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ act_slots,
     const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
     const int32_t* __restrict__ goff, const half* __restrict__ shared_fp16,
     float* __restrict__ out_f32, int N, int topk, int ngroups_max, int tokens) {
-  constexpr int K = 576;
-  constexpr int W2SK = 6;
+  constexpr int K = K_DIM;
   constexpr int MMAX = 8;
-  constexpr int G = K >> 4;     // 36
-  constexpr int GW = G / W2SK;  // 6
-  constexpr int SG = G >> 1;    // 18
-  constexpr int SGW = GW >> 1;  // 3
+  constexpr int G = K >> 4;
+  constexpr int GW = G / W2SK;
+  constexpr int SG = G >> 1;
+  constexpr int SGW = GW >> 1;
+  static_assert((K & 31) == 0 && (G % W2SK) == 0 && (GW & 1) == 0);
 
   __shared__ float cs[W2SK][256];
   __shared__ float acc[MAX_TOK][32];
@@ -902,6 +902,19 @@ OnecatStatus launch_moe_qpn_decode_fused(
 
     const dim3 grid_w13(static_cast<unsigned>(I >> 5),
                         static_cast<unsigned>(ngroups_max));
+    static std::atomic<uint32_t> w13_carve_mask{0u};
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    const uint32_t dbit =
+        (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
+    if (dbit == 0u ||
+        (w13_carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
+      (void)cudaFuncSetAttribute(
+          moe_qpn_w13_swiglu_k5120_kernel<8>,
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          cudaSharedmemCarveoutMaxShared);
+      if (dbit != 0u) w13_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
+    }
     moe_qpn_w13_swiglu_k5120_kernel<8><<<grid_w13, 256, 0, cu_stream>>>(
         w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights, act_slots,
         perm, gids, goff, I, top_k, swiglu_limit);
@@ -914,6 +927,40 @@ OnecatStatus launch_moe_qpn_decode_fused(
     }
 
     const unsigned w2_blocks = static_cast<unsigned>(H >> 5);
+    if (I == 640) {
+      if (M <= 8 && S <= 64) {
+        moe_qpn_w2_route_mid_kernel<640, 10, 8, 64><<<w2_blocks, 320, 0, cu_stream>>>(
+            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
+            shared_fp16, out_f32, H, top_k, ngroups_max, M);
+        return check_kernel_launch("moe_qpn_w2_route_mid_kernel<640,10,8,64>");
+      }
+      if (M <= 16 && S <= 96) {
+        moe_qpn_w2_route_mid_kernel<640, 10, 16, 96><<<w2_blocks, 320, 0, cu_stream>>>(
+            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
+            shared_fp16, out_f32, H, top_k, ngroups_max, M);
+        return check_kernel_launch("moe_qpn_w2_route_mid_kernel<640,10,16,96>");
+      }
+      if (M <= 32 && S <= 192) {
+        moe_qpn_w2_route_mid_kernel<640, 10, 32, 192><<<w2_blocks, 320, 0, cu_stream>>>(
+            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
+            shared_fp16, out_f32, H, top_k, ngroups_max, M);
+        return check_kernel_launch("moe_qpn_w2_route_mid_kernel<640,10,32,192>");
+      }
+      static std::atomic<uint32_t> w2_mid64_640_mask{0u};
+      if (dbit == 0u ||
+          (w2_mid64_640_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
+        (void)cudaFuncSetAttribute(
+            moe_qpn_w2_route_mid_kernel<640, 10, 64, 384>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        if (dbit != 0u) w2_mid64_640_mask.fetch_or(dbit, std::memory_order_relaxed);
+      }
+      moe_qpn_w2_route_mid_kernel<640, 10, 64, 384><<<w2_blocks, 320, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
+          shared_fp16, out_f32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_route_mid_kernel<640,10,64,384>");
+    }
+
     if (M <= 8 && S <= 64) {
       moe_qpn_w2_route_i576_kernel<<<w2_blocks, 192, 0, cu_stream>>>(
           w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
@@ -921,38 +968,34 @@ OnecatStatus launch_moe_qpn_decode_fused(
       return check_kernel_launch("moe_qpn_w2_route_i576_kernel");
     }
     if (M <= 16 && S <= 96) {
-      moe_qpn_w2_route_mid_i576_kernel<16, 96><<<w2_blocks, 192, 0, cu_stream>>>(
+      moe_qpn_w2_route_mid_kernel<576, 6, 16, 96><<<w2_blocks, 192, 0, cu_stream>>>(
           w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
           shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_mid_i576_kernel<16,96>");
+      return check_kernel_launch("moe_qpn_w2_route_mid_kernel<576,6,16,96>");
     }
     if (M <= 32 && S <= 192) {
-      moe_qpn_w2_route_mid_i576_kernel<32, 192>
+      moe_qpn_w2_route_mid_kernel<576, 6, 32, 192>
           <<<w2_blocks, 192, 0, cu_stream>>>(w2_qcodes, w2_qscales, w2_gscales,
                                              act_slots, perm, gids, goff,
                                              shared_fp16, out_f32, H, top_k,
                                              ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_mid_i576_kernel<32,192>");
+      return check_kernel_launch("moe_qpn_w2_route_mid_kernel<576,6,32,192>");
     }
     static std::atomic<uint32_t> w2_mid64_carve_mask{0u};
-    int cur_dev = 0;
-    (void)cudaGetDevice(&cur_dev);
-    const uint32_t dbit =
-        (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
     if (dbit == 0u ||
         (w2_mid64_carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
       (void)cudaFuncSetAttribute(
-          moe_qpn_w2_route_mid_i576_kernel<64, 384>,
+          moe_qpn_w2_route_mid_kernel<576, 6, 64, 384>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           cudaSharedmemCarveoutMaxShared);
       if (dbit != 0u) {
         w2_mid64_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
       }
     }
-    moe_qpn_w2_route_mid_i576_kernel<64, 384><<<w2_blocks, 192, 0, cu_stream>>>(
+    moe_qpn_w2_route_mid_kernel<576, 6, 64, 384><<<w2_blocks, 192, 0, cu_stream>>>(
         w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
         shared_fp16, out_f32, H, top_k, ngroups_max, M);
-    return check_kernel_launch("moe_qpn_w2_route_mid_i576_kernel<64,384>");
+    return check_kernel_launch("moe_qpn_w2_route_mid_kernel<576,6,64,384>");
   }
 
 OnecatStatus launch_moe_qpn_route_small_or_mid(

@@ -68,15 +68,16 @@ __global__ __launch_bounds__(256, 4) void p2p_broadcast_push_kernel(const P2PDev
 // Shares monotonic `pair_flags[1][self][64 + blockIdx.x]` and double-buffered
 // `pair_buf[0/1] + kAgLlOff` with `p2p_allgather_ll_kernel`.
 template <int W>
-__global__ __launch_bounds__(128, 4) void p2p_alltoall_ll_kernel(
+__global__ __launch_bounds__(kAgLlThreads, 4) void p2p_alltoall_ll_kernel(
     const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
     uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self) {
   static_assert(W == 2 || W == 4);
   uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
   uint32_t gen = ld_global_cv_u32(ag_ptr);
   gen = (gen == 0xFFFFFFFFu) ? 1u : (gen + 1u);
-  const size_t tid = static_cast<size_t>(blockIdx.x) * 128u + threadIdx.x;
-  constexpr size_t stride = static_cast<size_t>(kAgLlBlocks) * 128u;
+  const size_t tid =
+      static_cast<size_t>(blockIdx.x) * kAgLlThreads + threadIdx.x;
+  constexpr size_t stride = static_cast<size_t>(kAgLlBlocks) * kAgLlThreads;
   const size_t n8 = slice_bytes >> 3;
   const bool src_a8 = ((reinterpret_cast<uintptr_t>(send_buf) & 7u) == 0u);
   const bool recv_a8 = ((reinterpret_cast<uintptr_t>(recv_buf) & 7u) == 0u);
@@ -101,9 +102,11 @@ __global__ __launch_bounds__(128, 4) void p2p_alltoall_ll_kernel(
       st_volatile_v4_u32(pb + static_cast<size_t>(self) * kAgLlChanU4 + i, pkt);
     }
   }
-  if (static_cast<size_t>(blockIdx.x) * 128u >= n8 && threadIdx.x == 0) {
+  if (static_cast<size_t>(blockIdx.x) * kAgLlThreads >= n8 &&
+      threadIdx.x == 0) {
     const uint4 spkt = make_uint4(0u, gen, 0u, gen);
-    const size_t sb = 4u * kAgLlChanU4 + static_cast<size_t>(blockIdx.x) * 128u;
+    const size_t sb =
+        4u * kAgLlChanU4 + static_cast<size_t>(blockIdx.x) * kAgLlThreads;
 #pragma unroll
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
@@ -545,11 +548,11 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
         (slice_bytes >> 3) <= kAgLlChanU4) {
       if (W == 4) {
-        p2p_alltoall_ll_kernel<4>
-            <<<kAgLlBlocks, 128, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+        p2p_alltoall_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(
+            tbl, sb, rb, slice_bytes, self);
       } else {
-        p2p_alltoall_ll_kernel<2>
-            <<<kAgLlBlocks, 128, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+        p2p_alltoall_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(
+            tbl, sb, rb, slice_bytes, self);
       }
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
@@ -628,6 +631,83 @@ bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
     out_p2[r] = g.xchg_p2[r];
   }
   (void)g.gather_barrier.arrive_and_wait(W);
+  return true;
+}
+
+bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
+                               void* p2, bool allow_barrier,
+                               const void* out_p0[kMaxP2PRanks],
+                               void* out_p1[kMaxP2PRanks],
+                               void* out_p2[kMaxP2PRanks]) {
+  if (!comm || comm->backend != CommBackend::LOCAL_P2P || !comm->p2p_group) {
+    return false;
+  }
+  auto& g = *comm->p2p_group;
+  const int32_t W = g.world_size;
+  const int32_t self = comm->rank;
+  if (!g.all_p2p || W <= 1 || W > kMaxP2PRanks || self < 0 || self >= W) {
+    return false;
+  }
+  const ptrdiff_t off2 =
+      (p2 != nullptr && p1 != nullptr)
+          ? (reinterpret_cast<const uint8_t*>(p2) -
+             reinterpret_cast<const uint8_t*>(p1))
+          : 0;
+  {
+    std::lock_guard<std::mutex> lk(g.ptr_cache_mu);
+    for (int i = 0; i < P2PGroup::kMaxPtrPairCache; ++i) {
+      const auto& e = g.ptr_cache[self][i];
+      if (e.valid && e.self_p0 == p0 && e.self_p1 == p1) {
+        for (int32_t r = 0; r < W; ++r) {
+          out_p0[r] = e.p0[r];
+          out_p1[r] = e.p1[r];
+          out_p2[r] = (p2 != nullptr && e.p1[r] != nullptr)
+                          ? (static_cast<uint8_t*>(e.p1[r]) + off2)
+                          : nullptr;
+        }
+        return true;
+      }
+    }
+  }
+  if (!allow_barrier) {
+    return false;
+  }
+  if (!p2p_exchange_3ptrs(comm, p0, p1, p2, out_p0, out_p1, out_p2)) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g.ptr_cache_mu);
+    const bool pin_entry = (p2 == nullptr);
+    int slot = -1;
+    for (int i = 0; i < P2PGroup::kMaxPtrPairCache; ++i) {
+      if (!g.ptr_cache[self][i].valid) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      for (int tries = 0; tries < P2PGroup::kMaxPtrPairCache; ++tries) {
+        const int cand =
+            (g.ptr_cache_next[self] + tries) % P2PGroup::kMaxPtrPairCache;
+        if (!g.ptr_cache[self][cand].pinned) {
+          slot = cand;
+          g.ptr_cache_next[self] = cand + 1;
+          break;
+        }
+      }
+    }
+    if (slot >= 0) {
+      auto& e = g.ptr_cache[self][slot];
+      e.self_p0 = p0;
+      e.self_p1 = p1;
+      for (int32_t r = 0; r < W; ++r) {
+        e.p0[r] = out_p0[r];
+        e.p1[r] = out_p1[r];
+      }
+      e.valid = true;
+      e.pinned = pin_entry;
+    }
+  }
   return true;
 }
 

@@ -33,12 +33,23 @@ inline constexpr uint16_t kPushEscape = 0x7E00u;
 inline constexpr int32_t kMaxBarrierBlocks = 128;
 inline constexpr int32_t kThreadsPerBlock = 256;
 inline constexpr int32_t kTop1xMaxRows = 512;
-// 1-RTT zero-barrier sentinel-push LL AllReduce (TP2/TP4, <= 256 KiB):
-// covers ALL decode/verify FP16/FP32 ARs (e.g. M<=12 H=5120 FP32 = 240 KiB)
-// with only 2 MiB/GPU total staging VRAM and zero __threadfence_system().
-inline constexpr int32_t kLlArBlocks = 16;
-inline constexpr int32_t kLlArThreads = 512;
-inline constexpr size_t kLlArMaxBytes = 256u * 1024u;
+// 1-RTT zero-barrier sentinel-push LL AllReduce (TP2/TP4, <= 2 MiB):
+// covers ALL decode/verify FP16/FP32 ARs up to M<=102 H=5120 FP32 (e.g.
+// C=32 M=48 FP32 = 960 KiB) with 16 MiB/GPU total staging VRAM and zero
+// __threadfence_system(). Fixed 80-CTA grid matches Volta's 80 SMs & mHC
+// Split-80 so standalone LL AR and fused LL AR+mHC share ll_ar_counter[0..79].
+inline constexpr int32_t kLlArBlocks = 80;
+inline constexpr int32_t kLlArThreads = 256;
+inline constexpr size_t kLlArMaxBytes = 2048u * 1024u;
+// Partition each 2 MiB peer channel (131,072 uint4s) into 80 strictly disjoint
+// per-block sub-channels of 1,638 uint4s (80 * 1638 = 131,040 <= 131,072).
+// Block `b` ONLY ever touches [b * 1638, (b+1) * 1638), guaranteeing lockstep
+// safety across arbitrary mixes of standalone LL AR (<= 1,920 KiB, 6 passes)
+// and fused LL AR + mHC Transition (M <= 64, H = 5120 -> <= 1,024 uint4s/blk).
+inline constexpr size_t kLlArBlockStrideU4 = 1638u;
+inline constexpr size_t kLlArSentinelSlot = 1637u;
+inline constexpr size_t kLlArMaxPayloadU4 =
+    6u * static_cast<size_t>(kLlArBlocks) * static_cast<size_t>(kLlArThreads);
 // Dedicated 1-hop pair-exchange & 1-RTT LL AllGather/AllToAll slot (4 MiB/slot
 // = 8 MiB/GPU): [0..1MiB) pair chunked, [1MiB..1.5MiB) pair LL, [1.5MiB..4MiB)
 // shared 1-RTT LL AllGather/AllToAll up to 256 KiB per rank!
@@ -51,7 +62,8 @@ inline constexpr size_t kAgLlOff = 1536u * 1024u;
 inline constexpr size_t kAgLlBytes = 2560u * 1024u;
 inline constexpr size_t kAgLlChanU4 = 32768u;  // 256 KiB payload per peer rank
 inline constexpr int kPairLlBlocks = 9;
-inline constexpr int kAgLlBlocks = 16;
+inline constexpr int kAgLlBlocks = 32;
+inline constexpr int kAgLlThreads = 256;
 
 struct P2PDevTable {
   void* stage_in[2][kMaxP2PRanks];
@@ -146,7 +158,19 @@ struct P2PGroup {
   cudaEvent_t bcast_ready_ev[2][kMaxP2PRanks] = {};
   cudaEvent_t bcast_done_ev[2][kMaxP2PRanks] = {};
 
-  // AllGather & Direct-P2P pointer exchange coordination.
+  // AllGather & Direct-P2P pointer exchange coordination + graph-safe cache.
+  struct P2pPtrPairCache {
+    const void* self_p0 = nullptr;
+    void* self_p1 = nullptr;
+    const void* p0[kMaxP2PRanks] = {};
+    void* p1[kMaxP2PRanks] = {};
+    bool valid = false;
+    bool pinned = false;
+  };
+  static constexpr int kMaxPtrPairCache = 16;
+  std::mutex ptr_cache_mu;
+  P2pPtrPairCache ptr_cache[kMaxP2PRanks][kMaxPtrPairCache];
+  int32_t ptr_cache_next[kMaxP2PRanks] = {};
   CpuBarrier gather_barrier;
   const void* gather_send_ptrs[kMaxP2PRanks] = {};
   const void* xchg_p0[kMaxP2PRanks] = {};
@@ -414,6 +438,88 @@ static __device__ __forceinline__ uint4 pack_f8_to_u4(float a0, float a1, float 
   out_v.z = half2_to_u32(__float22half2_rn(make_float2(a4, a5)));
   out_v.w = half2_to_u32(__float22half2_rn(make_float2(a6, a7)));
   return out_v;
+}
+
+// ---- 1-RTT Zero-Barrier Sentinel-Push LL AllReduce helpers (shared by L1 AR & L2 mHC) ----
+
+template <bool HALF>
+static __device__ __forceinline__ uint32_t ll_ar_escape(uint32_t w) {
+  if constexpr (HALF) {
+    if ((w & 0xFFFFu) == 0xFFFFu) w = (w & 0xFFFF0000u) | 0x7E00u;
+    if ((w >> 16) == 0xFFFFu) w = (w & 0x0000FFFFu) | 0x7E000000u;
+    return w;
+  } else {
+    return (w == 0xFFFFFFFFu) ? 0x7FC00000u : w;
+  }
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_escape_u4(uint4 v) {
+  v.x = ll_ar_escape<HALF>(v.x);
+  v.y = ll_ar_escape<HALF>(v.y);
+  v.z = ll_ar_escape<HALF>(v.z);
+  v.w = ll_ar_escape<HALF>(v.w);
+  return v;
+}
+
+template <bool HALF>
+static __device__ __forceinline__ bool ll_ar_ready_u4(uint4 v) {
+  if constexpr (HALF) {
+    return (__vcmpeq2(v.x, 0xFFFFFFFFu) | __vcmpeq2(v.y, 0xFFFFFFFFu) |
+            __vcmpeq2(v.z, 0xFFFFFFFFu) | __vcmpeq2(v.w, 0xFFFFFFFFu)) == 0u;
+  } else {
+    return (v.x != 0xFFFFFFFFu) && (v.y != 0xFFFFFFFFu) &&
+           (v.z != 0xFFFFFFFFu) && (v.w != 0xFFFFFFFFu);
+  }
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_poll_peer(const uint4* addr) {
+  uint4 v;
+  do {
+    v = ld_volatile_v4_u32(addr);
+  } while (!ll_ar_ready_u4<HALF>(v));
+  return v;
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_sum2(uint4 v0, uint4 v1) {
+  if constexpr (HALF) {
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+    return pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+  } else {
+    return make_uint4(
+        __float_as_uint(__uint_as_float(v0.x) + __uint_as_float(v1.x)),
+        __float_as_uint(__uint_as_float(v0.y) + __uint_as_float(v1.y)),
+        __float_as_uint(__uint_as_float(v0.z) + __uint_as_float(v1.z)),
+        __float_as_uint(__uint_as_float(v0.w) + __uint_as_float(v1.w)));
+  }
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_sum4(uint4 v0, uint4 v1, uint4 v2,
+                                                   uint4 v3) {
+  if constexpr (HALF) {
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v2, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v3, a0, a1, a2, a3, a4, a5, a6, a7);
+    return pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+  } else {
+    const float x = __uint_as_float(v0.x) + __uint_as_float(v1.x) +
+                    __uint_as_float(v2.x) + __uint_as_float(v3.x);
+    const float y = __uint_as_float(v0.y) + __uint_as_float(v1.y) +
+                    __uint_as_float(v2.y) + __uint_as_float(v3.y);
+    const float z = __uint_as_float(v0.z) + __uint_as_float(v1.z) +
+                    __uint_as_float(v2.z) + __uint_as_float(v3.z);
+    const float w = __uint_as_float(v0.w) + __uint_as_float(v1.w) +
+                    __uint_as_float(v2.w) + __uint_as_float(v3.w);
+    return make_uint4(__float_as_uint(x), __float_as_uint(y),
+                      __float_as_uint(z), __float_as_uint(w));
+  }
 }
 
 // Pairwise symmetric FP32 reduction of 4 FP16 uint4 vectors:

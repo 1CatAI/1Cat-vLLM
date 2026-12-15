@@ -276,6 +276,7 @@ impl DeepseekV41Rank {
         max_blocks_per_seq: i32,
         softmax_scale: f32,
         hidden_elems: usize,
+        skip_output_ar: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
@@ -400,7 +401,7 @@ impl DeepseekV41Rank {
             ws_bytes,
             stream,
         )?;
-        if self.tp_size > 1 {
+        if self.tp_size > 1 && !skip_output_ar {
             ops_comm::all_reduce(
                 require_comm(comm, "MLA output all_reduce")?,
                 DevicePtr::from_buf(&self.d_block_out_fp16),

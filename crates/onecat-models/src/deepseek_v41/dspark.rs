@@ -408,7 +408,9 @@ impl DeepseekV41Rank {
                 ws_bytes,
                 stream,
             )?;
-            if self.tp_size > 1 {
+            let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(tp_comm, t);
+            let fused_ar_comm = fuse_ll_ar_mhc.then_some(tp_comm).flatten();
+            if self.tp_size > 1 && !fuse_ll_ar_mhc {
                 ops_comm::all_reduce(
                     require_comm(tp_comm, "DSpark5 attn all_reduce")?,
                     DevicePtr::from_buf(&self.d_block_out_fp16),
@@ -420,6 +422,7 @@ impl DeepseekV41Rank {
             }
 
             self.run_mhc_transition(
+                fused_ar_comm,
                 DevicePtr::from_buf(&self.d_block_out_fp16),
                 DevicePtr::from_buf(&self.d_pre_b),
                 layer.ffn_norm,
@@ -431,6 +434,8 @@ impl DeepseekV41Rank {
             )?;
 
             // P0-2: Async-overlapped FP8 shared expert on `shared_stream` + QPN MXFP4 MoE!
+            let can_fuse_next = li + 1 < dspark.layers.len();
+            let fuse_moe_ar = can_fuse_next && fuse_ll_ar_mhc;
             self.run_moe_block(
                 sess,
                 tp_comm,
@@ -439,12 +444,14 @@ impl DeepseekV41Rank {
                 DSPARK_TOP_K,
                 t,
                 hidden_elems,
+                fuse_moe_ar,
                 stream,
             )?;
 
-            if li + 1 < dspark.layers.len() {
+            if can_fuse_next {
                 let next_layer = &dspark.layers[li + 1];
                 self.run_mhc_transition(
+                    fuse_moe_ar.then_some(tp_comm).flatten(),
                     DevicePtr::from_buf(&self.d_block_out_fp32),
                     DevicePtr::from_buf(&self.d_pre_a),
                     next_layer.attn_norm,

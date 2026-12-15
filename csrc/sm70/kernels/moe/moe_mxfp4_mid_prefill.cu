@@ -122,21 +122,22 @@ __global__ void moe_qpn_build_mtiles_kernel(const int32_t* __restrict__ goff,
 // Decode & Mid-batch K=5120 Fused Gate+Up + Clipped SwiGLU + Route Weight
 // (256 threads = 4 warps gate + 4 warps up sharing SMEM activation chunks).
 
-__global__ __launch_bounds__(192, 2) void moe_qpn_w2_mid_i576_kernel(
+template <int K, int W2SK>
+__global__ __launch_bounds__(W2SK * 32, 2) void moe_qpn_w2_mid_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ act_slots,
     half* __restrict__ down_slots, const int32_t* __restrict__ perm,
     const int32_t* __restrict__ gids, const int32_t* __restrict__ goff, int N) {
-  constexpr int K = 576;
-  constexpr int W2SK = 6;
   constexpr int MMAX = 8;
-  constexpr int G = K >> 4;       // 36
-  constexpr int GW = G / W2SK;    // 6
-  constexpr int SG = G >> 1;      // 18
-  constexpr int SGW = GW >> 1;    // 3
-  constexpr int XROW = K + 8;     // 584
-  constexpr int PIECES = K >> 3;  // 72
-  constexpr int XPT = 3;
+  constexpr int G = K >> 4;
+  constexpr int GW = G / W2SK;
+  constexpr int SG = G >> 1;
+  constexpr int SGW = GW >> 1;
+  constexpr int XROW = K + 8;
+  constexpr int PIECES = K >> 3;
+  constexpr int BLOCK = W2SK * 32;
+  constexpr int XPT = (MMAX * PIECES) / BLOCK;
+  static_assert((MMAX * PIECES) % BLOCK == 0, "XPT must divide evenly");
 
   const int grp = static_cast<int>(blockIdx.x);
   const int beg = goff[grp];
@@ -181,7 +182,7 @@ __global__ __launch_bounds__(192, 2) void moe_qpn_w2_mid_i576_kernel(
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < XPT; ++i) {
-      const int idx = tid + i * 192;
+      const int idx = tid + i * BLOCK;
       const int row = idx / PIECES;
       const int pc = idx % PIECES;
       *reinterpret_cast<uint4*>(&xs[row][pc * 8]) =
@@ -661,10 +662,10 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   OnecatStatus st = ONECAT_OK;
 
   // Fast 3-launch decode & mid-batch verify path (M <= 64, S <= 384, H=5120,
-  // I=576): ZERO cudaMemsetAsync, ZERO down_slots HBM traffic, ZERO separate
-  // route_sum launch! Preserves exact M <= 8 kernel for bit-exact C=1 parity.
+  // I in {576, 640}): ZERO cudaMemsetAsync, ZERO down_slots HBM traffic, ZERO
+  // separate SwiGLU or route_sum launch!
   const bool use_fused_route_w2 =
-      (H == 5120 && I == 576) &&
+      (H == 5120 && (I == 576 || I == 640)) &&
       ((M <= 8 && S <= 64) || (M <= 64 && S <= 384 && E <= 512));
   if (use_fused_route_w2) {
     return launch_moe_qpn_decode_fused(
@@ -675,7 +676,7 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   }
 
   // Mid-batch & Prefill workspace partitioning.
-  const bool use_mid = (M <= 192 && H == 5120 && I == 576);
+  const bool use_mid = (M <= 192 && H == 5120 && (I == 576 || I == 640));
   const bool use_inv_perm = (!use_mid && !(S <= 64 || (S <= 512 && E <= 512)));
   const int max_tiles = (S + 31) / 32 + ngroups_max;
   const size_t act_bytes =
@@ -768,10 +769,16 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
 
     const dim3 grid_w2(static_cast<unsigned>(ngroups_max),
                        static_cast<unsigned>(H >> 5));
-    moe_qpn_w2_mid_i576_kernel<<<grid_w2, 192, 0, cu_stream>>>(
-        w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-        goff, H);
-    st = check_kernel_launch("moe_qpn_w2_mid_i576_kernel");
+    if (I == 576) {
+      moe_qpn_w2_mid_kernel<576, 6><<<grid_w2, 192, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+          goff, H);
+    } else {
+      moe_qpn_w2_mid_kernel<640, 10><<<grid_w2, 320, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+          goff, H);
+    }
+    st = check_kernel_launch("moe_qpn_w2_mid_kernel");
     if (st != ONECAT_OK) return st;
   } else {
     const size_t tg_bytes =

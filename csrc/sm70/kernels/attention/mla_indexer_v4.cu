@@ -871,7 +871,6 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_local_kernel(
   bool take_all_valid = false;
 
   const int32_t n_vec = n_scan >> 3;
-  const int32_t n_vec_aligned = (n_vec + kThreads - 1) & ~(kThreads - 1);
   const uint4* s_vec = reinterpret_cast<const uint4*>(s_row);
 
   for (int shift = 8; shift >= 0; shift -= 8) {
@@ -879,78 +878,63 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_local_kernel(
     for (int w = 0; w < kWarps; ++w) s_whist[w][tid] = 0u;
     __syncthreads();
 
-    auto warp_hist_u16 = [&](uint32_t raw, bool valid) {
-      uint32_t bkt = 256u;
-      if (valid && raw != 0xFC00u && (raw & 0x7FFFu) <= 0x7C00u) {
-        const uint32_t key =
-            (raw ^ ((raw & 0x8000u) ? 0xFFFFu : 0x8000u)) & 0xFFFFu;
-        if (key != 0u && (key & prefix_mask) == prefix) {
-          bkt = (key >> shift) & 0xFFu;
-        }
-      }
-      const uint32_t peers = __match_any_sync(0xFFFFFFFFu, bkt);
-      if (bkt < 256u && lane == (__ffs(peers) - 1)) {
-        s_whist[warp][bkt] += static_cast<uint32_t>(__popc(peers));
+    auto warp_hist_u16 = [&](uint32_t raw) {
+      if (raw == 0xFC00u || (raw & 0x7FFFu) > 0x7C00u) return;
+      const uint32_t key =
+          (raw ^ ((raw & 0x8000u) ? 0xFFFFu : 0x8000u)) & 0xFFFFu;
+      if (key != 0u && (key & prefix_mask) == prefix) {
+        atomicAdd(&s_whist[warp][(key >> shift) & 0xFFu], 1u);
       }
     };
 
     if (vec_ok) {
       if (!mode_b) {
-        for (int32_t base = 0; base < n_vec_aligned; base += kThreads) {
-          const int32_t vi = base + tid;
-          const bool in_v = (vi < n_vec);
-          const uint4 v = in_v ? __ldg(s_vec + vi)
-                               : make_uint4(0xFC00FC00u, 0xFC00FC00u,
-                                            0xFC00FC00u, 0xFC00FC00u);
-          const bool any_nz =
-              in_v && (v.x != 0xFC00FC00u || v.y != 0xFC00FC00u ||
-                       v.z != 0xFC00FC00u || v.w != 0xFC00FC00u);
-          if (__any_sync(0xFFFFFFFFu, any_nz)) {
-            warp_hist_u16(v.x & 0xFFFFu, in_v); warp_hist_u16(v.x >> 16, in_v);
-            warp_hist_u16(v.y & 0xFFFFu, in_v); warp_hist_u16(v.y >> 16, in_v);
-            warp_hist_u16(v.z & 0xFFFFu, in_v); warp_hist_u16(v.z >> 16, in_v);
-            warp_hist_u16(v.w & 0xFFFFu, in_v); warp_hist_u16(v.w >> 16, in_v);
+        for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
+          const uint4 v = __ldg(s_vec + vi);
+          if (v.x == 0xFC00FC00u && v.y == 0xFC00FC00u &&
+              v.z == 0xFC00FC00u && v.w == 0xFC00FC00u) {
+            continue;
           }
+          warp_hist_u16(v.x & 0xFFFFu); warp_hist_u16(v.x >> 16);
+          warp_hist_u16(v.y & 0xFFFFu); warp_hist_u16(v.y >> 16);
+          warp_hist_u16(v.z & 0xFFFFu); warp_hist_u16(v.z >> 16);
+          warp_hist_u16(v.w & 0xFFFFu); warp_hist_u16(v.w >> 16);
         }
         if ((n_scan & 7) != 0) {
           const int32_t col = (n_vec << 3) + tid;
-          const bool ok = (col < n_scan);
-          warp_hist_u16(ok ? static_cast<uint32_t>(__half_as_ushort(__ldg(s_row + col))) : 0xFC00u, ok);
+          if (col < n_scan) {
+            warp_hist_u16(static_cast<uint32_t>(__half_as_ushort(__ldg(s_row + col))));
+          }
         }
       } else {
-        for (int32_t base = 0; base < n_vec_aligned; base += kThreads) {
-          const int32_t vi = base + tid;
-          int32_t lim = 0;
-          uint4 v = make_uint4(0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u);
-          if (vi < n_vec) {
-            const int32_t cb = __ldg(row_cb + vi);
-            if (cb >= 0 && cb * 8 < vis_limit) {
-              v = __ldg(s_vec + vi);
-              lim = min(8, vis_limit - cb * 8);
-            }
-          }
-          const bool any_nz = (lim > 0) &&
-              (v.x != 0xFC00FC00u || v.y != 0xFC00FC00u || v.z != 0xFC00FC00u || v.w != 0xFC00FC00u);
-          if (__any_sync(0xFFFFFFFFu, any_nz)) {
-            warp_hist_u16(v.x & 0xFFFFu, lim > 0); warp_hist_u16(v.x >> 16, lim > 1);
-            warp_hist_u16(v.y & 0xFFFFu, lim > 2); warp_hist_u16(v.y >> 16, lim > 3);
-            warp_hist_u16(v.z & 0xFFFFu, lim > 4); warp_hist_u16(v.z >> 16, lim > 5);
-            warp_hist_u16(v.w & 0xFFFFu, lim > 6); warp_hist_u16(v.w >> 16, lim > 7);
-          }
+        for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
+          const int32_t cb = __ldg(row_cb + vi);
+          if (cb < 0 || cb * 8 >= vis_limit) continue;
+          const uint4 v = __ldg(s_vec + vi);
+          if (v.x == 0xFC00FC00u && v.y == 0xFC00FC00u &&
+              v.z == 0xFC00FC00u && v.w == 0xFC00FC00u) continue;
+          const int32_t lim = min(8, vis_limit - cb * 8);
+          if (lim > 0) warp_hist_u16(v.x & 0xFFFFu);
+          if (lim > 1) warp_hist_u16(v.x >> 16);
+          if (lim > 2) warp_hist_u16(v.y & 0xFFFFu);
+          if (lim > 3) warp_hist_u16(v.y >> 16);
+          if (lim > 4) warp_hist_u16(v.z & 0xFFFFu);
+          if (lim > 5) warp_hist_u16(v.z >> 16);
+          if (lim > 6) warp_hist_u16(v.w & 0xFFFFu);
+          if (lim > 7) warp_hist_u16(v.w >> 16);
         }
         if ((n_scan & 7) != 0) {
           const int32_t col = (n_vec << 3) + tid;
           int32_t gid = -1; uint32_t key = 0u;
-          const bool ok = decode_elem(col, gid, key);
-          warp_hist_u16(ok ? static_cast<uint32_t>(__half_as_ushort(__ldg(s_row + col))) : 0xFC00u, ok);
+          if (decode_elem(col, gid, key))
+            warp_hist_u16(static_cast<uint32_t>(__half_as_ushort(__ldg(s_row + col))));
         }
       }
     } else {
-      for (int32_t base = 0; base < n_scan; base += kThreads) {
-        const int32_t col = base + tid;
+      for (int32_t col = tid; col < n_scan; col += kThreads) {
         int32_t gid = -1; uint32_t key = 0u;
-        const bool ok = decode_elem(col, gid, key);
-        warp_hist_u16(ok ? static_cast<uint32_t>(__half_as_ushort(__ldg(s_row + col))) : 0xFC00u, ok);
+        if (decode_elem(col, gid, key))
+          warp_hist_u16(static_cast<uint32_t>(__half_as_ushort(__ldg(s_row + col))));
       }
     }
     __syncthreads();
@@ -1089,10 +1073,13 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
   constexpr int kWarps = 8;
   constexpr int kMaxSort = 2048;
 
-  __shared__ uint32_t s_hist[256];
+  // Alias warp-private histogram (8 KB) & bitonic sort scratch (8 KB) -> 8 KB SMEM total!
+  __shared__ union {
+    uint32_t whist[kWarps][256];
+    int32_t ids[kMaxSort];
+  } s_mem;
   __shared__ uint32_t s_warp_counts[kWarps];
   __shared__ uint32_t s_state[4];
-  __shared__ int32_t s_ids[kMaxSort];
 
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -1118,7 +1105,8 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
   bool take_all = false;
 
   for (int shift = 8; shift >= 0; shift -= 8) {
-    s_hist[tid] = 0u;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) s_mem.whist[w][tid] = 0u;
     __syncthreads();
 
     for (int32_t idx = tid; idx < total_in; idx += kThreads) {
@@ -1126,14 +1114,16 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
       if (p != 0ull) {
         const uint32_t key = static_cast<uint32_t>(p >> 32);
         if ((key & prefix_mask) == prefix) {
-          atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
+          atomicAdd(&s_mem.whist[warp][(key >> shift) & 0xFFu], 1u);
         }
       }
     }
     __syncthreads();
 
     const uint32_t b = 255u - static_cast<uint32_t>(tid);
-    const uint32_t val = s_hist[b];
+    uint32_t val = 0u;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) val += s_mem.whist[w][b];
     uint32_t inc = val;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
@@ -1184,12 +1174,10 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
   __syncthreads();
 
   const bool use_smem_sort = (sort_ascending != 0) && (topk <= kMaxSort);
-  int32_t* dst_buf = use_smem_sort ? s_ids : out_row;
+  int32_t* dst_buf = use_smem_sort ? s_mem.ids : out_row;
 
   auto collect_merge = [&](bool gt_only) {
-    for (int32_t base = 0;
-         base < total_in && s_state[2] < static_cast<uint32_t>(topk);
-         base += kThreads) {
+    for (int32_t base = 0; base < total_in; base += kThreads) {
       const int32_t idx = base + tid;
       uint64_t p = 0ull;
       bool take = false;
@@ -1201,30 +1189,16 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
         }
       }
       const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, take);
-      const uint32_t lane_off = __popc(ballot & ((1u << lane) - 1u));
-      if (lane == 31) s_warp_counts[warp] = __popc(ballot);
-      __syncthreads();
-      if (tid == 0) {
-        uint32_t acc = 0u;
-        for (int w = 0; w < kWarps; ++w) {
-          const uint32_t c = s_warp_counts[w];
-          s_warp_counts[w] = acc;
-          acc += c;
-        }
-        const uint32_t wb = s_state[2];
-        s_state[3] = wb;
-        const uint32_t nxt = wb + acc;
-        s_state[2] = (nxt > static_cast<uint32_t>(topk))
-                         ? static_cast<uint32_t>(topk)
-                         : nxt;
-      }
-      __syncthreads();
-      const uint32_t wbase = s_state[3] + s_warp_counts[warp];
-      __syncwarp();
-      if (take) {
-        const uint32_t dst_p = wbase + lane_off;
-        if (dst_p < static_cast<uint32_t>(topk)) {
-          dst_buf[dst_p] = static_cast<int32_t>(p & 0xFFFFFFFFu);
+      const uint32_t wcnt = __popc(ballot);
+      if (wcnt > 0u) {
+        uint32_t wbase = 0u;
+        if (lane == 0) wbase = atomicAdd(&s_state[2], wcnt);
+        wbase = __shfl_sync(0xFFFFFFFFu, wbase, 0);
+        if (take) {
+          const uint32_t dst_p = wbase + __popc(ballot & ((1u << lane) - 1u));
+          if (dst_p < static_cast<uint32_t>(topk)) {
+            dst_buf[dst_p] = static_cast<int32_t>(p & 0xFFFFFFFFu);
+          }
         }
       }
     }
@@ -1234,11 +1208,12 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
     collect_merge(true);
   } else {
     collect_merge(true);
-    collect_merge(false);
+    __syncthreads();
+    if (s_state[2] < static_cast<uint32_t>(topk)) collect_merge(false);
   }
   __syncthreads();
 
-  const uint32_t written = s_state[2];
+  const uint32_t written = min(s_state[2], static_cast<uint32_t>(topk));
   if (!use_smem_sort) {
     for (uint32_t p = written + static_cast<uint32_t>(tid);
          p < static_cast<uint32_t>(topk); p += kThreads) {
@@ -1247,36 +1222,63 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
     return;
   }
 
-  // Round up to next power-of-2 for parallel bitonic sort in SMEM.
+  // Round up to next power-of-2 for hybrid register-shuffle + SMEM bitonic sort.
   int32_t n_pow2 = 1;
   while (n_pow2 < topk) n_pow2 <<= 1;
   for (int32_t p = static_cast<int32_t>(written) + tid; p < n_pow2;
        p += kThreads) {
-    s_ids[p] = INT_MAX;
+    s_mem.ids[p] = INT_MAX;
   }
   __syncthreads();
 
-  for (int32_t k = 2; k <= n_pow2; k <<= 1) {
-    for (int32_t j = k >> 1; j > 0; j >>= 1) {
+  auto warp_bitonic_merge = [&](int32_t v, bool asc, int32_t j_start) {
+    for (int32_t j = j_start; j > 0; j >>= 1) {
+      const int32_t partner = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+      const bool take_max = (((lane & j) != 0) == asc);
+      v = take_max ? max(v, partner) : min(v, partner);
+    }
+    return v;
+  };
+
+  // Stages k = 2..32: 100% in-register warp shuffle (eliminates 15 __syncthreads()!).
+  for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
+    int32_t v = s_mem.ids[base + lane];
+#pragma unroll
+    for (int32_t k = 2; k <= 32 && k <= n_pow2; k <<= 1) {
+      const bool asc = (((base + lane) & k) == 0);
+      v = warp_bitonic_merge(v, asc, k >> 1);
+    }
+    s_mem.ids[base + lane] = v;
+  }
+  __syncthreads();
+
+  // Stages k = 64..n_pow2: SMEM for j >= 32, register warp-shuffle for j = 16..1!
+  for (int32_t k = 64; k <= n_pow2; k <<= 1) {
+    for (int32_t j = k >> 1; j >= 32; j >>= 1) {
       for (int32_t i = tid; i < n_pow2; i += kThreads) {
         const int32_t ixj = i ^ j;
         if (ixj > i) {
-          const int32_t a = s_ids[i];
-          const int32_t b = s_ids[ixj];
+          const int32_t a = s_mem.ids[i], b = s_mem.ids[ixj];
           const bool asc = ((i & k) == 0);
-          if ((asc && a > b) || (!asc && a < b)) {
-            s_ids[i] = b;
-            s_ids[ixj] = a;
-          }
+          if ((asc && a > b) || (!asc && a < b)) { s_mem.ids[i] = b; s_mem.ids[ixj] = a; }
         }
       }
       __syncthreads();
     }
+    const bool final_stage = (k == n_pow2);
+    for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
+      const int32_t v = warp_bitonic_merge(s_mem.ids[base + lane], (base & k) == 0, 16);
+      if (final_stage) {
+        if (base + lane < topk) out_row[base + lane] = (v == INT_MAX) ? -1 : v;
+      } else {
+        s_mem.ids[base + lane] = v;
+      }
+    }
+    if (!final_stage) __syncthreads();
   }
-
-  for (int32_t p = tid; p < topk; p += kThreads) {
-    const int32_t v = s_ids[p];
-    out_row[p] = (v == INT_MAX) ? -1 : v;
+  if (n_pow2 < 64) {
+    for (int32_t p = tid; p < topk; p += kThreads)
+      out_row[p] = (s_mem.ids[p] == INT_MAX) ? -1 : s_mem.ids[p];
   }
 }
 

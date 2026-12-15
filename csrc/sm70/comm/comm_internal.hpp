@@ -99,6 +99,15 @@ bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
                         void* out_p1[kMaxP2PRanks],
                         void* out_p2[kMaxP2PRanks]);
 
+// CUDA-Graph-safe cached variant: looks up `(p0, p1)` in the per-rank P2PGroup
+// cache and derives `out_p2[r] = out_p1[r] + (p2 - p1)` with zero host barrier.
+// When `allow_barrier` is true and the pair is uncached, exchanges & caches it.
+bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
+                               void* p2, bool allow_barrier,
+                               const void* out_p0[kMaxP2PRanks],
+                               void* out_p1[kMaxP2PRanks],
+                               void* out_p2[kMaxP2PRanks]);
+
 }  // namespace onecat::comm
 
 struct OnecatCommImpl {
