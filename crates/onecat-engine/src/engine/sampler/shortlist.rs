@@ -2,6 +2,7 @@
 //! Shared shortlist admission and gathering for standard and speculative sampling.
 
 use std::ffi::c_void;
+use std::ops::Range;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
@@ -73,6 +74,38 @@ fn covers_nucleus(packed: &[f32], rows: usize, row: usize, p: &SamplingParams) -
     covered.is_finite() && covered > total * (p.top_p + margin)
 }
 
+pub(super) struct GatheredShortlist {
+    pub packed: *const u32,
+    /// Contiguous verify rows requiring a full-vocabulary draw.
+    pub uncovered: Vec<Range<usize>>,
+}
+
+fn uncovered_rows(
+    packed: &[f32],
+    sampling: &[SamplingParams],
+    rows_per_seq: usize,
+) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    let rows = sampling.len() * rows_per_seq;
+    for (seq, p) in sampling.iter().enumerate() {
+        if shortlist(p) != Shortlist::CheckNucleus {
+            continue;
+        }
+        let start = seq * rows_per_seq;
+        for row in start..start + rows_per_seq {
+            if covers_nucleus(packed, rows, row, p) {
+                continue;
+            }
+            if let Some(last) = runs.last_mut().filter(|r| r.end == row) {
+                last.end += 1;
+            } else {
+                runs.push(row..row + 1);
+            }
+        }
+    }
+    runs
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_gather_shortlist(
     rank: usize,
@@ -87,7 +120,7 @@ pub(super) fn try_gather_shortlist(
     local_vocab: i32,
     vocab_offset: i32,
     stream: OnecatStream,
-) -> Result<Option<*const u32>> {
+) -> Result<Option<GatheredShortlist>> {
     if rows_per_seq <= 0
         || sampling.len().checked_mul(rows_per_seq as usize) != Some(num_rows as usize)
     {
@@ -137,6 +170,7 @@ pub(super) fn try_gather_shortlist(
     };
     // All sharded ranks see identical gathered bytes and must make the same
     // decision before entering any additional full-logit collectives.
+    let mut uncovered = Vec::new();
     if (sharded || rank == 0)
         && sampling
             .iter()
@@ -147,14 +181,15 @@ pub(super) fn try_gather_shortlist(
         let mut host = vec![0.0f32; ranks * rows * SPARSE_TOPK_PACK_STRIDE];
         packed.copy_to_host_slice(&mut host, stream)?;
         stream_sync(stream)?;
-        for row in 0..rows {
-            let p = &sampling[row / rows_per_seq as usize];
-            if shortlist(p) == Shortlist::CheckNucleus && !covers_nucleus(&host, rows, row, p) {
-                return Ok(None);
-            }
+        uncovered = uncovered_rows(&host, sampling, rows_per_seq as usize);
+        if uncovered.first() == Some(&(0..rows)) {
+            return Ok(None);
         }
     }
-    Ok(Some(packed.as_ptr() as *const u32))
+    Ok(Some(GatheredShortlist {
+        packed: packed.as_ptr() as *const u32,
+        uncovered,
+    }))
 }
 
 #[cfg(test)]
@@ -209,5 +244,36 @@ mod tests {
         assert!(!covers_nucleus(&[], 0, 0, &p));
         p.min_p = 0.01;
         assert_eq!(shortlist(&p), Shortlist::Full);
+    }
+
+    #[test]
+    fn coalesce_uncovered_rows_without_overwriting_bounded_neighbors() {
+        let p = SamplingParams {
+            temperature: 1.0,
+            top_k: -1,
+            top_p: 0.95,
+            ..SamplingParams::default()
+        };
+        let bounded = SamplingParams {
+            top_k: 20,
+            ..p.clone()
+        };
+        let stride = SPARSE_TOPK_PACK_STRIDE;
+        // Four sequences, three verify positions, two ranks. A block can
+        // span a sequence boundary, but must skip all three bounded rows.
+        let mut packed = vec![f32::NEG_INFINITY; 2 * 12 * stride];
+        for (i, row) in packed.chunks_exact_mut(stride).enumerate() {
+            row[0] = 0.0;
+            row[2 * SPARSE_TOPK_K] = if matches!(i % 12, 1 | 4 | 10) {
+                0.0
+            } else {
+                1.0
+            };
+        }
+        let sampling = [p.clone(), p.clone(), bounded, p];
+        assert_eq!(
+            uncovered_rows(&packed, &sampling, 3),
+            [0..1, 2..4, 5..6, 9..10, 11..12]
+        );
     }
 }

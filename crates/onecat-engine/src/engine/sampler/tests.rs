@@ -3,6 +3,17 @@
 
 use super::*;
 
+#[test]
+fn full_vocab_chunks_keep_absolute_row_offsets_and_skip_sparse_gaps() {
+    let chunks =
+        |runs: &[std::ops::Range<usize>]| spec::full_vocab_chunks(runs, 32).collect::<Vec<_>>();
+    assert!(chunks(&[]).is_empty());
+    assert_eq!(
+        chunks(&[2..4, 6..71, 73..105]),
+        [(2, 2), (6, 32), (38, 32), (70, 1), (73, 32)]
+    );
+}
+
 struct TestBitmask(Vec<u32>);
 
 impl TokenMaskProvider for TestBitmask {
