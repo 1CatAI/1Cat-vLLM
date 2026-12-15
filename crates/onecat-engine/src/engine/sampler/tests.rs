@@ -223,12 +223,22 @@ fn per_sequence_seeds_are_independent_of_batch_position_and_step0_exact() {
 }
 
 #[test]
-fn topk_gt_64_routes_to_full_vocab_with_min_p_seeds_and_logprobs_parity() {
-    assert!(should_use_sparse_topk(4, 64, &[-1, 0, 1, 64]));
-    assert!(!should_use_sparse_topk(4, 64, &[40, 65, 10, 20]));
-    assert!(!should_use_sparse_topk(1, 64, &[128]));
-    assert!(!should_use_sparse_topk(65, 64, &[16]));
+fn only_bounded_or_greedy_rows_can_use_a_shortlist() {
+    let row = |temperature, top_k| SamplingParams {
+        temperature,
+        top_k,
+        ..SamplingParams::default()
+    };
+    for k in [-1, 0, 65, 128] {
+        assert!(!supports_sparse_sampling(&[row(0.7, k)]));
+        assert!(!supports_sparse_sampling(&[row(1.0, 20), row(0.7, k)]));
+        assert!(supports_sparse_sampling(&[row(0.0, k), row(1.0, 20)]));
+    }
+    assert!(supports_sparse_sampling(&[row(1.0, 1), row(1.0, 64)]));
+}
 
+#[test]
+fn topk_gt_64_routes_to_full_vocab_with_min_p_seeds_and_logprobs_parity() {
     let sampling = vec![
         SamplingParams {
             temperature: 0.8,
@@ -309,8 +319,13 @@ fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
     assert_eq!(out[8], 88);
 
     // Per-position seeds: j=0 preserves exact seq seed, all positions distinct & batch-invariant.
-    let s1 = spec::expand_full_vocab_spec_row_seeds(&[1001, 2002], 4);
-    let s2 = spec::expand_full_vocab_spec_row_seeds(&[2002, 1001], 4);
+    let params = [1001, 2002].map(|seed| SamplingParams {
+        seed,
+        ..SamplingParams::default()
+    });
+    let s1 = spec::expand_full_vocab_spec_row_seeds(&params, &[1001, 2002], 4);
+    let reversed = [params[1].clone(), params[0].clone()];
+    let s2 = spec::expand_full_vocab_spec_row_seeds(&reversed, &[2002, 1001], 4);
     assert_eq!(s1[0], 1001);
     assert_eq!(s1[4], 2002);
     assert_eq!(&s1[0..4], &s2[4..8]);
@@ -318,6 +333,18 @@ fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
     assert_ne!(s1[0], s1[1]);
     assert_ne!(s1[1], s1[2]);
     assert_ne!(s1[2], s1[3]);
+
+    // Decode starts after the first sampled token. Varying the draft width
+    // or splitting a round must give the same draws at absolute positions.
+    for start in [1, 2, 4, 65535] {
+        let seeds = params.each_ref().map(|p| derive_seq_seed(p.seed, start));
+        let rows = spec::expand_full_vocab_spec_row_seeds(&params, &seeds, 8);
+        for (p, chunk) in params.iter().zip(rows.chunks_exact(8)) {
+            for (j, &seed) in chunk.iter().enumerate() {
+                assert_eq!(seed, derive_seq_seed(p.seed, start + j as u64));
+            }
+        }
+    }
 
     let sampling = [
         SamplingParams {

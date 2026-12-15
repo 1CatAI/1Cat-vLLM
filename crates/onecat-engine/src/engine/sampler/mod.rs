@@ -56,15 +56,17 @@ fn validate_seeds(sampling: &[SamplingParams], seeds: &[u64], batch: usize) -> R
     Ok(())
 }
 
-/// Returns `true` when the batch fits inside `SamplerBuffers::max_rows` and every sequence's
-/// `top_k` is handled by the GPU sparse Top-K (`<= 64`) merge kernel.
+/// A finite shortlist cannot sample the tail of an unrestricted distribution.
+/// Greedy rows only need the maximum, even when top-k is disabled.
 #[inline]
-pub(super) fn should_use_sparse_topk(batch_size: usize, max_rows: usize, top_ks: &[i32]) -> bool {
-    batch_size <= max_rows && top_ks.iter().all(|&tk| tk <= SPARSE_TOPK_K as i32)
+fn supports_sparse_sampling(sampling: &[SamplingParams]) -> bool {
+    sampling
+        .iter()
+        .all(|s| s.is_greedy() || (1..=SPARSE_TOPK_K as i32).contains(&s.top_k))
 }
 
 /// Assembles per-sequence `Option<TokenLogprobInfo>` from device readback slices for both the
-/// sparse Top-K (`top_k <= 64`) and full-vocab (`top_k > 64`) standard sampling paths.
+/// sparse Top-K and full-vocabulary standard sampling paths.
 pub(super) fn build_standard_logprob_infos(
     sampling: &[SamplingParams],
     lp_vals: &[f32],
@@ -616,7 +618,7 @@ pub(in crate::engine) fn sample_standard_step(
         .unwrap_or(0)
         .min(MAX_TOP_LOGPROBS);
 
-    let use_sparse = should_use_sparse_topk(bu, sb.max_rows, &top_ks);
+    let use_sparse = bu <= sb.max_rows && supports_sparse_sampling(sampling);
 
     if use_sparse {
         let gathered_ptr = run_local_topk_and_gather(

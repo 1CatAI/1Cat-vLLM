@@ -17,8 +17,8 @@ use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMa
 use crate::scheduler::PenaltyHistoryCsr;
 
 use super::{
-    SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask, derive_seq_seed,
-    run_local_topk_and_gather, shard_vocab_range, validate_seeds,
+    SEED_STEP_MIX, SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask,
+    run_local_topk_and_gather, shard_vocab_range, supports_sparse_sampling, validate_seeds,
 };
 
 const FULL_VOCAB_SPEC_MAX_CHUNK_ROWS: usize = 32;
@@ -118,9 +118,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         stream,
     )?;
 
-    // Support top_k > 64 inside the main speculative batch via exact full-vocab target sampling
-    // (eliminates B=1 batch splitting for top_k=128 requests).
-    if sampling.iter().any(|s| s.top_k > SPARSE_TOPK_K as i32) {
+    if !supports_sparse_sampling(sampling) {
         return execute_full_vocab_spec_rejection(
             sess,
             rank,
@@ -367,7 +365,7 @@ fn resolve_rank0_full_vocab_bufs(sb: &SamplerBuffers) -> Result<Rank0FullVocabBu
     })
 }
 
-/// Full-vocab exact speculative verification for batches containing any `top_k > 64` request.
+/// Exact speculative verification when a row needs the full target distribution.
 /// Draws `X_j ~ p_target_j` via `onecat_sample_tokens` across `[num_seqs * verify_k]` rows
 /// (gathering TP-sharded logits in bounded-VRAM chunks) and accepts deterministic drafts while
 /// `X_j == d_j` — mathematically identical to exact Leviathan/Chen rejection sampling for
@@ -424,7 +422,7 @@ fn execute_full_vocab_spec_rejection(
         let row_top_ps = expand_row_f32(sampling, vk, |p| p.top_p);
         let row_top_ks = expand_row_i32(sampling, vk, |p| p.top_k);
         let row_min_ps = expand_row_f32(sampling, vk, |p| p.min_p);
-        let row_seeds = expand_full_vocab_spec_row_seeds(seq_seeds, vk);
+        let row_seeds = expand_full_vocab_spec_row_seeds(sampling, seq_seeds, vk);
         b0.row_temps.copy_from_host_slice(&row_temps, stream)?;
         b0.top_ps.copy_from_host_slice(&row_top_ps, stream)?;
         b0.top_ks.copy_from_host_slice(&row_top_ks, stream)?;
@@ -568,11 +566,19 @@ pub(super) fn expand_row_i32(
 
 /// Derives independent per-verify-position deterministic PRNG seeds `[num_seqs * verify_k]` for
 /// `onecat_sample_tokens` (batch-position invariant; `j == 0` preserves exact `seq_seeds[s]`).
-pub(super) fn expand_full_vocab_spec_row_seeds(seq_seeds: &[u64], verify_k: usize) -> Vec<u64> {
+pub(super) fn expand_full_vocab_spec_row_seeds(
+    sampling: &[SamplingParams],
+    seq_seeds: &[u64],
+    verify_k: usize,
+) -> Vec<u64> {
     let mut out = Vec::with_capacity(seq_seeds.len().saturating_mul(verify_k));
-    for &seed in seq_seeds {
-        for j in 0..verify_k {
-            out.push(derive_seq_seed(seed, j as u64));
+    for (params, &seed) in sampling.iter().zip(seq_seeds) {
+        // Undo the base-seed XOR before advancing the absolute token position.
+        // XORing a second relative offset would cancel it when step == j.
+        let mut offset = seed ^ params.seed;
+        for _ in 0..verify_k {
+            out.push(params.seed ^ offset);
+            offset = offset.wrapping_add(SEED_STEP_MIX);
         }
     }
     out
