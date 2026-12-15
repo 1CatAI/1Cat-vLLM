@@ -38,6 +38,18 @@ pub(super) struct Inkling2DSparkLayer {
     pub(super) k_norm_ctx: DevicePtr,
     pub(super) mlp: DenseMlpWeights,
     pub(super) sliding_window: i32,
+    pub(super) is_local: bool,
+    pub(super) kv_layer_idx: usize,
+}
+
+/// Resolved pre-allocation KV budget info for DSpark draft layers.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DSparkKvBudget {
+    pub(super) global_bytes_per_block: usize,
+    pub(super) num_swa_layers: usize,
+    pub(super) swa_window: usize,
+    pub(super) local_kv_heads: usize,
+    pub(super) head_dim: usize,
 }
 
 /// Legacy pre-folded BF16 Markov head weights (kept for backward compatibility with older packs).
@@ -67,6 +79,7 @@ pub(super) struct Inkling2DSparkState {
     // Dedicated draft KV cache + RoPE + contiguous DFlare feature tap buffers
     pub(super) cos_sin_cache: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
+    pub(super) swa_kv_arena: Option<PagedKvArena>,
     /// Softmax-normalized `fuse_alpha` `[num_draft_layers + 1, num_taps]` FP32.
     pub(super) d_fuse_alpha: DeviceBuffer,
     /// Contiguous target feature taps `[num_taps, max_step_tokens, H]` FP16.
@@ -94,6 +107,7 @@ pub(super) struct Inkling2DSparkState {
     pub(super) d_draft_q_start: DeviceBuffer,
     pub(super) d_ctx_positions: DeviceBuffer,
     pub(super) d_ctx_slots: DeviceBuffer,
+    pub(super) d_swa_ctx_slots: DeviceBuffer,
 
     // Legacy folded Markov head scratch + draft token output buffer
     pub(super) d_markov_prev: DeviceBuffer,
@@ -104,6 +118,7 @@ pub(super) struct Inkling2DSparkState {
 
     // Last verify step metadata for post-verify context KV & `f_rnn` commit
     pub(super) last_verify_slots: Vec<i32>,
+    pub(super) last_verify_swa_slots: Vec<i32>,
     pub(super) last_verify_positions: Vec<i32>,
     pub(super) last_verify_mtp_slots: Vec<i32>,
     pub(super) last_verify_b: usize,
@@ -126,14 +141,14 @@ fn softmax_rows_flat(flat: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 impl Inkling2DSparkState {
-    /// Inspects `dspark.config_meta` (if present) to return `(num_draft_layers, kv_bytes_per_block)`
+    /// Inspects `dspark.config_meta` (if present) to return global per-block bytes and SWA budget
     /// before allocating the main and draft KV arenas so both share `plan.vram.kv_cache_bytes` cleanly.
-    pub(super) fn peek_kv_bytes_per_block(
+    pub(super) fn peek_kv_budget(
         arena: &WeightArena,
         plan: &SM70ExecutionPlan,
         block_size: usize,
         stream: OnecatStream,
-    ) -> Result<Option<(usize, usize)>> {
+    ) -> Result<Option<DSparkKvBudget>> {
         let Some((meta_t, meta_ptr)) = arena.get_opt("dspark.config_meta") else {
             return Ok(None);
         };
@@ -147,9 +162,22 @@ impl Inkling2DSparkState {
             return Ok(None);
         }
         let tp_size = plan.tp_size.max(1);
+        let draft_block_size = (meta[1].round() as usize).max(2);
         let num_draft_layers = (meta[2].round() as usize).max(1);
         let total_kv_heads = (meta[4].round() as usize).max(tp_size);
         let head_dim = (meta[5].round() as usize).max(16);
+        let sliding_window_cfg = meta[7].round().max(0.0) as usize;
+        let local_layer_mask = meta[10].round().max(0.0) as u64;
+        let mut num_global_layers = 0usize;
+        let mut num_swa_layers = 0usize;
+        for l in 0..num_draft_layers {
+            let is_local = ((local_layer_mask >> (l as u64)) & 1) != 0 && sliding_window_cfg > 0;
+            if is_local {
+                num_swa_layers += 1;
+            } else {
+                num_global_layers += 1;
+            }
+        }
         let local_kv_heads = (total_kv_heads / tp_size).max(1);
         let data = (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
         let scale = if plan.kv_codec.has_scales() {
@@ -157,10 +185,18 @@ impl Inkling2DSparkState {
         } else {
             0
         };
-        Ok(Some((
-            num_draft_layers,
-            num_draft_layers * 2 * (data + scale),
-        )))
+        let swa_window = if num_swa_layers > 0 {
+            sliding_window_cfg + draft_block_size
+        } else {
+            0
+        };
+        Ok(Some(DSparkKvBudget {
+            global_bytes_per_block: num_global_layers * 2 * (data + scale),
+            num_swa_layers,
+            swa_window,
+            local_kv_heads,
+            head_dim,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -175,6 +211,7 @@ impl Inkling2DSparkState {
         max_batch_in: usize,
         max_blocks_per_seq_cap: usize,
         total_kv_blocks: usize,
+        swa_ring_total_blocks: usize,
         rank: usize,
         lm_head_fp16: Option<DevicePtr>,
         vocab_local: i32,
@@ -221,6 +258,8 @@ impl Inkling2DSparkState {
 
         let mut layers = Vec::with_capacity(num_draft_layers);
         let mut needs_mlp_aux = false;
+        let mut num_global_draft_layers = 0usize;
+        let mut num_swa_draft_layers = 0usize;
         for l in 0..num_draft_layers {
             let lp = format!("dspark.layers.{l}");
             let input_layernorm = get_tensor_any(arena, &[format!("{lp}.input_layernorm.weight")])?;
@@ -237,11 +276,21 @@ impl Inkling2DSparkState {
                 get_tensor_opt_any(arena, &[format!("{lp}.self_attn.k_norm_ctx.weight")]);
             let mlp = resolve_dense_mlp(arena, &[format!("{lp}.mlp")])?;
             needs_mlp_aux |= mlp.is_separate();
-            let is_local = ((local_layer_mask >> (l as u64)) & 1) != 0;
-            let sliding_window = if is_local && sliding_window_cfg > 0 {
+            let is_local = ((local_layer_mask >> (l as u64)) & 1) != 0 && sliding_window_cfg > 0;
+            let sliding_window = if is_local {
                 sliding_window_cfg + draft_block_size as i32
             } else {
                 0
+            };
+            let uses_swa = is_local && swa_ring_total_blocks > 0;
+            let kv_layer_idx = if uses_swa {
+                let idx = num_swa_draft_layers;
+                num_swa_draft_layers += 1;
+                idx
+            } else {
+                let idx = num_global_draft_layers;
+                num_global_draft_layers += 1;
+                idx
             };
             layers.push(Inkling2DSparkLayer {
                 input_layernorm,
@@ -255,6 +304,8 @@ impl Inkling2DSparkState {
                 k_norm_ctx,
                 mlp,
                 sliding_window,
+                is_local: uses_swa,
+                kv_layer_idx,
             });
         }
         let inter_local = layers[0].mlp.inter_local();
@@ -314,7 +365,7 @@ impl Inkling2DSparkState {
         )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
-            num_draft_layers,
+            num_global_draft_layers,
             total_kv_blocks.max(16),
             plan.block_size,
             local_kv_heads as usize,
@@ -322,6 +373,20 @@ impl Inkling2DSparkState {
             plan.kv_codec,
             stream,
         )?;
+        let swa_kv_arena = if num_swa_draft_layers > 0 && swa_ring_total_blocks > 0 {
+            Some(PagedKvArena::alloc(
+                sess,
+                num_swa_draft_layers,
+                swa_ring_total_blocks,
+                plan.block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                plan.kv_codec,
+                stream,
+            )?)
+        } else {
+            None
+        };
 
         let max_draft_tokens = max_batch * draft_block_size;
         let max_tok = max_step_tokens.max(max_draft_tokens);
@@ -357,6 +422,14 @@ impl Inkling2DSparkState {
         let d_draft_q_start = sess.alloc_zeroed((max_batch + 1) * 4, stream)?;
         let d_ctx_positions = sess.alloc_zeroed(max_step_tokens * 4, stream)?;
         let d_ctx_slots = sess.alloc_zeroed(max_step_tokens * 4, stream)?;
+        let d_swa_ctx_slots = sess.alloc_zeroed(
+            if swa_kv_arena.is_some() {
+                max_step_tokens * 4
+            } else {
+                0
+            },
+            stream,
+        )?;
 
         let has_legacy_markov = legacy_markov.is_some();
         let d_markov_prev =
@@ -415,6 +488,7 @@ impl Inkling2DSparkState {
             legacy_markov,
             cos_sin_cache,
             kv_arena,
+            swa_kv_arena,
             d_fuse_alpha,
             d_aux_taps,
             d_aux_mixed,
@@ -438,12 +512,14 @@ impl Inkling2DSparkState {
             d_draft_q_start,
             d_ctx_positions,
             d_ctx_slots,
+            d_swa_ctx_slots,
             d_markov_prev,
             d_markov_local_pair,
             d_markov_gather_pair,
             d_markov_state_ws,
             d_draft_out,
             last_verify_slots: Vec::new(),
+            last_verify_swa_slots: Vec::new(),
             last_verify_positions: Vec::new(),
             last_verify_mtp_slots: Vec::new(),
             last_verify_b: 0,
@@ -498,6 +574,7 @@ impl Inkling2DSparkState {
         sess: &Session,
         positions_ptr: DevicePtr,
         slots_ptr: DevicePtr,
+        swa_slots_ptr: Option<DevicePtr>,
         num_tokens: i32,
         hidden_size: i32,
         ws_ptr: DeviceMutPtr,
@@ -549,7 +626,17 @@ impl Inkling2DSparkState {
                 },
                 stream,
             )?;
-            let kv = self.kv_arena.layer(li);
+            let (kv, layer_slots_ptr) = if layer.is_local {
+                let swa = self
+                    .swa_kv_arena
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("DSpark SWA KV arena missing"))?;
+                let sp = swa_slots_ptr
+                    .ok_or_else(|| anyhow::anyhow!("DSpark SWA slot mapping missing"))?;
+                (swa.layer(layer.kv_layer_idx), sp)
+            } else {
+                (self.kv_arena.layer(layer.kv_layer_idx), slots_ptr)
+            };
             ops_attention::qk_norm_rope_kv_write(
                 &OnecatQkNormRopeKvDesc {
                     q: std::ptr::null_mut(),
@@ -559,7 +646,7 @@ impl Inkling2DSparkState {
                     k_norm_w: layer.k_norm_ctx.as_ptr(),
                     cos_sin_cache: self.cos_sin_cache.as_ptr(),
                     positions: positions_ptr.as_typed_ptr::<i32>(),
-                    slot_mapping: slots_ptr.as_typed_ptr::<i32>(),
+                    slot_mapping: layer_slots_ptr.as_typed_ptr::<i32>(),
                     k_cache: kv.k_cache.as_mut_ptr(),
                     v_cache: kv.v_cache.as_mut_ptr(),
                     k_scales: kv.k_scales_mut_ptr(),

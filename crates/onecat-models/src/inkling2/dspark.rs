@@ -36,10 +36,15 @@ impl Inkling2Rank {
         if input.num_tokens <= 0 {
             return Ok(());
         }
+        let swa_slots = self
+            .swa_ring
+            .as_ref()
+            .map(super::swa_ring::SwaRingManager::d_slot_mapping_dev_ptr);
         dspark.commit_context_kv(
             sess,
             DevicePtr::from_buf(&self.step_io.d_positions),
             DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            swa_slots,
             input.num_tokens,
             self.hidden_size,
             DeviceMutPtr::from_buf(&self.d_workspace),
@@ -112,6 +117,15 @@ impl Inkling2Rank {
         }
         let max_blocks = round.max_blocks_per_seq.max(1) as usize;
         let bt_len = actual_b * max_blocks;
+        let swa_verify_slots = if let Some(ref mut swa) = self.swa_ring {
+            Some(swa.stage_mtp_verify(round, actual_b, max_blocks, stream)?)
+        } else {
+            None
+        };
+        let swa_ptrs = self
+            .swa_ring
+            .as_ref()
+            .map(|swa| (swa.d_slot_mapping_ptr(), swa.d_block_table_ptr()));
 
         {
             let ds = self
@@ -121,6 +135,10 @@ impl Inkling2Rank {
             ds.last_verify_slots.clear();
             ds.last_verify_slots
                 .extend_from_slice(&round.verify_slot_mapping[..total_draft_tokens]);
+            ds.last_verify_swa_slots.clear();
+            if let Some(ref ss) = swa_verify_slots {
+                ds.last_verify_swa_slots.extend_from_slice(ss);
+            }
             ds.last_verify_positions.clear();
             ds.last_verify_positions.extend_from_slice(&h_positions);
             ds.last_verify_mtp_slots.clear();
@@ -231,7 +249,21 @@ impl Inkling2Rank {
                     },
                     stream,
                 )?;
-                let kv = ds.kv_arena.layer(li);
+                let (kv, layer_slots_ptr, layer_bt_ptr) = if layer.is_local {
+                    let swa_arena = ds
+                        .swa_kv_arena
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("DSpark SWA KV arena missing"))?;
+                    let (sp, bp) = swa_ptrs
+                        .ok_or_else(|| anyhow::anyhow!("DSpark SWA staging missing"))?;
+                    (swa_arena.layer(layer.kv_layer_idx), sp, bp)
+                } else {
+                    (
+                        ds.kv_arena.layer(layer.kv_layer_idx),
+                        ds.d_draft_slots.as_ptr() as *const i32,
+                        ds.d_draft_block_table.as_ptr() as *const i32,
+                    )
+                };
                 ops_attention::qk_norm_rope_kv_write(
                     &OnecatQkNormRopeKvDesc {
                         q: ds.d_q.as_mut_ptr(),
@@ -241,7 +273,7 @@ impl Inkling2Rank {
                         k_norm_w: layer.k_norm.as_ptr(),
                         cos_sin_cache: ds.cos_sin_cache.as_ptr(),
                         positions: ds.d_draft_positions.as_ptr() as *const i32,
-                        slot_mapping: ds.d_draft_slots.as_ptr() as *const i32,
+                        slot_mapping: layer_slots_ptr,
                         k_cache: kv.k_cache.as_mut_ptr(),
                         v_cache: kv.v_cache.as_mut_ptr(),
                         k_scales: kv.k_scales_mut_ptr(),
@@ -267,7 +299,7 @@ impl Inkling2Rank {
                         v_cache: kv.v_cache.as_ptr(),
                         k_scales: kv.k_scales_ptr(),
                         v_scales: kv.v_scales_ptr(),
-                        block_table: ds.d_draft_block_table.as_ptr() as *const i32,
+                        block_table: layer_bt_ptr,
                         seq_lens: ds.d_draft_seq_lens.as_ptr() as *const i32,
                         query_start_loc: ds.d_draft_q_start.as_ptr() as *const i32,
                         output: ds.d_attn_out.as_mut_ptr(),
@@ -360,6 +392,11 @@ impl Inkling2Rank {
             self.graph_max_kv_len,
             stream,
         )?;
+        if dst_stride != max_blocks
+            && let Some(ref mut swa) = self.swa_ring
+        {
+            let _ = swa.stage_mtp_verify(round, actual_b, dst_stride, stream)?;
+        }
         let has_sconv = !self.sconv_states.is_empty();
         let vctx = if has_sconv {
             self.d_verify_out_slots
@@ -599,7 +636,13 @@ impl Inkling2Rank {
             return Ok(());
         }
         let total = b * k1;
+        let has_swa_ctx = dspark.swa_kv_arena.is_some() && dspark.last_verify_swa_slots.len() >= total;
         let mut commit_slots = vec![-1i32; total];
+        let mut commit_swa_slots = if has_swa_ctx {
+            vec![-1i32; total]
+        } else {
+            Vec::new()
+        };
         let mut commit_pos = vec![0i32; total];
         let mut f_rnn_rows = Vec::with_capacity(b);
         let mut f_rnn_slots = Vec::with_capacity(b);
@@ -614,6 +657,9 @@ impl Inkling2Rank {
             for j in 0..keep {
                 let idx = s * k1 + j;
                 commit_slots[idx] = dspark.last_verify_slots[idx];
+                if has_swa_ctx {
+                    commit_swa_slots[idx] = dspark.last_verify_swa_slots[idx];
+                }
                 commit_pos[idx] = dspark.last_verify_positions[idx];
             }
             f_rnn_rows.push((s * k1 + acc) as i32);
@@ -628,6 +674,14 @@ impl Inkling2Rank {
         dspark
             .d_ctx_slots
             .copy_from_host_slice(&commit_slots, stream)?;
+        let swa_ctx_ptr = if has_swa_ctx {
+            dspark
+                .d_swa_ctx_slots
+                .copy_from_host_slice(&commit_swa_slots, stream)?;
+            Some(DevicePtr::from_buf(&dspark.d_swa_ctx_slots))
+        } else {
+            None
+        };
         dspark
             .d_ctx_positions
             .copy_from_host_slice(&commit_pos, stream)?;
@@ -635,6 +689,7 @@ impl Inkling2Rank {
             sess,
             DevicePtr::from_buf(&dspark.d_ctx_positions),
             DevicePtr::from_buf(&dspark.d_ctx_slots),
+            swa_ctx_ptr,
             total as i32,
             self.hidden_size,
             DeviceMutPtr::from_buf(&self.d_workspace),
@@ -653,6 +708,9 @@ impl Inkling2Rank {
                 dspark.rms_eps,
                 stream,
             )?;
+        }
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.commit_mtp_sync(&sync.accept_indices);
         }
         Ok(())
     }

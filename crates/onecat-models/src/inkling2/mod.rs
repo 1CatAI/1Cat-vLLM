@@ -13,6 +13,7 @@ mod moe;
 mod rel_attn;
 mod runner;
 mod sconv;
+mod swa_ring;
 mod types;
 mod weights;
 mod weights_helpers;
@@ -35,6 +36,7 @@ use crate::blocks::{
 
 use self::attn_res::AttnResStackState;
 use self::dspark_load::Inkling2DSparkState;
+use self::swa_ring::SwaRingManager;
 use self::types::{AttnResBlend, Inkling2LayerWeights, LoopConfig, SConvStateStorage};
 use self::weights::resolve_weights;
 
@@ -86,6 +88,7 @@ pub struct Inkling2Rank {
     // Shared runtime blocks + Vision + Block AttnRes + DSpark-7 + N-gram fallback
     pub(super) cos_sin_cache: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
+    swa_ring: Option<SwaRingManager>,
     pub(super) step_io: StepDeviceStaging,
     pub(super) lm_head: UnifiedLmHead,
     pub(super) vision: VisionBridge,
@@ -155,15 +158,17 @@ impl Inkling2Rank {
         let inter_local = resolved.inter_local;
         let num_layers = resolved.layers.len();
         let num_kv_layers = resolved.num_kv_layers;
+        let num_swa_kv_layers = resolved.num_swa_kv_layers;
+        let total_attn_kv_layers = num_kv_layers + num_swa_kv_layers;
         let num_layer_visits = resolved.num_layer_visits;
         let num_sconv_ops = resolved.sconv_specs.len();
         let has_loop = resolved.loop_cfg.is_some();
         let unpadded_vocab_size = resolved.meta.unpadded_vocab_size;
 
-        if num_kv_layers > 0 && (local_q_heads <= 0 || head_dim <= 0) {
+        if total_attn_kv_layers > 0 && (local_q_heads <= 0 || head_dim <= 0) {
             bail!("invalid Inkling2Rank head dims: q_heads={local_q_heads}, head_dim={head_dim}");
         }
-        let needs_rope_cache = num_kv_layers > 0 && !resolved.has_rel_attn;
+        let needs_rope_cache = total_attn_kv_layers > 0 && !resolved.has_rel_attn;
         if needs_rope_cache && (rotary_dim <= 0 || rotary_dim % 2 != 0) {
             bail!("invalid Inkling2Rank rotary_dim={rotary_dim}");
         }
@@ -185,6 +190,10 @@ impl Inkling2Rank {
             sess.alloc_buffer(0)?
         };
 
+        let max_batch = resolve_max_batch(plan);
+        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
+        let prelim_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
+
         let main_kv_data = ((block_size as usize)
             * (local_kv_heads as usize)
             * (head_dim as usize)
@@ -196,23 +205,69 @@ impl Inkling2Rank {
             0
         };
         let main_kv_per_block = num_kv_layers * 2 * (main_kv_data + main_kv_scale);
-        let dspark_kv_info = if plan.mtp_steps > 0 {
-            Inkling2DSparkState::peek_kv_bytes_per_block(&arena, plan, block_size as usize, stream)?
+        let dspark_kv_budget = if plan.mtp_steps > 0 {
+            Inkling2DSparkState::peek_kv_budget(&arena, plan, block_size as usize, stream)?
         } else {
             None
         };
-        let dspark_kv_per_block = dspark_kv_info.map_or(0, |(_, b)| b);
+        let max_swa_window = resolved
+            .max_swa_window
+            .max(dspark_kv_budget.map_or(0, |b| b.swa_window));
+        let num_swa_active_rings = max_batch + 2;
+        let swa_ring_blocks = if max_swa_window > 0 {
+            SwaRingManager::compute_ring_blocks(
+                max_swa_window,
+                plan.prefill_chunk.max(plan.mtp_steps + 1),
+                block_size as usize,
+            )
+        } else {
+            0
+        };
+        let swa_ring_total_blocks = if swa_ring_blocks > 0 {
+            (num_swa_active_rings + 1) * swa_ring_blocks + 1
+        } else {
+            0
+        };
+        let main_swa_fixed_bytes = SwaRingManager::estimate_fixed_bytes(
+            num_swa_kv_layers,
+            num_swa_active_rings,
+            swa_ring_blocks,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+            plan.kv_codec,
+        );
+        let dspark_swa_fixed_bytes = dspark_kv_budget.map_or(0, |b| {
+            SwaRingManager::estimate_fixed_bytes(
+                b.num_swa_layers,
+                num_swa_active_rings,
+                swa_ring_blocks,
+                block_size as usize,
+                b.local_kv_heads,
+                b.head_dim,
+                plan.kv_codec,
+            )
+        });
+        let swa_fixed_bytes = main_swa_fixed_bytes + dspark_swa_fixed_bytes;
+        let dspark_kv_per_block = dspark_kv_budget.map_or(0, |b| b.global_bytes_per_block);
         let total_kv_per_block = (main_kv_per_block + dspark_kv_per_block).max(1);
         let weight_delta = (arena.manifest.arena_bytes as usize)
             .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-        let extra_scratch = (if dspark_kv_info.is_some() {
+        let extra_scratch = (if dspark_kv_budget.is_some() {
             640 * 1024 * 1024
         } else {
             256 * 1024 * 1024
         }) + (if has_loop { 192 * 1024 * 1024 } else { 0 });
-        let avail_kv_bytes = (plan.vram.kv_cache_bytes as usize)
-            .saturating_sub(weight_delta.saturating_add(extra_scratch));
-        let total_kv_blocks = (avail_kv_bytes / total_kv_per_block).min(plan.vram.num_kv_blocks);
+        let avail_kv_bytes = (plan.vram.kv_cache_bytes as usize).saturating_sub(
+            weight_delta
+                .saturating_add(extra_scratch)
+                .saturating_add(swa_fixed_bytes),
+        );
+        let total_kv_blocks = if num_swa_kv_layers > 0 {
+            avail_kv_bytes / total_kv_per_block
+        } else {
+            (avail_kv_bytes / total_kv_per_block).min(plan.vram.num_kv_blocks)
+        };
         onecat_plan::VramBudget::require_blocks(total_kv_blocks, 16)?;
 
         let kv_arena = PagedKvArena::alloc(
@@ -225,10 +280,6 @@ impl Inkling2Rank {
             plan.kv_codec,
             stream,
         )?;
-
-        let max_batch = resolve_max_batch(plan);
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        let prelim_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
 
         let lm_head_fp16_ptr = match resolved.lm_head {
             crate::LinearWeight::Fp16 { weight, .. } => Some(weight),
@@ -246,6 +297,7 @@ impl Inkling2Rank {
                 max_batch,
                 max_blocks_per_seq_cap,
                 total_kv_blocks,
+                swa_ring_total_blocks,
                 rank,
                 lm_head_fp16_ptr,
                 resolved.lm_head_vocab_local,
@@ -313,6 +365,27 @@ impl Inkling2Rank {
         let max_step_tokens = prelim_step_tokens.max(max_verify_tokens);
         let max_logit_rows = max_batch.max(max_verify_tokens);
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
+
+        let swa_ring = if num_swa_kv_layers > 0 {
+            Some(SwaRingManager::alloc(
+                sess,
+                num_swa_kv_layers,
+                num_swa_active_rings,
+                swa_ring_blocks,
+                block_size as usize,
+                local_kv_heads as usize,
+                head_dim as usize,
+                plan.kv_codec,
+                total_state_slots,
+                dummy_state_slot,
+                max_batch,
+                max_step_tokens,
+                max_blocks_per_seq_cap,
+                stream,
+            )?)
+        } else {
+            None
+        };
 
         let step_io = StepDeviceStaging::alloc(
             sess,
@@ -477,7 +550,7 @@ impl Inkling2Rank {
             0
         })?;
         let d_fused_proj = sess.alloc_buffer(max_step_tokens * fused_cols * 2)?;
-        let d_q = sess.alloc_buffer(if num_kv_layers > 0 {
+        let d_q = sess.alloc_buffer(if total_attn_kv_layers > 0 {
             max_step_tokens * q_dim_local * 2
         } else {
             0
@@ -487,17 +560,17 @@ impl Inkling2Rank {
         } else {
             0
         })?;
-        let d_k = sess.alloc_buffer(if num_kv_layers > 0 {
+        let d_k = sess.alloc_buffer(if total_attn_kv_layers > 0 {
             max_step_tokens * kv_dim_local * 2
         } else {
             0
         })?;
-        let d_v = sess.alloc_buffer(if num_kv_layers > 0 {
+        let d_v = sess.alloc_buffer(if total_attn_kv_layers > 0 {
             max_step_tokens * kv_dim_local * 2
         } else {
             0
         })?;
-        let d_attn_out = sess.alloc_buffer(if num_kv_layers > 0 {
+        let d_attn_out = sess.alloc_buffer(if total_attn_kv_layers > 0 {
             max_step_tokens * q_dim_local * 2
         } else {
             0
@@ -576,6 +649,11 @@ impl Inkling2Rank {
             dspark_k,
             ngram_k,
             usable_kv_blocks = kv_arena.usable_blocks,
+            global_kv_layers = num_kv_layers,
+            swa_kv_layers = num_swa_kv_layers,
+            swa_ring_blocks,
+            swa_active_rings = num_swa_active_rings,
+            swa_fixed_mb = swa_fixed_bytes / (1024 * 1024),
             usable_state_slots,
             num_prefix_state_slots,
             lm_head_sharded = lm_head.is_sharded(),
@@ -629,6 +707,7 @@ impl Inkling2Rank {
             layers: resolved.layers,
             cos_sin_cache,
             kv_arena,
+            swa_ring,
             step_io,
             lm_head,
             vision,
