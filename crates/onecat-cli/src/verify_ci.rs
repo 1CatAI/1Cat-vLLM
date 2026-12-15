@@ -386,16 +386,54 @@ async fn run_http_golden_suite(
     Ok(json!({"health": health, "cases": results, "all_quality_passed": all_ok}))
 }
 
-fn check_http_baseline(suite: &Value, base: &Value, max_reg_pct: f64, fails: &mut Vec<String>) {
+pub(crate) fn resolve_verify_scope(
+    has_base_url: bool,
+    prefix_contract: bool,
+    has_baseline: bool,
+) -> &'static str {
+    match (has_base_url && prefix_contract, has_baseline) {
+        (true, true) => "baseline+prefix_contract",
+        (true, false) => "prefix_contract (no regression baseline)",
+        (false, true) => "baseline",
+        (false, false) => "smoke (no regression baseline)",
+    }
+}
+
+pub(crate) fn validate_http_baseline(base: &Value) -> Result<()> {
+    let prompts = base["prompts"]
+        .as_array()
+        .filter(|arr| !arr.is_empty())
+        .context("HTTP baseline needs a non-empty prompts array with name and positive tps")?;
+    for (idx, p) in prompts.iter().enumerate() {
+        let name = p["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("HTTP baseline prompts[{idx}] requires a non-empty name"))?;
+        ensure!(
+            positive(&p["tps"]).is_some(),
+            "HTTP baseline prompts[{idx}] ({name}) requires a finite positive tps"
+        );
+    }
+    Ok(())
+}
+
+fn check_http_baseline(
+    suite: &Value,
+    base: &Value,
+    max_reg_pct: f64,
+    fails: &mut Vec<String>,
+) -> Vec<Value> {
     let floor = 1.0 - max_reg_pct / 100.0;
     let (Some(prompts), Some(cases)) = (base["prompts"].as_array(), suite["cases"].as_array())
     else {
         fails.push("HTTP baseline needs a prompts array with name and tps".into());
-        return;
+        return Vec::new();
     };
     if cases.is_empty() {
         fails.push("No HTTP results to compare".into());
     }
+    let mut checks = Vec::with_capacity(cases.len());
     for c in cases {
         let name = c["name"].as_str().unwrap_or_default();
         let short = name.split('_').next().unwrap_or_default();
@@ -404,16 +442,30 @@ fn check_http_baseline(suite: &Value, base: &Value, max_reg_pct: f64, fails: &mu
             .filter(|p| p["name"] == short || p["name"] == name);
         let baseline = matching.next().and_then(|p| positive(&p["tps"]));
         let actual = positive(&c["output_tps"]);
-        match (actual, baseline, matching.next()) {
-            (Some(rate), Some(target), None) if rate >= target * floor => (),
-            (Some(rate), Some(target), None) => fails.push(format!(
-                "{name}: output rate {rate:.1} below {target:.1} * {floor:.3}"
-            )),
-            _ => fails.push(format!(
-                "{name}: missing, invalid or duplicate measurement or baseline"
-            )),
-        }
+        let duplicate = matching.next().is_some();
+        let (passed, error) = match (actual, baseline, duplicate) {
+            (Some(rate), Some(target), false) if rate >= target * floor => (true, None),
+            (Some(rate), Some(target), false) => {
+                let msg = format!("{name}: output rate {rate:.1} below {target:.1} * {floor:.3}");
+                fails.push(msg.clone());
+                (false, Some(msg))
+            }
+            _ => {
+                let msg = format!("{name}: missing, invalid or duplicate measurement or baseline");
+                fails.push(msg.clone());
+                (false, Some(msg))
+            }
+        };
+        checks.push(json!({
+            "name": name,
+            "actual_tps": actual,
+            "baseline_tps": baseline,
+            "min_required_tps": baseline.map(|t| t * floor),
+            "passed": passed,
+            "error": error,
+        }));
     }
+    checks
 }
 
 fn bench_thresholds(args: &VerifyArgs, base: Option<&Value>) -> Result<BenchGateThresholds> {
@@ -529,6 +581,20 @@ async fn verify(
             .model
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("--model is required with --base-url"))?;
+        if let Some(base) = baseline.as_ref() {
+            validate_http_baseline(base)?;
+        }
+        if !args.prefix_contract || baseline.is_some() {
+            let suite = run_http_golden_suite(base_url, model, args.max_ready_s, fails).await?;
+            if !suite["all_quality_passed"].as_bool().unwrap_or(false) {
+                fails.push("One or more golden quality cases FAILED".into());
+            }
+            if let Some(base) = baseline.as_ref() {
+                let checks = check_http_baseline(&suite, base, args.max_regression_pct, fails);
+                report.insert("baseline_checks".into(), json!(checks));
+            }
+            report.insert("suite".into(), suite);
+        }
         if args.prefix_contract {
             let prefix = crate::verify_prefix::run_prefix_numerical_contract(
                 &crate::verify_prefix::PrefixContractConfig {
@@ -541,15 +607,6 @@ async fn verify(
             )
             .await?;
             report.insert("prefix_contract".into(), prefix);
-        } else {
-            let suite = run_http_golden_suite(base_url, model, args.max_ready_s, fails).await?;
-            if !suite["all_quality_passed"].as_bool().unwrap_or(false) {
-                fails.push("One or more golden quality cases FAILED".into());
-            }
-            if let Some(base) = baseline.as_ref() {
-                check_http_baseline(&suite, base, args.max_regression_pct, fails);
-            }
-            report.insert("suite".into(), suite);
         }
     } else {
         report.insert(
@@ -568,11 +625,11 @@ pub(crate) async fn run_verify(args: VerifyArgs) -> Result<()> {
     } else {
         "bench"
     };
-    let scope = if args.baseline_json.is_some() {
-        "baseline"
-    } else {
-        "smoke (no regression baseline)"
-    };
+    let scope = resolve_verify_scope(
+        args.base_url.is_some(),
+        args.prefix_contract,
+        args.baseline_json.is_some(),
+    );
     report.insert("mode".into(), json!(mode));
     report.insert("scope".into(), json!(scope));
     report.insert("hardware_skipped".into(), json!(args.skip_hw_check));
@@ -602,94 +659,5 @@ pub(crate) async fn run_verify(args: VerifyArgs) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nvidia_smi_csv_checks_clocks_and_ecc() {
-        let csv = "0, Tesla V100-SXM2-32GB, 1530, 0, 128\n1, Tesla V100-SXM2-32GB, 1380, N/A, 256\n2, Tesla V100-SXM2-32GB, 1530, 3, 512\n";
-        let (gpus, v) = parse_nvidia_smi_csv(csv, 1500);
-        assert_eq!(gpus.len(), 3);
-        assert_eq!(gpus[1].ecc, None);
-        assert_eq!(v.len(), 3);
-        assert!(!parse_nvidia_smi_csv("", 1500).1.is_empty());
-        assert!(v[1].contains("GPU 1 SM clock 1380"));
-        assert!(v[2].contains("GPU 2 uncorrected ECC errors = 3"));
-    }
-
-    #[test]
-    fn bench_report_parsing_and_threshold_gates() {
-        let sample = "  total_ready_s   : 5.420 s\nTokens : [791, 6864, 315, 9822, 374]\n1024  92.10  11118.3  8.25  121.2  31.50  3.82\n  -> streams=8 ttft_min=88.10ms ttft_p50=90.00ms ttft_max=92.10ms spread=4.00ms wall=612.00ms\n";
-        let parsed = parse_bench_output(sample);
-        assert_eq!(parsed.ready_s, Some(5.42));
-        assert_eq!(parsed.token_prefix, vec![791, 6864, 315, 9822, 374]);
-        assert_eq!(parsed.rows.len(), 1);
-        assert_eq!(parsed.rows[0].decode_tps, 121.2);
-        assert_eq!(parsed.rows[0].ms_per_round, Some(31.50));
-
-        let ok = BenchGateThresholds {
-            expected_token_prefix: vec![791, 6864, 315],
-            max_ready_s: 10.0,
-            min_decode_tps: Some(122.0),
-            max_ms_per_round: Some(31.0),
-            max_regression_pct: 3.0,
-        };
-        assert!(evaluate_bench_gates("qwen4", &parsed, &ok).is_empty());
-
-        let bad = BenchGateThresholds {
-            expected_token_prefix: vec![791, 9999],
-            max_ready_s: 4.0,
-            min_decode_tps: Some(140.0),
-            max_ms_per_round: Some(25.0),
-            max_regression_pct: 3.0,
-        };
-        assert_eq!(evaluate_bench_gates("qwen4", &parsed, &bad).len(), 4);
-        let mut partial = parsed.clone();
-        partial.ready_s = None;
-        partial.rows[0].ms_per_round = None;
-        assert_eq!(evaluate_bench_gates("qwen4", &partial, &ok).len(), 2);
-        let mut broken = parsed.clone();
-        broken.rows.push(parsed.rows[0].clone());
-        broken.rows[1].decode_tps = f64::NAN;
-        assert!(!evaluate_bench_gates("qwen4", &broken, &ok).is_empty());
-    }
-
-    #[test]
-    fn golden_checks_require_the_served_model_and_correct_final_answer() {
-        let health = json!({"model":"demo","status":"ok","ready_secs":2});
-        assert!(check_health(&health, "demo", 3.0).is_ok());
-        assert!(check_health(&health, "other", 3.0).is_err());
-        assert!(check_health(&json!({"model":"demo","status":"error"}), "demo", 3.0).is_err());
-        let expected = json!({"chickens":23,"rabbits":12});
-        let mut resp = json!({"model":"demo","usage":{"prompt_tokens":32,"completion_tokens":12},
-            "choices":[{"finish_reason":"stop","message":{"content":expected.to_string()}}]});
-        assert!(check_answer(&resp, "demo", &expected).is_ok());
-        resp["choices"][0]["finish_reason"] = json!("length");
-        assert!(check_answer(&resp, "demo", &expected).is_err());
-        resp["choices"][0]["finish_reason"] = json!("stop");
-        resp["choices"][0]["message"]["reasoning_content"] = json!(expected.to_string());
-        for bad in [
-            "",
-            "12 chickens, 23 rabbits",
-            r#"{"chickens":12,"rabbits":23}"#,
-            "def binary_search(a,t): return -1",
-        ] {
-            resp["choices"][0]["message"]["content"] = json!(bad);
-            assert!(check_answer(&resp, "demo", &expected).is_err());
-        }
-    }
-
-    #[test]
-    fn incomplete_or_slow_http_baselines_fail() {
-        let suite = json!({"cases": [{"name": "math_chicken_rabbit", "output_tps": 90.0}]});
-        for base in [
-            json!({}),
-            json!({"prompts":[]}),
-            json!({"prompts":[{"name":"math","tps":100}]}),
-        ] {
-            let mut fails = Vec::new();
-            check_http_baseline(&suite, &base, 3.0, &mut fails);
-            assert_eq!(fails.len(), 1);
-        }
-    }
-}
+#[path = "verify_ci_tests.rs"]
+mod tests;
