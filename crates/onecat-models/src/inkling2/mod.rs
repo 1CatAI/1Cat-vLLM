@@ -220,70 +220,29 @@ impl Inkling2Rank {
         let max_swa_window = resolved
             .max_swa_window
             .max(dspark_kv_budget.map_or(0, |b| b.swa_window));
-        let num_swa_active_rings = max_batch + 2;
-        let swa_ring_blocks = if max_swa_window > 0 {
-            SwaRingManager::compute_ring_blocks(
-                max_swa_window,
-                plan.prefill_chunk.max(plan.mtp_steps + 1),
-                block_size as usize,
-            )
-        } else {
-            0
-        };
-        let swa_tail_blocks = if max_swa_window > 0 {
-            max_swa_window.div_ceil((block_size as usize).max(1))
-        } else {
-            0
-        };
-        let swa_ring_total_blocks = if swa_ring_blocks > 0 {
-            (num_swa_active_rings + 1) * swa_ring_blocks + 1
-        } else {
-            0
-        };
-        let swa_prefix_total_blocks = if num_prefix_state_slots > 0 && swa_tail_blocks > 0 {
-            num_prefix_state_slots * swa_tail_blocks + 1
-        } else {
-            0
-        };
-        let main_swa_fixed_bytes = SwaRingManager::estimate_fixed_bytes(
+        let dspark_global_layers = dspark_kv_budget.map_or(0, |b| usize::from(b.global_bytes_per_block > 0));
+        let dspark_swa_layers = dspark_kv_budget.map_or(0, |b| b.num_swa_layers);
+        let cache_layout = onecat_plan::Inkling2CacheLayout::resolve(
+            num_kv_layers,
             num_swa_kv_layers,
-            num_swa_active_rings,
-            swa_ring_blocks,
+            dspark_global_layers,
+            dspark_swa_layers,
+            plan.kv_codec,
             block_size as usize,
             local_kv_heads as usize,
             head_dim as usize,
-            plan.kv_codec,
-        ) + SwaRingManager::estimate_prefix_bytes(
-            num_swa_kv_layers,
+            max_swa_window,
+            plan.prefill_chunk.max(plan.mtp_steps + 1),
+            max_batch,
             num_prefix_state_slots,
-            swa_tail_blocks,
-            block_size as usize,
-            local_kv_heads as usize,
-            head_dim as usize,
-            plan.kv_codec,
         );
-        let dspark_swa_fixed_bytes = dspark_kv_budget.map_or(0, |b| {
-            SwaRingManager::estimate_fixed_bytes(
-                b.num_swa_layers,
-                num_swa_active_rings,
-                swa_ring_blocks,
-                block_size as usize,
-                b.local_kv_heads,
-                b.head_dim,
-                plan.kv_codec,
-            ) + SwaRingManager::estimate_prefix_bytes(
-                b.num_swa_layers,
-                num_prefix_state_slots,
-                swa_tail_blocks,
-                block_size as usize,
-                b.local_kv_heads,
-                b.head_dim,
-                plan.kv_codec,
-            )
-        });
-        let swa_fixed_bytes = main_swa_fixed_bytes + dspark_swa_fixed_bytes;
-        let dspark_kv_per_block = dspark_kv_budget.map_or(0, |b| b.global_bytes_per_block);
-        let total_kv_per_block = (main_kv_per_block + dspark_kv_per_block).max(1);
+                let num_swa_active_rings = cache_layout.num_active_rings;
+        let swa_ring_blocks = cache_layout.ring_blocks;
+        let swa_tail_blocks = cache_layout.tail_blocks;
+        let swa_ring_total_blocks = cache_layout.swa_ring_total_blocks;
+        let swa_prefix_total_blocks = cache_layout.swa_prefix_total_blocks;
+        let swa_fixed_bytes = cache_layout.total_swa_fixed_bytes;
+        let total_kv_per_block = cache_layout.total_global_bytes_per_block.max(1);
         let weight_delta = (arena.manifest.arena_bytes as usize)
             .saturating_sub(plan.vram.estimated_weights_bytes as usize);
         let extra_scratch = (if dspark_kv_budget.is_some() {
@@ -402,6 +361,7 @@ impl Inkling2Rank {
                 num_swa_active_rings,
                 swa_ring_blocks,
                 swa_tail_blocks,
+                max_swa_window,
                 block_size as usize,
                 local_kv_heads as usize,
                 head_dim as usize,

@@ -631,22 +631,54 @@ fn compute_generic_vram_budget(
         0
     };
     let dcp_div = dcp_size.max(1) as u64;
-    let kv_block_bytes = if model_cfg.family == ModelFamily::DeepseekV41 {
-        // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
-        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
-        // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
-        // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
-        // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
-        let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
-            block_size
+    let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes) =
+        if model_cfg.family == ModelFamily::DeepseekV41 {
+            // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
+            // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
+            // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
+            // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
+            // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
+            let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
+                block_size
+            } else {
+                (block_size * 5) / 2
+            };
+            (kv_cache_bytes, 0u64, (comp_rows_per_block * 680).div_ceil(dcp_div))
+        } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
+            let global_main = (local_full_layers / 6).max(1);
+            let swa_main = local_full_layers.saturating_sub(global_main);
+            let global_mtp = usize::from(mtp_steps > 0);
+            let swa_mtp = if mtp_steps > 0 {
+                (mtp_kv_layers as usize).saturating_sub(1)
+            } else {
+                0
+            };
+            let max_swa_window = if mtp_steps > 0 { 1032 } else { 1024 };
+            let num_prefix_slots = if config.enable_prefix_cache { 16 } else { 0 };
+            let layout = crate::Inkling2CacheLayout::resolve(
+                global_main,
+                swa_main,
+                global_mtp,
+                swa_mtp,
+                config.kv_codec,
+                config.block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                max_swa_window,
+                prefill_chunk.max(mtp_steps + 1),
+                config.max_concurrency.clamp(1, 64),
+                num_prefix_slots,
+            );
+            let swa_fixed = layout.total_swa_fixed_bytes as u64;
+            (
+                kv_cache_bytes.saturating_sub(swa_fixed),
+                swa_fixed,
+                (layout.total_global_bytes_per_block as u64).max(1),
+            )
         } else {
-            (block_size * 5) / 2
+            (kv_cache_bytes, 0u64, full_layers * 2 * (data_per_kv + scale_per_kv))
         };
-        (comp_rows_per_block * 680).div_ceil(dcp_div)
-    } else {
-        full_layers * 2 * (data_per_kv + scale_per_kv)
-    };
-    let num_kv_blocks = kv_cache_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+    let num_kv_blocks = eff_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
     let kv_capacity_tokens = num_kv_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
@@ -657,7 +689,9 @@ fn compute_generic_vram_budget(
         estimated_weights_bytes,
         activation_workspace_bytes,
         gdn_state_bytes,
-        kv_cache_bytes: (num_kv_blocks as u64).saturating_mul(kv_block_bytes),
+        kv_cache_bytes: (num_kv_blocks as u64)
+            .saturating_mul(kv_block_bytes)
+            .saturating_add(swa_fixed_bytes),
         kv_block_bytes,
         num_kv_blocks,
         kv_capacity_tokens,

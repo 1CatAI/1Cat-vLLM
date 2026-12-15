@@ -369,6 +369,9 @@ impl ModelRunner for Inkling2Rank {
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref swa) = self.swa_ring {
+            swa.validate_prefix_restores(copies)?;
+        }
         self.copy_sconv_state_slots(copies, stream)?;
         if let Some(ref mut swa) = self.swa_ring {
             let dspark_arenas = self.dspark.as_ref().and_then(|ds| {
