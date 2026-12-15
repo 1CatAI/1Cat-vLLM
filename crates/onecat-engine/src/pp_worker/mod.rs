@@ -139,6 +139,7 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     } else {
         None
     };
+    let master_wake = master.try_clone().ok();
     let (pending_tx, pending_rx) = std_mpsc::channel::<u32>();
     let worker_failed = Arc::new(AtomicBool::new(false));
     let failed_c = Arc::clone(&worker_failed);
@@ -161,6 +162,9 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
                             if let Some(ref shared) = reply_shared {
                                 shared.abort(&e.to_string());
                             }
+                            if let Some(ref wake) = master_wake {
+                                let _ = wake.shutdown(std::net::Shutdown::Both);
+                            }
                             break;
                         }
                     }
@@ -177,6 +181,9 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
                             w.u32(msg.len() as u32);
                             w.buf.extend_from_slice(msg.as_bytes());
                             let _ = write_frame(sock, TAG_TOKENS, &w.buf);
+                        }
+                        if let Some(ref wake) = master_wake {
+                            let _ = wake.shutdown(std::net::Shutdown::Both);
                         }
                         break;
                     }
@@ -253,6 +260,9 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     pool.shutdown();
     if let Some(e) = loop_err {
         return Err(e);
+    }
+    if worker_failed.load(Ordering::Acquire) {
+        bail!("PP stage {pp_stage} worker exited after step execution error");
     }
     Ok(())
 }

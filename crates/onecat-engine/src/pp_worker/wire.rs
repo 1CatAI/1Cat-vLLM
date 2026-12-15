@@ -35,6 +35,9 @@ pub(super) const REPLY_STATUS_VERIFY6_DSPARK: u8 = 3;
 
 pub(super) const VERIFY_GRAPH_KEY_BASE: u64 = 10_000;
 pub(super) const VERIFY_BATCH_BUCKETS: [usize; 5] = [1, 2, 4, 8, 16];
+/// Hard upper bound on a single PP TCP frame payload (256 MiB) so malformed peers fail closed
+/// instead of triggering an unbounded OOM allocation.
+pub(super) const MAX_PP_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 // ============================================================================
 // Compact Binary TCP Framing Helpers (Zero Serde Overhead, TCP_NODELAY)
@@ -65,6 +68,9 @@ pub(super) fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
     stream.read_exact(&mut hdr)?;
     let tag = hdr[0];
     let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if len > MAX_PP_FRAME_BYTES {
+        bail!("PP wire frame payload {len} bytes exceeds hard cap {MAX_PP_FRAME_BYTES}");
+    }
     let mut buf = vec![0u8; len];
     if len > 0 {
         stream.read_exact(&mut buf)?;
@@ -550,5 +556,25 @@ mod tests {
             // Truncated trailing logprobs payload must fail closed.
             assert!(StageStepReply::decode_tagged(&raw[..raw.len() - 2]).is_err());
         }
+    }
+
+    #[test]
+    fn read_frame_rejects_oversized_payload_without_allocating() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let mut hdr = [0u8; 5];
+            hdr[0] = TAG_STEP;
+            let bad_len = (MAX_PP_FRAME_BYTES as u32) + 1;
+            hdr[1..5].copy_from_slice(&bad_len.to_le_bytes());
+            client.write_all(&hdr).unwrap();
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let err = read_frame(&mut server).unwrap_err();
+        assert!(err.to_string().contains("exceeds hard cap"));
+        writer.join().unwrap();
     }
 }
