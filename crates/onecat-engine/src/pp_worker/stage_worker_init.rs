@@ -15,7 +15,7 @@ use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
 use super::RankCacheEvictor;
-use super::adaptive_verify::{verify_capture_shapes, verify_graph_key};
+use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::VERIFY_BATCH_BUCKETS;
 
@@ -109,9 +109,9 @@ pub(super) fn stage_rank_init(
         }
     }
 
-    // Pre-warm Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle in lockstep before any graph capture
-    // so both standard decode and verify graphs use the lock-free 1-hop broadcast path.
-    let _ = runner.ensure_lm_head_p2p_ll_ready(tp_comm)?;
+    // Pre-warm NVLink P2P-LL handles & pin Direct-P2P MLA peer pointers in lockstep before any
+    // graph capture so both standard decode and verify graphs use zero-AG/zero-A2A P2P paths.
+    runner.warmup_comm(sess, tp_comm, stream)?;
     tp_barrier.wait();
 
     let graph_cache = GraphCache::new(sess)?;
@@ -130,6 +130,11 @@ pub(super) fn stage_rank_init(
     };
 
     // Capture local stage decode CUDA Graphs in lockstep across local TP4 GPUs.
+    let split_engram_li = runner.engram_split_layer_idx();
+    let local_layers = {
+        let (s, e) = runner.stage_layer_range();
+        e.saturating_sub(s)
+    };
     let t_graph = Instant::now();
     let mut captured_buckets = Vec::new();
     if plan.enable_cudagraph && !plan.graph_buckets.is_empty() {
@@ -139,10 +144,33 @@ pub(super) fn stage_rank_init(
             stream_sync(stream)?;
             tp_barrier.wait();
 
+            let gkey = bucket as u64;
             let cap_res = (|| -> Result<()> {
-                graph_cache.begin_capture(stream)?;
-                runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                graph_cache.end_capture(bucket as u64, stream)?;
+                if let Some(split_li) = split_engram_li {
+                    graph_cache.begin_capture(stream)?;
+                    let _ = runner.forward_prepared_layer_range(
+                        sess, tp_comm, dims, None, 0, split_li, true, false, None, stream,
+                    )?;
+                    graph_cache.end_capture(engram_pre_graph_key(gkey), stream)?;
+                    graph_cache.begin_capture(stream)?;
+                    let _ = runner.forward_prepared_layer_range(
+                        sess,
+                        tp_comm,
+                        dims,
+                        None,
+                        split_li,
+                        local_layers,
+                        false,
+                        true,
+                        None,
+                        stream,
+                    )?;
+                    graph_cache.end_capture(gkey, stream)?;
+                } else {
+                    graph_cache.begin_capture(stream)?;
+                    runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
+                    graph_cache.end_capture(gkey, stream)?;
+                }
                 Ok(())
             })();
             if cap_res.is_err() {
@@ -174,7 +202,7 @@ pub(super) fn stage_rank_init(
     if plan.enable_cudagraph && enable_dspark_cfg {
         graph_abort.store(false, Ordering::Release);
         tp_barrier.wait();
-        for &(vb, vk) in &verify_capture_shapes(plan.spec_dynamic) {
+        for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
             if vb > runner.max_batch_cap() {
                 continue;
             }
@@ -185,9 +213,31 @@ pub(super) fn stage_rank_init(
 
             let gkey = verify_graph_key(vb, vk);
             let cap_res = (|| -> Result<()> {
-                graph_cache.begin_capture(stream)?;
-                runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                graph_cache.end_capture(gkey, stream)?;
+                if let Some(split_li) = split_engram_li {
+                    graph_cache.begin_capture(stream)?;
+                    let _ = runner.forward_prepared_layer_range(
+                        sess, tp_comm, dims, None, 0, split_li, true, false, None, stream,
+                    )?;
+                    graph_cache.end_capture(engram_pre_graph_key(gkey), stream)?;
+                    graph_cache.begin_capture(stream)?;
+                    let _ = runner.forward_prepared_layer_range(
+                        sess,
+                        tp_comm,
+                        dims,
+                        None,
+                        split_li,
+                        local_layers,
+                        false,
+                        true,
+                        None,
+                        stream,
+                    )?;
+                    graph_cache.end_capture(gkey, stream)?;
+                } else {
+                    graph_cache.begin_capture(stream)?;
+                    runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
+                    graph_cache.end_capture(gkey, stream)?;
+                }
                 Ok(())
             })();
             runner.end_verify_capture();
@@ -240,6 +290,7 @@ pub(super) fn stage_rank_init(
         has_dspark: runner.has_dspark(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
+        num_prefix_slots: runner.num_gdn_prefix_slots(),
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
     };

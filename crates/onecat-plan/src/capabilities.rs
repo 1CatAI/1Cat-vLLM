@@ -81,7 +81,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: true,
-                has_non_gdn_recurrent_prefix_state: false,
+                has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: DEEPSEEK_EXTRA_EOS,
                 uses_deepseek_prompt_format: true,
                 bos_prefix: None,

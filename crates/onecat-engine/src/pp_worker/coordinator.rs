@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
@@ -16,6 +16,7 @@ use tracing::info;
 use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
+use super::block_table_sync::SlotBlockTableSync;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
@@ -43,10 +44,19 @@ pub(super) fn is_dsv41_eos(tok: i32) -> bool {
     tok == 1 || tok == 128805
 }
 
+pub(crate) struct PpClusterGeometry {
+    pub(crate) usable_kv_blocks: usize,
+    pub(crate) usable_gdn_slots: usize,
+    pub(crate) num_prefix_slots: usize,
+    pub(crate) captured_buckets: Vec<usize>,
+    pub(crate) graph_max_kv_len: i32,
+}
+
 pub(crate) struct PpCoordinator {
     pub(super) stage0_pool: LocalPpStagePool,
     pub(super) peer_streams: Vec<TcpStream>, // ordered [stage 1, stage 2, ..., stage pp_size - 1]
     pub(super) pp_size: usize,
+    pub(super) dcp_size: usize,
     pub(super) vocab_size: usize,
     pub(super) block_size: usize,
     pub(super) graph_max_kv_len: i32,
@@ -58,12 +68,14 @@ pub(crate) struct PpCoordinator {
     pub(super) staging_per_slot: usize,
     pub(super) spec_slots: Vec<SpecSlotState>,
     pub(super) in_flight: VecDeque<InFlightMb>,
+    pub(super) in_flight_prefill_replies: usize,
     pub(super) pending_commit_slots: Vec<i32>,
     pub(super) pending_commit_accept_idx: Vec<i32>,
     pub(super) pending_kv_copy_src: Vec<i32>,
     pub(super) pending_kv_copy_dst: Vec<i32>,
     pub(super) radix_tracker: DistributedRadixTracker,
     pub(super) pending_prefix_deltas: Vec<PrefixControlDelta>,
+    pub(super) bt_tx_sync: SlotBlockTableSync,
     pub(super) dspark_rounds: u64,
     pub(super) dspark_accepted_tokens: u64,
     shutdown_sent: bool,
@@ -74,7 +86,7 @@ impl PpCoordinator {
         config: &EngineConfig,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
-    ) -> Result<(Self, StartupBreakdown, usize, usize, Vec<usize>, i32)> {
+    ) -> Result<(Self, StartupBreakdown, PpClusterGeometry)> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
         let pp_size = config.pp_size;
@@ -112,6 +124,8 @@ impl PpCoordinator {
         while connected < pp_size - 1 {
             let (mut sock, addr) = listener.accept()?;
             let _ = sock.set_nodelay(true);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
             let (tag, payload) = read_frame(&mut sock)?;
             if tag != TAG_HELLO {
                 bail!("unexpected handshake tag {tag} from {addr}");
@@ -190,6 +204,11 @@ impl PpCoordinator {
             .map(|r| r.usable_gdn_slots)
             .min()
             .unwrap_or(plan.max_concurrency);
+        let num_prefix_slots = all_reports
+            .iter()
+            .map(|r| r.num_prefix_slots)
+            .min()
+            .unwrap_or(0);
         let graph_max_kv_len = all_reports
             .iter()
             .map(|r| r.graph_max_kv_len)
@@ -206,30 +225,33 @@ impl PpCoordinator {
             captured_verify_shapes.retain(|s| rep.captured_verify_shapes.contains(s));
         }
 
+        let dcp_size = plan.dcp_size.max(1);
         let dspark_enabled =
             config.mtp_steps > 0 && all_reports.last().is_some_and(|r| r.has_dspark);
         let num_spec_slots = usable_gdn_slots.max(plan.max_concurrency).max(16) + 2;
         let (staging_per_slot, staging_reserve) = if dspark_enabled {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
-            let fallback = num_spec_slots * 2;
+            let fallback = num_spec_slots * dcp_size.max(2);
             if raw_usable_kv_blocks > ideal + 16 {
                 (STAGING_BLOCKS_PER_SLOT, ideal)
             } else if raw_usable_kv_blocks > fallback + 16 {
-                (2, fallback)
+                (dcp_size.max(2), fallback)
             } else {
                 (0, 0)
             }
         } else {
             (0, 0)
         };
-        let usable_kv_blocks = raw_usable_kv_blocks.saturating_sub(staging_reserve);
+        let usable_kv_blocks =
+            (raw_usable_kv_blocks.saturating_sub(staging_reserve) / dcp_size) * dcp_size;
         let staging_base = usable_kv_blocks as i32;
         let dspark_enabled = dspark_enabled && staging_per_slot >= 2;
 
+        let spec_dynamic = config.spec_dynamic && dspark_enabled;
         if dspark_enabled {
             info!(
                 pp_size,
-                spec_dynamic = plan.spec_dynamic,
+                spec_dynamic,
                 verify_shapes = ?captured_verify_shapes,
                 usable_kv_blocks,
                 staging_base,
@@ -248,6 +270,8 @@ impl PpCoordinator {
         }
         for sock in &mut peer_streams {
             write_frame(sock, TAG_CLUSTER_READY, &ready_w.buf)?;
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
         }
 
         let boot_s = all_reports.iter().map(|r| r.boot_s).fold(0.0_f64, f64::max);
@@ -308,32 +332,38 @@ impl PpCoordinator {
                 stage0_pool,
                 peer_streams,
                 pp_size,
+                dcp_size,
                 vocab_size: model_cfg.vocab_size,
                 block_size: plan.block_size.max(1),
                 graph_max_kv_len,
                 captured_buckets: captured_buckets.clone(),
                 captured_verify_shapes,
                 dspark_enabled,
-                spec_dynamic: plan.spec_dynamic,
+                spec_dynamic,
                 staging_base,
                 staging_per_slot,
                 spec_slots: vec![SpecSlotState::default(); num_spec_slots],
                 in_flight: VecDeque::new(),
+                in_flight_prefill_replies: 0,
                 pending_commit_slots: Vec::new(),
                 pending_commit_accept_idx: Vec::new(),
                 pending_kv_copy_src: Vec::new(),
                 pending_kv_copy_dst: Vec::new(),
                 radix_tracker: DistributedRadixTracker::new(plan.block_size.max(1)),
                 pending_prefix_deltas: Vec::new(),
+                bt_tx_sync: SlotBlockTableSync::default(),
                 dspark_rounds: 0,
                 dspark_accepted_tokens: 0,
                 shutdown_sent: false,
             },
             startup,
-            usable_kv_blocks,
-            usable_gdn_slots,
-            captured_buckets,
-            graph_max_kv_len,
+            PpClusterGeometry {
+                usable_kv_blocks,
+                usable_gdn_slots,
+                num_prefix_slots,
+                captured_buckets,
+                graph_max_kv_len,
+            },
         ))
     }
 
@@ -352,9 +382,20 @@ impl PpCoordinator {
     /// Queues a `ReleaseSeq` delta for a finished PP sequence slot so `StageRadixReplica`
     /// across Stages `0..P-1` promptly evicts finished sequence metadata (zero unbounded growth).
     pub fn release_finished_slot(&mut self, slot: i32) {
+        let _ = self.drain_in_flight_prefill();
+        self.bt_tx_sync.release_slot(slot);
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
             self.pending_prefix_deltas.push(delta);
         }
+    }
+
+    /// Serializes `frame` for downstream PP stages `1..P-1` using lockstep per-slot `block_table`
+    /// delta compression (cutting 256K `C=32` TCP frames from 524 KB to ~120 bytes).
+    pub(super) fn encode_frame_for_peers(&mut self, frame: &PpWireFrame) -> Vec<u8> {
+        let bt_deltas = self
+            .bt_tx_sync
+            .encode_deltas(&frame.step.input, self.block_size);
+        frame.encode_with_bt_deltas(bt_deltas.as_deref())
     }
 
     pub(super) fn take_prefix_deltas(&mut self) -> Vec<PrefixControlDelta> {
@@ -371,7 +412,7 @@ impl PpCoordinator {
     }
 
     pub(super) fn dispatch_frame(&mut self, frame: Arc<PpWireFrame>) -> Result<StageStepReply> {
-        let payload = frame.encode();
+        let payload = self.encode_frame_for_peers(&frame);
         for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
             write_frame(sock, TAG_STEP, &payload)
                 .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;
@@ -397,6 +438,7 @@ impl PpCoordinator {
         if !self.in_flight.is_empty() {
             let _ = self.drain_in_flight();
         }
+        let _ = self.drain_in_flight_prefill();
         if self.dspark_rounds > 0 {
             let avg = self.dspark_accepted_tokens as f64 / self.dspark_rounds as f64;
             info!(

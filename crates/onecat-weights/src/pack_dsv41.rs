@@ -183,6 +183,10 @@ fn prepare_v41_rep_layer(store: &RawSafetensorsStore, l: usize) -> Result<Vec<Pr
     out.push(prepare_rep_fp16_entry(store, &gk, gk.clone())?);
     let gbk = format!("{lp}.ffn.gate.bias");
     out.push(prepare_rep_fp32_entry(store, &gbk, gbk.clone())?);
+    let gbk_vl = format!("{lp}.ffn.gate.bias_vl");
+    if store.has(&gbk_vl) {
+        out.push(prepare_rep_fp32_entry(store, &gbk_vl, gbk_vl.clone())?);
+    }
     Ok(out)
 }
 

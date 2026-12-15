@@ -33,14 +33,13 @@ using onecat::sm70::nvfp4_detail::dp_escape_u16;
 using onecat::sm70::nvfp4_detail::dp_ld_cv_u32;
 using onecat::sm70::nvfp4_detail::dp_st_vol_v4;
 using onecat::sm70::nvfp4_detail::k16_half_index;
-using onecat::sm70::nvfp4_detail::launch_pack_k16;
 using onecat::sm70::nvfp4_detail::pack_h2_u32;
 namespace wload = onecat::sm70::wload;
 
-__device__ __forceinline__ void scale_half2x4_fast(half2& h0, half2& h1,
-                                                   half2& h2, half2& h3,
-                                                   float sc, half2 sc2,
-                                                   bool fast_sc) {
+__device__ __forceinline__ void apply_scale_half2x4(half2& h0, half2& h1,
+                                                    half2& h2, half2& h3,
+                                                    float sc, half2 sc2,
+                                                    bool fast_sc) {
   if (fast_sc) {
     h0 = __hmul2(h0, sc2);
     h1 = __hmul2(h1, sc2);
@@ -75,8 +74,7 @@ __device__ __forceinline__ void acc_fma_scale(MmaAcc8& dst, const MmaAcc8& src,
 // once per block_k in FP32 (`w_scales[nb * num_kb + kb] * 256.0f`).
 __device__ __forceinline__ MmaAcc8 fp8_qpn8_m8_kslice(
     const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
-    const half* __restrict__ a_ptr, int a_grp_stride, int g_begin, int g_end,
-    int groups_per_kb) {
+    const half* __restrict__ a_ptr, int g_begin, int g_end, int groups_per_kb) {
   MmaAcc8 total;
   total.zero();
   if (g_begin >= g_end) {
@@ -85,18 +83,19 @@ __device__ __forceinline__ MmaAcc8 fp8_qpn8_m8_kslice(
   MmaAcc8 blk;
   blk.zero();
 
-  const bool kb8 = (groups_per_kb == 8);
-  int cur_kb = kb8 ? (g_begin >> 3) : (g_begin / groups_per_kb);
+  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
+  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
+  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
   int next_kb_g = (cur_kb + 1) * groups_per_kb;
 
-  uint4 cur_q = __ldcs(code_ptr);
+  uint4 cur_q = __ldg(code_ptr);
   code_ptr += 32;
 
 #pragma unroll 1
   for (int g = g_begin; g < g_end; ++g) {
     uint4 next_q;
     if (g + 1 < g_end) {
-      next_q = __ldcs(code_ptr);
+      next_q = __ldg(code_ptr);
       code_ptr += 32;
     }
     const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(a_ptr));
@@ -108,7 +107,7 @@ __device__ __forceinline__ MmaAcc8 fp8_qpn8_m8_kslice(
     wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
     blk.mma(a23.x, a23.y, pack_h2_u32(w0), pack_h2_u32(w1));
     blk.mma(a23.z, a23.w, pack_h2_u32(w2), pack_h2_u32(w3));
-    a_ptr += a_grp_stride;
+    a_ptr += 16;
     if (g + 1 < g_end) {
       cur_q = next_q;
     }
@@ -143,16 +142,14 @@ __device__ __forceinline__ float dot8_u4_w_f32(uint4 a4, float2 w0, float2 w1,
 // 1. M = 1..8 FP8-QPN8 Projection (MultiWeight + MultiOut + DirectPush)
 // ============================================================================
 template <int FixedK, int TileCols, int SplitK, bool DirectPush, int PushWorld,
-          bool MultiOut>
+          bool MultiOut, bool Grouped2 = false>
 __global__
 __launch_bounds__(TileCols* SplitK,
                   (TileCols == 32 && SplitK >= 12) ? 2 : 3)
     void fp8_qpn8_proj_m8_sm70_kernel(const half* __restrict__ input,
                                       MultiWeightPod mw, MultiOutPod mo,
-                                      int32_t n_total, int32_t k_arg, int32_t m,
-                                      int32_t a_row_stride,
-                                      int32_t a_grp_stride,
-                                      DirectPushMailbox mb) {
+                                      int32_t n_total, int32_t k_arg,
+                                      int32_t m, DirectPushMailbox mb) {
   static_assert(TileCols == 16 || TileCols == 32);
   static_assert(!DirectPush || (TileCols == 32 && SplitK >= 8 && !MultiOut));
   constexpr int kQuadsPerTile = TileCols / 8;
@@ -202,11 +199,18 @@ __launch_bounds__(TileCols* SplitK,
       mapped_lane;
   const float* scale_row = reinterpret_cast<const float*>(wt.scales) +
                            static_cast<size_t>(nb) * num_kb;
-  const half* a_ptr = input + static_cast<size_t>(safe_row) * a_row_stride +
-                      static_cast<size_t>(g_begin) * a_grp_stride;
+  const half* a_base = input;
+  if constexpr (Grouped2) {
+    if (global_col0 >= (n_total >> 1)) {
+      a_base += static_cast<size_t>(m) * static_cast<size_t>(k);
+    }
+  }
+  const half* a_ptr =
+      a_base + static_cast<size_t>(safe_row) * k + static_cast<size_t>(g_begin) * 16;
 
-  MmaAcc8 total = fp8_qpn8_m8_kslice(code_ptr, scale_row, a_ptr, a_grp_stride,
-                                     g_begin, g_end, groups_per_kb);
+  MmaAcc8 total =
+      fp8_qpn8_m8_kslice(code_ptr, scale_row, a_ptr, g_begin, g_end,
+                         groups_per_kb);
   total.store_smem_tile<TileCols>(partials[warp], 0, lane);
   __syncthreads();
 
@@ -274,10 +278,9 @@ __launch_bounds__(TileCols* SplitK,
 // ============================================================================
 template <int FixedK>
 __global__ __launch_bounds__(512, 2) void fp8_qpn8_multi_ba_m8_sm70_kernel(
-    const half* __restrict__ input, const half* __restrict__ qpn_input,
-    MultiWeightPod mw, MultiOutPod mo, const half* __restrict__ ba_weight,
-    half* __restrict__ out_ba, int32_t n_qpn, int32_t n_ba, int32_t k_arg,
-    int32_t m, int32_t a_row_stride, int32_t a_grp_stride) {
+    const half* __restrict__ input, MultiWeightPod mw, MultiOutPod mo,
+    const half* __restrict__ ba_weight, half* __restrict__ out_ba,
+    int32_t n_qpn, int32_t n_ba, int32_t k_arg, int32_t m) {
   constexpr int kSplitK = 16;
   __shared__ float partials[kSplitK][8 * 32];
 
@@ -365,11 +368,12 @@ __global__ __launch_bounds__(512, 2) void fp8_qpn8_multi_ba_m8_sm70_kernel(
       (static_cast<size_t>(local_tile) * groups_k16 + g_begin) * 32u + lane;
   const float* scale_row = reinterpret_cast<const float*>(wt.scales) +
                            static_cast<size_t>(nb) * num_kb;
-  const half* a_ptr = qpn_input + static_cast<size_t>(safe_row) * a_row_stride +
-                      static_cast<size_t>(g_begin) * a_grp_stride;
+  const half* a_ptr =
+      input + static_cast<size_t>(safe_row) * k + static_cast<size_t>(g_begin) * 16;
 
-  MmaAcc8 total = fp8_qpn8_m8_kslice(code_ptr, scale_row, a_ptr, a_grp_stride,
-                                     g_begin, g_end, groups_per_kb);
+  MmaAcc8 total =
+      fp8_qpn8_m8_kslice(code_ptr, scale_row, a_ptr, g_begin, g_end,
+                         groups_per_kb);
   total.store_smem_tile<32>(partials[warp], 0, lane);
   __syncthreads();
 
@@ -399,10 +403,8 @@ __global__ __launch_bounds__(TileCols * 16, (TileCols == 32) ? 2 : 4)
     void fp8_qpn8_gated_proj_m8_sm70_kernel(const half* __restrict__ input,
                                             MultiWeightPod mw,
                                             half* __restrict__ output,
-                                            half* __restrict__ out_k16,
                                             int32_t hidden, int32_t k_arg,
-                                            int32_t m, int32_t a_row_stride,
-                                            int32_t a_grp_stride) {
+                                            int32_t m) {
   static_assert(TileCols == 16 || TileCols == 32);
   constexpr int kSplitK = 8;
   constexpr int kQuadsPerTile = TileCols / 8;
@@ -448,11 +450,12 @@ __global__ __launch_bounds__(TileCols * 16, (TileCols == 32) ? 2 : 4)
       mapped_lane;
   const float* scale_row = reinterpret_cast<const float*>(wt.scales) +
                            static_cast<size_t>(nb) * num_kb;
-  const half* a_ptr = input + static_cast<size_t>(safe_row) * a_row_stride +
-                      static_cast<size_t>(g_begin) * a_grp_stride;
+  const half* a_ptr =
+      input + static_cast<size_t>(safe_row) * k + static_cast<size_t>(g_begin) * 16;
 
-  MmaAcc8 total = fp8_qpn8_m8_kslice(code_ptr, scale_row, a_ptr, a_grp_stride,
-                                     g_begin, g_end, groups_per_kb);
+  MmaAcc8 total =
+      fp8_qpn8_m8_kslice(code_ptr, scale_row, a_ptr, g_begin, g_end,
+                         groups_per_kb);
   total.store_smem_tile<TileCols>(partials[proj][warp], 0, lane);
   __syncthreads();
 
@@ -466,30 +469,29 @@ __global__ __launch_bounds__(TileCols * 16, (TileCols == 32) ? 2 : 4)
         sg += partials[0][w][e];
         su += partials[1][w][e];
       }
-      const half res = __float2half_rn(silu_f32(sg) * su);
-      const int col = out_tile * TileCols + (e % TileCols);
-      output[static_cast<size_t>(row) * hidden + col] = res;
-      if (out_k16 != nullptr) {
-        out_k16[k16_half_index(row, col, m)] = res;
-      }
+      output[static_cast<size_t>(row) * hidden + out_tile * TileCols +
+             (e % TileCols)] = __float2half_rn(silu_f32(sg) * su);
     }
   }
 }
 
 // ============================================================================
-// 4. M = 9..40 K16-Packed Cooperative Batch FP8-QPN8 Kernel
-//    Supports RowTiles=2..5, MultiWeight, MultiOut, DirectPush (lmem == 0).
+// 4. M = 9..48 Direct Row-Major / K16-Packed Cooperative Batch FP8-QPN8 Kernel
+//    Supports Split in {4,8,16}, RowTiles=2..6, MultiWeight, MultiOut,
+//    DirectPush, zero pack_k16 launch on row-major FP16 input (lmem == 0).
 // ============================================================================
 template <int Split, int RowTiles, int TileCols, int MinBlocks,
-          bool DirectPush, int PushWorld, bool MultiOut>
+          bool DirectPush, int PushWorld, bool MultiOut, bool Grouped2 = false>
 __global__ __launch_bounds__(Split* TileCols, MinBlocks)
-    void fp8_qpn8_coop_batch_sm70_kernel(const half* __restrict__ input_k16,
+    void fp8_qpn8_coop_batch_sm70_kernel(const half* __restrict__ input_ptr,
                                          MultiWeightPod mw, MultiOutPod mo,
                                          int32_t n_total, int32_t k, int32_t m,
+                                         int32_t a_row_stride, int32_t a_g_step,
                                          DirectPushMailbox mb) {
-  static_assert(RowTiles >= 2 && RowTiles <= 5);
+  static_assert(RowTiles >= 2 && RowTiles <= 6);
   static_assert(TileCols == 16 || TileCols == 32);
-  static_assert(!DirectPush || (TileCols == 32 && Split == 8 && !MultiOut));
+  static_assert(!DirectPush ||
+                (TileCols == 32 && (Split == 8 || Split == 16) && !MultiOut));
   constexpr int kQuadsPerTile = TileCols / 8;
   __shared__ float partial[Split][8 * TileCols];
   __shared__ uint32_t s_slot;
@@ -526,9 +528,13 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
   const int local_tile = wt.local_row0 >> 5;
   const int bn = (mw.block_n > 0) ? mw.block_n : 128;
   const int bk = (mw.block_k > 0) ? mw.block_k : 128;
-  const bool bk_128 = (bk == 128);
+  const int groups_per_kb = bk >> 4;
+  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
+  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
   const int num_kb = ceil_div(k, bk);
-  const int nb = (bn == 128) ? (wt.local_row0 >> 7) : (wt.local_row0 / bn);
+  const int nb = (bn == 128) ? (wt.local_row0 >> 7)
+                             : ((bn == 32) ? (wt.local_row0 >> 5)
+                                           : (wt.local_row0 / bn));
 
   const uint4* code_ptr =
       reinterpret_cast<const uint4*>(wt.codes) +
@@ -542,24 +548,27 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
   const int r2 = row_base + 16 + local_row;
   const int r3 = row_base + 24 + local_row;
   const int r4 = row_base + 32 + local_row;
-  const int off0 = ((r0 < m) ? r0 : 0) * 16;
-  const int off1 = ((r1 < m) ? r1 : 0) * 16;
-  const int off2 = ((r2 < m) ? r2 : 0) * 16;
-  const int off3 = ((r3 < m) ? r3 : 0) * 16;
-  const int off4 = ((r4 < m) ? r4 : 0) * 16;
+  const int r5 = row_base + 40 + local_row;
+  const int32_t off0 = ((r0 < m) ? r0 : 0) * a_row_stride;
+  const int32_t off1 = ((r1 < m) ? r1 : 0) * a_row_stride;
+  const int32_t off2 = ((r2 < m) ? r2 : 0) * a_row_stride;
+  const int32_t off3 = ((r3 < m) ? r3 : 0) * a_row_stride;
+  const int32_t off4 = ((r4 < m) ? r4 : 0) * a_row_stride;
+  const int32_t off5 = ((r5 < m) ? r5 : 0) * a_row_stride;
 
-  MmaAcc8 acc0, acc1, acc2, acc3, acc4;
+  MmaAcc8 acc0, acc1, acc2, acc3, acc4, acc5;
   acc0.zero();
   acc1.zero();
   if constexpr (RowTiles >= 3) acc2.zero();
   if constexpr (RowTiles >= 4) acc3.zero();
   if constexpr (RowTiles >= 5) acc4.zero();
+  if constexpr (RowTiles >= 6) acc5.zero();
 
   auto run_half_k = [&](uint2 q8, float sc, half2 sc2, bool fast_sc,
                         const half* a_half) {
     half2 w0, w1, w2, w3;
     wload::dequant_fp8_qpn8_x8(q8, w0, w1, w2, w3);
-    scale_half2x4_fast(w0, w1, w2, w3, sc, sc2, fast_sc);
+    apply_scale_half2x4(w0, w1, w2, w3, sc, sc2, fast_sc);
     const uint32_t b0 = pack_h2_u32(w0), b1 = pack_h2_u32(w1);
     const uint32_t b2 = pack_h2_u32(w2), b3 = pack_h2_u32(w3);
 
@@ -589,21 +598,28 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
         acc3.mma(a3.z, a3.w, b2, b3);
       }
     }
+    if constexpr (RowTiles >= 6) {
+      const uint4 a5 = __ldg(reinterpret_cast<const uint4*>(a_half + off5));
+      acc5.mma(a5.x, a5.y, b0, b1);
+      acc5.mma(a5.z, a5.w, b2, b3);
+    }
   };
 
   if (g_begin < g_end) {
-    const int groups_per_kb = bk >> 4;
-    int cur_kb = bk_128 ? (g_begin >> 3) : (g_begin / groups_per_kb);
-    int next_kb_g = (cur_kb + 1) * groups_per_kb;
-    float sc = __ldg(scale_row + cur_kb) * 256.0f;
-    float asc = fabsf(sc);
-    bool fast_sc = (asc >= 1e-4f && asc <= 32768.0f);
-    half2 sc2 = __float2half2_rn(sc);
-
-    const size_t a_step = static_cast<size_t>(m) * 16u;
-    const half* a_group = input_k16 + static_cast<size_t>(g_begin) * a_step;
+    const size_t a_step = static_cast<size_t>(a_g_step);
+    const half* in_base = input_ptr;
+    if constexpr (Grouped2) {
+      if (global_col0 >= (n_total >> 1)) {
+        in_base += static_cast<size_t>(m) * static_cast<size_t>(k);
+      }
+    }
+    const half* a_group = in_base + static_cast<size_t>(g_begin) * a_step;
     uint4 cur_q = __ldcs(code_ptr);
     code_ptr += 32;
+    int prev_kb = -1;
+    float cur_sc = 0.0f;
+    half2 cur_sc2 = __float2half2_rn(0.0f);
+    bool cur_fast = false;
 #pragma unroll 1
     for (int g = g_begin; g < g_end; ++g) {
       uint4 next_q;
@@ -611,19 +627,21 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
         next_q = __ldcs(code_ptr);
         code_ptr += 32;
       }
-      run_half_k(make_uint2(cur_q.x, cur_q.y), sc, sc2, fast_sc, a_group);
-      run_half_k(make_uint2(cur_q.z, cur_q.w), sc, sc2, fast_sc, a_group + 8);
+      const int kb = kb_pow2 ? (g >> kb_shift) : (g / groups_per_kb);
+      if (kb != prev_kb) {
+        cur_sc = __ldg(scale_row + kb) * 256.0f;
+        const float asc = fabsf(cur_sc);
+        cur_fast = (asc >= 1e-4f && asc <= 32768.0f);
+        if (cur_fast) cur_sc2 = __float2half2_rn(cur_sc);
+        prev_kb = kb;
+      }
+      run_half_k(make_uint2(cur_q.x, cur_q.y), cur_sc, cur_sc2, cur_fast,
+                 a_group);
+      run_half_k(make_uint2(cur_q.z, cur_q.w), cur_sc, cur_sc2, cur_fast,
+                 a_group + 8);
       a_group += a_step;
       if (g + 1 < g_end) {
         cur_q = next_q;
-        if (g + 1 == next_kb_g) {
-          ++cur_kb;
-          next_kb_g += groups_per_kb;
-          sc = __ldg(scale_row + cur_kb) * 256.0f;
-          asc = fabsf(sc);
-          fast_sc = (asc >= 1e-4f && asc <= 32768.0f);
-          sc2 = __float2half2_rn(sc);
-        }
       }
     }
   }
@@ -641,35 +659,37 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
     __syncthreads();
     if constexpr (DirectPush) {
       const int e = static_cast<int>(threadIdx.x);
-      const int row = row_base + tr * 8 + (e >> 5);
-      const int lane_col = e & 31;
-      if (row < m) {
-        float sum = 0.0f;
+      if (e < 256) {
+        const int row = row_base + tr * 8 + (e >> 5);
+        const int lane_col = e & 31;
+        if (row < m) {
+          float sum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < Split; ++w) sum += partial[w][e];
-        const half out_h = __float2half_rn(sum);
-        mo.outs[0][static_cast<size_t>(row) * n_total + global_col0 +
-                   lane_col] = out_h;
+          for (int w = 0; w < Split; ++w) sum += partial[w][e];
+          const half out_h = __float2half_rn(sum);
+          mo.outs[0][static_cast<size_t>(row) * n_total + global_col0 +
+                     lane_col] = out_h;
 
-        const uint16_t bits = dp_escape_u16(__half_as_ushort(out_h));
-        const unsigned hi = __shfl_down_sync(0xffffffffu, bits, 1);
-        const unsigned w0 = static_cast<unsigned>(bits) | (hi << 16);
-        const unsigned w1 = __shfl_down_sync(0xffffffffu, w0, 2);
-        const unsigned w2 = __shfl_down_sync(0xffffffffu, w0, 4);
-        const unsigned w3 = __shfl_down_sync(0xffffffffu, w0, 6);
-        if ((lane_col & 7) == 0) {
-          const uint32_t slot = s_slot;
-          const size_t pack = static_cast<size_t>(row) * (n_total >> 3) +
-                              static_cast<size_t>(out_tile) * 4u +
-                              static_cast<size_t>(lane_col >> 3);
-          const uint4 pack_v4 = make_uint4(w0, w1, w2, w3);
-          uint4* const tx0 = (slot == 0u) ? mb.slot0[0] : mb.slot1[0];
-          dp_st_vol_v4(tx0 + pack, pack_v4);
-          if constexpr (PushWorld == 4) {
-            uint4* const tx1 = (slot == 0u) ? mb.slot0[1] : mb.slot1[1];
-            uint4* const tx2 = (slot == 0u) ? mb.slot0[2] : mb.slot1[2];
-            dp_st_vol_v4(tx1 + pack, pack_v4);
-            dp_st_vol_v4(tx2 + pack, pack_v4);
+          const uint16_t bits = dp_escape_u16(__half_as_ushort(out_h));
+          const unsigned hi = __shfl_down_sync(0xffffffffu, bits, 1);
+          const unsigned w0 = static_cast<unsigned>(bits) | (hi << 16);
+          const unsigned w1 = __shfl_down_sync(0xffffffffu, w0, 2);
+          const unsigned w2 = __shfl_down_sync(0xffffffffu, w0, 4);
+          const unsigned w3 = __shfl_down_sync(0xffffffffu, w0, 6);
+          if ((lane_col & 7) == 0) {
+            const uint32_t slot = s_slot;
+            const size_t pack = static_cast<size_t>(row) * (n_total >> 3) +
+                                static_cast<size_t>(out_tile) * 4u +
+                                static_cast<size_t>(lane_col >> 3);
+            const uint4 pack_v4 = make_uint4(w0, w1, w2, w3);
+            uint4* const tx0 = (slot == 0u) ? mb.slot0[0] : mb.slot1[0];
+            dp_st_vol_v4(tx0 + pack, pack_v4);
+            if constexpr (PushWorld == 4) {
+              uint4* const tx1 = (slot == 0u) ? mb.slot0[1] : mb.slot1[1];
+              uint4* const tx2 = (slot == 0u) ? mb.slot0[2] : mb.slot1[2];
+              dp_st_vol_v4(tx1 + pack, pack_v4);
+              dp_st_vol_v4(tx2 + pack, pack_v4);
+            }
           }
         }
       }
@@ -694,18 +714,20 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
   if constexpr (RowTiles >= 3) emit_tile(acc2, 2);
   if constexpr (RowTiles >= 4) emit_tile(acc3, 3);
   if constexpr (RowTiles >= 5) emit_tile(acc4, 4);
+  if constexpr (RowTiles >= 6) emit_tile(acc5, 5);
 }
 
 // ============================================================================
-// 5. M = 9..40 Quadpair-Split Gated SiLU-Mul FP8-QPN8 Batch (+ Optional K16)
+// 5. M = 9..48 Quadpair-Split Gated SiLU-Mul FP8-QPN8 Batch (+ Optional K16)
 // ============================================================================
 template <int RowTiles, int MinBlocks>
 __global__ __launch_bounds__(128, MinBlocks)
     void fp8_qpn8_qp_split_gated_batch_sm70_kernel(
-        const half* __restrict__ input_k16, MultiWeightPod mw,
+        const half* __restrict__ input_ptr, MultiWeightPod mw,
         half* __restrict__ output, half* __restrict__ k16_output,
-        int32_t hidden, int32_t k, int32_t m) {
-  static_assert(RowTiles >= 2 && RowTiles <= 5);
+        int32_t hidden, int32_t k, int32_t m, int32_t a_row_stride,
+        int32_t a_g_step) {
+  static_assert(RowTiles >= 2 && RowTiles <= 6);
   constexpr int kSplit = 4;
   __shared__ float partial[2][kSplit][128];
 
@@ -732,9 +754,13 @@ __global__ __launch_bounds__(128, MinBlocks)
   const int local_tile = wt.local_row0 >> 5;
   const int bn = (mw.block_n > 0) ? mw.block_n : 128;
   const int bk = (mw.block_k > 0) ? mw.block_k : 128;
-  const bool bk_128 = (bk == 128);
+  const int groups_per_kb = bk >> 4;
+  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
+  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
   const int num_kb = ceil_div(k, bk);
-  const int nb = (bn == 128) ? (wt.local_row0 >> 7) : (wt.local_row0 / bn);
+  const int nb = (bn == 128) ? (wt.local_row0 >> 7)
+                             : ((bn == 32) ? (wt.local_row0 >> 5)
+                                           : (wt.local_row0 / bn));
 
   const uint4* code_ptr =
       reinterpret_cast<const uint4*>(wt.codes) +
@@ -748,24 +774,27 @@ __global__ __launch_bounds__(128, MinBlocks)
   const int r2 = row_base + 16 + local_row;
   const int r3 = row_base + 24 + local_row;
   const int r4 = row_base + 32 + local_row;
-  const int off0 = ((r0 < m) ? r0 : 0) * 16;
-  const int off1 = ((r1 < m) ? r1 : 0) * 16;
-  const int off2 = ((r2 < m) ? r2 : 0) * 16;
-  const int off3 = ((r3 < m) ? r3 : 0) * 16;
-  const int off4 = ((r4 < m) ? r4 : 0) * 16;
+  const int r5 = row_base + 40 + local_row;
+  const int32_t off0 = ((r0 < m) ? r0 : 0) * a_row_stride;
+  const int32_t off1 = ((r1 < m) ? r1 : 0) * a_row_stride;
+  const int32_t off2 = ((r2 < m) ? r2 : 0) * a_row_stride;
+  const int32_t off3 = ((r3 < m) ? r3 : 0) * a_row_stride;
+  const int32_t off4 = ((r4 < m) ? r4 : 0) * a_row_stride;
+  const int32_t off5 = ((r5 < m) ? r5 : 0) * a_row_stride;
 
-  MmaAcc8 acc0, acc1, acc2, acc3, acc4;
+  MmaAcc8 acc0, acc1, acc2, acc3, acc4, acc5;
   acc0.zero();
   acc1.zero();
   if constexpr (RowTiles >= 3) acc2.zero();
   if constexpr (RowTiles >= 4) acc3.zero();
   if constexpr (RowTiles >= 5) acc4.zero();
+  if constexpr (RowTiles >= 6) acc5.zero();
 
   auto run_half_k = [&](uint2 q8, float sc, half2 sc2, bool fast_sc,
                         const half* a_half) {
     half2 w0, w1, w2, w3;
     wload::dequant_fp8_qpn8_x8(q8, w0, w1, w2, w3);
-    scale_half2x4_fast(w0, w1, w2, w3, sc, sc2, fast_sc);
+    apply_scale_half2x4(w0, w1, w2, w3, sc, sc2, fast_sc);
     const uint32_t b0 = pack_h2_u32(w0), b1 = pack_h2_u32(w1);
     const uint32_t b2 = pack_h2_u32(w2), b3 = pack_h2_u32(w3);
 
@@ -795,21 +824,22 @@ __global__ __launch_bounds__(128, MinBlocks)
         acc3.mma(a3.z, a3.w, b2, b3);
       }
     }
+    if constexpr (RowTiles >= 6) {
+      const uint4 a5 = __ldg(reinterpret_cast<const uint4*>(a_half + off5));
+      acc5.mma(a5.x, a5.y, b0, b1);
+      acc5.mma(a5.z, a5.w, b2, b3);
+    }
   };
 
   if (g_begin < g_end) {
-    const int groups_per_kb = bk >> 4;
-    int cur_kb = bk_128 ? (g_begin >> 3) : (g_begin / groups_per_kb);
-    int next_kb_g = (cur_kb + 1) * groups_per_kb;
-    float sc = __ldg(scale_row + cur_kb) * 256.0f;
-    float asc = fabsf(sc);
-    bool fast_sc = (asc >= 1e-4f && asc <= 32768.0f);
-    half2 sc2 = __float2half2_rn(sc);
-
-    const size_t a_step = static_cast<size_t>(m) * 16u;
-    const half* a_group = input_k16 + static_cast<size_t>(g_begin) * a_step;
+    const size_t a_step = static_cast<size_t>(a_g_step);
+    const half* a_group = input_ptr + static_cast<size_t>(g_begin) * a_step;
     uint4 cur_q = __ldcs(code_ptr);
     code_ptr += 32;
+    int prev_kb = -1;
+    float cur_sc = 0.0f;
+    half2 cur_sc2 = __float2half2_rn(0.0f);
+    bool cur_fast = false;
 #pragma unroll 1
     for (int g = g_begin; g < g_end; ++g) {
       uint4 next_q;
@@ -817,19 +847,21 @@ __global__ __launch_bounds__(128, MinBlocks)
         next_q = __ldcs(code_ptr);
         code_ptr += 32;
       }
-      run_half_k(make_uint2(cur_q.x, cur_q.y), sc, sc2, fast_sc, a_group);
-      run_half_k(make_uint2(cur_q.z, cur_q.w), sc, sc2, fast_sc, a_group + 8);
+      const int kb = kb_pow2 ? (g >> kb_shift) : (g / groups_per_kb);
+      if (kb != prev_kb) {
+        cur_sc = __ldg(scale_row + kb) * 256.0f;
+        const float asc = fabsf(cur_sc);
+        cur_fast = (asc >= 1e-4f && asc <= 32768.0f);
+        if (cur_fast) cur_sc2 = __float2half2_rn(cur_sc);
+        prev_kb = kb;
+      }
+      run_half_k(make_uint2(cur_q.x, cur_q.y), cur_sc, cur_sc2, cur_fast,
+                 a_group);
+      run_half_k(make_uint2(cur_q.z, cur_q.w), cur_sc, cur_sc2, cur_fast,
+                 a_group + 8);
       a_group += a_step;
       if (g + 1 < g_end) {
         cur_q = next_q;
-        if (g + 1 == next_kb_g) {
-          ++cur_kb;
-          next_kb_g += groups_per_kb;
-          sc = __ldg(scale_row + cur_kb) * 256.0f;
-          asc = fabsf(sc);
-          fast_sc = (asc >= 1e-4f && asc <= 32768.0f);
-          sc2 = __float2half2_rn(sc);
-        }
       }
     }
   }
@@ -873,6 +905,7 @@ __global__ __launch_bounds__(128, MinBlocks)
   if constexpr (RowTiles >= 3) emit_tile(acc2, 2);
   if constexpr (RowTiles >= 4) emit_tile(acc3, 3);
   if constexpr (RowTiles >= 5) emit_tile(acc4, 4);
+  if constexpr (RowTiles >= 6) emit_tile(acc5, 5);
 }
 
 }  // namespace
@@ -897,16 +930,9 @@ OnecatStatus launch_fp8_qpn8_small_m(
   // Path 1: M = 1..8 (Zero-HMUL2 inner loop, fused BA, DirectPush, SiLU-Mul)
   // --------------------------------------------------------------------------
   if (m <= 8) {
-    const bool use_k16_m8 = (m > 1 && a_k16 != nullptr);
-    const half* a_m8 =
-        use_k16_m8 ? a_k16 : ((a_fp16 != nullptr) ? a_fp16 : a_k16);
-    if (a_m8 == nullptr) {
+    if (a_fp16 == nullptr) {
       return ONECAT_ERR_UNSUPPORTED;
     }
-    const int32_t a_row_stride = use_k16_m8 ? 16 : k;
-    const int32_t a_grp_stride = use_k16_m8 ? (m * 16) : 16;
-    half* out_k16_m8 = (m > 1) ? out_k16 : nullptr;
-
     if (fuse_silu_mul) {
       if ((groups_k16 % 8) != 0) {
         return ONECAT_ERR_UNSUPPORTED;
@@ -915,46 +941,40 @@ OnecatStatus launch_fp8_qpn8_small_m(
         const dim3 grid16(static_cast<unsigned>(n_out >> 4), 1u);
         if (k == 5120) {
           fp8_qpn8_gated_proj_m8_sm70_kernel<5120, 16>
-              <<<grid16, 256, 0, cu_stream>>>(a_m8, mw, mo.outs[0], out_k16_m8,
-                                              n_out, k, m, a_row_stride,
-                                              a_grp_stride);
+              <<<grid16, 256, 0, cu_stream>>>(a_fp16, mw, mo.outs[0], n_out, k,
+                                              m);
         } else {
           fp8_qpn8_gated_proj_m8_sm70_kernel<0, 16>
-              <<<grid16, 256, 0, cu_stream>>>(a_m8, mw, mo.outs[0], out_k16_m8,
-                                              n_out, k, m, a_row_stride,
-                                              a_grp_stride);
+              <<<grid16, 256, 0, cu_stream>>>(a_fp16, mw, mo.outs[0], n_out, k,
+                                              m);
         }
       } else {
         const dim3 grid32(static_cast<unsigned>(n_tiles), 1u);
         if (k == 5120) {
           fp8_qpn8_gated_proj_m8_sm70_kernel<5120, 32>
-              <<<grid32, 512, 0, cu_stream>>>(a_m8, mw, mo.outs[0], out_k16_m8,
-                                              n_out, k, m, a_row_stride,
-                                              a_grp_stride);
+              <<<grid32, 512, 0, cu_stream>>>(a_fp16, mw, mo.outs[0], n_out, k,
+                                              m);
         } else {
           fp8_qpn8_gated_proj_m8_sm70_kernel<0, 32>
-              <<<grid32, 512, 0, cu_stream>>>(a_m8, mw, mo.outs[0], out_k16_m8,
-                                              n_out, k, m, a_row_stride,
-                                              a_grp_stride);
+              <<<grid32, 512, 0, cu_stream>>>(a_fp16, mw, mo.outs[0], n_out, k,
+                                              m);
         }
       }
       return check_kernel_launch("fp8_qpn8_gated_proj_m8_sm70_kernel");
     }
 
     // Fused Multi-Weight FP8-QPN8 + FP16 BA single-wave kernel.
-    if (n_ba > 0 && a_fp16 != nullptr && ba_fp16_weight != nullptr &&
-        out_ba != nullptr && (groups_k16 % 16) == 0 && n_tiles >= 80 &&
+    if (n_ba > 0 && ba_fp16_weight != nullptr && out_ba != nullptr &&
+        (groups_k16 % 16) == 0 && n_tiles >= 80 &&
         ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(ba_fp16_weight) & 15u) == 0u)) {
       const dim3 grid(static_cast<unsigned>(n_tiles + n_ba), 1u);
       if (k == 5120) {
         fp8_qpn8_multi_ba_m8_sm70_kernel<5120><<<grid, 512, 0, cu_stream>>>(
-            a_fp16, a_m8, mw, mo, ba_fp16_weight, out_ba, n_out, n_ba, k, m,
-            a_row_stride, a_grp_stride);
+            a_fp16, mw, mo, ba_fp16_weight, out_ba, n_out, n_ba, k, m);
       } else {
         fp8_qpn8_multi_ba_m8_sm70_kernel<0><<<grid, 512, 0, cu_stream>>>(
-            a_fp16, a_m8, mw, mo, ba_fp16_weight, out_ba, n_out, n_ba, k, m,
-            a_row_stride, a_grp_stride);
+            a_fp16, mw, mo, ba_fp16_weight, out_ba, n_out, n_ba, k, m);
       }
       if (ba_handled != nullptr) {
         *ba_handled = true;
@@ -968,13 +988,11 @@ OnecatStatus launch_fp8_qpn8_small_m(
         const unsigned threads = static_cast<unsigned>(32 * SplitVal);
         if (push_world == 4) {
           fp8_qpn8_proj_m8_sm70_kernel<FixedKVal, 32, SplitVal, true, 4, false>
-              <<<grid32, threads, 0, cu_stream>>>(a_m8, mw, mo, n_out, k, m,
-                                                  a_row_stride, a_grp_stride,
+              <<<grid32, threads, 0, cu_stream>>>(a_fp16, mw, mo, n_out, k, m,
                                                   mb);
         } else {
           fp8_qpn8_proj_m8_sm70_kernel<FixedKVal, 32, SplitVal, true, 2, false>
-              <<<grid32, threads, 0, cu_stream>>>(a_m8, mw, mo, n_out, k, m,
-                                                  a_row_stride, a_grp_stride,
+              <<<grid32, threads, 0, cu_stream>>>(a_fp16, mw, mo, n_out, k, m,
                                                   mb);
         }
       };
@@ -1001,13 +1019,11 @@ OnecatStatus launch_fp8_qpn8_small_m(
       if (multi_out) {
         fp8_qpn8_proj_m8_sm70_kernel<FixedKVal, TileVal, SplitVal, false, 4,
                                      true>
-            <<<grid, threads, 0, cu_stream>>>(a_m8, mw, mo, n_out, k, m,
-                                              a_row_stride, a_grp_stride, mb);
+            <<<grid, threads, 0, cu_stream>>>(a_fp16, mw, mo, n_out, k, m, mb);
       } else {
         fp8_qpn8_proj_m8_sm70_kernel<FixedKVal, TileVal, SplitVal, false, 4,
                                      false>
-            <<<grid, threads, 0, cu_stream>>>(a_m8, mw, mo, n_out, k, m,
-                                              a_row_stride, a_grp_stride, mb);
+            <<<grid, threads, 0, cu_stream>>>(a_fp16, mw, mo, n_out, k, m, mb);
       }
     };
     if (k == 5120) {
@@ -1040,53 +1056,69 @@ OnecatStatus launch_fp8_qpn8_small_m(
       launch_std.template operator()<0, 32, 16>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
+    if ((groups_k16 % 12) == 0) {
+      launch_std.template operator()<0, 32, 12>();
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
     if ((groups_k16 % 8) == 0) {
       launch_std.template operator()<0, 32, 8>();
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
+    if ((groups_k16 % 4) == 0) {
+      launch_std.template operator()<0, 32, 4>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
     return ONECAT_ERR_UNSUPPORTED;
   }
 
   // --------------------------------------------------------------------------
-  // Path 2: M = 9..40 (K16-packed cooperative batch & quadpair-split gated)
+  // Path 2: M = 9..48 (Direct Row-Major / K16-Packed Cooperative Batch)
   // --------------------------------------------------------------------------
-  if ((groups_k16 % 8) != 0) {
+  const bool split8_ok = (groups_k16 % 8) == 0;
+  const bool split16_ok = (groups_k16 % 16) == 0;
+  const bool split4_ok = !split8_ok && (groups_k16 % 4) == 0 &&
+                         !fuse_silu_mul && push_world == 0;
+  if (!split8_ok && !split4_ok) {
     return ONECAT_ERR_UNSUPPORTED;
   }
-  const half* packed_in = a_k16;
-  if (packed_in == nullptr) {
-    const size_t pack_bytes =
-        static_cast<size_t>(m) * static_cast<size_t>(k) * sizeof(half);
-    if (a_fp16 == nullptr || workspace == nullptr ||
-        workspace_bytes < pack_bytes) {
-      return ONECAT_ERR_UNSUPPORTED;
-    }
-    auto* ws_k16 = static_cast<half*>(workspace);
-    OnecatStatus pst = launch_pack_k16(a_fp16, ws_k16, m, k, cu_stream);
-    if (pst != ONECAT_OK) {
-      return pst;
-    }
-    packed_in = ws_k16;
+  const half* in_ptr = nullptr;
+  int32_t a_row_stride = 0;
+  int32_t a_g_step = 0;
+  if (a_fp16 != nullptr &&
+      static_cast<size_t>(m) * static_cast<size_t>(k) <= 0x70000000ull) {
+    in_ptr = a_fp16;
+    a_row_stride = k;
+    a_g_step = 16;
+  } else if (a_k16 != nullptr) {
+    in_ptr = a_k16;
+    a_row_stride = 16;
+    a_g_step = m * 16;
+  } else {
+    return ONECAT_ERR_UNSUPPORTED;
   }
 
   if (fuse_silu_mul) {
     const dim3 grid(1u, static_cast<unsigned>(n_out >> 4));
     if (m <= 16) {
       fp8_qpn8_qp_split_gated_batch_sm70_kernel<2, 4>
-          <<<grid, 128, 0, cu_stream>>>(packed_in, mw, mo.outs[0], out_k16,
-                                        n_out, k, m);
+          <<<grid, 128, 0, cu_stream>>>(in_ptr, mw, mo.outs[0], out_k16, n_out,
+                                        k, m, a_row_stride, a_g_step);
     } else if (m <= 24) {
       fp8_qpn8_qp_split_gated_batch_sm70_kernel<3, 4>
-          <<<grid, 128, 0, cu_stream>>>(packed_in, mw, mo.outs[0], out_k16,
-                                        n_out, k, m);
+          <<<grid, 128, 0, cu_stream>>>(in_ptr, mw, mo.outs[0], out_k16, n_out,
+                                        k, m, a_row_stride, a_g_step);
     } else if (m <= 32) {
       fp8_qpn8_qp_split_gated_batch_sm70_kernel<4, 4>
-          <<<grid, 128, 0, cu_stream>>>(packed_in, mw, mo.outs[0], out_k16,
-                                        n_out, k, m);
+          <<<grid, 128, 0, cu_stream>>>(in_ptr, mw, mo.outs[0], out_k16, n_out,
+                                        k, m, a_row_stride, a_g_step);
+    } else if (m <= 40) {
+      fp8_qpn8_qp_split_gated_batch_sm70_kernel<5, 3>
+          <<<grid, 128, 0, cu_stream>>>(in_ptr, mw, mo.outs[0], out_k16, n_out,
+                                        k, m, a_row_stride, a_g_step);
     } else {
-      fp8_qpn8_qp_split_gated_batch_sm70_kernel<5, 4>
-          <<<grid, 128, 0, cu_stream>>>(packed_in, mw, mo.outs[0], out_k16,
-                                        n_out, k, m);
+      fp8_qpn8_qp_split_gated_batch_sm70_kernel<6, 2>
+          <<<grid, 128, 0, cu_stream>>>(in_ptr, mw, mo.outs[0], out_k16, n_out,
+                                        k, m, a_row_stride, a_g_step);
     }
     return check_kernel_launch("fp8_qpn8_qp_split_gated_batch_sm70_kernel");
   }
@@ -1096,10 +1128,12 @@ OnecatStatus launch_fp8_qpn8_small_m(
     auto launch_dp_batch = [&]<int RtVal>() {
       if (push_world == 4) {
         fp8_qpn8_coop_batch_sm70_kernel<8, RtVal, 32, 2, true, 4, false>
-            <<<grid32, 256, 0, cu_stream>>>(packed_in, mw, mo, n_out, k, m, mb);
+            <<<grid32, 256, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                            a_row_stride, a_g_step, mb);
       } else {
         fp8_qpn8_coop_batch_sm70_kernel<8, RtVal, 32, 2, true, 2, false>
-            <<<grid32, 256, 0, cu_stream>>>(packed_in, mw, mo, n_out, k, m, mb);
+            <<<grid32, 256, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                            a_row_stride, a_g_step, mb);
       }
     };
     if (m <= 16) {
@@ -1108,48 +1142,266 @@ OnecatStatus launch_fp8_qpn8_small_m(
       launch_dp_batch.template operator()<3>();
     } else if (m <= 32) {
       launch_dp_batch.template operator()<4>();
-    } else {
+    } else if (m <= 40) {
       launch_dp_batch.template operator()<5>();
+    } else {
+      launch_dp_batch.template operator()<6>();
     }
     return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(dp)");
   }
 
-  // Standard / Multi-Out M = 9..40
-  const bool use_tile16 =
-      (n_tiles < kSmCount) || ((n_out == 3072 || n_out == 3584) && k == 5120);
-  auto launch_batch = [&]<int RtVal, int TcVal, int MbVal>() {
-    const dim3 grid(1u, static_cast<unsigned>(n_out / TcVal));
-    const unsigned threads = static_cast<unsigned>(8 * TcVal);
-    if (multi_out) {
-      fp8_qpn8_coop_batch_sm70_kernel<8, RtVal, TcVal, MbVal, false, 4, true>
-          <<<grid, threads, 0, cu_stream>>>(packed_in, mw, mo, n_out, k, m, mb);
+  // Standard / Multi-Out M = 9..48
+  if (split4_ok) {
+    auto launch_s4 = [&]<int RtVal, int MbVal>() {
+      const dim3 grid(1u, static_cast<unsigned>(n_tiles));
+      if (multi_out) {
+        fp8_qpn8_coop_batch_sm70_kernel<4, RtVal, 32, MbVal, false, 4, true>
+            <<<grid, 128, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                          a_row_stride, a_g_step, mb);
+      } else {
+        fp8_qpn8_coop_batch_sm70_kernel<4, RtVal, 32, MbVal, false, 4, false>
+            <<<grid, 128, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                          a_row_stride, a_g_step, mb);
+      }
+    };
+    if (m <= 16) {
+      launch_s4.template operator()<2, 4>();
+    } else if (m <= 24) {
+      launch_s4.template operator()<3, 4>();
+    } else if (m <= 32) {
+      launch_s4.template operator()<4, 4>();
+    } else if (m <= 40) {
+      launch_s4.template operator()<5, 3>();
     } else {
-      fp8_qpn8_coop_batch_sm70_kernel<8, RtVal, TcVal, MbVal, false, 4, false>
-          <<<grid, threads, 0, cu_stream>>>(packed_in, mw, mo, n_out, k, m, mb);
+      launch_s4.template operator()<6, 2>();
+    }
+    return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(s4)");
+  }
+
+  auto launch_batch = [&]<int SpVal, int RtVal, int TcVal, int MbVal>(
+                          unsigned gx) {
+    const dim3 grid(gx, static_cast<unsigned>(n_out / TcVal));
+    const unsigned threads = static_cast<unsigned>(SpVal * TcVal);
+    if (multi_out) {
+      fp8_qpn8_coop_batch_sm70_kernel<SpVal, RtVal, TcVal, MbVal, false, 4,
+                                      true>
+          <<<grid, threads, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                            a_row_stride, a_g_step, mb);
+    } else {
+      fp8_qpn8_coop_batch_sm70_kernel<SpVal, RtVal, TcVal, MbVal, false, 4,
+                                      false>
+          <<<grid, threads, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                            a_row_stride, a_g_step, mb);
     }
   };
-  if (use_tile16) {
-    if (m <= 16) {
-      launch_batch.template operator()<2, 16, 4>();
-    } else if (m <= 24) {
-      launch_batch.template operator()<3, 16, 4>();
-    } else if (m <= 32) {
-      launch_batch.template operator()<4, 16, 4>();
+
+  // L2-hot small-weight fast path (<= 4 MiB, e.g. wkv 512x5120, woa 512x4096,
+  // idx_q 1024x1280): split M into 16-row CTAs so grid saturates all 80 SMs!
+  if (!multi_out && n_tiles <= 32 &&
+      static_cast<size_t>(n_out) * static_cast<size_t>(k) <= (4u << 20) &&
+      m > 16) {
+    const unsigned gx = static_cast<unsigned>(ceil_div(m, 16));
+    if (split16_ok) {
+      launch_batch.template operator()<16, 2, 16, 3>(gx);
     } else {
-      launch_batch.template operator()<5, 16, 3>();
+      launch_batch.template operator()<8, 2, 16, 4>(gx);
+    }
+    return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(l2small)");
+  }
+
+  const bool use_tile16 =
+      (n_tiles < kSmCount) || ((n_out == 3072 || n_out == 3584) && k == 5120);
+  if (use_tile16) {
+    if (split16_ok) {
+      if (m <= 16) {
+        launch_batch.template operator()<16, 2, 16, 3>(1u);
+      } else if (m <= 24) {
+        launch_batch.template operator()<16, 3, 16, 3>(1u);
+      } else if (m <= 32) {
+        launch_batch.template operator()<16, 4, 16, 2>(1u);
+      } else if (m <= 40) {
+        launch_batch.template operator()<16, 5, 16, 2>(1u);
+      } else {
+        launch_batch.template operator()<16, 6, 16, 2>(1u);
+      }
+    } else {
+      if (m <= 16) {
+        launch_batch.template operator()<8, 2, 16, 4>(1u);
+      } else if (m <= 24) {
+        launch_batch.template operator()<8, 3, 16, 4>(1u);
+      } else if (m <= 32) {
+        launch_batch.template operator()<8, 4, 16, 4>(1u);
+      } else if (m <= 40) {
+        launch_batch.template operator()<8, 5, 16, 3>(1u);
+      } else {
+        launch_batch.template operator()<8, 6, 16, 2>(1u);
+      }
     }
   } else {
-    if (m <= 16) {
-      launch_batch.template operator()<2, 32, 2>();
-    } else if (m <= 24) {
-      launch_batch.template operator()<3, 32, 2>();
-    } else if (m <= 32) {
-      launch_batch.template operator()<4, 32, 2>();
+    if (split16_ok && m <= 24) {
+      if (m <= 16) {
+        launch_batch.template operator()<16, 2, 32, 2>(1u);
+      } else {
+        launch_batch.template operator()<16, 3, 32, 1>(1u);
+      }
     } else {
-      launch_batch.template operator()<5, 32, 2>();
+      if (m <= 16) {
+        launch_batch.template operator()<8, 2, 32, 2>(1u);
+      } else if (m <= 24) {
+        launch_batch.template operator()<8, 3, 32, 2>(1u);
+      } else if (m <= 32) {
+        launch_batch.template operator()<8, 4, 32, 2>(1u);
+      } else if (m <= 40) {
+        launch_batch.template operator()<8, 5, 32, 2>(1u);
+      } else {
+        launch_batch.template operator()<8, 6, 32, 2>(1u);
+      }
     }
   }
   return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel");
 }
 
 }  // namespace onecat::sm70::dense_detail
+
+extern "C" OnecatStatus onecat_gemm_fp8_grouped2_sm70(
+    OnecatSession sess, const OnecatGemmFp8Desc* desc, OnecatStream stream) {
+  if (sess == nullptr || desc == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: null session or desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->m < 0 || desc->n < 0 || desc->k < 0) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: negative dimensions");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->m == 0 || desc->n == 0) return ONECAT_OK;
+  if (desc->m > 48 || desc->layout != ONECAT_LAYOUT_FP8_QPN8 ||
+      desc->bias != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: requires M<=48, FP8_QPN8, no bias");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->k == 0 || desc->input == nullptr || desc->weight_codes == nullptr ||
+      desc->weight_scales == nullptr || desc->output == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: invalid k or null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int block_n = (desc->block_n > 0) ? desc->block_n : 128;
+  const int block_k = (desc->block_k > 0) ? desc->block_k : 128;
+  if ((desc->n % 64) != 0 || (desc->k % 128) != 0 || (block_n % 32) != 0 ||
+      ((desc->n >> 1) % block_n) != 0 || (block_k % 16) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: alignment violation");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_gemm_fp8_grouped2_sm70");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const int32_t m = desc->m;
+  const int32_t n = desc->n;
+  const int32_t k = desc->k;
+  const int n_tiles = n >> 5;
+  const int groups_k16 = k >> 4;
+  const half* a_fp16 = static_cast<const half*>(desc->input);
+
+  MultiWeightPod mw{};
+  mw.codes[0] = desc->weight_codes;
+  mw.scales[0] = desc->weight_scales;
+  mw.global_scales[0] = 1.0f;
+  mw.w_n[0] = n;
+  mw.w_end[0] = n;
+  mw.num_weights = 1;
+  mw.total_n = n;
+  mw.block_n = block_n;
+  mw.block_k = block_k;
+
+  MultiOutPod mo{};
+  mo.outs[0] = static_cast<half*>(desc->output);
+  mo.out_n[0] = n;
+  mo.out_end[0] = n;
+  mo.num_outs = 1;
+  DirectPushMailbox mb{};
+
+  if (m <= 8) {
+    if ((groups_k16 % 16) == 0 && n_tiles < 120 && groups_k16 >= 32) {
+      fp8_qpn8_proj_m8_sm70_kernel<0, 16, 16, false, 4, false, true>
+          <<<dim3(static_cast<unsigned>(n >> 4), 1u), 256, 0, cu_stream>>>(
+              a_fp16, mw, mo, n, k, m, mb);
+    } else if ((groups_k16 % 16) == 0 && groups_k16 >= 128) {
+      fp8_qpn8_proj_m8_sm70_kernel<0, 32, 16, false, 4, false, true>
+          <<<dim3(static_cast<unsigned>(n_tiles), 1u), 512, 0, cu_stream>>>(
+              a_fp16, mw, mo, n, k, m, mb);
+    } else {
+      fp8_qpn8_proj_m8_sm70_kernel<0, 32, 8, false, 4, false, true>
+          <<<dim3(static_cast<unsigned>(n_tiles), 1u), 256, 0, cu_stream>>>(
+              a_fp16, mw, mo, n, k, m, mb);
+    }
+    return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel(grouped2)");
+  }
+
+  auto launch_g2 = [&]<int SpVal, int RtVal, int TcVal, int MbVal>(unsigned gx) {
+    const dim3 grid(gx, static_cast<unsigned>(n / TcVal));
+    fp8_qpn8_coop_batch_sm70_kernel<SpVal, RtVal, TcVal, MbVal, false, 4, false,
+                                    true>
+        <<<grid, static_cast<unsigned>(SpVal * TcVal), 0, cu_stream>>>(
+            a_fp16, mw, mo, n, k, m, k, 16, mb);
+  };
+  const bool split16_ok = (groups_k16 % 16) == 0;
+  if (n_tiles <= 32 &&
+      static_cast<size_t>(n) * static_cast<size_t>(k) <= (4u << 20) && m > 16) {
+    const unsigned gx = static_cast<unsigned>(ceil_div(m, 16));
+    if (split16_ok) {
+      launch_g2.template operator()<16, 2, 16, 3>(gx);
+    } else {
+      launch_g2.template operator()<8, 2, 16, 4>(gx);
+    }
+    return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(g2_l2)");
+  }
+  if (n_tiles < 80) {
+    if (split16_ok) {
+      if (m <= 16) {
+        launch_g2.template operator()<16, 2, 16, 3>(1u);
+      } else if (m <= 24) {
+        launch_g2.template operator()<16, 3, 16, 3>(1u);
+      } else if (m <= 32) {
+        launch_g2.template operator()<16, 4, 16, 2>(1u);
+      } else if (m <= 40) {
+        launch_g2.template operator()<16, 5, 16, 2>(1u);
+      } else {
+        launch_g2.template operator()<16, 6, 16, 2>(1u);
+      }
+    } else {
+      if (m <= 16) {
+        launch_g2.template operator()<8, 2, 16, 4>(1u);
+      } else if (m <= 24) {
+        launch_g2.template operator()<8, 3, 16, 4>(1u);
+      } else if (m <= 32) {
+        launch_g2.template operator()<8, 4, 16, 4>(1u);
+      } else if (m <= 40) {
+        launch_g2.template operator()<8, 5, 16, 3>(1u);
+      } else {
+        launch_g2.template operator()<8, 6, 16, 2>(1u);
+      }
+    }
+  } else {
+    if (m <= 16) {
+      launch_g2.template operator()<8, 2, 32, 2>(1u);
+    } else if (m <= 24) {
+      launch_g2.template operator()<8, 3, 32, 2>(1u);
+    } else if (m <= 32) {
+      launch_g2.template operator()<8, 4, 32, 2>(1u);
+    } else if (m <= 40) {
+      launch_g2.template operator()<8, 5, 32, 2>(1u);
+    } else {
+      launch_g2.template operator()<8, 6, 32, 2>(1u);
+    }
+  }
+  return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(grouped2)");
+}

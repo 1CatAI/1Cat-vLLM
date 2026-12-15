@@ -33,15 +33,38 @@ inline constexpr uint16_t kPushEscape = 0x7E00u;
 inline constexpr int32_t kMaxBarrierBlocks = 128;
 inline constexpr int32_t kThreadsPerBlock = 256;
 inline constexpr int32_t kTop1xMaxRows = 512;
-// 1-RTT zero-barrier sentinel-push LL AllReduce (TP2/TP4, <= 256 KiB):
-// covers ALL decode/verify FP16/FP32 ARs (e.g. M<=12 H=5120 FP32 = 240 KiB)
-// with only 2 MiB/GPU total staging VRAM and zero __threadfence_system().
-inline constexpr int32_t kLlArBlocks = 16;
-inline constexpr int32_t kLlArThreads = 512;
-inline constexpr size_t kLlArMaxBytes = 256u * 1024u;
-// Dedicated 1-hop bidirectional pair-exchange slot (2 MiB/slot = 4 MiB/GPU;
-// covers DCP=2 Q & (O,LSE) for M<=512 in 1 chunk and loops in-kernel above).
-inline constexpr size_t kPairSlotBytes = 2u * 1024u * 1024u;
+// 1-RTT zero-barrier sentinel-push LL AllReduce (TP2/TP4, <= 2 MiB):
+// covers ALL decode/verify FP16/FP32 ARs up to M<=102 H=5120 FP32 (e.g.
+// C=32 M=48 FP32 = 960 KiB) with 16 MiB/GPU total staging VRAM and zero
+// __threadfence_system(). Fixed 80-CTA grid matches Volta's 80 SMs & mHC
+// Split-80 so standalone LL AR and fused LL AR+mHC share ll_ar_counter[0..79].
+inline constexpr int32_t kLlArBlocks = 80;
+inline constexpr int32_t kLlArThreads = 256;
+inline constexpr size_t kLlArMaxBytes = 2048u * 1024u;
+// Partition each 2 MiB peer channel (131,072 uint4s) into 80 strictly disjoint
+// per-block sub-channels of 1,638 uint4s (80 * 1638 = 131,040 <= 131,072).
+// Block `b` ONLY ever touches [b * 1638, (b+1) * 1638), guaranteeing lockstep
+// safety across arbitrary mixes of standalone LL AR (<= 1,920 KiB, 6 passes)
+// and fused LL AR + mHC Transition (M <= 64, H = 5120 -> <= 1,024 uint4s/blk).
+inline constexpr size_t kLlArBlockStrideU4 = 1638u;
+inline constexpr size_t kLlArSentinelSlot = 1637u;
+inline constexpr size_t kLlArMaxPayloadU4 =
+    6u * static_cast<size_t>(kLlArBlocks) * static_cast<size_t>(kLlArThreads);
+// Dedicated 1-hop pair-exchange & 1-RTT LL AllGather/AllToAll slot (4 MiB/slot
+// = 8 MiB/GPU): [0..1MiB) pair chunked, [1MiB..1.5MiB) pair LL, [1.5MiB..4MiB)
+// shared 1-RTT LL AllGather/AllToAll up to 256 KiB per rank!
+inline constexpr size_t kPairSlotBytes = 4u * 1024u * 1024u;
+inline constexpr size_t kPairChunkBytes = 1024u * 1024u;
+inline constexpr size_t kPairLlOff = 1024u * 1024u;
+inline constexpr size_t kPairLlBytes = 512u * 1024u;
+inline constexpr size_t kPairLlMaxPayload = 13u * 2304u * 8u;
+inline constexpr size_t kAgLlOff = 1536u * 1024u;
+inline constexpr size_t kAgLlBytes = 2560u * 1024u;
+inline constexpr size_t kAgLlChanU4 = 32768u;  // 256 KiB payload per peer rank
+inline constexpr int kPairLlBlocks = 9;
+inline constexpr int kPairBulkBlocks = 32;
+inline constexpr int kAgLlBlocks = 32;
+inline constexpr int kAgLlThreads = 256;
 
 struct P2PDevTable {
   void* stage_in[2][kMaxP2PRanks];
@@ -136,9 +159,24 @@ struct P2PGroup {
   cudaEvent_t bcast_ready_ev[2][kMaxP2PRanks] = {};
   cudaEvent_t bcast_done_ev[2][kMaxP2PRanks] = {};
 
-  // AllGather coordination (parallel P2P cudaMemcpyPeerAsync over NVLink).
+  // AllGather & Direct-P2P pointer exchange coordination + graph-safe cache.
+  struct P2pPtrPairCache {
+    const void* self_p0 = nullptr;
+    void* self_p1 = nullptr;
+    const void* p0[kMaxP2PRanks] = {};
+    void* p1[kMaxP2PRanks] = {};
+    bool valid = false;
+    bool pinned = false;
+  };
+  static constexpr int kMaxPtrPairCache = 16;
+  std::mutex ptr_cache_mu;
+  P2pPtrPairCache ptr_cache[kMaxP2PRanks][kMaxPtrPairCache];
+  int32_t ptr_cache_next[kMaxP2PRanks] = {};
   CpuBarrier gather_barrier;
   const void* gather_send_ptrs[kMaxP2PRanks] = {};
+  const void* xchg_p0[kMaxP2PRanks] = {};
+  void* xchg_p1[kMaxP2PRanks] = {};
+  void* xchg_p2[kMaxP2PRanks] = {};
   cudaEvent_t gather_ready_ev[2][kMaxP2PRanks] = {};
   cudaEvent_t gather_done_ev[2][kMaxP2PRanks] = {};
 
@@ -265,6 +303,54 @@ static __device__ __forceinline__ uint4 ld_volatile_v4_u32(const uint4* ptr) {
   return v;
 }
 
+static __device__ __forceinline__ uint2 p2p_ld_u2(const uint8_t* base,
+                                                  size_t idx, bool a8) {
+  if (a8) return reinterpret_cast<const uint2*>(base)[idx];
+  const uint8_t* p = base + (idx << 3);
+  return make_uint2(uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+                        (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24),
+                    uint32_t(p[4]) | (uint32_t(p[5]) << 8) |
+                        (uint32_t(p[6]) << 16) | (uint32_t(p[7]) << 24));
+}
+
+static __device__ __forceinline__ void p2p_st_u2(uint8_t* base, size_t idx,
+                                                 uint2 v, bool a8) {
+  if (a8) {
+    reinterpret_cast<uint2*>(base)[idx] = v;
+    return;
+  }
+  uint8_t* p = base + (idx << 3);
+  p[0] = uint8_t(v.x);
+  p[1] = uint8_t(v.x >> 8);
+  p[2] = uint8_t(v.x >> 16);
+  p[3] = uint8_t(v.x >> 24);
+  p[4] = uint8_t(v.y);
+  p[5] = uint8_t(v.y >> 8);
+  p[6] = uint8_t(v.y >> 16);
+  p[7] = uint8_t(v.y >> 24);
+}
+
+static __device__ __forceinline__ uint2 p2p_ll_poll(const uint4* addr,
+                                                    uint32_t gen) {
+  uint4 v;
+  do {
+    v = ld_volatile_v4_u32(addr);
+  } while (v.y != gen || v.w != gen);
+  return make_uint2(v.x, v.z);
+}
+
+static __device__ __forceinline__ void p2p_zero_ll(void* b0, void* b1,
+                                                   size_t off, size_t bytes,
+                                                   size_t tid, size_t stride) {
+  uint4* z0 = reinterpret_cast<uint4*>(static_cast<uint8_t*>(b0) + off);
+  uint4* z1 = reinterpret_cast<uint4*>(static_cast<uint8_t*>(b1) + off);
+  const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+  for (size_t i = tid; i < (bytes >> 4); i += stride) {
+    z0[i] = zero;
+    z1[i] = zero;
+  }
+}
+
 static __device__ __forceinline__ bool push_has_sentinel_u4(uint4 b) {
   constexpr uint32_t kSent2 = 0x7F7F7F7Fu;
   return (__vcmpeq2(b.x, kSent2) | __vcmpeq2(b.y, kSent2) |
@@ -353,6 +439,88 @@ static __device__ __forceinline__ uint4 pack_f8_to_u4(float a0, float a1, float 
   out_v.z = half2_to_u32(__float22half2_rn(make_float2(a4, a5)));
   out_v.w = half2_to_u32(__float22half2_rn(make_float2(a6, a7)));
   return out_v;
+}
+
+// ---- 1-RTT Zero-Barrier Sentinel-Push LL AllReduce helpers (shared by L1 AR & L2 mHC) ----
+
+template <bool HALF>
+static __device__ __forceinline__ uint32_t ll_ar_escape(uint32_t w) {
+  if constexpr (HALF) {
+    if ((w & 0xFFFFu) == 0xFFFFu) w = (w & 0xFFFF0000u) | 0x7E00u;
+    if ((w >> 16) == 0xFFFFu) w = (w & 0x0000FFFFu) | 0x7E000000u;
+    return w;
+  } else {
+    return (w == 0xFFFFFFFFu) ? 0x7FC00000u : w;
+  }
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_escape_u4(uint4 v) {
+  v.x = ll_ar_escape<HALF>(v.x);
+  v.y = ll_ar_escape<HALF>(v.y);
+  v.z = ll_ar_escape<HALF>(v.z);
+  v.w = ll_ar_escape<HALF>(v.w);
+  return v;
+}
+
+template <bool HALF>
+static __device__ __forceinline__ bool ll_ar_ready_u4(uint4 v) {
+  if constexpr (HALF) {
+    return (__vcmpeq2(v.x, 0xFFFFFFFFu) | __vcmpeq2(v.y, 0xFFFFFFFFu) |
+            __vcmpeq2(v.z, 0xFFFFFFFFu) | __vcmpeq2(v.w, 0xFFFFFFFFu)) == 0u;
+  } else {
+    return (v.x != 0xFFFFFFFFu) && (v.y != 0xFFFFFFFFu) &&
+           (v.z != 0xFFFFFFFFu) && (v.w != 0xFFFFFFFFu);
+  }
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_poll_peer(const uint4* addr) {
+  uint4 v;
+  do {
+    v = ld_volatile_v4_u32(addr);
+  } while (!ll_ar_ready_u4<HALF>(v));
+  return v;
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_sum2(uint4 v0, uint4 v1) {
+  if constexpr (HALF) {
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+    return pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+  } else {
+    return make_uint4(
+        __float_as_uint(__uint_as_float(v0.x) + __uint_as_float(v1.x)),
+        __float_as_uint(__uint_as_float(v0.y) + __uint_as_float(v1.y)),
+        __float_as_uint(__uint_as_float(v0.z) + __uint_as_float(v1.z)),
+        __float_as_uint(__uint_as_float(v0.w) + __uint_as_float(v1.w)));
+  }
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_sum4(uint4 v0, uint4 v1, uint4 v2,
+                                                   uint4 v3) {
+  if constexpr (HALF) {
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v2, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v3, a0, a1, a2, a3, a4, a5, a6, a7);
+    return pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+  } else {
+    const float x = __uint_as_float(v0.x) + __uint_as_float(v1.x) +
+                    __uint_as_float(v2.x) + __uint_as_float(v3.x);
+    const float y = __uint_as_float(v0.y) + __uint_as_float(v1.y) +
+                    __uint_as_float(v2.y) + __uint_as_float(v3.y);
+    const float z = __uint_as_float(v0.z) + __uint_as_float(v1.z) +
+                    __uint_as_float(v2.z) + __uint_as_float(v3.z);
+    const float w = __uint_as_float(v0.w) + __uint_as_float(v1.w) +
+                    __uint_as_float(v2.w) + __uint_as_float(v3.w);
+    return make_uint4(__float_as_uint(x), __float_as_uint(y),
+                      __float_as_uint(z), __float_as_uint(w));
+  }
 }
 
 // Pairwise symmetric FP32 reduction of 4 FP16 uint4 vectors:
@@ -654,10 +822,10 @@ static __device__ __forceinline__ uint4 norm_scale_u4(uint4 x_u4, uint4 w_u4,
 }
 
 inline int32_t choose_ar_blocks(size_t count, int elems_per_thread_step) {
-  // Cap spin-barrier collective grids at 16 CTAs so every CTA is guaranteed
-  // simultaneously resident even inside a 16-SM Restricted Green Context
-  // partition (16 CTAs x 256 threads = 4,096 threads still saturates V100 NVLink 2.0).
-  constexpr size_t kPartitionSafeMaxBlocks = 16;
+  // With __launch_bounds__(256, 4) (<=64 regs, 0B SMEM), Volta SM70 guarantees
+  // >=4 resident CTAs/SM -> up to 64 CTAs are simultaneously resident even inside
+  // a 16-SM Restricted Green Context while saturating 80-SM V100 NVLink 2.0!
+  constexpr size_t kPartitionSafeMaxBlocks = 64;
   const size_t work = (count + static_cast<size_t>(elems_per_thread_step) - 1) /
                       static_cast<size_t>(elems_per_thread_step);
   const size_t blocks = (work + static_cast<size_t>(kThreadsPerBlock) - 1) /

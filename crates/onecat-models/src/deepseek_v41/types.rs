@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
 
-use std::ptr;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, PinnedBuf,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
     Session,
 };
 use onecat_weights::WeightArena;
@@ -21,18 +21,24 @@ pub(super) const DSV41_SWIGLU_LIMIT: f32 = 10.0;
 pub(super) const DSV41_ROUTED_SCALING_FACTOR: f32 = 1.5;
 pub(super) const DSV41_INDEX_TOPK: i32 = 512;
 pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
+pub(super) const DSV41_WIN_RING_LEN: i32 = 144;
+pub(super) const DSV41_CAND_SOURCE_LAYER: usize = 20;
+pub(super) const DSV41_CAND_TOPK_BLOCKS: i32 = 2048;
+pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS: usize = 64;
+pub(super) const DSV41_DCP_CHUNK_ROWS: usize = 240;
 pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
 pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
 pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
 pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
 pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
+pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
 pub const PP_RING_SLOTS: usize = 2;
-pub const PP_ASYNC_MAX_TOKENS: usize = 256;
+pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
@@ -41,8 +47,8 @@ pub(super) const DSPARK_TOP_K: i32 = 3;
 pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
-pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 7] = [5, 6, 8, 12, 16, 24, 48];
-pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 64;
+pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 10] = [5, 6, 8, 12, 16, 24, 32, 48, 64, 96];
+pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 256;
 
 // Coalesced DSpark5 draft metadata layout (all offsets multiples of 16 i32 = 64B aligned;
 // total = 208 i32 = 832 B -> uploaded in ONE single async H2D instead of 5 small copies!).
@@ -97,6 +103,11 @@ pub(super) fn dsv41_kv_source_of(layer: usize) -> Option<usize> {
 #[inline]
 pub(super) fn dsv41_is_index_source(layer: usize) -> bool {
     matches!(layer, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36)
+}
+
+#[inline]
+pub(super) fn dsv41_uses_cand_pruning(layer: usize) -> bool {
+    matches!(layer, 24 | 28 | 32 | 36)
 }
 
 #[inline]
@@ -155,8 +166,9 @@ pub(super) fn prepack_fp8_qpn8_in_place(
     Ok(true)
 }
 
-/// Returns `true` when `w` is an FP8 QPN8 weight that runs directly via custom Volta HMMA884
-/// kernels without touching cuBLAS or scratch workspace (`m <= 64`, covering all C=1..16 verify).
+/// Returns `true` when `w` is guaranteed to execute on custom Volta HMMA884 QPN8 kernels
+/// without touching `cublasHandle_t` (`m <= 256`, `n % 32 == 0`, `k % 64 == 0`), making it
+/// safe to overlap concurrently on `shared_stream` with disjoint `d_shared_workspace`.
 #[inline]
 pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
     m <= V41_QPN8_DIRECT_MAX_M
@@ -164,14 +176,18 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
             w,
             LinearWeight::Fp8 {
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                n,
+                k,
+                block_n,
+                block_k,
                 ..
-            }
+            } if (*n % 32) == 0 && (*k % 64) == 0 && (*block_n % 32) == 0 && (*block_k % 16) == 0
         )
 }
 
-/// Executes a `LinearWeight`, keeping QPN8 FP8 weights on direct Volta HMMA884 (`ws = null`)
-/// for `M <= 64` (decode & verify `C=1..16`) instead of paying 2.5x HBM traffic for dequant+cuBLAS,
-/// while preserving full workspace cuBLAS TensorCore GEMM on prefill (`M > 64`).
+/// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA
+/// FP8-QPN8 K16-packed (`M = 9..40`) and tiled Split-K HMMA884 (`M = 41..256`) kernels
+/// run at full speed before falling back to workspace-chunked cuBLAS on prefill (`M > 256`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_forward_fast(
@@ -184,18 +200,13 @@ pub(super) fn linear_forward_fast(
     ws_bytes: usize,
     stream: OnecatStream,
 ) -> Result<()> {
-    let (eff_ws, eff_ws_bytes) = if is_qpn8_direct(w, m) {
-        (ptr::null_mut(), 0)
-    } else {
-        (ws_ptr.as_mut_ptr(), ws_bytes)
-    };
     w.forward(
         sess,
         input.as_ptr(),
         output.as_mut_ptr(),
         m,
-        eff_ws,
-        eff_ws_bytes,
+        ws_ptr.as_mut_ptr(),
+        ws_bytes,
         stream,
     )
 }
@@ -241,6 +252,7 @@ pub(super) struct MlaIndexerWeights {
 pub(super) struct MoeWeights {
     pub(super) gate_weight: DevicePtr, // [num_experts, H] FP16 (GEMM with out_fp32=true)
     pub(super) gate_bias: DevicePtr,   // [num_experts] FP32
+    pub(super) gate_bias_vl: Option<DevicePtr>, // Optional [num_experts] FP32 vision routing bias
     pub(super) w13_codes: DevicePtr,
     pub(super) w13_scales: DevicePtr,
     pub(super) w13_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
@@ -296,6 +308,62 @@ pub(super) struct DsparkLayer {
     pub(super) moe: MoeWeights,
 }
 
+pub(super) struct DraftD2hSlot {
+    pub(super) ev_d2h_done: Event,
+    pub(super) h_buf: PinnedBuf<i32>,
+    pub(super) h_vtoks: PinnedBuf<i32>,
+}
+
+pub(super) struct DraftD2hRing {
+    pub(super) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
+}
+
+/// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
+/// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
+/// next micro-batch onto `compute_stream`.
+pub struct DsparkDraftTicket {
+    pub(super) slot: usize,
+    pub(super) actual_b: usize,
+    pub(super) eff_steps: usize,
+    pub(super) vtoks_len: usize,
+    pub(super) ring: Arc<DraftD2hRing>,
+}
+
+impl DsparkDraftTicket {
+    /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
+    pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
+        if self.actual_b == 0 || self.eff_steps == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let guard = self.ring.slots[self.slot & 1]
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
+        guard.ev_d2h_done.sync()?;
+        let vtoks = if self.vtoks_len > 0 {
+            guard.h_vtoks[..self.vtoks_len].to_vec()
+        } else {
+            Vec::new()
+        };
+        let h = &guard.h_buf;
+        let drafts = if self.eff_steps >= DSPARK_BLOCK_SIZE {
+            h[..self.actual_b * DSPARK_BLOCK_SIZE].to_vec()
+        } else {
+            let mut out = vec![0i32; self.actual_b * DSPARK_BLOCK_SIZE];
+            for s in 0..self.actual_b {
+                out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + self.eff_steps]
+                    .copy_from_slice(&h[s * self.eff_steps..(s + 1) * self.eff_steps]);
+            }
+            out
+        };
+        Ok((vtoks, drafts))
+    }
+
+    /// Blocks until the queued `copy_stream` D2H completes and returns `[actual_b * 5]` draft IDs.
+    pub fn finish(self) -> Result<Vec<i32>> {
+        Ok(self.finish_with_vtoks()?.1)
+    }
+}
+
 pub(super) struct DsparkDrafter {
     pub(super) _arena: WeightArena,
     pub(super) embed_tokens: DevicePtr,
@@ -321,7 +389,14 @@ pub(super) struct DsparkDrafter {
     pub(super) h_ctx_positions: PinnedBuf<i32>,
     /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
     pub(super) h_draft_meta: PinnedBuf<i32>,
-    pub(super) h_draft_out: PinnedBuf<i32>,
+    pub(super) draft_d2h_ring: Arc<DraftD2hRing>,
+    pub(super) ev_verify_done: [Event; PP_RING_SLOTS],
+    pub(super) ev_draft_compute: [Event; PP_RING_SLOTS],
+    pub(super) ev_prev_vtoks_d2h: Event,
+    pub(super) ev_prev_draft_d2h: Event,
+    pub(super) next_draft_slot: usize,
+    pub(super) has_prev_vtoks_d2h: bool,
+    pub(super) has_prev_draft_d2h: bool,
     pub(super) draft_runner: BucketedGraphRunner,
     pub(super) ctx_runner: BucketedGraphRunner,
     pub(super) aux_capture_count: i32,

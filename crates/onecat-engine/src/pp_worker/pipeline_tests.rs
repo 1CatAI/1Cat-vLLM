@@ -77,6 +77,8 @@ fn make_test_step(
         token_mask_bitmasks: Vec::new(),
         want_logprobs: Vec::new(),
         top_logprobs: Vec::new(),
+        restore_state_copies: Vec::new(),
+        save_state_copies: Vec::new(),
         all_greedy: true,
         seeds: (0..num_seqs as u64).map(|i| i + 7).collect(),
         step_offset: 1,
@@ -93,7 +95,7 @@ fn micro_batch_partitioning_matches_formula_and_stays_balanced() {
         for c in 1..=16usize {
             let indices: Vec<usize> = (0..c).collect();
             let slices = plan_micro_batches(&indices, pp_size);
-            let expected_mbs = if pp_size > 1 && c >= 4 {
+            let expected_mbs = if pp_size > 1 && c >= 2 {
                 c.min(pp_size.min(4))
             } else {
                 1
@@ -448,42 +450,43 @@ fn staging_ring_prelaunches_across_16_token_kv_block_boundaries_without_abort() 
     const BLOCK_SIZE: usize = 16;
     const STAGING_BASE: i32 = 1000;
     const SLOT: i32 = 3;
+    const DCP_SIZE: usize = 4;
     let cap = STAGING_BLOCKS_PER_SLOT;
-    assert_eq!(cap, 4);
+    assert_eq!(cap, 8);
 
     let mut st = SpecSlotState::default();
     let mut known_blocks = vec![10]; // Only logical block 0 [0..15] allocated so far.
 
-    // Round 1: pos=13, draft_k=5 touches [13..18] -> crosses into logical block 1.
+    // Round 1: pos=13, draft_k=5 touches [13..18] -> crosses into logical block 1 (DCP shard 1).
     assert!(st.can_prelaunch_blocks(13, 5, BLOCK_SIZE, cap, &known_blocks));
     let s1 = st
-        .allocate_staging_block(STAGING_BASE, SLOT, cap, 1)
+        .allocate_staging_block(STAGING_BASE, SLOT, cap, 1, DCP_SIZE)
         .unwrap();
-    assert_eq!(s1, STAGING_BASE + SLOT * 4);
+    assert_eq!((s1 as usize) % DCP_SIZE, 1);
 
     // Round 2 (in-flight prelaunch BEFORE scheduler allocates block 1):
     // pos=19, draft_k=5 touches [19..24] inside logical block 1 (reuses s1, needed=0).
     assert!(st.can_prelaunch_blocks(19, 5, BLOCK_SIZE, cap, &known_blocks));
     assert_eq!(
-        st.allocate_staging_block(STAGING_BASE, SLOT, cap, 1),
+        st.allocate_staging_block(STAGING_BASE, SLOT, cap, 1, DCP_SIZE),
         Some(s1)
     );
 
     // Round 3 (still BEFORE scheduler catches up):
-    // pos=29, draft_k=5 touches [29..34] -> crosses into logical block 2 while block 1 is STILL live!
+    // pos=29, draft_k=5 touches [29..34] -> crosses into logical block 2 (DCP shard 2).
     assert!(st.can_prelaunch_blocks(29, 5, BLOCK_SIZE, cap, &known_blocks));
     let s2 = st
-        .allocate_staging_block(STAGING_BASE, SLOT, cap, 2)
+        .allocate_staging_block(STAGING_BASE, SLOT, cap, 2, DCP_SIZE)
         .unwrap();
-    assert_eq!(s2, STAGING_BASE + SLOT * 4 + 1);
+    assert_eq!((s2 as usize) % DCP_SIZE, 2);
     assert_ne!(s2, s1);
 
-    // Round 4: crosses into logical block 3 while blocks 1 and 2 are STILL live!
+    // Round 4: crosses into logical block 3 (DCP shard 3) while blocks 1 and 2 are STILL live!
     assert!(st.can_prelaunch_blocks(45, 5, BLOCK_SIZE, cap, &known_blocks));
     let s3 = st
-        .allocate_staging_block(STAGING_BASE, SLOT, cap, 3)
+        .allocate_staging_block(STAGING_BASE, SLOT, cap, 3, DCP_SIZE)
         .unwrap();
-    assert_eq!(s3, STAGING_BASE + SLOT * 4 + 2);
+    assert_eq!((s3 as usize) % DCP_SIZE, 3);
 
     // Prune unreached logical block 3 if round 4 rejected before pos=48.
     st.prune_unreached(46, BLOCK_SIZE);
@@ -491,14 +494,14 @@ fn staging_ring_prelaunches_across_16_token_kv_block_boundaries_without_abort() 
     assert_eq!(st.staged_block_for(1), Some(s1));
     assert_eq!(st.staged_block_for(2), Some(s2));
 
-    // Scheduler catches up and allocates real physical blocks 11 and 12 for logical blocks 1 and 2.
-    known_blocks.push(11);
-    known_blocks.push(12);
+    // Scheduler catches up and allocates real physical blocks 13 (mod 4 == 1) and 14 (mod 4 == 2).
+    known_blocks.push(13);
+    known_blocks.push(14);
     let mut src = Vec::new();
     let mut dst = Vec::new();
     st.drain_ready_copies(&known_blocks, &mut src, &mut dst);
     assert_eq!(src, vec![s1, s2]);
-    assert_eq!(dst, vec![11, 12]);
+    assert_eq!(dst, vec![13, 14]);
     assert_eq!(st.free_staging_blocks(cap), cap);
 }
 
@@ -622,6 +625,7 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
     let rep = StageReadyReport {
         usable_kv_blocks: 4096,
         usable_gdn_slots: 64,
+        num_prefix_slots: 64,
         graph_max_kv_len: 16384,
         captured_buckets: vec![1, 2, 4, 8, 16],
         captured_verify_buckets: vec![1, 2, 4, 8],
@@ -638,6 +642,7 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
     assert_eq!(dec.captured_verify_shapes, rep.captured_verify_shapes);
     assert_eq!(dec.captured_verify_buckets, rep.captured_verify_buckets);
     assert_eq!(dec.usable_kv_blocks, rep.usable_kv_blocks);
+    assert_eq!(dec.num_prefix_slots, 64);
 
     // Variable verify_k=3 (C=16 Track B) accept packing with b=2 sequences.
     let mut step = make_test_step(

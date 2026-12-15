@@ -53,12 +53,23 @@ impl DeepseekV41Rank {
         )
     }
 
-    /// Fused mHC transition: expands `prev_block_out` into 4-stream `d_hidden_fp32`,
-    /// collapses with `collapse_pre` + `collapse_norm_w` -> `d_block_in`, and computes
-    /// next block's `(out_pre, d_post_fp32, d_comb_fp32)` mixes in one launch.
+    #[inline]
+    pub(super) fn can_fuse_ll_ar_mhc(&self, comm: Option<&Comm>, num_tokens: i32) -> bool {
+        self.tp_size > 1
+            && self.hidden_size == 5120
+            && (1..=64).contains(&num_tokens)
+            && comm
+                .is_some_and(|c| c.has_nvlink_p2p() && (c.world_size() == 2 || c.world_size() == 4))
+    }
+
+    /// Fused mHC transition: optionally performs 1-RTT NVLink LL AllReduce on `prev_block_out`
+    /// when `fuse_ar_comm` is `Some`, expands into 4-stream `d_hidden_fp32`, collapses with
+    /// `collapse_pre` + `collapse_norm_w` -> `d_block_in`, and computes next block's
+    /// `(out_pre, d_post_fp32, d_comb_fp32)` mixes in one kernel pass.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mhc_transition(
         &self,
+        fuse_ar_comm: Option<&Comm>,
         prev_block_out: DevicePtr,
         collapse_pre: DevicePtr,
         collapse_norm_w: DevicePtr,
@@ -68,46 +79,48 @@ impl DeepseekV41Rank {
         prev_block_out_fp32: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        ops_mhc::hc_transition_fp32(
-            &OnecatHcTransitionDesc {
-                prev_block_out: prev_block_out.as_ptr(),
-                hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
-                    .as_typed_mut_ptr::<f32>(),
-                prev_post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
-                prev_comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
-                collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
-                collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
-                collapse_out_fp16: self.d_block_in.as_mut_ptr(),
-                collapse_cbuf_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32)
-                    .as_typed_mut_ptr::<f32>(),
-                collapse_inv_rms_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)
-                    .as_typed_mut_ptr::<f32>(),
-                next_fn_weight_fp16: next_hc.fn_weight.as_ptr(),
-                next_scale_fp32: next_hc.scale.as_typed_ptr::<f32>(),
-                next_base_fp32: next_hc.base.as_typed_ptr::<f32>(),
-                out_pre_fp32: out_pre.as_typed_mut_ptr::<f32>(),
-                out_post_fp32: DeviceMutPtr::from_buf(&self.d_post_fp32).as_typed_mut_ptr::<f32>(),
-                out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32).as_typed_mut_ptr::<f32>(),
-                ws_mixes_fp32: DeviceMutPtr::from_buf_offset(
-                    &self.d_hc_mixes_ws,
-                    self.step_io.max_step_tokens * 4,
-                )
+        let desc = OnecatHcTransitionDesc {
+            prev_block_out: prev_block_out.as_ptr(),
+            hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
                 .as_typed_mut_ptr::<f32>(),
-                num_tokens,
-                hidden_size: self.hidden_size,
-                prev_block_out_fp32,
-                norm_eps: DSV41_RMS_EPS,
-                hc_eps: DSV41_HC_EPS,
-                sinkhorn_iters: DSV41_HC_SINKHORN_ITERS,
-            },
-            stream,
-        )
+            prev_post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+            prev_comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+            collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
+            collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
+            collapse_out_fp16: self.d_block_in.as_mut_ptr(),
+            collapse_cbuf_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32)
+                .as_typed_mut_ptr::<f32>(),
+            collapse_inv_rms_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)
+                .as_typed_mut_ptr::<f32>(),
+            next_fn_weight_fp16: next_hc.fn_weight.as_ptr(),
+            next_scale_fp32: next_hc.scale.as_typed_ptr::<f32>(),
+            next_base_fp32: next_hc.base.as_typed_ptr::<f32>(),
+            out_pre_fp32: out_pre.as_typed_mut_ptr::<f32>(),
+            out_post_fp32: DeviceMutPtr::from_buf(&self.d_post_fp32).as_typed_mut_ptr::<f32>(),
+            out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32).as_typed_mut_ptr::<f32>(),
+            ws_mixes_fp32: DeviceMutPtr::from_buf_offset(
+                &self.d_hc_mixes_ws,
+                self.step_io.max_step_tokens * 4,
+            )
+            .as_typed_mut_ptr::<f32>(),
+            num_tokens,
+            hidden_size: self.hidden_size,
+            prev_block_out_fp32,
+            norm_eps: DSV41_RMS_EPS,
+            hc_eps: DSV41_HC_EPS,
+            sinkhorn_iters: DSV41_HC_SINKHORN_ITERS,
+        };
+        if let Some(c) = fuse_ar_comm {
+            ops_mhc::comm_ll_ar_mhc_transition_fp32(c, &desc, stream)
+        } else {
+            ops_mhc::hc_transition_fp32(&desc, stream)
+        }
     }
 
     /// Runs Shared FP8 Expert (asynchronously overlapped on `shared_stream` for ALL `num_tokens >= 1`
     /// using strictly disjoint scratch buffers `d_shared_gate_up`/`d_shared_mid`/`d_shared_out_fp16`/
     /// `d_shared_workspace` with CUDA-Graph-capturable fork/join events) + Router + Volta QPN MXFP4
-    /// Routed MoE + TP4 FP32 AllReduce. Shared cleanly by all 40 Target layers and 3 DSpark5 layers!
+    /// Routed MoE + optional TP4 FP32 AllReduce (skipped when fused into next mHC transition).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_moe_block(
         &self,
@@ -118,6 +131,7 @@ impl DeepseekV41Rank {
         top_k: i32,
         num_tokens: i32,
         hidden_elems: usize,
+        skip_output_ar: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
@@ -187,7 +201,9 @@ impl DeepseekV41Rank {
         let is_fast_v41_router =
             (num_experts == 384 && top_k == 6) || (num_experts == 128 && top_k == 3);
         let router_pairs_bytes = (num_tokens as usize) * (num_experts as usize) * 8;
-        if num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
+        let use_bias_vl = !self.step_image_runs.is_empty() && moe.gate_bias_vl.is_some();
+        if !use_bias_vl
+            && num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
             && is_fast_v41_router
             && (self.hidden_size & 255) == 0
             && router_pairs_bytes <= self.d_router_logits.len()
@@ -228,7 +244,43 @@ impl DeepseekV41Rank {
             };
             ops_linear::gemm_fp16(sess, &gate_desc, stream)?;
 
-            if is_fast_v41_router {
+            if use_bias_vl && let Some(bias_vl) = moe.gate_bias_vl {
+                for &(run_start, run_len, is_img) in &self.step_image_runs {
+                    if run_len <= 0 || run_start >= num_tokens {
+                        continue;
+                    }
+                    let eff_len = run_len.min(num_tokens - run_start);
+                    let rs = run_start as usize;
+                    ops_moe::moe_router_topk_sqrtsoftplus_fp32(
+                        &OnecatMoeRouterSqrtSpDesc {
+                            logits_fp32: DevicePtr::from_buf_offset(
+                                &self.d_router_logits,
+                                rs * (num_experts as usize) * 4,
+                            )
+                            .as_typed_ptr::<f32>(),
+                            bias_fp32: if is_img { bias_vl } else { moe.gate_bias }
+                                .as_typed_ptr::<f32>(),
+                            out_ids: DeviceMutPtr::from_buf_offset(
+                                &self.d_expert_ids,
+                                rs * (top_k as usize) * 4,
+                            )
+                            .as_typed_mut_ptr::<i32>(),
+                            out_weights: DeviceMutPtr::from_buf_offset(
+                                &self.d_expert_weights,
+                                rs * (top_k as usize) * 4,
+                            )
+                            .as_typed_mut_ptr::<f32>(),
+                            num_tokens: eff_len,
+                            num_experts,
+                            top_k,
+                            routed_scaling_factor: DSV41_ROUTED_SCALING_FACTOR,
+                            norm_topk_prob: true,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+            } else if is_fast_v41_router {
                 ops_moe::moe_router_topk_sqrtsoftplus_fp32(
                     &OnecatMoeRouterSqrtSpDesc {
                         logits_fp32: DevicePtr::from_buf(&self.d_router_logits)
@@ -334,7 +386,7 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        if self.tp_size > 1 {
+        if self.tp_size > 1 && !skip_output_ar {
             ops_comm::all_reduce(
                 require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?,
                 DevicePtr::from_buf(&self.d_block_out_fp32),

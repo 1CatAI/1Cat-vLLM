@@ -20,15 +20,16 @@ pub(super) struct MicroBatchSlice {
     pub(super) seq_indices: Vec<usize>,
 }
 
-/// Splits `indices` deterministically into balanced micro-batches when `pp_size > 1 && C >= 4`:
-/// `num_micro_batches = C.min(pp_size.min(4))` so `C=4, PP=4` fills all 4 pipeline stages.
+/// Splits `indices` deterministically into balanced micro-batches when `pp_size > 1 && C >= 2`:
+/// `num_micro_batches = C.min(pp_size.min(4))` so `C=2,3` already overlap across PP stages and
+/// `C >= 4, PP=4` fills all 4 pipeline stages.
 /// Otherwise emits a single micro-batch (`micro_batch_id = 0`) containing all `indices`.
 pub(super) fn plan_micro_batches(indices: &[usize], pp_size: usize) -> Vec<MicroBatchSlice> {
     let c = indices.len();
     if c == 0 {
         return Vec::new();
     }
-    let num_mb = if pp_size > 1 && c >= 4 {
+    let num_mb = if pp_size > 1 && c >= 2 {
         c.min(pp_size.min(4))
     } else {
         1
@@ -289,18 +290,18 @@ impl DistributedRadixTracker {
             if row_beg >= row_end {
                 continue;
             }
-            let cur_blocks: Vec<i32> = step.input.block_table[row_beg..row_end]
-                .iter()
-                .copied()
-                .filter(|&blk| blk >= 0)
-                .collect();
-            if cur_blocks.is_empty() {
-                continue;
-            }
 
             let is_new_prefill =
                 !step.input.is_pure_decode && !self.slot_seq_id.contains_key(&slot);
             if is_new_prefill {
+                let cur_blocks: Vec<i32> = step.input.block_table[row_beg..row_end]
+                    .iter()
+                    .copied()
+                    .filter(|&blk| blk >= 0)
+                    .collect();
+                if cur_blocks.is_empty() {
+                    continue;
+                }
                 self.next_seq_id += 1;
                 let seq_id = self.next_seq_id;
                 self.slot_seq_id.insert(slot, seq_id);
@@ -357,33 +358,46 @@ impl DistributedRadixTracker {
                 }
                 self.slot_blocks.insert(slot, cur_blocks);
             } else {
+                // O(1) steady-state decode fast path: zero alloc & zero scan when no new KV block
+                // was appended (15 out of 16 decode steps!).
+                let prev_len = self.slot_blocks.get(&slot).map_or(0, Vec::len);
+                let row = &step.input.block_table[row_beg..row_end];
+                if row.len() <= prev_len {
+                    continue;
+                }
+                // Check only newly added tail `[prev_len..]` when existing prefix has no holes,
+                // falling back to a full count only if the row starts from empty (`prev_len == 0`).
+                let added: Vec<i32> = row[prev_len..]
+                    .iter()
+                    .copied()
+                    .filter(|&blk| blk >= 0)
+                    .collect();
+                if added.is_empty() {
+                    continue;
+                }
                 let seq_id = *self.slot_seq_id.entry(slot).or_insert_with(|| {
                     self.next_seq_id += 1;
                     self.next_seq_id
                 });
-                let prev_len = self.slot_blocks.get(&slot).map_or(0, Vec::len);
-                if cur_blocks.len() > prev_len {
-                    let added = &cur_blocks[prev_len..];
-                    let evicted: Vec<i32> = added
-                        .iter()
-                        .copied()
-                        .filter(|blk| self.cached_blocks.contains(blk))
-                        .collect();
-                    if !evicted.is_empty() {
-                        for &blk in &evicted {
-                            self.cached_blocks.remove(&blk);
-                        }
-                        deltas.push(PrefixControlDelta::EvictBlocks { block_ids: evicted });
+                let evicted: Vec<i32> = added
+                    .iter()
+                    .copied()
+                    .filter(|blk| self.cached_blocks.contains(blk))
+                    .collect();
+                if !evicted.is_empty() {
+                    for &blk in &evicted {
+                        self.cached_blocks.remove(&blk);
                     }
-                    deltas.push(PrefixControlDelta::AllocateBlocks {
-                        seq_id,
-                        block_ids: added.to_vec(),
-                    });
-                    for &blk in added {
-                        self.cached_blocks.insert(blk);
-                    }
-                    self.slot_blocks.insert(slot, cur_blocks);
+                    deltas.push(PrefixControlDelta::EvictBlocks { block_ids: evicted });
                 }
+                deltas.push(PrefixControlDelta::AllocateBlocks {
+                    seq_id,
+                    block_ids: added.clone(),
+                });
+                for &blk in &added {
+                    self.cached_blocks.insert(blk);
+                }
+                self.slot_blocks.entry(slot).or_default().extend(added);
             }
         }
         deltas

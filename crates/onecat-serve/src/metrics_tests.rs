@@ -77,6 +77,7 @@ fn test_metrics_counters_and_prometheus_output() {
     assert!(body.contains("onecat_hicache_l2_prefetches_total{model=\"qwen4-moe\"} 22"));
     assert!(body.contains("onecat_hicache_l2_bytes{model=\"qwen4-moe\"} 8388608"));
     assert!(body.contains("vllm:num_requests_running{model_name=\"qwen4-moe\"} 1"));
+    assert!(body.contains("vllm:kv_cache_usage_perc{model_name=\"qwen4-moe\"} 0.100000"));
     assert!(body.contains("vllm:prefix_cache_hits_total{model_name=\"qwen4-moe\"} 96"));
     assert!(body.contains("vllm:prefix_cache_queries_total{model_name=\"qwen4-moe\"} 120"));
 }

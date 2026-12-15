@@ -21,7 +21,9 @@ pub use ffi::{
     OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc,
     OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMlaAttnDesc,
-    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
     OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc,
     OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
     OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
@@ -31,20 +33,21 @@ pub use ffi::{
     OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc,
     OnecatNgramGateDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc,
     OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc,
-    OnecatP2pArConvRmsNormDesc, OnecatPagedAttnDesc, OnecatPagedLatentWriteDesc,
-    OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc,
-    OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc,
-    OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
-    OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc,
-    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc,
-    OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc,
-    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
-    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
-    OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc,
-    OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc,
-    OnecatStatus, OnecatStream, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc,
-    OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc,
-    OnecatVisionSpatialMergeDesc, OnecatVramPoolStats,
+    OnecatP2pArConvRmsNormDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc,
+    OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
+    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
+    OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc, OnecatRelPagedAttnDesc,
+    OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc, OnecatSconvDynamicDesc,
+    OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatSmPartitionInfo,
+    OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc,
+    OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc,
+    OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc,
+    OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc,
+    OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus,
+    OnecatStream, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
+    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
+    OnecatVramPoolStats,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -621,6 +624,12 @@ impl Event {
         check(unsafe { ffi::onecat_event_sync(self.raw) })
     }
 
+    pub fn is_ready(&self) -> Result<bool> {
+        let mut ready = false;
+        check(unsafe { ffi::onecat_event_query(self.raw, &mut ready) })?;
+        Ok(ready)
+    }
+
     pub fn elapsed_us(start: &Event, end: &Event) -> Result<f32> {
         let mut us = 0.0f32;
         check(unsafe { ffi::onecat_event_elapsed_us(start.raw(), end.raw(), &mut us) })?;
@@ -963,6 +972,21 @@ impl Comm {
     ) -> Result<()> {
         check(unsafe {
             ffi::onecat_comm_all_gather(self.raw, send_buf, recv_buf, send_count, dtype, stream)
+        })
+    }
+
+    /// # Safety
+    /// `send_buf` and `recv_buf` must each point to valid device buffers of `world_size * slice_count` elements.
+    pub unsafe fn all_to_all(
+        &self,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_count: usize,
+        dtype: OnecatDtype,
+        stream: ffi::OnecatStream,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::onecat_comm_all_to_all(self.raw, send_buf, recv_buf, slice_count, dtype, stream)
         })
     }
 

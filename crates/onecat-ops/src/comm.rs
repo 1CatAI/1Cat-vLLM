@@ -226,6 +226,28 @@ pub fn all_gather(
 }
 
 #[inline]
+pub fn all_to_all(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    slice_count: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_all_to_all(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            slice_count,
+            dtype,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn pair_exchange(
     comm: &Comm,
     send_buf: DevicePtr,

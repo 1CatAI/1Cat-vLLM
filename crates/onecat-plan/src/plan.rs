@@ -59,10 +59,17 @@ pub struct SM70ExecutionPlan {
 }
 
 impl SM70ExecutionPlan {
-    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE models whose
-    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B / Flash-Next / Qwen3.5-35B-MoE
-    /// with 2 KV heads on TP=4 -> `dcp_size = 2`).
+    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
+    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
+    /// DeepSeek-V4.1 MLA with 1 shared compressed KV latent on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
+        if model_cfg.family == ModelFamily::DeepseekV41
+            && tp_size > 1
+            && tp_size.is_power_of_two()
+            && tp_size <= 8
+        {
+            return tp_size;
+        }
         if model_cfg.family == ModelFamily::Qwen4Moe
             && model_cfg.num_experts > 0
             && model_cfg.num_key_value_heads > 0
@@ -328,7 +335,7 @@ impl SM70ExecutionPlan {
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + qsa_sparse_int8",
                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
             },
-            ModelFamily::DeepseekV41 => "flash_v100_mla_sm70",
+            ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {
@@ -734,13 +741,17 @@ fn compute_vram_budget(
         };
         main_bytes + qsa_idx_bytes + spec_kv_bytes
     } else if model_cfg.family == ModelFamily::DeepseekV41 {
-        let stage_layers = if config.pp_size == 4 && model_cfg.num_hidden_layers == 40 {
-            12u64
+        // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
+        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
+        // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
+        // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
+        // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
+        let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
+            block_size
         } else {
-            (local_full_layers as u64).max(1)
+            (block_size * 5) / 2
         };
-        let comp_blocks = (block_size / 4).max(1) + (block_size / 16).max(1);
-        stage_layers * block_size * 1024 + comp_blocks * 1280
+        (comp_rows_per_block * 680).div_ceil(dcp_div)
     } else {
         full_layers * 2 * (data_per_kv + scale_per_kv)
     };

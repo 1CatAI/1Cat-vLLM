@@ -19,9 +19,11 @@ mod dspark_load;
 mod engram;
 mod engram_host;
 mod engram_io;
+mod engram_peer;
 mod forward;
 mod init;
 mod mla;
+mod mla_dcp;
 mod mla_proj;
 mod moe;
 mod pp_io;
@@ -42,10 +44,11 @@ use onecat_weights::WeightArena;
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
 pub use types::{
-    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStageConfig,
+    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
+    PipelineStageConfig,
 };
 
-use engram_host::{EngramTicket, SharedEngramHost};
+use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
 use types::{DeepseekV41Layer, DsparkDrafter};
 
 /// Each Engram layer owns its input and outstanding transfer, even when
@@ -55,12 +58,15 @@ struct EngramChannel {
     host: Arc<SharedEngramHost>,
     raw: DeviceBuffer,
     pending: Mutex<Option<EngramTicket>>,
+    dma_ring: EngramDmaRing,
 }
 
 pub struct DeepseekV41Rank {
     _arena: WeightArena,
     rank: usize,
     tp_size: usize,
+    dcp_size: usize,
+    dcp_rank: usize,
     pp_stage: usize,
     pp_size: usize,
     start_layer: usize,
@@ -72,11 +78,13 @@ pub struct DeepseekV41Rank {
     pp_external_io: bool,
     accel: AccelerationProfile,
 
-    // Cross-stage KV mirror & topk handoff descriptors
+    // Cross-stage KV mirror, topk, & Layer-20 candidate-block handoff descriptors
     import_kv_source: Option<(usize, i32, usize, usize)>, // (src_layer, ratio, comp_slot, idx_slot)
     import_topk: bool,
+    import_cand_blocks: bool,
     export_kv_source: Option<(usize, i32)>, // (src_layer, ratio)
     export_topk: bool,
+    export_cand_blocks: bool,
 
     vocab_size: i32,
     hidden_size: i32,
@@ -100,11 +108,15 @@ pub struct DeepseekV41Rank {
     max_rope_pos: i32,
 
     dummy_state_slot: i32,
+    prefix_slot_start: i32,
+    num_prefix_slots: usize,
     graph_max_kv_len: i32,
     idx_score_chunk_rows: usize,
+    idx_score_stride: usize,
     engram_gather_chunk_rows: usize,
     usable_kv_blocks: usize,
     dummy_kv_block: i32,
+    phys_dummy_kv_block: i32,
 
     // Stage boundary weights & shared runtime blocks
     embed_tokens: DevicePtr,
@@ -116,14 +128,16 @@ pub struct DeepseekV41Rank {
     // Shared host Engram reader (layers 1 & 14)
     engram_channels: Vec<EngramChannel>,
 
-    // Persistent RoPE caches & KV/Index/C2 caches
+    // Persistent RoPE caches & KV/Index/C2 caches (FP16 Window Ring + INT8 DCP Compressed KV)
     window_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=10k)
     compressed_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=160k YaRN)
-    win_kv_caches: Vec<DeviceBuffer>, // per layer: [num_blocks, block_size, 512] FP16
-    comp_kv_caches: Vec<DeviceBuffer>, // per KV source/mirror: [num_blocks, block_size/ratio, 512] FP16
-    k_idx_caches: Vec<DeviceBuffer>, // per KV source/mirror: [num_blocks, block_size/ratio, 128] FP16
+    win_ring_caches: Vec<DeviceBuffer>, // per layer: [total_slots, 144, 512] FP16
+    comp_kv_i8: Vec<DeviceBuffer>,   // per KV source/mirror: [phys_blocks, comp_bs, 512] INT8
+    comp_kv_scales: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 8] FP32
+    k_idx_i8: Vec<DeviceBuffer>,     // per KV source/mirror: [phys_blocks, comp_bs, 128] INT8
+    k_idx_scales: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 2] FP32
     comp_cache_ratios: Vec<i32>,
-    c2_partial_states: Vec<DeviceBuffer>, // per ratio-2 compressor: [max_slots, 2, 512] FP32
+    c2_partial_states: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots, 2, 512] FP32
     c2_verify_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [max_verify_tokens, 2, 512] FP32
     c2_slot_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots * DSPARK_VERIFY_K, 2, 512] FP32
     d_kv_copy_src: DeviceBuffer,      // [max_batch * 2] i32
@@ -140,28 +154,39 @@ pub struct DeepseekV41Rank {
     d_hc_mixes_ws: DeviceBuffer, // [max_tokens, 24] FP32
 
     // Attention & MoE scratch buffers
-    d_block_in: DeviceBuffer,        // [max_tokens, H] FP16
-    d_block_out_fp16: DeviceBuffer,  // [max_tokens, H] FP16
-    d_block_out_fp32: DeviceBuffer,  // [max_tokens, H] FP32
-    d_q_latent: DeviceBuffer,        // [max_tokens, q_lora_rank] FP16
-    d_q_full: DeviceBuffer,          // [max_tokens, local_q_heads * 512] FP16
-    d_kv_latent: DeviceBuffer,       // [max_tokens, 512] FP16
-    d_comp_latent: DeviceBuffer,     // [max_tokens, 512] FP16
-    d_c2_kv_fp32: DeviceBuffer,      // [max_tokens, 512] FP32
-    d_c2_score_fp32: DeviceBuffer,   // [max_tokens, 512] FP32
-    d_attn_out: DeviceBuffer,        // [max_tokens, local_q_heads * 512] FP16
-    d_o_mid: DeviceBuffer,           // [max_tokens, wo_a_out_dim] FP16
-    d_idx_q: DeviceBuffer,           // [max_tokens, local_idx_heads * 128] FP16
-    d_idx_k: DeviceBuffer,           // [max_tokens, 128] FP16
-    d_idx_q_weights: DeviceBuffer,   // [max_tokens, local_idx_heads] FP32
-    d_idx_scores: DeviceBuffer,      // [idx_score_chunk_rows, idx_max_comp_cols] FP32
-    d_idx_topk: DeviceBuffer,        // [max_tokens, 512] INT32
-    d_router_logits: DeviceBuffer,   // [max_tokens, 384] FP32
-    d_expert_ids: DeviceBuffer,      // [max_tokens, 6] INT32
-    d_expert_weights: DeviceBuffer,  // [max_tokens, 6] FP32
-    d_moe_out_fp32: DeviceBuffer,    // [max_tokens, H] FP32
-    d_shared_gate_up: DeviceBuffer,  // [max_tokens, 2 * shared_inter_local] FP16
-    d_shared_mid: DeviceBuffer,      // [max_tokens, shared_inter_local] FP16
+    d_block_in: DeviceBuffer,         // [max_tokens, H] FP16
+    d_block_out_fp16: DeviceBuffer,   // [max_tokens, H] FP16
+    d_block_out_fp32: DeviceBuffer,   // [max_tokens, H] FP32
+    d_q_latent: DeviceBuffer,         // [max_tokens, q_lora_rank] FP16
+    d_q_full: DeviceBuffer,           // [max_tokens, local_q_heads * 512] FP16
+    d_kv_latent: DeviceBuffer,        // [max_tokens, 512] FP16
+    d_comp_latent: DeviceBuffer,      // [max_tokens, 512] FP16
+    d_c2_kv_fp32: DeviceBuffer,       // [max_tokens, 512] FP32
+    d_c2_score_fp32: DeviceBuffer,    // [max_tokens, 512] FP32
+    d_attn_out: DeviceBuffer,         // [max_tokens, local_q_heads * 512] FP16
+    d_o_mid: DeviceBuffer,            // [max_tokens, wo_a_out_dim] FP16
+    d_idx_q: DeviceBuffer,            // [max_tokens, local_idx_heads * 128] FP16
+    d_idx_k: DeviceBuffer,            // [max_tokens, 128] FP16
+    d_idx_q_weights: DeviceBuffer,    // [max_tokens, local_idx_heads] FP32
+    d_idx_q_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, local_idx_heads * 128] FP16
+    d_idx_w_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, local_idx_heads] FP32
+    d_idx_scores: DeviceBuffer, // [idx_score_chunk_rows, idx_score_stride] FP16
+    d_idx_blk_max: DeviceBuffer, // [idx_score_chunk_rows, idx_score_stride / 8] FP16
+    d_idx_owned_lb: DeviceBuffer, // [max_batch, max_blocks_per_seq_cap] INT32
+    d_idx_owned_counts: DeviceBuffer, // [max_batch] INT32
+    d_idx_pairs_local: DeviceBuffer, // [idx_score_chunk_rows, 2048] UINT64
+    d_idx_pairs_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, 2048] UINT64
+    d_idx_topk: DeviceBuffer, // [max_tokens, 512] INT32
+    d_cand_blocks: DeviceBuffer, // [max_tokens, 2048] INT32 (Stage 2/3 Layer-20 pruning)
+    d_dcp_q_ag: DeviceBuffer, // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
+    d_dcp_o_lse_send: DeviceBuffer, // [dcp_size * dcp_slot_bytes]
+    d_dcp_o_lse_recv: DeviceBuffer, // [dcp_size * dcp_size * dcp_slot_bytes]
+    d_router_logits: DeviceBuffer, // [max_tokens, 384] FP32
+    d_expert_ids: DeviceBuffer, // [max_tokens, 6] INT32
+    d_expert_weights: DeviceBuffer, // [max_tokens, 6] FP32
+    d_moe_out_fp32: DeviceBuffer, // [max_tokens, H] FP32
+    d_shared_gate_up: DeviceBuffer, // [max_tokens, 2 * shared_inter_local] FP16
+    d_shared_mid: DeviceBuffer, // [max_tokens, shared_inter_local] FP16
     d_shared_out_fp16: DeviceBuffer, // [max_tokens, H] FP16
 
     // Engram scratch buffers (allocated only on Stage 0 / Stage 1 when Engram active)
@@ -183,6 +208,9 @@ pub struct DeepseekV41Rank {
     shared_stream: Stream,
     ev_shared_start: Event,
     ev_shared_done: Event,
+    _owned_bias_vl: Vec<DeviceBuffer>,
+    step_image_runs: Vec<(i32, i32, bool)>,
+    dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
 }
 
 impl DeepseekV41Rank {

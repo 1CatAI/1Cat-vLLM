@@ -582,6 +582,7 @@ __global__ void moe_prefix_sum_experts_kernel(
 __global__ void moe_scatter_slots_kernel(const int32_t* __restrict__ expert_ids,
                                          int32_t* __restrict__ expert_cursors,
                                          int32_t* __restrict__ sorted_slots,
+                                         int32_t* __restrict__ inv_perm,
                                          int total_slots, int num_experts) {
   const int slot = blockIdx.x * blockDim.x + threadIdx.x;
   if (slot < total_slots) {
@@ -589,6 +590,9 @@ __global__ void moe_scatter_slots_kernel(const int32_t* __restrict__ expert_ids,
     if (e >= 0 && e < num_experts) {
       const int pos = atomicAdd(expert_cursors + e, 1);
       sorted_slots[pos] = slot;
+      if (inv_perm != nullptr) inv_perm[slot] = pos;
+    } else if (inv_perm != nullptr) {
+      inv_perm[slot] = -1;
     }
   }
 }
@@ -1240,7 +1244,7 @@ OnecatStatus moe_fused_forward_impl(OnecatSession sess,
     if (st != ONECAT_OK) return st;
 
     moe_scatter_slots_kernel<<<slot_blocks, 256, 0, cu_stream>>>(
-        desc->expert_ids, expert_cursors, sorted_slots, S, E);
+        desc->expert_ids, expert_cursors, sorted_slots, nullptr, S, E);
     st = check_kernel_launch("moe_scatter_slots_kernel");
     if (st != ONECAT_OK) return st;
 
@@ -1324,11 +1328,11 @@ OnecatStatus launch_moe_count_experts(const int32_t* expert_ids,
 
 OnecatStatus launch_moe_scatter_slots(const int32_t* expert_ids,
                                       int32_t* cursors, int32_t* perm,
-                                      int total_slots, int num_experts,
-                                      cudaStream_t cu_stream) {
+                                      int32_t* inv_perm, int total_slots,
+                                      int num_experts, cudaStream_t cu_stream) {
   const int slot_blocks = ceil_div(total_slots, 256);
   moe_scatter_slots_kernel<<<slot_blocks, 256, 0, cu_stream>>>(
-      expert_ids, cursors, perm, total_slots, num_experts);
+      expert_ids, cursors, perm, inv_perm, total_slots, num_experts);
   return check_kernel_launch("moe_scatter_slots_kernel");
 }
 

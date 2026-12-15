@@ -54,6 +54,13 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t send_count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// All-to-All personalized exchange: rank `r` sends slice `p` (`slice_count`
+// elements of `dtype`) from `send_buf` to rank `p` and receives rank `p`'s
+// slice for `r` into slice `p` of `recv_buf`.
+OnecatStatus onecat_comm_all_to_all(OnecatComm comm, const void* send_buf,
+                                    void* recv_buf, size_t slice_count,
+                                    OnecatDtype dtype, OnecatStream stream);
+
 // 1-hop bidirectional NVLink P2P pair exchange (`self <-> peer_rank`).
 // When `self_dst != NULL && self_dst != send_buf`, copies `send_buf` into
 // `self_dst` in the same register pass as the NVLink push (zero extra reads).

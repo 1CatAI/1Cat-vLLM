@@ -4964,6 +4964,370 @@ impl Default for OnecatDcpLseCombineDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaRingPrepDesc {
+    pub q_inout: *mut c_void,
+    pub kv_raw_fp16: *const c_void,
+    pub kv_norm_w_fp16: *const c_void,
+    pub kv_normed_out_fp16: *mut c_void,
+    pub win_ring_fp16: *mut c_void,
+    pub cos_sin_cache: *const f32,
+    pub token_to_seq: *const i32,
+    pub state_slots: *const i32,
+    pub positions: *const i32,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub head_dim: i32,
+    pub win_ring_len: i32,
+    pub max_position: i32,
+    pub norm_eps: f32,
+    pub direct_ring_write: i32,
+}
+
+impl Default for OnecatMlaRingPrepDesc {
+    fn default() -> Self {
+        Self {
+            q_inout: std::ptr::null_mut(),
+            kv_raw_fp16: std::ptr::null(),
+            kv_norm_w_fp16: std::ptr::null(),
+            kv_normed_out_fp16: std::ptr::null_mut(),
+            win_ring_fp16: std::ptr::null_mut(),
+            cos_sin_cache: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            state_slots: std::ptr::null(),
+            positions: std::ptr::null(),
+            num_tokens: 0,
+            num_q_heads: 0,
+            head_dim: 512,
+            win_ring_len: 144,
+            max_position: 0,
+            norm_eps: 1e-20,
+            direct_ring_write: 1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaRingCommitDesc {
+    pub kv_normed_fp16: *const c_void,
+    pub win_ring_fp16: *mut c_void,
+    pub query_start_loc: *const i32,
+    pub state_slots: *const i32,
+    pub positions: *const i32,
+    pub num_seqs: i32,
+    pub window_size: i32,
+    pub win_ring_len: i32,
+}
+
+impl Default for OnecatMlaRingCommitDesc {
+    fn default() -> Self {
+        Self {
+            kv_normed_fp16: std::ptr::null(),
+            win_ring_fp16: std::ptr::null_mut(),
+            query_start_loc: std::ptr::null(),
+            state_slots: std::ptr::null(),
+            positions: std::ptr::null(),
+            num_seqs: 0,
+            window_size: 128,
+            win_ring_len: 144,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatPagedLatentInt8WriteDesc {
+    pub src_fp16: *const c_void,
+    pub kv_cache_i8: *mut c_void,
+    pub kv_scales_fp32: *mut f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub num_tokens: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub ratio: i32,
+    pub dim: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+}
+
+impl Default for OnecatPagedLatentInt8WriteDesc {
+    fn default() -> Self {
+        Self {
+            src_fp16: std::ptr::null(),
+            kv_cache_i8: std::ptr::null_mut(),
+            kv_scales_fp32: std::ptr::null_mut(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            num_tokens: 0,
+            max_blocks_per_seq: 0,
+            block_size: 16,
+            ratio: 1,
+            dim: 512,
+            dcp_size: 1,
+            dcp_rank: 0,
+            virtual_dummy_block: -1,
+            phys_dummy_block: -1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaIndexInt8Desc {
+    pub q_idx_fp16: *const c_void,
+    pub k_idx_cache_i8: *const c_void,
+    pub k_idx_scales_fp32: *const f32,
+    pub q_weights_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub cand_blocks: *const i32,
+    pub out_scores_fp16: *mut c_void,
+    pub out_blk_max_fp16: *mut c_void,
+    pub out_owned_lb: *mut i32,
+    pub out_owned_counts: *mut i32,
+    pub num_seqs: i32,
+    pub num_rows: i32,
+    pub idx_heads: i32,
+    pub page_size_comp: i32,
+    pub max_blocks_per_seq: i32,
+    pub max_owned_blocks: i32,
+    pub ratio: i32,
+    pub max_comp_len: i32,
+    pub score_stride: i32,
+    pub num_cand_blocks: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub q_is_ag_layout: i32,
+}
+
+impl Default for OnecatMlaIndexInt8Desc {
+    fn default() -> Self {
+        Self {
+            q_idx_fp16: std::ptr::null(),
+            k_idx_cache_i8: std::ptr::null(),
+            k_idx_scales_fp32: std::ptr::null(),
+            q_weights_fp32: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            cand_blocks: std::ptr::null(),
+            out_scores_fp16: std::ptr::null_mut(),
+            out_blk_max_fp16: std::ptr::null_mut(),
+            out_owned_lb: std::ptr::null_mut(),
+            out_owned_counts: std::ptr::null_mut(),
+            num_seqs: 0,
+            num_rows: 0,
+            idx_heads: 32,
+            page_size_comp: 16,
+            max_blocks_per_seq: 0,
+            max_owned_blocks: 0,
+            ratio: 1,
+            max_comp_len: 0,
+            score_stride: 0,
+            num_cand_blocks: 0,
+            dcp_size: 1,
+            dcp_rank: 0,
+            virtual_dummy_block: -1,
+            phys_dummy_block: -1,
+            q_is_ag_layout: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaTopkLocalDesc {
+    pub scores_fp16: *const c_void,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub owned_lb: *const i32,
+    pub owned_counts: *const i32,
+    pub cand_blocks: *const i32,
+    pub out_topk_i32: *mut i32,
+    pub out_pairs_u64: *mut u64,
+    pub num_rows: i32,
+    pub score_stride: i32,
+    pub max_owned_blocks: i32,
+    pub page_size_comp: i32,
+    pub ratio: i32,
+    pub elem_group_size: i32,
+    pub num_cand_blocks: i32,
+    pub topk: i32,
+}
+
+impl Default for OnecatMlaTopkLocalDesc {
+    fn default() -> Self {
+        Self {
+            scores_fp16: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            owned_lb: std::ptr::null(),
+            owned_counts: std::ptr::null(),
+            cand_blocks: std::ptr::null(),
+            out_topk_i32: std::ptr::null_mut(),
+            out_pairs_u64: std::ptr::null_mut(),
+            num_rows: 0,
+            score_stride: 0,
+            max_owned_blocks: 0,
+            page_size_comp: 16,
+            ratio: 1,
+            elem_group_size: 1,
+            num_cand_blocks: 0,
+            topk: 512,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaTopkMergeDesc {
+    pub gathered_pairs_u64: *const u64,
+    pub out_topk_i32: *mut i32,
+    pub num_rows: i32,
+    pub dcp_size: i32,
+    pub topk: i32,
+    pub sort_ascending: i32,
+}
+
+impl Default for OnecatMlaTopkMergeDesc {
+    fn default() -> Self {
+        Self {
+            gathered_pairs_u64: std::ptr::null(),
+            out_topk_i32: std::ptr::null_mut(),
+            num_rows: 0,
+            dcp_size: 4,
+            topk: 512,
+            sort_ascending: 1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaDcpInt8AttnDesc {
+    pub q_fp16: *const c_void,
+    pub win_ring_fp16: *const c_void,
+    pub kv_normed_fp16: *const c_void,
+    pub comp_cache_i8: *const c_void,
+    pub comp_scales_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub query_start_loc: *const i32,
+    pub state_slots: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub out_local_fp16: *mut c_void,
+    pub lse_local_fp32: *mut f32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub peer_stride_bytes: i64,
+    pub num_tokens: i32,
+    pub token_offset: i32,
+    pub local_q_heads: i32,
+    pub head_dim: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub ratio: i32,
+    pub window_size: i32,
+    pub win_ring_len: i32,
+    pub topk: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub softmax_scale: f32,
+}
+
+impl Default for OnecatMlaDcpInt8AttnDesc {
+    fn default() -> Self {
+        Self {
+            q_fp16: std::ptr::null(),
+            win_ring_fp16: std::ptr::null(),
+            kv_normed_fp16: std::ptr::null(),
+            comp_cache_i8: std::ptr::null(),
+            comp_scales_fp32: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            state_slots: std::ptr::null(),
+            positions: std::ptr::null(),
+            topk_indices: std::ptr::null(),
+            out_local_fp16: std::ptr::null_mut(),
+            lse_local_fp32: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            peer_stride_bytes: 0,
+            num_tokens: 0,
+            token_offset: 0,
+            local_q_heads: 16,
+            head_dim: 512,
+            max_blocks_per_seq: 0,
+            block_size: 16,
+            ratio: 0,
+            window_size: 128,
+            win_ring_len: 144,
+            topk: 512,
+            dcp_size: 1,
+            dcp_rank: 0,
+            virtual_dummy_block: -1,
+            phys_dummy_block: -1,
+            softmax_scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaDcpCombineDesc {
+    pub out_partials_fp16: *const c_void,
+    pub lse_partials_fp32: *const f32,
+    pub attn_sink_fp32: *const f32,
+    pub cos_sin_cache: *const f32,
+    pub positions: *const i32,
+    pub out_fp16: *mut c_void,
+    pub peer_stride_bytes: i64,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub head_dim: i32,
+    pub num_shards: i32,
+    pub max_position: i32,
+    pub group2_layout: i32,
+    pub out_group_stride_tokens: i32,
+    pub out_token_offset: i32,
+}
+
+impl Default for OnecatMlaDcpCombineDesc {
+    fn default() -> Self {
+        Self {
+            out_partials_fp16: std::ptr::null(),
+            lse_partials_fp32: std::ptr::null(),
+            attn_sink_fp32: std::ptr::null(),
+            cos_sin_cache: std::ptr::null(),
+            positions: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            peer_stride_bytes: 0,
+            num_tokens: 0,
+            num_q_heads: 16,
+            head_dim: 512,
+            num_shards: 1,
+            max_position: 0,
+            group2_layout: 1,
+            out_group_stride_tokens: 0,
+            out_token_offset: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeNvfp4SoftcapDesc {
     pub hidden_states: *const c_void,
     pub w13_codes: *const c_void,
@@ -5215,6 +5579,7 @@ unsafe extern "C" {
     pub fn onecat_event_record(event: OnecatEvent, stream: OnecatStream) -> OnecatStatus;
     pub fn onecat_stream_wait_event(stream: OnecatStream, event: OnecatEvent) -> OnecatStatus;
     pub fn onecat_event_sync(event: OnecatEvent) -> OnecatStatus;
+    pub fn onecat_event_query(event: OnecatEvent, out_ready: *mut bool) -> OnecatStatus;
     pub fn onecat_event_elapsed_us(
         start: OnecatEvent,
         end: OnecatEvent,
@@ -5391,6 +5756,14 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_all_to_all(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_pair_exchange(
         comm: OnecatComm,
         send_buf: *const c_void,
@@ -5500,6 +5873,11 @@ unsafe extern "C" {
         desc: *const OnecatGemmFp8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_fp8_grouped2_sm70(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_fp16_absmax(
         data: *const c_void,
         numel: i64,
@@ -5603,6 +5981,10 @@ unsafe extern "C" {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_int8_qpn8_sm70(
+        desc: *const OnecatGemmInt8Qpn8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_int4_qpn4_sm70(
         desc: *const OnecatGemmInt8Qpn8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
@@ -5958,6 +6340,11 @@ unsafe extern "C" {
         desc: *const OnecatHcTransitionDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_ll_ar_mhc_transition_fp32(
+        comm: OnecatComm,
+        desc: *const OnecatHcTransitionDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_tensor_aux_capture_fp16(
         hidden_fp32: *const f32,
         src_tok_indices: *const i32,
@@ -5965,6 +6352,22 @@ unsafe extern "C" {
         count: i32,
         slot_idx: i32,
         hidden_size: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tensor_pack_fp32_to_fp16_scaled(
+        src_fp32: *const f32,
+        dst_fp16: *mut c_void,
+        dst_scales: *mut f32,
+        num_rows: i32,
+        cols: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tensor_unpack_fp16_scaled_to_fp32(
+        src_fp16: *const c_void,
+        src_scales: *const f32,
+        dst_fp32: *mut f32,
+        num_rows: i32,
+        cols: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_spec_conv_prepare_pack(
@@ -6284,6 +6687,60 @@ unsafe extern "C" {
         stream: OnecatStream,
     ) -> OnecatStatus;
 
+    // --- ops_attention_mla.h ---
+    pub fn onecat_attn_mla_ring_prep_fp16(
+        desc: *const OnecatMlaRingPrepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_ring_commit_fp16(
+        desc: *const OnecatMlaRingCommitDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_paged_latent_write_int8(
+        desc: *const OnecatPagedLatentInt8WriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kv_block_copy_bytes(
+        cache_bytes: *mut c_void,
+        src_vblocks: *const i32,
+        dst_vblocks: *const i32,
+        num_pairs: i32,
+        bytes_per_block: i32,
+        dcp_size: i32,
+        dcp_rank: i32,
+        virtual_dummy_block: i32,
+        phys_dummy_block: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_score_int8_dcp(
+        sess: OnecatSession,
+        desc: *const OnecatMlaIndexInt8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_topk_local(
+        desc: *const OnecatMlaTopkLocalDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_topk_merge(
+        desc: *const OnecatMlaTopkMergeDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_int8(
+        sess: OnecatSession,
+        desc: *const OnecatMlaDcpInt8AttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_int8_p2p(
+        sess: OnecatSession,
+        comm: OnecatComm,
+        desc: *const OnecatMlaDcpInt8AttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_combine_invrope(
+        desc: *const OnecatMlaDcpCombineDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+
     // --- ops_moe.h ---
     pub fn onecat_moe_router_topk(
         desc: *const OnecatMoeRouterDesc,
@@ -6592,6 +7049,21 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_spec_markov_multi_step_bf16(
         desc: *const OnecatSpecMarkovDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_greedy_pack_draft_meta(
+        verify_tokens: *const i32,
+        input_tokens: *const i32,
+        positions: *const i32,
+        state_slots: *const i32,
+        out_draft_meta: *mut i32,
+        actual_b: i32,
+        run_b: i32,
+        verify_k: i32,
+        draft_block_size: i32,
+        max_draft_batch: i32,
+        dummy_state_slot: i32,
+        noise_token_id: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_apply_penalties_and_mask_fp16(

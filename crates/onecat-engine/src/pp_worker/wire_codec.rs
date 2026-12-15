@@ -6,6 +6,7 @@ use onecat_models::StepInput;
 
 use crate::request::{MAX_TOP_LOGPROBS, TokenLogprobInfo};
 
+use super::block_table_sync::BlockTableDelta;
 use super::wire::{
     REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK, REPLY_STATUS_VERIFY6_DSPARK,
 };
@@ -186,6 +187,8 @@ pub(crate) struct PpStepWire {
     pub token_mask_bitmasks: Vec<Option<Vec<u32>>>,
     pub want_logprobs: Vec<bool>,
     pub top_logprobs: Vec<usize>,
+    pub restore_state_copies: Vec<(i32, i32)>,
+    pub save_state_copies: Vec<(i32, i32)>,
     pub all_greedy: bool,
     pub seeds: Vec<u64>,
     pub step_offset: u64,
@@ -342,16 +345,26 @@ pub(super) struct PpWireFrame {
 }
 
 impl PpWireFrame {
+    #[allow(dead_code)]
     pub(super) fn encode(&self) -> Vec<u8> {
+        self.encode_with_bt_deltas(None)
+    }
+
+    pub(super) fn encode_with_bt_deltas(&self, bt_deltas: Option<&[BlockTableDelta]>) -> Vec<u8> {
         let s = &self.step;
+        let bt_elems = if bt_deltas.is_some() {
+            0
+        } else {
+            s.input.block_table.len()
+        };
         let mut w = WireWriter::with_capacity(
             112 + (s.input.token_ids.len() * 3
-                + s.input.block_table.len()
+                + bt_elems
                 + self.commit_slots.len() * 2
                 + self.kv_copy_src.len() * 2
                 + self.prefix_deltas.len() * 8)
                 * 4
-                + step_extensions_wire_capacity(s),
+                + step_extensions_wire_capacity(s, bt_deltas),
         );
         w.u8(self.mode);
         w.u32(self.micro_batch_id);
@@ -374,7 +387,11 @@ impl PpWireFrame {
         w.u8(u8::from(s.input.is_pure_decode));
         w.vec_i32(&s.input.token_ids);
         w.vec_i32(&s.input.positions);
-        w.vec_i32(&s.input.block_table);
+        if bt_deltas.is_some() {
+            w.u32(0);
+        } else {
+            w.vec_i32(&s.input.block_table);
+        }
         w.vec_i32(&s.input.seq_lens);
         w.vec_i32(&s.input.query_start_loc);
         w.vec_i32(&s.input.state_slots);
@@ -404,11 +421,16 @@ impl PpWireFrame {
         for delta in &self.prefix_deltas {
             delta.encode_into(&mut w);
         }
-        encode_step_extensions(&mut w, s);
+        encode_step_extensions(&mut w, s, bt_deltas);
         w.buf
     }
 
+    #[allow(dead_code)]
     pub(super) fn decode(buf: &[u8]) -> Result<Self> {
+        Self::decode_with_bt_deltas(buf).map(|(frame, _)| frame)
+    }
+
+    pub(super) fn decode_with_bt_deltas(buf: &[u8]) -> Result<(Self, Vec<BlockTableDelta>)> {
         let mut r = WireReader::new(buf);
         let mode = r.u8()?;
         let micro_batch_id = r.u32()?;
@@ -463,57 +485,63 @@ impl PpWireFrame {
             prefix_deltas.push(PrefixControlDelta::decode_from(&mut r)?);
         }
         let ext = decode_step_extensions(&mut r)?;
-        Ok(Self {
-            step: PpStepWire {
-                input: StepInput {
-                    lora_adapter_ids: Vec::new(),
-                    token_ids,
-                    positions,
-                    slot_mapping: Vec::new(),
-                    block_table,
-                    max_blocks_per_seq,
-                    seq_lens,
-                    query_start_loc,
-                    state_slots,
-                    reset_state_slots,
-                    logit_token_indices,
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_kv_len,
-                    is_pure_decode,
-                    mtp_shifted_tokens: Vec::new(),
-                    mtp_seq_slots: Vec::new(),
-                    mtp_produces_output: Vec::new(),
-                    engram_prefix_seeds,
-                    vision_inputs: Vec::new(),
-                    mrope_positions: None,
-                    rope_pos_deltas,
+        let bt_deltas = ext.block_table_deltas;
+        Ok((
+            Self {
+                step: PpStepWire {
+                    input: StepInput {
+                        lora_adapter_ids: Vec::new(),
+                        token_ids,
+                        positions,
+                        slot_mapping: Vec::new(),
+                        block_table,
+                        max_blocks_per_seq,
+                        seq_lens,
+                        query_start_loc,
+                        state_slots,
+                        reset_state_slots,
+                        logit_token_indices,
+                        num_seqs,
+                        num_tokens,
+                        max_q_len,
+                        max_kv_len,
+                        is_pure_decode,
+                        mtp_shifted_tokens: Vec::new(),
+                        mtp_seq_slots: Vec::new(),
+                        mtp_produces_output: Vec::new(),
+                        engram_prefix_seeds,
+                        vision_inputs: Vec::new(),
+                        mrope_positions: None,
+                        rope_pos_deltas,
+                    },
+                    graph_bucket,
+                    temperatures,
+                    top_ps,
+                    top_ks,
+                    min_ps,
+                    repetition_penalties,
+                    presence_penalties,
+                    frequency_penalties,
+                    logit_bias: ext.logit_bias,
+                    token_mask_bitmasks: ext.token_mask_bitmasks,
+                    want_logprobs: ext.want_logprobs,
+                    top_logprobs: ext.top_logprobs,
+                    restore_state_copies: ext.restore_state_copies,
+                    save_state_copies: ext.save_state_copies,
+                    all_greedy,
+                    seeds,
+                    step_offset,
                 },
-                graph_bucket,
-                temperatures,
-                top_ps,
-                top_ks,
-                min_ps,
-                repetition_penalties,
-                presence_penalties,
-                frequency_penalties,
-                logit_bias: ext.logit_bias,
-                token_mask_bitmasks: ext.token_mask_bitmasks,
-                want_logprobs: ext.want_logprobs,
-                top_logprobs: ext.top_logprobs,
-                all_greedy,
-                seeds,
-                step_offset,
+                mode,
+                micro_batch_id,
+                commit_slots,
+                commit_accept_idx,
+                kv_copy_src,
+                kv_copy_dst,
+                prefix_deltas,
             },
-            mode,
-            micro_batch_id,
-            commit_slots,
-            commit_accept_idx,
-            kv_copy_src,
-            kv_copy_dst,
-            prefix_deltas,
-        })
+            bt_deltas,
+        ))
     }
 }
 

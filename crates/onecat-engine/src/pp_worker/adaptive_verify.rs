@@ -5,21 +5,21 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_M
 
 use super::wire::{PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE};
 
-/// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..16`).
-pub(super) const DSPARK_MAX_CONCURRENCY: usize = 16;
+/// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..64`).
+pub(super) const DSPARK_MAX_CONCURRENCY: usize = 64;
 
-/// Number of reserved physical staging blocks per sequence slot so cross-round prelaunch
-/// NEVER aborts when crossing 16-token KV block boundaries while prior blocks drain.
-pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 4;
+/// Number of reserved physical staging blocks per sequence slot (multiple of DCP=4 so each slot
+/// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
+pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 
 /// `#1690` batch-adaptive draft-width breakpoints `(min_total_batch, draft_k)`:
-/// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2` (`verify_k = 1 + draft_k`).
-pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 5] =
-    [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2)];
+/// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2, B=32: 2, B=64: 1` (`verify_k = 1 + draft_k`).
+pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 7] =
+    [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2), (32, 2), (64, 1)];
 
 /// Resolves the active speculative draft width `k_draft` in `1..=DSPARK_BLOCK_SIZE`:
 /// - Track A (`spec_dynamic == false`, `--no-spec-dynamic`): exact Fixed-K (`5`).
-/// - Track B (`spec_dynamic == true`): `#1690` breakpoints `1:5, 2:5, 4:4, 8:3, 16:2`.
+/// - Track B (`spec_dynamic == true`): `#1690` breakpoints `1:5, 2:5, 4:4, 8:3, 16:2, 32:2, 64:1`.
 #[inline]
 pub(super) fn resolve_dspark_draft_width(total_batch: usize, spec_dynamic: bool) -> usize {
     if !spec_dynamic {
@@ -44,17 +44,32 @@ pub(super) fn resolve_dspark_verify_k(total_batch: usize, spec_dynamic: bool) ->
 }
 
 /// Returns all `(verify_batch, verify_k)` CUDA Graph shapes to capture across PP stages.
-/// Covers `C=1, 2, 4, 8, 16` with micro-batch sizes `1, 2, 4` (plus `8` for `PP=2` fallback)
-/// for both Track A Fixed-K (`verify_k=6`) and Track B `#1690` adaptive widths (`3, 4, 5, 6`).
+/// Covers `C=1..64` with PP4 micro-batch sizes `1, 2, 4, 8, 16` for both Track A Fixed-K
+/// (`verify_k=6`) and Track B 2D dynamic widths (`verify_k = 2..6`).
 pub(super) fn verify_capture_shapes(spec_dynamic: bool) -> Vec<(usize, usize)> {
     let mut shapes = vec![
         (1, DSPARK_VERIFY_K),
         (2, DSPARK_VERIFY_K),
         (4, DSPARK_VERIFY_K),
         (8, DSPARK_VERIFY_K),
+        (16, DSPARK_VERIFY_K),
     ];
     if spec_dynamic {
-        shapes.extend_from_slice(&[(1, 5), (2, 5), (2, 4), (4, 4), (4, 3)]);
+        shapes.extend_from_slice(&[
+            (1, 5),
+            (1, 4),
+            (1, 3),
+            (2, 5),
+            (2, 4),
+            (2, 3),
+            (4, 5),
+            (4, 4),
+            (4, 3),
+            (8, 4),
+            (8, 3),
+            (16, 3),
+            (16, 2),
+        ]);
     }
     shapes
 }
@@ -63,6 +78,15 @@ pub(super) fn verify_capture_shapes(spec_dynamic: bool) -> Vec<(usize, usize)> {
 #[inline]
 pub(super) const fn verify_graph_key(vb: usize, verify_k: usize) -> u64 {
     VERIFY_GRAPH_KEY_BASE + ((verify_k as u64) * 1024) + (vb as u64)
+}
+
+/// Bit flag identifying Stage 0's pre-Engram CUDA Graph (`embed + Layer 0`), which runs while
+/// CPU overlaps Layer-1 Engram peer fetch before launching the main `[Layer 1..end]` graph.
+pub(super) const ENGRAM_PRE_GRAPH_FLAG: u64 = 1u64 << 62;
+
+#[inline]
+pub(super) const fn engram_pre_graph_key(main_key: u64) -> u64 {
+    main_key | ENGRAM_PRE_GRAPH_FLAG
 }
 
 /// Shared deterministic resolver used by BOTH the non-blocking IB receiver queue and TP rank
@@ -86,7 +110,9 @@ where
             let is_async = (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
             return (Some((verify_graph_key(vb, verify_k), vb)), xfer, is_async);
         }
-        return (None, step.input.num_tokens, false);
+        let xfer = step.input.num_tokens;
+        let is_async = xfer > 0 && (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
+        return (None, xfer, is_async);
     }
 
     if let Some(b) = step.graph_bucket
@@ -96,7 +122,9 @@ where
         let is_async = (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
         return (Some((b as u64, b)), xfer, is_async);
     }
-    (None, step.input.num_tokens, false)
+    let xfer = step.input.num_tokens;
+    let is_async = xfer > 0 && (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
+    (None, xfer, is_async)
 }
 
 #[derive(Debug, Clone)]
@@ -141,13 +169,15 @@ impl SpecSlotState {
     }
 
     /// Allocates an unused physical staging block from `[staging_base + slot * cap .. + cap]`
-    /// in round-robin order without evicting still-live staged logical blocks.
+    /// without evicting still-live staged logical blocks. Under `dcp_size > 1`, prefers a candidate
+    /// whose DCP shard matches `lblk % dcp_size` so later `sblk -> real_blk` copies stay local.
     pub(super) fn allocate_staging_block(
         &mut self,
         staging_base: i32,
         slot: i32,
         cap: usize,
         lblk: usize,
+        dcp_size: usize,
     ) -> Option<i32> {
         if let Some(existing) = self.staged_block_for(lblk) {
             return Some(existing);
@@ -156,6 +186,21 @@ impl SpecSlotState {
             return None;
         }
         let base = staging_base + slot * (cap as i32);
+        let dcp = dcp_size.max(1);
+        if dcp > 1 {
+            let want_shard = lblk % dcp;
+            for off in 0..cap {
+                let idx = (self.staging_parity + off) % cap;
+                let cand = base + (idx as i32);
+                if (cand as usize) % dcp == want_shard
+                    && !self.staged_blocks.iter().any(|&(_, sb)| sb == cand)
+                {
+                    self.staging_parity = (idx + 1) % cap;
+                    self.staged_blocks.push((lblk, cand));
+                    return Some(cand);
+                }
+            }
+        }
         for off in 0..cap {
             let idx = (self.staging_parity + off) % cap;
             let cand = base + (idx as i32);

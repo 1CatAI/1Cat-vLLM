@@ -550,6 +550,11 @@ pub fn event_record(event: &Event, stream: OnecatStream) -> Result<()> {
     Ok(())
 }
 
+#[inline]
+pub fn event_is_ready(event: &Event) -> Result<bool> {
+    Ok(event.is_ready()?)
+}
+
 /// Copies `len` elements from device pointer `src` into a newly allocated host `Vec<T>` and syncs `stream`.
 pub fn read_device_vec<T: Copy + Default>(
     src: DevicePtr,

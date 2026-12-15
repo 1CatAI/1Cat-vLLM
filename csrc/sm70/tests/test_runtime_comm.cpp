@@ -217,6 +217,10 @@ bool test_device_session_events(int32_t dev_count) {
   CHECK_OK(onecat_event_record(ev_end, hi_stream));
   CHECK_OK(onecat_event_sync(ev_end));
 
+  bool ev_ready = false;
+  CHECK_OK(onecat_event_query(ev_end, &ev_ready));
+  CHECK_TRUE(ev_ready, "synced event must report ready");
+
   float us = -1.0f;
   CHECK_OK(onecat_event_elapsed_us(ev_start, ev_end, &us));
   CHECK_TRUE(us >= 0.0f && std::isfinite(us), "invalid event elapsed us");
@@ -1136,6 +1140,107 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
       }
     }
     std::printf("  [PASS] NVLink P2P PairExchange (64B..3MiB, self_dst=0/1)\n");
+  }
+
+  // Test 7e: NVLink P2P All-to-All (1-RTT LL 64B..256KiB + chunked push-write
+  // 512KiB..6MiB + interleaved AllGather LL/chunked sharing LL ring!).
+  {
+    const size_t a2a_slices[] = {64u, 98304u, 262144u, 524288u,
+                                 5u * 1024u * 1024u};
+    for (size_t slice_bytes : a2a_slices) {
+      const size_t n_u32_slice = slice_bytes / sizeof(uint32_t);
+      const size_t total_bytes = slice_bytes * static_cast<size_t>(W);
+      std::vector<void*> d_send(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_recv(static_cast<size_t>(W), nullptr);
+      for (int32_t r = 0; r < W; ++r) {
+        std::vector<uint32_t> h_in(n_u32_slice * static_cast<size_t>(W));
+        for (int32_t dst = 0; dst < W; ++dst) {
+          for (size_t i = 0; i < n_u32_slice; ++i) {
+            h_in[static_cast<size_t>(dst) * n_u32_slice + i] =
+                static_cast<uint32_t>((r << 24) | (dst << 20) | (i & 0xFFFFFu));
+          }
+        }
+        CHECK_OK(onecat_vram_alloc(sessions[static_cast<size_t>(r)],
+                                   total_bytes, &d_send[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_vram_alloc(sessions[static_cast<size_t>(r)],
+                                   total_bytes, &d_recv[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_send[static_cast<size_t>(r)],
+                                         h_in.data(), total_bytes,
+                                         streams[static_cast<size_t>(r)]));
+      }
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   if (onecat_comm_all_to_all(
+                           comms[static_cast<size_t>(r)],
+                           d_send[static_cast<size_t>(r)],
+                           d_recv[static_cast<size_t>(r)], slice_bytes,
+                           ONECAT_DTYPE_UINT8,
+                           streams[static_cast<size_t>(r)]) != ONECAT_OK) {
+                     return false;
+                   }
+                   return onecat_stream_sync(streams[static_cast<size_t>(r)]) ==
+                          ONECAT_OK;
+                 }),
+                 "P2P all_to_all failed");
+
+      std::vector<uint32_t> h_out(n_u32_slice * static_cast<size_t>(W), 0u);
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_memcpy_d2h_async(h_out.data(),
+                                         d_recv[static_cast<size_t>(r)],
+                                         total_bytes,
+                                         streams[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+        const size_t step = (n_u32_slice > 1024) ? 997 : 1;
+        for (int32_t src = 0; src < W; ++src) {
+          for (size_t i = 0; i < n_u32_slice; i += step) {
+            const uint32_t got =
+                h_out[static_cast<size_t>(src) * n_u32_slice + i];
+            const uint32_t exp =
+                static_cast<uint32_t>((src << 24) | (r << 20) | (i & 0xFFFFFu));
+            CHECK_TRUE(got == exp, "P2P all_to_all data mismatch");
+          }
+        }
+        // Also test interleaved AllGather of the same slice_bytes to prove
+        // shared LL ring slot rotation between AllToAll and AllGather!
+        CHECK_OK(onecat_memset_async(d_recv[static_cast<size_t>(r)], 0,
+                                     total_bytes,
+                                     streams[static_cast<size_t>(r)]));
+      }
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   if (onecat_comm_all_gather(
+                           comms[static_cast<size_t>(r)],
+                           d_send[static_cast<size_t>(r)],
+                           d_recv[static_cast<size_t>(r)], slice_bytes,
+                           ONECAT_DTYPE_UINT8,
+                           streams[static_cast<size_t>(r)]) != ONECAT_OK) {
+                     return false;
+                   }
+                   return onecat_stream_sync(streams[static_cast<size_t>(r)]) ==
+                          ONECAT_OK;
+                 }),
+                 "interleaved P2P all_gather failed");
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_memcpy_d2h_async(h_out.data(),
+                                         d_recv[static_cast<size_t>(r)],
+                                         total_bytes,
+                                         streams[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+        const size_t step = (n_u32_slice > 1024) ? 997 : 1;
+        for (int32_t src = 0; src < W; ++src) {
+          for (size_t i = 0; i < n_u32_slice; i += step) {
+            const uint32_t got =
+                h_out[static_cast<size_t>(src) * n_u32_slice + i];
+            const uint32_t exp =
+                static_cast<uint32_t>((src << 24) | (i & 0xFFFFFu));
+            CHECK_TRUE(got == exp, "interleaved P2P all_gather mismatch");
+          }
+        }
+        onecat_vram_free(sessions[static_cast<size_t>(r)],
+                         d_send[static_cast<size_t>(r)]);
+        onecat_vram_free(sessions[static_cast<size_t>(r)],
+                         d_recv[static_cast<size_t>(r)]);
+      }
+    }
+    std::printf("  [PASS] NVLink P2P AllToAll + Interleaved AllGather (64B..5MiB)\n");
   }
 
   for (int32_t r = 0; r < W; ++r) {

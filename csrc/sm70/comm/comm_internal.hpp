@@ -55,6 +55,10 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t send_count,
                             OnecatDtype dtype, OnecatStream stream);
 
+OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
+                            void* recv_buf, size_t slice_count,
+                            OnecatDtype dtype, OnecatStream stream);
+
 OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
                                void* recv_buf, void* self_dst, size_t nbytes,
                                int32_t peer_rank, OnecatStream stream);
@@ -87,6 +91,22 @@ void nccl_destroy_handle(void* nccl_comm_ptr, int32_t device_id,
 
 // Internal L1->L2 accessor for P2P-LL top1x mailbox buffers (not part of public C ABI).
 OnecatStatus p2p_ll_get_top1_bufs(void* handle, void* out_bufs);
+
+// Internal L1->L2 helper: exchanges 3 device pointers across all local full-mesh
+// NVLink P2P ranks via the group's host barrier.
+bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
+                        const void* out_p0[kMaxP2PRanks],
+                        void* out_p1[kMaxP2PRanks],
+                        void* out_p2[kMaxP2PRanks]);
+
+// CUDA-Graph-safe cached variant: looks up `(p0, p1)` in the per-rank P2PGroup
+// cache and derives `out_p2[r] = out_p1[r] + (p2 - p1)` with zero host barrier.
+// When `allow_barrier` is true and the pair is uncached, exchanges & caches it.
+bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
+                               void* p2, bool allow_barrier,
+                               const void* out_p0[kMaxP2PRanks],
+                               void* out_p1[kMaxP2PRanks],
+                               void* out_p2[kMaxP2PRanks]);
 
 }  // namespace onecat::comm
 

@@ -281,10 +281,13 @@ pub(super) fn dispatch_specialized_family(
     let num_experts = opt_usize(text, "num_experts")
         .or_else(|| opt_usize(text, "n_routed_experts"))
         .unwrap_or(0);
-    if root.get("dspark_n_routed_experts").is_some()
-        || text.get("dspark_n_routed_experts").is_some()
-        || arch.contains("dspark")
-    {
+    let num_hidden_layers = opt_usize(text, "num_hidden_layers").unwrap_or(0);
+    let is_standalone_dspark = arch.contains("dspark")
+        || ((root.get("dspark_n_routed_experts").is_some()
+            || text.get("dspark_n_routed_experts").is_some())
+            && num_hidden_layers > 0
+            && num_hidden_layers <= 8);
+    if is_standalone_dspark {
         let ds_opts = DsparkPackOptions {
             tp_size: opts.tp_size,
             embed_from: opts.embed_from.clone(),

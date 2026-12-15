@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_kv::PagedKvPool;
+use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
@@ -31,12 +31,13 @@ use tokenizers::Tokenizer;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
-use crate::pp_worker::PpCoordinator;
+use crate::pp_worker::{PpClusterGeometry, PpCoordinator};
 use crate::request::{
     CancellationToken, GenerateRequest, GenerationHandle, SamplingParams, TokenMaskProvider,
     VisionImageInput,
 };
 use crate::scheduler::ContinuousScheduler;
+use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 
 use self::pp_loop::pp_coordinator_loop;
 use self::rank_worker::rank_worker_main;
@@ -149,10 +150,13 @@ impl OnecatEngine {
             let (
                 pp_coord,
                 mut startup,
-                usable_kv_blocks,
-                usable_gdn_slots,
-                captured_buckets,
-                graph_max_kv_len,
+                PpClusterGeometry {
+                    usable_kv_blocks,
+                    usable_gdn_slots,
+                    num_prefix_slots,
+                    captured_buckets,
+                    graph_max_kv_len,
+                },
             ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
             plan.reconcile_context(&config, usable_kv_blocks)?;
             startup.kv_resident = ResidentKvSummary::from_post_load(
@@ -161,7 +165,7 @@ impl OnecatEngine {
                 0,
                 vec![usable_kv_blocks],
                 usable_gdn_slots,
-                0,
+                num_prefix_slots,
             );
             print_ready_and_kv_banner(&startup);
 
@@ -173,12 +177,16 @@ impl OnecatEngine {
                 ..EngineStats::default()
             }));
 
-            // Enable RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and Inkling-2.
-            let allow_prefix_reuse = plan.enable_prefix_cache && model_cfg.num_gdn_layers() == 0;
+            // Enable bit-exact RadixAttention prefix caching with dedicated Window-Ring + C2
+            // prefix tail snapshot slots (`[usable_gdn_slots + 1 .. + num_prefix_slots)`).
+            let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_prefix_slots);
+            let allow_prefix_reuse = plan.enable_prefix_cache
+                && (model_cfg.num_gdn_layers() == 0
+                    || (has_recurrent_prefix_state && num_prefix_slots > 0));
             plan.enable_prefix_cache = allow_prefix_reuse;
             let kv_pool = PagedKvPool::new(usable_kv_blocks, plan.block_size, allow_prefix_reuse)
                 .with_dcp_size(plan.dcp_size);
-            let scheduler = ContinuousScheduler::new(
+            let mut scheduler = ContinuousScheduler::new(
                 kv_pool,
                 usable_gdn_slots,
                 plan.max_concurrency,
@@ -191,7 +199,15 @@ impl OnecatEngine {
             )
             .with_vocab_size(model_cfg.vocab_size)
             .with_model_family(model_cfg.family)
+            .with_pp_stages(plan.pp_size)
             .with_spec_dynamic(plan.spec_dynamic);
+            if allow_prefix_reuse && has_recurrent_prefix_state && num_prefix_slots > 0 {
+                let policy = SparseCheckpointPolicy::sparse_default()
+                    .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
+                scheduler = scheduler
+                    .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots)
+                    .with_sparse_checkpoint_policy(policy);
+            }
 
             let coord_shared = Arc::clone(&shared);
             let coord_tok = Arc::clone(&tokenizer);

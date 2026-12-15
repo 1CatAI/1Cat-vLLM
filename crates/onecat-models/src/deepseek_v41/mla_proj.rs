@@ -2,11 +2,13 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Parallel Q/KV & Grouped `wo_a` Projections (Volta 80-SM Overlap).
 
 use anyhow::Result;
+use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
+    DeviceMutPtr, DevicePtr, OnecatDenseLinearExDesc, OnecatDtype, OnecatGemmFp8Desc,
+    OnecatQuantLayout, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 
 use crate::LinearWeight;
@@ -16,9 +18,9 @@ use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
 
 impl DeepseekV41Rank {
     /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
-    /// When all three weights execute on direct SM70 QPN8 HMMA884 (`M <= 64`, zero cuBLAS / zero
-    /// workspace), forks `wkv` (`N=512`, 16 CTAs) onto `shared_stream` in parallel with
-    /// `wq_a -> q_norm -> wq_b` on `stream` (100% disjoint outputs & CUDA-Graph capturable).
+    /// When `wq_a` and `wkv` are both FP8-QPN8 with matching `block_n/block_k` and `M <= 512`,
+    /// executes them as ONE fused Multi-Weight/Multi-Out SM70 HMMA884 kernel (zero `shared_stream`
+    /// fork/join events, 2x activation reuse, full 128-CTA V100 occupancy!).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mla_qkv_proj(
         &self,
@@ -26,13 +28,78 @@ impl DeepseekV41Rank {
         wq_a: &LinearWeight,
         q_norm: DevicePtr,
         wq_b: &LinearWeight,
+        idx_wq_b: Option<&LinearWeight>,
         wkv: &LinearWeight,
         num_tokens: i32,
         stream: OnecatStream,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
-        let parallel_kv = is_qpn8_direct(wkv, num_tokens)
+
+        let fused_q_kv = match (wq_a, wkv) {
+            (
+                LinearWeight::Fp8 {
+                    codes: qc,
+                    scales: qs,
+                    layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                    block_n: qbn,
+                    block_k: qbk,
+                    n: qn,
+                    k: qk,
+                },
+                LinearWeight::Fp8 {
+                    codes: kvc,
+                    scales: kvs,
+                    layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                    block_n: kvbn,
+                    block_k: kvbk,
+                    n: kvn,
+                    k: kvk,
+                },
+            ) if num_tokens <= 512
+                && qk == kvk
+                && (*qk % 128) == 0
+                && qbn == kvbn
+                && qbk == kvbk
+                && (*qbn % 32) == 0
+                && (*qbk % 16) == 0
+                && (*qn % 32) == 0
+                && (*kvn % 32) == 0 =>
+            {
+                let w_codes = [qc.as_ptr(), kvc.as_ptr()];
+                let w_scales = [qs.as_ptr(), kvs.as_ptr()];
+                let w_n = [*qn, *kvn];
+                let outputs = [self.d_q_latent.as_mut_ptr(), self.d_kv_latent.as_mut_ptr()];
+                ops_linear::dense_linear_ex(
+                    sess,
+                    &OnecatDenseLinearExDesc {
+                        a_fp16: self.d_block_in.as_ptr(),
+                        w_codes: w_codes.as_ptr(),
+                        w_scales: w_scales.as_ptr(),
+                        outputs: outputs.as_ptr(),
+                        w_n_list: w_n.as_ptr(),
+                        out_n_list: w_n.as_ptr(),
+                        workspace: ws_ptr.as_mut_ptr(),
+                        workspace_bytes: ws_bytes,
+                        num_weights: 2,
+                        num_outs: 2,
+                        m: num_tokens,
+                        k: *qk,
+                        block_n: *qbn,
+                        block_k: *qbk,
+                        weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
+                        layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                true
+            }
+            _ => false,
+        };
+
+        let parallel_kv = !fused_q_kv
+            && is_qpn8_direct(wkv, num_tokens)
             && is_qpn8_direct(wq_a, num_tokens)
             && is_qpn8_direct(wq_b, num_tokens);
 
@@ -45,23 +112,25 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf(&self.d_block_in),
                 DeviceMutPtr::from_buf(&self.d_kv_latent),
                 num_tokens,
-                DeviceMutPtr::null(),
-                0,
+                DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                self.d_shared_workspace.len(),
                 self.shared_stream.raw(),
             )?;
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
         }
 
-        linear_forward_fast(
-            wq_a,
-            sess,
-            DevicePtr::from_buf(&self.d_block_in),
-            DeviceMutPtr::from_buf(&self.d_q_latent),
-            num_tokens,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
+        if !fused_q_kv {
+            linear_forward_fast(
+                wq_a,
+                sess,
+                DevicePtr::from_buf(&self.d_block_in),
+                DeviceMutPtr::from_buf(&self.d_q_latent),
+                num_tokens,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+        }
         ops_norm::rms_norm_fp16(
             &OnecatRmsNormDesc {
                 input: self.d_q_latent.as_ptr(),
@@ -75,20 +144,83 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        linear_forward_fast(
-            wq_b,
-            sess,
-            DevicePtr::from_buf(&self.d_q_latent),
-            DeviceMutPtr::from_buf(&self.d_q_full),
-            num_tokens,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
+        let fused_wq_b_idx = match (wq_b, idx_wq_b) {
+            (
+                LinearWeight::Fp8 {
+                    codes: qc,
+                    scales: qs,
+                    layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                    block_n: qbn,
+                    block_k: qbk,
+                    n: qn,
+                    k: qk,
+                },
+                Some(LinearWeight::Fp8 {
+                    codes: ic,
+                    scales: isc,
+                    layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                    block_n: ibn,
+                    block_k: ibk,
+                    n: in_,
+                    k: ik,
+                }),
+            ) if num_tokens <= 512
+                && qk == ik
+                && (*qk % 128) == 0
+                && qbn == ibn
+                && qbk == ibk
+                && (*qbn % 32) == 0
+                && (*qbk % 16) == 0
+                && (*qn % 32) == 0
+                && (*in_ % 32) == 0 =>
+            {
+                let w_codes = [qc.as_ptr(), ic.as_ptr()];
+                let w_scales = [qs.as_ptr(), isc.as_ptr()];
+                let w_n = [*qn, *in_];
+                let outputs = [self.d_q_full.as_mut_ptr(), self.d_idx_q.as_mut_ptr()];
+                ops_linear::dense_linear_ex(
+                    sess,
+                    &OnecatDenseLinearExDesc {
+                        a_fp16: self.d_q_latent.as_ptr(),
+                        w_codes: w_codes.as_ptr(),
+                        w_scales: w_scales.as_ptr(),
+                        outputs: outputs.as_ptr(),
+                        w_n_list: w_n.as_ptr(),
+                        out_n_list: w_n.as_ptr(),
+                        workspace: ws_ptr.as_mut_ptr(),
+                        workspace_bytes: ws_bytes,
+                        num_weights: 2,
+                        num_outs: 2,
+                        m: num_tokens,
+                        k: *qk,
+                        block_n: *qbn,
+                        block_k: *qbk,
+                        weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
+                        layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                true
+            }
+            _ => false,
+        };
+        if !fused_wq_b_idx {
+            linear_forward_fast(
+                wq_b,
+                sess,
+                DevicePtr::from_buf(&self.d_q_latent),
+                DeviceMutPtr::from_buf(&self.d_q_full),
+                num_tokens,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+        }
 
         if parallel_kv {
             ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
-        } else {
+        } else if !fused_q_kv {
             linear_forward_fast(
                 wkv,
                 sess,
@@ -100,7 +232,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         }
-        Ok(())
+        Ok(fused_wq_b_idx)
     }
 
     /// Runs grouped low-rank output projection `wo_a`.
@@ -181,6 +313,45 @@ impl DeepseekV41Rank {
             }
         };
 
+        if (1..=48).contains(&num_tokens)
+            && self.local_o_groups == 2
+            && self.local_q_heads == 16
+            && (g_out & 31) == 0
+            && let LinearWeight::Fp8 {
+                codes,
+                scales,
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                block_n,
+                block_k,
+                k,
+                ..
+            } = *wo_a
+            && k == g_in
+            && (k % 128) == 0
+            && block_n > 0
+            && (block_n % 32) == 0
+            && (g_out % block_n) == 0
+            && block_k > 0
+            && (block_k % 16) == 0
+        {
+            let desc = OnecatGemmFp8Desc {
+                input: self.d_attn_out.as_ptr(),
+                weight_codes: codes.as_ptr(),
+                weight_scales: scales.as_ptr(),
+                bias: std::ptr::null(),
+                output: self.d_o_mid.as_mut_ptr(),
+                workspace: std::ptr::null_mut(),
+                workspace_bytes: 0,
+                m: num_tokens,
+                n: full_out_cols,
+                k,
+                block_n,
+                block_k,
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+            };
+            return ops_linear::gemm_fp8_grouped2_sm70(sess, &desc, stream);
+        }
+
         let parallel_groups = self.local_o_groups == 2 && is_qpn8_direct(wo_a, num_tokens);
 
         if num_tokens > 1
@@ -201,8 +372,8 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf_offset(&self.d_attn_out, in_group_bytes),
                     DeviceMutPtr::from_buf_offset(&self.d_q_full, out_group_bytes),
                     num_tokens,
-                    DeviceMutPtr::null(),
-                    0,
+                    DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                    self.d_shared_workspace.len(),
                     self.shared_stream.raw(),
                 )?;
                 ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -212,8 +383,8 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_attn_out),
                     DeviceMutPtr::from_buf(&self.d_q_full),
                     num_tokens,
-                    DeviceMutPtr::null(),
-                    0,
+                    ws_ptr,
+                    ws_bytes,
                     stream,
                 )?;
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
@@ -253,8 +424,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf_offset(&self.d_attn_out, (g_in as usize) * 2),
                 DeviceMutPtr::from_buf_offset(&self.d_o_mid, (g_out as usize) * 2),
                 1,
-                DeviceMutPtr::null(),
-                0,
+                DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                self.d_shared_workspace.len(),
                 self.shared_stream.raw(),
             )?;
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -264,8 +435,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf(&self.d_attn_out),
                 DeviceMutPtr::from_buf(&self.d_o_mid),
                 1,
-                DeviceMutPtr::null(),
-                0,
+                ws_ptr,
+                ws_bytes,
                 stream,
             )?;
             ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;

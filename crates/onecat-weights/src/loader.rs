@@ -220,7 +220,7 @@ impl WeightArena {
                     advise_dontneed(&file, file_off, this_len as u64);
                 } else if ple_evict && done + this_len > ple_retain_bytes {
                     // Stream-drop only the over-budget tail so reading large `.1cw` shards never
-                    // displaces resident PLE tables or retained weight pages mid-load.
+                    // displaces resident PLE/Engram tables or retained weight pages mid-load.
                     let evict_start = done.max(ple_retain_bytes);
                     let evict_len = (done + this_len) - evict_start;
                     advise_dontneed(
@@ -637,8 +637,8 @@ fn is_low_ram_cgroup() -> bool {
 }
 
 /// Computes the proportional over-budget tail bytes of this rank's `.1cw` file to evict from
-/// the OS page cache so host-resident PLE tables and OS safety headroom remain protected while
-/// keeping every fitting prefix page hot across restarts (RSI-0072).
+/// the OS page cache so host-resident PLE/Engram tables and OS safety headroom remain protected
+/// while keeping every fitting prefix page hot across restarts (RSI-0072).
 fn ple_evict_bytes_for_rank(
     mem: HostMemSnapshot,
     rank_file_total_bytes: u64,
@@ -676,15 +676,25 @@ fn ple_evict_bytes_for_rank(
 }
 
 fn compute_ple_evict_bytes(pack_dir: &Path, world_size: usize, this_rank_bytes: u64) -> u64 {
+    // Also protect host-resident Engram RAM slabs (`ONECAT_ENGRAM_LOCAL_ROWS` / `ONECAT_ENGRAM_SERVE`,
+    // ~47 GiB/node) from being pushed into swap by stale `.1cw` OS page cache after H2D finishes.
+    let engram_ram_active = std::env::var_os("ONECAT_ENGRAM_LOCAL_ROWS")
+        .is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ONECAT_ENGRAM_SERVE").is_some_and(|v| !v.is_empty());
     let ple_bytes = detect_ple_file_bytes(pack_dir);
-    if ple_bytes == 0 || this_rank_bytes == 0 {
+    let sidecar_bytes = if engram_ram_active {
+        ple_bytes.max(48 * 1024 * 1024 * 1024)
+    } else {
+        ple_bytes
+    };
+    if sidecar_bytes == 0 || this_rank_bytes == 0 {
         return 0;
     }
     let Some(mem) = read_host_mem_snapshot() else {
         return 0;
     };
     let rank_total_bytes = total_rank_file_bytes(pack_dir, world_size, this_rank_bytes);
-    ple_evict_bytes_for_rank(mem, rank_total_bytes, this_rank_bytes, ple_bytes)
+    ple_evict_bytes_for_rank(mem, rank_total_bytes, this_rank_bytes, sidecar_bytes)
 }
 
 #[cfg(test)]

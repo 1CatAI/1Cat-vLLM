@@ -30,6 +30,7 @@ pub struct ChatSseDriver {
     model: String,
     created: u64,
     include_usage: bool,
+    continuous_usage_stats: bool,
     return_token_ids: bool,
     parser: OutputStreamParser,
     sent_role: bool,
@@ -56,6 +57,7 @@ impl ChatSseDriver {
             model,
             created,
             include_usage,
+            continuous_usage_stats: false,
             return_token_ids: false,
             parser,
             sent_role: false,
@@ -72,6 +74,21 @@ impl ChatSseDriver {
     pub fn with_return_token_ids(mut self, enabled: bool) -> Self {
         self.return_token_ids = enabled;
         self
+    }
+
+    pub fn with_continuous_usage_stats(mut self, enabled: bool) -> Self {
+        self.continuous_usage_stats = enabled;
+        self
+    }
+
+    fn usage_if(&self, enabled: bool) -> Option<Usage> {
+        enabled.then(|| {
+            Usage::with_cache(
+                self.prompt_tokens,
+                self.cached_tokens,
+                self.completion_tokens,
+            )
+        })
     }
 
     pub fn push_token(
@@ -224,14 +241,9 @@ impl ChatSseDriver {
         }
         let logprobs = self.take_pending_logprobs();
         let token_ids = self.take_pending_token_ids();
-        if self.include_usage || logprobs.is_some() || token_ids.is_some() {
-            let usage = self.include_usage.then(|| {
-                Usage::with_cache(
-                    self.prompt_tokens,
-                    self.cached_tokens,
-                    self.completion_tokens,
-                )
-            });
+        let emit_usage = self.include_usage || self.continuous_usage_stats;
+        if emit_usage || logprobs.is_some() || token_ids.is_some() {
+            let usage = self.usage_if(emit_usage);
             let chunk = ChatCompletionChunk {
                 id: self.req_id.clone(),
                 object: "chat.completion.chunk",
@@ -348,7 +360,7 @@ impl ChatSseDriver {
                 token_ids,
                 finish_reason: None,
             }],
-            usage: None,
+            usage: self.usage_if(self.continuous_usage_stats),
         };
         if let Ok(s) = serde_json::to_string(&chunk) {
             out.push(s);
@@ -361,13 +373,7 @@ impl ChatSseDriver {
         } else {
             finish.as_openai_str()
         };
-        let usage = self.include_usage.then(|| {
-            Usage::with_cache(
-                self.prompt_tokens,
-                self.cached_tokens,
-                self.completion_tokens,
-            )
-        });
+        let usage = self.usage_if(self.include_usage || self.continuous_usage_stats);
         let logprobs = self.take_pending_logprobs();
         let token_ids = self.take_pending_token_ids();
         let chunk = ChatCompletionChunk {
@@ -559,6 +565,7 @@ pub(crate) struct CompletionSseMeta {
     pub(crate) model: String,
     pub(crate) created: u64,
     pub(crate) include_usage: bool,
+    pub(crate) continuous_usage_stats: bool,
     pub(crate) want_logprobs: bool,
     pub(crate) return_token_ids: bool,
     pub(crate) t_submit: Instant,
@@ -572,32 +579,12 @@ pub(crate) fn stream_completion_sse(
     guard: ActiveRequestGuard,
     meta: CompletionSseMeta,
 ) -> Response {
-    let CompletionSseMeta {
-        engine,
-        req_id,
-        model,
-        created,
-        include_usage,
-        want_logprobs,
-        return_token_ids,
-        t_submit,
-        prompt_len,
-        request_timeout,
-        span,
-    } = meta;
     struct SseCompState {
         handle: GenerationHandle,
-        engine: Arc<OnecatEngine>,
         guard: ActiveRequestGuard,
-        req_id: String,
-        model: String,
-        created: u64,
-        include_usage: bool,
-        want_logprobs: bool,
-        return_token_ids: bool,
+        meta: CompletionSseMeta,
         offset_tracker: CompletionOffsetTracker,
         pending: VecDeque<Event>,
-        t_submit: Instant,
         deadline: tokio::time::Instant,
         first_tok_t: Option<Instant>,
         last_tok_t: Option<Instant>,
@@ -605,30 +592,23 @@ pub(crate) fn stream_completion_sse(
         prompt_tokens: usize,
         cached_tokens: usize,
         completion_tokens: usize,
-        span: ActiveRequestSpan,
     }
 
+    let deadline = tokio::time::Instant::now() + meta.request_timeout;
+    let prompt_tokens = meta.prompt_len;
     let init = SseCompState {
         handle,
-        engine,
         guard,
-        req_id,
-        model,
-        created,
-        include_usage,
-        want_logprobs,
-        return_token_ids,
+        meta,
         offset_tracker: CompletionOffsetTracker::new(),
         pending: VecDeque::new(),
-        t_submit,
-        deadline: tokio::time::Instant::now() + request_timeout,
+        deadline,
         first_tok_t: None,
         last_tok_t: None,
         sent_done: false,
-        prompt_tokens: prompt_len,
+        prompt_tokens,
         cached_tokens: 0,
         completion_tokens: 0,
-        span,
     };
 
     let sse_stream = stream::unfold(init, |mut st| async move {
@@ -645,21 +625,22 @@ pub(crate) fn stream_completion_sse(
                     match st.last_tok_t {
                         None => {
                             st.first_tok_t = Some(now);
-                            let ttft = now.duration_since(st.t_submit);
+                            let ttft = now.duration_since(st.meta.t_submit);
                             st.guard.metrics().observe_ttft(ttft);
-                            st.span.record_prefill(ttft);
+                            st.meta.span.record_prefill(ttft);
                         }
                         Some(prev) => {
                             let tpot = now.duration_since(prev);
                             st.guard.metrics().observe_tpot(tpot);
-                            st.span.record_decode(tpot);
+                            st.meta.span.record_decode(tpot);
                         }
                     }
                     st.last_tok_t = Some(now);
                     st.prompt_tokens = tok.prompt_tokens;
                     st.cached_tokens = st.cached_tokens.max(tok.cached_tokens);
                     st.completion_tokens = tok.completion_tokens;
-                    st.span
+                    st.meta
+                        .span
                         .record_tokens(st.prompt_tokens, st.completion_tokens);
 
                     if tok
@@ -678,22 +659,23 @@ pub(crate) fn stream_completion_sse(
                     }
                     let finish_str = tok.finish_reason.map(FinishReason::as_openai_str);
                     let logprobs = st
+                        .meta
                         .want_logprobs
                         .then(|| {
                             format_completion_token_logprob_tracked(
-                                &st.engine,
+                                &st.meta.engine,
                                 &tok,
                                 &mut st.offset_tracker,
                             )
                         })
                         .flatten();
                     let token_ids =
-                        (st.return_token_ids && tok.token_id >= 0).then(|| vec![tok.token_id]);
+                        (st.meta.return_token_ids && tok.token_id >= 0).then(|| vec![tok.token_id]);
                     let chunk = CompletionResponse {
-                        id: st.req_id.clone(),
+                        id: st.meta.req_id.clone(),
                         object: "text_completion",
-                        created: st.created,
-                        model: st.model.clone(),
+                        created: st.meta.created,
+                        model: st.meta.model.clone(),
                         choices: vec![CompletionChoice {
                             text: tok.text_delta,
                             index: 0,
@@ -701,14 +683,20 @@ pub(crate) fn stream_completion_sse(
                             token_ids,
                             finish_reason: finish_str,
                         }],
-                        usage: None,
+                        usage: st.meta.continuous_usage_stats.then(|| {
+                            Usage::with_cache(
+                                st.prompt_tokens,
+                                st.cached_tokens,
+                                st.completion_tokens,
+                            )
+                        }),
                     };
                     if let Ok(payload) = serde_json::to_string(&chunk) {
                         st.pending.push_back(Event::default().data(payload));
                     }
                     if finish_str.is_some() {
                         if let Some(ft) = st.first_tok_t {
-                            let pf = ft.duration_since(st.t_submit);
+                            let pf = ft.duration_since(st.meta.t_submit);
                             let dec = st
                                 .last_tok_t
                                 .map_or(Duration::ZERO, |lt| lt.saturating_duration_since(ft));
@@ -718,12 +706,12 @@ pub(crate) fn stream_completion_sse(
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
                         st.guard.mark_ok();
-                        if st.include_usage {
+                        if st.meta.include_usage && !st.meta.continuous_usage_stats {
                             let usage_chunk = CompletionResponse {
-                                id: st.req_id.clone(),
+                                id: st.meta.req_id.clone(),
                                 object: "text_completion",
-                                created: st.created,
-                                model: st.model.clone(),
+                                created: st.meta.created,
+                                model: st.meta.model.clone(),
                                 choices: Vec::new(),
                                 usage: Some(Usage::with_cache(
                                     st.prompt_tokens,
@@ -740,7 +728,8 @@ pub(crate) fn stream_completion_sse(
                     }
                 }
                 Ok(None) => {
-                    st.span
+                    st.meta
+                        .span
                         .record_tokens(st.prompt_tokens, st.completion_tokens);
                     st.guard
                         .metrics()
@@ -759,7 +748,8 @@ pub(crate) fn stream_completion_sse(
                 }
                 Err(_) => {
                     st.handle.cancel();
-                    st.span
+                    st.meta
+                        .span
                         .record_tokens(st.prompt_tokens, st.completion_tokens);
                     st.guard
                         .metrics()

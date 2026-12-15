@@ -376,7 +376,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
     assert_eq!(p_q4.kernels.moe, "sm70_moe_fused_fp8_block");
     assert_eq!(p_q4.mtp_steps, 4);
 
-    // TP4 x PP4 DeepSeek-V4.1 MXFP4
+    // TP4 x PP4 DeepSeek-V4.1 MXFP4 (INT8 Group-64 KV + DCP=4 + Window Ring + Layer-20 Pruning)
     let cfg_pp4 = EngineConfig {
         tp_size: 4,
         pp_size: 4,
@@ -386,7 +386,8 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
     let p_v41 = SM70ExecutionPlan::resolve(&cfg_pp4, &hw4, &deepseek_v41_cfg()).unwrap();
     assert_eq!(p_v41.tp_size, 4);
     assert_eq!(p_v41.pp_size, 4);
-    assert_eq!(p_v41.kernels.attention, "flash_v100_mla_sm70");
+    assert_eq!(p_v41.dcp_size, 4);
+    assert_eq!(p_v41.kernels.attention, "flash_v100_mla_dcp_int8_sm70");
     assert_eq!(p_v41.kernels.moe, "sm70_moe_fused_mxfp4");
     assert_eq!(p_v41.mtp_steps, 5);
     assert!(p_v41.vram.num_kv_blocks >= 16);

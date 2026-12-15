@@ -12,6 +12,7 @@ use onecat_weights::{WeightArena, f16_to_f32, f32_to_f16};
 use serde_json::Value;
 use tracing::info;
 
+use crate::arch::VisionArch;
 use crate::tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights,
@@ -438,11 +439,13 @@ impl VisionTower {
 /// `preprocessor_config.json` (falling back cleanly to Qwen3.5 / Qwen4 defaults).
 #[derive(Debug, Clone, Copy)]
 pub struct VisionModelMetadata {
+    pub arch: VisionArch,
     pub patch_size: usize,
     pub temporal_patch_size: usize,
     pub merge_size: usize,
     pub min_pixels: usize,
     pub max_pixels: usize,
+    pub max_image_tokens: usize,
     pub vision_start_token_id: i32,
     pub vision_end_token_id: i32,
     pub image_token_id: i32,
@@ -451,11 +454,13 @@ pub struct VisionModelMetadata {
 impl Default for VisionModelMetadata {
     fn default() -> Self {
         Self {
+            arch: VisionArch::QwenVl,
             patch_size: 16,
             temporal_patch_size: 2,
             merge_size: 2,
             min_pixels: DEFAULT_MIN_PIXELS,
             max_pixels: DEFAULT_MAX_PIXELS,
+            max_image_tokens: 0,
             vision_start_token_id: DEFAULT_VISION_START_TOKEN_ID,
             vision_end_token_id: DEFAULT_VISION_END_TOKEN_ID,
             image_token_id: DEFAULT_IMAGE_TOKEN_ID,
@@ -467,6 +472,7 @@ impl VisionModelMetadata {
     pub fn from_model_dirs(model_dir: &Path, pack_dir: &Path) -> Self {
         let mut meta = Self::default();
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
+            meta.arch = VisionArch::from_config_json(&root);
             let vc = root.get("vision_config");
             if let Some(p) = vc.and_then(|v| v.get("patch_size")).and_then(Value::as_u64)
                 && p > 0
@@ -481,11 +487,21 @@ impl VisionModelMetadata {
                 meta.temporal_patch_size = t as usize;
             }
             if let Some(m) = vc
-                .and_then(|v| v.get("spatial_merge_size"))
+                .and_then(|v| {
+                    v.get("spatial_merge_size")
+                        .or_else(|| v.get("downsample_ratio"))
+                })
                 .and_then(Value::as_u64)
                 && m > 0
             {
                 meta.merge_size = m as usize;
+            }
+            if let Some(mt) = vc
+                .and_then(|v| v.get("max_image_tokens"))
+                .and_then(Value::as_u64)
+                && mt > 0
+            {
+                meta.max_image_tokens = mt as usize;
             }
             let tok_id = |key: &str| -> Option<i32> {
                 root.get(key)
@@ -493,6 +509,26 @@ impl VisionModelMetadata {
                     .and_then(Value::as_i64)
                     .map(|v| v as i32)
             };
+            if meta.arch == VisionArch::DeepSeekVl {
+                meta.temporal_patch_size = 1;
+                meta.vision_start_token_id = tok_id("vision_start_token_id").unwrap_or(-1);
+                meta.vision_end_token_id = tok_id("vision_end_token_id").unwrap_or(-1);
+                meta.image_token_id = tok_id("image_token_id")
+                    .unwrap_or(crate::deepseek_vit::DSV41_DEFAULT_IMAGE_TOKEN_ID);
+                if let Some(mp) = vc.and_then(|v| v.get("min_pixels")).and_then(Value::as_u64)
+                    && mp > 0
+                {
+                    meta.min_pixels = mp as usize;
+                } else {
+                    meta.min_pixels = crate::deepseek_vit::DSV41_DEFAULT_MIN_PIXELS;
+                }
+                if meta.max_image_tokens == 0 {
+                    meta.max_image_tokens = crate::deepseek_vit::DSV41_DEFAULT_MAX_IMAGE_TOKENS;
+                }
+                let cell = meta.patch_size * meta.merge_size;
+                meta.max_pixels = meta.max_image_tokens.saturating_mul(cell * cell);
+                return meta;
+            }
             if let Some(id) = tok_id("vision_start_token_id") {
                 meta.vision_start_token_id = id;
             }

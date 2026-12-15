@@ -51,8 +51,8 @@ OnecatStatus launch_moe_count_experts(const int32_t* expert_ids,
 
 OnecatStatus launch_moe_scatter_slots(const int32_t* expert_ids,
                                       int32_t* cursors, int32_t* perm,
-                                      int total_slots, int num_experts,
-                                      cudaStream_t cu_stream);
+                                      int32_t* inv_perm, int total_slots,
+                                      int num_experts, cudaStream_t cu_stream);
 
 OnecatStatus launch_moe_qpn_decode_fused(
     const half* hidden, const uint8_t* w13_qcodes, const uint8_t* w13_qscales,
@@ -73,5 +73,10 @@ OnecatStatus launch_moe_qpn_w13_k5120(
     half* act_buf, const int32_t* perm, const int32_t* gids,
     const int32_t* goff, int I, int top_k, int ngroups_max, float swiglu_limit,
     cudaStream_t cu_stream);
+
+OnecatStatus launch_v41_router_hmma_scores(
+    const half* x_fp16, const half* w_fp16, const float* bias_fp32,
+    float2* out_pairs, int32_t num_tokens, int32_t num_experts,
+    int32_t hidden_size, cudaStream_t cu_stream);
 
 }  // namespace onecat::sm70::moe_detail

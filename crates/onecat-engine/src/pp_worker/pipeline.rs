@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use onecat_models::StepInput;
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
-use onecat_models::{StepInput, VisionStepInput};
 
 use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, PrefetchedVerifyResult};
 use super::coordinator::{PpCoordinator, is_dsv41_eos};
@@ -13,8 +13,8 @@ use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
-    STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
+    PpStepWire, PpWireFrame, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame,
+    write_frame,
 };
 
 pub(super) type VerifyReplyTuple = (u32, Vec<i32>, Vec<i32>, Vec<i32>);
@@ -163,6 +163,8 @@ impl PpCoordinator {
             token_mask_bitmasks,
             want_logprobs,
             top_logprobs,
+            restore_state_copies: Vec::new(),
+            save_state_copies: Vec::new(),
             all_greedy: sub_all_greedy,
             seeds: indices.iter().map(|&i| base.seeds[i]).collect(),
             step_offset: base.step_offset,
@@ -212,7 +214,7 @@ impl PpCoordinator {
                 kv_copy_dst,
                 prefix_deltas,
             });
-            let payload = frame.encode();
+            let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
                 write_frame(sock, TAG_STEP, &payload).with_context(|| {
                     format!(
@@ -248,190 +250,8 @@ impl PpCoordinator {
         reassemble_standard_with_logprobs(indices.len(), &slices, &replies)
     }
 
-    /// Pipelines a single long prefill (`num_seqs == 1`, `num_tokens >= 2048`) as `num_chunks`
-    /// contiguous causal micro-chunks across all PP stages simultaneously (`Stage 0` executes
-    /// chunk `c+1` while `Stages 1..PP-1` process chunk `c`), cutting PP4 fill/drain bubbles.
-    pub(super) fn run_pipelined_prefill(
-        &mut self,
-        step: &PpStepWire,
-        use_dspark: bool,
-    ) -> Result<StageStepReply> {
-        let total = step.input.num_tokens as usize;
-        let num_chunks = self.pp_size.min(total / 1024).max(2);
-        let chunk = total.div_ceil(num_chunks);
-
-        let mut ranges = Vec::with_capacity(num_chunks);
-        let mut s = 0usize;
-        while s < total {
-            let e = (s + chunk).min(total);
-            ranges.push(s..e);
-            s = e;
-        }
-        let actual_chunks = ranges.len();
-
-        for (c_idx, range) in ranges.iter().enumerate() {
-            let len = range.end - range.start;
-            let last_pos = step.input.positions[range.end - 1];
-            let chunk_mrope = step
-                .input
-                .mrope_positions
-                .as_ref()
-                .and_then(|mp| mp.get(range.clone()).map(<[[i32; 3]]>::to_vec));
-            let mut chunk_vision_inputs = Vec::new();
-            for vi in &step.input.vision_inputs {
-                let mut any_in_chunk = false;
-                let mut rebased = Vec::with_capacity(vi.step_token_positions.len());
-                for &pos in &vi.step_token_positions {
-                    if pos >= range.start as i32 && pos < range.end as i32 {
-                        rebased.push(pos - range.start as i32);
-                        any_in_chunk = true;
-                    } else {
-                        rebased.push(-1);
-                    }
-                }
-                if any_in_chunk {
-                    chunk_vision_inputs.push(VisionStepInput {
-                        image: Arc::clone(&vi.image),
-                        video_frames: vi.video_frames.clone(),
-                        content_hash: vi.content_hash,
-                        grid_thw: vi.grid_thw,
-                        step_token_positions: rebased,
-                    });
-                }
-            }
-            let is_last = c_idx + 1 == actual_chunks;
-            let sub = PpStepWire {
-                input: StepInput {
-                    lora_adapter_ids: Vec::new(),
-                    token_ids: step.input.token_ids[range.clone()].to_vec(),
-                    positions: step.input.positions[range.clone()].to_vec(),
-                    slot_mapping: Vec::new(),
-                    block_table: step.input.block_table.clone(),
-                    max_blocks_per_seq: step.input.max_blocks_per_seq,
-                    seq_lens: vec![last_pos + 1],
-                    query_start_loc: vec![0, len as i32],
-                    state_slots: step.input.state_slots.clone(),
-                    reset_state_slots: if c_idx == 0 {
-                        step.input.reset_state_slots.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    logit_token_indices: vec![(len - 1) as i32],
-                    num_seqs: 1,
-                    num_tokens: len as i32,
-                    max_q_len: len as i32,
-                    max_kv_len: last_pos + 1,
-                    is_pure_decode: false,
-                    mtp_shifted_tokens: Vec::new(),
-                    mtp_seq_slots: Vec::new(),
-                    mtp_produces_output: Vec::new(),
-                    engram_prefix_seeds: if c_idx == 0 {
-                        step.input.engram_prefix_seeds.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    vision_inputs: chunk_vision_inputs,
-                    mrope_positions: chunk_mrope,
-                    rope_pos_deltas: step.input.rope_pos_deltas.clone(),
-                },
-                graph_bucket: None,
-                temperatures: step.temperatures.clone(),
-                top_ps: step.top_ps.clone(),
-                top_ks: step.top_ks.clone(),
-                min_ps: step.min_ps.clone(),
-                repetition_penalties: step.repetition_penalties.clone(),
-                presence_penalties: step.presence_penalties.clone(),
-                frequency_penalties: step.frequency_penalties.clone(),
-                logit_bias: if is_last {
-                    step.logit_bias.clone()
-                } else {
-                    Vec::new()
-                },
-                token_mask_bitmasks: if is_last {
-                    step.token_mask_bitmasks.clone()
-                } else {
-                    Vec::new()
-                },
-                want_logprobs: if is_last {
-                    step.want_logprobs.clone()
-                } else {
-                    Vec::new()
-                },
-                top_logprobs: if is_last {
-                    step.top_logprobs.clone()
-                } else {
-                    Vec::new()
-                },
-                all_greedy: step.all_greedy,
-                seeds: step.seeds.clone(),
-                step_offset: step.step_offset,
-            };
-
-            let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) = if c_idx == 0 {
-                self.take_maintenance()
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
-            let mode = if !is_last {
-                if use_dspark {
-                    STEP_MODE_PREFILL_DSPARK_CTX_ONLY
-                } else {
-                    STEP_MODE_STANDARD
-                }
-            } else if use_dspark {
-                STEP_MODE_PREFILL_DSPARK
-            } else {
-                STEP_MODE_STANDARD
-            };
-            let prefix_deltas = if c_idx == 0 {
-                self.take_prefix_deltas()
-            } else {
-                Vec::new()
-            };
-            let frame = Arc::new(PpWireFrame {
-                step: sub,
-                mode,
-                micro_batch_id: c_idx as u32,
-                commit_slots,
-                commit_accept_idx,
-                kv_copy_src,
-                kv_copy_dst,
-                prefix_deltas,
-            });
-            let payload = frame.encode();
-            for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
-                write_frame(sock, TAG_STEP, &payload).with_context(|| {
-                    format!(
-                        "failed sending pipelined prefill chunk {c_idx}/{actual_chunks} to PP stage {}",
-                        idx + 1
-                    )
-                })?;
-            }
-            let _ = self.stage0_pool.execute_local_step(frame)?;
-        }
-
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        let mut final_reply = None;
-        for c_idx in 0..actual_chunks {
-            let (tag, reply) = read_frame(last_sock).with_context(|| {
-                format!("failed reading pipelined prefill reply {c_idx}/{actual_chunks}")
-            })?;
-            if tag != TAG_TOKENS {
-                bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-            }
-            let decoded = StageStepReply::decode(&reply)?;
-            if c_idx + 1 == actual_chunks {
-                final_reply = Some(decoded);
-            }
-        }
-        final_reply.context("pipelined prefill returned no final reply")
-    }
-
     pub(super) fn send_and_run_stage0(&mut self, frame: Arc<PpWireFrame>) -> Result<()> {
-        let payload = frame.encode();
+        let payload = self.encode_frame_for_peers(&frame);
         for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
             write_frame(sock, TAG_STEP, &payload)
                 .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;
@@ -512,9 +332,6 @@ impl PpCoordinator {
         let b = step.input.num_seqs as usize;
         if !self.dspark_enabled
             || !step.input.is_pure_decode
-            || step.top_ks.iter().any(|&tk| tk > 64)
-            || step.has_token_masks()
-            || step.requests_logprobs()
             || b > DSPARK_MAX_CONCURRENCY
             || !step.input.reset_state_slots.is_empty()
         {
@@ -526,6 +343,10 @@ impl PpCoordinator {
                     step.input.state_slots[i] == seq.slot
                         && step.input.positions[i] == seq.pos
                         && step.input.token_ids[i] == seq.tok
+                        && step.top_ks.get(i).copied().unwrap_or(-1) <= 64
+                        && step.token_mask_bitmasks.get(i).is_none_or(Option::is_none)
+                        && !step.want_logprobs.get(i).copied().unwrap_or(false)
+                        && step.top_logprobs.get(i).copied().unwrap_or(0) == 0
                 });
                 if !matched {
                     return false;
@@ -535,11 +356,15 @@ impl PpCoordinator {
         true
     }
 
-    pub(super) fn known_blocks_for_seq(&self, step: &PpStepWire, orig_i: usize) -> Vec<i32> {
+    pub(super) fn known_blocks_for_seq<'a>(
+        &self,
+        step: &'a PpStepWire,
+        orig_i: usize,
+    ) -> &'a [i32] {
         let src_stride = step.input.max_blocks_per_seq as usize;
         let alloc_blks = (step.input.seq_lens[orig_i].max(0) as usize).div_ceil(self.block_size);
         let valid_blks = alloc_blks.min(src_stride);
-        step.input.block_table[orig_i * src_stride..orig_i * src_stride + valid_blks].to_vec()
+        &step.input.block_table[orig_i * src_stride..orig_i * src_stride + valid_blks]
     }
 
     pub(super) fn can_prelaunch_seq(
@@ -576,7 +401,7 @@ impl PpCoordinator {
     pub(super) fn build_verify_from_specs(
         &mut self,
         base: &PpStepWire,
-        specs: &[(usize, i32, i32, i32, Vec<i32>)],
+        specs: &[(usize, i32, i32, i32, &[i32])],
         verify_k: usize,
         reset_state_slots: Vec<i32>,
         step_offset: u64,
@@ -675,6 +500,7 @@ impl PpCoordinator {
                             slot,
                             self.staging_per_slot,
                             lblk,
+                            self.dcp_size,
                         )
                         .ok_or_else(|| {
                             anyhow::anyhow!(
@@ -748,6 +574,8 @@ impl PpCoordinator {
             token_mask_bitmasks: Vec::new(),
             want_logprobs: Vec::new(),
             top_logprobs: Vec::new(),
+            restore_state_copies: Vec::new(),
+            save_state_copies: Vec::new(),
             all_greedy: verify_all_greedy,
             seeds: specs.iter().map(|s| base.seeds[s.0]).collect(),
             step_offset,

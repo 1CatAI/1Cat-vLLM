@@ -633,6 +633,7 @@ impl ContinuousScheduler {
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
+        logprobs: Option<&[Option<TokenLogprobInfo>]>,
         is_dspark_round: bool,
         tokenizer: &Tokenizer,
     ) -> StepCommitStats {
@@ -662,21 +663,20 @@ impl ContinuousScheduler {
                 stats.mtp_verified_tokens += toks.len();
             }
 
-            let mut emitted = 0usize;
-            let mut finished = false;
-            {
+            let (mut emitted, mut finished) = (0usize, false);
+            if let Some(detok) = self.detok_states.get_mut(&meta.seq_id) {
                 let seq = &mut self.running[idx];
-                let detok = self.detok_states.get_mut(&meta.seq_id);
-                if let Some(detok) = detok {
-                    for &tok in toks {
-                        emitted += 1;
-                        stats.decode_tokens += 1;
-                        let item =
-                            Self::stage_token_for_seq(seq, tok, None, &self.eos_token_ids, max_ctx);
-                        if emit_deferred_token(detok, &item, tokenizer) {
-                            finished = true;
-                            break;
-                        }
+                for (tj, &tok) in toks.iter().enumerate() {
+                    emitted += 1;
+                    stats.decode_tokens += 1;
+                    let lp = (tj == 0)
+                        .then(|| logprobs.and_then(|v| v.get(i)).cloned().flatten())
+                        .flatten();
+                    let item =
+                        Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
+                    if emit_deferred_token(detok, &item, tokenizer) {
+                        finished = true;
+                        break;
                     }
                 }
             }

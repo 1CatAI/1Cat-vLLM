@@ -198,7 +198,11 @@ pub async fn chat_completions_handler(
 
     let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
-    let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
+    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+    let continuous_usage_stats = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.continuous_usage_stats);
     let parser_family = state.parser_family;
     let tool_schemas = parse_tools
         .then(|| ToolParamSchemaIndex::from_raw_tools(tools_slice))
@@ -215,7 +219,8 @@ pub async fn chat_completions_handler(
             );
             let driver =
                 ChatSseDriver::new(req_id, model, created, include_usage, prompt_len, parser)
-                    .with_return_token_ids(return_token_ids);
+                    .with_return_token_ids(return_token_ids)
+                    .with_continuous_usage_stats(continuous_usage_stats);
             return stream_chat_sse(
                 handles.remove(0),
                 guard,
@@ -439,7 +444,11 @@ pub async fn completions_handler(
     span.record_tokens(prompt_len, 0);
 
     let return_token_ids = req.return_token_ids.unwrap_or(false);
-    let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
+    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+    let continuous_usage_stats = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.continuous_usage_stats);
     let (req_logprobs, req_top_logprobs) = match req.logprobs {
         Some(lp) => lp.resolve(req.top_logprobs),
         None => (None, req.top_logprobs),
@@ -502,6 +511,7 @@ pub async fn completions_handler(
                     model,
                     created,
                     include_usage,
+                    continuous_usage_stats,
                     want_logprobs,
                     return_token_ids,
                     t_submit,

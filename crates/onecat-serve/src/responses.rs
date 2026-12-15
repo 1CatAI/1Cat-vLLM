@@ -473,7 +473,7 @@ pub async fn responses_handler(
                     (
                         p.prompt_tokens,
                         p.vision_images,
-                        Some(p.mrope_positions),
+                        (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
                         p.mrope_position_delta,
                     )
                 }

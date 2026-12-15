@@ -290,6 +290,48 @@ pub fn spec_markov_multi_step_bf16(
     Ok(())
 }
 
+/// Typed argument bundle for zero-CPU-sync greedy verify accept + coalesced draft metadata packing.
+#[derive(Debug, Copy, Clone)]
+pub struct SpecGreedyPackDraftMetaArgs {
+    pub verify_tokens: DevicePtr,
+    pub input_tokens: DevicePtr,
+    pub positions: DevicePtr,
+    pub state_slots: DevicePtr,
+    pub out_draft_meta: DeviceMutPtr,
+    pub actual_b: i32,
+    pub run_b: i32,
+    pub verify_k: i32,
+    pub draft_block_size: i32,
+    pub max_draft_batch: i32,
+    pub dummy_state_slot: i32,
+    pub noise_token_id: i32,
+}
+
+#[inline]
+pub fn spec_greedy_pack_draft_meta(
+    args: &SpecGreedyPackDraftMetaArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_greedy_pack_draft_meta(
+            args.verify_tokens.as_typed_ptr::<i32>(),
+            args.input_tokens.as_typed_ptr::<i32>(),
+            args.positions.as_typed_ptr::<i32>(),
+            args.state_slots.as_typed_ptr::<i32>(),
+            args.out_draft_meta.as_typed_mut_ptr::<i32>(),
+            args.actual_b,
+            args.run_b,
+            args.verify_k,
+            args.draft_block_size,
+            args.max_draft_batch,
+            args.dummy_state_slot,
+            args.noise_token_id,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 // ============================================================================
 // GPU-Fused Penalties, Bitmask, Sparse Top-K & Speculative Rejection Sampling
 // ============================================================================

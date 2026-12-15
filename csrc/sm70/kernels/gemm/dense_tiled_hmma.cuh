@@ -1362,7 +1362,9 @@ inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
       sk = 2;
     }
   } else {
-    if (base_ctas <= 40 && num_k64 >= 16) {
+    if (base_ctas <= 20 && num_k64 >= 32) {
+      sk = 8;
+    } else if (base_ctas <= 40 && num_k64 >= 16) {
       sk = 4;
     } else if (base_ctas <= 80 && num_k64 >= 16) {
       sk = 2;

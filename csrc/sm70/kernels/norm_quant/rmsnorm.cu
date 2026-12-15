@@ -842,3 +842,201 @@ extern "C" OnecatStatus onecat_add_fp16(const void* a, const void* b,
   }
   return check_kernel_launch("add_fp16_kernel");
 }
+
+namespace {
+
+__device__ __forceinline__ float pp_warp_max(float v) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+  }
+  return v;
+}
+
+__device__ __forceinline__ uint2 pp_f4_to_h4(float4 v, float inv_s) {
+  const half2 lo = __floats2half2_rn(v.x * inv_s, v.y * inv_s);
+  const half2 hi = __floats2half2_rn(v.z * inv_s, v.w * inv_s);
+  return make_uint2(*reinterpret_cast<const uint32_t*>(&lo),
+                    *reinterpret_cast<const uint32_t*>(&hi));
+}
+
+// Single-pass register-cached FP32 -> per-row FP16+FP32 scale packer (cols == 5120).
+__global__ __launch_bounds__(256, 4) void tensor_pack_fp32_to_fp16_5120_kernel(
+    const float* __restrict__ src_fp32, half* __restrict__ dst_fp16,
+    float* __restrict__ dst_scales, int32_t num_rows) {
+  __shared__ float s_wmax[8];
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= num_rows) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const float4* src4 = reinterpret_cast<const float4*>(
+      src_fp32 + static_cast<size_t>(row) * 5120u);
+  uint2* dst4 =
+      reinterpret_cast<uint2*>(dst_fp16 + static_cast<size_t>(row) * 5120u);
+
+  const float4 v0 = __ldg(src4 + tid);
+  const float4 v1 = __ldg(src4 + tid + 256);
+  const float4 v2 = __ldg(src4 + tid + 512);
+  const float4 v3 = __ldg(src4 + tid + 768);
+  const float4 v4 = __ldg(src4 + tid + 1024);
+
+  auto f4_amax = [](float4 v) -> float {
+    return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  };
+  float amax = fmaxf(fmaxf(fmaxf(f4_amax(v0), f4_amax(v1)),
+                           fmaxf(f4_amax(v2), f4_amax(v3))),
+                     f4_amax(v4));
+  amax = pp_warp_max(amax);
+  if (lane == 0) s_wmax[warp] = amax;
+  __syncthreads();
+  if (warp == 0) {
+    float g = (lane < 8) ? s_wmax[lane] : 0.0f;
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+      g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, mask));
+    }
+    if (lane == 0) s_wmax[0] = g;
+  }
+  __syncthreads();
+
+  const float gmax = s_wmax[0];
+  const float scale = (gmax > 0.0f && isfinite(gmax)) ? (gmax * (1.0f / 32768.0f)) : 0.0f;
+  const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+  if (tid == 0) dst_scales[row] = scale;
+
+  dst4[tid] = pp_f4_to_h4(v0, inv_s);
+  dst4[tid + 256] = pp_f4_to_h4(v1, inv_s);
+  dst4[tid + 512] = pp_f4_to_h4(v2, inv_s);
+  dst4[tid + 768] = pp_f4_to_h4(v3, inv_s);
+  dst4[tid + 1024] = pp_f4_to_h4(v4, inv_s);
+}
+
+// Generic per-row FP32 -> FP16+FP32 scale packer (cols % 4 == 0).
+__global__ __launch_bounds__(256, 4) void tensor_pack_fp32_to_fp16_gen_kernel(
+    const float* __restrict__ src_fp32, half* __restrict__ dst_fp16,
+    float* __restrict__ dst_scales, int32_t num_rows, int32_t cols) {
+  __shared__ float s_wmax[8];
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= num_rows) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t vec_cols = cols >> 2;
+  const float4* src4 = reinterpret_cast<const float4*>(
+      src_fp32 + static_cast<size_t>(row) * static_cast<size_t>(cols));
+  uint2* dst4 = reinterpret_cast<uint2*>(
+      dst_fp16 + static_cast<size_t>(row) * static_cast<size_t>(cols));
+
+  float amax = 0.0f;
+  for (int32_t i = tid; i < vec_cols; i += 256) {
+    const float4 v = __ldg(src4 + i);
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)),
+                             fmaxf(fabsf(v.z), fabsf(v.w))));
+  }
+  amax = pp_warp_max(amax);
+  if (lane == 0) s_wmax[warp] = amax;
+  __syncthreads();
+  if (warp == 0) {
+    float g = (lane < 8) ? s_wmax[lane] : 0.0f;
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+      g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, mask));
+    }
+    if (lane == 0) s_wmax[0] = g;
+  }
+  __syncthreads();
+
+  const float gmax = s_wmax[0];
+  const float scale = (gmax > 0.0f && isfinite(gmax)) ? (gmax * (1.0f / 32768.0f)) : 0.0f;
+  const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+  if (tid == 0) dst_scales[row] = scale;
+
+  for (int32_t i = tid; i < vec_cols; i += 256) {
+    dst4[i] = pp_f4_to_h4(__ldg(src4 + i), inv_s);
+  }
+}
+
+__global__ __launch_bounds__(256, 4) void tensor_unpack_fp16_scaled_to_fp32_kernel(
+    const half* __restrict__ src_fp16, const float* __restrict__ src_scales,
+    float* __restrict__ dst_fp32, int32_t num_rows, int32_t cols) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= num_rows) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t vec_cols = cols >> 2;
+  const float sc = __ldg(src_scales + row);
+  const uint2* src4 = reinterpret_cast<const uint2*>(
+      src_fp16 + static_cast<size_t>(row) * static_cast<size_t>(cols));
+  float4* dst4 = reinterpret_cast<float4*>(
+      dst_fp32 + static_cast<size_t>(row) * static_cast<size_t>(cols));
+
+  for (int32_t i = tid; i < vec_cols; i += 256) {
+    const uint2 h = __ldg(src4 + i);
+    const float2 lo = __half22float2(*reinterpret_cast<const half2*>(&h.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const half2*>(&h.y));
+    dst4[i] = make_float4(lo.x * sc, lo.y * sc, hi.x * sc, hi.y * sc);
+  }
+}
+
+}  // namespace
+
+extern "C" OnecatStatus onecat_tensor_pack_fp32_to_fp16_scaled(
+    const float* src_fp32, void* dst_fp16, float* dst_scales, int32_t num_rows,
+    int32_t cols, OnecatStream stream) {
+  if (num_rows < 0 || cols <= 0 || (cols & 3) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_tensor_pack_fp32_to_fp16_scaled: invalid dims");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_rows == 0) return ONECAT_OK;
+  if (src_fp32 == nullptr || dst_fp16 == nullptr || dst_scales == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_tensor_pack_fp32_to_fp16_scaled: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, "onecat_tensor_pack_fp32_to_fp16_scaled");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (cols == 5120) {
+    tensor_pack_fp32_to_fp16_5120_kernel<<<static_cast<unsigned>(num_rows), 256,
+                                           0, cu_stream>>>(
+        src_fp32, static_cast<half*>(dst_fp16), dst_scales, num_rows);
+  } else {
+    tensor_pack_fp32_to_fp16_gen_kernel<<<static_cast<unsigned>(num_rows), 256,
+                                          0, cu_stream>>>(
+        src_fp32, static_cast<half*>(dst_fp16), dst_scales, num_rows, cols);
+  }
+  return check_kernel_launch("tensor_pack_fp32_to_fp16_scaled");
+}
+
+extern "C" OnecatStatus onecat_tensor_unpack_fp16_scaled_to_fp32(
+    const void* src_fp16, const float* src_scales, float* dst_fp32,
+    int32_t num_rows, int32_t cols, OnecatStream stream) {
+  if (num_rows < 0 || cols <= 0 || (cols & 3) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_tensor_unpack_fp16_scaled_to_fp32: invalid dims");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_rows == 0) return ONECAT_OK;
+  if (src_fp16 == nullptr || src_scales == nullptr || dst_fp32 == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_tensor_unpack_fp16_scaled_to_fp32: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, "onecat_tensor_unpack_fp16_scaled_to_fp32");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  tensor_unpack_fp16_scaled_to_fp32_kernel<<<static_cast<unsigned>(num_rows),
+                                             256, 0, cu_stream>>>(
+      static_cast<const half*>(src_fp16), src_scales, dst_fp32, num_rows, cols);
+  return check_kernel_launch("tensor_unpack_fp16_scaled_to_fp32");
+}

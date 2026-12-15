@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use onecat_plan::model_config::ModelSources;
 use rayon::prelude::*;
 
+use super::engram_peer::EngramRamPool;
 use super::types::DSV41_ENGRAM_ROW_BYTES;
 
 pub(super) const DSV41_ENGRAM_CACHE_BITS: usize = 20;
@@ -174,6 +175,7 @@ impl EngramRowRamCache {
 pub(super) fn fill_engram_rows_cached(
     pread_pool: &EngramPreadPool,
     ram_cache_mu: &Mutex<EngramRowRamCache>,
+    ram_pool: &EngramRamPool,
     file: &Arc<File>,
     row_ids: &[u64],
     dst: &mut [u8],
@@ -187,7 +189,87 @@ pub(super) fn fill_engram_rows_cached(
         return Ok(());
     }
 
-    // 1. Check direct-mapped RAM cache & deduplicate unique misses!
+    let local_slab = ram_pool.local_slab.as_deref();
+
+    // Fast path (steady-state 100% RAM + IB peer): overlap parallel 16-thread local RAM gather
+    // directly into `dst` with 4-stripe parallel IB peer fetch for `rid >= split_row`!
+    // Keep decode/verify batches (`active_rows < 4096`, incl. C=32 M=48 = 1152 rows) on the
+    // 264 MB `ram_cache` path so hot peer rows avoid repeated IB RTT stalls.
+    if active_rows >= 4096
+        && let Some(slab) = local_slab
+        && let Some(peer) = ram_pool.peer.as_deref()
+        && slab.is_fully_loaded()
+        && slab.covers_range(0, peer.split_row)
+    {
+        let split_row = peer.split_row;
+        let dst_active = &mut dst[..active_bytes];
+        let (_, (peer_ids, peer_refs, mut peer_raw, peer_misses)) = pread_pool.0.join(
+            || {
+                dst_active
+                    .par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
+                    .zip(row_ids.par_iter())
+                    .for_each(|(out, &rid)| {
+                        if rid < split_row
+                            && let Some(hit) = slab.get_row(rid)
+                        {
+                            out.copy_from_slice(hit);
+                        }
+                    });
+            },
+            || {
+                let mut peer_map: HashMap<u64, usize> = HashMap::with_capacity(active_rows / 2);
+                let mut peer_ids: Vec<u64> = Vec::with_capacity(active_rows / 2);
+                let mut peer_refs: Vec<(usize, usize)> = Vec::with_capacity(active_rows / 2);
+                for (idx, &rid) in row_ids.iter().enumerate() {
+                    if rid >= split_row {
+                        let u_idx = match peer_map.entry(rid) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let id = peer_ids.len();
+                                e.insert(id);
+                                peer_ids.push(rid);
+                                id
+                            }
+                        };
+                        peer_refs.push((idx, u_idx));
+                    }
+                }
+                let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+                let peer_misses = if peer_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    peer.fetch_rows(&peer_ids, &mut peer_raw)
+                };
+                (peer_ids, peer_refs, peer_raw, peer_misses)
+            },
+        );
+        if !peer_misses.is_empty() {
+            let mut disk_pos: Vec<(usize, u64)> = peer_misses
+                .into_iter()
+                .map(|p_idx| (p_idx, peer_ids[p_idx]))
+                .collect();
+            disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
+            let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
+            let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+            pread_pool.read_rows(file, &sorted_ids, &mut disk_raw)?;
+            for (d_idx, &(p_idx, _)) in disk_pos.iter().enumerate() {
+                let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
+                let dst_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
+                peer_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
+                    .copy_from_slice(&disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+            }
+        }
+        for &(dst_idx, p_idx) in &peer_refs {
+            let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
+            let dst_off = dst_idx * DSV41_ENGRAM_ROW_BYTES;
+            dst_active[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
+                .copy_from_slice(&peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+        }
+        return Ok(());
+    }
+
+    // 1. Tier 0 (wait-free local 44 GiB RAM slab) -> Tier 1 (1M direct-mapped gap cache),
+    //    deduplicating remaining unique misses.
     let mut miss_positions: Vec<(usize, u64)> = Vec::new();
     let mut unique_map: HashMap<u64, usize> = HashMap::new();
     let mut unique_ids: Vec<u64> = Vec::new();
@@ -196,7 +278,12 @@ pub(super) fn fill_engram_rows_cached(
             .lock()
             .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
         for (idx, &rid) in row_ids.iter().enumerate() {
-            if let Some(hit) = cache.get(rid) {
+            if let Some(slab) = local_slab
+                && let Some(hit) = slab.get_row(rid)
+            {
+                let off = idx * DSV41_ENGRAM_ROW_BYTES;
+                dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
+            } else if let Some(hit) = cache.get(rid) {
                 let off = idx * DSV41_ENGRAM_ROW_BYTES;
                 dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
             } else {
@@ -213,25 +300,68 @@ pub(super) fn fill_engram_rows_cached(
         return Ok(());
     }
 
-    // 2. Sort unique missing row_ids ascending for optimal OS page-cache / NFS read-ahead.
-    unique_ids.sort_unstable();
-    for (pos, &rid) in unique_ids.iter().enumerate() {
-        unique_map.insert(rid, pos);
+    // 2. Split unique misses into Tier 2 (remote IB peer RAM slab) and Tier 3 (disk pread).
+    let mut miss_raw = vec![0u8; unique_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+    let mut disk_pos: Vec<(usize, u64)> = Vec::new();
+    let mut peer_pos: Vec<usize> = Vec::new();
+    let mut peer_ids: Vec<u64> = Vec::new();
+
+    if let Some(peer) = ram_pool.peer.as_deref() {
+        for (u_idx, &rid) in unique_ids.iter().enumerate() {
+            if rid >= peer.split_row {
+                peer_pos.push(u_idx);
+                peer_ids.push(rid);
+            } else {
+                disk_pos.push((u_idx, rid));
+            }
+        }
+        if !peer_ids.is_empty() {
+            let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+            let peer_misses = peer.fetch_rows(&peer_ids, &mut peer_raw);
+            let mut miss_iter = peer_misses.iter().copied().peekable();
+            let mut cache = ram_cache_mu
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
+            for (p_idx, &u_idx) in peer_pos.iter().enumerate() {
+                if miss_iter.peek().copied() == Some(p_idx) {
+                    miss_iter.next();
+                    disk_pos.push((u_idx, peer_ids[p_idx]));
+                } else {
+                    let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
+                    let row_bytes = &peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES];
+                    cache.put(peer_ids[p_idx], row_bytes);
+                    let dst_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
+                    miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(row_bytes);
+                }
+            }
+        }
+    } else {
+        disk_pos.reserve(unique_ids.len());
+        for (u_idx, &rid) in unique_ids.iter().enumerate() {
+            disk_pos.push((u_idx, rid));
+        }
     }
 
-    let mut miss_raw = vec![0u8; unique_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-    pread_pool.read_rows(file, &unique_ids, &mut miss_raw)?;
-
-    // 3. Populate RAM cache and scatter into destination buffer.
-    {
+    // 3. Tier 3: Sort remaining disk misses ascending for optimal OS/SSD read-ahead, then
+    //    populate Tier 1 RAM cache ONLY with disk-read rows (reserving it for the ~6% gap!).
+    if !disk_pos.is_empty() {
+        disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
+        let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
+        let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+        pread_pool.read_rows(file, &sorted_ids, &mut disk_raw)?;
         let mut cache = ram_cache_mu
             .lock()
             .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
-        for (u_idx, &rid) in unique_ids.iter().enumerate() {
-            let src_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
-            cache.put(rid, &miss_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+        for (d_idx, &(u_idx, rid)) in disk_pos.iter().enumerate() {
+            let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
+            let row_bytes = &disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES];
+            cache.put(rid, row_bytes);
+            let dst_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
+            miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(row_bytes);
         }
     }
+
+    // 4. Scatter resolved rows into destination buffer.
     for &(dst_idx, rid) in &miss_positions {
         let u_idx = unique_map[&rid];
         let src_off = u_idx * DSV41_ENGRAM_ROW_BYTES;

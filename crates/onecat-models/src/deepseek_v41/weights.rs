@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 per-stage layer weight binding and SM70 QPN / QPN8 prepacking.
 
+use std::path::Path;
+
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
@@ -8,29 +10,140 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
     OnecatStream, Session,
 };
-use onecat_weights::WeightArena;
+use onecat_weights::{
+    SafetensorsSource, SourceDtype, WeightArena, WeightSource, bf16_to_f32, f16_to_f32,
+};
 
 use crate::LinearWeight;
 
 use super::EngramChannel;
 use super::engram::load_engram_gpu_weights;
 use super::types::{
-    CompressorWeights, DeepseekV41Layer, MhcWeights, MlaIndexerWeights, MoeWeights,
-    dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source, dsv41_kv_source_of,
-    prepack_fp8_qpn8_in_place,
+    CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
+    MoeWeights, dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source,
+    dsv41_kv_source_of, dsv41_uses_cand_pruning, prepack_fp8_qpn8_in_place,
 };
+
+pub(super) struct StageKvTopology {
+    pub(super) comp_cache_ratios: Vec<i32>,
+    pub(super) kv_source_to_slot: Vec<(usize, usize)>,
+    pub(super) import_kv_source: Option<(usize, i32, usize, usize)>,
+    pub(super) import_topk: bool,
+    pub(super) export_kv_source: Option<(usize, i32)>,
+    pub(super) export_topk: bool,
+    pub(super) has_cand_source_stage: bool,
+    pub(super) has_cand_consumer_stage: bool,
+    pub(super) export_cand_blocks: bool,
+    pub(super) import_cand_blocks: bool,
+}
+
+impl StageKvTopology {
+    pub(super) fn resolve(start_layer: usize, end_layer: usize, total_layers: usize) -> Self {
+        let mut comp_cache_ratios = Vec::new();
+        let mut kv_source_to_slot = Vec::new();
+        let import_kv_source = if start_layer > 0
+            && dsv41_compress_ratio(start_layer) > 0
+            && !dsv41_is_kv_source(start_layer)
+        {
+            dsv41_kv_source_of(start_layer).map(|src_l| {
+                let r = dsv41_compress_ratio(src_l);
+                let slot = comp_cache_ratios.len();
+                comp_cache_ratios.push(r);
+                kv_source_to_slot.push((src_l, slot));
+                (src_l, r, slot, slot)
+            })
+        } else {
+            None
+        };
+        let import_topk = start_layer > 0
+            && dsv41_compress_ratio(start_layer) > 0
+            && !dsv41_is_index_source(start_layer);
+        let export_kv_source = if end_layer < total_layers
+            && dsv41_compress_ratio(end_layer) > 0
+            && !dsv41_is_kv_source(end_layer)
+        {
+            dsv41_kv_source_of(end_layer).map(|src_l| (src_l, dsv41_compress_ratio(src_l)))
+        } else {
+            None
+        };
+        let export_topk = end_layer < total_layers
+            && dsv41_compress_ratio(end_layer) > 0
+            && !dsv41_is_index_source(end_layer);
+        let has_cand_source_stage =
+            start_layer <= DSV41_CAND_SOURCE_LAYER && DSV41_CAND_SOURCE_LAYER < end_layer;
+        let has_cand_consumer_stage = (start_layer..end_layer).any(dsv41_uses_cand_pruning);
+        let export_cand_blocks = end_layer < total_layers
+            && end_layer > DSV41_CAND_SOURCE_LAYER
+            && (end_layer..total_layers).any(dsv41_uses_cand_pruning);
+        let import_cand_blocks = start_layer > DSV41_CAND_SOURCE_LAYER
+            && (has_cand_consumer_stage || export_cand_blocks);
+        Self {
+            comp_cache_ratios,
+            kv_source_to_slot,
+            import_kv_source,
+            import_topk,
+            export_kv_source,
+            export_topk,
+            has_cand_source_stage,
+            has_cand_consumer_stage,
+            export_cand_blocks,
+            import_cand_blocks,
+        }
+    }
+}
 
 pub(super) struct BoundStageLayers {
     pub(super) layers: Vec<DeepseekV41Layer>,
+    pub(super) owned_bias_vl: Vec<DeviceBuffer>,
     pub(super) num_c2_states: usize,
     pub(super) local_idx_heads: i32,
     pub(super) idx_dim: i32,
+}
+
+fn load_bias_vl_from_safetensors(
+    sess: &Session,
+    sf: &SafetensorsSource,
+    name: &str,
+    stream: OnecatStream,
+) -> Result<Option<DeviceBuffer>> {
+    let Some(meta) = sf.meta(name) else {
+        return Ok(None);
+    };
+    let raw = sf.read_tensor_vec(name)?;
+    let vals: Vec<f32> = match meta.dtype {
+        SourceDtype::F32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect(),
+        SourceDtype::Bf16 => raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(|c| bf16_to_f32(u16::from_le_bytes(c)))
+            .collect(),
+        SourceDtype::F16 => raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(|c| f16_to_f32(u16::from_le_bytes(c)))
+            .collect(),
+        _ => return Ok(None),
+    };
+    let buf = sess.alloc_buffer(vals.len() * 4)?;
+    buf.copy_from_host_slice(&vals, stream)?;
+    Ok(Some(buf))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bind_stage_layers(
     sess: &Session,
     arena: &WeightArena,
+    model_dir: &Path,
     start_layer: usize,
     end_layer: usize,
     rank: usize,
@@ -44,6 +157,12 @@ pub(super) fn bind_stage_layers(
     stream: OnecatStream,
 ) -> Result<BoundStageLayers> {
     let mut layers = Vec::with_capacity(end_layer - start_layer);
+    let mut owned_bias_vl: Vec<DeviceBuffer> = Vec::new();
+    let sf_fallback = if !model_dir.as_os_str().is_empty() && model_dir.is_dir() {
+        SafetensorsSource::open(model_dir).ok()
+    } else {
+        None
+    };
     let mut num_c2_states = 0usize;
     let mut local_idx_heads: i32 = 8;
     let mut idx_dim: i32 = 128;
@@ -154,6 +273,18 @@ pub(super) fn bind_stage_layers(
 
         let gate_weight = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.weight"))?.1);
         let gate_bias = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.bias"))?.1);
+        let bias_vl_name = format!("{lp}.ffn.gate.bias_vl");
+        let gate_bias_vl = if let Some((_, ptr)) = arena.get_opt(&bias_vl_name) {
+            Some(DevicePtr::from_raw(ptr))
+        } else if let Some(sf) = sf_fallback.as_ref()
+            && let Some(buf) = load_bias_vl_from_safetensors(sess, sf, &bias_vl_name, stream)?
+        {
+            let ptr = DevicePtr::from_buf(&buf);
+            owned_bias_vl.push(buf);
+            Some(ptr)
+        } else {
+            None
+        };
         let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
         let w13_codes = DevicePtr::from_raw(w13_codes_raw);
         let w13_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
@@ -176,6 +307,7 @@ pub(super) fn bind_stage_layers(
         let moe = MoeWeights {
             gate_weight,
             gate_bias,
+            gate_bias_vl,
             w13_codes,
             w13_scales,
             w13_gscales,
@@ -220,6 +352,7 @@ pub(super) fn bind_stage_layers(
 
     Ok(BoundStageLayers {
         layers,
+        owned_bias_vl,
         num_c2_states,
         local_idx_heads,
         idx_dim,

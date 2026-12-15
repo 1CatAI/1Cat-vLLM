@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "moe_fused_common.cuh"
+#include "moe_mxfp4_prefill_bm64.cuh"
 
 namespace {
 
@@ -16,6 +17,7 @@ using onecat::sm70::moe_detail::launch_moe_qpn_decode_fused;
 using onecat::sm70::moe_detail::launch_moe_qpn_route_small_or_mid;
 using onecat::sm70::moe_detail::launch_moe_qpn_w13_k5120;
 using onecat::sm70::moe_detail::launch_moe_scatter_slots;
+using onecat::sm70::moe_detail::launch_v41_router_hmma_scores;
 using onecat::sm70::moe_detail::qpn_dequant8_tm;
 using onecat::sm70::moe_detail::qpn_e8m0_to_half2;
 
@@ -122,21 +124,22 @@ __global__ void moe_qpn_build_mtiles_kernel(const int32_t* __restrict__ goff,
 // Decode & Mid-batch K=5120 Fused Gate+Up + Clipped SwiGLU + Route Weight
 // (256 threads = 4 warps gate + 4 warps up sharing SMEM activation chunks).
 
-__global__ __launch_bounds__(192, 2) void moe_qpn_w2_mid_i576_kernel(
+template <int K, int W2SK>
+__global__ __launch_bounds__(W2SK * 32, 2) void moe_qpn_w2_mid_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ act_slots,
     half* __restrict__ down_slots, const int32_t* __restrict__ perm,
     const int32_t* __restrict__ gids, const int32_t* __restrict__ goff, int N) {
-  constexpr int K = 576;
-  constexpr int W2SK = 6;
   constexpr int MMAX = 8;
-  constexpr int G = K >> 4;       // 36
-  constexpr int GW = G / W2SK;    // 6
-  constexpr int SG = G >> 1;      // 18
-  constexpr int SGW = GW >> 1;    // 3
-  constexpr int XROW = K + 8;     // 584
-  constexpr int PIECES = K >> 3;  // 72
-  constexpr int XPT = 3;
+  constexpr int G = K >> 4;
+  constexpr int GW = G / W2SK;
+  constexpr int SG = G >> 1;
+  constexpr int SGW = GW >> 1;
+  constexpr int XROW = K + 8;
+  constexpr int PIECES = K >> 3;
+  constexpr int BLOCK = W2SK * 32;
+  constexpr int XPT = (MMAX * PIECES) / BLOCK;
+  static_assert((MMAX * PIECES) % BLOCK == 0, "XPT must divide evenly");
 
   const int grp = static_cast<int>(blockIdx.x);
   const int beg = goff[grp];
@@ -181,7 +184,7 @@ __global__ __launch_bounds__(192, 2) void moe_qpn_w2_mid_i576_kernel(
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < XPT; ++i) {
-      const int idx = tid + i * 192;
+      const int idx = tid + i * BLOCK;
       const int row = idx / PIECES;
       const int pc = idx % PIECES;
       *reinterpret_cast<uint4*>(&xs[row][pc * 8]) =
@@ -242,25 +245,33 @@ __global__ __launch_bounds__(192, 2) void moe_qpn_w2_mid_i576_kernel(
 
 // Prefill V7: Unified Volta HMMA884 QPN MXFP4 GEMM for BOTH W13 (IsW13=true:
 // gathers x[perm[pos]/topk] -> gate_up[pos, 2*I]) and W2 (IsW13=false: reads
-// act_sorted[pos] -> down_slots[perm[pos], H]). Uses BM=32, BN=128, WM=1, WN=4,
-// MB=4, BK=64, 128 threads, LB=4, <=96 regs, 0 spills, software-pipelined QPN
-// weight prefetch (55-75+ TFLOP/s on SM70!).
-template <int WM, int WN, int BK, bool IsW13>
-__global__ __launch_bounds__(32 * WM * WN, (WM == 1) ? 5 : 2) void moe_qpn_pf_v7_gemm_kernel(
+// act_sorted[pos] -> down_slots[pos or perm[pos], H]).
+// MB=8 (WM=1, WN=4, BM=64, BN=128, 128 threads, 4 CTAs/SM): loads & dequants
+// each weight ONCE across all 64 rows (16 HMMAs/dequant, 2x less weight BW &
+// dequant ALU!) and stages output through bank-free SMEM for 128B coalesced stores.
+template <int WM, int WN, int MB, int BK, bool IsW13, bool ContigOut>
+__global__ __launch_bounds__(32 * WM * WN, (WM == 1) ? 4 : 2)
+void moe_qpn_pf_v7_gemm_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ src_act,
     half* __restrict__ dst_out, const int32_t* __restrict__ perm,
     const int32_t* __restrict__ gids, const int32_t* __restrict__ goff,
     const int32_t* __restrict__ tile_grp, const int32_t* __restrict__ tile_base,
     const int32_t* __restrict__ tile_cnt, int N, int K, int topk) {
-  constexpr int MB = 4;
-  constexpr int BM_W = 32;
+  constexpr int BM_W = MB * 8;
   constexpr int BM = WM * BM_W;
   constexpr int THREADS = 32 * WM * WN;
   constexpr int AS_STRIDE = BK + 8;
   constexpr int SG_STEP = BK / 32;
+  constexpr int VECS_PER_ROW = BK / 8;
+  constexpr int TOTAL_VECS = BM * VECS_PER_ROW;
+  constexpr int VECS_PER_T = (TOTAL_VECS + THREADS - 1) / THREADS;
+  constexpr int VECS_PER_SGI = (VECS_PER_T + SG_STEP - 1) / SG_STEP;
+  static_assert(VECS_PER_SGI <= 2, "moe_qpn_pf_v7_gemm_kernel VECS_PER_SGI<=2");
 
-  const int t_idx = static_cast<int>(blockIdx.x);
+  // N-tiles on blockIdx.x, M-tiles on blockIdx.y so all N-tiles of the same
+  // expert run concurrently and share activations in L2 (9x W13 / 40x W2).
+  const int t_idx = static_cast<int>(blockIdx.y);
   if (t_idx >= *tile_cnt) return;
   const int grp = tile_grp[t_idx];
   const int base = tile_base[t_idx];
@@ -272,39 +283,46 @@ __global__ __launch_bounds__(32 * WM * WN, (WM == 1) ? 5 : 2) void moe_qpn_pf_v7
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int wid = tid >> 5;
-  const int wm = wid / WN;
+  const int m_off = (WM == 1) ? 0 : ((wid / WN) * BM_W);
   const int wn = wid % WN;
 
   const int n_tiles = N >> 5;
-  const int tn = static_cast<int>(blockIdx.y) * WN + wn;
-  const int m_off = wm * BM_W;
+  const int tn = static_cast<int>(blockIdx.x) * WN + wn;
   const int w_rows = min(BM_W, max(0, rows - m_off));
   const bool valid = (tn < n_tiles) && (w_rows > 0);
   const int safe_tn = valid ? tn : 0;
 
   __shared__ __align__(16) half As[2][BM][AS_STRIDE];
   __shared__ const half* xrows[BM];
-  __shared__ int32_t out_rows[BM];
+  __shared__ int32_t out_rows[(IsW13 || ContigOut) ? 1 : BM];
+  __shared__ int32_t s_meta[3];
 
+  if (tid == 0) {
+    s_meta[0] = beg + base;
+    s_meta[1] = rows;
+    s_meta[2] = e;
+  }
   if (tid < BM) {
     if (tid < rows) {
       const int pos = beg + base + tid;
       if constexpr (IsW13) {
         const int s = perm[pos];
         xrows[tid] = src_act + static_cast<size_t>(s / topk) * K;
-        out_rows[tid] = pos;
       } else {
         xrows[tid] = src_act + static_cast<size_t>(pos) * K;
-        out_rows[tid] = perm[pos];
+        if constexpr (!ContigOut) {
+          out_rows[tid] = perm[pos];
+        }
       }
     } else {
       xrows[tid] = nullptr;
-      out_rows[tid] = 0;
+      if constexpr (!IsW13 && !ContigOut) {
+        out_rows[tid] = 0;
+      }
     }
   }
   __syncthreads();
 
-  const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int G = K >> 4;
   const int SG = G >> 1;
@@ -315,10 +333,6 @@ __global__ __launch_bounds__(32 * WM * WN, (WM == 1) ? 5 : 2) void moe_qpn_pf_v7
   const uint8_t* sb0 =
       qscales + (static_cast<size_t>(e) * n_tiles + safe_tn) * SG * 32 + lane;
 
-  constexpr int VECS_PER_ROW = BK / 8;
-  constexpr int TOTAL_VECS = BM * VECS_PER_ROW;
-  constexpr int VECS_PER_T = (TOTAL_VECS + THREADS - 1) / THREADS;
-
   float c0[MB][8];
 #pragma unroll
   for (int m = 0; m < MB; ++m) {
@@ -328,38 +342,34 @@ __global__ __launch_bounds__(32 * WM * WN, (WM == 1) ? 5 : 2) void moe_qpn_pf_v7
     }
   }
 
-  auto load_a_regs = [&](int k_off, uint4 (&regs)[VECS_PER_T]) {
-#pragma unroll
-    for (int v = 0; v < VECS_PER_T; ++v) {
-      const int idx = tid + v * THREADS;
-      if (idx < TOTAL_VECS) {
-        const int ar = idx / VECS_PER_ROW;
-        const int ac = (idx % VECS_PER_ROW) * 8;
-        const half* ptr = xrows[ar];
-        regs[v] = (ptr != nullptr && (k_off + ac < K))
-                      ? __ldg(reinterpret_cast<const uint4*>(ptr + k_off + ac))
-                      : make_uint4(0, 0, 0, 0);
-      }
+  auto load_a_one = [&](int k_off, int v) -> uint4 {
+    const int idx = tid + v * THREADS;
+    if (v < VECS_PER_T && idx < TOTAL_VECS) {
+      const int ar = idx / VECS_PER_ROW;
+      const int ac = (idx % VECS_PER_ROW) * 8;
+      const half* ptr = xrows[ar];
+      return (ptr != nullptr && (k_off + ac < K))
+                 ? __ldg(reinterpret_cast<const uint4*>(ptr + k_off + ac))
+                 : make_uint4(0, 0, 0, 0);
     }
+    return make_uint4(0, 0, 0, 0);
   };
-  auto store_a_smem = [&](int buf, const uint4 (&regs)[VECS_PER_T]) {
-#pragma unroll
-    for (int v = 0; v < VECS_PER_T; ++v) {
-      const int idx = tid + v * THREADS;
-      if (idx < TOTAL_VECS) {
-        const int ar = idx / VECS_PER_ROW;
-        const int ac = (idx % VECS_PER_ROW) * 8;
-        *reinterpret_cast<uint4*>(&As[buf][ar][ac]) = regs[v];
-      }
+  auto store_a_one = [&](int buf, int v, const uint4& val) {
+    const int idx = tid + v * THREADS;
+    if (v < VECS_PER_T && idx < TOTAL_VECS) {
+      const int ar = idx / VECS_PER_ROW;
+      const int ac = (idx % VECS_PER_ROW) * 8;
+      *reinterpret_cast<uint4*>(&As[buf][ar][ac]) = val;
     }
   };
 
-  uint4 a_pre[VECS_PER_T];
-  load_a_regs(0, a_pre);
-  store_a_smem(0, a_pre);
-  uint2 qa0_n = valid ? __ldg(cb0) : make_uint2(0, 0);
-  uint2 qa1_n = valid ? __ldg(cb0 + 32) : make_uint2(0, 0);
-  uint8_t sa_n = valid ? __ldg(sb0) : 0u;
+#pragma unroll
+  for (int v = 0; v < VECS_PER_T; ++v) {
+    store_a_one(0, v, load_a_one(0, v));
+  }
+  uint2 qa0 = valid ? __ldg(cb0) : make_uint2(0, 0);
+  uint2 qa1 = valid ? __ldg(cb0 + 32) : make_uint2(0, 0);
+  uint8_t sa = valid ? __ldg(sb0) : 0u;
   cb0 += 64;
   sb0 += 32;
   __syncthreads();
@@ -368,103 +378,188 @@ __global__ __launch_bounds__(32 * WM * WN, (WM == 1) ? 5 : 2) void moe_qpn_pf_v7
   const int n_ksteps = (K + BK - 1) / BK;
 
   for (int ks = 0; ks < n_ksteps; ++ks) {
-    // Issue non-blocking global LDG for next K-tile BEFORE HMMA loop;
-    // STS to SMEM happens AFTER all 64 HMMAs complete (overlaps HBM latency!).
-    if (ks + 1 < n_ksteps) load_a_regs((ks + 1) * BK, a_pre);
-
 #pragma unroll
     for (int sgi = 0; sgi < SG_STEP; ++sgi) {
       const int sg = ks * SG_STEP + sgi;
-      if (sg >= SG) break;
       const int k_loc = sgi * 32;
-      const uint2 qa0 = qa0_n, qa1 = qa1_n;
-      const uint8_t scba = sa_n;
-      if (sg + 1 < SG && valid) {
-        qa0_n = __ldg(cb0);
-        qa1_n = __ldg(cb0 + 32);
-        sa_n = __ldg(sb0);
-        cb0 += 64;
-        sb0 += 32;
+      uint4 a_reg = make_uint4(0, 0, 0, 0);
+      if (ks + 1 < n_ksteps) {
+        a_reg = load_a_one((ks + 1) * BK, sgi * VECS_PER_SGI);
       }
-      if (valid) {
-        const half2 sca = qpn_e8m0_to_half2(scba);
+      half2 sca{};
+      if (sg < SG && valid) {
+        sca = qpn_e8m0_to_half2(sa);
+        const half* as_base = &As[cur_buf][m_off + r][k_loc];
         half2 b0, b1, b2, b3;
+        uint4 a_buf[MB];
         qpn_dequant8_tm(qa0.x, sca, b0, b1, b2, b3);
 #pragma unroll
         for (int mb = 0; mb < MB; ++mb) {
-          const uint4 a01 = *reinterpret_cast<const uint4*>(
-              &As[cur_buf][m_off + r + mb * 8][k_loc + 0]);
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a01.x, a01.y,
+          a_buf[mb] = *reinterpret_cast<const uint4*>(
+              as_base + mb * 8 * AS_STRIDE);
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].x, a_buf[mb].y,
                                *reinterpret_cast<const uint32_t*>(&b0),
                                *reinterpret_cast<const uint32_t*>(&b1));
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a01.z, a01.w,
+        }
+#pragma unroll
+        for (int mb = 0; mb < MB; ++mb) {
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].z, a_buf[mb].w,
                                *reinterpret_cast<const uint32_t*>(&b2),
                                *reinterpret_cast<const uint32_t*>(&b3));
         }
         qpn_dequant8_tm(qa0.y, sca, b0, b1, b2, b3);
 #pragma unroll
         for (int mb = 0; mb < MB; ++mb) {
-          const uint4 a23 = *reinterpret_cast<const uint4*>(
-              &As[cur_buf][m_off + r + mb * 8][k_loc + 8]);
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a23.x, a23.y,
+          a_buf[mb] = *reinterpret_cast<const uint4*>(
+              as_base + mb * 8 * AS_STRIDE + 8);
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].x, a_buf[mb].y,
                                *reinterpret_cast<const uint32_t*>(&b0),
                                *reinterpret_cast<const uint32_t*>(&b1));
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a23.z, a23.w,
+        }
+#pragma unroll
+        for (int mb = 0; mb < MB; ++mb) {
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].z, a_buf[mb].w,
                                *reinterpret_cast<const uint32_t*>(&b2),
                                *reinterpret_cast<const uint32_t*>(&b3));
         }
+        if (sg + 1 < SG) {
+          qa0 = __ldg(cb0);
+          sa = __ldg(sb0);
+        }
+      }
+      if (ks + 1 < n_ksteps) {
+        store_a_one(cur_buf ^ 1, sgi * VECS_PER_SGI, a_reg);
+      }
+      if constexpr (VECS_PER_SGI >= 2) {
+        if (ks + 1 < n_ksteps) {
+          a_reg = load_a_one((ks + 1) * BK, sgi * VECS_PER_SGI + 1);
+        }
+      }
+      if (sg < SG && valid) {
+        const half* as_base = &As[cur_buf][m_off + r][k_loc + 16];
+        half2 b0, b1, b2, b3;
+        uint4 a_buf[MB];
         qpn_dequant8_tm(qa1.x, sca, b0, b1, b2, b3);
 #pragma unroll
         for (int mb = 0; mb < MB; ++mb) {
-          const uint4 a01 = *reinterpret_cast<const uint4*>(
-              &As[cur_buf][m_off + r + mb * 8][k_loc + 16]);
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a01.x, a01.y,
+          a_buf[mb] = *reinterpret_cast<const uint4*>(
+              as_base + mb * 8 * AS_STRIDE);
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].x, a_buf[mb].y,
                                *reinterpret_cast<const uint32_t*>(&b0),
                                *reinterpret_cast<const uint32_t*>(&b1));
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a01.z, a01.w,
+        }
+#pragma unroll
+        for (int mb = 0; mb < MB; ++mb) {
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].z, a_buf[mb].w,
                                *reinterpret_cast<const uint32_t*>(&b2),
                                *reinterpret_cast<const uint32_t*>(&b3));
         }
         qpn_dequant8_tm(qa1.y, sca, b0, b1, b2, b3);
 #pragma unroll
         for (int mb = 0; mb < MB; ++mb) {
-          const uint4 a23 = *reinterpret_cast<const uint4*>(
-              &As[cur_buf][m_off + r + mb * 8][k_loc + 24]);
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a23.x, a23.y,
+          a_buf[mb] = *reinterpret_cast<const uint4*>(
+              as_base + mb * 8 * AS_STRIDE + 8);
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].x, a_buf[mb].y,
                                *reinterpret_cast<const uint32_t*>(&b0),
                                *reinterpret_cast<const uint32_t*>(&b1));
-          ONECAT_QPN_MMA_8N8K4(c0[mb], a23.z, a23.w,
+        }
+#pragma unroll
+        for (int mb = 0; mb < MB; ++mb) {
+          ONECAT_QPN_MMA_8N8K4(c0[mb], a_buf[mb].z, a_buf[mb].w,
                                *reinterpret_cast<const uint32_t*>(&b2),
                                *reinterpret_cast<const uint32_t*>(&b3));
+        }
+        if (sg + 1 < SG) {
+          qa1 = __ldg(cb0 + 32);
+          cb0 += 64;
+          sb0 += 32;
+        }
+      }
+      if constexpr (VECS_PER_SGI >= 2) {
+        if (ks + 1 < n_ksteps) {
+          store_a_one(cur_buf ^ 1, sgi * VECS_PER_SGI + 1, a_reg);
         }
       }
     }
 
     if (ks + 1 < n_ksteps) {
-      store_a_smem(cur_buf ^ 1, a_pre);
       __syncthreads();
       cur_buf ^= 1;
     }
   }
 
-  if (valid) {
-    const float ep_sc = gscales[e] * 16384.0f;
+  const int beg_base_ep = s_meta[0];
+  const int rows_ep = s_meta[1];
+  const int e_ep = s_meta[2];
+  const int qp_ep = (lane >> 2) & 3;
+  const int wid_ep = tid >> 5;
+  const int wn_ep = wid_ep % WN;
+  const int m_off_ep = (WM == 1) ? 0 : ((wid_ep / WN) * BM_W);
+
+  // Coalesced 128-bit SMEM-staged epilogue when BK >= 64 (reuses As[] with 0 extra SMEM!).
+  if constexpr (BK >= 64 && WN == 4 && (IsW13 || ContigOut)) {
+    constexpr int CS_STRIDE = 136;  // 128 + 8 bank-free padding; BM*136 <= 2*BM*72
+    __syncthreads();
+    half* cs = &As[0][0][0];
+    if (valid) {
+      const float ep_sc = gscales[e_ep] * 16384.0f;
+      const int row_a = (lane & 1) + ((lane & 16) ? 4 : 0);
+      const int col_a = (lane & 2);
+      const int c_loc = wn_ep * 32 + qp_ep * 8;
+#pragma unroll
+      for (int mb = 0; mb < MB; ++mb) {
+        const int r0 = m_off_ep + mb * 8 + row_a;
+        const int r2 = r0 + 2;
+        if (r0 < rows_ep) {
+          half* dst = cs + r0 * CS_STRIDE + c_loc;
+          *reinterpret_cast<half2*>(dst + col_a) =
+              __floats2half2_rn(c0[mb][0] * ep_sc, c0[mb][1] * ep_sc);
+          *reinterpret_cast<half2*>(dst + col_a + 4) =
+              __floats2half2_rn(c0[mb][4] * ep_sc, c0[mb][5] * ep_sc);
+        }
+        if (r2 < rows_ep) {
+          half* dst = cs + r2 * CS_STRIDE + c_loc;
+          *reinterpret_cast<half2*>(dst + col_a) =
+              __floats2half2_rn(c0[mb][2] * ep_sc, c0[mb][3] * ep_sc);
+          *reinterpret_cast<half2*>(dst + col_a + 4) =
+              __floats2half2_rn(c0[mb][6] * ep_sc, c0[mb][7] * ep_sc);
+        }
+      }
+    }
+    __syncthreads();
+    const int bn_base = static_cast<int>(blockIdx.x) * 128;
+    const int n_vecs = rows_ep * 16;
+    for (int idx = tid; idx < n_vecs; idx += THREADS) {
+      const int ar = idx >> 4;
+      const int ac = (idx & 15) * 8;
+      if (bn_base + ac < N) {
+        *reinterpret_cast<uint4*>(
+            dst_out + static_cast<size_t>(beg_base_ep + ar) * N + bn_base +
+            ac) = *reinterpret_cast<const uint4*>(cs + ar * CS_STRIDE + ac);
+      }
+    }
+  } else if (valid) {
+    const float ep_sc = gscales[e_ep] * 16384.0f;
     const int row_a = (lane & 1) + ((lane & 16) ? 4 : 0);
     const int col_a = (lane & 2);
-    const int nb0 = tn * 32 + qp * 8;
+    const int nb0 = (static_cast<int>(blockIdx.x) * WN + wn_ep) * 32 + qp_ep * 8;
 #pragma unroll
     for (int mb = 0; mb < MB; ++mb) {
-      const int r0 = m_off + mb * 8 + row_a;
+      const int r0 = m_off_ep + mb * 8 + row_a;
       const int r2 = r0 + 2;
-      if (r0 < rows) {
-        half* dst = dst_out + static_cast<size_t>(out_rows[r0]) * N + nb0;
+      if (r0 < rows_ep) {
+        const int dst_r0 =
+            (IsW13 || ContigOut) ? (beg_base_ep + r0) : out_rows[r0];
+        half* dst = dst_out + static_cast<size_t>(dst_r0) * N + nb0;
         *reinterpret_cast<half2*>(dst + col_a) =
             __floats2half2_rn(c0[mb][0] * ep_sc, c0[mb][1] * ep_sc);
         *reinterpret_cast<half2*>(dst + col_a + 4) =
             __floats2half2_rn(c0[mb][4] * ep_sc, c0[mb][5] * ep_sc);
       }
-      if (r2 < rows) {
-        half* dst = dst_out + static_cast<size_t>(out_rows[r2]) * N + nb0;
+      if (r2 < rows_ep) {
+        const int dst_r2 =
+            (IsW13 || ContigOut) ? (beg_base_ep + r2) : out_rows[r2];
+        half* dst = dst_out + static_cast<size_t>(dst_r2) * N + nb0;
         *reinterpret_cast<half2*>(dst + col_a) =
             __floats2half2_rn(c0[mb][2] * ep_sc, c0[mb][3] * ep_sc);
         *reinterpret_cast<half2*>(dst + col_a + 4) =
@@ -511,11 +606,13 @@ __global__ __launch_bounds__(128, 8) void moe_qpn_swiglu_prob_kernel(
   }
 }
 
-// Coalesced vectorized route-sum: sums top_k FP16 slots + optional FP16 shared
+// Coalesced vectorized route-sum: sums top_k FP16 slots (optionally gathered
+// via `inv_perm` from contiguous sorted W2 output) + optional FP16 shared
 // expert output into FP32 output[M, H] with ZERO atomics.
 __global__ __launch_bounds__(256) void moe_qpn_route_sum_fp32_kernel(
-    const half* __restrict__ down_slots, const half* __restrict__ shared_fp16,
-    float* __restrict__ out_f32, int num_tokens, int top_k, int hidden_size) {
+    const half* __restrict__ down_slots, const int32_t* __restrict__ inv_perm,
+    const half* __restrict__ shared_fp16, float* __restrict__ out_f32,
+    int num_tokens, int top_k, int hidden_size) {
   const int col4 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int col = col4 * 4;
   if (col >= hidden_size) return;
@@ -525,8 +622,12 @@ __global__ __launch_bounds__(256) void moe_qpn_route_sum_fp32_kernel(
     float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const size_t base_slot = static_cast<size_t>(tok) * top_k;
     for (int k = 0; k < top_k; ++k) {
-      const uint2 u = *reinterpret_cast<const uint2*>(
-          down_slots + (base_slot + k) * hidden_size + col);
+      const int32_t row_idx =
+          (inv_perm != nullptr) ? __ldg(inv_perm + base_slot + k)
+                                : static_cast<int32_t>(base_slot + k);
+      if (row_idx < 0) continue;
+      const uint2 u = __ldg(reinterpret_cast<const uint2*>(
+          down_slots + static_cast<size_t>(row_idx) * hidden_size + col));
       const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
       const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
       sum.x += a.x;
@@ -535,8 +636,8 @@ __global__ __launch_bounds__(256) void moe_qpn_route_sum_fp32_kernel(
       sum.w += b.y;
     }
     if (shared_fp16 != nullptr) {
-      const uint2 u = *reinterpret_cast<const uint2*>(
-          shared_fp16 + static_cast<size_t>(tok) * hidden_size + col);
+      const uint2 u = __ldg(reinterpret_cast<const uint2*>(
+          shared_fp16 + static_cast<size_t>(tok) * hidden_size + col));
       const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
       const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
       sum.x += a.x;
@@ -563,10 +664,10 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   OnecatStatus st = ONECAT_OK;
 
   // Fast 3-launch decode & mid-batch verify path (M <= 64, S <= 384, H=5120,
-  // I=576): ZERO cudaMemsetAsync, ZERO down_slots HBM traffic, ZERO separate
-  // route_sum launch! Preserves exact M <= 8 kernel for bit-exact C=1 parity.
+  // I in {576, 640}): ZERO cudaMemsetAsync, ZERO down_slots HBM traffic, ZERO
+  // separate SwiGLU or route_sum launch!
   const bool use_fused_route_w2 =
-      (H == 5120 && I == 576) &&
+      (H == 5120 && (I == 576 || I == 640)) &&
       ((M <= 8 && S <= 64) || (M <= 64 && S <= 384 && E <= 512));
   if (use_fused_route_w2) {
     return launch_moe_qpn_decode_fused(
@@ -577,7 +678,8 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   }
 
   // Mid-batch & Prefill workspace partitioning.
-  const bool use_mid = (M <= 192 && H == 5120 && I == 576);
+  const bool use_mid = (M <= 192 && H == 5120 && (I == 576 || I == 640));
+  const bool use_inv_perm = (!use_mid && !(S <= 64 || (S <= 512 && E <= 512)));
   const int max_tiles = (S + 31) / 32 + ngroups_max;
   const size_t act_bytes =
       align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
@@ -595,6 +697,7 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
       static_cast<size_t>(ngroups_max + 1) * sizeof(int32_t), 256u);
   const size_t perm_bytes =
       align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
+  const size_t inv_perm_bytes = use_inv_perm ? perm_bytes : 0u;
   const size_t mtile_bytes =
       use_mid ? 0u
               : (2u * align_up_size(
@@ -602,7 +705,8 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
                           256u) +
                  256u);
   const size_t need = act_bytes + down_bytes + counts_bytes + cursors_bytes +
-                      gids_bytes + goff_bytes + perm_bytes + mtile_bytes;
+                      gids_bytes + goff_bytes + perm_bytes + inv_perm_bytes +
+                      mtile_bytes;
   if (ws_bytes < need) {
     char msg[256];
     std::snprintf(msg, sizeof(msg),
@@ -628,7 +732,11 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   off += goff_bytes;
   auto* perm = reinterpret_cast<int32_t*>(ws + off);
   off += perm_bytes;
-
+  int32_t* inv_perm = nullptr;
+  if (use_inv_perm) {
+    inv_perm = reinterpret_cast<int32_t*>(ws + off);
+    off += inv_perm_bytes;
+  }
 
   // Route planning (small vs mid vs wide).
   if (S <= 64 || (S <= 512 && E <= 512)) {
@@ -650,7 +758,8 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
     st = check_kernel_launch("moe_qpn_compact_prefix_kernel");
     if (st != ONECAT_OK) return st;
 
-    st = launch_moe_scatter_slots(expert_ids, cursors, perm, S, E, cu_stream);
+    st = launch_moe_scatter_slots(expert_ids, cursors, perm, inv_perm, S, E,
+                                  cu_stream);
     if (st != ONECAT_OK) return st;
   }
 
@@ -662,10 +771,16 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
 
     const dim3 grid_w2(static_cast<unsigned>(ngroups_max),
                        static_cast<unsigned>(H >> 5));
-    moe_qpn_w2_mid_i576_kernel<<<grid_w2, 192, 0, cu_stream>>>(
-        w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-        goff, H);
-    st = check_kernel_launch("moe_qpn_w2_mid_i576_kernel");
+    if (I == 576) {
+      moe_qpn_w2_mid_kernel<576, 6><<<grid_w2, 192, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+          goff, H);
+    } else {
+      moe_qpn_w2_mid_kernel<640, 10><<<grid_w2, 320, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+          goff, H);
+    }
+    st = check_kernel_launch("moe_qpn_w2_mid_kernel");
     if (st != ONECAT_OK) return st;
   } else {
     const size_t tg_bytes =
@@ -681,7 +796,8 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
         "moe_qpn cudaMemsetAsync(tile_cnt)");
     if (st != ONECAT_OK) return st;
 
-    const bool use_bm64 = (S >= 48 * E);
+    const bool use_bm64 =
+        use_inv_perm && (S >= 16 * E) && ((H % 64) == 0) && ((I % 64) == 0);
     if (use_bm64) {
       moe_qpn_build_mtiles_kernel<64>
           <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
@@ -690,18 +806,13 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
       if (st != ONECAT_OK) return st;
 
       const int mt64 = (S + 63) / 64 + ngroups_max;
-      const dim3 grid_w13(static_cast<unsigned>(mt64),
-                          static_cast<unsigned>((((2 * I) >> 5) + 3) / 4));
-      if ((H % 64) == 0) {
-        moe_qpn_pf_v7_gemm_kernel<2, 4, 64, true><<<grid_w13, 256, 0, cu_stream>>>(
-            w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
-      } else {
-        moe_qpn_pf_v7_gemm_kernel<2, 4, 32, true><<<grid_w13, 256, 0, cu_stream>>>(
-            w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
-      }
-      st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w13_64)");
+      const dim3 grid_w13(static_cast<unsigned>((((2 * I) >> 5) + 3) / 4),
+                          static_cast<unsigned>(mt64));
+      onecat::sm70::moe_detail::moe_qpn_pf_v8_bm64_kernel<true>
+          <<<grid_w13, 128, 0, cu_stream>>>(
+              w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm,
+              gids, goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
+      st = check_kernel_launch("moe_qpn_pf_v8_bm64_kernel(w13)");
       if (st != ONECAT_OK) return st;
 
       moe_qpn_swiglu_prob_kernel<<<static_cast<unsigned>(S), 128, 0, cu_stream>>>(
@@ -709,18 +820,13 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
       st = check_kernel_launch("moe_qpn_swiglu_prob_kernel");
       if (st != ONECAT_OK) return st;
 
-      const dim3 grid_w2(static_cast<unsigned>(mt64),
-                         static_cast<unsigned>(((H >> 5) + 3) / 4));
-      if ((I % 64) == 0) {
-        moe_qpn_pf_v7_gemm_kernel<2, 4, 64, false><<<grid_w2, 256, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-      } else {
-        moe_qpn_pf_v7_gemm_kernel<2, 4, 32, false><<<grid_w2, 256, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-      }
-      st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w2_64)");
+      const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
+                         static_cast<unsigned>(mt64));
+      onecat::sm70::moe_detail::moe_qpn_pf_v8_bm64_kernel<false>
+          <<<grid_w2, 128, 0, cu_stream>>>(
+              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm,
+              gids, goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+      st = check_kernel_launch("moe_qpn_pf_v8_bm64_kernel(w2)");
       if (st != ONECAT_OK) return st;
     } else {
       moe_qpn_build_mtiles_kernel<32>
@@ -729,14 +835,14 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
       st = check_kernel_launch("moe_qpn_build_mtiles_kernel(32)");
       if (st != ONECAT_OK) return st;
 
-      const dim3 grid_w13(static_cast<unsigned>(max_tiles),
-                          static_cast<unsigned>((((2 * I) >> 5) + 3) / 4));
+      const dim3 grid_w13(static_cast<unsigned>((((2 * I) >> 5) + 3) / 4),
+                          static_cast<unsigned>(max_tiles));
       if ((H % 64) == 0) {
-        moe_qpn_pf_v7_gemm_kernel<1, 4, 64, true><<<grid_w13, 128, 0, cu_stream>>>(
+        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, true, true><<<grid_w13, 128, 0, cu_stream>>>(
             w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
             goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
       } else {
-        moe_qpn_pf_v7_gemm_kernel<1, 4, 32, true><<<grid_w13, 128, 0, cu_stream>>>(
+        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, true, true><<<grid_w13, 128, 0, cu_stream>>>(
             w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
             goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
       }
@@ -748,16 +854,28 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
       st = check_kernel_launch("moe_qpn_swiglu_prob_kernel");
       if (st != ONECAT_OK) return st;
 
-      const dim3 grid_w2(static_cast<unsigned>(max_tiles),
-                         static_cast<unsigned>(((H >> 5) + 3) / 4));
+      const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
+                         static_cast<unsigned>(max_tiles));
       if ((I % 64) == 0) {
-        moe_qpn_pf_v7_gemm_kernel<1, 4, 64, false><<<grid_w2, 128, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+        if (use_inv_perm) {
+          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, false, true><<<grid_w2, 128, 0, cu_stream>>>(
+              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+        } else {
+          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, false, false><<<grid_w2, 128, 0, cu_stream>>>(
+              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+        }
       } else {
-        moe_qpn_pf_v7_gemm_kernel<1, 4, 32, false><<<grid_w2, 128, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+        if (use_inv_perm) {
+          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, false, true><<<grid_w2, 128, 0, cu_stream>>>(
+              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+        } else {
+          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, false, false><<<grid_w2, 128, 0, cu_stream>>>(
+              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+        }
       }
       st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w2)");
       if (st != ONECAT_OK) return st;
@@ -772,7 +890,7 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   const dim3 grid_sum(static_cast<unsigned>(ceil_div(H / 4, 256)),
                       static_cast<unsigned>(std::min(M, 65535)));
   moe_qpn_route_sum_fp32_kernel<<<grid_sum, 256, 0, cu_stream>>>(
-      down_slots, shared_fp16, out_f32, M, top_k, H);
+      down_slots, inv_perm, shared_fp16, out_f32, M, top_k, H);
   return check_kernel_launch("moe_qpn_route_sum_fp32_kernel");
 }
 
@@ -1176,7 +1294,7 @@ static OnecatStatus moe_mxfp4_qpn_forward_impl(
           (static_cast<size_t>(intermediate_size +
                                std::max(hidden_size, 2 * intermediate_size)) *
                sizeof(half) +
-           12u) +
+           16u) +
       64u;
   int max_chunk = num_tokens;
   if (num_tokens > 8 && workspace_bytes > fixed_meta) {
@@ -1318,19 +1436,27 @@ extern "C" OnecatStatus onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(
   const auto* wh = static_cast<const half*>(desc->w_fp16);
   auto* pairs = reinterpret_cast<float2*>(desc->ws_scores_fp32);
 
-  if ((hidden_size & 255) == 0) {
+  OnecatStatus st = ONECAT_OK;
+  if (num_tokens <= 64 && (hidden_size & 255) == 0 && (num_experts & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(xh) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(wh) & 15u) == 0u)) {
+    st = launch_v41_router_hmma_scores(xh, wh, desc->bias_fp32, pairs,
+                                       num_tokens, num_experts, hidden_size,
+                                       cu_stream);
+  } else if ((hidden_size & 255) == 0) {
     const dim3 g1(static_cast<unsigned>(num_experts),
                   static_cast<unsigned>(
                       std::min(ceil_div(num_tokens, 8), 65535)));
     v41_router_gemv_scores_kernel<<<g1, 128, 0, cu_stream>>>(
         xh, wh, desc->bias_fp32, pairs, num_tokens, num_experts, hidden_size);
+    st = check_kernel_launch("moe_router_gemv_scores_kernel");
   } else {
     const dim3 g1(static_cast<unsigned>(num_experts),
                   static_cast<unsigned>(std::min(num_tokens, 65535)));
     moe_router_gemv_scores_generic_kernel<<<g1, 256, 0, cu_stream>>>(
         xh, wh, desc->bias_fp32, pairs, num_tokens, num_experts, hidden_size);
+    st = check_kernel_launch("moe_router_gemv_scores_kernel");
   }
-  OnecatStatus st = check_kernel_launch("moe_router_gemv_scores_kernel");
   if (st != ONECAT_OK) return st;
 
   if (num_experts == 384 && top_k == 6) {

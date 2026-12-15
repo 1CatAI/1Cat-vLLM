@@ -9,29 +9,78 @@ pub(super) struct StepPolicy {
     cost_from_full_step: bool,
     decode_due: bool,
     ordinary_due: bool,
+    pp_stages: usize,
+    pp_prefill_streak: usize,
+    pp_decode_burst: usize,
     pub(super) prefill_yields: u64,
 }
 
 impl StepPolicy {
+    pub(super) fn set_pp_stages(&mut self, stages: usize) {
+        self.pp_stages = stages;
+    }
+
+    pub(super) fn pp_stages(&self) -> usize {
+        self.pp_stages
+    }
+
     pub(super) fn reset_turns(&mut self) {
         self.decode_due = false;
         self.ordinary_due = false;
+        self.pp_prefill_streak = 0;
+        self.pp_decode_burst = 0;
     }
 
     pub(super) fn clear_prefill_turn(&mut self) {
         self.decode_due = false;
+        self.pp_decode_burst = 0;
     }
 
     pub(super) fn decode_due(&mut self) -> bool {
+        if self.pp_stages > 1 {
+            if self.pp_decode_burst > 0 {
+                self.pp_decode_burst -= 1;
+                self.decode_due = self.pp_decode_burst > 0;
+                return true;
+            }
+            self.decode_due = false;
+            return false;
+        }
         std::mem::take(&mut self.decode_due)
     }
 
-    pub(super) fn after_prefill(&mut self, mixed: bool) {
-        self.decode_due = mixed;
+    pub(super) fn after_prefill(&mut self, mixed: bool, produces_output: bool) {
+        if self.pp_stages <= 1 {
+            self.decode_due = mixed;
+            return;
+        }
+        // In multi-node PP, every prefill -> decode switch drains all pipeline stages (~3 chunks).
+        // Stream full `pp_stages` chunks (1 complete pipeline wave) between drains when mixed, and
+        // piggyback a `pp_stages`-round decode burst right after any output-producing chunk (which
+        // already drained the pipeline to emit Token 1) so short-output or active decoders advance
+        // cleanly without fragmenting remaining prompts into 512-tok MoE chunks.
+        if produces_output {
+            self.pp_prefill_streak = 0;
+            self.pp_decode_burst = self.pp_stages;
+            self.decode_due = true;
+        } else if mixed {
+            self.pp_prefill_streak += 1;
+            if self.pp_prefill_streak >= self.pp_stages * 2 {
+                self.pp_prefill_streak = 0;
+                self.pp_decode_burst = self.pp_stages;
+                self.decode_due = true;
+            } else {
+                self.decode_due = false;
+            }
+        } else {
+            self.pp_prefill_streak = 0;
+            self.pp_decode_burst = 0;
+            self.decode_due = false;
+        }
     }
 
     pub(super) fn prefill_budget(&self, configured: usize, mixed: bool) -> usize {
-        if !mixed {
+        if !mixed || self.pp_stages > 1 {
             return configured;
         }
         // Limit stalls without collapsing onto inefficient 512-token chunks at 2^k boundaries.
@@ -46,6 +95,36 @@ impl StepPolicy {
 }
 
 impl ContinuousScheduler {
+    pub(super) fn pp_prefill_tail_reserve(&self, budget: usize) -> (usize, bool) {
+        if self.policy.pp_stages() <= 1 {
+            return (0, false);
+        }
+        let mut long_cnt = 0usize;
+        let mut has_short = false;
+        for s in &self.running {
+            if !s.is_prefilling() {
+                continue;
+            }
+            if s.req.prompt_tokens.len() > budget {
+                long_cnt += 1;
+            } else {
+                has_short = true;
+            }
+        }
+        if has_short || long_cnt < 2 {
+            return (0, false);
+        }
+        let pack_n = long_cnt.min(32);
+        let raw = (budget / pack_n).min(budget / 2).max(1);
+        let res = if raw >= 64 { (raw / 64) * 64 } else { raw };
+        let any_body = self.running.iter().any(|s| {
+            s.is_prefilling()
+                && s.req.prompt_tokens.len() - s.prompt_processed > res
+                && self.can_ensure_kv(s.req.id, s.prompt_processed, 1)
+        });
+        (res, any_body)
+    }
+
     pub(crate) fn observe_prefill(&mut self, tokens: usize, seconds: f64) {
         if tokens < 128 || !seconds.is_finite() || seconds <= 0.0 {
             return;
@@ -316,6 +395,91 @@ mod tests {
         // Subsequent small tail step does not collapse the established full-width rate to 512.
         sched.observe_prefill(256, 0.070);
         assert!(sched.policy.prefill_budget(4096, true) >= 768);
+    }
+
+    #[test]
+    fn pp_mode_keeps_full_chunk_budget_and_waves_prefill_before_decode_burst() {
+        let mut policy = StepPolicy::default();
+        policy.set_pp_stages(4);
+        // Never collapses 4096-tok chunks to 512 in PP4 mixed phase.
+        assert_eq!(policy.prefill_budget(4096, true), 4096);
+        assert_eq!(policy.prefill_budget(4096, false), 4096);
+
+        // Streams 8 intermediate chunks (2 full PP4 waves) before yielding a 4-round decode burst.
+        for _ in 0..7 {
+            policy.after_prefill(true, false);
+            assert!(!policy.decode_due());
+        }
+        policy.after_prefill(true, false);
+        for _ in 0..4 {
+            assert!(policy.decode_due());
+        }
+        assert!(!policy.decode_due());
+
+        // An output-producing chunk already drained the pipeline -> arms immediate 4-round burst.
+        policy.after_prefill(false, true);
+        for _ in 0..4 {
+            assert!(policy.decode_due());
+        }
+        assert!(!policy.decode_due());
+    }
+
+    #[test]
+    fn pp_prefill_tail_reserve_packs_eight_concurrent_16k_tails_together() {
+        let kv = PagedKvPool::new(16384, 16, false);
+        let mut sched = ContinuousScheduler::new(kv, 32, 32, 4096, 32768, false, 0, 0, vec![2]);
+        sched.policy.set_pp_stages(4);
+        let mut _rxs = Vec::new();
+        for i in 0..8i32 {
+            let mut prompt = vec![100 + i; 16384];
+            prompt[0] = 1000 + i;
+            let (tx, rx) = mpsc::unbounded_channel();
+            _rxs.push(rx);
+            sched.enqueue(GenerateRequest {
+                lora_adapter: None,
+                id: (i + 1) as u64,
+                prompt_tokens: prompt,
+                vision_images: Vec::new(),
+                mrope_positions: None,
+                mrope_position_delta: 0,
+                sampling: SamplingParams {
+                    max_tokens: 16,
+                    ..SamplingParams::default()
+                },
+                token_mask: None,
+                prefix_leader_id: None,
+                cancel: CancellationToken::new(),
+                tx,
+            });
+        }
+        let mut output_steps = 0usize;
+        let mut body_steps = 0usize;
+        for _ in 0..40 {
+            let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+                break;
+            };
+            let any_out = step.seqs.iter().any(|s| s.produces_output);
+            if any_out {
+                output_steps += 1;
+                assert_eq!(
+                    step.seqs.iter().filter(|s| s.produces_output).count(),
+                    8,
+                    "all 8 concurrent 16K prompts must finish in one packed 4096-tok tail step"
+                );
+                assert_eq!(step.input.num_tokens, 4096);
+                break;
+            } else {
+                body_steps += 1;
+                assert_eq!(step.input.num_tokens, 4096);
+                for meta in &step.seqs {
+                    if let Some(seq) = sched.running.iter_mut().find(|s| s.req.id == meta.seq_id) {
+                        seq.prompt_processed += meta.chunk_tokens;
+                    }
+                }
+            }
+        }
+        assert_eq!(body_steps, 31);
+        assert_eq!(output_steps, 1);
     }
 
     #[test]

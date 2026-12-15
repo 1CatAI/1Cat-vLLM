@@ -41,6 +41,8 @@ impl StopParam {
 pub struct StreamOptions {
     #[serde(default)]
     pub include_usage: bool,
+    #[serde(default)]
+    pub continuous_usage_stats: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

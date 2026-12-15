@@ -49,7 +49,7 @@ __device__ __forceinline__ uint4 hcx_poll_u4(const uint4* p) {
       asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                    : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                    : "l"(p));
-      if (((++iter & 0x3ffu) == 0u) && (clock64() - start > 4000000000LL)) {
+      if (((++iter & 0x3ffu) == 0u) && (clock64() - start > 45000000000LL)) {
         __trap();
       }
     } while (hcx_has_sentinel_u4(v));
@@ -557,7 +557,7 @@ __global__ __launch_bounds__(512, 1) void hcx_h2048_m8_1hop_w16_kernel(
                        : "=r"(value)
                        : "l"(a.bar + 2)
                        : "memory");
-          if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL)) {
+          if (((++iter & 0xffffu) == 0u) && (clock64() - start > 45000000000LL)) {
             __trap();
           }
         } while (static_cast<int32_t>(value - target) < 0);
