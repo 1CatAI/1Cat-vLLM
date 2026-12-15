@@ -65,9 +65,9 @@ impl ModelRunner for Qwen4MoeRank {
             .shared
             .gdn_pool
             .map_logical_slots_to_phys(&input.state_slots[..num_seqs])?;
-        for s in 0..num_seqs {
+        for (s, &phys) in phys_slots.iter().enumerate().take(num_seqs) {
             self.h_seq_lens_cblocks[s] = input.seq_lens[s] / 4;
-            self.h_pad_gdn_state_slots[s] = phys_slots[s];
+            self.h_pad_gdn_state_slots[s] = phys;
         }
 
         self.step_io.upload_step(input, |s| s, stream)?;
@@ -177,7 +177,7 @@ impl ModelRunner for Qwen4MoeRank {
             .shared
             .gdn_pool
             .map_logical_slots_to_phys(&input.state_slots[..actual_b])?;
-        for i in 0..actual_b {
+        for (i, &phys_gdn) in phys_slots.iter().enumerate().take(actual_b) {
             self.step_io.h_pad_tokens[i] = input.token_ids[i];
             self.step_io.h_pad_positions[i] = input.positions[i];
             self.step_io.h_pad_slots[i] = input.slot_mapping[i];
@@ -186,7 +186,7 @@ impl ModelRunner for Qwen4MoeRank {
             self.step_io.h_pad_token_to_seq[i] = i as i32;
             self.step_io.h_pad_q_start[i] = i as i32;
             self.step_io.h_pad_state_slots[i] = input.state_slots[i];
-            self.h_pad_gdn_state_slots[i] = phys_slots[i];
+            self.h_pad_gdn_state_slots[i] = phys_gdn;
             let active_blocks = (input.seq_lens[i].max(1) as usize).div_ceil(block_size as usize);
             let copy_len = active_blocks.min(src_stride).min(dst_stride);
             let src_row = if copy_len > 0 {

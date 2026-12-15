@@ -338,9 +338,9 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
             .shared
             .gdn_pool
             .map_logical_slots_to_phys(&step.state_slots[..num_seqs])?;
-        for s in 0..num_seqs {
+        for (s, &phys) in phys_slots.iter().enumerate().take(num_seqs) {
             self.h_seq_lens_cblocks[s] = step.seq_lens[s] / 4;
-            self.h_gdn_state_slots[s] = phys_slots[s];
+            self.h_gdn_state_slots[s] = phys;
         }
         self.step_io.upload_step(step, |s| s, stream)?;
         if !step.rope_pos_deltas.is_empty() && step.rope_pos_deltas.iter().any(|&d| d != 0) {
