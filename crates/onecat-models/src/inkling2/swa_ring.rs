@@ -47,8 +47,9 @@ pub(super) struct SwaRingManager {
     pub(super) d_slot_mapping: DeviceBuffer,
     h_block_table: Vec<i32>,
     h_slot_mapping: Vec<i32>,
-    /// Last MTP verify round `(old_state_slot, candidate_out_state_slots)` for O(1) ring handoff.
-    last_mtp_slots: Vec<(i32, Vec<i32>)>,
+    /// Last MTP verify round `(old_state_slot, base_kv_len, candidate_out_state_slots)` for O(1)
+    /// ring handoff and exact committed `slot_seq_len` reconciliation on partial acceptance.
+    last_mtp_slots: Vec<(i32, usize, Vec<i32>)>,
 }
 
 impl SwaRingManager {
@@ -455,7 +456,8 @@ impl SwaRingManager {
                 } else {
                     Vec::new()
                 };
-                self.last_mtp_slots.push((slot, cands));
+                self.last_mtp_slots
+                    .push((slot, base.max(0) as usize, cands));
                 for j in 0..k1 {
                     let ps = self.phys_slot(r, base + j as i32);
                     self.h_slot_mapping[s * k1 + j] = ps;
@@ -486,12 +488,24 @@ impl SwaRingManager {
     }
 
     /// Commits O(1) SWA ring migration from `old_state_slot` to `chosen_out_state_slot`
+    /// and reconciles `slot_seq_len` to the actual committed endpoint `base + acc + 1`
+    /// rather than the proposed `base + k + 1` written during `stage_mtp_verify`.
     pub(super) fn commit_mtp_sync(&mut self, accept_indices: &[i32]) {
         let saved = std::mem::take(&mut self.last_mtp_slots);
-        for (s, (old_slot, cands)) in saved.into_iter().enumerate() {
+        for (s, (old_slot, base_kv_len, cands)) in saved.into_iter().enumerate() {
             let acc = accept_indices.get(s).copied().unwrap_or(0).max(0) as usize;
-            if let Some(&chosen) = cands.get(acc) {
+            let committed_len = base_kv_len + acc + 1;
+            let target_slot = if let Some(&chosen) = cands.get(acc) {
                 self.migrate_slot(old_slot, chosen);
+                chosen
+            } else {
+                old_slot
+            };
+            if target_slot >= 0
+                && target_slot != self.dummy_state_slot
+                && (target_slot as usize) < self.slot_seq_len.len()
+            {
+                self.slot_seq_len[target_slot as usize] = committed_len;
             }
         }
     }
