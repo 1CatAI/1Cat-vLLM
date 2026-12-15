@@ -121,7 +121,7 @@ impl Inkling2Rank {
             if op.kernel_size == 4 {
                 let state_slots = self.step_io.d_state_slots.as_ptr() as *const i32;
                 let query_start_loc = self.step_io.d_query_start_loc.as_ptr() as *const i32;
-                let out_slots_ptr = self.d_verify_out_slots.as_ptr() as *const i32;
+                let out_slots_ptr = DevicePtr::from_buf(&self.d_verify_out_slots);
                 match &op.kind {
                     SConvOpKind::Dynamic {
                         static_w,

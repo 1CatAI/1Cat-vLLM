@@ -14,6 +14,7 @@ mod rel_attn;
 mod runner;
 mod sconv;
 mod swa_ring;
+mod swa_ring_ops;
 mod types;
 mod weights;
 mod weights_helpers;
@@ -197,7 +198,10 @@ impl Inkling2Rank {
         if plan.kv_codec == onecat_plan::KvCodecKind::Tq4Nc {
             let info = onecat_ops::runtime::query_backend_info()?;
             if (info.caps_mask & onecat_plan::BackendCapabilities::KV_TQ4_REL_D128) == 0 {
-                bail!("backend lacks ONECAT_CAP_KV_TQ4_REL_D128 (caps=0x{:x})", info.caps_mask);
+                bail!(
+                    "backend lacks ONECAT_CAP_KV_TQ4_REL_D128 (caps=0x{:x})",
+                    info.caps_mask
+                );
             }
             if head_dim != 128 {
                 bail!("Inkling2 TQ4-NC requires head_dim=128 (got {head_dim})");
@@ -208,17 +212,18 @@ impl Inkling2Rank {
         } else {
             None
         };
-        let num_prefix_state_slots =
-            if plan.enable_prefix_cache && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
-            {
-                16usize
-            } else {
-                0usize
-            };
+        let num_prefix_state_slots = if plan.enable_prefix_cache
+            && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
+        {
+            16usize
+        } else {
+            0usize
+        };
         let max_swa_window = resolved
             .max_swa_window
             .max(dspark_kv_budget.map_or(0, |b| b.swa_window));
-        let dspark_global_layers = dspark_kv_budget.map_or(0, |b| usize::from(b.global_bytes_per_block > 0));
+        let dspark_global_layers =
+            dspark_kv_budget.map_or(0, |b| usize::from(b.global_bytes_per_block > 0));
         let dspark_swa_layers = dspark_kv_budget.map_or(0, |b| b.num_swa_layers);
         let cache_layout = onecat_plan::Inkling2CacheLayout::resolve(
             num_kv_layers,
