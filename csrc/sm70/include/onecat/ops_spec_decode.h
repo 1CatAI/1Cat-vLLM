@@ -206,6 +206,15 @@ OnecatStatus onecat_spec_markov_pick_global_argmax(
 OnecatStatus onecat_spec_markov_multi_step_bf16(
     const OnecatSpecMarkovDesc* desc, OnecatStream stream);
 
+// Zero-CPU-sync greedy verify accept + coalesced draft-metadata packer
+// (`[tokens, positions, slots, anchors, markov_prev]`, 1-CTA, lmem == 0).
+OnecatStatus onecat_spec_greedy_pack_draft_meta(
+    const int32_t* verify_tokens, const int32_t* input_tokens,
+    const int32_t* positions, const int32_t* state_slots,
+    int32_t* out_draft_meta, int32_t actual_b, int32_t run_b,
+    int32_t verify_k, int32_t draft_block_size, int32_t max_draft_batch,
+    int32_t dummy_state_slot, int32_t noise_token_id, OnecatStream stream);
+
 // ============================================================================
 // GPU-Fused Penalties, Bitmask, Sparse Top-K & Speculative Rejection Sampling
 // (Pure AOT SM70, zero libtorch, zero getenv(), lmem == 0, CUDA-Graph safe)

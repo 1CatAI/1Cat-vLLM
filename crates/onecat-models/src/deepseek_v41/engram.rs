@@ -129,6 +129,8 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         for channel in &self.engram_channels {
+            // Reclaim finished pinned DMA buffers before acquiring the next step's pinned slot.
+            channel.dma_ring.drain_ready()?;
             let ticket = channel.host.start_fetch_for_step(
                 self.rank,
                 self.tp_size,
@@ -143,13 +145,7 @@ impl DeepseekV41Rank {
             if async_bg {
                 *pending = Some(ticket);
             } else {
-                wait_engram_ticket_and_upload(
-                    &ticket,
-                    &channel.raw,
-                    &channel.dma_done,
-                    &channel.in_flight_payload,
-                    stream,
-                )?;
+                wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
                 *pending = None;
             }
         }
@@ -166,13 +162,7 @@ impl DeepseekV41Rank {
                 .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
                 .take();
             if let Some(ticket) = pending {
-                wait_engram_ticket_and_upload(
-                    &ticket,
-                    &channel.raw,
-                    &channel.dma_done,
-                    &channel.in_flight_payload,
-                    stream,
-                )?;
+                wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
             }
         }
         Ok(())
@@ -193,13 +183,7 @@ impl DeepseekV41Rank {
             .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
             .take();
         if let Some(ticket) = pending {
-            wait_engram_ticket_and_upload(
-                &ticket,
-                &channel.raw,
-                &channel.dma_done,
-                &channel.in_flight_payload,
-                stream,
-            )?;
+            wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
         ops_mhc::ngram_embed_decode_rows_fp16(

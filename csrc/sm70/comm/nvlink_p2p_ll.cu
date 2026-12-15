@@ -203,7 +203,7 @@ __device__ __forceinline__ uint2 ll_poll_top1_peer(const uint4* ptr,
   unsigned iter = 0u;
   do {
     pv = ll_ld_vol_u4(ptr);
-    if (((++iter & 0xffffu) == 0u) && (clock64() - t0 > 4000000000LL)) {
+    if (((++iter & 0xffffu) == 0u) && (clock64() - t0 > 45000000000LL)) {
       __trap();
     }
   } while (pv.y != tag || pv.w != tag);
@@ -413,7 +413,7 @@ __device__ __forceinline__ void df_poll3_u4(const uint4* in_p0,
         done |= 4u;
       }
     }
-    if (((++iter & 0xffffu) == 0u) && (clock64() - t0_poll > 4000000000LL)) {
+    if (((++iter & 0xffffu) == 0u) && (clock64() - t0_poll > 45000000000LL)) {
       __trap();
     }
   }

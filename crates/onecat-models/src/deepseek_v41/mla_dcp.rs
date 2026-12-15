@@ -35,21 +35,25 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
+        idx_q_precomputed: bool,
+        mode_a_compacted: &mut bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
-        linear_forward_fast(
-            &idx.wq_b,
-            sess,
-            DevicePtr::from_buf(&self.d_q_latent),
-            DeviceMutPtr::from_buf(&self.d_idx_q),
-            num_tokens,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
+        if !idx_q_precomputed {
+            linear_forward_fast(
+                &idx.wq_b,
+                sess,
+                DevicePtr::from_buf(&self.d_q_latent),
+                DeviceMutPtr::from_buf(&self.d_idx_q),
+                num_tokens,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+        }
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
                 x_inout: self.d_idx_q.as_mut_ptr(),
@@ -65,20 +69,6 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        let wp_desc = OnecatGemmFp16Desc {
-            a: self.d_block_in.as_ptr(),
-            b: idx.weights_proj.as_ptr(),
-            bias: ptr::null(),
-            c: self.d_idx_q_weights.as_mut_ptr(),
-            m: num_tokens,
-            n: self.local_idx_heads,
-            k: self.hidden_size,
-            alpha: 1.0 / 64.0,
-            beta: 0.0,
-            out_fp32: true,
-            accumulate_fp32: true,
-        };
-        ops_linear::gemm_fp16(sess, &wp_desc, stream)?;
 
         let ratio = layer.ratio.max(1);
         let page_size_comp = self.block_size / ratio;
@@ -123,11 +113,9 @@ impl DeepseekV41Rank {
         // reloads by 4.5x-18x with ZERO extra VRAM; decode/verify graphs keep `self.d_idx_*`).
         let emit_blk_max = is_cand_source && !use_cand_prune;
         let align256 = |x: usize| (x + 255) & !255;
-        let q_ag_row = if dcp > 1 {
-            dcp * (self.local_idx_heads as usize) * (self.idx_dim as usize) * 2
-        } else {
-            0
-        };
+        let idx_q_row = (self.local_idx_heads as usize) * (self.idx_dim as usize) * 2;
+        let idx_qw_row = idx_q_row + (self.local_idx_heads as usize) * 4;
+        let q_ag_row = if dcp > 1 { dcp * idx_q_row } else { 0 };
         let w_ag_row = if dcp > 1 {
             dcp * (self.local_idx_heads as usize) * 4
         } else {
@@ -169,6 +157,35 @@ impl DeepseekV41Rank {
         } else {
             (default_chunk, None)
         };
+
+        // Pack Q+W contiguously in `d_idx_q` on single-chunk DCP decode/verify to cut 2x AG -> 1x AG.
+        let use_packed_qw = dcp > 1
+            && ws_layout.is_none()
+            && total > 0
+            && total <= chunk
+            && idx_q_row.is_multiple_of(16)
+            && (total * idx_qw_row).is_multiple_of(16)
+            && total * idx_qw_row <= self.d_idx_q.len()
+            && dcp * total * idx_qw_row <= self.d_idx_q_ag.len();
+        let wp_dst = if use_packed_qw {
+            DeviceMutPtr::from_buf_offset(&self.d_idx_q, total * idx_q_row).as_mut_ptr()
+        } else {
+            self.d_idx_q_weights.as_mut_ptr()
+        };
+        let wp_desc = OnecatGemmFp16Desc {
+            a: self.d_block_in.as_ptr(),
+            b: idx.weights_proj.as_ptr(),
+            bias: ptr::null(),
+            c: wp_dst,
+            m: num_tokens,
+            n: self.local_idx_heads,
+            k: self.hidden_size,
+            alpha: 1.0 / 64.0,
+            beta: 0.0,
+            out_fp32: true,
+            accumulate_fp32: true,
+        };
+        ops_linear::gemm_fp16(sess, &wp_desc, stream)?;
 
         let mut row_start = 0usize;
         while row_start < total {
@@ -242,7 +259,18 @@ impl DeepseekV41Rank {
                 )
             };
 
-            let (q_for_score, w_for_score, q_is_ag) = if dcp > 1 {
+            let (q_for_score, w_for_score, q_is_ag) = if use_packed_qw {
+                let tp_comm = require_comm(comm, "DCP MLA indexer Q+W all_gather")?;
+                ops_comm::all_gather(
+                    tp_comm,
+                    q_ptr,
+                    q_ag_dst,
+                    rows * idx_qw_row,
+                    OnecatDtype::ONECAT_DTYPE_UINT8,
+                    stream,
+                )?;
+                (q_ag_src, q_ag_src, 2i32)
+            } else if dcp > 1 {
                 let tp_comm = require_comm(comm, "DCP MLA indexer Q/W all_gather")?;
                 ops_comm::all_gather(
                     tp_comm,
@@ -264,6 +292,8 @@ impl DeepseekV41Rank {
             } else {
                 (q_ptr, w_ptr, 0i32)
             };
+            let reuse_owned = !use_cand_prune && (*mode_a_compacted || row_start > 0);
+            let q_layout_flags = q_is_ag | if reuse_owned { 0x10 } else { 0 };
 
             ops_mla::attn_mla_index_score_int8_dcp(
                 sess,
@@ -316,10 +346,13 @@ impl DeepseekV41Rank {
                     dcp_rank: self.dcp_rank as i32,
                     virtual_dummy_block: self.dummy_kv_block,
                     phys_dummy_block: self.phys_dummy_kv_block,
-                    q_is_ag_layout: q_is_ag,
+                    q_is_ag_layout: q_layout_flags,
                 },
                 stream,
             )?;
+            if !use_cand_prune {
+                *mode_a_compacted = true;
+            }
 
             // Token Top-512 selection (local radix + NVLink AllGather + exact merge when DCP > 1).
             ops_mla::attn_mla_index_topk_local(
@@ -500,13 +533,13 @@ impl DeepseekV41Rank {
         };
 
         let total = num_tokens as usize;
-        // Direct-P2P zero-AG / zero-A2A fast path (TP4 full-mesh NVLink, M >= 16,
+        // Direct-P2P zero-A2A fast path (TP4 full-mesh NVLink, ALL M >= 1,
         // 100% CUDA-Graph capturable via pinned peer pointers registered in warmup_comm!):
-        //   - M <= 15 fits inside 256 KiB 32x256 1-RTT LL AG/A2A (faster than 2x P2P barrier).
-        //   - M = 16..240 uses fixed `d_dcp_o_lse_recv` (+ `d_workspace` for M<=20 Split-K=2).
-        //   - M > 240 (prefill) uses `d_workspace` for multi-hundred-row fused64 chunks.
+        //   - M = 1..32 uses 80-CTA 1-RTT Sentinel-Push AG(Q) + 16H Split-K/96-CTA + Direct-Push-O.
+        //   - M = 33..240 uses fused64 Direct-P2P Q/O in fixed `d_dcp_o_lse_recv`.
+        //   - M > 240 (prefill) uses `d_workspace` for multi-thousand-row fused64 chunks.
         let use_direct_p2p =
-            use_dcp && active_dcp == 4 && total >= 16 && comm.is_some_and(|c| c.has_nvlink_p2p());
+            use_dcp && active_dcp == 4 && total >= 1 && comm.is_some_and(|c| c.has_nvlink_p2p());
         let mut row_start = 0usize;
         if use_direct_p2p {
             let tp_comm = require_comm(comm, "DCP MLA direct-P2P attention")?;

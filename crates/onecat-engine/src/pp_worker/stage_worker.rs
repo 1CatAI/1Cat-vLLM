@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{DsparkDraftTicket, PP_RING_SLOTS};
+use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -108,6 +108,11 @@ pub(super) enum StageRankReply {
         logprobs: Vec<Option<TokenLogprobInfo>>,
         ticket: DsparkDraftTicket,
     },
+    PendingVerifyDsparkGreedy {
+        verify_k: usize,
+        input_token_ids: Vec<i32>,
+        ticket: DsparkDraftTicket,
+    },
 }
 
 /// Collects per-step replies across all local TP ranks in strict submission order.
@@ -156,6 +161,32 @@ impl StageReplyCollector {
                     accepted_tokens,
                     new_drafts,
                     logprobs,
+                })
+            }
+            Some(StageRankReply::PendingVerifyDsparkGreedy {
+                verify_k,
+                input_token_ids,
+                ticket,
+            }) => {
+                let (vtoks, new_drafts) = ticket.finish_with_vtoks()?;
+                let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+                let b = vtoks.len() / vk;
+                let mut accepted_counts = Vec::with_capacity(b);
+                let mut accepted_tokens = Vec::with_capacity(vtoks.len());
+                for s in 0..b {
+                    let base = s * vk;
+                    let mut acc = 1usize;
+                    while acc < vk && vtoks[base + acc - 1] == input_token_ids[base + acc] {
+                        acc += 1;
+                    }
+                    accepted_counts.push(acc as i32);
+                    accepted_tokens.extend_from_slice(&vtoks[base..base + acc]);
+                }
+                Ok(StageStepReply::Verify6Dspark {
+                    accepted_counts,
+                    accepted_tokens,
+                    new_drafts,
+                    logprobs: Vec::new(),
                 })
             }
             None => Ok(StageStepReply::Empty),
@@ -277,11 +308,7 @@ impl LocalPpStagePool {
             let tp_comm = tp_comms.remove(0);
             let send_comm = pp_send_comms.remove(0);
             let send_stream = pp_send_streams.remove(0);
-            let recv_shared = if rank == 0 {
-                ib_recv_shared.clone()
-            } else {
-                None
-            };
+            let recv_shared = ib_recv_shared.clone();
             let (cmd_tx, cmd_rx) = std_mpsc::channel::<StageRankCmd>();
             let (done_tx, done_rx) = std_mpsc::channel::<Result<StageRankReply>>();
             txs.push(cmd_tx);

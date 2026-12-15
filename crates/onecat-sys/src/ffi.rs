@@ -5579,6 +5579,7 @@ unsafe extern "C" {
     pub fn onecat_event_record(event: OnecatEvent, stream: OnecatStream) -> OnecatStatus;
     pub fn onecat_stream_wait_event(stream: OnecatStream, event: OnecatEvent) -> OnecatStatus;
     pub fn onecat_event_sync(event: OnecatEvent) -> OnecatStatus;
+    pub fn onecat_event_query(event: OnecatEvent, out_ready: *mut bool) -> OnecatStatus;
     pub fn onecat_event_elapsed_us(
         start: OnecatEvent,
         end: OnecatEvent,
@@ -5872,6 +5873,11 @@ unsafe extern "C" {
         desc: *const OnecatGemmFp8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_fp8_grouped2_sm70(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_fp16_absmax(
         data: *const c_void,
         numel: i64,
@@ -5975,6 +5981,10 @@ unsafe extern "C" {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_int8_qpn8_sm70(
+        desc: *const OnecatGemmInt8Qpn8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_int4_qpn4_sm70(
         desc: *const OnecatGemmInt8Qpn8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
@@ -7039,6 +7049,21 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_spec_markov_multi_step_bf16(
         desc: *const OnecatSpecMarkovDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_greedy_pack_draft_meta(
+        verify_tokens: *const i32,
+        input_tokens: *const i32,
+        positions: *const i32,
+        state_slots: *const i32,
+        out_draft_meta: *mut i32,
+        actual_b: i32,
+        run_b: i32,
+        verify_k: i32,
+        draft_block_size: i32,
+        max_draft_batch: i32,
+        dummy_state_slot: i32,
+        noise_token_id: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_apply_penalties_and_mask_fp16(

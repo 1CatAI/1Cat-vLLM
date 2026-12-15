@@ -237,7 +237,7 @@ __device__ __forceinline__ void mla_dcp_load_kv_tile(
   }
 }
 
-template <bool UseSplitK>
+template <bool UseSplitK, bool DirectPushOut = false>
 __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     const __half* __restrict__ q_fp16, const __half* __restrict__ win_ring_fp16,
     const __half* __restrict__ kv_normed_fp16,
@@ -250,12 +250,15 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ topk_indices, void* __restrict__ out_local_fp16,
     float* __restrict__ lse_local_fp32, __half* __restrict__ split_o_fp16,
-    float* __restrict__ split_lse_fp32, int64_t peer_stride_bytes,
+    float* __restrict__ split_lse_fp32, MlaP2pPeers4 peers,
+    int64_t peer_stride_bytes,
     int32_t num_tokens, int32_t token_offset, int32_t max_blocks_per_seq,
     int32_t block_size, int32_t ratio, int32_t window_size,
     int32_t win_ring_len, int32_t topk, int32_t dcp_size, int32_t dcp_mask,
     int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
     int32_t phys_dummy_block, float softmax_scale, int32_t num_splits) {
+  static_assert(!(UseSplitK && DirectPushOut),
+                "DirectPushOut applies only to non-SplitK direct emit");
   using namespace nvcuda;
   constexpr int H = 16, D = 512, KLD = D + 8, KC = 32, SLD = 20, PLD = KC + 8;
   constexpr int NT = 256, TKW = 8;
@@ -276,9 +279,10 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
   __shared__ unsigned any_rescale;
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t grp = static_cast<int32_t>(blockIdx.y);
+  const int32_t raw_grp = static_cast<int32_t>(blockIdx.y);
   const int32_t split_id = UseSplitK ? static_cast<int32_t>(blockIdx.z) : 0;
-  if (tok >= num_tokens || grp >= dcp_size) return;
+  if (tok >= num_tokens || raw_grp >= dcp_size) return;
+  const int32_t grp = DirectPushOut ? ((raw_grp + dcp_rank) & 3) : raw_grp;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -334,6 +338,25 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
       const size_t sidx =
           (static_cast<size_t>(grp) * num_tokens + tok) * num_splits + split_id;
       if (tid < H) split_lse_fp32[sidx * H + tid] = -1e30f;
+    } else if constexpr (DirectPushOut) {
+      auto* out_slot = reinterpret_cast<__half*>(
+          static_cast<uint8_t*>(mla_pick4(grp, peers.out)) +
+          static_cast<int64_t>(dcp_rank) * peer_stride_bytes);
+      auto* lse_slot = reinterpret_cast<float*>(
+          reinterpret_cast<uint8_t*>(mla_pick4(grp, peers.lse)) +
+          static_cast<int64_t>(dcp_rank) * peer_stride_bytes);
+      if (tid < H) {
+        float* ls = lse_slot + static_cast<size_t>(tok) * H + tid;
+        if (grp != dcp_rank) mla_st_cg_f32(ls, -1e30f);
+        else *ls = -1e30f;
+      }
+      uint4* o_tok = reinterpret_cast<uint4*>(
+          out_slot + static_cast<size_t>(tok) * H * D);
+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+      for (int i = tid; i < H * (D / 8); i += NT) {
+        if (grp != dcp_rank) mla_st_cg_v4(o_tok + i, z);
+        else o_tok[i] = z;
+      }
     } else {
       auto* out_slot = reinterpret_cast<__half*>(
           static_cast<uint8_t*>(out_local_fp16) +
@@ -519,6 +542,15 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
         (static_cast<size_t>(grp) * num_tokens + tok) * num_splits + split_id;
     o_dst = split_o_fp16 + sidx * H * D;
     lse_dst = split_lse_fp32 + sidx * H;
+  } else if constexpr (DirectPushOut) {
+    auto* out_slot = reinterpret_cast<__half*>(
+        static_cast<uint8_t*>(mla_pick4(grp, peers.out)) +
+        static_cast<int64_t>(dcp_rank) * peer_stride_bytes);
+    auto* lse_slot = reinterpret_cast<float*>(
+        reinterpret_cast<uint8_t*>(mla_pick4(grp, peers.lse)) +
+        static_cast<int64_t>(dcp_rank) * peer_stride_bytes);
+    o_dst = out_slot + static_cast<size_t>(tok) * H * D;
+    lse_dst = lse_slot + static_cast<size_t>(tok) * H;
   } else {
     auto* out_slot = reinterpret_cast<__half*>(
         static_cast<uint8_t*>(out_local_fp16) +
@@ -531,10 +563,18 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
   }
   if (tid < H) {
     const float lv = run_l[tid];
-    lse_dst[tid] = (lv > 0.0f) ? (run_m[tid] + logf(lv)) : -1e30f;
+    const float lse_v = (lv > 0.0f) ? (run_m[tid] + logf(lv)) : -1e30f;
+    if constexpr (DirectPushOut) {
+      if (grp != dcp_rank) mla_st_cg_f32(lse_dst + tid, lse_v);
+      else lse_dst[tid] = lse_v;
+    } else {
+      lse_dst[tid] = lse_v;
+    }
   }
 
   float* stg = reinterpret_cast<float*>(dsm) + warp * 256;
+  __half* o_write =
+      DirectPushOut ? reinterpret_cast<__half*>(dsm + 8192) : o_dst;
 #pragma unroll
   for (int ti = 0; ti < 4; ++ti) {
     const int tile = warp + ti * TKW;
@@ -545,32 +585,46 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     for (int i = lane; i < 128; i += 32) {
       const int r = i >> 3;
       const int c2 = (i & 7) * 2;
-      *reinterpret_cast<half2*>(o_dst + r * D + tile * 16 + c2) =
+      *reinterpret_cast<half2*>(o_write + r * D + tile * 16 + c2) =
           __floats2half2_rn(stg[r * 16 + c2], stg[r * 16 + c2 + 1]);
     }
     __syncwarp();
   }
+  if constexpr (DirectPushOut) {
+    __syncthreads();
+    const uint4* src_v = reinterpret_cast<const uint4*>(o_write);
+    uint4* dst_v = reinterpret_cast<uint4*>(o_dst);
+    for (int i = tid; i < H * (D / 8); i += NT) {
+      const uint4 v = src_v[i];
+      if (grp != dcp_rank) mla_st_cg_v4(dst_v + i, v);
+      else dst_v[i] = v;
+    }
+  }
 }
 
 
-__global__ __launch_bounds__(128, 4) void mla_dcp_splitk_reduce_kernel(
+template <bool DirectPushOut = false>
+__global__ __launch_bounds__(64, 8) void mla_dcp_splitk_reduce_kernel(
     const __half* __restrict__ split_o_fp16,
     const float* __restrict__ split_lse_fp32, void* __restrict__ out_local_fp16,
-    float* __restrict__ lse_local_fp32, int64_t peer_stride_bytes,
-    int32_t num_tokens, int32_t dcp_size, int32_t num_splits) {
+    float* __restrict__ lse_local_fp32, MlaP2pPeers4 peers,
+    int64_t peer_stride_bytes, int32_t num_tokens, int32_t dcp_size,
+    int32_t dcp_rank, int32_t num_splits) {
   constexpr int H = 16;
   constexpr int D = 512;
   __shared__ float s_w[16];
   __shared__ float s_inv_z;
 
-  const int32_t tg = static_cast<int32_t>(blockIdx.x);
+  const int32_t tg_raw = static_cast<int32_t>(blockIdx.x);
   const int32_t h = static_cast<int32_t>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
-  if (tg >= num_tokens * dcp_size || h >= H) return;
+  if (tg_raw >= num_tokens * dcp_size || h >= H) return;
 
-  const int32_t grp = tg / num_tokens;
-  const int32_t tok = tg - grp * num_tokens;
-  const size_t base_s = static_cast<size_t>(tg) * num_splits;
+  const int32_t raw_grp = tg_raw / num_tokens;
+  const int32_t tok = tg_raw - raw_grp * num_tokens;
+  const int32_t grp = DirectPushOut ? ((raw_grp + dcp_rank) & 3) : raw_grp;
+  const size_t base_s =
+      (static_cast<size_t>(grp) * num_tokens + tok) * num_splits;
 
   if (tid == 0) {
     float g_max = -1e30f;
@@ -585,44 +639,73 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_splitk_reduce_kernel(
       s_w[s] = w;
       z += w;
     }
-    auto* lse_slot = reinterpret_cast<float*>(
-        reinterpret_cast<uint8_t*>(lse_local_fp32) +
-        static_cast<int64_t>(grp) * peer_stride_bytes);
-    lse_slot[static_cast<size_t>(tok) * H + h] =
-        (z > 0.0f) ? (g_max + logf(z)) : -1e30f;
+    const float lse_v = (z > 0.0f) ? (g_max + logf(z)) : -1e30f;
+    if constexpr (DirectPushOut) {
+      float* ls = reinterpret_cast<float*>(
+          reinterpret_cast<uint8_t*>(mla_pick4(grp, peers.lse)) +
+          static_cast<int64_t>(dcp_rank) * peer_stride_bytes) +
+          static_cast<size_t>(tok) * H + h;
+      if (grp != dcp_rank) mla_st_cg_f32(ls, lse_v);
+      else *ls = lse_v;
+    } else {
+      auto* lse_slot = reinterpret_cast<float*>(
+          reinterpret_cast<uint8_t*>(lse_local_fp32) +
+          static_cast<int64_t>(grp) * peer_stride_bytes);
+      lse_slot[static_cast<size_t>(tok) * H + h] = lse_v;
+    }
     s_inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
   }
   __syncthreads();
 
-  const int d = tid * 4;
+  const int d = tid * 8;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   for (int s = 0; s < num_splits; ++s) {
     const float w = s_w[s];
     if (w == 0.0f) continue;
-    const uint2 v = *reinterpret_cast<const uint2*>(
+    const uint4 v = *reinterpret_cast<const uint4*>(
         split_o_fp16 + ((base_s + s) * H + h) * D + d);
     const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
     const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
-    a0 = fmaf(w, f0.x, a0);
-    a1 = fmaf(w, f0.y, a1);
-    a2 = fmaf(w, f1.x, a2);
-    a3 = fmaf(w, f1.y, a3);
+    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+    a0 = fmaf(w, f0.x, a0); a1 = fmaf(w, f0.y, a1);
+    a2 = fmaf(w, f1.x, a2); a3 = fmaf(w, f1.y, a3);
+    a4 = fmaf(w, f2.x, a4); a5 = fmaf(w, f2.y, a5);
+    a6 = fmaf(w, f3.x, a6); a7 = fmaf(w, f3.y, a7);
   }
   const float inv = s_inv_z;
-  auto* out_slot = reinterpret_cast<__half*>(
-      static_cast<uint8_t*>(out_local_fp16) +
-      static_cast<int64_t>(grp) * peer_stride_bytes);
-  auto* dst = reinterpret_cast<half2*>(
-      out_slot + (static_cast<size_t>(tok) * H + h) * D + d);
-  dst[0] = __floats2half2_rn(a0 * inv, a1 * inv);
-  dst[1] = __floats2half2_rn(a2 * inv, a3 * inv);
+  const half2 h0 = __floats2half2_rn(a0 * inv, a1 * inv);
+  const half2 h1 = __floats2half2_rn(a2 * inv, a3 * inv);
+  const half2 h2 = __floats2half2_rn(a4 * inv, a5 * inv);
+  const half2 h3 = __floats2half2_rn(a6 * inv, a7 * inv);
+  const uint4 out_v = make_uint4(
+      *reinterpret_cast<const uint32_t*>(&h0),
+      *reinterpret_cast<const uint32_t*>(&h1),
+      *reinterpret_cast<const uint32_t*>(&h2),
+      *reinterpret_cast<const uint32_t*>(&h3));
+  if constexpr (DirectPushOut) {
+    auto* dst = reinterpret_cast<uint4*>(
+        reinterpret_cast<__half*>(
+            static_cast<uint8_t*>(mla_pick4(grp, peers.out)) +
+            static_cast<int64_t>(dcp_rank) * peer_stride_bytes) +
+        (static_cast<size_t>(tok) * H + h) * D + d);
+    if (grp != dcp_rank) mla_st_cg_v4(dst, out_v);
+    else *dst = out_v;
+  } else {
+    auto* out_slot = reinterpret_cast<__half*>(
+        static_cast<uint8_t*>(out_local_fp16) +
+        static_cast<int64_t>(grp) * peer_stride_bytes);
+    *reinterpret_cast<uint4*>(
+        out_slot + (static_cast<size_t>(tok) * H + h) * D + d) = out_v;
+  }
 }
 
 // ============================================================================
 // 4. DCP Shard FP32 LSE Combine + Attn-Sink + Fused Inverse Tail-64 RoPE
 // ============================================================================
 
-__global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_kernel(
+__global__ __launch_bounds__(64, 8) void mla_dcp_combine_invrope_kernel(
     const void* __restrict__ out_partials_fp16,
     const float* __restrict__ lse_partials_fp32,
     const float* __restrict__ attn_sink_fp32,
@@ -665,62 +748,157 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_kernel(
   }
   __syncthreads();
 
-  const int d = tid * 4;
+  const int d = tid * 8;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   for (int s = 0; s < num_shards; ++s) {
     const float w = s_w[s];
     if (w == 0.0f) continue;
     const __half* out_s = reinterpret_cast<const __half*>(
         static_cast<const uint8_t*>(out_partials_fp16) +
         static_cast<int64_t>(s) * peer_stride_bytes);
-    const uint2 v = *reinterpret_cast<const uint2*>(
-        out_s + (static_cast<size_t>(tok) * num_q_heads + h) * D + d);
+    const uint4 v = __ldcs(reinterpret_cast<const uint4*>(
+        out_s + (static_cast<size_t>(tok) * num_q_heads + h) * D + d));
     const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
     const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
-    a0 = fmaf(w, f0.x, a0);
-    a1 = fmaf(w, f0.y, a1);
-    a2 = fmaf(w, f1.x, a2);
-    a3 = fmaf(w, f1.y, a3);
+    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+    a0 = fmaf(w, f0.x, a0); a1 = fmaf(w, f0.y, a1);
+    a2 = fmaf(w, f1.x, a2); a3 = fmaf(w, f1.y, a3);
+    a4 = fmaf(w, f2.x, a4); a5 = fmaf(w, f2.y, a5);
+    a6 = fmaf(w, f3.x, a6); a7 = fmaf(w, f3.y, a7);
   }
 
   const float inv = s_inv_z;
-  float v0 = a0 * inv;
-  float v1 = a1 * inv;
-  float v2 = a2 * inv;
-  float v3 = a3 * inv;
+  float v0 = a0 * inv, v1 = a1 * inv, v2 = a2 * inv, v3 = a3 * inv;
+  float v4 = a4 * inv, v5 = a5 * inv, v6 = a6 * inv, v7 = a7 * inv;
 
   if (cos_sin_cache != nullptr && d >= D - 64) {
-    v0 = __half2float(__float2half_rn(v0));
-    v1 = __half2float(__float2half_rn(v1));
-    v2 = __half2float(__float2half_rn(v2));
-    v3 = __half2float(__float2half_rn(v3));
     int32_t rp = __ldg(positions + tok);
     if (rp < 0) rp = 0;
     if (rp >= max_position) rp = max_position - 1;
     const float* cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
     const int p0 = (d - (D - 64)) >> 1;
-    const int p1 = p0 + 1;
-    const float c0 = __ldg(cs + p0), s0 = -__ldg(cs + 32 + p0);
-    const float c1 = __ldg(cs + p1), s1 = -__ldg(cs + 32 + p1);
-    const float r0 = v0 * c0 - v1 * s0;
-    const float r1 = v0 * s0 + v1 * c0;
-    const float r2 = v2 * c1 - v3 * s1;
-    const float r3 = v2 * s1 + v3 * c1;
-    v0 = r0;
-    v1 = r1;
-    v2 = r2;
-    v3 = r3;
+    auto rot_pair = [&](float& x, float& y, int pi) {
+      x = __half2float(__float2half_rn(x));
+      y = __half2float(__float2half_rn(y));
+      const float c = __ldg(cs + pi), s = -__ldg(cs + 32 + pi);
+      const float rx = x * c - y * s, ry = x * s + y * c;
+      x = rx; y = ry;
+    };
+    rot_pair(v0, v1, p0 + 0);
+    rot_pair(v2, v3, p0 + 1);
+    rot_pair(v4, v5, p0 + 2);
+    rot_pair(v6, v7, p0 + 3);
   }
 
   const size_t out_off = (group2_layout != 0 && num_q_heads == 16)
       ? ((static_cast<size_t>(h >> 3) * out_group_stride_tokens + (out_token_offset + tok)) * 8 + (h & 7)) * D + d
       : (static_cast<size_t>(out_token_offset + tok) * num_q_heads + h) * D + d;
-  auto* dst = reinterpret_cast<half2*>(out_fp16 + out_off);
-  dst[0] = __floats2half2_rn(v0, v1);
-  dst[1] = __floats2half2_rn(v2, v3);
+  const half2 h0 = __floats2half2_rn(v0, v1);
+  const half2 h1 = __floats2half2_rn(v2, v3);
+  const half2 h2 = __floats2half2_rn(v4, v5);
+  const half2 h3 = __floats2half2_rn(v6, v7);
+  *reinterpret_cast<uint4*>(out_fp16 + out_off) = make_uint4(
+      *reinterpret_cast<const uint32_t*>(&h0),
+      *reinterpret_cast<const uint32_t*>(&h1),
+      *reinterpret_cast<const uint32_t*>(&h2),
+      *reinterpret_cast<const uint32_t*>(&h3));
 }
 
+constexpr int kDynSmemHmma16 = static_cast<int>(
+    sizeof(half) * (32 * 520) + sizeof(float) * (8 * 16 * 20 + 16 * 16) +
+    sizeof(half) * (16 * 40));
+std::atomic<uint32_t> g_smem_mask_hmma0{0u};
+std::atomic<uint32_t> g_smem_mask_hmma1{0u};
+std::atomic<uint32_t> g_smem_mask_hmma_p2p{0u};
+
 }  // namespace
+
+namespace onecat::mla_detail {
+
+void preload_mla_dcp_hmma_p2p_smem(int target_dev) {
+  const uint32_t dev_bit =
+      (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
+  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>, g_smem_mask_hmma1,
+                      dev_bit, kDynSmemHmma16);
+  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, true>,
+                      g_smem_mask_hmma_p2p, dev_bit, kDynSmemHmma16);
+}
+
+OnecatStatus launch_mla_dcp_hmma_p2p_out(
+    const OnecatMlaDcpInt8AttnDesc* desc, const __half* q_ag_fp16,
+    const MlaP2pPeers4& peers, uint8_t* split_ws, size_t split_ws_bytes,
+    int target_dev, cudaStream_t cu_stream) {
+  const uint32_t dev_bit =
+      (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
+  const int32_t base_ctas = desc->num_tokens * 4;
+  int32_t num_splits = 1;
+  if (base_ctas < 64 && split_ws != nullptr) {
+    const int32_t desired = (base_ctas <= 8) ? 8 : ((base_ctas <= 32) ? 4 : 2);
+    const size_t total_slots = static_cast<size_t>(base_ctas) * desired;
+    const size_t lse_bytes =
+        ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
+    if (lse_bytes + total_slots * 16u * 512u * sizeof(__half) <= split_ws_bytes) {
+      num_splits = desired;
+    }
+  }
+  if (num_splits > 1) {
+    mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>,
+                        g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
+    const size_t total_slots = static_cast<size_t>(base_ctas) * num_splits;
+    const size_t lse_bytes =
+        ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
+    auto* split_lse = reinterpret_cast<float*>(split_ws);
+    auto* split_o = reinterpret_cast<__half*>(split_ws + lse_bytes);
+    const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 4u,
+                    static_cast<unsigned int>(num_splits));
+    const MlaP2pPeers4 empty_peers{};
+    mla_dcp_int8_hmma_kernel<true, false>
+        <<<grid, 256, kDynSmemHmma16, cu_stream>>>(
+            q_ag_fp16, static_cast<const __half*>(desc->win_ring_fp16),
+            static_cast<const __half*>(desc->kv_normed_fp16),
+            static_cast<const int8_t*>(desc->comp_cache_i8),
+            desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
+            desc->query_start_loc, desc->state_slots, desc->positions,
+            desc->topk_indices, nullptr, nullptr, split_o, split_lse,
+            empty_peers, desc->peer_stride_bytes, desc->num_tokens,
+            desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
+            desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, 4,
+            3, 2, desc->dcp_rank, desc->virtual_dummy_block,
+            desc->phys_dummy_block, desc->softmax_scale, num_splits);
+    OnecatStatus st = onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_attn_mla_dcp_int8_p2p(hmma_splitk)");
+    if (st != ONECAT_OK) return st;
+    mla_dcp_splitk_reduce_kernel<true>
+        <<<dim3(static_cast<unsigned int>(base_ctas), 16u), 64, 0, cu_stream>>>(
+            split_o, split_lse, nullptr, nullptr, peers,
+            desc->peer_stride_bytes, desc->num_tokens, 4, desc->dcp_rank,
+            num_splits);
+    return onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_attn_mla_dcp_int8_p2p(hmma_reduce)");
+  }
+  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, true>,
+                      g_smem_mask_hmma_p2p, dev_bit, kDynSmemHmma16);
+  const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 4u);
+  mla_dcp_int8_hmma_kernel<false, true>
+      <<<grid, 256, kDynSmemHmma16, cu_stream>>>(
+          q_ag_fp16, static_cast<const __half*>(desc->win_ring_fp16),
+          static_cast<const __half*>(desc->kv_normed_fp16),
+          static_cast<const int8_t*>(desc->comp_cache_i8),
+          desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
+          desc->query_start_loc, desc->state_slots, desc->positions,
+          desc->topk_indices, nullptr, nullptr, nullptr, nullptr, peers,
+          desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
+          desc->max_blocks_per_seq, desc->block_size, desc->ratio,
+          desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
+          desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
+          desc->softmax_scale, 1);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_attn_mla_dcp_int8_p2p(hmma_p2p)");
+}
+
+}  // namespace onecat::mla_detail
 
 // ============================================================================
 // C ABI Exports
@@ -850,9 +1028,6 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
   if (dev_guard.err != cudaSuccess)
     return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_dcp_int8");
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  constexpr int kDynSmem = static_cast<int>(
-      sizeof(half) * (32 * 520) + sizeof(float) * (8 * 16 * 20 + 16 * 16) +
-      sizeof(half) * (16 * 40));
   const int32_t dcp_mask = dcp_size - 1, dcp_shift = mla_dcp_pow2_shift(dcp_size);
   int32_t num_splits = 1;
   const int32_t base_ctas = desc->num_tokens * dcp_size;
@@ -863,14 +1038,14 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
     if (lse_bytes + total_slots * 16u * 512u * sizeof(__half) <= desc->workspace_bytes)
       num_splits = desired;
   }
-  static std::atomic<uint32_t> smem_mask_0{0u}, smem_mask_1{0u};
   const uint32_t dev_bit = (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
   if (num_splits == 1 && dcp_size == 4 && desc->num_tokens >= 16) {
     return launch_mla_dcp_fused64_local(desc, target_dev, dcp_size, dcp_mask,
                                         dcp_shift, cu_stream);
   }
+  const MlaP2pPeers4 empty_peers{};
   if (num_splits > 1) {
-    mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true>, smem_mask_1, dev_bit, kDynSmem);
+    mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>, g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
     const size_t total_slots = static_cast<size_t>(base_ctas) * num_splits;
     const size_t lse_bytes = ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
     auto* ws = static_cast<uint8_t*>(desc->workspace);
@@ -878,34 +1053,35 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
     auto* split_o = reinterpret_cast<__half*>(ws + lse_bytes);
     const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                     static_cast<unsigned int>(dcp_size), static_cast<unsigned int>(num_splits));
-    mla_dcp_int8_hmma_kernel<true><<<grid, 256, kDynSmem, cu_stream>>>(
+    mla_dcp_int8_hmma_kernel<true, false><<<grid, 256, kDynSmemHmma16, cu_stream>>>(
         static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
         static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
         desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
         desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
-        desc->lse_local_fp32, split_o, split_lse, desc->peer_stride_bytes, desc->num_tokens,
-        desc->token_offset, desc->max_blocks_per_seq, desc->block_size, desc->ratio,
-        desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask, dcp_shift,
-        desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block, desc->softmax_scale,
-        num_splits);
+        desc->lse_local_fp32, split_o, split_lse, empty_peers, desc->peer_stride_bytes,
+        desc->num_tokens, desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
+        desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
+        dcp_shift, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
+        desc->softmax_scale, num_splits);
     OnecatStatus st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(splitk)");
     if (st != ONECAT_OK) return st;
-    mla_dcp_splitk_reduce_kernel<<<dim3(static_cast<unsigned int>(base_ctas), 16u), 128, 0, cu_stream>>>(
-        split_o, split_lse, desc->out_local_fp16, desc->lse_local_fp32,
-        desc->peer_stride_bytes, desc->num_tokens, dcp_size, num_splits);
+    mla_dcp_splitk_reduce_kernel<false><<<dim3(static_cast<unsigned int>(base_ctas), 16u), 64, 0, cu_stream>>>(
+        split_o, split_lse, desc->out_local_fp16, desc->lse_local_fp32, empty_peers,
+        desc->peer_stride_bytes, desc->num_tokens, dcp_size, desc->dcp_rank, num_splits);
     return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(reduce)");
   }
-  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false>, smem_mask_0, dev_bit, kDynSmem);
+  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, false>, g_smem_mask_hmma0, dev_bit, kDynSmemHmma16);
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens), static_cast<unsigned int>(dcp_size));
-  mla_dcp_int8_hmma_kernel<false><<<grid, 256, kDynSmem, cu_stream>>>(
+  mla_dcp_int8_hmma_kernel<false, false><<<grid, 256, kDynSmemHmma16, cu_stream>>>(
       static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
       static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
       desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
       desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
-      desc->lse_local_fp32, nullptr, nullptr, desc->peer_stride_bytes, desc->num_tokens,
-      desc->token_offset, desc->max_blocks_per_seq, desc->block_size, desc->ratio,
-      desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask, dcp_shift,
-      desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block, desc->softmax_scale, 1);
+      desc->lse_local_fp32, nullptr, nullptr, empty_peers, desc->peer_stride_bytes,
+      desc->num_tokens, desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
+      desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
+      dcp_shift, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
+      desc->softmax_scale, 1);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8");
 }
 
@@ -926,7 +1102,7 @@ OnecatStatus onecat_attn_mla_dcp_combine_invrope(const OnecatMlaDcpCombineDesc* 
       (desc->out_group_stride_tokens > 0) ? desc->out_group_stride_tokens : desc->num_tokens;
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                   static_cast<unsigned int>(desc->num_q_heads));
-  mla_dcp_combine_invrope_kernel<<<grid, 128, 0, onecat::detail::unwrap_stream(stream)>>>(
+  mla_dcp_combine_invrope_kernel<<<grid, 64, 0, onecat::detail::unwrap_stream(stream)>>>(
       desc->out_partials_fp16, desc->lse_partials_fp32, desc->attn_sink_fp32,
       desc->cos_sin_cache, desc->positions, static_cast<__half*>(desc->out_fp16),
       desc->peer_stride_bytes, desc->num_tokens, desc->num_q_heads, desc->num_shards,

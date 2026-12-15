@@ -159,6 +159,8 @@ impl ChunkedRowSlab {
                 }
             }
         }
+        // Flush any trailing OS/NFS readahead pages once the full RAM slab is loaded.
+        onecat_ops::host::fadvise_dontneed(&file, 0, 0);
         Ok(())
     }
 }
@@ -497,9 +499,7 @@ fn handle_peer_connection(
         }
         id_bytes.resize(count * 8, 0);
         if count > 0 {
-            let _ = stream.set_read_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
             stream.read_exact(&mut id_bytes)?;
-            let _ = stream.set_read_timeout(None);
         }
         ids.clear();
         ids.reserve(count);

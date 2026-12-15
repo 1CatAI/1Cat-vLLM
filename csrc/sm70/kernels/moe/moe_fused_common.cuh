@@ -74,4 +74,9 @@ OnecatStatus launch_moe_qpn_w13_k5120(
     const int32_t* goff, int I, int top_k, int ngroups_max, float swiglu_limit,
     cudaStream_t cu_stream);
 
+OnecatStatus launch_v41_router_hmma_scores(
+    const half* x_fp16, const half* w_fp16, const float* bias_fp32,
+    float2* out_pairs, int32_t num_tokens, int32_t num_experts,
+    int32_t hidden_size, cudaStream_t cu_stream);
+
 }  // namespace onecat::sm70::moe_detail

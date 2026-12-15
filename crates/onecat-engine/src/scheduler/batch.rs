@@ -68,6 +68,7 @@ impl ContinuousScheduler {
         let mut max_kv_len = 0i32;
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
+        let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
 
         for idx in 0..self.running.len() {
             if !self.running[idx].is_prefilling() || remaining_budget == 0 {
@@ -77,7 +78,15 @@ impl ContinuousScheduler {
             let start = self.running[idx].prompt_processed;
             let prompt_len = self.running[idx].req.prompt_tokens.len();
             let left = prompt_len - start;
-            let chunk = self.choose_prefill_chunk(idx, left, remaining_budget);
+            let eff_left = if hold_tails {
+                left.saturating_sub(tail_reserve)
+            } else {
+                left
+            };
+            if eff_left == 0 {
+                continue;
+            }
+            let chunk = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
             if !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
@@ -633,7 +642,6 @@ impl ContinuousScheduler {
         let mut rope_pos_deltas = Vec::with_capacity(num_seqs);
         let mut has_rope_delta = false;
         let mut seqs = Vec::with_capacity(num_seqs);
-        let mut block_tables_tmp: Vec<Vec<i32>> = Vec::with_capacity(num_seqs);
 
         query_start_loc.push(0);
         let mut max_kv_len = 0i32;
@@ -703,9 +711,9 @@ impl ContinuousScheduler {
                 });
             }
 
-            let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
-            max_blocks = max_blocks.max(bt.len());
-            block_tables_tmp.push(bt);
+            if let Some(bt) = self.kv_pool.block_table(seq_id) {
+                max_blocks = max_blocks.max(bt.len());
+            }
         }
 
         if seqs.is_empty() {
@@ -713,7 +721,12 @@ impl ContinuousScheduler {
         }
 
         let actual_seqs = seqs.len();
-        let block_table = pack_block_tables(&block_tables_tmp, max_blocks);
+        let mut block_table = vec![-1i32; actual_seqs * max_blocks];
+        for (row, meta) in seqs.iter().enumerate() {
+            if let Some(bt) = self.kv_pool.block_table(meta.seq_id) {
+                block_table[row * max_blocks..row * max_blocks + bt.len()].copy_from_slice(bt);
+            }
+        }
         let penalty_csr = self.build_penalty_csr_for_seqs(&seqs);
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);

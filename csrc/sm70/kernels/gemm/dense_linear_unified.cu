@@ -137,7 +137,7 @@ __global__ __launch_bounds__(256, 4) void dense_splitk_reduce_epilogue_kernel(
     const float4* p_f4 = reinterpret_cast<const float4*>(partials);
     float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
+#pragma unroll 2
     for (int s = 0; s < SK; ++s) {
       const float4 v0 =
           __ldg(p_f4 + static_cast<size_t>(s) * slice_f4 + tid_g * 2u);
@@ -179,7 +179,7 @@ __global__ __launch_bounds__(256, 4) void dense_splitk_reduce_epilogue_kernel(
     const float4* p_f4 = reinterpret_cast<const float4*>(partials);
     float4 ag = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 au = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
+#pragma unroll 2
     for (int s = 0; s < SK; ++s) {
       const float4 vg = __ldg(p_f4 + static_cast<size_t>(s) * slice_f4 + off_g);
       const float4 vu = __ldg(p_f4 + static_cast<size_t>(s) * slice_f4 + off_u);
@@ -283,6 +283,9 @@ OnecatStatus launch_dense_splitk_reduce(
     }
     return check_kernel_launch("dense_splitk_reduce_epilogue_kernel");
   };
+  if (sk == 8) {
+    return launch_sk(std::integral_constant<int, 8>{});
+  }
   if (sk == 4) {
     return launch_sk(std::integral_constant<int, 4>{});
   }
@@ -364,7 +367,7 @@ OnecatStatus launch_fp8_qpn8_dense(
   const bool prefer_tiled_mid_m =
       tiled_eligible && !fuse_silu_mul && n_ba <= 0 && n_out >= 1024 &&
       ((m >= 33 &&
-        static_cast<size_t>(n_out) * static_cast<size_t>(k) > (4u << 20)) ||
+        static_cast<size_t>(n_out) * static_cast<size_t>(k) >= (4u << 20)) ||
        (m >= 17 && k > 8192));
   if (m <= 16 || (m <= 48 && !prefer_tiled_mid_m)) {
     return launch_fp8_qpn8_small_m(

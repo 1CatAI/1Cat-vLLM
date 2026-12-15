@@ -319,9 +319,21 @@ impl DeepseekV41Rank {
                 stream,
             )?;
             off += pre_bytes;
-            if let Some((_, ratio, comp_slot, idx_slot)) = self.import_kv_source {
+            if let Some((imp_layer, ratio, comp_slot, idx_slot)) = self.import_kv_source {
                 let kv_bytes = (num_tokens as usize) * 512 * 2;
                 let ik_bytes = (num_tokens as usize) * 128 * 2;
+                let pass_through_kv = self.rank == 0
+                    && self
+                        .export_kv_source
+                        .is_some_and(|(exp_layer, _)| exp_layer == imp_layer);
+                if pass_through_kv {
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf(&self.d_export_kv),
+                        DevicePtr::from_buf_offset(&self.d_pp_recv, off),
+                        kv_bytes,
+                        stream,
+                    )?;
+                }
                 ops_mla::attn_paged_latent_write_int8(
                     &OnecatPagedLatentInt8WriteDesc {
                         src_fp16: DevicePtr::from_buf_offset(&self.d_pp_recv, off).as_ptr(),
@@ -347,6 +359,14 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
                 off += kv_bytes;
+                if pass_through_kv {
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf(&self.d_export_idx_k),
+                        DevicePtr::from_buf_offset(&self.d_pp_recv, off),
+                        ik_bytes,
+                        stream,
+                    )?;
+                }
                 ops_mla::attn_paged_latent_write_int8(
                     &OnecatPagedLatentInt8WriteDesc {
                         src_fp16: DevicePtr::from_buf_offset(&self.d_pp_recv, off).as_ptr(),

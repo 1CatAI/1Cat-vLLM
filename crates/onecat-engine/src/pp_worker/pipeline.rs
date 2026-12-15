@@ -356,11 +356,15 @@ impl PpCoordinator {
         true
     }
 
-    pub(super) fn known_blocks_for_seq(&self, step: &PpStepWire, orig_i: usize) -> Vec<i32> {
+    pub(super) fn known_blocks_for_seq<'a>(
+        &self,
+        step: &'a PpStepWire,
+        orig_i: usize,
+    ) -> &'a [i32] {
         let src_stride = step.input.max_blocks_per_seq as usize;
         let alloc_blks = (step.input.seq_lens[orig_i].max(0) as usize).div_ceil(self.block_size);
         let valid_blks = alloc_blks.min(src_stride);
-        step.input.block_table[orig_i * src_stride..orig_i * src_stride + valid_blks].to_vec()
+        &step.input.block_table[orig_i * src_stride..orig_i * src_stride + valid_blks]
     }
 
     pub(super) fn can_prelaunch_seq(
@@ -397,7 +401,7 @@ impl PpCoordinator {
     pub(super) fn build_verify_from_specs(
         &mut self,
         base: &PpStepWire,
-        specs: &[(usize, i32, i32, i32, Vec<i32>)],
+        specs: &[(usize, i32, i32, i32, &[i32])],
         verify_k: usize,
         reset_state_slots: Vec<i32>,
         step_offset: u64,

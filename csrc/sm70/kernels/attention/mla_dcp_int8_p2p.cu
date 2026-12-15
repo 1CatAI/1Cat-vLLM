@@ -193,7 +193,7 @@ __global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
           dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = s_comp_rows[ki - lwin];
-          const uint2 raw8 = __ldcs(reinterpret_cast<const uint2*>(
+          const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
               comp_cache_i8 + static_cast<int64_t>(row) * D + c));
           const float sc =
               __ldg(comp_scales_fp32 + static_cast<int64_t>(row) * 8 + (c >> 6));
@@ -614,6 +614,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
                           smem_mask_p2p, dev_bit, kDynSmem64);
       mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>,
                           smem_mask_p2p_sk, dev_bit, kDynSmem64);
+      onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev);
       const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
       void* o_arr[onecat::comm::kMaxP2PRanks] = {};
       void* l_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -677,11 +678,38 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     peers.lse[r] = static_cast<float*>(l_arr[r]);
   }
 
-  // Split-K = 2 for M <= 20 (fills more SMs while keeping NVLink Q pulls <= 2x);
-  // M >= 21 runs num_splits = 1 (single NVLink Q pull, zero reduce kernel).
+  // Hybrid zero-A2A fast path for small/mid decode & verify batches (M <= 32):
+  //   1. 80-CTA 1-RTT Sentinel-Push FP16 AllGather(Q) into workspace (doubles
+  //      as entry sync barrier — zero extra p2p_barrier & zero Split-K Q re-pull!).
+  //   2. 16-head 2-CTA/SM HMMA884 (Split-K for M<=15, 96-CTA direct for M=16..32)
+  //      pushing coalesced 16B O+LSE straight to peers (zero all_to_all!).
+  //   3. Single exit p2p_barrier before combine_invrope.
+  if (desc->ratio > 0 && desc->num_tokens <= 32 && desc->workspace != nullptr) {
+    const size_t q_elems =
+        static_cast<size_t>(desc->num_tokens) * 16u * 512u;
+    const size_t q_ag_bytes =
+        (4u * q_elems * sizeof(__half) + 255u) & ~size_t(255u);
+    if (q_ag_bytes < desc->workspace_bytes) {
+      OnecatStatus st = onecat::comm::p2p_all_gather(
+          comm, desc->q_fp16, desc->workspace, q_elems, ONECAT_DTYPE_FP16,
+          stream);
+      if (st != ONECAT_OK) return st;
+      st = onecat::mla_detail::launch_mla_dcp_hmma_p2p_out(
+          desc, static_cast<const __half*>(desc->workspace), peers,
+          static_cast<uint8_t*>(desc->workspace) + q_ag_bytes,
+          desc->workspace_bytes - q_ag_bytes, target_dev, cu_stream);
+      if (st != ONECAT_OK) return st;
+      return onecat::comm::p2p_barrier(comm, stream);
+    }
+  }
+
+  // Adaptive Volta-wave-filling Split-K for small/mid batches (M <= 28 -> 48
+  // CTAs on 80 V100 SMs); M >= 29 runs num_splits = 1 (single NVLink Q pull,
+  // zero reduce kernel).
   int32_t num_splits = 1;
-  if (desc->ratio > 0 && desc->num_tokens <= 20 && desc->workspace != nullptr) {
-    const int32_t desired = 2;
+  if (desc->ratio > 0 && desc->num_tokens <= 28 && desc->workspace != nullptr) {
+    const int32_t desired =
+        (desc->num_tokens <= 8) ? 8 : ((desc->num_tokens <= 16) ? 4 : 2);
     const size_t total_slots =
         static_cast<size_t>(desc->num_tokens) * static_cast<size_t>(desired);
     const size_t lse_bytes =

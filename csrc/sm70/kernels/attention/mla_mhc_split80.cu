@@ -325,26 +325,28 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_kernel
   }
   __syncthreads();
 
-  // All 8 warps scale collapse_cbuf_fp32[tok, 5120] -> collapse_out_fp16 (L2 hot!).
-  const float inv_c = rsqrtf(s_m[25] / 5120.0f + norm_eps);
-  const float4* c4 = reinterpret_cast<const float4*>(
-      collapse_cbuf_fp32 + static_cast<int64_t>(tok) * 5120);
-  const uint2* w2 = reinterpret_cast<const uint2*>(norm_w_fp16);
-  uint2* o2 = reinterpret_cast<uint2*>(
-      collapse_out_fp16 + static_cast<int64_t>(tok) * 5120);
+  // Overlap warp 0 (20-iter Sinkhorn) with warps 1..7 (L2-hot collapse scaling).
+  if (warp != 0) {
+    const float inv_c = rsqrtf(s_m[25] / 5120.0f + norm_eps);
+    const float4* c4 = reinterpret_cast<const float4*>(
+        collapse_cbuf_fp32 + static_cast<int64_t>(tok) * 5120);
+    const uint2* w2 = reinterpret_cast<const uint2*>(norm_w_fp16);
+    uint2* o2 = reinterpret_cast<uint2*>(
+        collapse_out_fp16 + static_cast<int64_t>(tok) * 5120);
+    const int32_t stid = tid - 32;
 #pragma unroll
-  for (int32_t i = tid; i < 1280; i += 256) {
-    const float4 v = __ldg(c4 + i);
-    const uint2 wu = __ldg(w2 + i);
-    const float2 wa = __half22float2(*reinterpret_cast<const half2*>(&wu.x));
-    const float2 wb = __half22float2(*reinterpret_cast<const half2*>(&wu.y));
-    const half2 h0 = __floats2half2_rn(v.x * inv_c * wa.x, v.y * inv_c * wa.y);
-    const half2 h1 = __floats2half2_rn(v.z * inv_c * wb.x, v.w * inv_c * wb.y);
-    o2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                       *reinterpret_cast<const uint32_t*>(&h1));
+    for (int32_t i = stid; i < 1280; i += 224) {
+      const float4 v = __ldg(c4 + i);
+      const uint2 wu = __ldg(w2 + i);
+      const float2 wa = __half22float2(*reinterpret_cast<const half2*>(&wu.x));
+      const float2 wb = __half22float2(*reinterpret_cast<const half2*>(&wu.y));
+      const half2 h0 = __floats2half2_rn(v.x * inv_c * wa.x, v.y * inv_c * wa.y);
+      const half2 h1 = __floats2half2_rn(v.z * inv_c * wb.x, v.w * inv_c * wb.y);
+      o2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                         *reinterpret_cast<const uint32_t*>(&h1));
+    }
+    return;
   }
-
-  if (warp != 0) return;
   const float inv_rms = rsqrtf(s_m[24] / 20480.0f + norm_eps);
   if (lane < 4) {
     const float p = (s_m[lane] * inv_rms) * __ldg(scale_fp32 + 0) +

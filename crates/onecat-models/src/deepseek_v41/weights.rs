@@ -75,7 +75,8 @@ impl StageKvTopology {
         let export_cand_blocks = end_layer < total_layers
             && end_layer > DSV41_CAND_SOURCE_LAYER
             && (end_layer..total_layers).any(dsv41_uses_cand_pruning);
-        let import_cand_blocks = start_layer > DSV41_CAND_SOURCE_LAYER && has_cand_consumer_stage;
+        let import_cand_blocks = start_layer > DSV41_CAND_SOURCE_LAYER
+            && (has_cand_consumer_stage || export_cand_blocks);
         Self {
             comp_cache_ratios,
             kv_source_to_slot,

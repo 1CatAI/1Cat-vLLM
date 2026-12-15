@@ -3508,6 +3508,88 @@ bool test_mla_dcp_int8_p2p_multigpu(int32_t dev_count) {
   return true;
 }
 
+bool test_spec_greedy_pack_draft_meta(OnecatSession sess, OnecatStream stream) {
+  std::printf("\n[TEST] onecat_spec_greedy_pack_draft_meta (actual_b=6, run_b=8, vk=6)\n");
+  constexpr int32_t kActualB = 6;
+  constexpr int32_t kRunB = 8;
+  constexpr int32_t kVk = 6;
+  constexpr int32_t kBlock = 5;
+  constexpr int32_t kMaxDb = 16;
+  constexpr int32_t kDummySlot = 97;
+  constexpr int32_t kNoise = 128799;
+  constexpr int32_t kMetaLen = 2 * kMaxDb * kBlock + 3 * kMaxDb;
+
+  std::vector<int32_t> h_in(kRunB * kVk, 0);
+  std::vector<int32_t> h_vtok(kRunB * kVk, 0);
+  std::vector<int32_t> h_pos(kRunB * kVk, 0);
+  std::vector<int32_t> h_slots(kRunB, kDummySlot);
+  // Sequence s accepts exactly (s + 1) tokens (1..=6).
+  for (int32_t s = 0; s < kActualB; ++s) {
+    h_slots[s] = 10 + s;
+    const int32_t pos0 = 1000 * (s + 1);
+    const int32_t want_acc = s + 1;
+    for (int32_t j = 0; j < kVk; ++j) {
+      h_pos[s * kVk + j] = pos0 + j;
+      h_in[s * kVk + j] = 100 * (s + 1) + j;
+    }
+    for (int32_t j = 0; j < kVk; ++j) {
+      if (j + 1 < want_acc) {
+        h_vtok[s * kVk + j] = h_in[s * kVk + j + 1];
+      } else if (j + 1 == want_acc) {
+        h_vtok[s * kVk + j] = 9000 + s;
+      } else {
+        h_vtok[s * kVk + j] = 7777;
+      }
+    }
+  }
+
+  void *d_vtok = nullptr, *d_in = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_meta = nullptr;
+  CHECK_COND(onecat_vram_alloc(sess, h_vtok.size() * 4, &d_vtok) == ONECAT_OK, "alloc d_vtok");
+  CHECK_COND(onecat_vram_alloc(sess, h_in.size() * 4, &d_in) == ONECAT_OK, "alloc d_in");
+  CHECK_COND(onecat_vram_alloc(sess, h_pos.size() * 4, &d_pos) == ONECAT_OK, "alloc d_pos");
+  CHECK_COND(onecat_vram_alloc(sess, h_slots.size() * 4, &d_slots) == ONECAT_OK, "alloc d_slots");
+  CHECK_COND(onecat_vram_alloc(sess, kMetaLen * 4, &d_meta) == ONECAT_OK, "alloc d_meta");
+  onecat_memcpy_h2d_async(d_vtok, h_vtok.data(), h_vtok.size() * 4, stream);
+  onecat_memcpy_h2d_async(d_in, h_in.data(), h_in.size() * 4, stream);
+  onecat_memcpy_h2d_async(d_pos, h_pos.data(), h_pos.size() * 4, stream);
+  onecat_memcpy_h2d_async(d_slots, h_slots.data(), h_slots.size() * 4, stream);
+  onecat_memset_async(d_meta, 0, kMetaLen * 4, stream);
+
+  OnecatStatus st = onecat_spec_greedy_pack_draft_meta(
+      static_cast<const int32_t*>(d_vtok), static_cast<const int32_t*>(d_in),
+      static_cast<const int32_t*>(d_pos), static_cast<const int32_t*>(d_slots),
+      static_cast<int32_t*>(d_meta), kActualB, kRunB, kVk, kBlock, kMaxDb,
+      kDummySlot, kNoise, stream);
+  CHECK_COND(st == ONECAT_OK, "onecat_spec_greedy_pack_draft_meta launch");
+
+  std::vector<int32_t> got(kMetaLen, -1);
+  onecat_memcpy_d2h_async(got.data(), d_meta, kMetaLen * 4, stream);
+  onecat_stream_sync(stream);
+
+  const int32_t max_dt = kMaxDb * kBlock;
+  int mismatches = 0;
+  for (int32_t s = 0; s < kRunB; ++s) {
+    const int32_t exp_slot = (s < kActualB) ? (10 + s) : kDummySlot;
+    const int32_t exp_tok = (s < kActualB) ? (9000 + s) : 0;
+    const int32_t exp_pos = (s < kActualB) ? (1000 * (s + 1) + (s + 1)) : 1;
+    if (got[2 * max_dt + s] != exp_slot) ++mismatches;
+    if (got[2 * max_dt + kMaxDb + s] != exp_pos) ++mismatches;
+    if (got[2 * max_dt + 2 * kMaxDb + s] != exp_tok) ++mismatches;
+    for (int32_t j = 0; j < kBlock; ++j) {
+      const int32_t et = (j == 0) ? exp_tok : kNoise;
+      if (got[s * kBlock + j] != et) ++mismatches;
+      if (got[max_dt + s * kBlock + j] != exp_pos + j) ++mismatches;
+    }
+  }
+  onecat_vram_free(sess, d_vtok);
+  onecat_vram_free(sess, d_in);
+  onecat_vram_free(sess, d_pos);
+  onecat_vram_free(sess, d_slots);
+  onecat_vram_free(sess, d_meta);
+  CHECK_COND(mismatches == 0, "greedy_pack_draft_meta bit-exact parity");
+  return mismatches == 0;
+}
+
 }  // namespace
 
 int main() {
@@ -3543,6 +3625,7 @@ int main() {
   test_inkling2_ops(sess, stream);
   test_inkling2_prefill_tc(sess, stream);
   test_hc_h2560_and_generic(sess, stream);
+  test_spec_greedy_pack_draft_meta(sess, stream);
 
   onecat_session_sync(sess);
   onecat_session_destroy(sess);

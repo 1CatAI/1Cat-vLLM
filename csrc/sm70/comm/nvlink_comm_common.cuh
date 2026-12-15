@@ -62,6 +62,7 @@ inline constexpr size_t kAgLlOff = 1536u * 1024u;
 inline constexpr size_t kAgLlBytes = 2560u * 1024u;
 inline constexpr size_t kAgLlChanU4 = 32768u;  // 256 KiB payload per peer rank
 inline constexpr int kPairLlBlocks = 9;
+inline constexpr int kPairBulkBlocks = 32;
 inline constexpr int kAgLlBlocks = 32;
 inline constexpr int kAgLlThreads = 256;
 

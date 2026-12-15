@@ -59,6 +59,16 @@ pub fn gemm_fp8(sess: &Session, desc: &OnecatGemmFp8Desc, stream: OnecatStream) 
 }
 
 #[inline]
+pub fn gemm_fp8_grouped2_sm70(
+    sess: &Session,
+    desc: &OnecatGemmFp8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp8_grouped2_sm70(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
 pub fn gemm_wna16(sess: &Session, desc: &OnecatGemmWna16Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_wna16(sess.raw(), desc, stream) })?;
     Ok(())
@@ -332,6 +342,12 @@ pub fn int8_qpn8_quant_pack_fp16(
 #[inline]
 pub fn gemm_int8_qpn8_sm70(desc: &OnecatGemmInt8Qpn8Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_int8_qpn8_sm70(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gemm_int4_qpn4_sm70(desc: &OnecatGemmInt8Qpn8Desc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_int4_qpn4_sm70(desc, stream) })?;
     Ok(())
 }
 

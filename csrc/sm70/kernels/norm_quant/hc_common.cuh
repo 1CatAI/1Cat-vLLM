@@ -281,7 +281,7 @@ static __device__ __forceinline__ void hcx_grid_bar_epoch(uint32_t* bar,
                      : "=r"(value)
                      : "l"(bar)
                      : "memory");
-        if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL)) {
+        if (((++iter & 0xffffu) == 0u) && (clock64() - start > 45000000000LL)) {
           __trap();
         }
       } while (static_cast<int32_t>(value - target) < 0);

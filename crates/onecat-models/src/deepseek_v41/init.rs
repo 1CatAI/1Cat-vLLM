@@ -17,7 +17,7 @@ use crate::blocks::{
     resolve_max_batch,
 };
 
-use super::engram_host::load_shared_engram_host;
+use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
@@ -215,8 +215,7 @@ impl DeepseekV41Rank {
                         stream,
                     )?,
                     pending: Mutex::new(None),
-                    dma_done: Event::new(sess, false)?,
-                    in_flight_payload: Mutex::new(None),
+                    dma_ring: EngramDmaRing::new(sess)?,
                 });
             }
         }
@@ -308,8 +307,9 @@ impl DeepseekV41Rank {
         let d_o_mid = sess.alloc_buffer(max_step_tokens * (wo_a_out_dim as usize) * 2)?;
         let has_any_indexer = layers.iter().any(|l| l.indexer.is_some());
         let idx_q_row = (local_idx_heads as usize) * (idx_dim as usize) * 2;
+        let idx_qw_row = idx_q_row + (local_idx_heads as usize) * 4;
         let d_idx_q = if has_any_indexer {
-            sess.alloc_buffer(max_step_tokens * idx_q_row)?
+            sess.alloc_buffer(max_step_tokens * idx_qw_row)?
         } else {
             sess.alloc_buffer(0)?
         };
@@ -320,7 +320,7 @@ impl DeepseekV41Rank {
             sess.alloc_buffer(0)?
         };
         let d_idx_q_ag = if has_any_indexer && dcp_size > 1 {
-            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * idx_q_row)?
+            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * idx_qw_row)?
         } else {
             sess.alloc_buffer(0)?
         };

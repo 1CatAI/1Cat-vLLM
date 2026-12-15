@@ -46,7 +46,8 @@ pub use ffi::{
     OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc,
     OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus,
     OnecatStream, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
-    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatVramPoolStats,
+    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
+    OnecatVramPoolStats,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -621,6 +622,12 @@ impl Event {
 
     pub fn sync(&self) -> Result<()> {
         check(unsafe { ffi::onecat_event_sync(self.raw) })
+    }
+
+    pub fn is_ready(&self) -> Result<bool> {
+        let mut ready = false;
+        check(unsafe { ffi::onecat_event_query(self.raw, &mut ready) })?;
+        Ok(ready)
     }
 
     pub fn elapsed_us(start: &Event, end: &Event) -> Result<f32> {

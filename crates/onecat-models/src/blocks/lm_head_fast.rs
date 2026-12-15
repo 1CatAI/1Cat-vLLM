@@ -572,4 +572,56 @@ impl UnifiedLmHead {
             stream,
         )
     }
+
+    /// Projects `[num_rows, hidden_size]` into `self.d_logits` using prepacked INT4-QPN4 HMMA884
+    /// (2x smaller HBM traffic than QPN8 for speculative draft logits, zero extra VRAM since
+    /// `qpn4_draft` is already packed for certified target verify), falling back to QPN8 / FP16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_qpn4_logits_only(
+        &self,
+        sess: &Session,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        hmma_max_m: i32,
+        min_hmma_vocab: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.vocab_owned()
+            && (1..=512).contains(&num_rows)
+            && (self.vocab_local % 32) == 0
+            && (self.hidden_size % 64) == 0
+            && let Some(pw4) = self.qpn4_draft.as_ref()
+        {
+            let mut outs = [self.d_logits.as_mut_ptr()];
+            let n_list = [self.vocab_local];
+            ops_linear::gemm_int4_qpn4_sm70(
+                &OnecatGemmInt8Qpn8Desc {
+                    a: lm_input.as_ptr(),
+                    codes: pw4.codes.as_ptr(),
+                    scales_f16: pw4.scales_f16.as_ptr(),
+                    outputs: outs.as_mut_ptr(),
+                    n_list: n_list.as_ptr(),
+                    num_outs: 1,
+                    m: num_rows,
+                    k: self.hidden_size,
+                    alpha: 1.0,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            return Ok(());
+        }
+        self.project_qpn8_logits_only(
+            sess,
+            lm_input,
+            num_rows,
+            ws_ptr,
+            ws_bytes,
+            hmma_max_m,
+            min_hmma_vocab,
+            stream,
+        )
+    }
 }

@@ -311,41 +311,56 @@ pub(super) struct DsparkLayer {
 pub(super) struct DraftD2hSlot {
     pub(super) ev_d2h_done: Event,
     pub(super) h_buf: PinnedBuf<i32>,
+    pub(super) h_vtoks: PinnedBuf<i32>,
 }
 
 pub(super) struct DraftD2hRing {
     pub(super) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
 }
 
-/// Async rank-0 handle returned by `dspark_enqueue_draft_5` so Stage 3's reply thread waits for
-/// `copy_stream` D2H while Rank 0 immediately submits the next micro-batch onto `compute_stream`.
+/// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
+/// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
+/// next micro-batch onto `compute_stream`.
 pub struct DsparkDraftTicket {
     pub(super) slot: usize,
     pub(super) actual_b: usize,
     pub(super) eff_steps: usize,
+    pub(super) vtoks_len: usize,
     pub(super) ring: Arc<DraftD2hRing>,
 }
 
 impl DsparkDraftTicket {
-    /// Blocks until the queued `copy_stream` D2H completes and returns `[actual_b * 5]` draft IDs.
-    pub fn finish(self) -> Result<Vec<i32>> {
+    /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
+    pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
         if self.actual_b == 0 || self.eff_steps == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let guard = self.ring.slots[self.slot & 1]
             .lock()
             .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
         guard.ev_d2h_done.sync()?;
+        let vtoks = if self.vtoks_len > 0 {
+            guard.h_vtoks[..self.vtoks_len].to_vec()
+        } else {
+            Vec::new()
+        };
         let h = &guard.h_buf;
-        if self.eff_steps >= DSPARK_BLOCK_SIZE {
-            return Ok(h[..self.actual_b * DSPARK_BLOCK_SIZE].to_vec());
-        }
-        let mut out = vec![0i32; self.actual_b * DSPARK_BLOCK_SIZE];
-        for s in 0..self.actual_b {
-            out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + self.eff_steps]
-                .copy_from_slice(&h[s * self.eff_steps..(s + 1) * self.eff_steps]);
-        }
-        Ok(out)
+        let drafts = if self.eff_steps >= DSPARK_BLOCK_SIZE {
+            h[..self.actual_b * DSPARK_BLOCK_SIZE].to_vec()
+        } else {
+            let mut out = vec![0i32; self.actual_b * DSPARK_BLOCK_SIZE];
+            for s in 0..self.actual_b {
+                out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + self.eff_steps]
+                    .copy_from_slice(&h[s * self.eff_steps..(s + 1) * self.eff_steps]);
+            }
+            out
+        };
+        Ok((vtoks, drafts))
+    }
+
+    /// Blocks until the queued `copy_stream` D2H completes and returns `[actual_b * 5]` draft IDs.
+    pub fn finish(self) -> Result<Vec<i32>> {
+        Ok(self.finish_with_vtoks()?.1)
     }
 }
 
@@ -375,9 +390,12 @@ pub(super) struct DsparkDrafter {
     /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
     pub(super) h_draft_meta: PinnedBuf<i32>,
     pub(super) draft_d2h_ring: Arc<DraftD2hRing>,
+    pub(super) ev_verify_done: [Event; PP_RING_SLOTS],
     pub(super) ev_draft_compute: [Event; PP_RING_SLOTS],
+    pub(super) ev_prev_vtoks_d2h: Event,
     pub(super) ev_prev_draft_d2h: Event,
     pub(super) next_draft_slot: usize,
+    pub(super) has_prev_vtoks_d2h: bool,
     pub(super) has_prev_draft_d2h: bool,
     pub(super) draft_runner: BucketedGraphRunner,
     pub(super) ctx_runner: BucketedGraphRunner,

@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp8_gemm_common.cuh"
+#include <atomic>
 
 namespace {
 
@@ -294,14 +295,17 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
         }
       }
     }
-  } else if (tid < RowGroups * 8) {
-    const int out_row = row_tile_base + tid;
-    if (out_row < m) {
-      g_qpn8_lm_part_val[bid][out_row] = s_best_v[tid];
-      g_qpn8_lm_part_id[bid][out_row] = s_best_i[tid];
-      if constexpr (kTop2) {
-        g_qpn8_lm_part_val2[bid][out_row] = s_best_v2[tid];
-        g_qpn8_lm_part_id2[bid][out_row] = s_best_i2[tid];
+  } else {
+    __syncthreads();
+    if (tid < RowGroups * 8) {
+      const int out_row = row_tile_base + tid;
+      if (out_row < m) {
+        g_qpn8_lm_part_val[bid][out_row] = s_best_v[tid];
+        g_qpn8_lm_part_id[bid][out_row] = s_best_i[tid];
+        if constexpr (kTop2) {
+          g_qpn8_lm_part_val2[bid][out_row] = s_best_v2[tid];
+          g_qpn8_lm_part_id2[bid][out_row] = s_best_i2[tid];
+        }
       }
     }
   }
@@ -911,18 +915,21 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
         }
       }
     }
-  } else if (tid < RowGroups * 8) {
-    const int out_row = row_tile_base + tid;
-    if (out_row < m) {
-      g_qpn8_lm_part_val[bid][out_row] = s_best_v[tid];
-      g_qpn8_lm_part_id[bid][out_row] = s_best_i[tid];
-      if constexpr (kTop2) {
-        g_qpn8_lm_part_val2[bid][out_row] = s_best_v2[tid];
-        g_qpn8_lm_part_id2[bid][out_row] = s_best_i2[tid];
-        g_qpn4_lm_part_val3[bid][out_row] = s_best_v3[tid];
-        g_qpn4_lm_part_id3[bid][out_row] = s_best_i3[tid];
-        g_qpn4_lm_part_val4[bid][out_row] = s_best_v4[tid];
-        g_qpn4_lm_part_id4[bid][out_row] = s_best_i4[tid];
+  } else {
+    __syncthreads();
+    if (tid < RowGroups * 8) {
+      const int out_row = row_tile_base + tid;
+      if (out_row < m) {
+        g_qpn8_lm_part_val[bid][out_row] = s_best_v[tid];
+        g_qpn8_lm_part_id[bid][out_row] = s_best_i[tid];
+        if constexpr (kTop2) {
+          g_qpn8_lm_part_val2[bid][out_row] = s_best_v2[tid];
+          g_qpn8_lm_part_id2[bid][out_row] = s_best_i2[tid];
+          g_qpn4_lm_part_val3[bid][out_row] = s_best_v3[tid];
+          g_qpn4_lm_part_id3[bid][out_row] = s_best_i3[tid];
+          g_qpn4_lm_part_val4[bid][out_row] = s_best_v4[tid];
+          g_qpn4_lm_part_id4[bid][out_row] = s_best_i4[tid];
+        }
       }
     }
   }
@@ -1287,18 +1294,37 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
       }
     } else {
       if constexpr (kInt4) {
-        if (m <= 8) {
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(ah) & 15u) == 0u);
+        if (m <= 8 || !aligned16) {
+          const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
           lm_head_int4_qpn4_generic_stage1_kernel<1, kTop2>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
+              <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(
                   cw, sc, ah, n, m, k, voff);
         } else if (m <= 16) {
           lm_head_int4_qpn4_generic_stage1_kernel<2, kTop2>
-              <<<dim3(240u, 1u, 1u), 256u, 0, cu_stream>>>(
+              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
+                  cw, sc, ah, n, m, k, voff);
+        } else if (m <= 32) {
+          lm_head_int4_qpn4_tiled_stage1_kernel<32, kTop2>
+              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
                   cw, sc, ah, n, m, k, voff);
         } else {
-          const unsigned int gy = static_cast<unsigned int>((m + 23) / 24);
-          lm_head_int4_qpn4_generic_stage1_kernel<3, kTop2>
-              <<<dim3(160u, gy, 1u), 256u, 0, cu_stream>>>(
+          static std::atomic<uint32_t> qpn4_carve_mask{0u};
+          const int dev_id = onecat::detail::unwrap_stream_device(stream);
+          const uint32_t dbit =
+              (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
+          if (dbit == 0u ||
+              (qpn4_carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
+            (void)cudaFuncSetAttribute(
+                lm_head_int4_qpn4_tiled_stage1_kernel<64, kTop2>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared);
+            if (dbit != 0u) {
+              qpn4_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
+            }
+          }
+          lm_head_int4_qpn4_tiled_stage1_kernel<64, kTop2>
+              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
                   cw, sc, ah, n, m, k, voff);
         }
       } else {
@@ -1340,9 +1366,9 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
                     ah, wh, ov, oi, m, n, voff, 1);
           }
         } else {
-          lm_head_certify_generic_stage2_kernel<<<static_cast<unsigned int>(m),
-                                                  256u, 0, cu_stream>>>(
-              ah, wh, ov, oi, m, n, k, voff);
+          lm_head_certify_generic_stage2_kernel<false>
+              <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
+                  ah, wh, ov, oi, m, n, k, voff);
         }
       } else {
         lm_head_certify_generic_stage2_kernel<kInt4>
@@ -1453,4 +1479,9 @@ extern "C" OnecatStatus onecat_lm_head_int4_qpn4_topk_sm70(
     const OnecatLmHeadQpnDesc* desc, int32_t top_k, OnecatStream stream) {
   return dispatch_qpn_lm_head<true, true>(
       desc, false, true, top_k, "onecat_lm_head_int4_qpn4_topk_sm70", stream);
+}
+
+extern "C" OnecatStatus onecat_gemm_int4_qpn4_sm70(
+    const OnecatGemmInt8Qpn8Desc* desc, OnecatStream stream) {
+  return dispatch_gemm_int4_qpn4_sm70(desc, stream);
 }

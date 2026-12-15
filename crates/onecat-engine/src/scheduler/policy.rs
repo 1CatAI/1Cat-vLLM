@@ -20,6 +20,10 @@ impl StepPolicy {
         self.pp_stages = stages;
     }
 
+    pub(super) fn pp_stages(&self) -> usize {
+        self.pp_stages
+    }
+
     pub(super) fn reset_turns(&mut self) {
         self.decode_due = false;
         self.ordinary_due = false;
@@ -61,7 +65,7 @@ impl StepPolicy {
             self.decode_due = true;
         } else if mixed {
             self.pp_prefill_streak += 1;
-            if self.pp_prefill_streak >= self.pp_stages {
+            if self.pp_prefill_streak >= self.pp_stages * 2 {
                 self.pp_prefill_streak = 0;
                 self.pp_decode_burst = self.pp_stages;
                 self.decode_due = true;
@@ -91,6 +95,35 @@ impl StepPolicy {
 }
 
 impl ContinuousScheduler {
+    pub(super) fn pp_prefill_tail_reserve(&self, budget: usize) -> (usize, bool) {
+        if self.policy.pp_stages() <= 1 {
+            return (0, false);
+        }
+        let mut long_cnt = 0usize;
+        let mut has_short = false;
+        for s in &self.running {
+            if !s.is_prefilling() {
+                continue;
+            }
+            if s.req.prompt_tokens.len() > budget {
+                long_cnt += 1;
+            } else {
+                has_short = true;
+            }
+        }
+        if has_short || !(2..=4).contains(&long_cnt) {
+            return (0, false);
+        }
+        let raw = (budget / long_cnt).min(budget / 2).max(1);
+        let res = if raw >= 64 { (raw / 64) * 64 } else { raw };
+        let any_body = self.running.iter().any(|s| {
+            s.is_prefilling()
+                && s.req.prompt_tokens.len() - s.prompt_processed > res
+                && self.can_ensure_kv(s.req.id, s.prompt_processed, 1)
+        });
+        (res, any_body)
+    }
+
     pub(crate) fn observe_prefill(&mut self, tokens: usize, seconds: f64) {
         if tokens < 128 || !seconds.is_finite() || seconds <= 0.0 {
             return;
@@ -371,8 +404,8 @@ mod tests {
         assert_eq!(policy.prefill_budget(4096, true), 4096);
         assert_eq!(policy.prefill_budget(4096, false), 4096);
 
-        // Streams 4 intermediate chunks (1 full PP4 wave) before yielding a 4-round decode burst.
-        for _ in 0..3 {
+        // Streams 8 intermediate chunks (2 full PP4 waves) before yielding a 4-round decode burst.
+        for _ in 0..7 {
             policy.after_prefill(true, false);
             assert!(!policy.decode_due());
         }

@@ -24,7 +24,68 @@ use super::types::{
 };
 
 const DSV41_ENGRAM_PINNED_TOKENS: usize = 4096;
-const DSV41_ENGRAM_PINNED_SLOTS: usize = 4;
+const DSV41_ENGRAM_PINNED_SLOTS: usize = 6;
+const DSV41_ENGRAM_DMA_SLOTS: usize = 4;
+
+pub(super) struct EngramDmaRing {
+    dma_done: [onecat_ops::Event; DSV41_ENGRAM_DMA_SLOTS],
+    in_flight: Mutex<(usize, VecDeque<(usize, EngramPayload)>)>,
+}
+
+impl EngramDmaRing {
+    pub(super) fn new(sess: &onecat_ops::Session) -> Result<Self> {
+        Ok(Self {
+            dma_done: [
+                onecat_ops::Event::new(sess, false)?,
+                onecat_ops::Event::new(sess, false)?,
+                onecat_ops::Event::new(sess, false)?,
+                onecat_ops::Event::new(sess, false)?,
+            ],
+            in_flight: Mutex::new((0, VecDeque::with_capacity(DSV41_ENGRAM_DMA_SLOTS))),
+        })
+    }
+
+    pub(super) fn drain_ready(&self) -> Result<()> {
+        let Ok(mut guard) = self.in_flight.lock() else {
+            return Ok(());
+        };
+        while let Some(&(slot, _)) = guard.1.front() {
+            if onecat_ops::mem::event_is_ready(&self.dma_done[slot])? {
+                guard.1.pop_front();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_pinned(
+        &self,
+        payload: &EngramPayload,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Ok(mut guard) = self.in_flight.lock() else {
+            return Ok(());
+        };
+        while let Some(&(slot, _)) = guard.1.front() {
+            if onecat_ops::mem::event_is_ready(&self.dma_done[slot])? {
+                guard.1.pop_front();
+            } else {
+                break;
+            }
+        }
+        while guard.1.len() >= DSV41_ENGRAM_DMA_SLOTS {
+            if let Some((slot, _old)) = guard.1.pop_front() {
+                self.dma_done[slot].sync()?;
+            }
+        }
+        let slot = guard.0;
+        guard.0 = (slot + 1) % DSV41_ENGRAM_DMA_SLOTS;
+        onecat_ops::mem::event_record(&self.dma_done[slot], stream)?;
+        guard.1.push_back((slot, payload.clone()));
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum EngramPayload {
@@ -259,28 +320,27 @@ impl SharedEngramHost {
                 let hist = if start_pos <= 0 || slot < 0 || (slot as usize) >= guard.histories.len()
                 {
                     [-1i64; 3]
+                } else if let Some(&seed_toks) = input.engram_prefix_seeds.get(s)
+                    && seed_toks.iter().any(|&t| t >= 0)
+                {
+                    // Always honor scheduler-provided prefix-tail seeds so prefix-cache hits
+                    // reusing a previously occupied state_slot never inherit stale Engram history.
+                    let map_tok = |tid: i32| -> i64 {
+                        if tid < 0 {
+                            -1i64
+                        } else if (tid as usize) < vocab {
+                            self.token_map[tid as usize] as i64
+                        } else {
+                            pad_c
+                        }
+                    };
+                    [
+                        map_tok(seed_toks[0]),
+                        map_tok(seed_toks[1]),
+                        map_tok(seed_toks[2]),
+                    ]
                 } else {
-                    let stored = guard.histories[slot as usize];
-                    if stored == [-1i64; 3]
-                        && let Some(&seed_toks) = input.engram_prefix_seeds.get(s)
-                    {
-                        let map_tok = |tid: i32| -> i64 {
-                            if tid < 0 {
-                                -1i64
-                            } else if (tid as usize) < vocab {
-                                self.token_map[tid as usize] as i64
-                            } else {
-                                pad_c
-                            }
-                        };
-                        [
-                            map_tok(seed_toks[0]),
-                            map_tok(seed_toks[1]),
-                            map_tok(seed_toks[2]),
-                        ]
-                    } else {
-                        stored
-                    }
+                    guard.histories[slot as usize]
                 };
 
                 let seq_n = end - first;
@@ -493,17 +553,11 @@ impl SharedEngramHost {
 pub(super) fn wait_engram_ticket_and_upload(
     ticket: &EngramTicket,
     d_engram_raw: &DeviceBuffer,
-    dma_done: &onecat_ops::Event,
-    in_flight_payload: &Mutex<Option<EngramPayload>>,
+    dma_ring: &EngramDmaRing,
     stream: OnecatStream,
 ) -> Result<()> {
-    // Release any previously retained pinned host payload ONLY after its async H2D DMA finished.
-    if let Ok(mut hold) = in_flight_payload.lock()
-        && hold.is_some()
-    {
-        dma_done.sync()?;
-        *hold = None;
-    }
+    // Non-blockingly release completed pinned host payloads without stalling CPU behind GPU compute.
+    dma_ring.drain_ready()?;
     let (mu, cv) = &**ticket;
     let mut guard = mu
         .lock()
@@ -518,10 +572,7 @@ pub(super) fn wait_engram_ticket_and_upload(
             EngramTicketState::Ready(payload) => {
                 d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
                 if matches!(payload, EngramPayload::Pinned { .. }) {
-                    onecat_ops::mem::event_record(dma_done, stream)?;
-                    if let Ok(mut hold) = in_flight_payload.lock() {
-                        *hold = Some(payload.clone());
-                    }
+                    dma_ring.record_pinned(payload, stream)?;
                 }
                 return Ok(());
             }

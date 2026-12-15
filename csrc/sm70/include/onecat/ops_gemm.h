@@ -102,6 +102,13 @@ typedef struct OnecatGemmFp8Desc {
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
                              OnecatStream stream);
 
+// Fused 2-group FP8-QPN8 GEMM for grouped low-rank projections (e.g., MLA wo_a):
+// input is [2, M, K] FP16, weights are contiguous [2, N/2, K] FP8-QPN8, and
+// output is [M, N] FP16 directly (group 0 -> cols [0..N/2), group 1 -> [N/2..N)).
+OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
+                                           const OnecatGemmFp8Desc* desc,
+                                           OnecatStream stream);
+
 // ---- Fast Quantization & Bounded INT8 LM-Head Helpers ----
 OnecatStatus onecat_fp16_absmax(const void* data, int64_t numel,
                                 float* dev_out_max, OnecatStream stream);
@@ -338,6 +345,9 @@ typedef struct OnecatGemmInt8Qpn8Desc {
 } OnecatGemmInt8Qpn8Desc;
 
 OnecatStatus onecat_gemm_int8_qpn8_sm70(const OnecatGemmInt8Qpn8Desc* desc,
+                                        OnecatStream stream);
+
+OnecatStatus onecat_gemm_int4_qpn4_sm70(const OnecatGemmInt8Qpn8Desc* desc,
                                         OnecatStream stream);
 
 typedef struct OnecatLmHeadQpnDesc {

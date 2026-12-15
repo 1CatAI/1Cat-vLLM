@@ -9424,6 +9424,8 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatSpecSelectorDesc",
         Some("anchor_stride"),
         offset_of!(ffi::OnecatSpecSelectorDesc, anchor_stride),
+    ),
+    (
         "OnecatMlaRingPrepDesc",
         None,
         size_of::<ffi::OnecatMlaRingPrepDesc>(),

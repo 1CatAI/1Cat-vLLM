@@ -800,10 +800,16 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   *handled = false;
-  // Fast warp-cooperative vectorized SM70 GEMV for skinny decode (M <= 8).
+  // Fast warp-cooperative vectorized SM70 GEMV for skinny decode (M <= 4,
+  // tiny-N, short-K, or very wide vocab N > 4096). For M in 5..8 with
+  // 256 <= N <= 4096 && K >= 1024 (e.g. DeepSeek-V4.1 C2 compressor 512x5120
+  // at M=6), Volta TensorCore cublasGemmEx is 3-4x faster (10 us vs 31-40 us).
   const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
-  if (desc->m <= 8 && (desc->k & 7) == 0 && aligned16) {
+  const bool use_skinny =
+      desc->m <= 8 &&
+      (desc->m <= 4 || desc->n < 256 || desc->n > 4096 || desc->k < 1024);
+  if (use_skinny && (desc->k & 7) == 0 && aligned16) {
     if (desc->out_fp32) {
       launch_skinny_gemv<true>(desc, cu_stream);
     } else {

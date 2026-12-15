@@ -17,6 +17,7 @@ using onecat::sm70::moe_detail::launch_moe_qpn_decode_fused;
 using onecat::sm70::moe_detail::launch_moe_qpn_route_small_or_mid;
 using onecat::sm70::moe_detail::launch_moe_qpn_w13_k5120;
 using onecat::sm70::moe_detail::launch_moe_scatter_slots;
+using onecat::sm70::moe_detail::launch_v41_router_hmma_scores;
 using onecat::sm70::moe_detail::qpn_dequant8_tm;
 using onecat::sm70::moe_detail::qpn_e8m0_to_half2;
 
@@ -1435,19 +1436,27 @@ extern "C" OnecatStatus onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(
   const auto* wh = static_cast<const half*>(desc->w_fp16);
   auto* pairs = reinterpret_cast<float2*>(desc->ws_scores_fp32);
 
-  if ((hidden_size & 255) == 0) {
+  OnecatStatus st = ONECAT_OK;
+  if (num_tokens <= 64 && (hidden_size & 255) == 0 && (num_experts & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(xh) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(wh) & 15u) == 0u)) {
+    st = launch_v41_router_hmma_scores(xh, wh, desc->bias_fp32, pairs,
+                                       num_tokens, num_experts, hidden_size,
+                                       cu_stream);
+  } else if ((hidden_size & 255) == 0) {
     const dim3 g1(static_cast<unsigned>(num_experts),
                   static_cast<unsigned>(
                       std::min(ceil_div(num_tokens, 8), 65535)));
     v41_router_gemv_scores_kernel<<<g1, 128, 0, cu_stream>>>(
         xh, wh, desc->bias_fp32, pairs, num_tokens, num_experts, hidden_size);
+    st = check_kernel_launch("moe_router_gemv_scores_kernel");
   } else {
     const dim3 g1(static_cast<unsigned>(num_experts),
                   static_cast<unsigned>(std::min(num_tokens, 65535)));
     moe_router_gemv_scores_generic_kernel<<<g1, 256, 0, cu_stream>>>(
         xh, wh, desc->bias_fp32, pairs, num_tokens, num_experts, hidden_size);
+    st = check_kernel_launch("moe_router_gemv_scores_kernel");
   }
-  OnecatStatus st = check_kernel_launch("moe_router_gemv_scores_kernel");
   if (st != ONECAT_OK) return st;
 
   if (num_experts == 384 && top_k == 6) {

@@ -179,4 +179,11 @@ OnecatStatus launch_mla_dcp_fused64_local(
     const OnecatMlaDcpInt8AttnDesc* desc, int target_dev, int32_t dcp_size,
     int32_t dcp_mask, int32_t dcp_shift, cudaStream_t cu_stream);
 
+void preload_mla_dcp_hmma_p2p_smem(int target_dev);
+
+OnecatStatus launch_mla_dcp_hmma_p2p_out(
+    const OnecatMlaDcpInt8AttnDesc* desc, const __half* q_ag_fp16,
+    const MlaP2pPeers4& peers, uint8_t* split_ws, size_t split_ws_bytes,
+    int target_dev, cudaStream_t cu_stream);
+
 }  // namespace onecat::mla_detail

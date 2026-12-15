@@ -164,6 +164,284 @@ impl DeepseekV41Rank {
         }
         Ok(())
     }
+    /// Returns the local layer index `li > 0` of this stage's Engram layer (Stage 0: `L1` ->
+    /// `Some(1)`, Stage 1: `L14` -> `Some(3)`), enabling split CUDA Graph capture `[0..li)` and
+    /// `[li..end)` so Engram IB peer RTT overlaps 100% behind prior layers' GPU compute.
+    #[inline]
+    pub fn engram_split_layer_idx(&self) -> Option<usize> {
+        self.layers
+            .iter()
+            .position(|l| l.engram.is_some())
+            .filter(|&li| li > 0)
+    }
+
+    /// Executes a contiguous local layer slice `[start_li..end_li)` with optional stage ingress
+    /// and egress, enabling split CUDA Graph capture around Layer-1 Engram without duplicating
+    /// forward logic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prepared_layer_range(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        start_li: usize,
+        end_li: usize,
+        run_ingress: bool,
+        run_egress: bool,
+        cancel: Option<StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<ForwardOutcome> {
+        let GraphCaptureDims {
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+        } = dims;
+        // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
+        let single_stage = self.is_first_stage() && self.is_last_stage();
+        let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
+        let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
+        let hidden_fp32_bytes =
+            (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
+        let pre_bytes = (num_tokens as usize) * 4 * 4;
+
+        // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
+        //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
+        if run_ingress {
+            if self.is_first_stage() {
+                ops_tensor::embedding_lookup_fp16(
+                    DevicePtr::from_buf(&self.step_io.d_token_ids),
+                    self.embed_tokens,
+                    DeviceMutPtr::from_buf(&self.d_block_in),
+                    num_tokens,
+                    self.hidden_size,
+                    self.vocab_size,
+                    stream,
+                )?;
+                if let Some(dv) = self.dsv41_vision.as_mut() {
+                    let staged = self.step_io.take_staged_vision_inputs();
+                    if !staged.is_empty() {
+                        let work: Vec<onecat_vision::deepseek_vit::DeepseekV41VisionWork<'_>> =
+                            staged
+                                .iter()
+                                .map(|vi| onecat_vision::deepseek_vit::DeepseekV41VisionWork {
+                                    image: &vi.image,
+                                    content_hash: vi.content_hash,
+                                    step_token_positions: &vi.step_token_positions,
+                                })
+                                .collect();
+                        dv.encode_and_scatter(
+                            sess,
+                            &work,
+                            DeviceMutPtr::from_buf(&self.d_block_in),
+                            num_tokens,
+                            stream,
+                        )?;
+                    }
+                } else {
+                    self.step_io.encode_and_scatter_vision(
+                        sess,
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        stream,
+                    )?;
+                }
+                ops_mhc::hc_init_fp32(
+                    DevicePtr::from_buf(&self.d_block_in),
+                    DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+                    DeviceMutPtr::from_buf(&self.d_pre_a),
+                    num_tokens,
+                    self.hidden_size,
+                    stream,
+                )?;
+            } else {
+                self.unpack_pp_ingress(
+                    comm,
+                    num_tokens,
+                    max_blocks_per_seq,
+                    hidden_fp32_bytes,
+                    pre_bytes,
+                    stream,
+                )?;
+            }
+        }
+
+        // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
+        let mut attn_mhc_precomputed = false;
+        let mut mode_a_compacted = false;
+        let num_layers = self.layers.len();
+        let slice_end = end_li.min(num_layers);
+        let slice_start = start_li.min(slice_end);
+        for li in slice_start..slice_end {
+            let layer = &self.layers[li];
+            if pacer.before_layer(li)? {
+                for ch in &self.engram_channels {
+                    if let Ok(mut guard) = ch.pending.lock() {
+                        let _ = guard.take();
+                    }
+                }
+                return Ok(ForwardOutcome::Aborted);
+            }
+            // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
+            if let Some(engram) = &layer.engram {
+                debug_assert!(!attn_mhc_precomputed);
+                self.run_engram(sess, comm, engram, num_tokens, stream)?;
+            }
+
+            // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
+            if (37..=39).contains(&layer.global_id)
+                && let Some(dspark) = &self.dspark
+                && dspark.aux_capture_count > 0
+            {
+                let src_idx = if dspark.aux_capture_direct {
+                    DevicePtr::null()
+                } else {
+                    DevicePtr::from_buf(&dspark.d_aux_src_idx)
+                };
+                ops_spec::tensor_aux_capture_fp16(
+                    DevicePtr::from_buf(&self.d_hidden_fp32),
+                    src_idx,
+                    DeviceMutPtr::from_buf(&dspark.d_aux_cat),
+                    dspark.aux_capture_count,
+                    (layer.global_id - 37) as i32,
+                    self.hidden_size,
+                    stream,
+                )?;
+            }
+
+            // ---- Pre-Attention Delayed mHC: mixes -> (d_pre_b, d_post, d_comb), collapse(d_pre_a) ----
+            if !attn_mhc_precomputed {
+                self.run_mhc_mixes(
+                    &layer.hc_attn,
+                    DeviceMutPtr::from_buf(&self.d_pre_b),
+                    num_tokens,
+                    stream,
+                )?;
+                ops_mhc::hc_collapse_norm_fp16(
+                    &OnecatHcCollapseExpandDesc {
+                        hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                        pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
+                        norm_w_fp16: layer.attn_norm.as_ptr(),
+                        out_fp16: self.d_block_in.as_mut_ptr(),
+                        num_tokens,
+                        hidden_size: self.hidden_size,
+                        eps: DSV41_RMS_EPS,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+            }
+
+            // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
+            let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
+            let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
+            self.run_layer_attention(
+                sess,
+                comm,
+                layer,
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_kv_len,
+                max_blocks_per_seq,
+                softmax_scale,
+                hidden_elems,
+                fuse_ll_ar_mhc,
+                &mut mode_a_compacted,
+                stream,
+            )?;
+
+            // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
+            self.run_mhc_transition(
+                fused_ar_comm,
+                DevicePtr::from_buf(&self.d_block_out_fp16),
+                DevicePtr::from_buf(&self.d_pre_b),
+                layer.ffn_norm,
+                &layer.hc_ffn,
+                DeviceMutPtr::from_buf(&self.d_pre_a),
+                num_tokens,
+                false,
+                stream,
+            )?;
+
+            // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
+            let can_fuse_next_attn = li + 1 < slice_end && self.layers[li + 1].engram.is_none();
+            let fuse_moe_ar = can_fuse_next_attn && fuse_ll_ar_mhc;
+            self.run_moe_block(
+                sess,
+                comm,
+                &layer.moe,
+                self.num_experts,
+                self.top_k,
+                num_tokens,
+                hidden_elems,
+                fuse_moe_ar,
+                stream,
+            )?;
+
+            // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
+            if can_fuse_next_attn {
+                let next_layer = &self.layers[li + 1];
+                self.run_mhc_transition(
+                    fuse_moe_ar.then_some(comm).flatten(),
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    DevicePtr::from_buf(&self.d_pre_a),
+                    next_layer.attn_norm,
+                    &next_layer.hc_attn,
+                    DeviceMutPtr::from_buf(&self.d_pre_b),
+                    num_tokens,
+                    true,
+                    stream,
+                )?;
+                attn_mhc_precomputed = true;
+            } else {
+                ops_mhc::hc_expand_fp32(
+                    &OnecatHcCollapseExpandDesc {
+                        block_out: self.d_block_out_fp32.as_ptr(),
+                        hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
+                            .as_typed_mut_ptr::<f32>(),
+                        post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+                        comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+                        num_tokens,
+                        hidden_size: self.hidden_size,
+                        block_out_fp32: true,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                attn_mhc_precomputed = false;
+            }
+            pacer.after_layer(li, stream)?;
+        }
+        if !run_egress {
+            return Ok(ForwardOutcome::Completed(ptr::null()));
+        }
+        if pacer.check_before_head(num_layers) {
+            for ch in &self.engram_channels {
+                if let Ok(mut guard) = ch.pending.lock() {
+                    let _ = guard.take();
+                }
+            }
+            return Ok(ForwardOutcome::Aborted);
+        }
+
+        // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
+        if !self.is_last_stage() {
+            self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            return Ok(ForwardOutcome::Completed(ptr::null()));
+        }
+
+        // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
+        Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
+            sess,
+            num_tokens,
+            logit_token_indices,
+            stream,
+        )?))
+    }
 }
 
 impl ModelRunner for DeepseekV41Rank {
@@ -280,245 +558,19 @@ impl ModelRunner for DeepseekV41Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
-        let GraphCaptureDims {
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-        } = dims;
-        // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
-        let single_stage = self.is_first_stage() && self.is_last_stage();
-        let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
-        let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
-        let hidden_fp32_bytes =
-            (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
-        let pre_bytes = (num_tokens as usize) * 4 * 4;
-
-        // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
-        //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
-        if self.is_first_stage() {
-            ops_tensor::embedding_lookup_fp16(
-                DevicePtr::from_buf(&self.step_io.d_token_ids),
-                self.embed_tokens,
-                DeviceMutPtr::from_buf(&self.d_block_in),
-                num_tokens,
-                self.hidden_size,
-                self.vocab_size,
-                stream,
-            )?;
-            if let Some(dv) = self.dsv41_vision.as_mut() {
-                let staged = self.step_io.take_staged_vision_inputs();
-                if !staged.is_empty() {
-                    let work: Vec<onecat_vision::deepseek_vit::DeepseekV41VisionWork<'_>> = staged
-                        .iter()
-                        .map(|vi| onecat_vision::deepseek_vit::DeepseekV41VisionWork {
-                            image: &vi.image,
-                            content_hash: vi.content_hash,
-                            step_token_positions: &vi.step_token_positions,
-                        })
-                        .collect();
-                    dv.encode_and_scatter(
-                        sess,
-                        &work,
-                        DeviceMutPtr::from_buf(&self.d_block_in),
-                        num_tokens,
-                        stream,
-                    )?;
-                }
-            } else {
-                self.step_io.encode_and_scatter_vision(
-                    sess,
-                    DeviceMutPtr::from_buf(&self.d_block_in),
-                    num_tokens,
-                    stream,
-                )?;
-            }
-            ops_mhc::hc_init_fp32(
-                DevicePtr::from_buf(&self.d_block_in),
-                DeviceMutPtr::from_buf(&self.d_hidden_fp32),
-                DeviceMutPtr::from_buf(&self.d_pre_a),
-                num_tokens,
-                self.hidden_size,
-                stream,
-            )?;
-        } else {
-            self.unpack_pp_ingress(
-                comm,
-                num_tokens,
-                max_blocks_per_seq,
-                hidden_fp32_bytes,
-                pre_bytes,
-                stream,
-            )?;
-        }
-
-        // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
-        let mut attn_mhc_precomputed = false;
         let num_layers = self.layers.len();
-        for (li, layer) in self.layers.iter().enumerate() {
-            if pacer.before_layer(li)? {
-                for ch in &self.engram_channels {
-                    if let Ok(mut guard) = ch.pending.lock() {
-                        let _ = guard.take();
-                    }
-                }
-                return Ok(ForwardOutcome::Aborted);
-            }
-            // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
-            if let Some(engram) = &layer.engram {
-                debug_assert!(!attn_mhc_precomputed);
-                self.run_engram(sess, comm, engram, num_tokens, stream)?;
-            }
-
-            // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
-            if (37..=39).contains(&layer.global_id)
-                && let Some(dspark) = &self.dspark
-                && dspark.aux_capture_count > 0
-            {
-                let src_idx = if dspark.aux_capture_direct {
-                    DevicePtr::null()
-                } else {
-                    DevicePtr::from_buf(&dspark.d_aux_src_idx)
-                };
-                ops_spec::tensor_aux_capture_fp16(
-                    DevicePtr::from_buf(&self.d_hidden_fp32),
-                    src_idx,
-                    DeviceMutPtr::from_buf(&dspark.d_aux_cat),
-                    dspark.aux_capture_count,
-                    (layer.global_id - 37) as i32,
-                    self.hidden_size,
-                    stream,
-                )?;
-            }
-
-            // ---- Pre-Attention Delayed mHC: mixes -> (d_pre_b, d_post, d_comb), collapse(d_pre_a) ----
-            if !attn_mhc_precomputed {
-                self.run_mhc_mixes(
-                    &layer.hc_attn,
-                    DeviceMutPtr::from_buf(&self.d_pre_b),
-                    num_tokens,
-                    stream,
-                )?;
-                ops_mhc::hc_collapse_norm_fp16(
-                    &OnecatHcCollapseExpandDesc {
-                        hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
-                        pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
-                        norm_w_fp16: layer.attn_norm.as_ptr(),
-                        out_fp16: self.d_block_in.as_mut_ptr(),
-                        num_tokens,
-                        hidden_size: self.hidden_size,
-                        eps: DSV41_RMS_EPS,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
-            }
-
-            // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
-            let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
-            let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
-            self.run_layer_attention(
-                sess,
-                comm,
-                layer,
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-                softmax_scale,
-                hidden_elems,
-                fuse_ll_ar_mhc,
-                stream,
-            )?;
-
-            // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
-            self.run_mhc_transition(
-                fused_ar_comm,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
-                DevicePtr::from_buf(&self.d_pre_b),
-                layer.ffn_norm,
-                &layer.hc_ffn,
-                DeviceMutPtr::from_buf(&self.d_pre_a),
-                num_tokens,
-                false,
-                stream,
-            )?;
-
-            // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
-            let can_fuse_next_attn =
-                li + 1 < self.layers.len() && self.layers[li + 1].engram.is_none();
-            let fuse_moe_ar = can_fuse_next_attn && fuse_ll_ar_mhc;
-            self.run_moe_block(
-                sess,
-                comm,
-                &layer.moe,
-                self.num_experts,
-                self.top_k,
-                num_tokens,
-                hidden_elems,
-                fuse_moe_ar,
-                stream,
-            )?;
-
-            // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
-            if can_fuse_next_attn {
-                let next_layer = &self.layers[li + 1];
-                self.run_mhc_transition(
-                    fuse_moe_ar.then_some(comm).flatten(),
-                    DevicePtr::from_buf(&self.d_block_out_fp32),
-                    DevicePtr::from_buf(&self.d_pre_a),
-                    next_layer.attn_norm,
-                    &next_layer.hc_attn,
-                    DeviceMutPtr::from_buf(&self.d_pre_b),
-                    num_tokens,
-                    true,
-                    stream,
-                )?;
-                attn_mhc_precomputed = true;
-            } else {
-                ops_mhc::hc_expand_fp32(
-                    &OnecatHcCollapseExpandDesc {
-                        block_out: self.d_block_out_fp32.as_ptr(),
-                        hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
-                            .as_typed_mut_ptr::<f32>(),
-                        post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
-                        comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
-                        num_tokens,
-                        hidden_size: self.hidden_size,
-                        block_out_fp32: true,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
-                attn_mhc_precomputed = false;
-            }
-            pacer.after_layer(li, stream)?;
-        }
-        if pacer.check_before_head(num_layers) {
-            for ch in &self.engram_channels {
-                if let Ok(mut guard) = ch.pending.lock() {
-                    let _ = guard.take();
-                }
-            }
-            return Ok(ForwardOutcome::Aborted);
-        }
-
-        // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
-        if !self.is_last_stage() {
-            self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
-            return Ok(ForwardOutcome::Completed(ptr::null()));
-        }
-
-        // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
-        Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
+        self.forward_prepared_layer_range(
             sess,
-            num_tokens,
+            comm,
+            dims,
             logit_token_indices,
+            0,
+            num_layers,
+            true,
+            true,
+            cancel,
             stream,
-        )?))
+        )
     }
 
     fn logits_ptr(&self) -> *const c_void {

@@ -55,7 +55,7 @@ fn log_pp_prof(
     }
 }
 
-use super::adaptive_verify::{resolve_step_graph_and_xfer, verify_graph_key};
+use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
@@ -191,7 +191,16 @@ pub(super) fn execute_pp_rank_step(
 
     // Record completion of pinned host->device metadata copies BEFORE forward so the next
     // micro-batch can safely overwrite host pinned buffers while this micro-batch computes.
-    if !runner.is_last_stage() && (use_graph_key.is_some() || is_async_xfer) {
+    let b_seqs = step.input.num_seqs.max(0) as usize;
+    let zero_sync_greedy_last = runner.is_last_stage()
+        && is_verify
+        && step.is_pure_greedy()
+        && runner.has_dspark()
+        && b_seqs > 0
+        && b_seqs <= 16;
+    if (!runner.is_last_stage() && (use_graph_key.is_some() || is_async_xfer))
+        || zero_sync_greedy_last
+    {
         async_state.ev_prep_done.record(stream)?;
         async_state.prep_pending = true;
     }
@@ -213,7 +222,6 @@ pub(super) fn execute_pp_rank_step(
                     shared.wait_recv_posted(step_seq)?;
                     shared.wait_recv_event_on_compute(slot, stream)?;
                     runner.pp_stage_recv_slot_to_graph(slot, xfer_tokens, stream)?;
-                    shared.record_consumed_on_compute(slot, agen, stream)?;
                 } else {
                     // Large/eager step receiving directly into full `d_pp_recv`: drain prior
                     // reads of `d_pp_recv` on `compute_stream`, unblock IB receiver, then wait.
@@ -225,11 +233,20 @@ pub(super) fn execute_pp_rank_step(
             })();
             recv_ok.store(res.is_ok(), Ordering::Release);
             tp_barrier.wait();
+            if let (Ok(()), Some(agen), Some(shared)) = (&res, async_recv_gen, ib_recv_shared) {
+                tp_barrier.wait();
+                shared.record_consumed_on_compute((agen as usize) & 1, agen, stream)?;
+            }
             res?;
         } else {
             tp_barrier.wait();
             if !recv_ok.load(Ordering::Acquire) {
                 bail!("upstream PP IB recv failed on rank 0");
+            }
+            if let (Some(agen), Some(shared)) = (async_recv_gen, ib_recv_shared) {
+                let wait_res = shared.wait_recv_event_on_compute((agen as usize) & 1, stream);
+                tp_barrier.wait();
+                wait_res?;
             }
         }
         runner.pp_broadcast_recv_tp(tp_comm, xfer_tokens, stream)?;
@@ -240,10 +257,21 @@ pub(super) fn execute_pp_rank_step(
     let t_after_recv = prof.then(Instant::now);
 
     // 3. Local stage forward pass (CUDA Graph replay or eager prefill/decode/verify).
+    if runner.is_last_stage() && runner.has_dspark() {
+        runner.dspark_wait_prev_vtoks_d2h(stream)?;
+    }
     match use_graph_key {
         Some((gkey, _)) => {
-            runner.finish_engram_upload(stream)?;
-            graph_cache.launch(gkey, stream)?;
+            let pre_key = engram_pre_graph_key(gkey);
+            if graph_cache.has(pre_key) {
+                // Stage 0 overlaps Layer-1 Engram peer RTT completely behind Layer-0 GPU compute.
+                graph_cache.launch(pre_key, stream)?;
+                runner.finish_engram_upload(stream)?;
+                graph_cache.launch(gkey, stream)?;
+            } else {
+                runner.finish_engram_upload(stream)?;
+                graph_cache.launch(gkey, stream)?;
+            }
         }
         None => {
             let logit_indices = if step.input.is_pure_decode || is_verify {
@@ -346,6 +374,56 @@ pub(super) fn execute_pp_rank_step(
     let b = step.input.num_seqs as usize;
     if is_verify {
         let total_verify = b * verify_k;
+        if zero_sync_greedy_last {
+            let has_fused = (xfer_tokens as usize) <= 512
+                && runner
+                    .verify_tokens_buf()
+                    .is_some_and(|buf| buf.len() >= total_verify * 4);
+            if !has_fused {
+                runner.greedy_argmax_prepared(
+                    tp_comm,
+                    total_verify as i32,
+                    sb.d_out_tokens.as_mut_ptr() as *mut i32,
+                    stream,
+                )?;
+            }
+            runner.dspark_record_verify_done(stream)?;
+            if staged_ctx_count > 0 {
+                runner.dspark_launch_staged_ctx_commit(sess, staged_ctx_count, stream)?;
+            }
+            let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
+            let ticket = runner.dspark_enqueue_draft_5_gpu_greedy(
+                sess,
+                tp_comm,
+                (!has_fused).then_some(&sb.d_out_tokens),
+                b,
+                verify_k,
+                draft_steps,
+                stream,
+            )?;
+            log_pp_prof(
+                "verify_last",
+                step,
+                t_step0,
+                t_after_prep,
+                t_after_recv,
+                t_after_fwd,
+                16,
+            );
+            return Ok(if rank == 0 {
+                if let Some(ticket) = ticket {
+                    StageRankReply::PendingVerifyDsparkGreedy {
+                        verify_k,
+                        input_token_ids: step.input.token_ids[..total_verify].to_vec(),
+                        ticket,
+                    }
+                } else {
+                    StageRankReply::Ready(StageStepReply::Empty)
+                }
+            } else {
+                StageRankReply::Ready(StageStepReply::Empty)
+            });
+        }
         let (raw_counts, raw_tokens, raw_logprobs, ctx_already_launched) = if step.is_pure_greedy()
         {
             let has_fused = (xfer_tokens as usize) <= 512

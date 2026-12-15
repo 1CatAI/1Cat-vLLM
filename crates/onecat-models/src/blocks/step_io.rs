@@ -77,7 +77,18 @@ pub struct StepDeviceStaging {
     pub(super) slot_dma_done: [Option<Event>; 2],
     pub(super) slot_dma_inflight: [bool; 2],
     pub(super) last_row_bt_len: Vec<usize>,
+    pub(super) row_upload_starts: Vec<usize>,
     pub(super) row_upload_lens: Vec<usize>,
+    pub(super) bt_shadow: Vec<Vec<i32>>,
+    pub(super) bt_shadow_valid: Vec<bool>,
+    pub(super) d_slot_block_table: Option<DeviceBuffer>,
+    pub(super) slot_bt_shadow: Vec<Vec<i32>>,
+    pub(super) slot_bt_shadow_valid: Vec<bool>,
+    pub(super) row_upload_target_slot: Vec<i32>,
+    pub(super) row_cached_slot: Vec<i32>,
+    pub(super) row_d2d_slot: Vec<i32>,
+    pub(super) row_d2d_len: Vec<usize>,
+    pub(super) row_d2d_clear_end: Vec<usize>,
     ring_id: u64,
     pub h_pad_tokens: PinnedBuf<i32>,
     pub h_pad_positions: PinnedBuf<i32>,
@@ -111,6 +122,14 @@ impl StepDeviceStaging {
         };
         let d_block_table = sess.alloc_buffer(max_batch * max_bt * 4)?;
         d_block_table.memset(0xFF, stream)?;
+        let slot_bt_bytes = max_batch * max_bt * 4;
+        let d_slot_block_table = if cfg.has_state_slots && slot_bt_bytes <= 32 * 1024 * 1024 {
+            let buf = sess.alloc_buffer(slot_bt_bytes)?;
+            buf.memset(0xFF, stream)?;
+            Some(buf)
+        } else {
+            None
+        };
         Ok(Self {
             max_step_tokens,
             max_batch,
@@ -139,7 +158,18 @@ impl StepDeviceStaging {
             ],
             slot_dma_inflight: [false, false],
             last_row_bt_len: vec![0; max_batch],
+            row_upload_starts: vec![0; max_batch],
             row_upload_lens: vec![0; max_batch],
+            bt_shadow: vec![Vec::new(); max_batch],
+            bt_shadow_valid: vec![false; max_batch],
+            d_slot_block_table,
+            slot_bt_shadow: vec![Vec::new(); max_batch],
+            slot_bt_shadow_valid: vec![false; max_batch],
+            row_upload_target_slot: vec![-1; max_batch],
+            row_cached_slot: vec![-1; max_batch],
+            row_d2d_slot: vec![-1; max_batch],
+            row_d2d_len: vec![0; max_batch],
+            row_d2d_clear_end: vec![0; max_batch],
             ring_id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             h_pad_tokens: t,
             h_pad_positions: p,
@@ -254,6 +284,8 @@ impl StepDeviceStaging {
     }
 
     fn mark_flat_bt_write(&mut self, written_elems: usize) {
+        self.bt_shadow_valid.fill(false);
+        self.row_cached_slot.fill(-1);
         let stride = self.max_blocks_per_seq_cap;
         for (r, slot) in self.last_row_bt_len.iter_mut().enumerate() {
             let start = r * stride;
@@ -371,6 +403,7 @@ impl StepDeviceStaging {
         }
         let total = num_seqs * q_len;
         self.h_pad_q_start[num_seqs] = total as i32;
+        self.row_cached_slot.fill(-1);
         self.flush_padded_h2d(total, num_seqs, bt_len, flags, stream)
     }
 
@@ -399,6 +432,7 @@ impl StepDeviceStaging {
         let spec = (0..batch_size, q_len, stride, batch_size * stride, pad_sl);
         self.finish_padded_rows(spec, pad, flags, stream)?;
         self.last_row_bt_len[..batch_size].fill(1);
+        self.bt_shadow_valid.fill(false);
         Ok(GraphCaptureDims {
             num_seqs: batch_size as i32,
             num_tokens: total as i32,
@@ -484,6 +518,7 @@ impl StepDeviceStaging {
         };
         let pad = (dummy_kv_block, block_size, dummy_state_slot);
         let spec = (actual_b..bucket_size, 1, dst_stride, bt_len, 1);
+        self.bt_shadow_valid.fill(false);
         self.finish_padded_rows(spec, pad, flags, stream)?;
         let ring = self.as_decode_ring(block_size);
         ACTIVE_DECODE_RING.with(|c| c.set(Some(ring)));
@@ -544,18 +579,25 @@ impl StepDeviceStaging {
             }
             if sparse_bt {
                 let s0 = s * src_stride;
-                let d0 = s * dst_stride;
                 let copy_len = input.block_table.len().saturating_sub(s0).min(active_len);
-                if copy_len > 0 {
-                    self.h_pad_block_table[d0..d0 + copy_len]
-                        .copy_from_slice(&input.block_table[s0..s0 + copy_len]);
+                let slot = if flags[2] {
+                    self.h_pad_state_slots[s]
+                } else {
+                    -1
+                };
+                if self.d_slot_block_table.is_some()
+                    && slot >= 0
+                    && (slot as usize) < self.max_batch
+                {
+                    self.stage_slot_bt_row(
+                        s,
+                        slot as usize,
+                        &input.block_table[s0..s0 + copy_len],
+                        dst_stride,
+                    );
+                } else {
+                    self.stage_sparse_bt_row(s, &input.block_table[s0..s0 + copy_len], dst_stride);
                 }
-                let upload_len = active_len.max(self.last_row_bt_len[s]).min(dst_stride);
-                if copy_len < upload_len {
-                    self.h_pad_block_table[d0 + copy_len..d0 + upload_len].fill(-1);
-                }
-                self.row_upload_lens[s] = upload_len;
-                self.last_row_bt_len[s] = copy_len;
             } else {
                 self.copy_bt_row(s, &input.block_table, src_stride, dst_stride);
             }
@@ -575,14 +617,7 @@ impl StepDeviceStaging {
                 if flags[2] {
                     self.h_pad_state_slots[s] = dummy_state_slot;
                 }
-                let d0 = s * dst_stride;
-                self.h_pad_block_table[d0] = dummy_kv_block;
-                let upload_len = 1usize.max(self.last_row_bt_len[s]).min(dst_stride);
-                if upload_len > 1 {
-                    self.h_pad_block_table[d0 + 1..d0 + upload_len].fill(-1);
-                }
-                self.row_upload_lens[s] = upload_len;
-                self.last_row_bt_len[s] = 1;
+                self.stage_sparse_bt_row(s, &[dummy_kv_block], dst_stride);
                 for j in 0..verify_k {
                     let idx = s * verify_k + j;
                     self.h_pad_tokens[idx] = 0;
@@ -604,6 +639,7 @@ impl StepDeviceStaging {
                 bt_len,
                 verify_k as i32,
             );
+            self.bt_shadow_valid.fill(false);
             self.finish_padded_rows(spec, (dummy_kv_block, 1, dummy_state_slot), flags, stream)?;
             self.last_row_bt_len[..actual_b].fill(active_len);
             self.last_row_bt_len[actual_b..batch_bucket].fill(1);
@@ -675,6 +711,7 @@ impl StepDeviceStaging {
         let pad_sl = (k1 as i32).min(block_size.max(1));
         let spec = (actual_b..eff_b, k1, dst_stride, eff_b * dst_stride, pad_sl);
         let pad = (dummy_kv_block, block_size, dummy_state_slot);
+        self.bt_shadow_valid.fill(false);
         self.finish_padded_rows(spec, pad, flags, stream)?;
         if use_graph {
             self.last_row_bt_len[..actual_b].fill(src_stride.min(dst_stride));

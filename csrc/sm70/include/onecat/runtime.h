@@ -36,6 +36,7 @@ void onecat_event_destroy(OnecatEvent event);
 OnecatStatus onecat_event_record(OnecatEvent event, OnecatStream stream);
 OnecatStatus onecat_stream_wait_event(OnecatStream stream, OnecatEvent event);
 OnecatStatus onecat_event_sync(OnecatEvent event);
+OnecatStatus onecat_event_query(OnecatEvent event, bool* out_ready);
 OnecatStatus onecat_event_elapsed_us(OnecatEvent start, OnecatEvent end,
                                      float* out_us);
 

@@ -93,3 +93,43 @@ fn mixed_intermediate_and_finishing_prefill_step_keeps_per_sequence_logit_indice
         ]
     );
 }
+
+#[test]
+fn pp_concurrent_long_prompts_stream_full_body_waves_then_finish_together() {
+    let kv = PagedKvPool::new(1024, 16, false);
+    let mut sched =
+        ContinuousScheduler::new(kv, 16, 8, 64, 512, false, 3, 8, vec![63]).with_pp_stages(4);
+    let mut _rxs = Vec::new();
+    for id in 1..=4u64 {
+        let (mut r, rx) = make_req(id, 128);
+        r.prompt_tokens = (0..128)
+            .map(|i| ((i + id as usize * 7) % 50) as i32 + 1)
+            .collect();
+        sched.enqueue(r);
+        _rxs.push(rx);
+    }
+    let mut intermediate_steps = 0usize;
+    let mut finishing_steps = 0usize;
+    for _ in 0..16 {
+        let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+            break;
+        };
+        if step.seqs.iter().all(|s| !s.produces_output) {
+            assert_eq!(step.input.num_tokens, 64);
+            assert!(step.input.logit_token_indices.is_empty());
+            intermediate_steps += 1;
+        } else {
+            assert_eq!(step.seqs.len(), 4);
+            assert!(step.seqs.iter().all(|s| s.produces_output));
+            assert_eq!(step.input.num_tokens, 64);
+            finishing_steps += 1;
+        }
+        let dummy_toks = vec![1i32; step.seqs.len()];
+        let _ = sched.commit_step_fast(&step, &dummy_toks);
+        if finishing_steps > 0 {
+            break;
+        }
+    }
+    assert_eq!(intermediate_steps, 7);
+    assert_eq!(finishing_steps, 1);
+}

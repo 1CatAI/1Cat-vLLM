@@ -80,6 +80,15 @@ pub(super) const fn verify_graph_key(vb: usize, verify_k: usize) -> u64 {
     VERIFY_GRAPH_KEY_BASE + ((verify_k as u64) * 1024) + (vb as u64)
 }
 
+/// Bit flag identifying Stage 0's pre-Engram CUDA Graph (`embed + Layer 0`), which runs while
+/// CPU overlaps Layer-1 Engram peer fetch before launching the main `[Layer 1..end]` graph.
+pub(super) const ENGRAM_PRE_GRAPH_FLAG: u64 = 1u64 << 62;
+
+#[inline]
+pub(super) const fn engram_pre_graph_key(main_key: u64) -> u64 {
+    main_key | ENGRAM_PRE_GRAPH_FLAG
+}
+
 /// Shared deterministic resolver used by BOTH the non-blocking IB receiver queue and TP rank
 /// workers so both sides agree 100% on `(graph_key, xfer_tokens, is_async_ring)`.
 pub(super) fn resolve_step_graph_and_xfer<FD, FV>(

@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_kv::PagedKvPool;
+use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
@@ -37,6 +37,7 @@ use crate::request::{
     VisionImageInput,
 };
 use crate::scheduler::ContinuousScheduler;
+use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 
 use self::pp_loop::pp_coordinator_loop;
 use self::rank_worker::rank_worker_main;
@@ -201,8 +202,11 @@ impl OnecatEngine {
             .with_pp_stages(plan.pp_size)
             .with_spec_dynamic(plan.spec_dynamic);
             if allow_prefix_reuse && has_recurrent_prefix_state && num_prefix_slots > 0 {
+                let policy = SparseCheckpointPolicy::sparse_default()
+                    .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
                 scheduler = scheduler
-                    .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots);
+                    .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots)
+                    .with_sparse_checkpoint_policy(policy);
             }
 
             let coord_shared = Arc::clone(&shared);

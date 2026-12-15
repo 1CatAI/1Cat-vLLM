@@ -193,7 +193,9 @@ pub(super) fn fill_engram_rows_cached(
 
     // Fast path (steady-state 100% RAM + IB peer): overlap parallel 16-thread local RAM gather
     // directly into `dst` with 4-stripe parallel IB peer fetch for `rid >= split_row`!
-    if active_rows >= 1024
+    // Keep decode/verify batches (`active_rows < 4096`, incl. C=32 M=48 = 1152 rows) on the
+    // 264 MB `ram_cache` path so hot peer rows avoid repeated IB RTT stalls.
+    if active_rows >= 4096
         && let Some(slab) = local_slab
         && let Some(peer) = ram_pool.peer.as_deref()
         && slab.is_fully_loaded()
@@ -317,15 +319,19 @@ pub(super) fn fill_engram_rows_cached(
             let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
             let peer_misses = peer.fetch_rows(&peer_ids, &mut peer_raw);
             let mut miss_iter = peer_misses.iter().copied().peekable();
+            let mut cache = ram_cache_mu
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
             for (p_idx, &u_idx) in peer_pos.iter().enumerate() {
                 if miss_iter.peek().copied() == Some(p_idx) {
                     miss_iter.next();
                     disk_pos.push((u_idx, peer_ids[p_idx]));
                 } else {
                     let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
+                    let row_bytes = &peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES];
+                    cache.put(peer_ids[p_idx], row_bytes);
                     let dst_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
-                    miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
-                        .copy_from_slice(&peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+                    miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(row_bytes);
                 }
             }
         }

@@ -277,6 +277,7 @@ impl DeepseekV41Rank {
         softmax_scale: f32,
         hidden_elems: usize,
         skip_output_ar: bool,
+        mode_a_compacted: &mut bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
@@ -288,12 +289,13 @@ impl DeepseekV41Rank {
         };
         let direct_ring_write = max_q_len <= 16;
 
-        // ---- MLA Q & Window KV Projections (parallel wkv || wq_a->q_norm->wq_b on QPN8) ----
-        self.run_mla_qkv_proj(
+        // ---- MLA Q & Window KV Projections (fused wq_a+wkv & wq_b+idx.wq_b on QPN8) ----
+        let idx_q_precomputed = self.run_mla_qkv_proj(
             sess,
             &layer.wq_a,
             layer.q_norm,
             &layer.wq_b,
+            layer.indexer.as_ref().map(|idx| &idx.wq_b),
             &layer.wkv,
             num_tokens,
             stream,
@@ -353,6 +355,8 @@ impl DeepseekV41Rank {
                 num_tokens,
                 max_kv_len,
                 max_blocks_per_seq,
+                idx_q_precomputed,
+                mode_a_compacted,
                 stream,
             )?;
         }

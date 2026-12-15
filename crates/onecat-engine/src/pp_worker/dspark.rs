@@ -168,7 +168,7 @@ impl PpCoordinator {
                 let known = self.known_blocks_for_seq(&step, i);
                 let st = &mut self.spec_slots[slot as usize];
                 st.drain_ready_copies(
-                    &known,
+                    known,
                     &mut self.pending_kv_copy_src,
                     &mut self.pending_kv_copy_dst,
                 );
@@ -243,7 +243,7 @@ impl PpCoordinator {
                         active_draft_k,
                         self.block_size,
                         self.staging_per_slot,
-                        &known_blocks,
+                        known_blocks,
                     );
                 if can_verify {
                     verify_indices.push(i);
@@ -397,7 +397,7 @@ impl PpCoordinator {
                         {
                             let st = &mut self.spec_slots[slot as usize];
                             st.prune_unreached((pos as usize) + acc_cnt - 1, self.block_size);
-                            st.drain_ready_copies(&known_blocks, &mut mb_kv_src, &mut mb_kv_dst);
+                            st.drain_ready_copies(known_blocks, &mut mb_kv_src, &mut mb_kv_dst);
                             if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
                                 let mut d = [0i32; DSPARK_BLOCK_SIZE];
                                 d.copy_from_slice(
@@ -419,7 +419,7 @@ impl PpCoordinator {
                                 next_pos,
                                 active_verify_k,
                                 acc_slice,
-                                &known_blocks,
+                                known_blocks,
                             ) {
                                 next_specs.push((orig_i, slot, next_pos, next_tok, known_blocks));
                                 next_in_flight_seqs.push(InFlightSeq {

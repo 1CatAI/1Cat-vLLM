@@ -6200,6 +6200,85 @@ bool test_qpn4_lm_head_k2560_parity(OnecatSession sess, OnecatStream stream) {
   return true;
 }
 
+bool test_int4_qpn4_lm_head_last_tile_certify(OnecatSession sess,
+                                              OnecatStream stream) {
+  // Regression test for RowGroups=2 (9 <= M <= 16) last-tile SMEM race in
+  // lm_head_int4_qpn4_{generic,argmax}_stage1_kernel: plant exact winning
+  // tokens in the VERY LAST tile32 of N=32320 (exact DSV4.1 TP4 shard size).
+  constexpr int32_t kN = 32320;
+  constexpr int32_t kMaxM = 48;
+  constexpr int32_t kVocabOff = 96960;
+  const int32_t k_list[2] = {2048, 4096};
+  const int32_t m_list[] = {1, 6, 8, 9, 12, 15, 16, 24, 32, 48};
+  for (int32_t k : k_list) {
+    std::vector<half> h_w(static_cast<size_t>(kN) * k);
+    std::vector<half> h_x(static_cast<size_t>(kMaxM) * k);
+    uint32_t rng = 0x13572468u ^ static_cast<uint32_t>(k);
+    auto next_f = [&]() -> float {
+      rng = rng * 1664525u + 1013904223u;
+      return (static_cast<float>((rng >> 8) & 0xffffu) / 32768.0f - 1.0f) *
+             0.12f;
+    };
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = f32_to_h(next_f());
+    for (int32_t r = 0; r < kMaxM; ++r) {
+      const int32_t win_col = kN - 1 - r;  // Very last tile32 (960..1009)!
+      uint32_t rrng = 0x9e3779b9u * static_cast<uint32_t>(r + 1) ^
+                      static_cast<uint32_t>(k);
+      for (int32_t c = 0; c < k; ++c) {
+        rrng = rrng * 1664525u + 1013904223u;
+        const float xv = ((rrng >> 31) ? 0.5f : -0.5f);
+        h_x[static_cast<size_t>(r) * k + c] = f32_to_h(xv);
+        h_w[static_cast<size_t>(win_col) * k + c] = f32_to_h(xv * 0.4f);
+      }
+    }
+    DevBuf d_w(sess, h_w.size() * sizeof(half));
+    DevBuf d_x(sess, h_x.size() * sizeof(half));
+    DevBuf d_codes(sess, static_cast<size_t>(kN) * (k / 2));
+    DevBuf d_scales(sess, static_cast<size_t>(k / 64) * kN * sizeof(half));
+    DevBuf d_ov(sess, kMaxM * sizeof(float));
+    DevBuf d_oi(sess, kMaxM * sizeof(int32_t));
+    CHECK_OK(onecat_memcpy_h2d_async(d_w.ptr, h_w.data(), d_w.bytes, stream));
+    CHECK_OK(onecat_memcpy_h2d_async(d_x.ptr, h_x.data(), d_x.bytes, stream));
+    CHECK_OK(onecat_int4_qpn4_quant_pack_fp16(d_w.ptr, d_codes.ptr,
+                                              d_scales.ptr, kN, k, stream));
+    for (int32_t m : m_list) {
+      OnecatLmHeadQpnDesc desc{};
+      desc.input = d_x.ptr;
+      desc.codes = d_codes.ptr;
+      desc.scales_f16 = d_scales.ptr;
+      desc.fp16_weight = d_w.ptr;
+      desc.out_vals = static_cast<float*>(d_ov.ptr);
+      desc.out_ids = static_cast<int32_t*>(d_oi.ptr);
+      desc.m = m;
+      desc.n = kN;
+      desc.k = k;
+      desc.vocab_offset = kVocabOff;
+      for (int rep = 0; rep < 8; ++rep) {
+        CHECK_OK(onecat_lm_head_int4_qpn4_certify_fp16_sm70(&desc, stream));
+        std::vector<int32_t> h_oi(m, -1);
+        CHECK_OK(onecat_memcpy_d2h_async(h_oi.data(), d_oi.ptr,
+                                         m * sizeof(int32_t), stream));
+        CHECK_OK(onecat_session_sync(sess));
+        for (int32_t r = 0; r < m; ++r) {
+          const int32_t exp_id = kVocabOff + (kN - 1 - r);
+          if (h_oi[r] != exp_id) {
+            std::fprintf(stderr,
+                         "[FAIL] qpn4_lm_head_last_tile k=%d m=%d rep=%d "
+                         "row=%d got=%d exp=%d\n",
+                         k, m, rep, r, h_oi[r], exp_id);
+            ++g_failures;
+            return false;
+          }
+        }
+      }
+    }
+    std::printf(
+        "[PASS] int4_qpn4_lm_head_last_tile_certify k=%d n=%d m in {1..48}\n", k,
+        kN);
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -6656,6 +6735,8 @@ int main() {
       }
     }
   }
+
+  test_int4_qpn4_lm_head_last_tile_certify(sess, stream);
 
   onecat_session_sync(sess);
   onecat_session_destroy(sess);

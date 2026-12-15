@@ -75,7 +75,7 @@ pub(super) fn pp_coordinator_loop(
             continue;
         };
 
-        let ScheduledWork::Standard(scheduled) = work else {
+        let ScheduledWork::Standard(mut scheduled) = work else {
             error!("MTP round scheduled unexpectedly on PP coordinator");
             break;
         };
@@ -187,8 +187,38 @@ pub(super) fn pp_coordinator_loop(
         let step_offset = step_counter;
         step_counter = step_counter.wrapping_add(1);
 
+        // Move large `StepInput` buffers (`block_table` up to 2+ MB at 256K C=32) into `wire`
+        // without cloning; post-step commit only reads `scheduled.input.is_pure_decode` and
+        // `scheduled.input.state_slots`.
+        let step_state_slots = scheduled.input.state_slots.clone();
+        let stub = onecat_models::StepInput {
+            lora_adapter_ids: Vec::new(),
+            token_ids: Vec::new(),
+            positions: Vec::new(),
+            slot_mapping: Vec::new(),
+            block_table: Vec::new(),
+            max_blocks_per_seq: 0,
+            seq_lens: Vec::new(),
+            query_start_loc: Vec::new(),
+            state_slots: step_state_slots,
+            reset_state_slots: Vec::new(),
+            logit_token_indices: Vec::new(),
+            num_seqs: scheduled.input.num_seqs,
+            num_tokens: scheduled.input.num_tokens,
+            max_q_len: scheduled.input.max_q_len,
+            max_kv_len: scheduled.input.max_kv_len,
+            is_pure_decode: scheduled.input.is_pure_decode,
+            mtp_shifted_tokens: Vec::new(),
+            mtp_seq_slots: Vec::new(),
+            mtp_produces_output: Vec::new(),
+            engram_prefix_seeds: Vec::new(),
+            vision_inputs: Vec::new(),
+            mrope_positions: None,
+            rope_pos_deltas: Vec::new(),
+        };
+        let wire_input = std::mem::replace(&mut scheduled.input, stub);
         let wire = Arc::new(PpStepWire {
-            input: scheduled.input.clone(),
+            input: wire_input,
             graph_bucket,
             temperatures,
             top_ps,

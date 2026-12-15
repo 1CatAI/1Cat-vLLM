@@ -279,7 +279,7 @@ __global__ __launch_bounds__(512, 1) void hcx_h2048_m_batch_1hop_w16_kernel(
           asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                        : "=r"(pv.x), "=r"(pv.y), "=r"(pv.z), "=r"(pv.w)
                        : "l"(src + u));
-          if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL)) {
+          if (((++iter & 0xffffu) == 0u) && (clock64() - start > 45000000000LL)) {
             __trap();
           }
         } while (hcx_has_sentinel_u4(pv));
@@ -579,7 +579,7 @@ __global__ __launch_bounds__(512, 1) void hcx_h2048_m_batch_1hop_w16_kernel(
       asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                    : "=r"(lv.x), "=r"(lv.y), "=r"(lv.z), "=r"(lv.w)
                    : "l"(lp));
-      if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL)) {
+      if (((++iter & 0xffffu) == 0u) && (clock64() - start > 45000000000LL)) {
         __trap();
       }
     } while (hcx_has_sentinel_u4(lv));
@@ -593,7 +593,7 @@ __global__ __launch_bounds__(512, 1) void hcx_h2048_m_batch_1hop_w16_kernel(
       asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                    : "=r"(iv.x), "=r"(iv.y), "=r"(iv.z), "=r"(iv.w)
                    : "l"(ip));
-      if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL)) {
+      if (((++iter & 0xffffu) == 0u) && (clock64() - start > 45000000000LL)) {
         __trap();
       }
     } while (hcx_has_sentinel_u4(iv));
@@ -748,7 +748,7 @@ __global__ __launch_bounds__(512, 1) void hcx_h2048_m_batch_1hop_w16_kernel(
         asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(pv.x), "=r"(pv.y), "=r"(pv.z), "=r"(pv.w)
                      : "l"(src + m_poll));
-        if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL)) {
+        if (((++iter & 0xffffu) == 0u) && (clock64() - start > 45000000000LL)) {
           __trap();
         }
       } while (hcx_has_sentinel_u4(pv));
@@ -844,7 +844,7 @@ __device__ __forceinline__ uint4 hcx_poll_u4(const uint4* ptr) {
     asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr));
-    if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL)) {
+    if (((++iter & 0xffffu) == 0u) && (clock64() - start > 45000000000LL)) {
       __trap();
     }
   } while (hcx_has_sentinel_u4(v));

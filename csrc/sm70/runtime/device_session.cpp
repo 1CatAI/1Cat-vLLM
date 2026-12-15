@@ -451,6 +451,27 @@ OnecatStatus onecat_event_sync(OnecatEvent event) {
   return ONECAT_OK;
 }
 
+OnecatStatus onecat_event_query(OnecatEvent event, bool* out_ready) {
+  if (!event || !out_ready) {
+    onecat::detail::set_last_error(
+        "onecat_event_query: event or out_ready is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(event->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  const cudaError_t err = cudaEventQuery(event->event);
+  if (err == cudaSuccess) {
+    *out_ready = true;
+    return ONECAT_OK;
+  }
+  if (err == cudaErrorNotReady) {
+    *out_ready = false;
+    return ONECAT_OK;
+  }
+  ONECAT_CUDA_CHECK(err);
+  return ONECAT_OK;
+}
+
 OnecatStatus onecat_event_elapsed_us(OnecatEvent start, OnecatEvent end,
                                      float* out_us) {
   if (!start || !end || !out_us) {

@@ -217,6 +217,10 @@ bool test_device_session_events(int32_t dev_count) {
   CHECK_OK(onecat_event_record(ev_end, hi_stream));
   CHECK_OK(onecat_event_sync(ev_end));
 
+  bool ev_ready = false;
+  CHECK_OK(onecat_event_query(ev_end, &ev_ready));
+  CHECK_TRUE(ev_ready, "synced event must report ready");
+
   float us = -1.0f;
   CHECK_OK(onecat_event_elapsed_us(ev_start, ev_end, &us));
   CHECK_TRUE(us >= 0.0f && std::isfinite(us), "invalid event elapsed us");

@@ -83,7 +83,6 @@ impl SlotBlockTableSync {
             Vec::new()
         };
         let mut total_delta_elems = 0usize;
-        let mut rows_to_cache: Vec<(i32, Vec<i32>)> = Vec::with_capacity(b);
 
         for s in 0..b {
             let slot = input.state_slots.get(s).copied().unwrap_or(-1);
@@ -93,14 +92,38 @@ impl SlotBlockTableSync {
             let seq_len = input.seq_lens.get(s).copied().unwrap_or(0).max(0) as usize;
             let n_blks = seq_len.div_ceil(bs).min(stride);
             let row = &input.block_table[s * stride..s * stride + n_blks];
+            let cached = self.slots.entry(slot).or_default();
             if can_delta {
-                let prev = self.slots.get(&slot).map(Vec::as_slice).unwrap_or(&[]);
-                let common = prev.len().min(row.len());
-                let mut diff_start = 0usize;
-                while diff_start < common && prev[diff_start] == row[diff_start] {
-                    diff_start += 1;
+                // Fast paths avoid full-row allocations and leverage vectorized `memcmp`:
+                // 1) exact match (most decode rounds), 2) append-only growth, 3) last-block swap.
+                let diff_start = if cached.as_slice() == row {
+                    row.len()
+                } else if cached.len() < row.len() && cached.as_slice() == &row[..cached.len()] {
+                    cached.len()
+                } else if !row.is_empty()
+                    && cached.len() == row.len()
+                    && cached[..row.len() - 1] == row[..row.len() - 1]
+                {
+                    row.len() - 1
+                } else {
+                    let common = cached.len().min(row.len());
+                    let mut d = 0usize;
+                    while d < common && cached[d] == row[d] {
+                        d += 1;
+                    }
+                    d
+                };
+                let changed = if diff_start == row.len() {
+                    Vec::new()
+                } else {
+                    row[diff_start..].to_vec()
+                };
+                if diff_start < cached.len() {
+                    cached.truncate(diff_start);
                 }
-                let changed = row[diff_start..].to_vec();
+                if !changed.is_empty() {
+                    cached.extend_from_slice(&changed);
+                }
                 total_delta_elems += 4 + changed.len();
                 deltas.push(BlockTableDelta {
                     slot,
@@ -108,13 +131,10 @@ impl SlotBlockTableSync {
                     diff_start: diff_start as u32,
                     changed,
                 });
+            } else {
+                cached.clear();
+                cached.extend_from_slice(row);
             }
-            rows_to_cache.push((slot, row.to_vec()));
-        }
-
-        // Always update the cache to match what Stages 1..P-1 will see after this frame.
-        for (slot, row) in rows_to_cache {
-            self.slots.insert(slot, row);
         }
 
         if can_delta && deltas.len() == b && total_delta_elems * 2 < input.block_table.len() {
