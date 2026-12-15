@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "moe_fused_common.cuh"
+#include "moe_mxfp4_prefill_bm64.cuh"
 
 namespace {
 
@@ -795,7 +796,7 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
     if (st != ONECAT_OK) return st;
 
     const bool use_bm64 =
-        use_inv_perm && (S >= 48 * E) && ((H % 64) == 0) && ((I % 64) == 0);
+        use_inv_perm && (S >= 16 * E) && ((H % 64) == 0) && ((I % 64) == 0);
     if (use_bm64) {
       moe_qpn_build_mtiles_kernel<64>
           <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
@@ -806,10 +807,11 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
       const int mt64 = (S + 63) / 64 + ngroups_max;
       const dim3 grid_w13(static_cast<unsigned>((((2 * I) >> 5) + 3) / 4),
                           static_cast<unsigned>(mt64));
-      moe_qpn_pf_v7_gemm_kernel<2, 4, 4, 64, true, true><<<grid_w13, 256, 0, cu_stream>>>(
-          w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
-          goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
-      st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w13_64)");
+      onecat::sm70::moe_detail::moe_qpn_pf_v8_bm64_kernel<true>
+          <<<grid_w13, 128, 0, cu_stream>>>(
+              w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm,
+              gids, goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
+      st = check_kernel_launch("moe_qpn_pf_v8_bm64_kernel(w13)");
       if (st != ONECAT_OK) return st;
 
       moe_qpn_swiglu_prob_kernel<<<static_cast<unsigned>(S), 128, 0, cu_stream>>>(
@@ -819,10 +821,11 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
 
       const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
                          static_cast<unsigned>(mt64));
-      moe_qpn_pf_v7_gemm_kernel<2, 4, 4, 64, false, true><<<grid_w2, 256, 0, cu_stream>>>(
-          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-          goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-      st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w2_64)");
+      onecat::sm70::moe_detail::moe_qpn_pf_v8_bm64_kernel<false>
+          <<<grid_w2, 128, 0, cu_stream>>>(
+              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm,
+              gids, goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+      st = check_kernel_launch("moe_qpn_pf_v8_bm64_kernel(w2)");
       if (st != ONECAT_OK) return st;
     } else {
       moe_qpn_build_mtiles_kernel<32>

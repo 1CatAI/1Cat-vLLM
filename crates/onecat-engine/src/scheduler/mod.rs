@@ -326,6 +326,13 @@ impl ContinuousScheduler {
         self
     }
 
+    /// Configures multi-node pipeline stage count so mixed prefill+decode scheduling streams full
+    /// `prefill_chunk` waves across all stages instead of draining on 512-token chunks.
+    pub fn with_pp_stages(mut self, pp_stages: usize) -> Self {
+        self.policy.set_pp_stages(pp_stages);
+        self
+    }
+
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
     pub fn with_spec_dynamic(mut self, enabled: bool) -> Self {
         self.adaptive_spec.set_enabled(enabled);
@@ -589,20 +596,22 @@ impl ContinuousScheduler {
         }
 
         // Strict Pure Prefill / Pure Jump-Forward / Pure MTP / Pure Decode phase separation!
-        let prefilling_count = self.running.iter().filter(|s| s.is_prefilling()).count();
-        if prefilling_count > 0 {
-            let mixed = prefilling_count < self.running.len();
-            if mixed
-                && self.policy.decode_due()
-                && self.decoders_fit()
-                && let Some(work) = self.next_decode()
-            {
-                self.policy.prefill_yields += 1;
-                return Some(work);
+        let any_prefilling = self.running.iter().any(|s| s.is_prefilling());
+        if any_prefilling {
+            let mixed = self.running.iter().any(|s| !s.is_prefilling());
+            if mixed && self.decoders_fit() && self.policy.decode_due() {
+                if let Some(work) = self.next_decode() {
+                    self.policy.prefill_yields += 1;
+                    return Some(work);
+                }
+                self.policy.clear_prefill_turn();
+            } else if mixed && !self.decoders_fit() {
+                self.policy.clear_prefill_turn();
             }
             let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
             if let Some(step) = self.build_prefill_step(budget) {
-                self.policy.after_prefill(mixed);
+                let produces_output = step.seqs.iter().any(|s| s.produces_output);
+                self.policy.after_prefill(mixed, produces_output);
                 return Some(ScheduledWork::Standard(step));
             }
             // KV pressure blocked all pending prefill chunks: preempt blocked prefilling sequences

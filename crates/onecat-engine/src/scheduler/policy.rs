@@ -9,29 +9,74 @@ pub(super) struct StepPolicy {
     cost_from_full_step: bool,
     decode_due: bool,
     ordinary_due: bool,
+    pp_stages: usize,
+    pp_prefill_streak: usize,
+    pp_decode_burst: usize,
     pub(super) prefill_yields: u64,
 }
 
 impl StepPolicy {
+    pub(super) fn set_pp_stages(&mut self, stages: usize) {
+        self.pp_stages = stages;
+    }
+
     pub(super) fn reset_turns(&mut self) {
         self.decode_due = false;
         self.ordinary_due = false;
+        self.pp_prefill_streak = 0;
+        self.pp_decode_burst = 0;
     }
 
     pub(super) fn clear_prefill_turn(&mut self) {
         self.decode_due = false;
+        self.pp_decode_burst = 0;
     }
 
     pub(super) fn decode_due(&mut self) -> bool {
+        if self.pp_stages > 1 {
+            if self.pp_decode_burst > 0 {
+                self.pp_decode_burst -= 1;
+                self.decode_due = self.pp_decode_burst > 0;
+                return true;
+            }
+            self.decode_due = false;
+            return false;
+        }
         std::mem::take(&mut self.decode_due)
     }
 
-    pub(super) fn after_prefill(&mut self, mixed: bool) {
-        self.decode_due = mixed;
+    pub(super) fn after_prefill(&mut self, mixed: bool, produces_output: bool) {
+        if self.pp_stages <= 1 {
+            self.decode_due = mixed;
+            return;
+        }
+        // In multi-node PP, every prefill -> decode switch drains all pipeline stages (~3 chunks).
+        // Stream full `pp_stages` chunks (1 complete pipeline wave) between drains when mixed, and
+        // piggyback a `pp_stages`-round decode burst right after any output-producing chunk (which
+        // already drained the pipeline to emit Token 1) so short-output or active decoders advance
+        // cleanly without fragmenting remaining prompts into 512-tok MoE chunks.
+        if produces_output {
+            self.pp_prefill_streak = 0;
+            self.pp_decode_burst = self.pp_stages;
+            self.decode_due = true;
+        } else if mixed {
+            self.pp_prefill_streak += 1;
+            if self.pp_prefill_streak >= self.pp_stages {
+                self.pp_prefill_streak = 0;
+                self.pp_decode_burst = self.pp_stages;
+                self.decode_due = true;
+            } else {
+                self.decode_due = false;
+            }
+        } else {
+            self.pp_prefill_streak = 0;
+            self.pp_decode_burst = 0;
+            self.decode_due = false;
+        }
     }
 
     pub(super) fn prefill_budget(&self, configured: usize, mixed: bool) -> usize {
-        if !mixed {
+        if !mixed || self.pp_stages > 1 {
             return configured;
         }
         // Limit stalls without collapsing onto inefficient 512-token chunks at 2^k boundaries.
@@ -316,6 +361,33 @@ mod tests {
         // Subsequent small tail step does not collapse the established full-width rate to 512.
         sched.observe_prefill(256, 0.070);
         assert!(sched.policy.prefill_budget(4096, true) >= 768);
+    }
+
+    #[test]
+    fn pp_mode_keeps_full_chunk_budget_and_waves_prefill_before_decode_burst() {
+        let mut policy = StepPolicy::default();
+        policy.set_pp_stages(4);
+        // Never collapses 4096-tok chunks to 512 in PP4 mixed phase.
+        assert_eq!(policy.prefill_budget(4096, true), 4096);
+        assert_eq!(policy.prefill_budget(4096, false), 4096);
+
+        // Streams 4 intermediate chunks (1 full PP4 wave) before yielding a 4-round decode burst.
+        for _ in 0..3 {
+            policy.after_prefill(true, false);
+            assert!(!policy.decode_due());
+        }
+        policy.after_prefill(true, false);
+        for _ in 0..4 {
+            assert!(policy.decode_due());
+        }
+        assert!(!policy.decode_due());
+
+        // An output-producing chunk already drained the pipeline -> arms immediate 4-round burst.
+        policy.after_prefill(false, true);
+        for _ in 0..4 {
+            assert!(policy.decode_due());
+        }
+        assert!(!policy.decode_due());
     }
 
     #[test]

@@ -198,6 +198,7 @@ impl OnecatEngine {
             )
             .with_vocab_size(model_cfg.vocab_size)
             .with_model_family(model_cfg.family)
+            .with_pp_stages(plan.pp_size)
             .with_spec_dynamic(plan.spec_dynamic);
             if allow_prefix_reuse && has_recurrent_prefix_state && num_prefix_slots > 0 {
                 scheduler = scheduler

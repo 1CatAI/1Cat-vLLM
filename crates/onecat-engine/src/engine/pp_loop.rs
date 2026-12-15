@@ -289,6 +289,7 @@ pub(super) fn pp_coordinator_loop(
         total_completion_tokens += commit_stats.decode_tokens as u64;
         if step_s > 0.0 {
             if commit_stats.prefill_tokens > 0 {
+                scheduler.observe_prefill(commit_stats.prefill_tokens, step_s);
                 last_prefill_tps = commit_stats.prefill_tokens as f64 / step_s;
             }
             if commit_stats.decode_tokens > 0 {
