@@ -2,14 +2,14 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 DSpark5 sidecar weight loader, QPN/QPN8 prepack, & buffer alloc.
 
 use std::path::Path;
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier, Mutex};
 
 use anyhow::{Context, Result};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
+    Comm, DeviceMutPtr, DevicePtr, Event, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
     OnecatSpecMarkovDesc, OnecatStream, PinnedBuf, Session,
 };
 use onecat_plan::{AccelDecision, SpecAccelPolicy};
@@ -25,8 +25,8 @@ use super::types::{
     DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS,
-    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DsparkDrafter, DsparkLayer, MhcWeights,
-    MoeWeights, prepack_fp8_qpn8_in_place,
+    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DraftD2hRing, DraftD2hSlot, DsparkDrafter,
+    DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
 };
 
 impl DeepseekV41Rank {
@@ -337,7 +337,22 @@ impl DeepseekV41Rank {
             h_ctx_slots: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, -1)?,
             h_ctx_positions: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
             h_draft_meta,
-            h_draft_out: PinnedBuf::filled(max_dt, 0)?,
+            draft_d2h_ring: Arc::new(DraftD2hRing {
+                slots: [
+                    Mutex::new(DraftD2hSlot {
+                        ev_d2h_done: Event::new(sess, false)?,
+                        h_buf: PinnedBuf::filled(max_dt, 0)?,
+                    }),
+                    Mutex::new(DraftD2hSlot {
+                        ev_d2h_done: Event::new(sess, false)?,
+                        h_buf: PinnedBuf::filled(max_dt, 0)?,
+                    }),
+                ],
+            }),
+            ev_draft_compute: [Event::new(sess, false)?, Event::new(sess, false)?],
+            ev_prev_draft_d2h: Event::new(sess, false)?,
+            next_draft_slot: 0,
+            has_prev_draft_d2h: false,
             draft_runner,
             ctx_runner,
             aux_capture_count: 0,

@@ -417,6 +417,14 @@ OnecatStatus onecat_tensor_aux_capture_fp16(const float* hidden_fp32,
                                             int32_t hidden_size,
                                             OnecatStream stream);
 
+OnecatStatus onecat_tensor_pack_fp32_to_fp16_scaled(
+    const float* src_fp32, void* dst_fp16, float* dst_scales, int32_t num_rows,
+    int32_t cols, OnecatStream stream);
+
+OnecatStatus onecat_tensor_unpack_fp16_scaled_to_fp32(
+    const void* src_fp16, const float* src_scales, float* dst_fp32,
+    int32_t num_rows, int32_t cols, OnecatStream stream);
+
 // ---- Speculative Draft Fused Conv-Prepare, Gate-Up-SwiGLU & WMMA GEMM ----
 typedef struct OnecatSpecConvPrepareDesc {
   const void* input;

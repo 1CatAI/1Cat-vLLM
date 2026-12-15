@@ -6344,6 +6344,22 @@ unsafe extern "C" {
         hidden_size: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_tensor_pack_fp32_to_fp16_scaled(
+        src_fp32: *const f32,
+        dst_fp16: *mut c_void,
+        dst_scales: *mut f32,
+        num_rows: i32,
+        cols: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tensor_unpack_fp16_scaled_to_fp32(
+        src_fp16: *const c_void,
+        src_scales: *const f32,
+        dst_fp32: *mut f32,
+        num_rows: i32,
+        cols: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_conv_prepare_pack(
         weight: *const c_void,
         dst_packed: *mut c_void,

@@ -123,45 +123,38 @@ pub fn pack_qpn8_qpn4_lm_heads(
         || lm_head_fp16.is_null()
         || vocab_local <= 0
         || (vocab_local % 32) != 0
-        || !matches!(hidden_size, 2048 | 2560)
+        || hidden_size <= 0
+        || (hidden_size % 128) != 0
     {
         return Ok((None, None));
     }
 
-    // For H=2560 (e.g. Flash-Next 48L, 248K vocab) when INT4-QPN4 is enabled, QPN4 covers both
-    // lossless FP16-certified target verify (1<=M<=64) and draft fallback while saving ~161 MiB/GPU
-    // of redundant INT8-QPN8 weight storage for KV cache.
-    let skip_qpn8 = enable_qpn4 && hidden_size == 2560;
-    let qpn8 = if skip_qpn8 {
-        None
-    } else {
-        match (
-            sess.alloc_buffer((vocab_local as usize) * (hidden_size as usize)),
-            sess.alloc_buffer(((hidden_size / 128) as usize) * (vocab_local as usize) * 2),
-        ) {
-            (Ok(qpn8_codes), Ok(qpn8_scales)) => {
-                ops_linear::int8_qpn8_quant_pack_fp16(
-                    &[lm_head_fp16],
-                    &[vocab_local],
-                    DeviceMutPtr::from_buf(&qpn8_codes),
-                    DeviceMutPtr::from_buf(&qpn8_scales),
-                    hidden_size,
-                    stream,
-                )?;
-                Some(PackedQpnWeight {
-                    codes: qpn8_codes,
-                    scales_f16: qpn8_scales,
-                    n: vocab_local,
-                    k: hidden_size,
-                })
-            }
-            _ => {
-                warn!(
-                    vocab_local,
-                    "insufficient VRAM headroom for INT8-QPN8 LM head; keeping exact FP16 LM head"
-                );
-                return Ok((None, None));
-            }
+    let qpn8 = match (
+        sess.alloc_buffer((vocab_local as usize) * (hidden_size as usize)),
+        sess.alloc_buffer(((hidden_size / 128) as usize) * (vocab_local as usize) * 2),
+    ) {
+        (Ok(qpn8_codes), Ok(qpn8_scales)) => {
+            ops_linear::int8_qpn8_quant_pack_fp16(
+                &[lm_head_fp16],
+                &[vocab_local],
+                DeviceMutPtr::from_buf(&qpn8_codes),
+                DeviceMutPtr::from_buf(&qpn8_scales),
+                hidden_size,
+                stream,
+            )?;
+            Some(PackedQpnWeight {
+                codes: qpn8_codes,
+                scales_f16: qpn8_scales,
+                n: vocab_local,
+                k: hidden_size,
+            })
+        }
+        _ => {
+            warn!(
+                vocab_local,
+                "insufficient VRAM headroom for INT8-QPN8 LM head; keeping exact FP16 LM head"
+            );
+            return Ok((None, None));
         }
     };
 

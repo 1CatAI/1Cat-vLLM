@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 DSpark5 speculative drafter: aux capture, ctx KV commit, & 5-token draft.
 
 use std::ptr;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
@@ -24,7 +25,7 @@ use super::types::{
     DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_RING_LEN,
-    DSPARK_TOP_K, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, linear_forward_fast,
+    DSPARK_TOP_K, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DsparkDraftTicket, linear_forward_fast,
 };
 
 pub(super) const fn dspark_trimmed_graph_key(batch_size: usize, draft_steps: usize) -> usize {
@@ -516,8 +517,9 @@ impl DeepseekV41Rank {
         } else {
             (DevicePtr::from_buf(&self.d_block_out_fp16), t)
         };
-        self.lm_head
-            .project_logits_only(sess, lm_in_ptr, lm_rows, ws_ptr, ws_bytes, 32, 4096, stream)?;
+        self.lm_head.project_qpn8_logits_only(
+            sess, lm_in_ptr, lm_rows, ws_ptr, ws_bytes, 0, 4096, stream,
+        )?;
 
         // `steps` sequential Markov rank-256 transition steps (1..=5):
         // Fast path: 1 single persistent kernel launch with inline 1-hop NVLink P2P-LL
@@ -606,7 +608,7 @@ impl DeepseekV41Rank {
 
     /// Stages coalesced draft metadata, optionally records `ev_meta_done` right after H2D,
     /// launches the `DSpark5` draft CUDA Graph (or trimmed `draft_steps` graph / eager fallback),
-    /// and enqueues rank-0 async D2H WITHOUT calling `stream_sync`.
+    /// and enqueues rank-0 double-buffered async `copy_stream` D2H WITHOUT calling `stream_sync`.
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_enqueue_draft_5(
         &mut self,
@@ -618,10 +620,10 @@ impl DeepseekV41Rank {
         draft_steps: usize,
         stream: OnecatStream,
         ev_meta_done: Option<&Event>,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<Option<DsparkDraftTicket>> {
         let actual_b = anchor_tokens.len();
         if actual_b == 0 || self.dspark.is_none() {
-            return Ok((0, 0));
+            return Ok(None);
         }
         if actual_b > DSPARK_MAX_DRAFT_BATCH {
             bail!(
@@ -646,6 +648,7 @@ impl DeepseekV41Rank {
             None => (None, req_steps),
         };
 
+        let is_rank0 = self.rank == 0;
         {
             let dspark = self.dspark_mut()?;
             for s in 0..actual_b {
@@ -679,6 +682,10 @@ impl DeepseekV41Rank {
             if let Some(ev) = ev_meta_done {
                 ev.record(stream)?;
             }
+            // Ensure prior micro-batch's `copy_stream` D2H finished reading `d_draft_out`.
+            if is_rank0 && dspark.has_prev_draft_d2h {
+                ops_mem::stream_wait_event(stream, &dspark.ev_prev_draft_d2h)?;
+            }
         }
 
         if let Some(key) = launch_key {
@@ -689,38 +696,32 @@ impl DeepseekV41Rank {
 
         if self.rank == 0 {
             let out_n = actual_b * eff_steps;
+            let copy_stream = sess.copy_stream();
             let dspark = self.dspark_mut()?;
-            dspark
-                .d_draft_out
-                .copy_to_host_slice(&mut dspark.h_draft_out[..out_n], stream)?;
-            Ok((actual_b, eff_steps))
+            let slot = dspark.next_draft_slot & 1;
+            dspark.next_draft_slot = dspark.next_draft_slot.wrapping_add(1);
+            dspark.ev_draft_compute[slot].record(stream)?;
+            {
+                let mut guard = dspark.draft_d2h_ring.slots[slot]
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("draft_d2h_ring slot mutex poisoned"))?;
+                ops_mem::stream_wait_event(copy_stream, &dspark.ev_draft_compute[slot])?;
+                dspark
+                    .d_draft_out
+                    .copy_to_host_slice(&mut guard.h_buf[..out_n], copy_stream)?;
+                guard.ev_d2h_done.record(copy_stream)?;
+                dspark.ev_prev_draft_d2h.record(copy_stream)?;
+            }
+            dspark.has_prev_draft_d2h = true;
+            Ok(Some(DsparkDraftTicket {
+                slot,
+                actual_b,
+                eff_steps,
+                ring: Arc::clone(&dspark.draft_d2h_ring),
+            }))
         } else {
-            Ok((0, 0))
+            Ok(None)
         }
-    }
-
-    /// Completes rank-0 DSpark5 draft D2H on `stream` with one single sync and returns
-    /// `[actual_b * 5]` drafted token IDs (zero-padded in unused trailing slots when `eff_steps < 5`).
-    pub fn dspark_finish_draft_5_rank0(
-        &self,
-        actual_b: usize,
-        eff_steps: usize,
-        stream: OnecatStream,
-    ) -> Result<Vec<i32>> {
-        if actual_b == 0 || eff_steps == 0 || self.rank != 0 || self.dspark.is_none() {
-            return Ok(Vec::new());
-        }
-        ops_mem::stream_sync(stream)?;
-        let h = &self.dspark_ref()?.h_draft_out;
-        if eff_steps >= DSPARK_BLOCK_SIZE {
-            return Ok(h[..actual_b * DSPARK_BLOCK_SIZE].to_vec());
-        }
-        let mut out = vec![0i32; actual_b * DSPARK_BLOCK_SIZE];
-        for s in 0..actual_b {
-            out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + eff_steps]
-                .copy_from_slice(&h[s * eff_steps..(s + 1) * eff_steps]);
-        }
-        Ok(out)
     }
 
     /// Runs `DSpark5` synchronously to draft 5 speculative tokens per sequence from
@@ -735,7 +736,7 @@ impl DeepseekV41Rank {
         state_slots: &[i32],
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
-        let (actual_b, eff_steps) = self.dspark_enqueue_draft_5(
+        let ticket = self.dspark_enqueue_draft_5(
             sess,
             tp_comm,
             anchor_tokens,
@@ -745,8 +746,8 @@ impl DeepseekV41Rank {
             stream,
             None,
         )?;
-        if self.rank == 0 {
-            self.dspark_finish_draft_5_rank0(actual_b, eff_steps, stream)
+        if let Some(ticket) = ticket {
+            ticket.finish()
         } else {
             ops_mem::stream_sync(stream)?;
             Ok(Vec::new())

@@ -110,16 +110,22 @@ impl DeepseekV41Rank {
                 false,
                 stream,
             )?;
-            self.lm_head.project_and_local_argmax(
-                sess,
-                lm_input,
-                logit_rows,
-                DeviceMutPtr::from_buf(&self.d_workspace),
-                self.d_workspace.len(),
-                32,
-                4096,
-                stream,
-            )?;
+            let used_qpn4 = self.verify_save_c2
+                && self
+                    .lm_head
+                    .project_qpn4_certify_local_argmax(lm_input, logit_rows, stream)?;
+            if !used_qpn4 {
+                self.lm_head.project_and_local_argmax(
+                    sess,
+                    lm_input,
+                    logit_rows,
+                    DeviceMutPtr::from_buf(&self.d_workspace),
+                    self.d_workspace.len(),
+                    0,
+                    4096,
+                    stream,
+                )?;
+            }
             if self.verify_save_c2 {
                 let _ = self
                     .lm_head
@@ -129,6 +135,34 @@ impl DeepseekV41Rank {
         } else {
             Ok(ptr::null())
         }
+    }
+
+    /// Materializes exact FP16 full logits into `lm_head.d_logits` from the preserved post-norm
+    /// `d_block_out_fp16` hidden states when a Verify step skipped FP16 logits via QPN4-certify
+    /// but the request requires non-greedy sampling, penalties, bitmasks, or logprobs.
+    pub fn materialize_verify_logits_fp16(
+        &self,
+        sess: &Session,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.is_last_stage()
+            && (self.lm_head.is_sharded() || self.rank == 0)
+            && self.lm_head.has_qpn4_certify()
+            && (1..=512).contains(&num_tokens)
+        {
+            self.lm_head.project_logits_only(
+                sess,
+                DevicePtr::from_buf(&self.d_block_out_fp16),
+                num_tokens,
+                DeviceMutPtr::from_buf(&self.d_workspace),
+                self.d_workspace.len(),
+                0,
+                4096,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 }
 

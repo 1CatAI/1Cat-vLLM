@@ -5,6 +5,7 @@ use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
+use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, OnecatStream};
 
 use crate::blocks::require_comm;
@@ -22,7 +23,8 @@ impl DeepseekV41Rank {
         topk: usize,
         has_cand_blocks: bool,
     ) -> usize {
-        let mut bytes = hc_count * hidden_size * 4 + 4 * 4;
+        // FP16-scaled per-stream mHC payload: [T, hc, H] FP16 + [T, hc] FP32 scales + [T, 4] pre_a.
+        let mut bytes = hc_count * hidden_size * 2 + hc_count * 4 + 4 * 4;
         if has_kv_mirror {
             bytes += 512 * 2 + 128 * 2;
         }
@@ -298,13 +300,18 @@ impl DeepseekV41Rank {
         }
         if !self.d_pp_recv.is_empty() {
             let mut off = 0usize;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+            let num_hc_rows = num_tokens * self.hc_count;
+            let hidden_fp16_bytes = (num_hc_rows as usize) * (self.hidden_size as usize) * 2;
+            let hidden_scale_bytes = (num_hc_rows as usize) * 4;
+            ops_tensor::tensor_unpack_fp16_scaled_to_fp32(
                 DevicePtr::from_buf_offset(&self.d_pp_recv, off),
-                hidden_fp32_bytes,
+                DevicePtr::from_buf_offset(&self.d_pp_recv, off + hidden_fp16_bytes),
+                DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+                num_hc_rows,
+                self.hidden_size,
                 stream,
             )?;
-            off += hidden_fp32_bytes;
+            off += hidden_fp16_bytes + hidden_scale_bytes;
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf(&self.d_pre_a),
                 DevicePtr::from_buf_offset(&self.d_pp_recv, off),
@@ -419,19 +426,24 @@ impl DeepseekV41Rank {
     pub(super) fn pack_pp_egress(
         &mut self,
         num_tokens: i32,
-        hidden_fp32_bytes: usize,
+        _hidden_fp32_bytes: usize,
         pre_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         if !self.d_pp_send.is_empty() && self.rank == 0 {
             let mut off = 0usize;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
+            let num_hc_rows = num_tokens * self.hc_count;
+            let hidden_fp16_bytes = (num_hc_rows as usize) * (self.hidden_size as usize) * 2;
+            let hidden_scale_bytes = (num_hc_rows as usize) * 4;
+            ops_tensor::tensor_pack_fp32_to_fp16_scaled(
                 DevicePtr::from_buf(&self.d_hidden_fp32),
-                hidden_fp32_bytes,
+                DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
+                DeviceMutPtr::from_buf_offset(&self.d_pp_send, off + hidden_fp16_bytes),
+                num_hc_rows,
+                self.hidden_size,
                 stream,
             )?;
-            off += hidden_fp32_bytes;
+            off += hidden_fp16_bytes + hidden_scale_bytes;
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
                 DevicePtr::from_buf(&self.d_pre_a),

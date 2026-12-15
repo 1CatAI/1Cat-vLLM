@@ -170,3 +170,47 @@ pub fn tensor_slice_copy_fp16(desc: &OnecatSliceCopyDesc, stream: OnecatStream) 
     check(unsafe { ffi::onecat_tensor_slice_copy_fp16(desc, stream) })?;
     Ok(())
 }
+
+#[inline]
+pub fn tensor_pack_fp32_to_fp16_scaled(
+    src_fp32: DevicePtr,
+    dst_fp16: DeviceMutPtr,
+    dst_scales: DeviceMutPtr,
+    num_rows: i32,
+    cols: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_tensor_pack_fp32_to_fp16_scaled(
+            src_fp32.as_typed_ptr::<f32>(),
+            dst_fp16.as_mut_ptr(),
+            dst_scales.as_typed_mut_ptr::<f32>(),
+            num_rows,
+            cols,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tensor_unpack_fp16_scaled_to_fp32(
+    src_fp16: DevicePtr,
+    src_scales: DevicePtr,
+    dst_fp32: DeviceMutPtr,
+    num_rows: i32,
+    cols: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_tensor_unpack_fp16_scaled_to_fp32(
+            src_fp16.as_ptr(),
+            src_scales.as_typed_ptr::<f32>(),
+            dst_fp32.as_typed_mut_ptr::<f32>(),
+            num_rows,
+            cols,
+            stream,
+        )
+    })?;
+    Ok(())
+}

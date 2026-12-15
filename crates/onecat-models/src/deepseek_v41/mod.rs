@@ -44,7 +44,8 @@ use onecat_weights::WeightArena;
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
 pub use types::{
-    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStageConfig,
+    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
+    PipelineStageConfig,
 };
 
 use engram_host::{EngramPayload, EngramTicket, SharedEngramHost};

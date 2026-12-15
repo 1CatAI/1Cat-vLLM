@@ -477,7 +477,7 @@ impl DeepseekV41Rank {
         };
 
         let has_lm_head = !lm_head_ptr.is_null();
-        let lm_head = UnifiedLmHead::new(
+        let mut lm_head = UnifiedLmHead::new(
             sess,
             LmHeadConfig {
                 rank,
@@ -506,6 +506,9 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        if has_lm_head {
+            lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
+        }
         let moe_ws_need = max_step_tokens
             * (top_k as usize)
             * ((moe_inter_local as usize)

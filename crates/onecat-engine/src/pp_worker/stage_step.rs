@@ -61,7 +61,7 @@ use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection,
 };
-use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageSamplerBufs};
+use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageRankReply, StageSamplerBufs};
 use super::wire::{
     PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
     STEP_MODE_VERIFY6_DSPARK, StageStepReply, pack_verify_accepts,
@@ -86,7 +86,7 @@ pub(super) fn execute_pp_rank_step(
     vocab_size: i32,
     stream: OnecatStream,
     pp_send_stream: Option<OnecatStream>,
-) -> Result<StageStepReply> {
+) -> Result<StageRankReply> {
     let prof = rank == 0 && pp_profile_enabled();
     let t_step0 = prof.then(Instant::now);
 
@@ -329,7 +329,7 @@ pub(super) fn execute_pp_rank_step(
             t_after_fwd,
             if is_verify { 16 } else { 1 },
         );
-        return Ok(StageStepReply::Empty);
+        return Ok(StageRankReply::Ready(StageStepReply::Empty));
     }
 
     // Last stage (Stage PP-1): snapshot C2 if any (no-op on Stage 3), save prefix tail states, then sample / DSpark5.
@@ -348,9 +348,10 @@ pub(super) fn execute_pp_rank_step(
         let total_verify = b * verify_k;
         let (raw_counts, raw_tokens, raw_logprobs, ctx_already_launched) = if step.is_pure_greedy()
         {
-            let has_fused = (xfer_tokens as usize) <= 64
-                && total_verify <= 64
-                && runner.verify_tokens_buf().is_some();
+            let has_fused = (xfer_tokens as usize) <= 512
+                && runner
+                    .verify_tokens_buf()
+                    .is_some_and(|buf| buf.len() >= total_verify * 4);
             if !has_fused {
                 runner.greedy_argmax_prepared(
                     tp_comm,
@@ -399,6 +400,7 @@ pub(super) fn execute_pp_rank_step(
                 .collect();
             (counts, vtoks, Vec::new(), launched_ctx)
         } else {
+            runner.materialize_verify_logits_fp16(sess, total_verify as i32, stream)?;
             let (counts, tokens, logprobs) = run_verify6_sparse_rejection(
                 rank, world_size, sess, tp_comm, runner, step, verify_k, vocab_size, stream,
             )?;
@@ -407,7 +409,7 @@ pub(super) fn execute_pp_rank_step(
 
         let (acc_counts, acc_tokens, anc_toks, anc_pos, anc_slots, ctx_slots, ctx_pos) =
             pack_verify_accepts(step, &raw_counts, &raw_tokens, b, verify_k);
-        let new_drafts = if runner.has_dspark() {
+        let draft_ticket = if runner.has_dspark() {
             if !ctx_already_launched {
                 if staged_ctx_count > 0 {
                     runner.dspark_launch_staged_ctx_commit(sess, staged_ctx_count, stream)?;
@@ -416,7 +418,7 @@ pub(super) fn execute_pp_rank_step(
                 }
             }
             let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
-            let (actual_b, eff_steps) = runner.dspark_enqueue_draft_5(
+            let ticket = runner.dspark_enqueue_draft_5(
                 sess,
                 tp_comm,
                 &anc_toks,
@@ -426,18 +428,13 @@ pub(super) fn execute_pp_rank_step(
                 stream,
                 Some(&async_state.ev_prep_done),
             )?;
-            if rank == 0 {
-                let drafts = runner.dspark_finish_draft_5_rank0(actual_b, eff_steps, stream)?;
-                async_state.prep_pending = false;
-                drafts
-            } else {
-                // Zero tail `stream_sync` on Ranks 1..3: `ev_prep_done` guards `h_draft_meta`,
-                // `h_ctx_*`, and `step_io` pinned host buffers at entry to the next micro-batch!
-                async_state.prep_pending = true;
-                Vec::new()
-            }
+            // Zero tail `stream_sync` on ALL ranks (including Rank 0!): `ev_prep_done` guards
+            // pinned host inputs at entry to the next micro-batch while the dedicated reply thread
+            // completes `copy_stream` D2H via `DsparkDraftTicket`.
+            async_state.prep_pending = true;
+            ticket
         } else {
-            Vec::new()
+            None
         };
         log_pp_prof(
             "verify_last",
@@ -449,14 +446,23 @@ pub(super) fn execute_pp_rank_step(
             16,
         );
         return Ok(if rank == 0 {
-            StageStepReply::Verify6Dspark {
-                accepted_counts: acc_counts,
-                accepted_tokens: acc_tokens,
-                new_drafts,
-                logprobs: raw_logprobs,
+            if let Some(ticket) = draft_ticket {
+                StageRankReply::PendingVerifyDspark {
+                    accepted_counts: acc_counts,
+                    accepted_tokens: acc_tokens,
+                    logprobs: raw_logprobs,
+                    ticket,
+                }
+            } else {
+                StageRankReply::Ready(StageStepReply::Verify6Dspark {
+                    accepted_counts: acc_counts,
+                    accepted_tokens: acc_tokens,
+                    new_drafts: Vec::new(),
+                    logprobs: raw_logprobs,
+                })
             }
         } else {
-            StageStepReply::Empty
+            StageRankReply::Ready(StageStepReply::Empty)
         });
     }
 
@@ -478,14 +484,14 @@ pub(super) fn execute_pp_rank_step(
             t_after_fwd,
             1,
         );
-        return Ok(if rank == 0 {
+        return Ok(StageRankReply::Ready(if rank == 0 {
             StageStepReply::Standard {
                 tokens: Vec::new(),
                 logprobs: Vec::new(),
             }
         } else {
             StageStepReply::Empty
-        });
+        }));
     }
 
     // Standard or PrefillWithDspark sampling
@@ -562,7 +568,7 @@ pub(super) fn execute_pp_rank_step(
             t_after_fwd,
             1,
         );
-        return Ok(if rank == 0 {
+        return Ok(StageRankReply::Ready(if rank == 0 {
             StageStepReply::PrefillDspark {
                 tokens: host_tokens,
                 drafts,
@@ -570,7 +576,7 @@ pub(super) fn execute_pp_rank_step(
             }
         } else {
             StageStepReply::Empty
-        });
+        }));
     }
 
     if rank == 0 || has_pen {
@@ -578,18 +584,18 @@ pub(super) fn execute_pp_rank_step(
         if has_pen {
             record_output_tokens_tls(&step.input.state_slots, &host_tokens);
         }
-        Ok(if rank == 0 {
+        Ok(StageRankReply::Ready(if rank == 0 {
             StageStepReply::Standard {
                 tokens: host_tokens,
                 logprobs: step_logprobs,
             }
         } else {
             StageStepReply::Empty
-        })
+        }))
     } else {
         async_state.ev_prep_done.record(stream)?;
         async_state.prep_pending = true;
-        Ok(StageStepReply::Empty)
+        Ok(StageRankReply::Ready(StageStepReply::Empty))
     }
 }
 

@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::PP_RING_SLOTS;
+use onecat_models::deepseek_v41::{DsparkDraftTicket, PP_RING_SLOTS};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -15,6 +15,8 @@ use onecat_ops::{
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadTimings, WeightArena};
 use tracing::info;
+
+use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
 use super::ib_ring::{PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_pp_link_comms};
@@ -95,21 +97,34 @@ pub(super) struct StageAsyncState {
     pub(super) radix_replica: StageRadixReplica,
 }
 
+/// Per-rank execution result sent to `StageReplyCollector`; Stage 3 Rank 0 returns
+/// `PendingVerifyDspark` immediately after enqueueing `copy_stream` D2H so Rank 0 can submit the
+/// next micro-batch onto `compute_stream` with zero CPU wait while the reply thread syncs D2H.
+pub(super) enum StageRankReply {
+    Ready(StageStepReply),
+    PendingVerifyDspark {
+        accepted_counts: Vec<i32>,
+        accepted_tokens: Vec<i32>,
+        logprobs: Vec<Option<TokenLogprobInfo>>,
+        ticket: DsparkDraftTicket,
+    },
+}
+
 /// Collects per-step replies across all local TP ranks in strict submission order.
 /// On Stages `1..PP-1`, moved to a dedicated reply thread so the TCP reader NEVER stalls on GPUs!
 pub(super) struct StageReplyCollector {
-    done_rxs: Vec<std_mpsc::Receiver<Result<StageStepReply>>>,
+    done_rxs: Vec<std_mpsc::Receiver<Result<StageRankReply>>>,
 }
 
 impl StageReplyCollector {
     pub(super) fn collect_next(&self) -> Result<StageStepReply> {
-        let mut reply = StageStepReply::Empty;
+        let mut rank0_reply: Option<StageRankReply> = None;
         let mut first_err: Option<anyhow::Error> = None;
         for (rank, rx) in self.done_rxs.iter().enumerate() {
             match rx.recv() {
                 Ok(Ok(rep)) => {
                     if rank == 0 {
-                        reply = rep;
+                        rank0_reply = Some(rep);
                     }
                 }
                 Ok(Err(e)) => {
@@ -127,7 +142,24 @@ impl StageReplyCollector {
         if let Some(e) = first_err {
             return Err(e);
         }
-        Ok(reply)
+        match rank0_reply {
+            Some(StageRankReply::Ready(reply)) => Ok(reply),
+            Some(StageRankReply::PendingVerifyDspark {
+                accepted_counts,
+                accepted_tokens,
+                logprobs,
+                ticket,
+            }) => {
+                let new_drafts = ticket.finish()?;
+                Ok(StageStepReply::Verify6Dspark {
+                    accepted_counts,
+                    accepted_tokens,
+                    new_drafts,
+                    logprobs,
+                })
+            }
+            None => Ok(StageStepReply::Empty),
+        }
     }
 }
 
@@ -251,7 +283,7 @@ impl LocalPpStagePool {
                 None
             };
             let (cmd_tx, cmd_rx) = std_mpsc::channel::<StageRankCmd>();
-            let (done_tx, done_rx) = std_mpsc::channel::<Result<StageStepReply>>();
+            let (done_tx, done_rx) = std_mpsc::channel::<Result<StageRankReply>>();
             txs.push(cmd_tx);
             done_rxs.push(done_rx);
 
@@ -506,7 +538,7 @@ fn stage_rank_worker_main(
     recv_ok: Arc<AtomicBool>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_rx: std_mpsc::Receiver<StageRankCmd>,
-    done_tx: std_mpsc::Sender<Result<StageStepReply>>,
+    done_tx: std_mpsc::Sender<Result<StageRankReply>>,
 ) {
     let init_res = stage_rank_init(
         rank,

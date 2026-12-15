@@ -1286,12 +1286,23 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
                 cw, sc, ah, n, m, k, voff);
       }
     } else {
-      const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
       if constexpr (kInt4) {
-        lm_head_int4_qpn4_generic_stage1_kernel<kTop2>
-            <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(
-                cw, sc, ah, n, m, k, voff);
+        if (m <= 8) {
+          lm_head_int4_qpn4_generic_stage1_kernel<1, kTop2>
+              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
+                  cw, sc, ah, n, m, k, voff);
+        } else if (m <= 16) {
+          lm_head_int4_qpn4_generic_stage1_kernel<2, kTop2>
+              <<<dim3(240u, 1u, 1u), 256u, 0, cu_stream>>>(
+                  cw, sc, ah, n, m, k, voff);
+        } else {
+          const unsigned int gy = static_cast<unsigned int>((m + 23) / 24);
+          lm_head_int4_qpn4_generic_stage1_kernel<3, kTop2>
+              <<<dim3(160u, gy, 1u), 256u, 0, cu_stream>>>(
+                  cw, sc, ah, n, m, k, voff);
+        }
       } else {
+        const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
         lm_head_int8_qpn8_generic_stage1_kernel<kTop2>
             <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(
                 cw, sc, ah, n, m, k, voff);
@@ -1334,9 +1345,9 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
               ah, wh, ov, oi, m, n, k, voff);
         }
       } else {
-        lm_head_certify_generic_stage2_kernel<<<static_cast<unsigned int>(m),
-                                                256u, 0, cu_stream>>>(
-            ah, wh, ov, oi, m, n, k, voff);
+        lm_head_certify_generic_stage2_kernel<kInt4>
+            <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
+                ah, wh, ov, oi, m, n, k, voff);
       }
     } else {
       lm_head_int8_qpn8_argmax_stage2_kernel<<<static_cast<unsigned int>(m),
