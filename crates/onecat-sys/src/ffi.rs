@@ -6913,9 +6913,21 @@ unsafe extern "C" {
         desc: *const OnecatSconvResidualDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_sconv_residual_verify(
+        sess: OnecatSession,
+        desc: *const OnecatSconvResidualDesc,
+        out_state_slots: *const i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_sconv_dynamic_forward(
         sess: OnecatSession,
         desc: *const OnecatSconvDynamicDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_sconv_dynamic_verify(
+        sess: OnecatSession,
+        desc: *const OnecatSconvDynamicDesc,
+        out_state_slots: *const i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_res_stack_mix(
