@@ -1,6 +1,0 @@
-lmcache >= 0.3.9
-# CuPy 14.2 defers importing testing and its pytest dependency.
-# Keep the unqualified 14.1 series excluded from runtime images.
-cupy-cuda13x != 14.1.*, < 14.3.0
-nixl >= 1.1.0 # Required for disaggregated prefill
-mooncake-transfer-engine >= 0.3.8

@@ -1,0 +1,60 @@
+name: Model Support Request
+description: Request support for a new model architecture, quantization format, or drafter in 1Cat-vLLM V2
+title: "[Model]: "
+labels: ["model-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before requesting a new model, check existing V2 recipes under `crates/onecat-models/src/`
+        (`qwen35_dense`, `qwen4_moe`, `deepseek_v41`, `gemma4`, `llama_qwen`, `inkling2`) and review
+        [docs/contributing/1cat-v2-architecture.md](https://github.com/1CatAI/1Cat-vLLM/blob/main/docs/contributing/1cat-v2-architecture.md).
+
+  - type: input
+    id: model_link
+    attributes:
+      label: Model Repository / Checkpoint Link
+      description: Link to Hugging Face, ModelScope, or GGUF checkpoint.
+      placeholder: "https://huggingface.co/org/model-name"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_summary
+    attributes:
+      label: Architecture, Quantization & Special Features
+      description: Include `architectures` from `config.json`, weight quantization (`FP16`/`FP8`/`NVFP4`/`MXFP4`/`WNA16`/`GGUF`), attention/SSM/MoE structure, vision tower, or MTP/DFlash2/DSpark drafter.
+      render: json
+    validations:
+      required: true
+
+  - type: dropdown
+    id: closest_family
+    attributes:
+      label: Closest Existing V2 Model Family
+      options:
+        - llama_qwen (GQA Dense)
+        - qwen35_dense (GDN Hybrid Dense)
+        - qwen4_moe (GDN + QSA + PLE MoE)
+        - deepseek_v41 (MLA + mHC + Engram MoE)
+        - gemma4 (SWA/Full + YOCO + PLE + MoE/Dense)
+        - inkling2 (SConv + AttnRes)
+        - New forward topology required
+    validations:
+      required: true
+
+  - type: input
+    id: target_hardware
+    attributes:
+      label: Target V100 (SM70) Topology
+      placeholder: "e.g., 4x V100 32GB SXM2 (TP4), 4x V100 16GB PCIe, or 16x V100 PP4xTP4"
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & Willingness to Test
+      description: Why is this model important on SM70, and can you test a PR on V100 hardware?
+    validations:
+      required: false

@@ -1,0 +1,15 @@
+[package]
+name = "onecat-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rayon = "1"
+serde_json.workspace = true
+tracing.workspace = true
+onecat-ops.workspace = true
+onecat-plan.workspace = true
+onecat-weights.workspace = true
+onecat-vision = { path = "../onecat-vision" }

@@ -1,381 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+# 1Cat-vLLM 2.3.0 — Pure-Rust + SM70 CUDA Pre-Commit Configuration (Zero Python Hooks)
 default_install_hook_types:
   - pre-commit
   - commit-msg
 default_stages:
-  - pre-commit # Run locally
-  - manual # Run in CI
-exclude: '(vllm/third_party/.*|flash_qla/.*|csrc/sm70_turbomind/lmdeploy/.*|csrc/quantization/gguf_upstream/llama.cpp/.*)'
+  - pre-commit
+  - manual
+
 repos:
-- repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.14.0
-  hooks:
-  - id: ruff-check
-    args: [--output-format, github, --fix]
-  - id: ruff-format
-- repo: https://github.com/crate-ci/typos
-  rev: v1.43.5
-  hooks:
-  - id: typos
-    args: [--force-exclude]
-- repo: https://github.com/pre-commit/mirrors-clang-format
-  rev: v21.1.2
-  hooks:
-  - id: clang-format
-    # The sm70_grouped_long kernels are ported verbatim from qualified native
-    # candidates and are checked against the source digests recorded in their
-    # manifests, so they stay byte-comparable instead of being reformatted.
-    exclude: 'csrc/(moe/topk_softmax_kernels.cu|quantization/gguf/(ggml-common.h|dequantize.cuh|vecdotq.cuh|mmq.cuh|mmvq.cuh)|attention/sm70_grouped_long/kernel/(grouped|scalar)-attention.cu)|vllm/third_party/.*'
-    types_or: [c++, cuda]
-    args: [--style=file, --verbose]
-- repo: https://github.com/DavidAnson/markdownlint-cli2
-  rev: v0.21.0
-  hooks:
-  - id: markdownlint-cli2
-    language_version: lts
-    args: [--fix]
-    exclude: ^CLAUDE\.md$
-- repo: https://github.com/rhysd/actionlint
-  rev: v1.7.7
-  hooks:
-  - id: actionlint
-- repo: https://github.com/shellcheck-py/shellcheck-py
-  rev: 745eface02aef23e168a8afb6b5737818efbea95 # v0.11.0.1
-  hooks:
-  - id: shellcheck
-    args: ["-s", "bash", "--format=gcc", "--severity=error"]
-- repo: https://github.com/astral-sh/uv-pre-commit
-  rev: 0.11.1
-  hooks:
-    - id: pip-compile
-      args: [
-        requirements/test/cuda.in,
-        -c, requirements/cuda.txt,
-        -o, requirements/test/cuda.txt,
-        --index-strategy, unsafe-best-match,
-        --torch-backend, cu128,
-        --python-platform, x86_64-manylinux_2_28,
-        --python-version, "3.12",
-      ]
-      files: ^requirements/(common|cuda|test/cuda)\.(in|txt)$
-    - id: pip-compile
-      alias: pip-compile-rocm
-      name: pip-compile-rocm
-      args: [
-        requirements/test/rocm.in,
-        -c, requirements/rocm.txt,
-        -o, requirements/test/rocm.txt,
-        --index-strategy, unsafe-best-match,
-        --python-platform, x86_64-manylinux_2_28,
-        --python-version, "3.12",
-        # Exclude torch and CUDA/NVIDIA packages
-        --no-emit-package, torch,
-        --no-emit-package, torchvision,
-        --no-emit-package, torchaudio,
-        --no-emit-package, triton,
-        --no-emit-package, cuda-bindings,
-        --no-emit-package, cuda-pathfinder,
-        --no-emit-package, cuda-toolkit,
-        --no-emit-package, cupy-cuda12x,
-        # nvidia packages (unsuffixed / unified naming)
-        --no-emit-package, nvidia-cublas,
-        --no-emit-package, nvidia-cuda-cccl,
-        --no-emit-package, nvidia-cuda-cupti,
-        --no-emit-package, nvidia-cuda-nvrtc,
-        --no-emit-package, nvidia-cuda-runtime,
-        --no-emit-package, nvidia-cudnn,
-        --no-emit-package, nvidia-cufft,
-        --no-emit-package, nvidia-cufile,
-        --no-emit-package, nvidia-curand,
-        --no-emit-package, nvidia-cusolver,
-        --no-emit-package, nvidia-cusparse,
-        --no-emit-package, nvidia-cusparselt,
-        --no-emit-package, nvidia-nccl,
-        --no-emit-package, nvidia-nvjitlink,
-        --no-emit-package, nvidia-nvshmem,
-        --no-emit-package, nvidia-nvtx,
-        # nvidia cu12 packages
-        --no-emit-package, nvidia-cublas-cu12,
-        --no-emit-package, nvidia-cuda-cupti-cu12,
-        --no-emit-package, nvidia-cuda-nvrtc-cu12,
-        --no-emit-package, nvidia-cuda-runtime-cu12,
-        --no-emit-package, nvidia-cudnn-cu12,
-        --no-emit-package, nvidia-cufft-cu12,
-        --no-emit-package, nvidia-cufile-cu12,
-        --no-emit-package, nvidia-curand-cu12,
-        --no-emit-package, nvidia-cusolver-cu12,
-        --no-emit-package, nvidia-cusparse-cu12,
-        --no-emit-package, nvidia-cusparselt-cu12,
-        --no-emit-package, nvidia-nccl-cu12,
-        --no-emit-package, nvidia-nvjitlink-cu12,
-        --no-emit-package, nvidia-nvshmem-cu12,
-        --no-emit-package, nvidia-nvtx-cu12,
-        # nvidia cu13 packages
-        --no-emit-package, nvidia-cublas-cu13,
-        --no-emit-package, nvidia-cuda-cupti-cu13,
-        --no-emit-package, nvidia-cuda-nvrtc-cu13,
-        --no-emit-package, nvidia-cuda-runtime-cu13,
-        --no-emit-package, nvidia-cudnn-cu13,
-        --no-emit-package, nvidia-cufft-cu13,
-        --no-emit-package, nvidia-cufile-cu13,
-        --no-emit-package, nvidia-curand-cu13,
-        --no-emit-package, nvidia-cusolver-cu13,
-        --no-emit-package, nvidia-cusparse-cu13,
-        --no-emit-package, nvidia-cusparselt-cu13,
-        --no-emit-package, nvidia-nccl-cu13,
-        --no-emit-package, nvidia-nvjitlink-cu13,
-        --no-emit-package, nvidia-nvshmem-cu13,
-        --no-emit-package, nvidia-nvtx-cu13,
-      ]
-      files: ^requirements/(common|rocm|test/rocm)\.(in|txt)$
-    - id: pip-compile
-      alias: pip-compile-xpu
-      name: pip-compile-xpu
-      args: [
-        requirements/test/xpu.in,
-        -c, requirements/xpu.txt,
-        -o, requirements/test/xpu.txt,
-        --index-strategy, unsafe-best-match,
-        --torch-backend, xpu,
-        --python-platform, x86_64-manylinux_2_39,
-        --python-version, "3.12",
-      ]
-      files: ^requirements/(common|xpu|test/xpu)\.(in|txt)$
-    - id: pip-compile
-      alias: pip-compile-docs
-      name: pip-compile-docs
-      args: [
-        requirements/docs.in,
-        -o, requirements/docs.txt,
-        --python-platform, x86_64-manylinux_2_28,
-        --python-version, "3.12",
-      ]
-      files: ^requirements/docs\.(in|txt)$
-- repo: local
-  hooks:
-  - id: format-torch-nightly-test
-    name: reformat test/nightly-torch.txt to be in sync with test/cuda.in
-    language: python
-    entry: python tools/pre_commit/generate_nightly_torch_test.py
-    files: ^requirements/test/cuda\.(in|txt)$
-  - id: mypy-local
-    name: Run mypy locally for lowest supported Python version
-    entry: python tools/pre_commit/mypy.py 0 "3.10"
-    stages: [pre-commit] # Don't run in CI
-    <<: &mypy_common
-      language: python
-      types_or: [python, pyi]
-      require_serial: true
-      additional_dependencies: ["mypy[faster-cache]==1.19.1", regex, types-cachetools, types-setuptools, types-PyYAML, types-requests, types-torch, pydantic]
-  - id: mypy-3.10 # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup is less awkward
-    name: Run mypy for Python 3.10
-    entry: python tools/pre_commit/mypy.py 1 "3.10"
-    <<: *mypy_common
-    stages: [manual] # Only run in CI
-  - id: mypy-3.11 # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup is less awkward
-    name: Run mypy for Python 3.11
-    entry: python tools/pre_commit/mypy.py 1 "3.11"
-    <<: *mypy_common
-    stages: [manual] # Only run in CI
-  - id: mypy-3.12 # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup is less awkward
-    name: Run mypy for Python 3.12
-    entry: python tools/pre_commit/mypy.py 1 "3.12"
-    <<: *mypy_common
-    stages: [manual] # Only run in CI
-  - id: mypy-3.13 # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup is less awkward
-    name: Run mypy for Python 3.13
-    entry: python tools/pre_commit/mypy.py 1 "3.13"
-    <<: *mypy_common
-    stages: [manual] # Only run in CI
-  - id: png-lint
-    name: Lint PNG exports from excalidraw
-    entry: tools/pre_commit/png-lint.sh
-    language: script
-    types: [png]
-  - id: signoff-commit
-    name: Sign-off Commit
-    entry: bash
-    args:
-      - -c
-      - |
-        if ! grep -q "^Signed-off-by: $(git config user.name) <$(git config user.email)>" "$(git rev-parse --git-path COMMIT_EDITMSG)"; then
-          printf "\nSigned-off-by: $(git config user.name) <$(git config user.email)>\n" >> "$(git rev-parse --git-path COMMIT_EDITMSG)"
-        fi
-    language: system
-    verbose: true
-    stages: [commit-msg]
-  - id: check-spdx-header
-    name: Check SPDX headers
-    entry: python tools/pre_commit/check_spdx_header.py
-    language: python
-    types: [python]
-  - id: check-root-lazy-imports
-    name: Check root lazy imports
-    entry: python tools/pre_commit/check_init_lazy_imports.py
-    language: python
-    types: [python]
-  - id: check-filenames
-    name: Check for spaces in all filenames
-    entry: bash
-    args:
-      - -c
-      - 'git ls-files | grep " " && echo "Filenames should not contain spaces!" && exit 1 || exit 0'
-    language: system
-    always_run: true
-    pass_filenames: false
-  - id: update-dockerfile-graph
-    name: Update Dockerfile dependency graph
-    entry: tools/pre_commit/update-dockerfile-graph.sh
-    language: script
-  - id: test-nonroot-entrypoint
-    name: Test non-root entrypoint wrapper
-    entry: bash docker/entrypoints/test_vllm_nonroot_entrypoint.sh
-    language: system
-    pass_filenames: false
-    files: ^docker/entrypoints/(vllm-nonroot-entrypoint|test_vllm_nonroot_entrypoint)\.sh$
-  - id: check-forbidden-imports
-    name: Check for forbidden imports
-    entry: python tools/pre_commit/check_forbidden_imports.py
-    language: python
-    types: [python]
-    additional_dependencies: [regex]
-  # prevent use torch.cuda APIs
-  - id: check-torch-cuda-call
-    name: "Prevent new 'torch.cuda' APIs call"
-    entry: python tools/pre_commit/check_torch_cuda.py
-    language: python
-    types: [python]
-    additional_dependencies: [regex]
-  # Keep Python and native environment reads in the compile cache key.
-  - id: check-env-registration
-    name: "Prevent unregistered 'VLLM_*' environment reads"
-    entry: python tools/pre_commit/check_env_registration.py
-    language: python
-    types: [file]
-    files: ^(vllm/.*\.py|(?:csrc|flash-attention-v100|flash_qla|lmdeploy)/.*\.(?:c|cc|cpp|cu|cuh|h|hpp))$
-    additional_dependencies: [regex]
-  - id: check-env-metadata
-    name: Require complete environment registration metadata
-    entry: python tools/pre_commit/check_env_metadata.py
-    language: python
-    pass_filenames: false
-    always_run: true
-  - id: env-reference
-    name: Check generated environment reference
-    entry: python -m tools.generate_env_reference --check
-    language: python
-    pass_filenames: false
-    additional_dependencies: [regex]
-    files: ^(vllm/envs.*\.py|tools/generate_env_reference\.py|tools/pre_commit/check_env_metadata\.py|docs/configuration/env_var_reference\.md)$
-  - id: check-architecture-reference
-    name: Check architecture declarations and maintained documentation links
-    entry: python -m tools.generate_architecture_reference --check
-    language: python
-    pass_filenames: false
-    additional_dependencies: [regex]
-    files: &architecture_files >-
-      (?x)^(vllm/config/.*\.py|
-      vllm/v1/attention/kv_codecs\.(py|README\.md)|
-      vllm/v1/attention/backends/flash_v100/(routing\.py|README\.md)|
-      vllm/model_executor/layers/fused_moe/sm70/(declarations\.py|README\.md)|
-      tools/(generate_architecture_reference|config_ownership)\.py|
-      tools/sm70/path_inventory\.py|tools/pre_commit/environment_readers\.py|
-      tests/tools/test_architecture_.*\.py|docs/mkdocs/hooks/.*\.py|
-      docs/design/architecture/(README|runtime_reference|int8_g64_codec|sm70_phase_e)\.md|
-      docs/contributing/(README|1cat-development)\.md|CONTRIBUTING\.md|
-      \.github/PULL_REQUEST_TEMPLATE\.md|\.github/workflows/(architecture-docs|pre-commit)\.yml|
-      \.pre-commit-config\.yaml|mkdocs\.yaml)$
-  - id: test-architecture-reference
-    name: Test offline architecture reference and documentation checks
-    entry: python -m pytest --confcutdir=tests/tools -q tests/tools/test_architecture_reference.py tests/tools/test_architecture_doc_urls.py tests/tools/test_architecture_check_scope.py
-    language: python
-    pass_filenames: false
-    additional_dependencies: [regex, pytest, "mkdocs<2"]
-    files: *architecture_files
-  - id: validate-config
-    name: Validate configuration has default values and that each field has a docstring
-    entry: python tools/pre_commit/validate_config.py
-    language: python
-    additional_dependencies: [regex]
-  - id: check-layering
-    name: Keep generic modules free of new model/platform/env coupling
-    entry: python tools/pre_commit/check_layering.py
-    language: python
-    pass_filenames: false
-    files: ^(vllm/.*\.py|tools/pre_commit/(check_layering\.py|layering_baseline\.json))$
-    additional_dependencies: [regex]
-  - id: check-sm70-linear-policy
-    name: Keep migrated SM70 policy in configuration
-    entry: python tools/pre_commit/check_sm70_linear_policy.py
-    language: python
-    pass_filenames: false
-    always_run: true
-  - id: check-runtime-config-ownership
-    name: Require complete runtime parameter and consumer ownership
-    entry: python -m tools.config_inventory --check
-    language: python
-    pass_filenames: false
-    always_run: true
-    additional_dependencies: [regex]
-  - id: validate-docker-versions
-    name: Validate docker/versions.json matches Dockerfile
-    entry: python tools/generate_versions_json.py --check
-    language: python
-    files: ^docker/(Dockerfile|versions\.json)$
-    pass_filenames: false
-    additional_dependencies: [dockerfile-parse]
-  - id: attention-backend-docs
-    name: Check attention backend documentation is up to date
-    entry: python tools/pre_commit/generate_attention_backend_docs.py --check
-    language: python
-  - id: check-boolean-context-manager
-    name: Check for boolean ops in with-statements
-    entry: python tools/pre_commit/check_boolean_context_manager.py
-    language: python
-    types: [python]
-  # Rust hooks. These shell out to `cargo`; tools/pre_commit/rust-check.sh
-  # skips with a warning when cargo is not installed.
-  - id: rust-cargo-autoinherit
-    name: Rust - Normalize Cargo manifests with autoinherit
-    entry: tools/pre_commit/rust-check.sh autoinherit --prefer-simple-dotted
-    language: script
-    pass_filenames: false
-    require_serial: true
-    stages: [pre-commit] # Only run locally as Buildkite will cover this
-    files: ^rust/(Cargo\.toml|src/.*/Cargo\.toml)$
-  - id: rust-cargo-sort
-    name: Rust - Sort Cargo manifest sections
-    entry: tools/pre_commit/rust-check.sh sort --workspace
-    language: script
-    pass_filenames: false
-    require_serial: true
-    stages: [pre-commit] # Only run locally as Buildkite will cover this
-    files: ^rust/(Cargo\.toml|src/.*/Cargo\.toml)$
-  - id: rust-cargo-fmt
-    name: Rust - Format code
-    entry: tools/pre_commit/rust-check.sh fmt
-    language: script
-    pass_filenames: false
-    require_serial: true
-    stages: [pre-commit] # Only run locally as Buildkite will cover this
-    files: ^rust/.*(\.rs|Cargo\.toml|rustfmt\.toml)$
-  - id: check-expert-cache-resolve
-    name: Keep every routed-expert cache call-compatible with the MoE dispatch
-    entry: python tools/pre_commit/check_expert_cache_resolve.py
-    language: python
-    pass_filenames: false
-    always_run: true
-  - id: test-expert-cache-resolve
-    name: Test the routed-expert cache resolve check
-    entry: python -m pytest --confcutdir=tests/tools -q tests/tools/test_expert_cache_resolve.py
-    language: python
-    pass_filenames: false
-    always_run: true
-    additional_dependencies: [pytest]
-  # Keep `suggestion` last
-  - id: suggestion
-    name: Suggestion
-    entry: bash -c 'echo "To bypass all the pre-commit hooks, add --no-verify to git commit. To skip a specific hook, prefix the commit command with SKIP=<hook-id>."'
-    language: system
-    verbose: true
-    pass_filenames: false
-  # Insert new entries above the `suggestion` entry
+  - repo: https://github.com/pre-commit/mirrors-clang-format
+    rev: v21.1.2
+    hooks:
+      - id: clang-format
+        files: ^csrc/sm70/.*\.(cu|cuh|cpp|h)$
+        types_or: [c++, cuda]
+        args: [--style=file]
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.7
+    hooks:
+      - id: actionlint
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: 745eface02aef23e168a8afb6b5737818efbea95 # v0.11.0.1
+    hooks:
+      - id: shellcheck
+        files: ^tools/v2/.*\.sh$
+        args: ["-s", "bash", "--format=gcc", "--severity=error"]
+
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.43.5
+    hooks:
+      - id: typos
+        args: [--force-exclude]
+
+  - repo: local
+    hooks:
+      - id: rust-cargo-fmt
+        name: Rust - Format check (cargo fmt)
+        entry: bash
+        args:
+          - -c
+          - |
+            if command -v cargo >/dev/null 2>&1; then
+              cargo fmt --manifest-path crates/Cargo.toml --all -- --check
+            else
+              echo "Skipping cargo fmt (cargo not installed on this host)"
+            fi
+        language: system
+        pass_filenames: false
+        files: ^crates/.*\.rs$
+
+      - id: v2-hygiene
+        name: 1Cat V2 Source Hygiene Gate (20/20)
+        entry: bash tools/v2/check_v2_hygiene.sh --check-source .
+        language: system
+        always_run: true
+        pass_filenames: false
+
+      - id: no-tracked-python
+        name: Enforce zero tracked Python (.py) files
+        entry: bash
+        args:
+          - -c
+          - |
+            py_files="$(git ls-files '*.py')"
+            if [ -n "$py_files" ]; then
+              echo "Tracked .py files are forbidden in 1Cat V2:" >&2
+              echo "$py_files" >&2
+              exit 1
+            fi
+        language: system
+        always_run: true
+        pass_filenames: false
+
+      - id: check-filenames
+        name: Check for spaces in tracked filenames
+        entry: bash
+        args:
+          - -c
+          - 'git ls-files | grep " " && echo "Filenames should not contain spaces!" && exit 1 || exit 0'
+        language: system
+        always_run: true
+        pass_filenames: false
+
+      - id: signoff-commit
+        name: Sign-off Commit
+        entry: bash
+        args:
+          - -c
+          - |
+            if ! grep -q "^Signed-off-by: $(git config user.name) <$(git config user.email)>" "$(git rev-parse --git-path COMMIT_EDITMSG)"; then
+              printf "\nSigned-off-by: $(git config user.name) <$(git config user.email)>\n" >> "$(git rev-parse --git-path COMMIT_EDITMSG)"
+            fi
+        language: system
+        verbose: true
+        stages: [commit-msg]

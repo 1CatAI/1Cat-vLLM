@@ -1,50 +1,55 @@
 # Security Policy
 
-## Reporting security issues
+## Reporting a Vulnerability
 
-Please report security issues privately using [the vulnerability submission form](https://github.com/vllm-project/vllm/security/advisories/new).
+Please report security vulnerabilities privately through GitHub Security Advisories for this repository:
 
-## Issue triage
+- **Private Advisory Form**: <https://github.com/1CatAI/1Cat-vLLM/security/advisories/new>
 
-Reports will then be triaged by the [vulnerability management team](https://docs.vllm.ai/en/latest/contributing/vulnerability_management.html).
+Do **not** open public GitHub issues, pull requests, or discussions for suspected security vulnerabilities.
 
-## Threat model
+When submitting a report, please include:
 
-Please see the [Security Guide in the vLLM documentation](https://docs.vllm.ai/en/latest/usage/security.html) for more information on vLLM's security assumptions and recommendations.
+- Affected version (`onecat --version`) and commit SHA.
+- Deployment topology (single-node TP vs. multi-node PP, HTTP flags, Docker vs. bare metal).
+- Minimal reproduction steps, request payloads, or crash logs.
+- Your assessment of impact and any suggested mitigation.
 
-Please see [PyTorch's Security Policy](https://github.com/pytorch/pytorch/blob/main/SECURITY.md) for more information and recommendations on how to securely interact with models.
+## Supported Versions
 
-## Issue severity
+| Version / Branch | Architecture | Security Support |
+| --- | --- | --- |
+| `2.3.x` (`main`) | Pure-Rust 2024 `onecat` + AOT SM70 CUDA `lib1cat_sm70.so` | Active security fixes |
+| `2.0.x` – `2.2.x` | V2 native engine | Upgrade to `2.3.x` (ABI `20300`) |
+| `1.6.x` (`release/v1.6`, tag `v1.6.1`) | Archived legacy V1 (Python/PyTorch) | Read-only archive; no security updates |
 
-We will determine the risk of each issue, taking into account our experience dealing with past issues, versions affected, common defaults, and use cases. We use the following severity categories:
+## Threat Model & Hardening Guidelines
 
-### CRITICAL Severity
+1Cat-vLLM V2 ships as a single native Rust executable (`onecat`) paired with an AOT-compiled SM70 shared library (`lib1cat_sm70.so`), with zero Python runtime and zero pickle deserialization. Operators deploying `onecat serve` or `onecat router` should apply the following boundaries:
 
-Vulnerabilities that allow remote attackers to execute arbitrary code, take full control of the system, or significantly compromise confidentiality, integrity, or availability without any interaction or privileges needed, examples include remote code execution via network, deserialization issues that allow exploit chains. Generally those issues which are rated as CVSS  ≥ 9.0.
+1. **HTTP / SSE API Exposure (`onecat-serve`)**
+   - Always configure `--api-key` and terminate TLS behind a reverse proxy or private network mesh when serving beyond `127.0.0.1`.
+   - Restrict `--cors-allow-origin` (pass `none` or an explicit origin instead of the default `*`) in browser-reachable deployments.
+   - Keep request guardrails bounded (`--max-body-mb`, `--max-queue-depth`, `--request-timeout-s`) to mitigate memory and queue exhaustion.
+2. **Multimodal Media Fetching (`onecat-vision`)**
+   - Local `file://` media reads are **disabled by default**. Only enable `--allowed-local-media-path` for dedicated, read-only upload directories.
+   - Remote `http(s)://` fetches to loopback and private RFC1918 networks are **blocked by default** to prevent SSRF. Do not pass `--allow-private-media-urls` unless the serving host is isolated.
+3. **Multi-Node Pipeline Parallelism (`--pp > 1`)**
+   - Inter-stage TCP rendezvous (`--pp-master`) and InfiniBand/NCCL activation transfers assume a trusted, isolated cluster network. Never expose `--pp-master` ports to untrusted networks.
+4. **Model Artifacts & Templates**
+   - Treat untrusted `.safetensors`, `.gguf`, `.1cw` packs, `tokenizer.json`, and `chat_template.jinja` files as untrusted inputs. Verify checksums from trusted sources before loading or packing.
 
-### HIGH Severity
+## Severity Classification
 
-Serious security flaws that allow elevated impact—like RCE in specific, limited contexts or significant data loss—but require advanced conditions or some trust, examples include RCE in advanced deployment modes (e.g. multi-node), or high impact issues where some sort of privileged network access is required. These issues typically have CVSS scores between 7.0 and 8.9
+Maintainers triage reports using CVSS v3.1 guidelines and real-world exploitability:
 
-### MODERATE Severity
+- **CRITICAL (CVSS >= 9.0)**: Unauthenticated remote code execution, memory corruption leading to host/GPU compromise, or full authentication bypass on default serving configurations.
+- **HIGH (CVSS 7.0 – 8.9)**: Arbitrary local file read/SSRF bypassing media allowlists, privilege escalation in multi-node serving, or authenticated RCE.
+- **MODERATE (CVSS 4.0 – 6.9)**: Remote denial of service (server panic, unbounded memory/KV allocation, or deadlocked scheduler) from crafted HTTP requests.
+- **LOW (CVSS < 4.0)**: Minor information disclosure, local-only issues requiring privileged host access, or non-exploitable edge cases.
 
-Vulnerabilities that cause denial of service or partial disruption, but do not allow arbitrary code execution or data breach and have limited impact. These issues have a CVSS rating between 4.0 and 6.9
+## Triage & Disclosure Process
 
-### LOW Severity
-
-Minor issues such as informational disclosures, logging errors, non-exploitable flaws, or weaknesses that require local or high-privilege access and offer negligible impact. Examples include side channel attacks or hash collisions. These issues often have CVSS scores less than 4.0
-
-## Prenotification policy
-
-For certain security issues of CRITICAL, HIGH, or MODERATE severity level, we may prenotify certain organizations or vendors that ship vLLM. The purpose of this prenotification is to allow for a coordinated release of fixes for severe issues.
-
-* This prenotification will be in the form of a private email notification. It may also include adding security contacts to the GitHub security advisory, typically a few days before release.
-
-* If you wish to be added to the prenotification group, please send an email copying all the members of the [vulnerability management team](https://docs.vllm.ai/en/latest/contributing/vulnerability_management.html). Each vendor contact will be analyzed on a case-by-case basis.
-
-* Organizations and vendors who either ship or use vLLM, are eligible to join the prenotification group if they meet at least one of the following qualifications
-    * Substantial internal deployment leveraging the upstream vLLM project.
-    * Established internal security teams and comprehensive compliance measures.
-    * Active and consistent contributions to the upstream vLLM project.
-
-* We may withdraw organizations from receiving future prenotifications if they release fixes or any other information about issues before they are public. Group membership may also change based on policy refinements for who may be included.
+1. Maintainers aim to acknowledge private reports within **5 business days**.
+2. Confirmed issues are investigated privately, patched on a staging branch, and released with a coordinated GitHub Security Advisory.
+3. Credit is given to reporters upon publication unless anonymity is requested.

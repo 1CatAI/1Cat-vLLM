@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — Quantized & Hot-Vocab Fast-Path Methods for `UnifiedLmHead`.
+//
+// Houses SM70 `BoundedW8A8`, `HotVocabNvfp4` (QPN2-EX), `Qpn8Certify`, and `HotVocabQpn4`
+// dispatch paths plus packed-argmax TP reduction (`top1x_argmax` / AllGather).
+
+use anyhow::Result;
+use onecat_ops::comm as ops_comm;
+use onecat_ops::lm_head as ops_lm_head;
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, OnecatBoundedLmHeadDesc, OnecatDtype, OnecatLmHeadQpnDesc,
+    OnecatNvfp4ArgmaxRemapDesc, OnecatQuantLayout, OnecatStream, Session,
+};
+
+use crate::LinearWeight;
+
+use super::lm_head::UnifiedLmHead;
+use super::{is_unsupported, require_comm};
+
+impl UnifiedLmHead {
+    /// Runs Qwen3.5/3.8 lossless `BoundedW8A8` Target Verify greedy argmax (`M <= 40`),
+    /// falling back transparently to exact FP16 `project_and_local_argmax` + `finish_greedy_argmax`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bounded_w8a8_verify_argmax(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        lm_input: DevicePtr,
+        num_tokens: i32,
+        out_token_ids: DeviceMutPtr,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let used_bounded = if num_tokens <= 256
+            && self.vocab_owned()
+            && self.can_capture_argmax(comm)
+            && !self.d_local_argmax_packed.is_empty()
+            && let (Some(bh), Some(fp16_ptr)) =
+                (self.bounded_w8a8.as_ref(), self.weight.as_fp16_ptr())
+        {
+            ops_lm_head::bounded_int8_lm_head_phase1(
+                &OnecatBoundedLmHeadDesc {
+                    x_fp16: lm_input.as_ptr(),
+                    w_fp16: fp16_ptr.as_ptr(),
+                    w_i8: bh.w_i8.as_ptr(),
+                    s_g128_fp16: bh.s_g128.as_ptr(),
+                    e_row_l2: DevicePtr::from_buf(&bh.e_row_l2).as_typed_ptr::<f32>(),
+                    workspace: ws_ptr.as_mut_ptr(),
+                    workspace_bytes: ws_bytes,
+                    out_packed: self.d_local_argmax_packed.as_mut_ptr(),
+                    m: num_tokens,
+                    n_local: self.vocab_local,
+                    k: self.hidden_size,
+                    vocab_offset: self.vocab_offset,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            let gather_packed = if self.tp_size > 1 {
+                let comm_ref = require_comm(comm, "bounded W8A8 phase1 all_gather")?;
+                ops_comm::all_gather(
+                    comm_ref,
+                    DevicePtr::from_buf(&self.d_local_argmax_packed),
+                    DeviceMutPtr::from_buf(&self.d_gather_argmax_packed),
+                    (num_tokens as usize) * 2,
+                    OnecatDtype::ONECAT_DTYPE_INT32,
+                    stream,
+                )?;
+                DevicePtr::from_buf(&self.d_gather_argmax_packed)
+            } else {
+                DevicePtr::from_buf(&self.d_local_argmax_packed)
+            };
+            ops_lm_head::bounded_int8_lm_head_phase2(
+                &OnecatBoundedLmHeadDesc {
+                    x_fp16: lm_input.as_ptr(),
+                    w_fp16: fp16_ptr.as_ptr(),
+                    gather_packed: gather_packed.as_ptr(),
+                    workspace: ws_ptr.as_mut_ptr(),
+                    workspace_bytes: ws_bytes,
+                    out_packed: self.d_local_argmax_packed.as_mut_ptr(),
+                    tp_size: self.tp_size as i32,
+                    m: num_tokens,
+                    n_local: self.vocab_local,
+                    k: self.hidden_size,
+                    vocab_offset: self.vocab_offset,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            true
+        } else {
+            self.project_and_local_argmax(
+                sess, lm_input, num_tokens, ws_ptr, ws_bytes, 0, 0, stream,
+            )?;
+            false
+        };
+        if used_bounded {
+            self.finish_packed_argmax(comm, num_tokens, out_token_ids, stream)
+        } else {
+            self.finish_greedy_argmax(comm, num_tokens, out_token_ids, true, false, false, stream)
+        }
+    }
+
+    /// Runs Qwen3.5/3.8 hot-vocab NVFP4 QPN2 draft LM head + local argmax (or exact FP16 fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hot_nvfp4_draft_and_local_argmax(
+        &self,
+        sess: &Session,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(ref draft_head) = self.hot_nvfp4_draft {
+            if self.vocab_owned() || self.rank == 0 {
+                let mut ran_fused_m1 = false;
+                if num_rows == 1
+                    && let LinearWeight::Nvfp4 {
+                        codes,
+                        scales,
+                        global_scale,
+                        layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
+                        n,
+                        k,
+                    } = draft_head.weight
+                    && n == draft_head.vocab_local
+                {
+                    match ops_lm_head::nvfp4_gemm_qpn2_m1_argmax_remap(
+                        sess,
+                        &OnecatNvfp4ArgmaxRemapDesc {
+                            a_fp16: lm_input.as_ptr(),
+                            w_codes: codes.as_ptr(),
+                            w_scales: scales.as_ptr(),
+                            global_scale,
+                            vocab_map: DevicePtr::from_buf(&draft_head.d_vocab_ids)
+                                .as_typed_ptr::<i32>(),
+                            out_packed: self.d_local_argmax_packed.as_mut_ptr(),
+                            workspace: ws_ptr.as_mut_ptr(),
+                            workspace_bytes: ws_bytes,
+                            n,
+                            k,
+                        },
+                        stream,
+                    ) {
+                        Ok(()) => ran_fused_m1 = true,
+                        Err(err) if is_unsupported(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                if !ran_fused_m1 {
+                    draft_head.weight.forward(
+                        sess,
+                        lm_input.as_ptr(),
+                        self.d_logits.as_mut_ptr(),
+                        num_rows,
+                        ws_ptr.as_mut_ptr(),
+                        ws_bytes,
+                        stream,
+                    )?;
+                    ops_lm_head::local_argmax_remap_fp16(
+                        DevicePtr::from_buf(&self.d_logits),
+                        DevicePtr::from_buf(&draft_head.d_vocab_ids),
+                        DeviceMutPtr::from_buf(&self.d_local_argmax_packed),
+                        num_rows,
+                        draft_head.vocab_local,
+                        stream,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        self.project_and_local_argmax(sess, lm_input, num_rows, ws_ptr, ws_bytes, 0, 0, stream)
+    }
+
+    /// Finishes Qwen3.5/3.8 hot-vocab NVFP4 draft greedy argmax (`top1x_argmax` / packed AllGather).
+    pub fn finish_hot_nvfp4_draft_argmax(
+        &self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        out_token_ids: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.hot_nvfp4_draft.is_some() {
+            return self.finish_packed_argmax(comm, num_rows, out_token_ids, stream);
+        }
+        self.finish_greedy_argmax(comm, num_rows, out_token_ids, true, false, false, stream)
+    }
+
+    pub(super) fn finish_packed_argmax(
+        &self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        out_token_ids: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.tp_size > 1 {
+            let comm_ref = require_comm(comm, "packed greedy argmax")?;
+            if (self.tp_size == 2 || self.tp_size == 4)
+                && num_rows <= 512
+                && comm_ref.has_nvlink_p2p()
+            {
+                match ops_comm::top1x_argmax(
+                    comm_ref,
+                    DevicePtr::from_buf(&self.d_local_argmax_packed),
+                    out_token_ids,
+                    num_rows,
+                    stream,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if is_unsupported(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            ops_comm::all_gather(
+                comm_ref,
+                DevicePtr::from_buf(&self.d_local_argmax_packed),
+                DeviceMutPtr::from_buf(&self.d_gather_argmax_packed),
+                (num_rows as usize) * 2,
+                OnecatDtype::ONECAT_DTYPE_INT32,
+                stream,
+            )?;
+            ops_lm_head::reduce_packed_argmax(
+                DevicePtr::from_buf(&self.d_gather_argmax_packed),
+                out_token_ids,
+                self.tp_size as i32,
+                num_rows,
+                stream,
+            )
+        } else {
+            ops_lm_head::reduce_packed_argmax(
+                DevicePtr::from_buf(&self.d_local_argmax_packed),
+                out_token_ids,
+                1,
+                num_rows,
+                stream,
+            )
+        }
+    }
+
+    /// Runs Qwen4 lossless INT4-QPN4 (64-cand/rank = 256 global) or INT8-QPN8 coarse + exact
+    /// FP16 certification greedy argmax.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_qpn8_certify_argmax(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        out_token_ids: DeviceMutPtr,
+        broadcast_replicated: bool,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.vocab_owned()
+            && num_rows > 0
+            && num_rows <= 64
+            && matches!(self.hidden_size, 2048 | 2560)
+            && let (Some(pw4), Some(fp16_ptr)) =
+                (self.qpn4_draft.as_ref(), self.weight.as_fp16_ptr())
+        {
+            ops_lm_head::lm_head_int4_qpn4_certify_fp16_sm70(
+                &OnecatLmHeadQpnDesc {
+                    input: lm_input.as_ptr(),
+                    codes: pw4.codes.as_ptr(),
+                    scales_f16: pw4.scales_f16.as_ptr(),
+                    fp16_weight: fp16_ptr.as_ptr(),
+                    out_vals: DeviceMutPtr::from_buf(&self.d_local_max_vals)
+                        .as_typed_mut_ptr::<f32>(),
+                    out_ids: DeviceMutPtr::from_buf(&self.d_local_max_ids)
+                        .as_typed_mut_ptr::<i32>(),
+                    m: num_rows,
+                    n: self.vocab_local,
+                    k: self.hidden_size,
+                    vocab_offset: self.vocab_offset,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            self.mark_local_argmax_ready();
+            return self.finish_greedy_argmax(
+                comm,
+                num_rows,
+                out_token_ids,
+                broadcast_replicated,
+                true,
+                true,
+                stream,
+            );
+        }
+        if self.vocab_owned()
+            && num_rows > 0
+            && num_rows <= 64
+            && let (Some(pw), Some(fp16_ptr)) =
+                (self.qpn8_target.as_ref(), self.weight.as_fp16_ptr())
+        {
+            ops_lm_head::lm_head_int8_qpn8_certify_fp16_sm70(
+                &OnecatLmHeadQpnDesc {
+                    input: lm_input.as_ptr(),
+                    codes: pw.codes.as_ptr(),
+                    scales_f16: pw.scales_f16.as_ptr(),
+                    fp16_weight: fp16_ptr.as_ptr(),
+                    out_vals: DeviceMutPtr::from_buf(&self.d_local_max_vals)
+                        .as_typed_mut_ptr::<f32>(),
+                    out_ids: DeviceMutPtr::from_buf(&self.d_local_max_ids)
+                        .as_typed_mut_ptr::<i32>(),
+                    m: num_rows,
+                    n: self.vocab_local,
+                    k: self.hidden_size,
+                    vocab_offset: self.vocab_offset,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            self.mark_local_argmax_ready();
+            return self.finish_greedy_argmax(
+                comm,
+                num_rows,
+                out_token_ids,
+                broadcast_replicated,
+                true,
+                true,
+                stream,
+            );
+        }
+        self.project_and_local_argmax(sess, lm_input, num_rows, ws_ptr, ws_bytes, 8, 0, stream)?;
+        self.finish_greedy_argmax(
+            comm,
+            num_rows,
+            out_token_ids,
+            broadcast_replicated,
+            true,
+            true,
+            stream,
+        )
+    }
+
+    /// Runs Qwen4 DFlash2 draft argmax (`HotVocabQpn4` / `Qpn4` / `Qpn8` + 1-hop P2P-LL top1x).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_qpn_draft_argmax(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        out_token_ids: DeviceMutPtr,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.vocab_owned()
+            && num_rows > 0
+            && num_rows <= 64
+            && matches!(self.hidden_size, 2048 | 2560)
+        {
+            if let Some(ref hot) = self.hot_qpn_draft {
+                if num_rows <= 16 || self.hidden_size == 2560 {
+                    ops_lm_head::lm_head_int4_qpn4_hot_argmax_sm70(
+                        &OnecatLmHeadQpnDesc {
+                            input: lm_input.as_ptr(),
+                            codes: hot.qpn4.codes.as_ptr(),
+                            scales_f16: hot.qpn4.scales_f16.as_ptr(),
+                            hot_ids: DevicePtr::from_buf(&hot.d_hot_ids).as_typed_ptr::<i32>(),
+                            out_vals: DeviceMutPtr::from_buf(&self.d_local_max_vals)
+                                .as_typed_mut_ptr::<f32>(),
+                            out_ids: DeviceMutPtr::from_buf(&self.d_local_max_ids)
+                                .as_typed_mut_ptr::<i32>(),
+                            m: num_rows,
+                            n: hot.hot_n,
+                            k: self.hidden_size,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                } else {
+                    ops_lm_head::lm_head_int8_qpn8_hot_argmax_sm70(
+                        &OnecatLmHeadQpnDesc {
+                            input: lm_input.as_ptr(),
+                            codes: hot.qpn8.codes.as_ptr(),
+                            scales_f16: hot.qpn8.scales_f16.as_ptr(),
+                            hot_ids: DevicePtr::from_buf(&hot.d_hot_ids).as_typed_ptr::<i32>(),
+                            out_vals: DeviceMutPtr::from_buf(&self.d_local_max_vals)
+                                .as_typed_mut_ptr::<f32>(),
+                            out_ids: DeviceMutPtr::from_buf(&self.d_local_max_ids)
+                                .as_typed_mut_ptr::<i32>(),
+                            m: num_rows,
+                            n: hot.hot_n,
+                            k: self.hidden_size,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+                self.mark_local_argmax_ready();
+                return self.finish_greedy_argmax(
+                    comm,
+                    num_rows,
+                    out_token_ids,
+                    true,
+                    true,
+                    true,
+                    stream,
+                );
+            }
+            if (num_rows <= 16 || self.hidden_size == 2560)
+                && let Some(ref pw4) = self.qpn4_draft
+            {
+                ops_lm_head::lm_head_int4_qpn4_argmax_sm70(
+                    &OnecatLmHeadQpnDesc {
+                        input: lm_input.as_ptr(),
+                        codes: pw4.codes.as_ptr(),
+                        scales_f16: pw4.scales_f16.as_ptr(),
+                        out_vals: DeviceMutPtr::from_buf(&self.d_local_max_vals)
+                            .as_typed_mut_ptr::<f32>(),
+                        out_ids: DeviceMutPtr::from_buf(&self.d_local_max_ids)
+                            .as_typed_mut_ptr::<i32>(),
+                        m: num_rows,
+                        n: self.vocab_local,
+                        k: self.hidden_size,
+                        vocab_offset: self.vocab_offset,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                self.mark_local_argmax_ready();
+                return self.finish_greedy_argmax(
+                    comm,
+                    num_rows,
+                    out_token_ids,
+                    true,
+                    true,
+                    true,
+                    stream,
+                );
+            }
+            if let Some(ref pw8) = self.qpn8_target {
+                ops_lm_head::lm_head_int8_qpn8_argmax_sm70(
+                    &OnecatLmHeadQpnDesc {
+                        input: lm_input.as_ptr(),
+                        codes: pw8.codes.as_ptr(),
+                        scales_f16: pw8.scales_f16.as_ptr(),
+                        out_vals: DeviceMutPtr::from_buf(&self.d_local_max_vals)
+                            .as_typed_mut_ptr::<f32>(),
+                        out_ids: DeviceMutPtr::from_buf(&self.d_local_max_ids)
+                            .as_typed_mut_ptr::<i32>(),
+                        m: num_rows,
+                        n: self.vocab_local,
+                        k: self.hidden_size,
+                        vocab_offset: self.vocab_offset,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                self.mark_local_argmax_ready();
+                return self.finish_greedy_argmax(
+                    comm,
+                    num_rows,
+                    out_token_ids,
+                    true,
+                    true,
+                    true,
+                    stream,
+                );
+            }
+        }
+        self.run_qpn8_certify_argmax(
+            sess,
+            comm,
+            lm_input,
+            num_rows,
+            out_token_ids,
+            true,
+            ws_ptr,
+            ws_bytes,
+            stream,
+        )
+    }
+}

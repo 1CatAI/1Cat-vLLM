@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — ModelRunner implementation for DeepseekV41Rank (prepare, graph capture/replay, forward).
+
+use std::ffi::c_void;
+use std::ptr;
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::mhc as ops_mhc;
+use onecat_ops::spec as ops_spec;
+use onecat_ops::tensor as ops_tensor;
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatStream, Session,
+};
+use onecat_plan::AccelerationProfile;
+
+use crate::{
+    ForwardOutcome, GraphCaptureDims, LayerCancelPacer, ModelRunner, StepCancelContext, StepInput,
+};
+
+use super::DeepseekV41Rank;
+use super::types::{DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_RMS_EPS};
+
+impl DeepseekV41Rank {
+    /// Warms up Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle before any CUDA Graph capture
+    /// so both standard decode and verify graphs use the lock-free 1-hop top1x fast path.
+    pub fn ensure_lm_head_p2p_ll_ready(&self, comm: Option<&Comm>) -> Result<bool> {
+        if !self.is_last_stage() || !self.lm_head.is_sharded() || self.tp_size != 4 {
+            return Ok(false);
+        }
+        Ok(self.lm_head.ensure_p2p_ll_ready(comm, false)?.is_some())
+    }
+
+    /// Returns the in-graph verify token buffer when Stage-3 Verify CUDA Graphs already fused
+    /// `local_argmax_fp16 + p2p_ll_top1x_tp4` directly into `d_verify_tokens`.
+    #[inline]
+    pub fn verify_tokens_buf(&self) -> Option<&onecat_ops::DeviceBuffer> {
+        if self.is_last_stage()
+            && self.lm_head.is_sharded()
+            && self.tp_size == 4
+            && self.lm_head.p2p_ll_handle().is_some()
+        {
+            Some(&self.lm_head.d_verify_tokens)
+        } else {
+            None
+        }
+    }
+
+    /// Final PP stage: delayed mHC collapse + RMSNorm -> optional row gather -> `lm_head` -> local argmax.
+    fn run_final_stage_lm_head(
+        &self,
+        sess: &Session,
+        num_tokens: i32,
+        logit_token_indices: Option<&[i32]>,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        ops_mhc::hc_collapse_norm_fp16(
+            &OnecatHcCollapseExpandDesc {
+                hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
+                norm_w_fp16: self.final_norm.as_ptr(),
+                out_fp16: self.d_block_out_fp16.as_mut_ptr(),
+                num_tokens,
+                hidden_size: self.hidden_size,
+                eps: DSV41_RMS_EPS,
+                ..Default::default()
+            },
+            stream,
+        )?;
+
+        if self.lm_head.is_sharded() || self.rank == 0 {
+            let (lm_input, logit_rows) = self.lm_head.select_lm_input(
+                &self.d_block_out_fp16,
+                num_tokens,
+                num_tokens,
+                logit_token_indices,
+                false,
+                stream,
+            )?;
+            self.lm_head.project_and_local_argmax(
+                sess,
+                lm_input,
+                logit_rows,
+                DeviceMutPtr::from_buf(&self.d_workspace),
+                self.d_workspace.len(),
+                32,
+                4096,
+                stream,
+            )?;
+            if self.verify_save_c2 {
+                let _ = self
+                    .lm_head
+                    .try_fuse_p2p_ll_verify_top1x(logit_rows, stream)?;
+            }
+            Ok(self.lm_head.logits_ptr())
+        } else {
+            Ok(ptr::null())
+        }
+    }
+}
+
+impl ModelRunner for DeepseekV41Rank {
+    fn prepare_step(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.step_io.validate_step(input)?;
+        if self.is_first_stage() {
+            self.step_io
+                .stage_vision_inputs(input.is_pure_decode, &input.vision_inputs);
+        }
+        self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
+        let async_engram = input.num_tokens > 32;
+        self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
+        self.step_io.upload_step(input, |s| s, stream)
+    }
+
+    fn prepare_graph_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        let dims = self.step_io.prepare_decode_graph_capture(
+            bucket_size,
+            self.dummy_kv_block,
+            self.block_size,
+            self.dummy_state_slot,
+            self.graph_max_kv_len,
+            stream,
+        )?;
+        for channel in &self.engram_channels {
+            ops_mem::memset_async(
+                DeviceMutPtr::from_buf(&channel.raw),
+                0,
+                bucket_size * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES,
+                stream,
+            )?;
+        }
+        Ok(dims)
+    }
+
+    fn prepare_graph_replay(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        self.prepare_engram_rows(input, bucket_size, false, stream)?;
+        self.step_io.prepare_decode_graph_replay(
+            input,
+            bucket_size,
+            self.dummy_kv_block,
+            self.block_size,
+            self.dummy_state_slot,
+            |s| s,
+            stream,
+        )
+    }
+
+    fn forward_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        match self.forward_prepared_cancelable(
+            sess,
+            comm,
+            dims,
+            logit_token_indices,
+            None,
+            stream,
+        )? {
+            ForwardOutcome::Completed(ptr) => Ok(ptr),
+            ForwardOutcome::Aborted => Ok(ptr::null()),
+        }
+    }
+
+    fn forward_prepared_cancelable(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        cancel: Option<StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<ForwardOutcome> {
+        let GraphCaptureDims {
+            num_seqs,
+            num_tokens,
+            max_kv_len,
+            max_blocks_per_seq,
+            ..
+        } = dims;
+        // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
+        let single_stage = self.is_first_stage() && self.is_last_stage();
+        let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
+        let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
+        let hidden_fp32_bytes =
+            (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
+        let pre_bytes = (num_tokens as usize) * 4 * 4;
+
+        // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
+        //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
+        if self.is_first_stage() {
+            ops_tensor::embedding_lookup_fp16(
+                DevicePtr::from_buf(&self.step_io.d_token_ids),
+                self.embed_tokens,
+                DeviceMutPtr::from_buf(&self.d_block_in),
+                num_tokens,
+                self.hidden_size,
+                self.vocab_size,
+                stream,
+            )?;
+            self.step_io.encode_and_scatter_vision(
+                sess,
+                DeviceMutPtr::from_buf(&self.d_block_in),
+                num_tokens,
+                stream,
+            )?;
+            ops_mhc::hc_init_fp32(
+                DevicePtr::from_buf(&self.d_block_in),
+                DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+                DeviceMutPtr::from_buf(&self.d_pre_a),
+                num_tokens,
+                self.hidden_size,
+                stream,
+            )?;
+        } else {
+            self.unpack_pp_ingress(
+                comm,
+                num_tokens,
+                max_blocks_per_seq,
+                hidden_fp32_bytes,
+                pre_bytes,
+                stream,
+            )?;
+        }
+
+        // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
+        let mut attn_mhc_precomputed = false;
+        let num_layers = self.layers.len();
+        for (li, layer) in self.layers.iter().enumerate() {
+            if pacer.before_layer(li)? {
+                for ch in &self.engram_channels {
+                    if let Ok(mut guard) = ch.pending.lock() {
+                        let _ = guard.take();
+                    }
+                }
+                return Ok(ForwardOutcome::Aborted);
+            }
+            // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
+            if let Some(engram) = &layer.engram {
+                debug_assert!(!attn_mhc_precomputed);
+                self.run_engram(sess, comm, engram, num_tokens, stream)?;
+            }
+
+            // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
+            if (37..=39).contains(&layer.global_id)
+                && let Some(dspark) = &self.dspark
+                && dspark.aux_capture_count > 0
+            {
+                let src_idx = if dspark.aux_capture_direct {
+                    DevicePtr::null()
+                } else {
+                    DevicePtr::from_buf(&dspark.d_aux_src_idx)
+                };
+                ops_spec::tensor_aux_capture_fp16(
+                    DevicePtr::from_buf(&self.d_hidden_fp32),
+                    src_idx,
+                    DeviceMutPtr::from_buf(&dspark.d_aux_cat),
+                    dspark.aux_capture_count,
+                    (layer.global_id - 37) as i32,
+                    self.hidden_size,
+                    stream,
+                )?;
+            }
+
+            // ---- Pre-Attention Delayed mHC: mixes -> (d_pre_b, d_post, d_comb), collapse(d_pre_a) ----
+            if !attn_mhc_precomputed {
+                self.run_mhc_mixes(
+                    &layer.hc_attn,
+                    DeviceMutPtr::from_buf(&self.d_pre_b),
+                    num_tokens,
+                    stream,
+                )?;
+                ops_mhc::hc_collapse_norm_fp16(
+                    &OnecatHcCollapseExpandDesc {
+                        hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                        pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
+                        norm_w_fp16: layer.attn_norm.as_ptr(),
+                        out_fp16: self.d_block_in.as_mut_ptr(),
+                        num_tokens,
+                        hidden_size: self.hidden_size,
+                        eps: DSV41_RMS_EPS,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+            }
+
+            // ---- MLA Attention (Q/KV + Compressor + Indexer + Window/Comp Attn + wo_a/wo_b + AR) ----
+            self.run_layer_attention(
+                sess,
+                comm,
+                layer,
+                num_seqs,
+                num_tokens,
+                max_kv_len,
+                max_blocks_per_seq,
+                softmax_scale,
+                hidden_elems,
+                stream,
+            )?;
+
+            // ---- Fused Post-Attention FP32 mHC Transition (Expand + Collapse + Pre-FFN Mixes) ----
+            self.run_mhc_transition(
+                DevicePtr::from_buf(&self.d_block_out_fp16),
+                DevicePtr::from_buf(&self.d_pre_b),
+                layer.ffn_norm,
+                &layer.hc_ffn,
+                DeviceMutPtr::from_buf(&self.d_pre_a),
+                num_tokens,
+                false,
+                stream,
+            )?;
+
+            // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert + TP4 FP32 AR ----
+            self.run_moe_block(
+                sess,
+                comm,
+                &layer.moe,
+                self.num_experts,
+                self.top_k,
+                num_tokens,
+                hidden_elems,
+                stream,
+            )?;
+
+            // ---- Post-FFN FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
+            let can_fuse_next_attn =
+                li + 1 < self.layers.len() && self.layers[li + 1].engram.is_none();
+            if can_fuse_next_attn {
+                let next_layer = &self.layers[li + 1];
+                self.run_mhc_transition(
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    DevicePtr::from_buf(&self.d_pre_a),
+                    next_layer.attn_norm,
+                    &next_layer.hc_attn,
+                    DeviceMutPtr::from_buf(&self.d_pre_b),
+                    num_tokens,
+                    true,
+                    stream,
+                )?;
+                attn_mhc_precomputed = true;
+            } else {
+                ops_mhc::hc_expand_fp32(
+                    &OnecatHcCollapseExpandDesc {
+                        block_out: self.d_block_out_fp32.as_ptr(),
+                        hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
+                            .as_typed_mut_ptr::<f32>(),
+                        post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+                        comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+                        num_tokens,
+                        hidden_size: self.hidden_size,
+                        block_out_fp32: true,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                attn_mhc_precomputed = false;
+            }
+            pacer.after_layer(li, stream)?;
+        }
+        if pacer.check_before_head(num_layers) {
+            for ch in &self.engram_channels {
+                if let Ok(mut guard) = ch.pending.lock() {
+                    let _ = guard.take();
+                }
+            }
+            return Ok(ForwardOutcome::Aborted);
+        }
+
+        // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
+        if !self.is_last_stage() {
+            self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            return Ok(ForwardOutcome::Completed(ptr::null()));
+        }
+
+        // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
+        Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
+            sess,
+            num_tokens,
+            logit_token_indices,
+            stream,
+        )?))
+    }
+
+    fn logits_ptr(&self) -> *const c_void {
+        self.lm_head.logits_ptr()
+    }
+
+    fn lm_head_is_sharded(&self) -> bool {
+        self.lm_head.is_sharded()
+    }
+
+    fn greedy_argmax_prepared(
+        &mut self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        out_token_ids: *mut i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.lm_head.finish_greedy_argmax(
+            comm,
+            num_rows,
+            DeviceMutPtr::from_typed(out_token_ids),
+            false,
+            true,
+            false,
+            stream,
+        )
+    }
+
+    fn gather_full_logits(
+        &mut self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        self.lm_head.gather_full_logits(comm, num_rows, stream)
+    }
+
+    fn graph_max_kv_len(&self) -> i32 {
+        self.graph_max_kv_len
+    }
+
+    fn usable_kv_blocks(&self) -> usize {
+        self.usable_kv_blocks
+    }
+
+    fn usable_gdn_slots(&self) -> usize {
+        self.step_io.max_batch
+    }
+
+    fn accel_profile(&self) -> Option<&AccelerationProfile> {
+        Some(&self.accel)
+    }
+
+    fn warmup_comm(
+        &mut self,
+        _sess: &Session,
+        comm: Option<&Comm>,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
+        Ok(())
+    }
+}

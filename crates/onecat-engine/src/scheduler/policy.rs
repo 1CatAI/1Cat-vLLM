@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Choose members before reserving state. Every dispatched GPU step remains pure.
+
+use super::{ActiveSequence, ContinuousScheduler, GenerateRequest, ScheduledWork};
+
+#[derive(Default)]
+pub(super) struct StepPolicy {
+    seconds_per_token: Option<f64>,
+    cost_from_full_step: bool,
+    decode_due: bool,
+    ordinary_due: bool,
+    pub(super) prefill_yields: u64,
+}
+
+impl StepPolicy {
+    pub(super) fn reset_turns(&mut self) {
+        self.decode_due = false;
+        self.ordinary_due = false;
+    }
+
+    pub(super) fn clear_prefill_turn(&mut self) {
+        self.decode_due = false;
+    }
+
+    pub(super) fn decode_due(&mut self) -> bool {
+        std::mem::take(&mut self.decode_due)
+    }
+
+    pub(super) fn after_prefill(&mut self, mixed: bool) {
+        self.decode_due = mixed;
+    }
+
+    pub(super) fn prefill_budget(&self, configured: usize, mixed: bool) -> usize {
+        if !mixed {
+            return configured;
+        }
+        // Limit stalls without collapsing onto inefficient 512-token chunks at 2^k boundaries.
+        const STALL_SECONDS: f64 = 0.200;
+        const TILE_GRANULARITY: usize = 256;
+        let predicted = self
+            .seconds_per_token
+            .map_or(512, |cost| (STALL_SECONDS / cost) as usize);
+        let tiled = (predicted / TILE_GRANULARITY).max(2) * TILE_GRANULARITY;
+        configured.min(tiled)
+    }
+}
+
+impl ContinuousScheduler {
+    pub(crate) fn observe_prefill(&mut self, tokens: usize, seconds: f64) {
+        if tokens < 128 || !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let cost = seconds / tokens as f64;
+        let is_full_step = tokens >= 1024;
+        match (
+            self.policy.seconds_per_token,
+            self.policy.cost_from_full_step,
+        ) {
+            (None, _) => {
+                self.policy.seconds_per_token = Some(cost);
+                self.policy.cost_from_full_step = is_full_step;
+            }
+            (Some(_), false) if is_full_step => {
+                // Replace warmup / short-prompt seed immediately once a full-width prefill step
+                // is measured so tiny-step overhead cannot trap mixed prefill at 512 tokens.
+                self.policy.seconds_per_token = Some(cost);
+                self.policy.cost_from_full_step = true;
+            }
+            (Some(previous), true) if !is_full_step => {
+                // Keep small-chunk overhead from dragging down an established full-width estimate.
+                self.policy.seconds_per_token = Some(previous * 0.90 + cost * 0.10);
+            }
+            (Some(previous), _) => {
+                self.policy.seconds_per_token = Some(previous * 0.75 + cost * 0.25);
+            }
+        }
+    }
+
+    pub(super) fn supports_spec_request(req: &GenerateRequest) -> bool {
+        req.lora_adapter.is_none() && req.sampling.top_logprobs <= crate::request::MAX_TOP_LOGPROBS
+    }
+
+    fn can_draft(&self, seq: &ActiveSequence) -> bool {
+        if self.mtp_steps == 0
+            || !seq.mtp_ready
+            || seq.mtp_slot < 0
+            || seq.mtp_slot as usize >= self.mtp_max_batch
+            || !Self::supports_spec_request(&seq.req)
+        {
+            return false;
+        }
+        if let Some(mask) = &seq.req.token_mask {
+            let prefix = self
+                .detok_states
+                .get(&seq.req.id)
+                .map_or("", |d| d.decoded_text.as_str());
+            if !mask.supports_spec_verify(prefix) {
+                return false;
+            }
+        }
+        let min_width = if self.dynamic_spec_enabled() {
+            self.adaptive_spec.min_possible_k()
+        } else {
+            self.mtp_steps
+        };
+        seq.kv_len.saturating_add(min_width + 1) <= self.max_context
+            && seq
+                .req
+                .sampling
+                .max_tokens
+                .saturating_sub(seq.generated_tokens.len())
+                >= 2
+    }
+
+    /// Never preempt a partly ingested prompt just to make an optional interleaved step.
+    pub(super) fn decoders_fit(&self) -> bool {
+        self.running
+            .iter()
+            .filter(|s| !s.is_prefilling())
+            .map(|s| self.extra_kv_blocks_needed(s.req.id, s.kv_len, 1))
+            .sum::<usize>()
+            <= self.kv_pool.free_blocks()
+    }
+
+    fn draft_width(&mut self, rows: &[usize]) -> Option<usize> {
+        if rows.is_empty() || rows.len() > self.mtp_max_batch {
+            return None;
+        }
+        let allowed = self.adaptive_spec.allowed_ks_for_rows(rows.len())?;
+        let dynamic = self.dynamic_spec_enabled();
+        let width = if dynamic {
+            let ids: Vec<_> = rows.iter().map(|&i| self.running[i].req.id).collect();
+            let context = rows
+                .iter()
+                .map(|&i| self.running[i].kv_len)
+                .max()
+                .unwrap_or(0);
+            let logits = rows
+                .iter()
+                .any(|&i| !self.running[i].req.sampling.is_pure_greedy());
+            let all_greedy = rows
+                .iter()
+                .all(|&i| self.running[i].req.sampling.is_greedy());
+            if rows
+                .iter()
+                .any(|&i| self.running[i].req.token_mask.is_some())
+            {
+                self.adaptive_spec.active_k_for_batch_in(&ids, &allowed)
+            } else if all_greedy {
+                self.adaptive_spec.deterministic_width_in(&ids, &allowed)
+            } else {
+                self.adaptive_spec
+                    .priced_width_in(&ids, context, logits, &allowed)
+            }
+        } else if allowed.contains(&self.mtp_steps) {
+            self.mtp_steps
+        } else {
+            return None;
+        };
+        // Resource checks use the chosen geometry, not the configured maximum.
+        // Try a legal narrower captured width before giving up a synchronized draft frontier;
+        // NEVER emit a width outside `allowed` (Hard Zero-Eager Invariant).
+        let candidates: Vec<usize> = if dynamic {
+            let mut c = Vec::with_capacity(allowed.len());
+            if allowed.contains(&width) {
+                c.push(width);
+            }
+            for &k in &allowed {
+                if k < width {
+                    c.push(k);
+                }
+            }
+            c
+        } else {
+            vec![width]
+        };
+        candidates.into_iter().find(|&k| {
+            if k == 0 || self.free_gdn_slots.len() < rows.len() * (k + 1) {
+                return false;
+            }
+            let mut available = self.kv_pool.free_blocks();
+            for &idx in rows {
+                let seq = &self.running[idx];
+                if seq.kv_len.saturating_add(k + 1) > self.max_context {
+                    return false;
+                }
+                let need = self.extra_kv_blocks_needed(seq.req.id, seq.kv_len, k + 1);
+                if need > available {
+                    return false;
+                }
+                available -= need;
+            }
+            true
+        })
+    }
+
+    pub(super) fn next_decode(&mut self) -> Option<ScheduledWork> {
+        let mut draft = Vec::new();
+        let mut ordinary = Vec::new();
+        for (idx, seq) in self.running.iter().enumerate() {
+            if seq.is_prefilling() {
+                continue;
+            }
+            if self.can_draft(seq) {
+                draft.push(idx);
+            } else {
+                ordinary.push(idx);
+            }
+        }
+        // Do not advance ordinary tokens on synchronized rows alongside an incompatible
+        // request: that would irreversibly invalidate their draft state.
+        if !ordinary.is_empty() && self.policy.ordinary_due {
+            self.policy.ordinary_due = false;
+            return self
+                .build_decode_step(&ordinary)
+                .map(ScheduledWork::Standard);
+        }
+        if let Some(k) = self.draft_width(&draft)
+            && let Some(round) = self.build_mtp_round(&draft, k)
+        {
+            tracing::debug!(
+                target: "onecat_engine::spec_round",
+                seq_ids = ?round.seq_ids,
+                active_k = k,
+                "scheduled speculative decode round"
+            );
+            self.policy.ordinary_due = !ordinary.is_empty();
+            return Some(ScheduledWork::MtpRound(round));
+        }
+        self.policy.ordinary_due = false;
+        if !draft.is_empty() {
+            ordinary.extend(draft);
+            ordinary.sort_unstable();
+        }
+        self.build_decode_step(&ordinary)
+            .map(ScheduledWork::Standard)
+    }
+
+    /// Zero-overhead debug trace of every scheduled batch boundary (`RUST_LOG=onecat_engine::step_batch=debug`),
+    /// recording active sequence IDs, GDN slots, batch width, K, and `materialize_logits` without
+    /// altering execution paths or allocating when disabled.
+    pub(super) fn trace_scheduled_work(work: &ScheduledWork) {
+        if !tracing::enabled!(target: "onecat_engine::step_batch", tracing::Level::DEBUG) {
+            return;
+        }
+        match work {
+            ScheduledWork::Standard(step) => {
+                let seq_ids: Vec<u64> = step.seqs.iter().map(|s| s.seq_id).collect();
+                let phase = if step.input.is_pure_decode {
+                    "decode"
+                } else {
+                    "prefill"
+                };
+                let pure_greedy = step.seqs.iter().all(|s| s.sampling.is_pure_greedy());
+                tracing::debug!(
+                    target: "onecat_engine::step_batch",
+                    phase,
+                    batch_width = step.seqs.len(),
+                    num_tokens = step.input.num_tokens,
+                    seq_ids = ?seq_ids,
+                    gdn_slots = ?step.input.state_slots,
+                    materialize_logits = !pure_greedy,
+                    "scheduled standard step"
+                );
+            }
+            ScheduledWork::MtpRound(round) => {
+                tracing::debug!(
+                    target: "onecat_engine::step_batch",
+                    phase = "mtp_schedule",
+                    batch_width = round.seq_ids.len(),
+                    k = round.round.mtp_steps,
+                    seq_ids = ?round.seq_ids,
+                    gdn_slots = ?round.round.state_slots,
+                    materialize_logits = round.round.materialize_logits,
+                    "scheduled mtp round"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use onecat_kv::PagedKvPool;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::request::{CancellationToken, SamplingParams};
+
+    #[test]
+    fn isolated_prompts_keep_their_budget_and_mixed_steps_respect_the_cap() {
+        let mut policy = StepPolicy::default();
+        assert_eq!(policy.prefill_budget(1024, true), 512);
+        policy.seconds_per_token = Some(0.00018);
+        assert_eq!(policy.prefill_budget(2048, true), 1024);
+        assert_eq!(policy.prefill_budget(300, true), 300);
+        // 256-aligned tiling avoids the 2x cliff at 2^k boundaries (0.200 / 0.00021 = 952 -> 768).
+        policy.seconds_per_token = Some(0.00021);
+        assert_eq!(policy.prefill_budget(4096, true), 768);
+        policy.seconds_per_token = Some(0.01);
+        assert_eq!(policy.prefill_budget(1024, true), 512);
+        assert_eq!(policy.prefill_budget(32, true), 32);
+        assert_eq!(policy.prefill_budget(1024, false), 1024);
+    }
+
+    #[test]
+    fn full_width_prefill_observation_replaces_small_warmup_seed() {
+        let kv = PagedKvPool::new(512, 16, false);
+        let mut sched = ContinuousScheduler::new(kv, 8, 4, 4096, 8192, false, 0, 0, vec![63]);
+        // Warmup small step (512 tokens @ 0.29 ms/tok -> 512 mixed budget).
+        sched.observe_prefill(512, 0.148);
+        assert_eq!(sched.policy.prefill_budget(4096, true), 512);
+        // First full-width prefill (4096 tokens @ 0.175 ms/tok) replaces the warmup seed directly.
+        sched.observe_prefill(4096, 0.718);
+        assert_eq!(sched.policy.prefill_budget(4096, true), 1024);
+        // Subsequent small tail step does not collapse the established full-width rate to 512.
+        sched.observe_prefill(256, 0.070);
+        assert!(sched.policy.prefill_budget(4096, true) >= 768);
+    }
+
+    #[test]
+    fn supports_spec_request_accepts_top_k_gt_64_without_batch_split() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = GenerateRequest {
+            lora_adapter: None,
+            id: 1,
+            prompt_tokens: vec![1, 2, 3],
+            vision_images: Vec::new(),
+            mrope_positions: None,
+            mrope_position_delta: 0,
+            sampling: SamplingParams {
+                temperature: 0.7,
+                top_k: 128,
+                top_p: 0.95,
+                min_p: 0.05,
+                ..SamplingParams::default()
+            },
+            token_mask: None,
+            prefix_leader_id: None,
+            cancel: CancellationToken::new(),
+            tx,
+        };
+        assert!(ContinuousScheduler::supports_spec_request(&req));
+    }
+}

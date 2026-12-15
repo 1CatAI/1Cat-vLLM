@@ -1,0 +1,54 @@
+1Cat-vLLM V2
+Copyright (c) 2025-2026 1CatAI and contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+1. GGML / llama.cpp Lookup Tables (MIT License)
+================================================================================
+
+The GGML lookup tables in crates/onecat-weights/src/gguf_dequant_iq/
+and csrc/sm70/kernels/gemm/gguf_codebooks.cuh include material from
+llama.cpp (https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h).
+Upstream license at https://github.com/ggml-org/llama.cpp/blob/master/LICENSE
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+2. NVIDIA CUDA Toolkit Runtime Libraries (Optional Portable Bundles)
+================================================================================
+
+This source repository and thin binary archives created with
+`tools/v2/package_release.sh --thin` do NOT contain NVIDIA proprietary
+libraries.
+
+When portable binary archives are built with `tools/v2/package_release.sh`
+(or `--bundle-cuda`), the resulting archive includes NVIDIA CUDA 12 runtime
+shared libraries (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`).
+Those NVIDIA binary files are NOT licensed under Apache-2.0; their use and
+redistribution are subject to the NVIDIA CUDA Toolkit End User License
+Agreement (EULA), Attachment A (Redistributable Code):
+https://docs.nvidia.com/cuda/eula/index.html
+
+Distributors who publish portable archives must ensure compliance with the
+NVIDIA CUDA Toolkit EULA or publish `--thin` archives that rely on a
+user-installed NVIDIA CUDA 12 runtime.

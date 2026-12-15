@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+# 1Cat-vLLM 2.3.0 — Lean Multi-Stage SM70 (Tesla V100) Production Image
+# Zero PyTorch, Zero Python runtime, Zero Triton JIT: only `onecat` + `lib1cat_sm70.so`.
+
+# ---------------------------------------------------------------------------
+# Stage 1: AOT SM70 CUDA 12.8 + Rust 2024 Builder
+# ---------------------------------------------------------------------------
+FROM nvidia/cuda:12.8.0-devel-ubuntu22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake ninja-build curl ca-certificates git pkg-config \
+      libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust 2024 toolchain pinned by rust-toolchain.toml
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/cuda/bin:$PATH
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN RUST_CHANNEL="$(awk -F'"' '/channel/{print $2; exit}' rust-toolchain.toml)" \
+    && curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_CHANNEL:-1.95.0}" --profile minimal
+
+COPY csrc/sm70 ./csrc/sm70
+COPY crates ./crates
+COPY tools/v2 ./tools/v2
+
+# 1. Source hygiene gate (0 Torch/Python, 0 hot-path getenv, 0 unsafe in models/engine/serve/vision)
+RUN bash tools/v2/check_v2_hygiene.sh --check-source /src
+
+# 2. Compile 100% AOT sm_70 lib1cat_sm70.so, verify C ABI layout & check ELF hygiene
+RUN cmake -S csrc/sm70 -B /build/cpp -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CUDA_ARCHITECTURES=70 \
+    && cmake --build /build/cpp -j"$(nproc)" \
+    && ctest --test-dir /build/cpp -R test_abi_layout --output-on-failure \
+    && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
+
+# 3. Compile pure-Rust 2024 `onecat` binary (zero libtorch/libpython) & run SM70 PTX/SASS audit (lmem == 0B)
+ENV ONECAT_SM70_LIB_DIR=/build/cpp \
+    CARGO_TARGET_DIR=/build/cargo-target
+RUN cargo build --manifest-path crates/Cargo.toml --release --locked \
+    && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cargo-target/release \
+    && LD_LIBRARY_PATH=/build/cpp /build/cargo-target/release/onecat audit-ptx /build/cpp/lib1cat_sm70.so --strict
+
+# ---------------------------------------------------------------------------
+# Stage 2: Minimal CUDA 12.8 Runtime Image (zero Python, zero libtorch)
+# ---------------------------------------------------------------------------
+FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04 AS runtime
+
+LABEL org.opencontainers.image.title="1Cat-vLLM V2 (SM70)" \
+      org.opencontainers.image.description="Pure-Rust 2024 + AOT SM70 CUDA 12.8 LLM Inference Engine for NVIDIA Tesla V100" \
+      org.opencontainers.image.version="2.3.0" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ARG ONECAT_UID=1000
+ARG ONECAT_GID=1000
+
+# Minimal runtime deps: zero PyTorch, zero Python, zero compile-time NCCL
+# (multi-node IB PP deployments may layer `libnccl2` separately if needed).
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl libcublas-12-8 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid "${ONECAT_GID}" onecat \
+    && useradd --uid "${ONECAT_UID}" --gid onecat --create-home --shell /usr/sbin/nologin onecat \
+    && install -d -m 0775 -o onecat -g onecat /var/cache/onecat /var/cache/onecat/packs
+
+COPY --from=builder /build/cpp/lib1cat_sm70.so /usr/local/lib/lib1cat_sm70.so
+COPY --from=builder /build/cargo-target/release/onecat /usr/local/bin/onecat
+COPY LICENSE NOTICE /usr/local/share/licenses/onecat/
+RUN ldconfig
+
+ENV LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH} \
+    ONECAT_BACKEND_LIB_DIR=/usr/local/lib \
+    ONECAT_CACHE_DIR=/var/cache/onecat/packs
+VOLUME ["/models", "/var/cache/onecat"]
+EXPOSE 18000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:18000/health >/dev/null || exit 1
+
+# Run as non-root by default (pass `--user 0:0` if mounting root-owned host cache volumes).
+USER onecat:onecat
+ENTRYPOINT ["onecat"]
+CMD ["doctor"]

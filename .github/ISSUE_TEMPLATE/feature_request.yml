@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose a new capability, API enhancement, or architectural improvement for 1Cat-vLLM V2
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [docs/design/v2-codebase-guide-and-roadmap.md](https://github.com/1CatAI/1Cat-vLLM/blob/main/docs/design/v2-codebase-guide-and-roadmap.md)
+        and [existing issues](https://github.com/1CatAI/1Cat-vLLM/issues) before opening a new request.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Use Case
+      description: What problem does this solve, and in what serving or research scenario?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired CLI/API/engine behavior and which V2 layers (`L0`–`L5`) would be affected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false

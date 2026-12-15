@@ -1,0 +1,15 @@
+[package]
+name = "onecat-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+serde_json.workspace = true
+tracing.workspace = true
+onecat-ops.workspace = true
+onecat-plan.workspace = true
+onecat-weights.workspace = true

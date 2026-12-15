@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Questions
-    url: https://discuss.vllm.ai
-    about: Ask questions and discuss with other vLLM community members
+  - name: GitHub Discussions (Questions & Usage)
+    url: https://github.com/1CatAI/1Cat-vLLM/discussions
+    about: Ask questions, share V100 setups, and discuss 1Cat-vLLM V2 with the community
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/1CatAI/1Cat-vLLM/security/advisories/new
+    about: Report a security issue privately via GitHub Security Advisories

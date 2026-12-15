@@ -1,64 +1,41 @@
 <!-- markdownlint-disable -->
-PLEASE FILL IN THE PR DESCRIPTION HERE ENSURING ALL CHECKLIST ITEMS (AT THE BOTTOM) HAVE BEEN CONSIDERED.
+PLEASE FILL IN THE PR DESCRIPTION BELOW BEFORE REQUESTING REVIEW.
 
 ## Purpose
 
-## Test Plan
+- Summary of change & linked issue (`Fixes #...` / `Refs #...`):
+- Why this does not duplicate an existing open PR:
+- AI assistance disclosure (write `None` or state tools used & confirm human line-by-line review):
 
-For runtime investigations, name the leading cause/bottleneck, the smallest
-experiment that distinguishes it, and the implement/reject/stop decision it
-supports. Reuse applicable evidence; expand only for a stated unresolved risk.
+## Architecture & Scope
 
-## Path coverage
+- Affected V2 layers (`L0` runtime / `L1` comm / `L2` SM70 kernels / `L2.5` sys-ops / `L3` plan-weights-kv-vision-models / `L4` engine / `L5` serve-cli / `docs-ci`):
+- Existing family path / `blocks/*` / C ABI reused (and rationale for any new operator or runner):
+- Unverified scope or follow-up gaps:
 
-For documentation-only changes, write **N/A — documentation/offline tooling only**
-and list the applicable CPU/documentation checks. GPU tests are not required.
-See the [1Cat development guide](https://github.com/1CatAI/1Cat-vLLM/blob/main/docs/contributing/1cat-development.md).
-
-For runtime changes, distinguish supported ranges, accelerated subsets and
-measured cases. Include affected threshold neighbors and rejected/fallback cases;
-label context units (live tokens, score columns, page capacity or graph padding).
-
-| Path / provider | Format | Key conditions (shape, TP/EP, graph, capability) | Expected selection / fallback | Evidence (source / static / executed / measured) | Unverified scope |
+| Path / capability | Format / precision | Conditions (shape, TP/PP, KV codec, graph) | Expected selection / fallback | Evidence (static / unit / ctest / V100 measured) | Unverified scope |
 | --- | --- | --- | --- | --- | --- |
 | | | | | | |
 
-## Runtime acceptance (required for runtime changes)
+## Verification & Test Results
 
-Follow the [runtime acceptance contract](https://github.com/1CatAI/1Cat-vLLM/blob/main/docs/contributing/1cat-development.md#runtime-acceptance-contract).
-Use N/A with a reason for unaffected dimensions; missing evidence is unverified.
+> For documentation-only changes, write **N/A — docs/tooling only** for GPU rows and run `bash tools/v2/check_v2_hygiene.sh --check-source .`.
 
-- Existing family path/stages reused; missing capability and reason for any new provider:
-- Admission versus model qualification versus tuning restrictions; fallback/rejection reason:
-- Equivalent startup inputs and resolved policy; affected paired entry, process, cache or artifact checks:
-- Boundary/interaction tests and remaining uncertainty; stopping condition:
-- Exact semantic invariants versus floating-point error metrics/limits; rationale for any bitwise requirement:
-- Paired task-quality cases, baseline variation and allowed regression; changed arithmetic/precision and justified omissions:
-- Coverage gaps, responsible component and linked follow-up decision; evidence for any broader model/default-on claim:
+- [ ] `bash tools/v2/check_v2_hygiene.sh --check-source .` (20/20 gates)
+- [ ] `shellcheck -s bash --severity=error tools/v2/*.sh`
+- [ ] `cargo fmt --manifest-path crates/Cargo.toml --all -- --check`
+- [ ] `cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings`
+- [ ] `cargo test --manifest-path crates/Cargo.toml --workspace --locked`
+- [ ] `ctest --test-dir build/cpp --output-on-failure` (or `test_abi_layout` on CPU)
+- [ ] `onecat audit-ptx build/cpp/lib1cat_sm70.so --strict` (`sms=['70']`, `max_lmem == 0B`)
+- [ ] DCO sign-off on all commits (`git commit -s`)
 
-## Acceleration and benchmark contract (required for performance changes)
+### Benchmark / Quality Evidence (required for runtime or kernel changes)
 
-- Default enabled or opt-in:
-- Required CLI options and environment switches:
-- KV cache dtype used for the benchmark:
-- Wheel SHA or source commit:
-- PYTHONPATH, source overlays, or external native libraries used (write "none" if absent):
-- User-entry native-hit and output/state evidence; comparable TTFT/prefill and pure decode results:
-- Additional conversion, allocation, synchronization or launch costs in the affected execution path:
-- New/changed environment metadata and generated reference check:
-- Route snapshot command and intentional changed rows (write "none" for refactors):
-- SM70 registered variables / unregistered reads / model-parameter restrictions, before -> after:
-
-## Test Result
+- Baseline commit SHA vs. PR commit SHA:
+- Hardware & clocks (`onecat doctor --json` summary):
+- Track A (`--no-spec-dynamic`, fixed-K raw `ms/round`) before -> after:
+- Track B (default dynamic) & `onecat verify` / task-quality results:
 
 ---
-<details>
-<summary> Essential Elements of an Effective PR Description Checklist </summary>
-
-- [ ] The purpose of the PR, such as "Fix some issue (link existing issues this PR will resolve)".
-- [ ] The test plan, such as providing test command.
-- [ ] The test results, such as pasting the results comparison before and after, or e2e results
-- [ ] (Optional) The necessary documentation update, such as updating `supported_models.md` and `examples` for a new model.
-</details>
-
-**BEFORE SUBMITTING, PLEASE READ <https://docs.vllm.ai/en/latest/contributing>** (anything written below this line will be removed by GitHub Actions)
+**BEFORE SUBMITTING, PLEASE READ [CONTRIBUTING.md](https://github.com/1CatAI/1Cat-vLLM/blob/main/CONTRIBUTING.md) and [docs/contributing/1cat-v2-architecture.md](https://github.com/1CatAI/1Cat-vLLM/blob/main/docs/contributing/1cat-v2-architecture.md).**

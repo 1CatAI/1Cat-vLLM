@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Parallel Q/KV & Grouped `wo_a` Projections (Volta 80-SM Overlap).
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::norm_hc as ops_norm;
+use onecat_ops::tensor as ops_tensor;
+use onecat_ops::{
+    DeviceMutPtr, DevicePtr, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
+};
+
+use crate::LinearWeight;
+
+use super::DeepseekV41Rank;
+use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
+
+impl DeepseekV41Rank {
+    /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
+    /// When all three weights execute on direct SM70 QPN8 HMMA884 (`M <= 64`, zero cuBLAS / zero
+    /// workspace), forks `wkv` (`N=512`, 16 CTAs) onto `shared_stream` in parallel with
+    /// `wq_a -> q_norm -> wq_b` on `stream` (100% disjoint outputs & CUDA-Graph capturable).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_mla_qkv_proj(
+        &self,
+        sess: &Session,
+        wq_a: &LinearWeight,
+        q_norm: DevicePtr,
+        wq_b: &LinearWeight,
+        wkv: &LinearWeight,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
+        let ws_bytes = self.d_workspace.len();
+        let parallel_kv = is_qpn8_direct(wkv, num_tokens)
+            && is_qpn8_direct(wq_a, num_tokens)
+            && is_qpn8_direct(wq_b, num_tokens);
+
+        if parallel_kv {
+            ops_mem::event_record(&self.ev_shared_start, stream)?;
+            ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
+            linear_forward_fast(
+                wkv,
+                sess,
+                DevicePtr::from_buf(&self.d_block_in),
+                DeviceMutPtr::from_buf(&self.d_kv_latent),
+                num_tokens,
+                DeviceMutPtr::null(),
+                0,
+                self.shared_stream.raw(),
+            )?;
+            ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
+        }
+
+        linear_forward_fast(
+            wq_a,
+            sess,
+            DevicePtr::from_buf(&self.d_block_in),
+            DeviceMutPtr::from_buf(&self.d_q_latent),
+            num_tokens,
+            ws_ptr,
+            ws_bytes,
+            stream,
+        )?;
+        ops_norm::rms_norm_fp16(
+            &OnecatRmsNormDesc {
+                input: self.d_q_latent.as_ptr(),
+                weight: q_norm.as_ptr(),
+                output: self.d_q_latent.as_mut_ptr(),
+                num_tokens,
+                hidden_size: self.q_lora_rank,
+                eps: DSV41_RMS_EPS,
+                gemma_style: false,
+                ..Default::default()
+            },
+            stream,
+        )?;
+        linear_forward_fast(
+            wq_b,
+            sess,
+            DevicePtr::from_buf(&self.d_q_latent),
+            DeviceMutPtr::from_buf(&self.d_q_full),
+            num_tokens,
+            ws_ptr,
+            ws_bytes,
+            stream,
+        )?;
+
+        if parallel_kv {
+            ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+        } else {
+            linear_forward_fast(
+                wkv,
+                sess,
+                DevicePtr::from_buf(&self.d_block_in),
+                DeviceMutPtr::from_buf(&self.d_kv_latent),
+                num_tokens,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Runs grouped low-rank output projection `wo_a`.
+    /// On standard TP4 geometry (`local_o_groups == 2`, `local_q_heads == 16`), attention writes
+    /// `d_attn_out` in 2-group-major `[2, T, 8, 512]` layout (zero input slice copy!). When
+    /// `wo_a` uses direct SM70 QPN8 (`M <= 64`), runs Group 0 (`stream`) and Group 1
+    /// (`shared_stream`) concurrently across Volta's 80 SMs inside CUDA Graphs.
+    pub(super) fn run_grouped_wo_a(
+        &self,
+        sess: &Session,
+        wo_a: &LinearWeight,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
+        let ws_bytes = self.d_workspace.len();
+        if self.local_o_groups <= 1 {
+            return linear_forward_fast(
+                wo_a,
+                sess,
+                DevicePtr::from_buf(&self.d_attn_out),
+                DeviceMutPtr::from_buf(&self.d_o_mid),
+                num_tokens,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
+        }
+
+        let g_out = self.o_lora_rank;
+        let g_in = self.wo_a_in_dim;
+        let full_in_cols = self.local_q_heads * self.head_dim;
+        let full_out_cols = self.wo_a_out_dim;
+
+        let slice_group_weight = |g: usize| -> LinearWeight {
+            match *wo_a {
+                LinearWeight::Fp8 {
+                    codes,
+                    scales,
+                    layout,
+                    block_n,
+                    block_k,
+                    k,
+                    ..
+                } => {
+                    let row_byte_off = g * (g_out as usize) * (k as usize);
+                    let scale_row_off =
+                        g * ((g_out / block_n) as usize) * ((k / block_k) as usize) * 4;
+                    LinearWeight::Fp8 {
+                        codes: codes.byte_add(row_byte_off),
+                        scales: scales.byte_add(scale_row_off),
+                        layout,
+                        block_n,
+                        block_k,
+                        n: g_out,
+                        k,
+                    }
+                }
+                LinearWeight::Fp16 { weight, k, .. } => {
+                    let row_byte_off = g * (g_out as usize) * (k as usize) * 2;
+                    LinearWeight::Fp16 {
+                        weight: weight.byte_add(row_byte_off),
+                        n: g_out,
+                        k,
+                    }
+                }
+                LinearWeight::Bf16 { weight, k, .. } => {
+                    let row_byte_off = g * (g_out as usize) * (k as usize) * 2;
+                    LinearWeight::Bf16 {
+                        weight: weight.byte_add(row_byte_off),
+                        n: g_out,
+                        k,
+                    }
+                }
+                LinearWeight::Nvfp4 { .. }
+                | LinearWeight::Wna16 { .. }
+                | LinearWeight::GgufNative { .. } => *wo_a,
+            }
+        };
+
+        let parallel_groups = self.local_o_groups == 2 && is_qpn8_direct(wo_a, num_tokens);
+
+        if num_tokens > 1
+            && self.local_o_groups == 2
+            && self.local_q_heads == 16
+            && (g_out & 7) == 0
+        {
+            let in_group_bytes = (num_tokens as usize) * (g_in as usize) * 2;
+            let out_group_bytes = (num_tokens as usize) * (g_out as usize) * 2;
+            let w0 = slice_group_weight(0);
+            let w1 = slice_group_weight(1);
+            if parallel_groups {
+                ops_mem::event_record(&self.ev_shared_start, stream)?;
+                ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
+                linear_forward_fast(
+                    &w1,
+                    sess,
+                    DevicePtr::from_buf_offset(&self.d_attn_out, in_group_bytes),
+                    DeviceMutPtr::from_buf_offset(&self.d_q_full, out_group_bytes),
+                    num_tokens,
+                    DeviceMutPtr::null(),
+                    0,
+                    self.shared_stream.raw(),
+                )?;
+                ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
+                linear_forward_fast(
+                    &w0,
+                    sess,
+                    DevicePtr::from_buf(&self.d_attn_out),
+                    DeviceMutPtr::from_buf(&self.d_q_full),
+                    num_tokens,
+                    DeviceMutPtr::null(),
+                    0,
+                    stream,
+                )?;
+                ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+            } else {
+                for (g, gw) in [(0usize, w0), (1usize, w1)] {
+                    linear_forward_fast(
+                        &gw,
+                        sess,
+                        DevicePtr::from_buf_offset(&self.d_attn_out, g * in_group_bytes),
+                        DeviceMutPtr::from_buf_offset(&self.d_q_full, g * out_group_bytes),
+                        num_tokens,
+                        ws_ptr,
+                        ws_bytes,
+                        stream,
+                    )?;
+                }
+            }
+            ops_tensor::tensor_concat2_fp16(
+                DevicePtr::from_buf(&self.d_q_full),
+                DevicePtr::from_buf_offset(&self.d_q_full, out_group_bytes),
+                DeviceMutPtr::from_buf(&self.d_o_mid),
+                num_tokens,
+                g_out,
+                stream,
+            )?;
+            return Ok(());
+        }
+
+        if num_tokens == 1 && parallel_groups {
+            let w0 = slice_group_weight(0);
+            let w1 = slice_group_weight(1);
+            ops_mem::event_record(&self.ev_shared_start, stream)?;
+            ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
+            linear_forward_fast(
+                &w1,
+                sess,
+                DevicePtr::from_buf_offset(&self.d_attn_out, (g_in as usize) * 2),
+                DeviceMutPtr::from_buf_offset(&self.d_o_mid, (g_out as usize) * 2),
+                1,
+                DeviceMutPtr::null(),
+                0,
+                self.shared_stream.raw(),
+            )?;
+            ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
+            linear_forward_fast(
+                &w0,
+                sess,
+                DevicePtr::from_buf(&self.d_attn_out),
+                DeviceMutPtr::from_buf(&self.d_o_mid),
+                1,
+                DeviceMutPtr::null(),
+                0,
+                stream,
+            )?;
+            ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+            return Ok(());
+        }
+
+        for g in 0..(self.local_o_groups as usize) {
+            let group_weight = slice_group_weight(g);
+            if num_tokens == 1 {
+                let in_ptr = DevicePtr::from_buf_offset(&self.d_attn_out, g * (g_in as usize) * 2);
+                let out_ptr =
+                    DeviceMutPtr::from_buf_offset(&self.d_o_mid, g * (g_out as usize) * 2);
+                linear_forward_fast(
+                    &group_weight,
+                    sess,
+                    in_ptr,
+                    out_ptr,
+                    1,
+                    ws_ptr,
+                    ws_bytes,
+                    stream,
+                )?;
+            } else {
+                // Reuse dead post-attention scratch buffers `d_q_full` (8192>=4096) & `d_q_latent` (1280>=1024).
+                ops_tensor::tensor_slice_copy_fp16(
+                    &OnecatSliceCopyDesc {
+                        src: self.d_attn_out.as_ptr(),
+                        dst: self.d_q_full.as_mut_ptr(),
+                        num_rows: num_tokens,
+                        copy_cols: g_in,
+                        src_stride: full_in_cols,
+                        src_col_off: (g as i32) * g_in,
+                        dst_stride: g_in,
+                        dst_col_off: 0,
+                    },
+                    stream,
+                )?;
+                linear_forward_fast(
+                    &group_weight,
+                    sess,
+                    DevicePtr::from_buf(&self.d_q_full),
+                    DeviceMutPtr::from_buf(&self.d_q_latent),
+                    num_tokens,
+                    ws_ptr,
+                    ws_bytes,
+                    stream,
+                )?;
+                ops_tensor::tensor_slice_copy_fp16(
+                    &OnecatSliceCopyDesc {
+                        src: self.d_q_latent.as_ptr(),
+                        dst: self.d_o_mid.as_mut_ptr(),
+                        num_rows: num_tokens,
+                        copy_cols: g_out,
+                        src_stride: g_out,
+                        src_col_off: 0,
+                        dst_stride: full_out_cols,
+                        dst_col_off: (g as i32) * g_out,
+                    },
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}

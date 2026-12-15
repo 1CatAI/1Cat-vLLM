@@ -1,0 +1,23 @@
+[package]
+name = "onecat-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onecat"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+onecat-ops.workspace = true
+onecat-plan.workspace = true
+onecat-weights.workspace = true
+onecat-engine.workspace = true
+onecat-serve.workspace = true

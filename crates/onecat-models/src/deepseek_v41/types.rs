@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
+
+use std::ptr;
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::moe as ops_moe;
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, PinnedBuf,
+    Session,
+};
+use onecat_weights::WeightArena;
+
+use crate::LinearWeight;
+use crate::blocks::BucketedGraphRunner;
+
+use super::engram::EngramGpuWeights;
+
+pub(super) const DSV41_SWIGLU_LIMIT: f32 = 10.0;
+pub(super) const DSV41_ROUTED_SCALING_FACTOR: f32 = 1.5;
+pub(super) const DSV41_INDEX_TOPK: i32 = 512;
+pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
+pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
+pub(super) const DSV41_HC_EPS: f32 = 1e-6;
+pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
+pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
+pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
+pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
+pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
+
+pub const DSPARK_BLOCK_SIZE: usize = 5;
+pub const DSPARK_VERIFY_K: usize = 6;
+pub const PP_RING_SLOTS: usize = 2;
+pub const PP_ASYNC_MAX_TOKENS: usize = 256;
+pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
+pub(super) const DSPARK_RING_LEN: i32 = 256;
+pub(super) const DSPARK_NUM_LAYERS: usize = 3;
+pub(super) const DSPARK_NUM_EXPERTS: i32 = 128;
+pub(super) const DSPARK_TOP_K: i32 = 3;
+pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
+pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
+pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
+pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 7] = [5, 6, 8, 12, 16, 24, 48];
+pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 64;
+
+// Coalesced DSpark5 draft metadata layout (all offsets multiples of 16 i32 = 64B aligned;
+// total = 208 i32 = 832 B -> uploaded in ONE single async H2D instead of 5 small copies!).
+pub(super) const DSPARK_META_MAX_DT: usize = DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE; // 80
+pub(super) const DSPARK_META_OFF_TOKENS: usize = 0;
+pub(super) const DSPARK_META_OFF_POSITIONS: usize = DSPARK_META_MAX_DT; // 80
+pub(super) const DSPARK_META_OFF_SLOTS: usize = 2 * DSPARK_META_MAX_DT; // 160
+pub(super) const DSPARK_META_OFF_ANCHORS: usize = 2 * DSPARK_META_MAX_DT + DSPARK_MAX_DRAFT_BATCH; // 176
+pub(super) const DSPARK_META_OFF_MARKOV_PREV: usize =
+    2 * DSPARK_META_MAX_DT + 2 * DSPARK_MAX_DRAFT_BATCH; // 192
+pub(super) const DSPARK_META_I32_LEN: usize = 2 * DSPARK_META_MAX_DT + 3 * DSPARK_MAX_DRAFT_BATCH; // 208
+
+// ============================================================================
+// DeepSeek-V4.1 Layer Schedule Constants (40-layer checkpoint contract)
+// ============================================================================
+
+#[inline]
+pub(super) fn dsv41_compress_ratio(layer: usize) -> i32 {
+    if layer < 2 {
+        0
+    } else if layer < 20 {
+        2
+    } else if layer < 40 {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub(super) fn dsv41_is_kv_source(layer: usize) -> bool {
+    matches!(layer, 2 | 8 | 14 | 20)
+}
+
+#[inline]
+pub(super) fn dsv41_kv_source_of(layer: usize) -> Option<usize> {
+    if layer < 2 {
+        None
+    } else if layer < 8 {
+        Some(2)
+    } else if layer < 14 {
+        Some(8)
+    } else if layer < 20 {
+        Some(14)
+    } else if layer < 40 {
+        Some(20)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(super) fn dsv41_is_index_source(layer: usize) -> bool {
+    matches!(layer, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36)
+}
+
+#[inline]
+pub(super) fn dsv41_engram_channel(layer: usize) -> Option<usize> {
+    match layer {
+        1 => Some(0),
+        14 => Some(1),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// FP8 QPN8 Prepack & Fast Dispatch Helpers
+// ============================================================================
+
+/// In-place converts an FP8_BLOCK32 linear weight (`block_n=32, block_k=32, N%32==0, K%16==0`)
+/// into Volta QPN8 TensorCore fragment order (`ONECAT_LAYOUT_FP8_QPN8`) using `ws` as scratch
+/// (zero extra persistent VRAM; ~3x faster HMMA884 on M<=48 with exact M=1==M=6 parity).
+pub(super) fn prepack_fp8_qpn8_in_place(
+    w: &mut LinearWeight,
+    ws: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let LinearWeight::Fp8 {
+        codes,
+        layout,
+        block_n,
+        block_k,
+        n,
+        k,
+        ..
+    } = w
+    else {
+        return Ok(false);
+    };
+    if *layout != OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
+        || *block_n != 32
+        || *block_k != 32
+        || (*n % 32) != 0
+        || (*k % 16) != 0
+    {
+        return Ok(false);
+    }
+    let nbytes = (*n as usize) * (*k as usize);
+    if nbytes == 0 || nbytes > ws.len() {
+        return Ok(false);
+    }
+    ops_moe::moe_fp8_qpn8_prepack(*codes, DeviceMutPtr::from_buf(ws), 1, *n, *k, stream)?;
+    ops_mem::memcpy_d2d_async(
+        DeviceMutPtr::from_raw_u64(codes.as_u64()),
+        DevicePtr::from_buf(ws),
+        nbytes,
+        stream,
+    )?;
+    *layout = OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8;
+    Ok(true)
+}
+
+/// Returns `true` when `w` is an FP8 QPN8 weight that runs directly via custom Volta HMMA884
+/// kernels without touching cuBLAS or scratch workspace (`m <= 64`, covering all C=1..16 verify).
+#[inline]
+pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
+    m <= V41_QPN8_DIRECT_MAX_M
+        && matches!(
+            w,
+            LinearWeight::Fp8 {
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                ..
+            }
+        )
+}
+
+/// Executes a `LinearWeight`, keeping QPN8 FP8 weights on direct Volta HMMA884 (`ws = null`)
+/// for `M <= 64` (decode & verify `C=1..16`) instead of paying 2.5x HBM traffic for dequant+cuBLAS,
+/// while preserving full workspace cuBLAS TensorCore GEMM on prefill (`M > 64`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linear_forward_fast(
+    w: &LinearWeight,
+    sess: &Session,
+    input: DevicePtr,
+    output: DeviceMutPtr,
+    m: i32,
+    ws_ptr: DeviceMutPtr,
+    ws_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    let (eff_ws, eff_ws_bytes) = if is_qpn8_direct(w, m) {
+        (ptr::null_mut(), 0)
+    } else {
+        (ws_ptr.as_mut_ptr(), ws_bytes)
+    };
+    w.forward(
+        sess,
+        input.as_ptr(),
+        output.as_mut_ptr(),
+        m,
+        eff_ws,
+        eff_ws_bytes,
+        stream,
+    )
+}
+
+// ============================================================================
+// Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
+// ============================================================================
+
+/// Optional pipeline-parallel communicators and stage topology for multi-node PP4 x TP4.
+/// Separate `pp_recv_comm` and `pp_send_comm` allow full-duplex overlap on dedicated
+/// `pp_recv_stream` and `pp_send_stream` with zero NCCL stream-switch serialization.
+pub struct PipelineStageConfig {
+    pub pp_recv_comm: Option<Comm>,
+    pub pp_send_comm: Option<Comm>,
+    pub pp_recv_peer: i32,
+    pub pp_send_peer: i32,
+    pub pp_stage: usize,
+    pub pp_size: usize,
+}
+
+pub(super) struct MhcWeights {
+    pub(super) fn_weight: DevicePtr, // [24, 4*H] FP16
+    pub(super) base: DevicePtr,      // [24] FP32
+    pub(super) scale: DevicePtr,     // [3] FP32
+}
+
+pub(super) struct CompressorWeights {
+    pub(super) wkv_weight: DevicePtr,           // [512, H] FP16
+    pub(super) wgate_weight: Option<DevicePtr>, // [512, H] FP16 (ratio == 2 only)
+    pub(super) norm_weight: DevicePtr,          // [512] FP16
+    pub(super) c2_state_slot: Option<usize>,    // index into c2_partial_states (ratio == 2)
+    pub(super) comp_cache_slot: usize,          // index into comp_kv_caches
+}
+
+pub(super) struct MlaIndexerWeights {
+    pub(super) wq_b: LinearWeight,      // [local_idx_heads * 128, 1280] FP8
+    pub(super) weights_proj: DevicePtr, // [local_idx_heads, H] FP16
+    pub(super) wk: Option<LinearWeight>, // [128, 512] FP16 (present on KV source layers 2,8,14,20)
+    pub(super) k_norm: DevicePtr,       // [128] FP16 (or null)
+    pub(super) idx_cache_slot: usize,   // index into k_idx_caches
+}
+
+pub(super) struct MoeWeights {
+    pub(super) gate_weight: DevicePtr, // [num_experts, H] FP16 (GEMM with out_fp32=true)
+    pub(super) gate_bias: DevicePtr,   // [num_experts] FP32
+    pub(super) w13_codes: DevicePtr,
+    pub(super) w13_scales: DevicePtr,
+    pub(super) w13_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
+    pub(super) w2_codes: DevicePtr,
+    pub(super) w2_scales: DevicePtr,
+    pub(super) w2_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
+    pub(super) qpn_prepacked: bool,
+    pub(super) moe_layout: OnecatQuantLayout,
+    pub(super) shared_gate_up: LinearWeight,
+    pub(super) shared_down: LinearWeight,
+}
+
+pub(super) struct DeepseekV41Layer {
+    pub(super) global_id: usize,
+    pub(super) ratio: i32,
+    pub(super) attn_norm: DevicePtr,
+    pub(super) ffn_norm: DevicePtr,
+    pub(super) hc_attn: MhcWeights,
+    pub(super) hc_ffn: MhcWeights,
+    pub(super) engram: Option<EngramGpuWeights>,
+
+    // MLA Attention
+    pub(super) wq_a: LinearWeight,
+    pub(super) q_norm: DevicePtr,
+    pub(super) wq_b: LinearWeight,
+    pub(super) wkv: LinearWeight,
+    pub(super) kv_norm: DevicePtr,
+    pub(super) wo_a: LinearWeight,
+    pub(super) wo_b: LinearWeight,
+    pub(super) attn_sink: DevicePtr, // [local_q_heads] FP32
+    pub(super) compressor: Option<CompressorWeights>,
+    pub(super) indexer: Option<MlaIndexerWeights>,
+    pub(super) win_cache_slot: usize,
+    pub(super) comp_cache_slot: Option<usize>,
+
+    // 384-choose-6 MXFP4 MoE (QPN-prepacked at load time) + FP8 Shared Expert
+    pub(super) moe: MoeWeights,
+}
+
+pub(super) struct DsparkLayer {
+    pub(super) attn_norm: DevicePtr,
+    pub(super) ffn_norm: DevicePtr,
+    pub(super) hc_attn: MhcWeights,
+    pub(super) hc_ffn: MhcWeights,
+    pub(super) wq_a: LinearWeight,
+    pub(super) q_norm: DevicePtr,
+    pub(super) wq_b: LinearWeight,
+    pub(super) wkv: LinearWeight,
+    pub(super) kv_norm: DevicePtr,
+    pub(super) wo_a: LinearWeight,
+    pub(super) wo_b: LinearWeight,
+    pub(super) attn_sink: DevicePtr,
+    pub(super) moe: MoeWeights,
+}
+
+pub(super) struct DsparkDrafter {
+    pub(super) _arena: WeightArena,
+    pub(super) embed_tokens: DevicePtr,
+    pub(super) main_proj: LinearWeight,
+    pub(super) main_norm: DevicePtr,
+    pub(super) final_norm: DevicePtr,
+    pub(super) markov_embed: DevicePtr,
+    pub(super) markov_head_bf16: DevicePtr,
+    pub(super) layers: Vec<DsparkLayer>,
+    pub(super) ctx_rings: Vec<DeviceBuffer>, // [3] each [total_state_slots, 256, 512] FP16
+    pub(super) d_aux_cat: DeviceBuffer,      // [DSPARK_AUX_MAX_TOKS, 3 * 5120] FP16
+    pub(super) d_aux_src_idx: DeviceBuffer,  // [DSPARK_AUX_MAX_TOKS] i32
+    pub(super) d_ctx_slots: DeviceBuffer,    // [DSPARK_AUX_MAX_TOKS] i32
+    pub(super) d_ctx_positions: DeviceBuffer, // [DSPARK_AUX_MAX_TOKS] i32
+    /// Coalesced 832B device staging buffer holding `[tokens, positions, slots, anchors, markov_prev]`.
+    pub(super) d_draft_meta: DeviceBuffer,
+    pub(super) d_draft_query_kv: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH * 5, 512] FP16
+    pub(super) d_markov_local_pair: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH, 2] FP32
+    pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
+    pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
+    pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
+    pub(super) h_ctx_slots: PinnedBuf<i32>,
+    pub(super) h_ctx_positions: PinnedBuf<i32>,
+    /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
+    pub(super) h_draft_meta: PinnedBuf<i32>,
+    pub(super) h_draft_out: PinnedBuf<i32>,
+    pub(super) draft_runner: BucketedGraphRunner,
+    pub(super) ctx_runner: BucketedGraphRunner,
+    pub(super) aux_capture_count: i32,
+    pub(super) aux_capture_direct: bool,
+}
+
+impl DsparkDrafter {
+    #[inline]
+    pub(super) fn draft_tokens_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_TOKENS * 4)
+    }
+
+    #[inline]
+    pub(super) fn draft_positions_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_POSITIONS * 4)
+    }
+
+    #[inline]
+    pub(super) fn draft_slots_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_SLOTS * 4)
+    }
+
+    #[inline]
+    pub(super) fn draft_anchors_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_ANCHORS * 4)
+    }
+
+    #[inline]
+    pub(super) fn markov_prev_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_MARKOV_PREV * 4)
+    }
+
+    #[inline]
+    pub(super) fn markov_prev_mut_ptr(&self) -> DeviceMutPtr {
+        DeviceMutPtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_MARKOV_PREV * 4)
+    }
+}

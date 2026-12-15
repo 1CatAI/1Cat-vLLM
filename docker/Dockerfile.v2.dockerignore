@@ -1,0 +1,19 @@
+# Only send V2 build inputs to the builder.
+**
+!rust-toolchain.toml
+!LICENSE
+!NOTICE
+!crates/
+!crates/**
+!csrc/
+!csrc/sm70/
+!csrc/sm70/**
+!tools/
+!tools/v2/
+!tools/v2/**
+**/target/
+**/build/
+**/.env*
+**/*.1cw
+**/*.safetensors
+**/*.log

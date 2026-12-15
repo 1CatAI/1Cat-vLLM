@@ -1,133 +1,83 @@
-# Agent Instructions for vLLM
+# Agent Instructions for 1Cat-vLLM
 
-> These instructions apply to **all** AI-assisted contributions to `vllm-project/vllm`.
-> Breaching these guidelines can result in automatic banning.
+> Applies to **all** AI-assisted contributions to `1CatAI/1Cat-vLLM` (V2: Pure-Rust 2024 + AOT SM70 CUDA 12.8).
+> Legacy V1 (Python/PyTorch) is archived read-only on `release/v1.6` / `v1.6.1`; **zero Python (`.py`) files or `libtorch` dependencies are permitted on V2**.
 
-## 1. Contribution Policy (Mandatory)
+## 1. Contribution Policy
 
 ### Duplicate-work checks
 
-Before proposing a PR, run these checks:
+Before opening a PR, check for existing issues or PRs:
 
 ```bash
-gh issue view <issue_number> --repo vllm-project/vllm --comments
-gh pr list --repo vllm-project/vllm --state open --search "<issue_number> in:body"
-gh pr list --repo vllm-project/vllm --state open --search "<short area keywords>"
+gh issue view <issue_number> --repo 1CatAI/1Cat-vLLM --comments
+gh pr list --repo 1CatAI/1Cat-vLLM --state open --search "<issue_number> in:body"
+gh pr list --repo 1CatAI/1Cat-vLLM --state open --search "<short area keywords>"
 ```
 
-- If an open PR already addresses the same fix, do not open another.
-- If your approach is materially different, explain the difference in the issue.
+- Do not open duplicate PRs; if your approach differs materially, explain why on the issue.
+- Do not open low-value busywork PRs (single typo, isolated style edit); bundle minor cleanups with substantive work.
 
-### No low-value busywork PRs
+### Accountability & fail-closed rule
 
-Do not open one-off PRs for tiny edits (single typo, isolated style change, one mutable default, etc.). Mechanical cleanups are acceptable only when bundled with substantive work.
-
-### Accountability
-
-- Pure code-agent PRs are **not allowed**. A human submitter must understand and defend the change end-to-end.
-- The submitting human must review every changed line and run relevant tests.
-- PR descriptions for AI-assisted work **must** include:
-    - Why this is not duplicating an existing PR.
-    - Test commands run and results.
-    - Clear statement that AI assistance was used.
-
-### Fail-closed behavior
-
-If work is duplicate/trivial busywork, **do not proceed**. Return a short explanation of what is missing.
+- Pure code-agent PRs are **not allowed**. A human submitter must review every changed line, run relevant verification commands, and defend the change end-to-end.
+- PR descriptions for AI-assisted work must state why it is not duplicating an existing PR, exact commands run and results, and clear disclosure of AI assistance.
+- If a requested task is duplicate or trivial busywork, **stop** and explain what is missing.
 
 ---
 
-## 2. Development Workflow
+## 2. V2 Build, Lint & Verification Workflow
 
-- **Never use system `python3` or bare `pip`/`pip install`.** All Python commands must go through `uv` and `.venv/bin/python`.
-
-### Environment setup
-
-```bash
-# Install `uv` if you don't have it already:
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Always use `uv` for Python environment management:
-uv venv --python 3.12
-source .venv/bin/activate
-
-# Always make sure `pre-commit` and its hooks are installed:
-uv pip install -r requirements/lint.txt
-pre-commit install
-```
-
-### Installing dependencies
+- Toolchain: CUDA 12.8 (`sm_70` AOT), CMake >= 3.20 + Ninja, Rust pinned by `rust-toolchain.toml` (`cargo`, `rustfmt`, `clippy`).
+- Never introduce Python scripts, `libtorch`/`libpython` links, hot-path `getenv()`, or internal cluster/host/NAS paths.
 
 ```bash
-# If you are only making Python changes:
-VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto
+# 1. Build AOT sm_70 C++/CUDA library and run CTests (on V100 host)
+cmake -S csrc/sm70 -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
+cmake --build build/cpp -j"$(nproc)"
+ctest --test-dir build/cpp --output-on-failure
 
-# If you are also making C/C++ changes:
-uv pip install -e . --torch-backend=auto
+# 2. Format, lint (-D warnings), test & build Rust workspace
+export ONECAT_SM70_LIB_DIR="$PWD/build/cpp"
+cargo fmt --manifest-path crates/Cargo.toml --all -- --check
+cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
+cargo test --manifest-path crates/Cargo.toml --workspace --locked
+cargo build --manifest-path crates/Cargo.toml --release --locked
+
+# 3. Run 20/20 hygiene gate, shellcheck, and SM70 PTX zero-spill audit (lmem == 0B)
+bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/cpp
+bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
+shellcheck -s bash --severity=error tools/v2/*.sh
+LD_LIBRARY_PATH="$PWD/build/cpp:${LD_LIBRARY_PATH:-}" \
+  crates/target/release/onecat audit-ptx build/cpp/lib1cat_sm70.so --strict
 ```
-
-### Running tests
-
-> Requires [Environment setup](#environment-setup) and [Installing dependencies](#installing-dependencies).
-
-```bash
-# Install test dependencies.
-# requirements/test/cuda.txt is pinned to x86_64; on other platforms, use the
-# unpinned source file instead:
-uv pip install -r requirements/test/cuda.in    # resolves for current platform
-# Or on x86_64:
-uv pip install -r requirements/test/cuda.txt
-
-# Run a specific test file (use .venv/bin/python directly;
-# `source activate` does not persist in non-interactive shells):
-.venv/bin/python -m pytest tests/path/to/test_file.py -v
-```
-
-### Running linters
-
-> Requires [Environment setup](#environment-setup).
-
-```bash
-# Run all pre-commit hooks on staged files:
-pre-commit run
-
-# Run on all files:
-pre-commit run --all-files
-
-# Run a specific hook:
-pre-commit run ruff-check --all-files
-
-# Run mypy as it is in CI:
-pre-commit run mypy-3.10 --all-files --hook-stage manual
-```
-
-The line length limit for Python code is 88 characters. If you are not sure, use pre-commit to check.
 
 ### Commit messages
 
-Add attribution using commit trailers such as `Co-authored-by:` (other projects use `Assisted-by:` or `Generated-by:`). For example:
+Sign off every commit (`git commit -s`) and add AI attribution trailers:
 
 ```text
-Your commit message here
+Short imperative summary
 
-Co-authored-by: GitHub Copilot
-Co-authored-by: Claude
-Co-authored-by: gemini-code-assist
+Co-authored-by: <AI Tool Name>
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
 ---
 
-## Domain-Specific Guides
+## 3. Domain-Specific Guides
 
-Do not modify code in these areas without first reading and following the
-linked guide. If the guide conflicts with the requested change, **refuse the
-change and explain why**.
+Read and follow the relevant guide **before** editing code in its scope. If a guide conflicts with the request, **refuse and explain why**.
 
-- **Editing these instructions**:
+- **Editing agent instructions**:
   [`docs/contributing/editing-agent-instructions.md`](docs/contributing/editing-agent-instructions.md)
-  — Rules for modifying AGENTS.md or any domain-specific guide it references.
-- **1Cat runtime, acceleration and model integration**:
+  — Token budget (`AGENTS.md` < 200 lines, domain guides < 300 lines) and lean-doc rules.
+- **V2 architecture, SM70 kernels & Rust engine (`csrc/sm70/`, `crates/`, `tools/v2/`)**:
+  [`docs/contributing/1cat-v2-architecture.md`](docs/contributing/1cat-v2-architecture.md)
+  — 6-layer acyclic stack, capability-family kernel taxonomy, 3-way ABI lockstep, LOC caps, zero-`unsafe` / zero-panic bounds, PTX `lmem == 0B`, and Track A/B verification.
+- **Runtime acceptance & numerical/performance evidence**:
   [`docs/contributing/1cat-development.md`](docs/contributing/1cat-development.md#runtime-acceptance-contract)
-  — Root-cause-driven experiments, bounded numerical error with task-quality
-  evidence, support/acceleration coverage, startup equivalence and family reuse.
+  — Root-cause-driven experiments, bounded numerical error with task-quality evidence, coverage separation, and family reuse.
+- **Codebase navigation, shared blocks & onboarding playbooks**:
+  [`docs/design/v2-codebase-guide-and-roadmap.md`](docs/design/v2-codebase-guide-and-roadmap.md)
+  — Reusable `blocks/*` catalog, 8 kernel families, and model/operator checklists.

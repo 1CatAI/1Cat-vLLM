@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a bug, crash, ABI mismatch, or incorrect output in 1Cat-vLLM V2
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search [existing issues](https://github.com/1CatAI/1Cat-vLLM/issues) before filing a new bug report.
+        Note: Legacy Python V1 (`v1.6.1`) is archived read-only; this tracker is for V2 (`onecat` + `lib1cat_sm70.so`).
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & `onecat doctor --json`
+      description: Paste `onecat --version`, commit SHA, CUDA version, and output of `onecat doctor --json`.
+      placeholder: |
+        onecat --version:
+        git rev-parse --short HEAD:
+        CUDA / Driver:
+        onecat doctor --json:
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & Model Details
+      description: Exact `onecat` command, model checkpoint/quantization format (HF Safetensors / GGUF / `.1cw`), TP/PP topology, and drafter options.
+      placeholder: |
+        onecat serve --model /path/to/model --tp 4 --mtp-steps 4 --port 18000
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Observed vs. Expected Behavior
+      description: Describe what happened, what you expected, and paste relevant error logs or `onecat plan --json` output.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I searched existing issues in `1CatAI/1Cat-vLLM` for duplicates.
+          required: true
+        - label: I confirmed `onecat` and `lib1cat_sm70.so` were built or upgraded together (matching ABI version).
+          required: true

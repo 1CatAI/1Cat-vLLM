@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# 1Cat-vLLM 2.3.0 — Nightly V100 (SM70) Build, CTest, Hygiene, PTX Audit & Hardware Doctor CI
+name: 1Cat V2 Nightly V100
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: v2-nightly-v100-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-v100:
+    name: V100 AOT SM70 Build, CTest, Workspace Tests, Hygiene, PTX Audit & Doctor
+    runs-on: [self-hosted, linux, v100]
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure and build AOT sm_70 lib1cat_sm70.so
+        run: |
+          cmake -S csrc/sm70 -B build/cpp -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=70
+          cmake --build build/cpp -j"$(nproc)"
+
+      - name: Run full SM70 CTest suite on V100
+        run: ctest --test-dir build/cpp --output-on-failure
+
+      - name: Rust format, clippy (-D warnings), unit tests & release build
+        env:
+          ONECAT_SM70_LIB_DIR: ${{ github.workspace }}/build/cpp
+        run: |
+          cargo fmt --manifest-path crates/Cargo.toml --all -- --check
+          cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
+          LD_LIBRARY_PATH="${PWD}/build/cpp:${LD_LIBRARY_PATH:-}" \
+            cargo test --manifest-path crates/Cargo.toml --workspace --locked
+          cargo build --manifest-path crates/Cargo.toml --release --locked
+
+      - name: Run 20/20 V2 hygiene gate, ELF audit & shellcheck
+        env:
+          ONECAT_SM70_LIB_DIR: ${{ github.workspace }}/build/cpp
+        run: |
+          bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/cpp
+          bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
+          shellcheck -s bash --severity=error tools/v2/*.sh
+
+      - name: Run SM70 PTX/SASS zero-spill audit (lmem == 0B)
+        run: |
+          LD_LIBRARY_PATH="${PWD}/build/cpp:${LD_LIBRARY_PATH:-}" \
+            crates/target/release/onecat audit-ptx build/cpp/lib1cat_sm70.so \
+            --strict --json-out build/sm70_ptx_audit.json
+
+      - name: Run live V100 hardware & backend plugin diagnostics (onecat doctor --json)
+        run: |
+          LD_LIBRARY_PATH="${PWD}/build/cpp:${LD_LIBRARY_PATH:-}" \
+            ONECAT_BACKEND_LIB_DIR="${PWD}/build/cpp" \
+            crates/target/release/onecat doctor --json | tee build/v100_doctor.json
+
+          jq -e '.healthy and .gpu_count > 0 and .backend.arch_name == "sm70"' build/v100_doctor.json
+
+      - name: Check fixed-width inference and live HTTP quality against runner baselines
+        run: bash tools/v2/nightly_v100.sh
+
+      - name: Upload V100 diagnostics and regression reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v100-nightly-reports
+          path: |
+            build/sm70_ptx_audit.json
+            build/v100_doctor.json
+            build/v100_bench.json
+            build/v100_http.json
+          if-no-files-found: warn

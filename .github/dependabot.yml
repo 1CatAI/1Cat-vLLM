@@ -1,31 +1,22 @@
 version: 2
 updates:
-  # Maintain dependencies for GitHub Actions
+  # Maintain dependencies for GitHub Actions workflows
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "pip"
-    directory: "/"
+    labels: ["dependencies", "ci"]
+    open-pull-requests-limit: 5
+
+  # Maintain Rust workspace dependencies (crates/Cargo.toml)
+  - package-ecosystem: "cargo"
+    directory: "/crates"
     schedule:
       interval: "weekly"
-    labels: ["dependencies"]
+    labels: ["dependencies", "rust"]
     open-pull-requests-limit: 5
-    reviewers: ["khluu", "simon-mo"]
-    allow:
-      - dependency-type: "all"
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-patch"]
-      - dependency-name: "torch"
-      - dependency-name: "torchvision"
-      - dependency-name: "xformers"
-      - dependency-name: "lm-format-enforcer"
-      - dependency-name: "gguf"
-      - dependency-name: "compressed-tensors"
-      - dependency-name: "ray[cgraph]" # Ray Compiled Graph
-      - dependency-name: "lm-eval"
     groups:
-      minor-update:
-        applies-to: version-updates
-        update-types: ["minor"]
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"

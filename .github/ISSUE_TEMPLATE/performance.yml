@@ -1,0 +1,40 @@
+name: Performance Report / Regression
+description: Report SM70 latency/throughput regressions or propose kernel/scheduling optimizations
+title: "[Perf]: "
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        1Cat-vLLM V2 evaluates speed on **Track A** (`--no-spec-dynamic`, fixed-K raw `ms/round`)
+        separately from **Track B** (default dynamic speculative decoding). Please keep weights,
+        draft width, KV codec, prompt length, concurrency, and GPU clocks matched across comparisons.
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware & `onecat doctor --json`
+      description: Paste `onecat doctor --json` output (including SM clock MHz, memory clock, NVLink topology, and driver version).
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: benchmark
+    attributes:
+      label: Benchmark Commands & Measurements (Track A / Track B)
+      description: Include exact `onecat bench` / `onecat verify` commands, commit SHAs compared, `ms/round`, prefill `tok/s`, and decode `tok/s`.
+      placeholder: |
+        # Track A (fixed-K raw ms/round)
+        onecat bench --model /path/to/model --tp 4 --concurrency 1 --no-spec-dynamic
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: analysis
+    attributes:
+      label: Hypothesis / Profile Evidence
+      description: Share Nsight Systems (`nsys`), `onecat audit-ptx` output, or bottleneck analysis if available.
+    validations:
+      required: false

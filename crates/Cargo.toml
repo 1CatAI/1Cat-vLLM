@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "onecat-sys",
+    "onecat-ops",
+    "onecat-plan",
+    "onecat-weights",
+    "onecat-kv",
+    "onecat-vision",
+    "onecat-models",
+    "onecat-engine",
+    "onecat-serve",
+    "onecat-cli",
+]
+
+[workspace.package]
+version = "2.3.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+libc = "0.2"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+uuid = { version = "1", features = ["v4"] }
+parking_lot = "0.12"
+minijinja = { version = "2", features = ["builtins", "json", "loop_controls"] }
+base64 = "0.22"
+
+onecat-sys = { path = "onecat-sys" }
+onecat-ops = { path = "onecat-ops" }
+onecat-plan = { path = "onecat-plan" }
+onecat-weights = { path = "onecat-weights" }
+onecat-kv = { path = "onecat-kv" }
+onecat-models = { path = "onecat-models" }
+onecat-engine = { path = "onecat-engine" }
+onecat-serve = { path = "onecat-serve" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

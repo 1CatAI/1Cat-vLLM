@@ -1,0 +1,19 @@
+[package]
+name = "onecat-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+tokenizers.workspace = true
+onecat-ops.workspace = true
+onecat-plan.workspace = true
+onecat-weights.workspace = true
+onecat-kv.workspace = true
+onecat-models.workspace = true
+onecat-vision = { path = "../onecat-vision" }

@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+# 1Cat-vLLM 2.3.0 — Pure-Rust + AOT SM70 CUDA CI (Zero Python, Zero PyTorch)
+name: 1Cat V2 CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat/v2.*
+      - release/v2.*
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: v2-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-fmt:
+    name: Hygiene (20/20), Rust Fmt & Clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run 1Cat V2 source hygiene gate (20/20)
+        run: bash tools/v2/check_v2_hygiene.sh --check-source .
+
+      - name: Verify zero tracked Python files in repository
+        run: |
+          py_files="$(git ls-files '*.py')"
+          if [ -n "$py_files" ]; then
+            echo "ERROR: Tracked Python files are forbidden in 1Cat V2:" >&2
+            echo "$py_files" >&2
+            exit 1
+          fi
+
+      - name: Lint V2 shell scripts with shellcheck
+        run: shellcheck -s bash --severity=error tools/v2/*.sh
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path crates/Cargo.toml --all -- --check
+
+      - name: Run Rust Clippy lint gate (-D warnings)
+        run: cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
+
+  sm70-cuda-build-audit-test:
+    name: SM70 CUDA Build, ABI Layout, PTX Audit & Rust Unit Tests
+    needs: hygiene-and-fmt
+    runs-on: ubuntu-22.04
+    container:
+      image: nvidia/cuda:12.8.0-devel-ubuntu22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      RUSTUP_HOME: /usr/local/rustup
+      CARGO_HOME: /usr/local/cargo
+    steps:
+      - name: Install build dependencies (zero Python)
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build curl ca-certificates git \
+            pkg-config libssl-dev \
+          && rm -rf /var/lib/apt/lists/*
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 2024 toolchain
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.95.0 --profile minimal
+          echo "/usr/local/cargo/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Configure and build AOT sm_70 lib1cat_sm70.so
+        run: |
+          cmake -S csrc/sm70 -B /build/cpp -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=70
+          cmake --build /build/cpp -j"$(nproc)"
+
+      - name: Run C++ CTest ABI layout verification (test_abi_layout)
+        run: ctest --test-dir /build/cpp -R test_abi_layout --output-on-failure
+
+      - name: Check C++/CUDA ELF hygiene (0 libtorch, 0 libpython)
+        run: bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
+
+      - name: Build pure-Rust 2024 workspace (onecat)
+        env:
+          ONECAT_SM70_LIB_DIR: /build/cpp
+          CARGO_TARGET_DIR: /build/cargo-target
+        run: |
+          cargo build --manifest-path crates/Cargo.toml --release --locked
+          bash tools/v2/check_v2_hygiene.sh --check-elf /build/cargo-target/release
+
+      - name: Run pure-Rust SM70 PTX/SASS zero-spill audit (lmem == 0)
+        run: |
+          LD_LIBRARY_PATH="/build/cpp:${LD_LIBRARY_PATH:-}" \
+            /build/cargo-target/release/onecat audit-ptx /build/cpp/lib1cat_sm70.so \
+            --strict --json-out /build/sm70_ptx_audit.json
+
+      - name: Run Rust ABI layout & GPU-free unit test suite
+        env:
+          ONECAT_SM70_LIB_DIR: /build/cpp
+          CARGO_TARGET_DIR: /build/cargo-target
+        run: |
+          LD_LIBRARY_PATH="/build/cpp:${LD_LIBRARY_PATH:-}" \
+            cargo test --manifest-path crates/Cargo.toml -p onecat-sys abi_layout
+          LD_LIBRARY_PATH="/build/cpp:${LD_LIBRARY_PATH:-}" \
+            cargo test --manifest-path crates/Cargo.toml --workspace --locked
+
+      - name: Upload SM70 PTX audit JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm70-ptx-audit-report
+          path: /build/sm70_ptx_audit.json
+          if-no-files-found: warn

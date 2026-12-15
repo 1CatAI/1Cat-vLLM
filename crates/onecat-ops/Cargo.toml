@@ -1,0 +1,10 @@
+[package]
+name = "onecat-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+onecat-sys.workspace = true

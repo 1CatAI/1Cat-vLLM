@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — PP Final-Stage Sparse Sampler VRAM Pool, Penalty/Bias/Bitmask & Top-K State.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+
+use anyhow::{Result, bail};
+use onecat_ops::comm as ops_comm;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::spec::{
+    self as ops_spec, OnecatLocalTopkDesc, OnecatPenaltyMaskDesc, SPARSE_TOPK_MAX_K,
+    sparse_topk_packed_u32_stride,
+};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, Session, VramPool};
+
+use crate::request::MAX_TOP_LOGPROBS;
+
+use super::stage_step_pack::{BiasCsr, PackedBitmaskBatch};
+use super::wire::{PpStepWire, SlotPenaltyHistory, pad_slice};
+
+pub(super) const SPARSE_K: usize = SPARSE_TOPK_MAX_K;
+const SPARSE_PACK_STRIDE: usize = sparse_topk_packed_u32_stride(SPARSE_K);
+
+pub(super) const B_TEMP: usize = 0;
+pub(super) const B_TOPP: usize = 1;
+pub(super) const B_TOPK: usize = 2;
+pub(super) const B_MINP: usize = 3;
+const B_REP: usize = 4;
+const B_PRES: usize = 5;
+const B_FREQ: usize = 6;
+pub(super) const B_ACNT: usize = 7;
+
+thread_local! {
+    static SPARSE_STATE: RefCell<Option<StageSparseState>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn align256(n: usize) -> usize {
+    (n + 255) & !255
+}
+
+#[inline]
+pub(super) fn h2d<T: Copy>(
+    dst: *mut c_void,
+    src: &[T],
+    stream: onecat_ops::OnecatStream,
+) -> Result<()> {
+    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_raw(dst), src, stream)
+}
+
+#[inline]
+pub(super) fn d2h<T: Copy>(
+    dst: &mut [T],
+    src: *const c_void,
+    stream: onecat_ops::OnecatStream,
+) -> Result<()> {
+    ops_mem::memcpy_d2h_slice_async(dst, DevicePtr::from_raw(src), stream)
+}
+
+pub(super) struct StageSparseState {
+    _pool: VramPool,
+    world_size: usize,
+    max_seqs: usize,
+    max_rows: usize,
+    hist_cap: usize,
+    bias_cap: usize,
+    bitmask_rows_cap: usize,
+    bitmask_words: usize,
+    d_local_packed: *mut c_void,
+    d_gather_packed: *mut c_void,
+    pub(super) d_seq: [*mut c_void; 8],
+    pub(super) d_seeds: *mut c_void,
+    pub(super) d_draft_tokens: *mut c_void,
+    pub(super) d_acc_tokens: *mut c_void,
+    d_hist_offsets: *mut c_void,
+    d_hist_ids: *mut c_void,
+    d_hist_counts: *mut c_void,
+    d_bias_offsets: *mut c_void,
+    d_bias_ids: *mut c_void,
+    d_bias_vals: *mut c_void,
+    d_row_bitmask_idx: *mut c_void,
+    d_bitmask: *mut c_void,
+    pub(super) d_out_logprobs: *mut c_void,
+    pub(super) d_out_top_lp_vals: *mut c_void,
+    pub(super) d_out_top_lp_ids: *mut c_void,
+    pub(super) d_spec_row_temps: *mut c_void,
+    pub(super) d_spec_scratch_tokens: *mut c_void,
+    pub(super) hist: SlotPenaltyHistory,
+}
+
+impl StageSparseState {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        sess: &Session,
+        world_size: usize,
+        req_seqs: usize,
+        req_rows: usize,
+        req_hist: usize,
+        req_bias: usize,
+        req_bitmask_rows: usize,
+        req_bitmask_words: usize,
+    ) -> Result<&'a mut Self> {
+        let need_new = slot.as_ref().is_none_or(|st| {
+            st.world_size != world_size
+                || req_seqs > st.max_seqs
+                || req_rows > st.max_rows
+                || req_hist > st.hist_cap
+                || req_bias > st.bias_cap
+                || (req_bitmask_rows > 0
+                    && (req_bitmask_rows > st.bitmask_rows_cap
+                        || req_bitmask_words > st.bitmask_words))
+        });
+        if need_new {
+            let (hist, prev_seqs, prev_rows, prev_hist, prev_bias, prev_bm_rows, prev_bm_words) =
+                match slot.take() {
+                    Some(s) => (
+                        s.hist,
+                        s.max_seqs,
+                        s.max_rows,
+                        s.hist_cap,
+                        s.bias_cap,
+                        s.bitmask_rows_cap,
+                        s.bitmask_words,
+                    ),
+                    None => (SlotPenaltyHistory::default(), 0, 0, 0, 0, 0, 0),
+                };
+            let max_seqs = req_seqs.max(prev_seqs).max(64);
+            let max_rows = req_rows.max(prev_rows).max(384);
+            let hist_cap = req_hist.max(prev_hist).max(16_384);
+            let bias_cap = req_bias.max(prev_bias).max(1_024);
+            let bitmask_rows_cap = if req_bitmask_rows > 0 {
+                req_bitmask_rows.max(prev_bm_rows).max(16)
+            } else {
+                prev_bm_rows
+            };
+            let bitmask_words = if req_bitmask_rows > 0 {
+                req_bitmask_words.max(prev_bm_words).max(1)
+            } else {
+                prev_bm_words
+            };
+            let local_b = max_rows * SPARSE_PACK_STRIDE * 4;
+            let gather_b = world_size.max(1) * local_b;
+            let seq_b = max_seqs * 4;
+            let seq_off_b = (max_seqs + 1) * 4;
+            let row_b = max_rows * 4;
+            let hist_b = hist_cap * 4;
+            let bias_b = bias_cap * 4;
+            let top_lp_b = max_rows * MAX_TOP_LOGPROBS * 4;
+            let bitmask_b = (bitmask_rows_cap * bitmask_words * 4).max(4);
+            let total = align256(local_b)
+                + align256(gather_b)
+                + align256(row_b * 2)
+                + 8 * align256(seq_b)
+                + 6 * align256(row_b)
+                + 2 * align256(seq_off_b)
+                + 2 * align256(hist_b)
+                + 2 * align256(bias_b)
+                + 2 * align256(top_lp_b)
+                + align256(bitmask_b)
+                + 8192;
+            let pool = VramPool::new(sess, total)?;
+            let alloc = |p: &VramPool, n: usize| p.alloc(n.max(4), 256);
+            let d_seq = [
+                alloc(&pool, seq_b)?,
+                alloc(&pool, seq_b)?,
+                alloc(&pool, seq_b)?,
+                alloc(&pool, seq_b)?,
+                alloc(&pool, seq_b)?,
+                alloc(&pool, seq_b)?,
+                alloc(&pool, seq_b)?,
+                alloc(&pool, seq_b)?,
+            ];
+            let d_local_packed = alloc(&pool, local_b)?;
+            let d_gather_packed = alloc(&pool, gather_b)?;
+            let d_seeds = alloc(&pool, row_b * 2)?;
+            let d_draft_tokens = alloc(&pool, row_b)?;
+            let d_acc_tokens = alloc(&pool, row_b)?;
+            let d_hist_offsets = alloc(&pool, seq_off_b)?;
+            let d_hist_ids = alloc(&pool, hist_b)?;
+            let d_hist_counts = alloc(&pool, hist_b)?;
+            let d_bias_offsets = alloc(&pool, seq_off_b)?;
+            let d_bias_ids = alloc(&pool, bias_b)?;
+            let d_bias_vals = alloc(&pool, bias_b)?;
+            let d_row_bitmask_idx = alloc(&pool, row_b)?;
+            let d_bitmask = alloc(&pool, bitmask_b)?;
+            let d_out_logprobs = alloc(&pool, row_b)?;
+            let d_out_top_lp_vals = alloc(&pool, top_lp_b)?;
+            let d_out_top_lp_ids = alloc(&pool, top_lp_b)?;
+            let d_spec_row_temps = alloc(&pool, row_b)?;
+            let d_spec_scratch_tokens = alloc(&pool, row_b)?;
+            *slot = Some(Self {
+                d_local_packed,
+                d_gather_packed,
+                d_seq,
+                d_seeds,
+                d_draft_tokens,
+                d_acc_tokens,
+                d_hist_offsets,
+                d_hist_ids,
+                d_hist_counts,
+                d_bias_offsets,
+                d_bias_ids,
+                d_bias_vals,
+                d_row_bitmask_idx,
+                d_bitmask,
+                d_out_logprobs,
+                d_out_top_lp_vals,
+                d_out_top_lp_ids,
+                d_spec_row_temps,
+                d_spec_scratch_tokens,
+                _pool: pool,
+                world_size,
+                max_seqs,
+                max_rows,
+                hist_cap,
+                bias_cap,
+                bitmask_rows_cap,
+                bitmask_words,
+                hist,
+            });
+        }
+        slot.as_mut()
+            .ok_or_else(|| anyhow::anyhow!("StageSparseState not initialized"))
+    }
+
+    fn reset_slots(&mut self, slots: &[i32]) {
+        self.hist.reset_slots(slots);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_penalties_and_topk_gather(
+        &self,
+        rank: usize,
+        world_size: usize,
+        tp_comm: Option<&Comm>,
+        logits_ptr: *const c_void,
+        sharded: bool,
+        step: &PpStepWire,
+        temps: &[f32],
+        csr: &(Vec<i32>, Vec<i32>, Vec<i32>),
+        bias_csr: &BiasCsr,
+        packed_masks: &PackedBitmaskBatch,
+        num_rows: usize,
+        verify_k: i32,
+        vocab_size: i32,
+        run_topk: bool,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<*const u32> {
+        let b = step.input.num_seqs as usize;
+        let local_vocab = if sharded {
+            vocab_size / (world_size as i32)
+        } else {
+            vocab_size
+        };
+        let vocab_offset = if sharded {
+            (rank as i32) * local_vocab
+        } else {
+            0
+        };
+        if sharded || rank == 0 {
+            if logits_ptr.is_null() {
+                bail!("stage sparse sampler: null logits_ptr on active rank {rank}");
+            }
+            let has_pen = step.has_penalties();
+            let has_bias = !bias_csr.ids.is_empty();
+            let has_mask = packed_masks.num_masked_rows > 0;
+            if has_pen || has_bias || has_mask {
+                let hd = verify_k > 1;
+                let mut desc = OnecatPenaltyMaskDesc {
+                    logits: logits_ptr as *mut c_void,
+                    num_rows: num_rows as i32,
+                    local_vocab_size: local_vocab,
+                    vocab_offset,
+                    full_vocab_size: vocab_size,
+                    num_seqs: b as i32,
+                    verify_k,
+                    draft_row_stride: if hd { verify_k } else { 0 },
+                    draft_col_offset: i32::from(hd),
+                    ..OnecatPenaltyMaskDesc::default()
+                };
+                if has_pen {
+                    h2d(
+                        self.d_seq[B_REP],
+                        &pad_slice(&step.repetition_penalties, b, 1.0),
+                        stream,
+                    )?;
+                    h2d(
+                        self.d_seq[B_PRES],
+                        &pad_slice(&step.presence_penalties, b, 0.0),
+                        stream,
+                    )?;
+                    h2d(
+                        self.d_seq[B_FREQ],
+                        &pad_slice(&step.frequency_penalties, b, 0.0),
+                        stream,
+                    )?;
+                    h2d(self.d_hist_offsets, &csr.0, stream)?;
+                    desc.repetition_penalties = self.d_seq[B_REP] as *const f32;
+                    desc.presence_penalties = self.d_seq[B_PRES] as *const f32;
+                    desc.frequency_penalties = self.d_seq[B_FREQ] as *const f32;
+                    desc.hist_offsets = self.d_hist_offsets as *const i32;
+                    if !csr.1.is_empty() {
+                        h2d(self.d_hist_ids, &csr.1, stream)?;
+                        h2d(self.d_hist_counts, &csr.2, stream)?;
+                        desc.hist_token_ids = self.d_hist_ids as *const i32;
+                        desc.hist_token_counts = self.d_hist_counts as *const i32;
+                    }
+                    if hd {
+                        desc.spec_draft_tokens = self.d_draft_tokens as *const i32;
+                    }
+                }
+                if has_bias {
+                    h2d(self.d_bias_offsets, &bias_csr.offsets, stream)?;
+                    h2d(self.d_bias_ids, &bias_csr.ids, stream)?;
+                    h2d(self.d_bias_vals, &bias_csr.vals, stream)?;
+                    desc.bias_offsets = self.d_bias_offsets as *const i32;
+                    desc.bias_token_ids = self.d_bias_ids as *const i32;
+                    desc.bias_values = self.d_bias_vals as *const f32;
+                }
+                if has_mask {
+                    h2d(self.d_row_bitmask_idx, &packed_masks.row_indices, stream)?;
+                    h2d(self.d_bitmask, &packed_masks.words, stream)?;
+                    desc.grammar_bitmask = self.d_bitmask as *const u32;
+                    desc.row_bitmask_indices = self.d_row_bitmask_idx as *const i32;
+                    desc.bitmask_words = packed_masks.bitmask_words as i32;
+                }
+                ops_spec::apply_penalties_and_mask_fp16(&desc, stream)?;
+            }
+            if run_topk {
+                h2d(self.d_seq[B_TEMP], temps, stream)?;
+                ops_spec::local_topk_fp16(
+                    &OnecatLocalTopkDesc {
+                        logits: logits_ptr,
+                        temperatures: self.d_seq[B_TEMP] as *const f32,
+                        out_packed: self.d_local_packed as *mut u32,
+                        num_rows: num_rows as i32,
+                        local_vocab_size: local_vocab,
+                        vocab_offset,
+                        k: SPARSE_K as i32,
+                        rows_per_seq: verify_k,
+                        ..OnecatLocalTopkDesc::default()
+                    },
+                    stream,
+                )?;
+            }
+        }
+        if run_topk && sharded && world_size > 1 {
+            let c = tp_comm.ok_or_else(|| {
+                anyhow::anyhow!("TP > 1 requires Comm for sparse top-k all_gather")
+            })?;
+            ops_comm::all_gather(
+                c,
+                DevicePtr::from_raw(self.d_local_packed as *const c_void),
+                DeviceMutPtr::from_raw(self.d_gather_packed),
+                num_rows * SPARSE_PACK_STRIDE,
+                OnecatDtype::ONECAT_DTYPE_INT32,
+                stream,
+            )?;
+            Ok(self.d_gather_packed as *const u32)
+        } else {
+            Ok(self.d_local_packed as *const u32)
+        }
+    }
+
+    pub(super) fn upload_filter_params(
+        &self,
+        step: &PpStepWire,
+        b: usize,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
+        if step.seeds.len() != b {
+            anyhow::bail!("PP sequence seed count mismatch");
+        }
+        h2d(self.d_seeds, &step.seeds, stream)?;
+        h2d(self.d_seq[B_TOPP], &pad_slice(&step.top_ps, b, 1.0), stream)?;
+        h2d(self.d_seq[B_TOPK], &pad_slice(&step.top_ks, b, -1), stream)?;
+        h2d(self.d_seq[B_MINP], &pad_slice(&step.min_ps, b, 0.0), stream)
+    }
+}
+
+pub(super) fn build_step_csr(
+    guard: &Option<StageSparseState>,
+    step: &PpStepWire,
+    b: usize,
+) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+    if !step.has_penalties() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    guard.as_ref().map_or_else(
+        || (vec![0; b + 1], Vec::new(), Vec::new()),
+        |s| s.hist.build_csr(&step.input.state_slots),
+    )
+}
+
+pub(super) fn with_sparse_state<R>(f: impl FnOnce(&mut Option<StageSparseState>) -> R) -> R {
+    SPARSE_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        f(&mut guard)
+    })
+}
+
+pub(super) fn reset_sparse_slots_tls(slots: &[i32]) {
+    with_sparse_state(|guard| {
+        if let Some(st) = guard.as_mut() {
+            st.reset_slots(slots);
+        }
+    });
+}
+
+pub(super) fn record_prompt_tokens_tls(
+    sess: &Session,
+    world_size: usize,
+    step: &PpStepWire,
+) -> Result<()> {
+    with_sparse_state(|guard| {
+        StageSparseState::ensure(guard, sess, world_size, 64, 384, 16_384, 0, 0, 0)?
+            .hist
+            .record_prompt(step);
+        Ok(())
+    })
+}
+
+pub(super) fn record_output_tokens_tls(state_slots: &[i32], tokens: &[i32]) {
+    with_sparse_state(|guard| {
+        if let Some(st) = guard.as_mut() {
+            st.hist.record_outputs(state_slots, tokens);
+        }
+    });
+}

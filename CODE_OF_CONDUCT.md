@@ -1,5 +1,5 @@
 
-# vLLM Code of Conduct
+# 1Cat-vLLM Code of Conduct
 
 ## Our Pledge
 
@@ -60,8 +60,9 @@ representative at an online or offline/IRL event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement in the #code-of-conduct
-channel in the [vLLM Slack](https://slack.vllm.ai).
+reported privately to the `1CatAI/1Cat-vLLM` project maintainers via
+[GitHub Security Advisories / private reporting](https://github.com/1CatAI/1Cat-vLLM/security/advisories/new)
+or by contacting repository maintainers listed on <https://github.com/1CatAI/1Cat-vLLM>.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — Pure-Rust Safe Vision Preprocessing & SM70 ViT Tower Crate.
+//
+// Strictly memory-safe: delegates every GPU operation to `onecat-ops::vision::*`
+// and `onecat-ops::linear::gemm_fp16`.
+
+#![forbid(unsafe_code)]
+
+pub mod arch;
+pub mod audio;
+pub mod gemma4_vit;
+pub mod load;
+pub mod mrope;
+pub mod preprocess;
+mod preprocess_decode;
+mod preprocess_video;
+pub mod tower;
+mod tower_types;
+
+pub use arch::{VisionAdapterConfig, VisionArch};
+pub use audio::{
+    AudioFeatures, AudioMelConfig, DEFAULT_AUDIO_SAMPLE_RATE, DecodedAudio, MAX_AUDIO_BYTES,
+    MAX_AUDIO_SAMPLES, MAX_AUDIO_SECS, MelScale, decode_wav_mono_f32, decode_wav_mono_f32_to_rate,
+    extract_log_mel_spectrogram,
+};
+pub use load::{
+    DEFAULT_IMAGE_TOKEN_ID, DEFAULT_MAX_PIXELS, DEFAULT_MIN_PIXELS, DEFAULT_VISION_END_TOKEN_ID,
+    DEFAULT_VISION_START_TOKEN_ID, VisionModelMetadata, VisionPosEmbed, has_vision_weights,
+    interpolate_pos_embed_fp16,
+};
+pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
+pub use preprocess::{
+    MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MediaStepItem, PreparedVisionBatch, PreprocessConfig,
+    ResizedGrid, RgbImage, Rope2DTables, build_rope_2d_tables, decode_base64_data_url,
+    decode_image_bytes, decode_image_data_url, decode_ppm, decode_raw_rgb, fnv1a_64_bytes,
+    fnv1a_64_image, pack_rgb_patches, pack_rgb_video_slice, prepare_media_step_batch,
+    prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch, resize_rgb_bilinear,
+    smart_resize_grid,
+};
+pub use tower::{
+    VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
+    VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
+};
