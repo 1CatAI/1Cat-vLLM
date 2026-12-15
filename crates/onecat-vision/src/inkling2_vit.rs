@@ -70,7 +70,9 @@ pub struct Inkling2VisionTower {
 /// Returns the `.1cw` weight prefix (`"visual"` or `"model.visual"`) if Inkling-2 vision weights exist.
 pub fn detect_inkling2_vision_prefix(arena: &WeightArena) -> Option<&'static str> {
     for prefix in ["visual", "model.visual"] {
-        if arena.has(&format!("{prefix}.backbone.embeddings.patch_embedding.weight")) {
+        if arena.has(&format!(
+            "{prefix}.backbone.embeddings.patch_embedding.weight"
+        )) {
             return Some(prefix);
         }
     }
@@ -79,7 +81,10 @@ pub fn detect_inkling2_vision_prefix(arena: &WeightArena) -> Option<&'static str
 
 /// Computes Inkling-2 tile grid (`rows = ceil(h/40), cols = ceil(w/40)`), downscaling only if
 /// `rows * cols > max_tokens`. Returns `(possibly_resized_image, [1, rows*2, cols*2], rows*cols)`.
-pub fn prepare_inkling2_image(img: &RgbImage, max_tokens: usize) -> Result<(RgbImage, [i32; 3], usize)> {
+pub fn prepare_inkling2_image(
+    img: &RgbImage,
+    max_tokens: usize,
+) -> Result<(RgbImage, [i32; 3], usize)> {
     let cap = max_tokens.max(1);
     let tile = INKLING2_TILE_SIZE;
     let mut rows = img.height.div_ceil(tile).max(1);
@@ -115,14 +120,20 @@ impl Inkling2VisionTower {
         let bb = format!("{prefix}.backbone");
         let (pe_meta, pe_ptr) = arena.get(&format!("{bb}.embeddings.patch_embedding.weight"))?;
         if pe_meta.shape.len() != 2 {
-            bail!("unexpected Inkling2 patch_embedding.weight shape {:?}", pe_meta.shape);
+            bail!(
+                "unexpected Inkling2 patch_embedding.weight shape {:?}",
+                pe_meta.shape
+            );
         }
         let hidden_size = pe_meta.shape[0] as usize;
         let patch_dim = pe_meta.shape[1] as usize;
         let patch_size = INKLING2_PATCH_SIZE;
         let merge_size = INKLING2_MERGE_SIZE;
         if patch_dim != 3 * patch_size * patch_size {
-            bail!("unexpected Inkling2 patch_dim={patch_dim} (expected {})", 3 * patch_size * patch_size);
+            bail!(
+                "unexpected Inkling2 patch_dim={patch_dim} (expected {})",
+                3 * patch_size * patch_size
+            );
         }
         let patch_embed = VisionLinear {
             weight: DevicePtr::from_raw(pe_ptr),
@@ -134,8 +145,13 @@ impl Inkling2VisionTower {
         let (pos_meta, pos_ptr) = arena.get(&format!("{bb}.embeddings.position_embedding"))?;
         let num_pos = pos_meta.shape[0] as usize;
         let posemb_grid_size = (num_pos as f64).sqrt().round() as usize;
-        if posemb_grid_size * posemb_grid_size != num_pos || pos_meta.shape[1] as usize != hidden_size {
-            bail!("unexpected Inkling2 position_embedding shape {:?}", pos_meta.shape);
+        if posemb_grid_size * posemb_grid_size != num_pos
+            || pos_meta.shape[1] as usize != hidden_size
+        {
+            bail!(
+                "unexpected Inkling2 position_embedding shape {:?}",
+                pos_meta.shape
+            );
         }
         let pos_raw: Vec<u16> =
             ops_mem::read_device_vec(DevicePtr::from_raw(pos_ptr), num_pos * hidden_size, stream)?;
@@ -173,14 +189,44 @@ impl Inkling2VisionTower {
             let (_, ls2) = arena.get(&format!("{lp}.ls_2.gamma"))?;
             blocks.push(Inkling2BlockWeights {
                 ln_1: bind_ln(arena, &format!("{lp}.ln_1"))?,
-                q_proj: bind_lin(arena, &format!("{lp}.self_attn.q_proj"), hidden_size, hidden_size)?,
-                k_proj: bind_lin(arena, &format!("{lp}.self_attn.k_proj"), hidden_size, hidden_size)?,
-                v_proj: bind_lin(arena, &format!("{lp}.self_attn.v_proj"), hidden_size, hidden_size)?,
-                out_proj: bind_lin(arena, &format!("{lp}.self_attn.out_proj"), hidden_size, hidden_size)?,
+                q_proj: bind_lin(
+                    arena,
+                    &format!("{lp}.self_attn.q_proj"),
+                    hidden_size,
+                    hidden_size,
+                )?,
+                k_proj: bind_lin(
+                    arena,
+                    &format!("{lp}.self_attn.k_proj"),
+                    hidden_size,
+                    hidden_size,
+                )?,
+                v_proj: bind_lin(
+                    arena,
+                    &format!("{lp}.self_attn.v_proj"),
+                    hidden_size,
+                    hidden_size,
+                )?,
+                out_proj: bind_lin(
+                    arena,
+                    &format!("{lp}.self_attn.out_proj"),
+                    hidden_size,
+                    hidden_size,
+                )?,
                 ls_1_gamma: DevicePtr::from_raw(ls1),
                 ln_2: bind_ln(arena, &format!("{lp}.ln_2"))?,
-                mlp_fc: bind_lin(arena, &format!("{lp}.mlp.c_fc"), intermediate_size, hidden_size)?,
-                mlp_proj: bind_lin(arena, &format!("{lp}.mlp.c_proj"), hidden_size, intermediate_size)?,
+                mlp_fc: bind_lin(
+                    arena,
+                    &format!("{lp}.mlp.c_fc"),
+                    intermediate_size,
+                    hidden_size,
+                )?,
+                mlp_proj: bind_lin(
+                    arena,
+                    &format!("{lp}.mlp.c_proj"),
+                    hidden_size,
+                    intermediate_size,
+                )?,
                 ls_2_gamma: DevicePtr::from_raw(ls2),
             });
         }
@@ -191,7 +237,12 @@ impl Inkling2VisionTower {
         let proj_in = bind_lin(arena, &format!("{prefix}.proj_in"), proj_hidden, merged_dim)?;
         let (po_meta, _) = arena.get(&format!("{prefix}.proj_out.weight"))?;
         let text_hidden_size = po_meta.shape[0] as usize;
-        let proj_out = bind_lin(arena, &format!("{prefix}.proj_out"), text_hidden_size, proj_hidden)?;
+        let proj_out = bind_lin(
+            arena,
+            &format!("{prefix}.proj_out"),
+            text_hidden_size,
+            proj_hidden,
+        )?;
 
         info!(
             num_layers,
@@ -288,7 +339,8 @@ impl Inkling2VisionTower {
                                     if y < img.height && x < img.width {
                                         let off = (y * img.width + x) * 3;
                                         for c in 0..3 {
-                                            let v = (img.data[off + c] as f32) * (1.0f32 / 127.5f32)
+                                            let v = (img.data[off + c] as f32)
+                                                * (1.0f32 / 127.5f32)
                                                 - 1.0f32;
                                             pixels_f16.push(f32_to_f16(v));
                                         }
@@ -401,9 +453,30 @@ impl Inkling2VisionTower {
                 },
                 stream,
             )?;
-            blk.q_proj.forward(sess, DevicePtr::from_buf(&d_norm), DeviceMutPtr::from_buf(&d_q), total_seq as i32, 0.0, stream)?;
-            blk.k_proj.forward(sess, DevicePtr::from_buf(&d_norm), DeviceMutPtr::from_buf(&d_k), total_seq as i32, 0.0, stream)?;
-            blk.v_proj.forward(sess, DevicePtr::from_buf(&d_norm), DeviceMutPtr::from_buf(&d_v), total_seq as i32, 0.0, stream)?;
+            blk.q_proj.forward(
+                sess,
+                DevicePtr::from_buf(&d_norm),
+                DeviceMutPtr::from_buf(&d_q),
+                total_seq as i32,
+                0.0,
+                stream,
+            )?;
+            blk.k_proj.forward(
+                sess,
+                DevicePtr::from_buf(&d_norm),
+                DeviceMutPtr::from_buf(&d_k),
+                total_seq as i32,
+                0.0,
+                stream,
+            )?;
+            blk.v_proj.forward(
+                sess,
+                DevicePtr::from_buf(&d_norm),
+                DeviceMutPtr::from_buf(&d_v),
+                total_seq as i32,
+                0.0,
+                stream,
+            )?;
             ops_vision::rope_2d_fp16(
                 &OnecatVisionRope2dDesc {
                     q_inout: d_q.as_mut_ptr(),
@@ -432,7 +505,14 @@ impl Inkling2VisionTower {
                 },
                 stream,
             )?;
-            blk.out_proj.forward(sess, DevicePtr::from_buf(&d_attn), DeviceMutPtr::from_buf(&d_proj), total_seq as i32, 0.0, stream)?;
+            blk.out_proj.forward(
+                sess,
+                DevicePtr::from_buf(&d_attn),
+                DeviceMutPtr::from_buf(&d_proj),
+                total_seq as i32,
+                0.0,
+                stream,
+            )?;
             ops_vision::layerscale_add_fp16(
                 DeviceMutPtr::from_buf(&d_hidden),
                 DevicePtr::from_buf(&d_proj),
@@ -456,14 +536,28 @@ impl Inkling2VisionTower {
                 },
                 stream,
             )?;
-            blk.mlp_fc.forward(sess, DevicePtr::from_buf(&d_norm), DeviceMutPtr::from_buf(&d_mlp), total_seq as i32, 0.0, stream)?;
+            blk.mlp_fc.forward(
+                sess,
+                DevicePtr::from_buf(&d_norm),
+                DeviceMutPtr::from_buf(&d_mlp),
+                total_seq as i32,
+                0.0,
+                stream,
+            )?;
             ops_vision::gelu_fp16(
                 DevicePtr::from_buf(&d_mlp),
                 DeviceMutPtr::from_buf(&d_mlp),
                 (total_seq * self.intermediate_size) as i64,
                 stream,
             )?;
-            blk.mlp_proj.forward(sess, DevicePtr::from_buf(&d_mlp), DeviceMutPtr::from_buf(&d_proj), total_seq as i32, 0.0, stream)?;
+            blk.mlp_proj.forward(
+                sess,
+                DevicePtr::from_buf(&d_mlp),
+                DeviceMutPtr::from_buf(&d_proj),
+                total_seq as i32,
+                0.0,
+                stream,
+            )?;
             ops_vision::layerscale_add_fp16(
                 DeviceMutPtr::from_buf(&d_hidden),
                 DevicePtr::from_buf(&d_proj),
@@ -546,13 +640,17 @@ impl Inkling2VisionTower {
         let r10 = &self.pos_embed_f32[(y1 * n + x0) * d..(y1 * n + x0 + 1) * d];
         let r11 = &self.pos_embed_f32[(y1 * n + x1) * d..(y1 * n + x1 + 1) * d];
         for k in 0..d {
-            out.push(f32_to_f16(w00 * r00[k] + w01 * r01[k] + w10 * r10[k] + w11 * r11[k]));
+            out.push(f32_to_f16(
+                w00 * r00[k] + w01 * r01[k] + w10 * r10[k] + w11 * r11[k],
+            ));
         }
     }
 }
 
 fn bind_ln(arena: &WeightArena, prefix: &str) -> Result<VisionLayerNormWeights> {
-    let (_, gamma) = arena.get(&format!("{prefix}.weight")).with_context(|| prefix.to_string())?;
+    let (_, gamma) = arena
+        .get(&format!("{prefix}.weight"))
+        .with_context(|| prefix.to_string())?;
     let beta = arena
         .get_opt(&format!("{prefix}.bias"))
         .map(|(_, p)| DevicePtr::from_raw(p));
@@ -563,9 +661,14 @@ fn bind_ln(arena: &WeightArena, prefix: &str) -> Result<VisionLayerNormWeights> 
 }
 
 fn bind_lin(arena: &WeightArena, prefix: &str, out_f: usize, in_f: usize) -> Result<VisionLinear> {
-    let (meta, ptr) = arena.get(&format!("{prefix}.weight")).with_context(|| prefix.to_string())?;
+    let (meta, ptr) = arena
+        .get(&format!("{prefix}.weight"))
+        .with_context(|| prefix.to_string())?;
     if meta.shape.len() != 2 || meta.shape[0] as usize != out_f || meta.shape[1] as usize != in_f {
-        bail!("Inkling2 vision '{prefix}.weight' shape {:?} != [{out_f}, {in_f}]", meta.shape);
+        bail!(
+            "Inkling2 vision '{prefix}.weight' shape {:?} != [{out_f}, {in_f}]",
+            meta.shape
+        );
     }
     let bias = arena
         .get_opt(&format!("{prefix}.bias"))

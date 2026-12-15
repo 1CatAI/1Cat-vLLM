@@ -340,7 +340,11 @@ impl VisionBridge {
         stream: OnecatStream,
     ) -> Result<Self> {
         let tower = VisionTower::from_arena(sess, arena, stream)?;
-        let workspace = if tower.is_some() { Some(VisionWorkspace::empty(sess)?) } else { None };
+        let workspace = if tower.is_some() {
+            Some(VisionWorkspace::empty(sess)?)
+        } else {
+            None
+        };
         let inkling2 = if tower.is_none() {
             Inkling2BridgeState::try_from_arena(arena, stream)?
         } else {

@@ -16,12 +16,17 @@ pub(super) struct Inkling2BridgeState {
 }
 
 impl Inkling2BridgeState {
-    pub(super) fn try_from_arena(arena: &WeightArena, stream: OnecatStream) -> Result<Option<Self>> {
-        Ok(Inkling2VisionTower::from_arena(arena, stream)?.map(|tower| Self {
-            tower,
-            d_embeds: None,
-            d_positions: None,
-        }))
+    pub(super) fn try_from_arena(
+        arena: &WeightArena,
+        stream: OnecatStream,
+    ) -> Result<Option<Self>> {
+        Ok(
+            Inkling2VisionTower::from_arena(arena, stream)?.map(|tower| Self {
+                tower,
+                d_embeds: None,
+                d_positions: None,
+            }),
+        )
     }
 
     pub(super) fn prepare_prefill(
