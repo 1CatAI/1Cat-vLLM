@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20301;
+pub const ONECAT_ABI_VERSION: u32 = 20302;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -5351,6 +5351,7 @@ pub struct OnecatMoeNvfp4SoftcapDesc {
     pub gate_softcap: f32,
     pub up_softcap: f32,
     pub layout: OnecatQuantLayout,
+    pub vec4_interleaved: bool,
 }
 
 impl Default for OnecatMoeNvfp4SoftcapDesc {
@@ -5378,6 +5379,7 @@ impl Default for OnecatMoeNvfp4SoftcapDesc {
             gate_softcap: 0.0,
             up_softcap: 0.0,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
+            vec4_interleaved: false,
         }
     }
 }

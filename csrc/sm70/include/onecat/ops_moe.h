@@ -454,7 +454,8 @@ typedef struct OnecatMoeNvfp4SoftcapDesc {
   int32_t intermediate_size;
   float gate_softcap;             // <= 0 disables gate tanh softcap
   float up_softcap;               // <= 0 disables up tanh softcap
-  OnecatQuantLayout layout;       // ONECAT_LAYOUT_NVFP4_RAW
+  OnecatQuantLayout layout;       // NVFP4_RAW or NVFP4_QPN2
+  bool vec4_interleaved;          // true = VEC4 QPN2 layout for W13 & W2
 } OnecatMoeNvfp4SoftcapDesc;
 
 OnecatStatus onecat_moe_nvfp4_softcap_forward(

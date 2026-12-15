@@ -1051,3 +1051,131 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
 }
 
 }  // extern "C"
+
+namespace onecat {
+namespace sm70 {
+namespace nvfp4_moe_detail {
+
+OnecatStatus launch_moe_nvfp4_grouped_softcap(
+    OnecatSession sess, const OnecatMoeNvfp4SoftcapDesc* desc,
+    OnecatStream stream) {
+  if (!desc || desc->num_tokens == 0) return ONECAT_OK;
+  const int32_t M = desc->num_tokens, E = desc->num_experts, tk = desc->top_k;
+  const int32_t H = desc->hidden_size, I = desc->intermediate_size;
+  if (desc->layout != ONECAT_LAYOUT_NVFP4_QPN2 || tk > 32 || (H % 32) != 0 ||
+      (I % 32) != 0) {
+    onecat::detail::set_last_error(
+        "nvfp4_softcap(QPN2): requires QPN2 layout, top_k<=32, H%32==0, I%32==0");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int dev_id = resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dg(dev_id);
+  if (dg.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dg.err, "nvfp4_softcap(QPN2)");
+  }
+  const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  const int32_t S = M * tk;
+  auto* ws = static_cast<uint8_t*>(desc->workspace);
+  const size_t inter_b = align256(static_cast<size_t>(S) * I * sizeof(half));
+
+  const int32_t mg = std::min(S, E);
+  const size_t cnt_b = align256(static_cast<size_t>(E) * 4u);
+  const size_t perm_b = align256(static_cast<size_t>(S) * 4u);
+  const size_t gids_b = align256(static_cast<size_t>(mg) * 4u);
+  const size_t goff_b = align256(static_cast<size_t>(mg + 1) * 4u);
+  const size_t dec_fixed = cnt_b + perm_b + gids_b + goff_b + inter_b;
+  const size_t min_w2_tile = align256(static_cast<size_t>(S) * 32u * 2u);
+  if (M <= 512 && desc->workspace_bytes >= dec_fixed + min_w2_tile) {
+    size_t off = 0;
+    auto* counts = reinterpret_cast<int32_t*>(ws + off);
+    off += cnt_b;
+    auto* perm = reinterpret_cast<int32_t*>(ws + off);
+    off += perm_b;
+    auto* gids = reinterpret_cast<int32_t*>(ws + off);
+    off += gids_b;
+    auto* goff = reinterpret_cast<int32_t*>(ws + off);
+    off += goff_b;
+    auto* inter = reinterpret_cast<half*>(ws + off);
+    off += inter_b;
+    void* w2_ws = ws + off;
+    const size_t w2_ws_bytes = desc->workspace_bytes - off;
+
+    moe_nvfp4_compact_plan_kernel<<<1, 256, 0, cs>>>(
+        desc->expert_ids, counts, perm, gids, goff, S, E, mg);
+    OnecatStatus st = check_kernel_launch("moe_nvfp4_compact_plan_kernel");
+    if (st != ONECAT_OK) return st;
+
+    OnecatMoeSkinnyNvfp4W13Desc w13{};
+    w13.x = desc->hidden_states;
+    w13.w13_qcodes = desc->w13_codes;
+    w13.w13_qscales = desc->w13_scales;
+    w13.w13_gscales = desc->w13_gscales;
+    w13.w13_global_scale_host = desc->w13_global_scale_host;
+    w13.perm = perm;
+    w13.gids = gids;
+    w13.goff = goff;
+    w13.inter_slots = inter;
+    w13.num_tokens = M;
+    w13.num_experts = E;
+    w13.hidden_size = H;
+    w13.inter_size = I;
+    w13.top_k = tk;
+    w13.swiglu_limit = 0.0f;
+    w13.vec4_interleaved = desc->vec4_interleaved;
+    st = launch_skinny_nvfp4_w13_ex(&w13, ONECAT_MOE_ACT_SWIGLU, stream,
+                                    desc->gate_softcap, desc->up_softcap);
+    if (st != ONECAT_OK) return st;
+
+    OnecatMoeSkinnyNvfp4W2Desc w2{};
+    w2.inter_slots = inter;
+    w2.w2_qcodes = desc->w2_codes;
+    w2.w2_qscales = desc->w2_scales;
+    w2.w2_gscales = desc->w2_gscales;
+    w2.w2_global_scale_host = desc->w2_global_scale_host;
+    w2.topk_weights = desc->expert_weights;
+    w2.perm = perm;
+    w2.gids = gids;
+    w2.goff = goff;
+    w2.output = desc->output;
+    w2.workspace = w2_ws;
+    w2.workspace_bytes = w2_ws_bytes;
+    w2.num_tokens = M;
+    w2.hidden_size = H;
+    w2.inter_size = I;
+    w2.top_k = tk;
+    w2.num_experts = E;
+    w2.vec4_packed = desc->vec4_interleaved;
+    return skinny_nvfp4_w2_impl(&w2, nullptr, stream);
+  }
+
+  OnecatMoeNvfp4GroupedDesc gd{};
+  gd.hidden_states = desc->hidden_states;
+  gd.w13_codes = desc->w13_codes;
+  gd.w13_scales = desc->w13_scales;
+  gd.w13_gscales = desc->w13_gscales;
+  gd.w13_global_scale_host = desc->w13_global_scale_host;
+  gd.w2_codes = desc->w2_codes;
+  gd.w2_scales = desc->w2_scales;
+  gd.w2_gscales = desc->w2_gscales;
+  gd.w2_global_scale_host = desc->w2_global_scale_host;
+  gd.expert_ids = desc->expert_ids;
+  gd.expert_weights = desc->expert_weights;
+  gd.output = desc->output;
+  gd.workspace = desc->workspace;
+  gd.workspace_bytes = desc->workspace_bytes;
+  gd.num_tokens = M;
+  gd.num_experts = E;
+  gd.top_k = tk;
+  gd.hidden_size = H;
+  gd.intermediate_size = I;
+  gd.swiglu_limit = 0.0f;
+  gd.layout = ONECAT_LAYOUT_NVFP4_QPN2;
+  gd.vec4_interleaved = desc->vec4_interleaved;
+  gd.activation = ONECAT_MOE_ACT_SWIGLU;
+  return launch_moe_nvfp4_prefill(&gd, dev_id, cs, desc->gate_softcap,
+                                  desc->up_softcap);
+}
+
+}  // namespace nvfp4_moe_detail
+}  // namespace sm70
+}  // namespace onecat

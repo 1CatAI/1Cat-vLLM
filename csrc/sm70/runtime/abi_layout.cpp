@@ -947,6 +947,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeNvfp4SoftcapDesc, top_k), ONECAT_ABI_FIELD(OnecatMoeNvfp4SoftcapDesc, hidden_size),
     ONECAT_ABI_FIELD(OnecatMoeNvfp4SoftcapDesc, intermediate_size), ONECAT_ABI_FIELD(OnecatMoeNvfp4SoftcapDesc, gate_softcap),
     ONECAT_ABI_FIELD(OnecatMoeNvfp4SoftcapDesc, up_softcap), ONECAT_ABI_FIELD(OnecatMoeNvfp4SoftcapDesc, layout),
+    ONECAT_ABI_FIELD(OnecatMoeNvfp4SoftcapDesc, vec4_interleaved),
     ONECAT_ABI_SIZE(OnecatMoeDenseSoftcapDesc),
     ONECAT_ABI_FIELD(OnecatMoeDenseSoftcapDesc, hidden_states), ONECAT_ABI_FIELD(OnecatMoeDenseSoftcapDesc, w13_weight),
     ONECAT_ABI_FIELD(OnecatMoeDenseSoftcapDesc, w2_weight), ONECAT_ABI_FIELD(OnecatMoeDenseSoftcapDesc, expert_ids),

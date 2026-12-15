@@ -557,6 +557,16 @@ impl Inkling2Rank {
         });
         let d_workspace = sess.alloc_buffer(workspace_bytes)?;
 
+        let mut layers = resolved.layers;
+        let (moe_qpn2_layers, moe_qpn2_vec4, moe_qpn2_repack_s) =
+            moe::maybe_prepack_inkling2_nvfp4_moe_qpn2(
+                sess,
+                &mut layers,
+                hidden_size,
+                &d_workspace,
+                stream,
+            )?;
+
         ops_mem::stream_sync(stream)?;
 
         info!(
@@ -570,6 +580,9 @@ impl Inkling2Rank {
             has_attn_res_stack = attn_res_stack.is_some(),
             moe_experts = resolved.max_moe_experts,
             moe_top_k = resolved.max_moe_top_k,
+            moe_qpn2_layers,
+            moe_qpn2_vec4,
+            moe_qpn2_repack_ms = format_args!("{:.1}", moe_qpn2_repack_s * 1000.0),
             unpadded_vocab_size,
             softcap = resolved.meta.final_logit_softcapping,
             has_vision = vision.has_vision(),
@@ -626,7 +639,7 @@ impl Inkling2Rank {
             final_norm: resolved.final_norm,
             final_attn_res: resolved.final_attn_res,
             loop_cfg: resolved.loop_cfg,
-            layers: resolved.layers,
+            layers,
             cos_sin_cache,
             kv_arena,
             step_io,

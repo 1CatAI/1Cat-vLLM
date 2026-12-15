@@ -336,6 +336,7 @@ pub(super) enum Inkling2MoeFormat {
         w2_gscales: DevicePtr,
         w2_global_scale: f32,
         layout: OnecatQuantLayout,
+        vec4_interleaved: bool,
     },
     Dense {
         w13_weight: DevicePtr,

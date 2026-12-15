@@ -7,6 +7,7 @@
 // Zero local-memory spills (lmem == 0), regs <= 128, CUDA-Graph safe.
 
 #include "../common/sm70_common.cuh"
+#include "skinny_moe_nvfp4_common.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1073,9 +1074,13 @@ OnecatStatus onecat_moe_nvfp4_softcap_forward(
         "onecat_moe_nvfp4_softcap_forward: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2) {
+    return onecat::sm70::nvfp4_moe_detail::launch_moe_nvfp4_grouped_softcap(
+        sess, desc, stream);
+  }
   if (desc->layout != ONECAT_LAYOUT_NVFP4_RAW) {
     onecat::detail::set_last_error(
-        "onecat_moe_nvfp4_softcap_forward: requires ONECAT_LAYOUT_NVFP4_RAW");
+        "onecat_moe_nvfp4_softcap_forward: requires NVFP4_RAW or NVFP4_QPN2");
     return ONECAT_ERR_UNSUPPORTED;
   }
 

@@ -287,22 +287,21 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scatter_kernel(
 template <bool IsGeglu>
 __device__ __forceinline__ half2 nvfp4_pf_act_pair(float g0, float g1, float u0,
                                                    float u1, float ep_sc,
-                                                   float swiglu_limit) {
-  g0 *= ep_sc;
-  g1 *= ep_sc;
-  u0 *= ep_sc;
-  u1 *= ep_sc;
+                                                   float swiglu_limit,
+                                                   float gate_cap = 0.0f,
+                                                   float up_cap = 0.0f) {
+  g0 *= ep_sc; g1 *= ep_sc; u0 *= ep_sc; u1 *= ep_sc;
+  if (!IsGeglu && (gate_cap > 0.0f || up_cap > 0.0f)) {
+    return __floats2half2_rn(
+        onecat::sm70::nvfp4_moe_detail::nvfp4_softcap_swiglu_f32(g0, u0, gate_cap, up_cap),
+        onecat::sm70::nvfp4_moe_detail::nvfp4_softcap_swiglu_f32(g1, u1, gate_cap, up_cap));
+  }
   apply_swiglu_limit(g0, u0, swiglu_limit);
   apply_swiglu_limit(g1, u1, swiglu_limit);
   if constexpr (IsGeglu) {
-    constexpr float kSqrt2OverPi = 0.7978845608028654f;
-    constexpr float kCoeff = 0.044715f;
-    const float y0 =
-        0.5f * g0 * (1.0f + tanhf(kSqrt2OverPi * (g0 + kCoeff * g0 * g0 * g0))) *
-        u0;
-    const float y1 =
-        0.5f * g1 * (1.0f + tanhf(kSqrt2OverPi * (g1 + kCoeff * g1 * g1 * g1))) *
-        u1;
+    constexpr float kSqrt2OverPi = 0.7978845608028654f, kCoeff = 0.044715f;
+    const float y0 = 0.5f * g0 * (1.0f + tanhf(kSqrt2OverPi * (g0 + kCoeff * g0 * g0 * g0))) * u0;
+    const float y1 = 0.5f * g1 * (1.0f + tanhf(kSqrt2OverPi * (g1 + kCoeff * g1 * g1 * g1))) * u1;
     return __floats2half2_rn(y0, y1);
   } else {
     return __floats2half2_rn(__fdividef(g0, 1.0f + __expf(-g0)) * u0,
@@ -316,24 +315,20 @@ template <bool IsGeglu>
 __device__ __forceinline__ void nvfp4_pf_w13_store_band(
     half (&s_out)[kNvfp4PfTileM][72], const float (&cg)[8],
     const float (&cu)[8], int base_row, int row_a, int nbase, int col_a,
-    int rows_ep, float ep_sc, float swiglu_limit) {
-  const int r0 = base_row + row_a;
-  const int r2 = r0 + 2;
+    int rows_ep, float ep_sc, float swiglu_limit, float gate_cap,
+    float up_cap) {
+  const int r0 = base_row + row_a, r2 = r0 + 2;
   if (r0 < rows_ep) {
     *reinterpret_cast<half2*>(&s_out[r0][nbase + col_a]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[0], cg[1], cu[0], cu[1], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu>(cg[0], cg[1], cu[0], cu[1], ep_sc, swiglu_limit, gate_cap, up_cap);
     *reinterpret_cast<half2*>(&s_out[r0][nbase + col_a + 4]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[4], cg[5], cu[4], cu[5], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu>(cg[4], cg[5], cu[4], cu[5], ep_sc, swiglu_limit, gate_cap, up_cap);
   }
   if (r2 < rows_ep) {
     *reinterpret_cast<half2*>(&s_out[r2][nbase + col_a]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[2], cg[3], cu[2], cu[3], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu>(cg[2], cg[3], cu[2], cu[3], ep_sc, swiglu_limit, gate_cap, up_cap);
     *reinterpret_cast<half2*>(&s_out[r2][nbase + col_a + 4]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[6], cg[7], cu[6], cu[7], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu>(cg[6], cg[7], cu[6], cu[7], ep_sc, swiglu_limit, gate_cap, up_cap);
   }
 }
 
@@ -347,7 +342,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
     const int32_t* __restrict__ tile_start,
     const int32_t* __restrict__ tile_count,
     const int32_t* __restrict__ num_tiles, int inter, int K,
-    float swiglu_limit) {
+    float swiglu_limit, float gate_softcap, float up_softcap) {
   constexpr int BM = kNvfp4PfTileM;  // 96 (3 x 32-row bands)
   constexpr int BK = 32;
   constexpr int MB = 3;
@@ -550,11 +545,11 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
       const int nbase = qp * 8;
       nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[0], cu[0], m_off0, row_a,
                                        nbase, col_a, rows_ep, ep_sc,
-                                       swiglu_limit);
+                                       swiglu_limit, gate_softcap, up_softcap);
       if (valid1) {
         nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[1], cu[1], m_off1,
                                          row_a, nbase, col_a, rows_ep, ep_sc,
-                                         swiglu_limit);
+                                         swiglu_limit, gate_softcap, up_softcap);
       }
     }
   } else {
@@ -625,16 +620,16 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
       const int nbase = wn * 32 + qp * 8;
       nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[0], cu[0], m_off0, row_a,
                                        nbase, col_a, rows_ep, ep_sc,
-                                       swiglu_limit);
+                                       swiglu_limit, gate_softcap, up_softcap);
       if (valid1) {
         nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[1], cu[1], m_off0 + 32,
                                          row_a, nbase, col_a, rows_ep, ep_sc,
-                                         swiglu_limit);
+                                         swiglu_limit, gate_softcap, up_softcap);
       }
       if (valid2) {
         nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[2], cu[2], m_off0 + 64,
                                          row_a, nbase, col_a, rows_ep, ep_sc,
-                                         swiglu_limit);
+                                         swiglu_limit, gate_softcap, up_softcap);
       }
     }
   }
@@ -1310,8 +1305,10 @@ static void launch_w13_k(int32_t max_tiles, dim3 gw13, cudaStream_t cs,
                          const OnecatMoeNvfp4GroupedDesc* d, half* inter_sorted,
                          const int32_t* sorted_tok, const int32_t* tile_exp,
                          const int32_t* tile_start, const int32_t* tile_count,
-                         const int32_t* num_tiles_p) {
-  if (try_launch_w13_all_n<Vec4, IsGeglu>(max_tiles, cs, d, inter_sorted,
+                         const int32_t* num_tiles_p, float gate_softcap,
+                         float up_softcap) {
+  if (gate_softcap <= 0.0f && up_softcap <= 0.0f &&
+      try_launch_w13_all_n<Vec4, IsGeglu>(max_tiles, cs, d, inter_sorted,
                                           sorted_tok, tile_exp, tile_start,
                                           tile_count, num_tiles_p)) {
     return;
@@ -1321,7 +1318,8 @@ static void launch_w13_k(int32_t max_tiles, dim3 gw13, cudaStream_t cs,
       static_cast<const uint8_t*>(d->w13_scales), d->w13_gscales,
       d->w13_global_scale_host, static_cast<const half*>(d->hidden_states),
       inter_sorted, sorted_tok, tile_exp, tile_start, tile_count, num_tiles_p,
-      d->intermediate_size, d->hidden_size, d->swiglu_limit);
+      d->intermediate_size, d->hidden_size, d->swiglu_limit, gate_softcap,
+      up_softcap);
 }
 
 template <bool Vec4>
@@ -1359,7 +1357,8 @@ namespace sm70 {
 namespace nvfp4_moe_detail {
 
 OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
-                                      int dev_id, cudaStream_t cs) {
+                                      int dev_id, cudaStream_t cs,
+                                      float gate_softcap, float up_softcap) {
   configure_nvfp4_prefill_smem_once(dev_id);
 
   const int32_t M = d->num_tokens;
@@ -1443,22 +1442,15 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
   const bool is_geglu = (d->activation == ONECAT_MOE_ACT_GEGLU);
   if (d->vec4_interleaved) {
     if (is_geglu) {
-      launch_w13_k<true, true>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok,
-                               tile_exp, tile_start, tile_count, num_tiles_p);
+      launch_w13_k<true, true>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok, tile_exp, tile_start, tile_count, num_tiles_p, gate_softcap, up_softcap);
     } else {
-      launch_w13_k<true, false>(max_tiles, gw13, cs, d, inter_sorted,
-                                sorted_tok, tile_exp, tile_start, tile_count,
-                                num_tiles_p);
+      launch_w13_k<true, false>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok, tile_exp, tile_start, tile_count, num_tiles_p, gate_softcap, up_softcap);
     }
   } else {
     if (is_geglu) {
-      launch_w13_k<false, true>(max_tiles, gw13, cs, d, inter_sorted,
-                                sorted_tok, tile_exp, tile_start, tile_count,
-                                num_tiles_p);
+      launch_w13_k<false, true>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok, tile_exp, tile_start, tile_count, num_tiles_p, gate_softcap, up_softcap);
     } else {
-      launch_w13_k<false, false>(max_tiles, gw13, cs, d, inter_sorted,
-                                 sorted_tok, tile_exp, tile_start, tile_count,
-                                 num_tiles_p);
+      launch_w13_k<false, false>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok, tile_exp, tile_start, tile_count, num_tiles_p, gate_softcap, up_softcap);
     }
   }
   st = check_kernel_launch("nvfp4_pf_w13_smem_kernel");

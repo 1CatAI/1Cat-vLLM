@@ -8446,6 +8446,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeNvfp4SoftcapDesc, layout),
     ),
     (
+        "OnecatMoeNvfp4SoftcapDesc",
+        Some("vec4_interleaved"),
+        offset_of!(ffi::OnecatMoeNvfp4SoftcapDesc, vec4_interleaved),
+    ),
+    (
         "OnecatMoeDenseSoftcapDesc",
         None,
         size_of::<ffi::OnecatMoeDenseSoftcapDesc>(),
