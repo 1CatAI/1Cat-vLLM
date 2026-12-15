@@ -335,6 +335,7 @@ impl SM70ExecutionPlan {
                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + qsa_sparse_fp8_e4m3",
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + qsa_sparse_int8",
                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
+                KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + qsa_sparse_tq4_nc",
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",

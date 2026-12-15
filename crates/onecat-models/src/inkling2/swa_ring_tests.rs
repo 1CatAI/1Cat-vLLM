@@ -2,6 +2,7 @@
 // Unit tests for Inkling-2 bounded SWA modulo-ring tail coverage and snapshot generations.
 
 use super::*;
+use onecat_ops::mem as ops_mem;
 
 #[test]
 fn swa_ring_tail_runs_handles_contiguous_and_wraparound_ranges() {
@@ -213,6 +214,86 @@ fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> 
     mgr.validate_prefix_restores(&[(8, 2)])?;
     mgr.restore_prefix_tails(&[(8, 2)], Some((&dspark_pfx, &dspark_src)), stream)?;
     assert_eq!(mgr.slot_seq_len[2], 40_967);
+    ops_mem::stream_sync(stream)?;
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Result<()> {
+    // Regression for partial MTP/DSpark acceptance across a 16-token block boundary and 1024-token
+    // SWA wrap (`base = 1020`, `k = 7` -> proposed `1028`, committed `1020 + acc + 1`).
+    // Verifies both `chosen != old_slot` and `chosen == old_slot` for every `acc in 0..=7`.
+    let sess = Session::new(0)?;
+    let stream = sess.compute_stream();
+    let mut mgr = SwaRingManager::alloc(
+        &sess,
+        1,
+        4,
+        193,
+        66,
+        1032,
+        16,
+        4,
+        128,
+        KvCodecKind::Fp8E4m3,
+        16,
+        15,
+        12,
+        2,
+        4,
+        64,
+        256,
+        stream,
+    )?;
+
+    let base = 1020usize;
+    let k = 7usize;
+    for same_slot in [false, true] {
+        for acc in 0..=k {
+            let old_slot = 1i32;
+            let _ring = mgr.bind_slot(old_slot)?;
+            mgr.slot_seq_len[old_slot as usize] = base;
+            let cands: Vec<i32> = (0..=k)
+                .map(|j| {
+                    if same_slot && j == acc {
+                        old_slot
+                    } else {
+                        2 + j as i32
+                    }
+                })
+                .collect();
+            let chosen = cands[acc];
+            let round = MtpRoundInput {
+                num_seqs: 1,
+                mtp_steps: k as i32,
+                last_accepted_tokens: vec![0],
+                base_kv_lens: vec![base as i32],
+                verify_slot_mapping: vec![0; k + 1],
+                block_table: vec![0; 128],
+                max_blocks_per_seq: 128,
+                max_kv_len: (base + k + 1) as i32,
+                state_slots: vec![old_slot],
+                out_state_slots: cands,
+                mtp_seq_slots: vec![0],
+                materialize_logits: false,
+                rope_pos_deltas: Vec::new(),
+            };
+            let _slots = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
+            assert_eq!(mgr.slot_seq_len[old_slot as usize], base + k + 1);
+
+            mgr.commit_mtp_sync(&[acc as i32]);
+            let expected = base + acc + 1;
+            assert_eq!(
+                mgr.slot_seq_len[chosen as usize], expected,
+                "same_slot={same_slot} acc={acc}: expected committed seq_len={expected}"
+            );
+            // Prefix snapshot saved right after partial acceptance must record `expected`, not `base + k + 1`.
+            mgr.save_prefix_tails(&[(chosen, 12)], false, stream)?;
+            assert_eq!(mgr.prefix_seq_len[0], expected);
+            mgr.release_slots(&[chosen, old_slot]);
+        }
+    }
     ops_mem::stream_sync(stream)?;
     Ok(())
 }
