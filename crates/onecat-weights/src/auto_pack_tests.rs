@@ -687,3 +687,90 @@ fn synthetic_standard_llama_qwen3_bf16_dense_gqa_with_kv_replication_tp2() {
         vec![32, 32]
     );
 }
+
+#[test]
+fn auto_pack_dequantizes_fp8_lm_head_with_bf16_per_channel_scale_tp1_and_tp2() {
+    let tmp = TempDirGuard::new("fp8_lmhead");
+    let model_dir = tmp.0.join("hf_fp8_lmhead");
+    fs::create_dir_all(&model_dir).unwrap();
+    let cfg = json!({
+        "architectures": ["Qwen3ForCausalLM"], "hidden_size": 32, "intermediate_size": 64,
+        "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 8, "vocab_size": 8, "tie_word_embeddings": false
+    });
+    fs::write(model_dir.join("config.json"), cfg.to_string()).unwrap();
+
+    // FP8 E4M3FN byte 0x38 == 1.0f32, 0x40 == 2.0f32; per-row BF16 scales [0.5, 1.0, ..., 4.0].
+    let mut lm_fp8 = Vec::with_capacity(8 * 32);
+    for row in 0..8usize {
+        lm_fp8.extend(std::iter::repeat_n(
+            if row < 4 { 0x38u8 } else { 0x40u8 },
+            32,
+        ));
+    }
+    let scales: Vec<f32> = (0..8).map(|r| 0.5 * (r as f32 + 1.0)).collect();
+    let mut t: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "model.embed_tokens.weight",
+            "BF16",
+            vec![8, 32],
+            bf16_bytes(&[0.125; 256]),
+        ),
+        ("lm_head.weight", "F8_E4M3", vec![8, 32], lm_fp8),
+        (
+            "lm_head.weight_scale",
+            "BF16",
+            vec![8, 1],
+            bf16_bytes(&scales),
+        ),
+    ];
+    for name in [
+        "model.norm.weight",
+        "model.layers.0.input_layernorm.weight",
+        "model.layers.0.post_attention_layernorm.weight",
+    ] {
+        t.push((name, "BF16", vec![32], bf16_bytes(&[1.0; 32])));
+    }
+    for (name, r, c) in [
+        ("model.layers.0.self_attn.q_proj.weight", 32, 32),
+        ("model.layers.0.self_attn.k_proj.weight", 16, 32),
+        ("model.layers.0.self_attn.v_proj.weight", 16, 32),
+        ("model.layers.0.self_attn.o_proj.weight", 32, 32),
+        ("model.layers.0.mlp.gate_proj.weight", 64, 32),
+        ("model.layers.0.mlp.up_proj.weight", 64, 32),
+        ("model.layers.0.mlp.down_proj.weight", 32, 64),
+    ] {
+        t.push((name, "BF16", vec![r, c], bf16_bytes(&vec![0.5; r * c])));
+    }
+    write_safetensors(&model_dir.join("model.safetensors"), &t);
+    let read_f16 =
+        |b: &[u8], row: usize| f16_to_f32(u16::from_le_bytes([b[row * 64], b[row * 64 + 1]]));
+
+    let out_tp1 = tmp.0.join("out_tp1");
+    pack_hf_safetensors_to_onecw(&model_dir, &out_tp1, 1, 1, false, true).unwrap();
+    let f_tp1 = OnecwFile::open(&out_tp1.join("rank0.1cw")).unwrap();
+    let lm1 = f_tp1.read_tensor_bytes("lm_head.weight").unwrap().unwrap();
+    assert_eq!(f_tp1.tensor("lm_head.weight").unwrap().shape, vec![8, 32]);
+    assert_eq!((read_f16(&lm1, 0), read_f16(&lm1, 4)), (0.5, 5.0));
+
+    let out_tp2 = tmp.0.join("out_tp2");
+    pack_hf_safetensors_to_onecw(&model_dir, &out_tp2, 2, 1, false, true).unwrap();
+    let (f0, f1) = (
+        OnecwFile::open(&out_tp2.join("rank0.1cw")).unwrap(),
+        OnecwFile::open(&out_tp2.join("rank1.1cw")).unwrap(),
+    );
+    let (lm_r0, lm_r1) = (
+        f0.read_tensor_bytes("lm_head.weight").unwrap().unwrap(),
+        f1.read_tensor_bytes("lm_head.weight").unwrap().unwrap(),
+    );
+    assert_eq!(f0.tensor("lm_head.weight").unwrap().shape, vec![4, 32]);
+    assert_eq!(f1.tensor("lm_head.weight").unwrap().shape, vec![4, 32]);
+    assert_eq!(
+        (
+            read_f16(&lm_r0, 0),
+            read_f16(&lm_r1, 0),
+            read_f16(&lm_r1, 3)
+        ),
+        (0.5, 5.0, 8.0)
+    );
+}

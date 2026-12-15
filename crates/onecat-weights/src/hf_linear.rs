@@ -6,12 +6,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::hf_fp8::{
     emit_fp8_fused_gate_up, emit_fp8_sharded_linear, fp8_scale_dims, is_fp8_weight_dtype,
-    load_fp8_rank_col_fp16,
+    load_fp8_rank_col_fp16, resolve_fp8_scale_key,
 };
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_ops::{
     bytes_to_f32, bytes_to_fp16, concat_rows, deinterleave_q_and_gate, dequant_fp8_block_to_fp16,
-    dequant_nvfp4_to_fp16, qpn2_prepack_nvfp4, read_scalar_max_f32, rescale_fp8_e4m3_inplace,
+    dequant_nvfp4_to_fp16, infer_fp8_block_size, qpn2_prepack_nvfp4, read_scalar_max_f32,
+    rescale_fp8_e4m3_inplace,
 };
 use crate::source::{SourceDtype, WeightSource};
 
@@ -528,6 +529,71 @@ pub(crate) fn dequant_fp8_2d_to_fp16(
     })?;
     let full_f16 = dequant_fp8_block_to_fp16(&w_all, &s_all, w_rows, w_cols, s_rows, s_cols)?;
     Ok((full_f16, [w_rows, w_cols]))
+}
+
+/// Dequantizes a contiguous row slice `[row_start .. row_start + row_count)` of a 2D FP8 E4M3
+/// weight (e.g. Unsloth/compressed-tensors per-channel or blockwise FP8 `lm_head.weight`) to FP16
+/// without materializing the full vocabulary matrix when scale rows align with the slice.
+pub(crate) fn dequant_fp8_row_slice_to_fp16(
+    src: &dyn WeightSource,
+    w_key: &str,
+    row_start: usize,
+    row_count: usize,
+) -> Result<Vec<u8>> {
+    let w_meta = src
+        .meta(w_key)
+        .ok_or_else(|| anyhow::anyhow!("missing FP8 tensor '{w_key}'"))?;
+    if w_meta.shape.len() != 2 {
+        bail!("expected 2D FP8 weight '{w_key}', got {:?}", w_meta.shape);
+    }
+    if w_meta.dtype == SourceDtype::Fp8E5m2 {
+        bail!("FP8 E5M2 dequant unsupported for '{w_key}'");
+    }
+    let hf_prefix = w_key.strip_suffix(".weight").unwrap_or(w_key);
+    let s_key = resolve_fp8_scale_key(src, hf_prefix)?;
+    let s_meta = src
+        .meta(&s_key)
+        .ok_or_else(|| anyhow::anyhow!("missing FP8 scale '{s_key}'"))?;
+    let (w_rows, w_cols) = (w_meta.shape[0], w_meta.shape[1]);
+    let (s_rows, s_cols) = fp8_scale_dims(s_meta, &s_key)?;
+    if row_start.saturating_add(row_count) > w_rows {
+        bail!(
+            "FP8 row slice [{row_start}..+{row_count}) out of bounds for '{w_key}' rows={w_rows}"
+        );
+    }
+    let bn = infer_fp8_block_size(w_rows, s_rows);
+    let aligned_slice = s_rows == 1
+        || (w_rows == s_rows.saturating_mul(bn)
+            && row_start.is_multiple_of(bn)
+            && row_count.is_multiple_of(bn));
+    if aligned_slice {
+        let w_slice = src.read_row_slice(w_key, row_start, row_count)?;
+        let (s_raw, s_rows_local) = if s_rows == 1 {
+            (src.read_tensor_vec(&s_key)?, 1)
+        } else {
+            let s_start = row_start / bn;
+            let s_cnt = row_count / bn;
+            (src.read_row_slice(&s_key, s_start, s_cnt)?, s_cnt)
+        };
+        let s_f32 = bytes_to_f32(s_meta.dtype, &s_raw).with_context(|| {
+            format!(
+                "failed to convert FP8 scale '{s_key}' (dtype={:?}, shape={:?}) to FP32",
+                s_meta.dtype, s_meta.shape
+            )
+        })?;
+        return dequant_fp8_block_to_fp16(
+            &w_slice,
+            &s_f32,
+            row_count,
+            w_cols,
+            s_rows_local,
+            s_cols,
+        );
+    }
+    let (full_f16, [_, c]) = dequant_fp8_2d_to_fp16(src, w_key, &s_key)?;
+    let byte_start = row_start * c * 2;
+    let byte_end = (row_start + row_count) * c * 2;
+    Ok(full_f16[byte_start..byte_end].to_vec())
 }
 
 pub(crate) fn emit_sharded_linear(
