@@ -138,10 +138,35 @@ impl DeepseekV41Rank {
         verify_k: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.prepare_verify_replay_impl(input, batch_bucket, verify_k, false, stream)
+    }
+
+    /// Same as `prepare_verify_replay`, launching Engram local/IB-peer fetch asynchronously so PP
+    /// stages overlap Engram fetch with `step_io` H2D and upstream IB recv; caller MUST invoke
+    /// `finish_engram_upload(stream)` right before `graph_cache.launch`.
+    pub fn prepare_verify_replay_async_engram(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        batch_bucket: usize,
+        verify_k: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.prepare_verify_replay_impl(input, batch_bucket, verify_k, true, stream)
+    }
+
+    fn prepare_verify_replay_impl(
+        &mut self,
+        input: &StepInput,
+        batch_bucket: usize,
+        verify_k: usize,
+        async_engram: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let total_toks = batch_bucket * verify_k;
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
-        self.prepare_engram_rows(input, total_toks, false, stream)?;
+        self.prepare_engram_rows(input, total_toks, async_engram, stream)?;
         self.step_io.prepare_verify_step_replay(
             input,
             batch_bucket,

@@ -145,7 +145,13 @@ pub(super) fn execute_pp_rank_step(
     if is_verify {
         match use_graph_key {
             Some((_, vb)) => {
-                runner.prepare_verify_replay(sess, &step.input, vb, verify_k, stream)?;
+                runner.prepare_verify_replay_async_engram(
+                    sess,
+                    &step.input,
+                    vb,
+                    verify_k,
+                    stream,
+                )?;
             }
             None => {
                 runner.prepare_step(sess, &step.input, stream)?;
@@ -162,7 +168,7 @@ pub(super) fn execute_pp_rank_step(
         match use_graph_key {
             Some((_, bucket)) => {
                 runner.dspark_clear_aux_capture();
-                runner.prepare_graph_replay(sess, &step.input, bucket, stream)?;
+                runner.prepare_graph_replay_async_engram(sess, &step.input, bucket, stream)?;
             }
             None => {
                 runner.prepare_step(sess, &step.input, stream)?;
@@ -235,7 +241,10 @@ pub(super) fn execute_pp_rank_step(
 
     // 3. Local stage forward pass (CUDA Graph replay or eager prefill/decode/verify).
     match use_graph_key {
-        Some((gkey, _)) => graph_cache.launch(gkey, stream)?,
+        Some((gkey, _)) => {
+            runner.finish_engram_upload(stream)?;
+            graph_cache.launch(gkey, stream)?;
+        }
         None => {
             let logit_indices = if step.input.is_pure_decode || is_verify {
                 None
@@ -406,17 +415,19 @@ pub(super) fn execute_pp_rank_step(
                     runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_pos, stream)?;
                 }
             }
-            let out_n = runner.dspark_enqueue_draft_5(
+            let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
+            let (actual_b, eff_steps) = runner.dspark_enqueue_draft_5(
                 sess,
                 tp_comm,
                 &anc_toks,
                 &anc_pos,
                 &anc_slots,
+                draft_steps,
                 stream,
                 Some(&async_state.ev_prep_done),
             )?;
             if rank == 0 {
-                let drafts = runner.dspark_finish_draft_5_rank0(out_n, stream)?;
+                let drafts = runner.dspark_finish_draft_5_rank0(actual_b, eff_steps, stream)?;
                 async_state.prep_pending = false;
                 drafts
             } else {

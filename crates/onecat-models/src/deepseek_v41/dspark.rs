@@ -27,6 +27,10 @@ use super::types::{
     DSPARK_TOP_K, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, linear_forward_fast,
 };
 
+pub(super) const fn dspark_trimmed_graph_key(batch_size: usize, draft_steps: usize) -> usize {
+    1024 + draft_steps * 64 + batch_size
+}
+
 impl DeepseekV41Rank {
     /// Configures target aux feature capture for an eager prefill chunk (last <=128 tokens/seq).
     /// Returns `(ctx_slots, ctx_positions)` to pass to `dspark_commit_context_kv` right after forward.
@@ -287,6 +291,7 @@ impl DeepseekV41Rank {
         sess: &Session,
         tp_comm: Option<&Comm>,
         batch_size: usize,
+        draft_steps: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         let dspark = self
@@ -295,6 +300,7 @@ impl DeepseekV41Rank {
             .ok_or_else(|| anyhow::anyhow!("DSpark5 drafter not loaded"))?;
         let b = batch_size as i32;
         let t = (batch_size * DSPARK_BLOCK_SIZE) as i32;
+        let steps = draft_steps.clamp(1, DSPARK_BLOCK_SIZE);
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
         let hidden_elems = (t as usize) * (self.hidden_size as usize);
@@ -468,8 +474,9 @@ impl DeepseekV41Rank {
             }
         }
 
-        // Final collapse + reuse Stage 3's vocab-sharded lm_head -> [B*5, vocab_local] FP16
-        // (P0-3: uses SM70 HMMA884 for 1 <= t <= 32, covering B=1..6!).
+        // Final collapse + reuse Stage 3's vocab-sharded lm_head -> [B*steps, vocab_local] FP16.
+        // Under Track B dynamic widths (`steps < 5`), compact only the needed `steps` rows per seq
+        // into `d_block_in` so `lm_head` and persistent Markov skip unused trailing draft slots!
         ops_mhc::hc_collapse_norm_fp16(
             &OnecatHcCollapseExpandDesc {
                 hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
@@ -483,21 +490,33 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        self.lm_head.project_logits_only(
-            sess,
-            DevicePtr::from_buf(&self.d_block_out_fp16),
-            t,
-            ws_ptr,
-            ws_bytes,
-            32,
-            4096,
-            stream,
-        )?;
+        let (lm_in_ptr, lm_rows) = if steps < DSPARK_BLOCK_SIZE {
+            let row_bytes = (self.hidden_size as usize) * 2;
+            let keep_bytes = steps * row_bytes;
+            let src_stride = DSPARK_BLOCK_SIZE * row_bytes;
+            for s in 0..batch_size {
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(&self.d_block_in, s * keep_bytes),
+                    DevicePtr::from_buf_offset(&self.d_block_out_fp16, s * src_stride),
+                    keep_bytes,
+                    stream,
+                )?;
+            }
+            (
+                DevicePtr::from_buf(&self.d_block_in),
+                (batch_size * steps) as i32,
+            )
+        } else {
+            (DevicePtr::from_buf(&self.d_block_out_fp16), t)
+        };
+        self.lm_head
+            .project_logits_only(sess, lm_in_ptr, lm_rows, ws_ptr, ws_bytes, 32, 4096, stream)?;
 
-        // 5 sequential Markov rank-256 transition steps:
-        // Fast path: 1 single 80-CTA persistent kernel launch with inline 1-hop NVLink P2P-LL
+        // `steps` sequential Markov rank-256 transition steps (1..=5):
+        // Fast path: 1 single persistent kernel launch with inline 1-hop NVLink P2P-LL
         // TP4 top-1 exchange (replaces 20 kernel launches + 5x 2-RTT AllGathers!).
         let p2p_ll = self.lm_head.p2p_ll_handle();
+        let steps_i32 = steps as i32;
         if self.tp_size == 1 || p2p_ll.is_some() {
             let p2p_raw = if self.tp_size > 1 {
                 p2p_ll.map_or(ptr::null_mut(), P2pLlHandle::raw)
@@ -516,7 +535,7 @@ impl DeepseekV41Rank {
                     workspace_bytes: dspark.d_markov_state_ws.len(),
                     p2p_ll_handle: p2p_raw,
                     num_seqs: b,
-                    block_size: DSPARK_BLOCK_SIZE as i32,
+                    block_size: steps_i32,
                     local_vocab: self.lm_head.vocab_local,
                     full_vocab: self.vocab_size,
                     vocab_start: self.lm_head.vocab_offset,
@@ -525,7 +544,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         } else {
-            for step in 0..(DSPARK_BLOCK_SIZE as i32) {
+            for step in 0..steps_i32 {
                 ops_spec::spec_markov_step_local_argmax_bf16(
                     &OnecatSpecMarkovDesc {
                         base_logits_fp16: self.lm_head.d_logits.as_ptr(),
@@ -537,7 +556,7 @@ impl DeepseekV41Rank {
                         workspace: ws_ptr.as_mut_ptr(),
                         workspace_bytes: ws_bytes,
                         num_seqs: b,
-                        block_size: DSPARK_BLOCK_SIZE as i32,
+                        block_size: steps_i32,
                         step,
                         local_vocab: self.lm_head.vocab_local,
                         full_vocab: self.vocab_size,
@@ -567,7 +586,7 @@ impl DeepseekV41Rank {
                             .as_typed_mut_ptr::<i32>(),
                         num_seqs: b,
                         tp_size: self.tp_size as i32,
-                        block_size: DSPARK_BLOCK_SIZE as i32,
+                        block_size: steps_i32,
                         step,
                         ..Default::default()
                     },
@@ -579,8 +598,8 @@ impl DeepseekV41Rank {
     }
 
     /// Stages coalesced draft metadata, optionally records `ev_meta_done` right after H2D,
-    /// launches the `DSpark5` draft CUDA Graph (or eager fallback), and enqueues rank-0 async D2H
-    /// WITHOUT calling `stream_sync` (non-zero ranks return immediately to avoid TP4 wakeup skew).
+    /// launches the `DSpark5` draft CUDA Graph (or trimmed `draft_steps` graph / eager fallback),
+    /// and enqueues rank-0 async D2H WITHOUT calling `stream_sync`.
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_enqueue_draft_5(
         &mut self,
@@ -589,12 +608,13 @@ impl DeepseekV41Rank {
         anchor_tokens: &[i32],
         anchor_positions: &[i32],
         state_slots: &[i32],
+        draft_steps: usize,
         stream: OnecatStream,
         ev_meta_done: Option<&Event>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         let actual_b = anchor_tokens.len();
         if actual_b == 0 || self.dspark.is_none() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         if actual_b > DSPARK_MAX_DRAFT_BATCH {
             bail!(
@@ -602,9 +622,22 @@ impl DeepseekV41Rank {
                 DSPARK_MAX_DRAFT_BATCH
             );
         }
+        let req_steps = draft_steps.clamp(1, DSPARK_BLOCK_SIZE);
         let dummy_slot = self.dummy_state_slot;
         let use_bucket = self.dspark_ref()?.draft_runner.select_bucket(actual_b);
         let run_b = use_bucket.unwrap_or(actual_b);
+        let (launch_key, eff_steps) = match use_bucket {
+            Some(b) if req_steps < DSPARK_BLOCK_SIZE => {
+                let tk = dspark_trimmed_graph_key(b, req_steps);
+                if self.dspark_ref()?.draft_runner.has_bucket(tk) {
+                    (Some(tk), req_steps)
+                } else {
+                    (Some(b), DSPARK_BLOCK_SIZE)
+                }
+            }
+            Some(b) => (Some(b), DSPARK_BLOCK_SIZE),
+            None => (None, req_steps),
+        };
 
         {
             let dspark = self.dspark_mut()?;
@@ -641,38 +674,46 @@ impl DeepseekV41Rank {
             }
         }
 
-        if let Some(bucket) = use_bucket {
-            self.dspark_ref()?
-                .draft_runner
-                .launch_bucket(bucket, stream)?;
+        if let Some(key) = launch_key {
+            self.dspark_ref()?.draft_runner.launch_bucket(key, stream)?;
         } else {
-            self.run_dspark_draft_forward_raw(sess, tp_comm, run_b, stream)?;
+            self.run_dspark_draft_forward_raw(sess, tp_comm, run_b, eff_steps, stream)?;
         }
 
         if self.rank == 0 {
-            let out_n = actual_b * DSPARK_BLOCK_SIZE;
+            let out_n = actual_b * eff_steps;
             let dspark = self.dspark_mut()?;
             dspark
                 .d_draft_out
                 .copy_to_host_slice(&mut dspark.h_draft_out[..out_n], stream)?;
-            Ok(out_n)
+            Ok((actual_b, eff_steps))
         } else {
-            Ok(0)
+            Ok((0, 0))
         }
     }
 
-    /// Completes rank-0 DSpark5 draft D2H on `stream` with one single sync and returns `[out_n]`
-    /// drafted token IDs.
+    /// Completes rank-0 DSpark5 draft D2H on `stream` with one single sync and returns
+    /// `[actual_b * 5]` drafted token IDs (zero-padded in unused trailing slots when `eff_steps < 5`).
     pub fn dspark_finish_draft_5_rank0(
         &self,
-        out_n: usize,
+        actual_b: usize,
+        eff_steps: usize,
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
-        if out_n == 0 || self.rank != 0 || self.dspark.is_none() {
+        if actual_b == 0 || eff_steps == 0 || self.rank != 0 || self.dspark.is_none() {
             return Ok(Vec::new());
         }
         ops_mem::stream_sync(stream)?;
-        Ok(self.dspark_ref()?.h_draft_out[..out_n].to_vec())
+        let h = &self.dspark_ref()?.h_draft_out;
+        if eff_steps >= DSPARK_BLOCK_SIZE {
+            return Ok(h[..actual_b * DSPARK_BLOCK_SIZE].to_vec());
+        }
+        let mut out = vec![0i32; actual_b * DSPARK_BLOCK_SIZE];
+        for s in 0..actual_b {
+            out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + eff_steps]
+                .copy_from_slice(&h[s * eff_steps..(s + 1) * eff_steps]);
+        }
+        Ok(out)
     }
 
     /// Runs `DSpark5` synchronously to draft 5 speculative tokens per sequence from
@@ -687,17 +728,18 @@ impl DeepseekV41Rank {
         state_slots: &[i32],
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
-        let out_n = self.dspark_enqueue_draft_5(
+        let (actual_b, eff_steps) = self.dspark_enqueue_draft_5(
             sess,
             tp_comm,
             anchor_tokens,
             anchor_positions,
             state_slots,
+            DSPARK_BLOCK_SIZE,
             stream,
             None,
         )?;
         if self.rank == 0 {
-            self.dspark_finish_draft_5_rank0(out_n, stream)
+            self.dspark_finish_draft_5_rank0(actual_b, eff_steps, stream)
         } else {
             ops_mem::stream_sync(stream)?;
             Ok(Vec::new())

@@ -387,7 +387,7 @@ impl DeepseekV41Rank {
                     .d_draft_meta
                     .copy_from_host_slice(dspark.h_draft_meta.as_slice(), stream)?;
             }
-            self.run_dspark_draft_forward_raw(sess, tp_comm, b, stream)?;
+            self.run_dspark_draft_forward_raw(sess, tp_comm, b, DSPARK_BLOCK_SIZE, stream)?;
             ops_mem::stream_sync(stream)?;
             if let Some(bar) = tp_barrier {
                 bar.wait();
@@ -395,7 +395,7 @@ impl DeepseekV41Rank {
 
             let cap_res = (|| -> Result<()> {
                 self.dspark_ref()?.draft_runner.begin_capture(stream)?;
-                self.run_dspark_draft_forward_raw(sess, tp_comm, b, stream)?;
+                self.run_dspark_draft_forward_raw(sess, tp_comm, b, DSPARK_BLOCK_SIZE, stream)?;
                 self.dspark_ref()?
                     .draft_runner
                     .end_capture_bucket(b, stream)?;
@@ -415,6 +415,69 @@ impl DeepseekV41Rank {
             }
             self.dspark_mut()?.draft_runner.record_captured_bucket(b);
             captured.push(b);
+        }
+
+        // Also capture Track B trimmed `(b, draft_steps)` graphs so high-concurrency dynamic-K
+        // rounds skip unused trailing `lm_head` rows & Markov transition steps!
+        const TRIMMED_SHAPES: [(usize, usize); 9] = [
+            (1, 4),
+            (1, 3),
+            (1, 2),
+            (2, 3),
+            (2, 2),
+            (4, 2),
+            (8, 2),
+            (16, 2),
+            (16, 1),
+        ];
+        for &(b, steps) in &TRIMMED_SHAPES {
+            if !captured.contains(&b) {
+                continue;
+            }
+            let key = super::dspark::dspark_trimmed_graph_key(b, steps);
+            {
+                let dspark = self.dspark_mut()?;
+                for s in 0..b {
+                    dspark.h_draft_meta[DSPARK_META_OFF_SLOTS + s] = dummy_slot;
+                    dspark.h_draft_meta[DSPARK_META_OFF_ANCHORS + s] = 1;
+                    dspark.h_draft_meta[DSPARK_META_OFF_MARKOV_PREV + s] = 0;
+                    for j in 0..DSPARK_BLOCK_SIZE {
+                        dspark.h_draft_meta[DSPARK_META_OFF_TOKENS + s * DSPARK_BLOCK_SIZE + j] =
+                            if j == 0 { 0 } else { DSPARK_NOISE_TOKEN_ID };
+                        dspark.h_draft_meta
+                            [DSPARK_META_OFF_POSITIONS + s * DSPARK_BLOCK_SIZE + j] = 1 + j as i32;
+                    }
+                }
+                dspark
+                    .d_draft_meta
+                    .copy_from_host_slice(dspark.h_draft_meta.as_slice(), stream)?;
+            }
+            self.run_dspark_draft_forward_raw(sess, tp_comm, b, steps, stream)?;
+            ops_mem::stream_sync(stream)?;
+            if let Some(bar) = tp_barrier {
+                bar.wait();
+            }
+            let cap_res = (|| -> Result<()> {
+                self.dspark_ref()?.draft_runner.begin_capture(stream)?;
+                self.run_dspark_draft_forward_raw(sess, tp_comm, b, steps, stream)?;
+                self.dspark_ref()?
+                    .draft_runner
+                    .end_capture_bucket(key, stream)?;
+                Ok(())
+            })();
+            if let Some(bar) = tp_barrier {
+                bar.wait();
+            }
+            if let Err(e) = cap_res {
+                warn!(
+                    rank = self.rank,
+                    bucket = b,
+                    draft_steps = steps,
+                    error = %e,
+                    "DSpark5 trimmed draft CUDA Graph capture failed; using full 5-step graph"
+                );
+                break;
+            }
         }
 
         // Capture `dspark_commit_context_kv` CUDA Graphs keyed directly by token count so every

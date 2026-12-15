@@ -48,6 +48,30 @@ impl DeepseekV41Rank {
         }
     }
 
+    /// Same as `prepare_graph_replay` but launches CPU/IB-peer Engram row gathering asynchronously
+    /// so PP stages overlap Engram fetch with `step_io` H2D and upstream IB recv; caller MUST
+    /// invoke `finish_engram_upload(stream)` right before `graph_cache.launch`.
+    pub fn prepare_graph_replay_async_engram(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.step_image_runs.clear();
+        self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        self.prepare_engram_rows(input, bucket_size, true, stream)?;
+        self.step_io.prepare_decode_graph_replay(
+            input,
+            bucket_size,
+            self.dummy_kv_block,
+            self.block_size,
+            self.dummy_state_slot,
+            |s| s,
+            stream,
+        )
+    }
+
     /// Final PP stage: delayed mHC collapse + RMSNorm -> optional row gather -> `lm_head` -> local argmax.
     fn run_final_stage_lm_head(
         &self,

@@ -156,6 +156,28 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
+    /// Completes any background Engram fetch queued by `prepare_*_async_engram` and enqueues
+    /// the pinned H2D upload into `channel.raw` on `stream` (must run before `graph_cache.launch`).
+    pub fn finish_engram_upload(&self, stream: OnecatStream) -> Result<()> {
+        for channel in &self.engram_channels {
+            let pending = channel
+                .pending
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
+                .take();
+            if let Some(ticket) = pending {
+                wait_engram_ticket_and_upload(
+                    &ticket,
+                    &channel.raw,
+                    &channel.dma_done,
+                    &channel.in_flight_payload,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn run_engram(
         &self,
         sess: &Session,

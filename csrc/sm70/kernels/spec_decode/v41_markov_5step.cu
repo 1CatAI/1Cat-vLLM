@@ -18,12 +18,12 @@
 
 namespace {
 
-constexpr int32_t kMkCtas = 64;
+constexpr int32_t kMkMaxCtas = 120;
 constexpr int32_t kMkMaxR = 16;
 constexpr int32_t kTop1MaxRows = 512;
 constexpr size_t kTop1SlotStrideU4 = 4u * static_cast<size_t>(kTop1MaxRows);
 constexpr size_t kMkStateMinBytes =
-    (32u + 2u * static_cast<size_t>(kMkMaxR) * static_cast<size_t>(kMkCtas)) *
+    (32u + 2u * static_cast<size_t>(kMkMaxR) * static_cast<size_t>(kMkMaxCtas)) *
     sizeof(uint32_t);
 
 struct Tp4Top1BufsPod {
@@ -140,10 +140,10 @@ __device__ __forceinline__ float mk_dot8_h16(float w0, float w1, float w2,
 
 // Persistent 80-CTA cooperative kernel executing all `block_size` (5) Markov
 // transition steps + inline 1-hop NVLink P2P-LL TP4 argmax in ONE launch!
-// R_FIXED in {1, 2, 4} uses bank-free stride-9 FP32 SMEM & pure scalar
-// registers (zero lmem); R_FIXED == 0 handles 5..16 via compact FP16 SMEM.
+// R_FIXED in {1, 2, 4, 8} uses bank-free stride-9 FP32 SMEM & pure scalar
+// registers (zero lmem); R_FIXED == 0 handles 9..16 via compact FP16 SMEM.
 template <int R_FIXED>
-__global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
+__global__ __launch_bounds__(256, 2) void v41_markov_5step_persistent_kernel(
     const __half* __restrict__ base_logits_fp16,
     const __half* __restrict__ markov_embed_fp16,
     const uint16_t* __restrict__ markov_head_bf16,
@@ -151,7 +151,7 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
     int32_t* __restrict__ ctrl, int32_t* __restrict__ prev_tok,
     float* __restrict__ ws_val, int32_t* __restrict__ ws_idx, MkTop1Peers peers,
     int32_t num_seqs, int32_t block_size, int32_t local_vocab,
-    int32_t full_vocab, int32_t vocab_start) {
+    int32_t full_vocab, int32_t vocab_start, int32_t num_ctas) {
   __shared__ union {
     float f[(R_FIXED > 0) ? R_FIXED : 1][32 * 9];
     uint16_t h[(R_FIXED == 0) ? kMkMaxR : 1][256];
@@ -172,9 +172,9 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
   // Snapshot monotonic step_done BEFORE step 0 (100% CUDA Graph safe!).
   const int32_t base_done = mk_ld_vol_i32(ctrl + 1);
   const int32_t v0 = static_cast<int32_t>(
-      (static_cast<int64_t>(cta) * local_vocab) / kMkCtas);
+      (static_cast<int64_t>(cta) * local_vocab) / num_ctas);
   const int32_t v1 = static_cast<int32_t>(
-      (static_cast<int64_t>(cta + 1) * local_vocab) / kMkCtas);
+      (static_cast<int64_t>(cta + 1) * local_vocab) / num_ctas);
   const int64_t seq_logit_stride =
       static_cast<int64_t>(block_size) * local_vocab;
 
@@ -212,9 +212,26 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
 
     // 2. Scan vocab slice [v0, v1), loading BF16 weights ONCE across all R seqs.
     float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
+    float bv4 = -INFINITY, bv5 = -INFINITY, bv6 = -INFINITY, bv7 = -INFINITY;
     int32_t bi0 = INT_MAX, bi1 = INT_MAX, bi2 = INT_MAX, bi3 = INT_MAX;
+    int32_t bi4 = INT_MAX, bi5 = INT_MAX, bi6 = INT_MAX, bi7 = INT_MAX;
     const __half* step_logits =
         base_logits_fp16 + static_cast<int64_t>(step) * local_vocab;
+
+    auto upd_lane0 = [&](int r_idx, float dot, float& bv, int32_t& bi,
+                         int32_t v, int32_t gid) {
+      if (lane == 0) {
+        const float sc =
+            __half2float(__ldg(step_logits +
+                               static_cast<int64_t>(r_idx) * seq_logit_stride +
+                               v)) +
+            dot;
+        if (sc > bv || (sc == bv && gid < bi)) {
+          bv = sc;
+          bi = gid;
+        }
+      }
+    };
 
     for (int32_t v = v0 + warp; v < v1; v += 8) {
       const uint4 wraw = __ldcs(
@@ -232,83 +249,24 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
       const int32_t gid = vocab_start + v;
 
       if constexpr (R_FIXED == 1) {
-        const float dot =
-            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
-        if (lane == 0) {
-          const float sc = __half2float(__ldg(step_logits + v)) + dot;
-          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
-            bv0 = sc;
-            bi0 = gid;
-          }
-        }
+        upd_lane0(0, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]), bv0, bi0, v, gid);
       } else if constexpr (R_FIXED == 2) {
-        const float d0 =
-            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
-        if (lane == 0) {
-          const float sc = __half2float(__ldg(step_logits + v)) + d0;
-          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
-            bv0 = sc;
-            bi0 = gid;
-          }
-        }
-        const float d1 =
-            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[1][emb_base]);
-        if (lane == 0) {
-          const float sc =
-              __half2float(__ldg(step_logits + seq_logit_stride + v)) + d1;
-          if (sc > bv1 || (sc == bv1 && gid < bi1)) {
-            bv1 = sc;
-            bi1 = gid;
-          }
-        }
+        upd_lane0(0, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]), bv0, bi0, v, gid);
+        upd_lane0(1, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[1][emb_base]), bv1, bi1, v, gid);
       } else if constexpr (R_FIXED == 4) {
-        const float d0 =
-            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
-        if (lane == 0) {
-          const float sc = __half2float(__ldg(step_logits + v)) + d0;
-          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
-            bv0 = sc;
-            bi0 = gid;
-          }
-        }
-        if (num_seqs > 1) {
-          const float d1 = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
-                                       &s_emb.f[1][emb_base]);
-          if (lane == 0) {
-            const float sc =
-                __half2float(__ldg(step_logits + seq_logit_stride + v)) + d1;
-            if (sc > bv1 || (sc == bv1 && gid < bi1)) {
-              bv1 = sc;
-              bi1 = gid;
-            }
-          }
-        }
-        if (num_seqs > 2) {
-          const float d2 = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
-                                       &s_emb.f[2][emb_base]);
-          if (lane == 0) {
-            const float sc =
-                __half2float(__ldg(step_logits + 2 * seq_logit_stride + v)) +
-                d2;
-            if (sc > bv2 || (sc == bv2 && gid < bi2)) {
-              bv2 = sc;
-              bi2 = gid;
-            }
-          }
-        }
-        if (num_seqs > 3) {
-          const float d3 = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
-                                       &s_emb.f[3][emb_base]);
-          if (lane == 0) {
-            const float sc =
-                __half2float(__ldg(step_logits + 3 * seq_logit_stride + v)) +
-                d3;
-            if (sc > bv3 || (sc == bv3 && gid < bi3)) {
-              bv3 = sc;
-              bi3 = gid;
-            }
-          }
-        }
+        upd_lane0(0, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]), bv0, bi0, v, gid);
+        if (num_seqs > 1) upd_lane0(1, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[1][emb_base]), bv1, bi1, v, gid);
+        if (num_seqs > 2) upd_lane0(2, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[2][emb_base]), bv2, bi2, v, gid);
+        if (num_seqs > 3) upd_lane0(3, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[3][emb_base]), bv3, bi3, v, gid);
+      } else if constexpr (R_FIXED == 8) {
+        upd_lane0(0, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]), bv0, bi0, v, gid);
+        upd_lane0(1, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[1][emb_base]), bv1, bi1, v, gid);
+        upd_lane0(2, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[2][emb_base]), bv2, bi2, v, gid);
+        upd_lane0(3, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[3][emb_base]), bv3, bi3, v, gid);
+        upd_lane0(4, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[4][emb_base]), bv4, bi4, v, gid);
+        if (num_seqs > 5) upd_lane0(5, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[5][emb_base]), bv5, bi5, v, gid);
+        if (num_seqs > 6) upd_lane0(6, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[6][emb_base]), bv6, bi6, v, gid);
+        if (num_seqs > 7) upd_lane0(7, mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[7][emb_base]), bv7, bi7, v, gid);
       } else {
         for (int r = 0; r < num_seqs; ++r) {
           const float dr = mk_dot8_h16(w0, w1, w2, w3, w4, w5, w6, w7,
@@ -343,6 +301,16 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
           s_wval[warp][3] = bv3;
           s_wid[warp][3] = bi3;
         }
+        if constexpr (R_FIXED >= 8) {
+          s_wval[warp][4] = bv4;
+          s_wid[warp][4] = bi4;
+          s_wval[warp][5] = bv5;
+          s_wid[warp][5] = bi5;
+          s_wval[warp][6] = bv6;
+          s_wid[warp][6] = bi6;
+          s_wval[warp][7] = bv7;
+          s_wid[warp][7] = bi7;
+        }
       }
     }
     __syncthreads();
@@ -361,18 +329,18 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
           mid = id;
         }
       }
-      ws_val[r * kMkCtas + cta] = mv;
-      ws_idx[r * kMkCtas + cta] = mid;
+      ws_val[r * kMkMaxCtas + cta] = mv;
+      ws_idx[r * kMkMaxCtas + cta] = mid;
     }
 
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-      s_is_last = (atomicAdd(ctrl + 0, 1) == kMkCtas - 1);
+      s_is_last = (atomicAdd(ctrl + 0, 1) == num_ctas - 1);
     }
     __syncthreads();
 
-    // 4. Last CTA reduces 80 CTAs + 1-hop NVLink LL TP4 exchange -> draft_out & prev_tok.
+    // 4. Last CTA reduces `num_ctas` CTAs + 1-hop NVLink LL TP4 exchange -> draft_out & prev_tok.
     if (s_is_last) {
       if (tid == 0) {
         mk_st_vol_i32(ctrl + 0, 0);
@@ -385,9 +353,9 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
       for (int r = warp; r < num_seqs; r += 8) {
         float bv = -INFINITY;
         int32_t bi = INT_MAX;
-        for (int c = lane; c < kMkCtas; c += 32) {
-          const float v = __ldcg(ws_val + r * kMkCtas + c);
-          const int32_t id = __ldcg(ws_idx + r * kMkCtas + c);
+        for (int c = lane; c < num_ctas; c += 32) {
+          const float v = __ldcg(ws_val + r * kMkMaxCtas + c);
+          const int32_t id = __ldcg(ws_idx + r * kMkMaxCtas + c);
           if (v > bv || (v == bv && id < bi)) {
             bv = v;
             bi = id;
@@ -523,6 +491,7 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     (void)cudaFuncGetAttributes(&attr, v41_markov_5step_persistent_kernel<1>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_5step_persistent_kernel<2>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_5step_persistent_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, v41_markov_5step_persistent_kernel<8>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_5step_persistent_kernel<0>);
     (void)cudaGetLastError();
     return ONECAT_OK;
@@ -554,11 +523,23 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     peers.has_p2p = 1;
   }
 
+  int sm_count = 80;
+  int dev_id = onecat::detail::unwrap_stream_device(stream);
+  if (dev_id < 0) (void)cudaGetDevice(&dev_id);
+  if (dev_id >= 0) {
+    (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
+                                 dev_id);
+  }
+  const int32_t target_ctas =
+      (sm_count >= 16) ? ((sm_count * 3) / 2) : (sm_count > 0 ? sm_count : 1);
+  const int32_t num_ctas =
+      (target_ctas < kMkMaxCtas) ? target_ctas : kMkMaxCtas;
+
   int32_t* base_i32 = static_cast<int32_t*>(desc->workspace);
   int32_t* ctrl = base_i32;
   int32_t* prev_tok = base_i32 + 2;
   float* ws_val = reinterpret_cast<float*>(base_i32 + 32);
-  int32_t* ws_idx = base_i32 + 32 + kMkMaxR * kMkCtas;
+  int32_t* ws_idx = base_i32 + 32 + kMkMaxR * kMkMaxCtas;
 
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const auto* logits_h = static_cast<const __half*>(desc->base_logits_fp16);
@@ -566,29 +547,35 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
   const auto* head_bf16 = static_cast<const uint16_t*>(desc->markov_head_bf16);
 
   if (num_seqs == 1) {
-    v41_markov_5step_persistent_kernel<1><<<kMkCtas, 256, 0, cu_stream>>>(
+    v41_markov_5step_persistent_kernel<1><<<num_ctas, 256, 0, cu_stream>>>(
         logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
         desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
         desc->block_size, desc->local_vocab, desc->full_vocab,
-        desc->vocab_start);
+        desc->vocab_start, num_ctas);
   } else if (num_seqs == 2) {
-    v41_markov_5step_persistent_kernel<2><<<kMkCtas, 256, 0, cu_stream>>>(
+    v41_markov_5step_persistent_kernel<2><<<num_ctas, 256, 0, cu_stream>>>(
         logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
         desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
         desc->block_size, desc->local_vocab, desc->full_vocab,
-        desc->vocab_start);
+        desc->vocab_start, num_ctas);
   } else if (num_seqs <= 4) {
-    v41_markov_5step_persistent_kernel<4><<<kMkCtas, 256, 0, cu_stream>>>(
+    v41_markov_5step_persistent_kernel<4><<<num_ctas, 256, 0, cu_stream>>>(
         logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
         desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
         desc->block_size, desc->local_vocab, desc->full_vocab,
-        desc->vocab_start);
+        desc->vocab_start, num_ctas);
+  } else if (num_seqs <= 8) {
+    v41_markov_5step_persistent_kernel<8><<<num_ctas, 256, 0, cu_stream>>>(
+        logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
+        desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
+        desc->block_size, desc->local_vocab, desc->full_vocab,
+        desc->vocab_start, num_ctas);
   } else {
-    v41_markov_5step_persistent_kernel<0><<<kMkCtas, 256, 0, cu_stream>>>(
+    v41_markov_5step_persistent_kernel<0><<<num_ctas, 256, 0, cu_stream>>>(
         logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
         desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
         desc->block_size, desc->local_vocab, desc->full_vocab,
-        desc->vocab_start);
+        desc->vocab_start, num_ctas);
   }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_markov_multi_step_bf16");

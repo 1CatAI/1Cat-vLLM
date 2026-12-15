@@ -29,30 +29,17 @@ __device__ __forceinline__ int32_t idx_dcp_filter_block(
 
 __device__ __forceinline__ uint4 idx_dequant_i8x8_to_h2x4(uint2 raw8,
                                                           float scale) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x);
-  const int32_t w1 = static_cast<int32_t>(raw8.y);
-  const float f0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFF)) * scale;
-  const float f1 =
-      static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFF)) * scale;
-  const float f2 =
-      static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)) * scale;
-  const float f3 =
-      static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)) * scale;
-  const float f4 = static_cast<float>(static_cast<int8_t>(w1 & 0xFF)) * scale;
-  const float f5 =
-      static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFF)) * scale;
-  const float f6 =
-      static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)) * scale;
-  const float f7 =
-      static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)) * scale;
-  const half2 h0 = __floats2half2_rn(f0, f1);
-  const half2 h1 = __floats2half2_rn(f2, f3);
-  const half2 h2 = __floats2half2_rn(f4, f5);
-  const half2 h3 = __floats2half2_rn(f6, f7);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
+  const int32_t w0 = static_cast<int32_t>(raw8.x), w1 = static_cast<int32_t>(raw8.y);
+  const half2 h0 = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(w0 & 0xFF)) * scale,
+                                     static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFF)) * scale);
+  const half2 h1 = __floats2half2_rn(static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)) * scale,
+                                     static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)) * scale);
+  const half2 h2 = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(w1 & 0xFF)) * scale,
+                                     static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFF)) * scale);
+  const half2 h3 = __floats2half2_rn(static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)) * scale,
+                                     static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)) * scale);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
 }
 
 __device__ __forceinline__ uint32_t idx_half_to_ordered_u16(__half h) {
@@ -102,6 +89,7 @@ __global__ __launch_bounds__(256, 4) void mla_dcp_compact_blocks_kernel(
   __syncthreads();
 
   for (int32_t base = 0; base < scan_blocks; base += 256) {
+    if (__ldg(seq_bt + base) < 0) break;
     const int32_t lb = base + tid;
     bool take = false;
     if (lb < scan_blocks) {
@@ -290,10 +278,19 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
     for (int32_t tok = t_beg; tok < t_end;) {
       const int32_t cur_seq = __ldg(token_to_seq + tok);
       if (cur_seq != loaded_seq) {
-        __syncthreads();
         const int32_t ocnt = (cur_seq >= 0) ? __ldg(owned_counts + cur_seq) : 0;
         const int32_t total_local = min(ocnt * page_size_comp, score_stride);
-        loaded_valid_cols = max(0, min(kKTile, total_local - col0));
+        const int32_t next_valid = max(0, min(kKTile, total_local - col0));
+        if (next_valid <= 0) {
+          loaded_seq = cur_seq;
+          loaded_valid_cols = 0;
+          do {
+            ++tok;
+          } while (tok < t_end && __ldg(token_to_seq + tok) == cur_seq);
+          continue;
+        }
+        __syncthreads();
+        loaded_valid_cols = next_valid;
         if (tid < kKTile) {
           int32_t gcol = -1;
           if (cur_seq >= 0 && tid < loaded_valid_cols) {

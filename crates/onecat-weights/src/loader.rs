@@ -220,7 +220,7 @@ impl WeightArena {
                     advise_dontneed(&file, file_off, this_len as u64);
                 } else if ple_evict && done + this_len > ple_retain_bytes {
                     // Stream-drop only the over-budget tail so reading large `.1cw` shards never
-                    // displaces resident PLE tables or retained weight pages mid-load.
+                    // displaces resident PLE/Engram tables or retained weight pages mid-load.
                     let evict_start = done.max(ple_retain_bytes);
                     let evict_len = (done + this_len) - evict_start;
                     advise_dontneed(

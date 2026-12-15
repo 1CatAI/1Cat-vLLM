@@ -20,15 +20,16 @@ pub(super) struct MicroBatchSlice {
     pub(super) seq_indices: Vec<usize>,
 }
 
-/// Splits `indices` deterministically into balanced micro-batches when `pp_size > 1 && C >= 4`:
-/// `num_micro_batches = C.min(pp_size.min(4))` so `C=4, PP=4` fills all 4 pipeline stages.
+/// Splits `indices` deterministically into balanced micro-batches when `pp_size > 1 && C >= 2`:
+/// `num_micro_batches = C.min(pp_size.min(4))` so `C=2,3` already overlap across PP stages and
+/// `C >= 4, PP=4` fills all 4 pipeline stages.
 /// Otherwise emits a single micro-batch (`micro_batch_id = 0`) containing all `indices`.
 pub(super) fn plan_micro_batches(indices: &[usize], pp_size: usize) -> Vec<MicroBatchSlice> {
     let c = indices.len();
     if c == 0 {
         return Vec::new();
     }
-    let num_mb = if pp_size > 1 && c >= 4 {
+    let num_mb = if pp_size > 1 && c >= 2 {
         c.min(pp_size.min(4))
     } else {
         1

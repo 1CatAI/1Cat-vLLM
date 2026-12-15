@@ -519,7 +519,7 @@ fn handle_peer_connection(
             out_buf[4..8].copy_from_slice(&(count as u32).to_le_bytes());
             out_buf[8..12].copy_from_slice(&ENGRAM_RESP_ALL_HIT.to_le_bytes());
             let body = &mut out_buf[12..];
-            if count >= 64 {
+            if count >= 512 {
                 gather_pool.install(|| {
                     body.par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
                         .zip(ids.par_iter())

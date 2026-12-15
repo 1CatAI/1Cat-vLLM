@@ -95,7 +95,7 @@ fn micro_batch_partitioning_matches_formula_and_stays_balanced() {
         for c in 1..=16usize {
             let indices: Vec<usize> = (0..c).collect();
             let slices = plan_micro_batches(&indices, pp_size);
-            let expected_mbs = if pp_size > 1 && c >= 4 {
+            let expected_mbs = if pp_size > 1 && c >= 2 {
                 c.min(pp_size.min(4))
             } else {
                 1
