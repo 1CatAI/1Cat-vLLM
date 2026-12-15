@@ -125,7 +125,7 @@ typedef enum OnecatBackendCaps {
   ONECAT_CAP_LORA_BGMV = 1u << 6,
   ONECAT_CAP_MOE_GEGLU = 1u << 7,
   ONECAT_CAP_GREEN_CTX_LANE = 1u << 8,
-  ONECAT_CAP_KV_TQ4_NC = 1u << 9
+  ONECAT_CAP_KV_TQ4_QSA_D256 = 1u << 9
 } OnecatBackendCaps;
 
 typedef struct OnecatBackendInfo {

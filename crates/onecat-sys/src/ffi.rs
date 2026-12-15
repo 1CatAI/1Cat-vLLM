@@ -75,7 +75,7 @@ pub enum OnecatKvCodec {
     ONECAT_KV_INT8_PER_TOKEN_HEAD = 1,
     ONECAT_KV_FP8_E4M3 = 2,
     ONECAT_KV_NVFP4_PLANAR = 3,
-    ONECAT_KV_TQ4_NC = 4,
+    ONECAT_KV_TQ4_QSA_D256 = 4,
 }
 
 #[repr(C)]
@@ -261,7 +261,7 @@ pub enum OnecatBackendCaps {
     ONECAT_CAP_LORA_BGMV = 1 << 6,
     ONECAT_CAP_MOE_GEGLU = 1 << 7,
     ONECAT_CAP_GREEN_CTX_LANE = 1 << 8,
-    ONECAT_CAP_KV_TQ4_NC = 1 << 9,
+    ONECAT_CAP_KV_TQ4_QSA_D256 = 1 << 9,
 }
 
 #[repr(C)]

@@ -446,9 +446,9 @@ pub(super) fn alloc_kv_and_gdn_caches(
     if plan.kv_codec == KvCodecKind::Tq4Nc {
         let info = onecat_ops::runtime::query_backend_info()?;
         let caps = onecat_plan::BackendCapabilities::from_backend_info(&info);
-        if !caps.contains(onecat_plan::BackendCapabilities::KV_TQ4_NC) {
+        if !caps.contains(onecat_plan::BackendCapabilities::KV_TQ4_QSA_D256) {
             bail!(
-                "loaded backend library ({}, abi={}) does not advertise ONECAT_CAP_KV_TQ4_NC; \
+                "loaded backend library ({}, abi={}) does not advertise ONECAT_CAP_KV_TQ4_QSA_D256; \
                  rebuild or update lib1cat_sm70.so before using --kv-codec tq4_nc",
                 info.backend_lib,
                 info.abi_version

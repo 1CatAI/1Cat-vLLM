@@ -5848,7 +5848,7 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   w_tq4.q = d_q_tq4; w_tq4.k = d_k_tq4;
   w_tq4.k_cache = d_kc_tq4; w_tq4.v_cache = d_vc_tq4;
   w_tq4.k_scales = d_ks_tq4; w_tq4.v_scales = d_vs_tq4;
-  w_tq4.kv_codec = ONECAT_KV_TQ4_NC;
+  w_tq4.kv_codec = ONECAT_KV_TQ4_QSA_D256;
   CHECK_OK(onecat_qk_norm_rope_kv_write(&w_tq4, st));
 
   // Read back GPU-written TQ4 cache & scales + post-RoPE Q for independent CPU oracles
@@ -5970,7 +5970,7 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   OnecatPagedAttnDesc pa_tq4 = pa_fp16;
   pa_tq4.q = d_q_tq4; pa_tq4.k_cache = d_kc_tq4; pa_tq4.v_cache = d_vc_tq4;
   pa_tq4.k_scales = d_ks_tq4; pa_tq4.v_scales = d_vs_tq4;
-  pa_tq4.output = d_out_tq4; pa_tq4.kv_codec = ONECAT_KV_TQ4_NC;
+  pa_tq4.output = d_out_tq4; pa_tq4.kv_codec = ONECAT_KV_TQ4_QSA_D256;
   CHECK_OK(onecat_paged_attention(sess, &pa_fp16, st));
   CHECK_OK(onecat_paged_attention(sess, &pa_tq4, st));
   ok &= check_vs_oracle("one_valid_key_v0", 0, 1, 1, false, 0.9999, 5e-3f);
@@ -6021,7 +6021,7 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   OnecatQsaSparseAttnDesc qs_tq4 = qs_fp16;
   qs_tq4.q = d_q_tq4; qs_tq4.k_cache = d_kc_tq4; qs_tq4.v_cache = d_vc_tq4;
   qs_tq4.k_scales = d_ks_tq4; qs_tq4.v_scales = d_vs_tq4;
-  qs_tq4.output = d_out_tq4; qs_tq4.kv_codec = ONECAT_KV_TQ4_NC;
+  qs_tq4.output = d_out_tq4; qs_tq4.kv_codec = ONECAT_KV_TQ4_QSA_D256;
   CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_fp16, st));
   CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_tq4, st));
   ok &= check_vs_oracle("qsa_sparse_splitk_513", 0, 1, kT, false, 0.9999, 5e-3f);
@@ -6046,11 +6046,11 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   CHECK_TRUE(onecat_qsa_sparse_attention(sess, &bad_disc, st) == ONECAT_ERR_UNSUPPORTED,
              "qsa_sparse_attention must reject invalid kv_codec discriminant");
 
-  // Verify backend capability bit ONECAT_CAP_KV_TQ4_NC is advertised
+  // Verify backend capability bit ONECAT_CAP_KV_TQ4_QSA_D256 is advertised
   OnecatBackendInfo binfo{};
   CHECK_OK(onecat_query_backend_info(&binfo));
-  CHECK_TRUE((binfo.caps_mask & ONECAT_CAP_KV_TQ4_NC) != 0u,
-             "lib1cat_sm70.so must advertise ONECAT_CAP_KV_TQ4_NC");
+  CHECK_TRUE((binfo.caps_mask & ONECAT_CAP_KV_TQ4_QSA_D256) != 0u,
+             "lib1cat_sm70.so must advertise ONECAT_CAP_KV_TQ4_QSA_D256");
 
   for (void* p : {d_q_fp16, d_k_fp16, d_q_tq4, d_k_tq4, d_v, d_wn, d_cs,
                   d_pos, d_slots, d_bt, d_seq, d_qsl, d_kc_fp16, d_vc_fp16,
