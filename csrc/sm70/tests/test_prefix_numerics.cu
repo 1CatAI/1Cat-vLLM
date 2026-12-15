@@ -109,22 +109,19 @@ bool check_bound(const char* name, const DiffStats& s, double max_rel_l2,
   return ok;
 }
 
-bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
-  if (dev_count < 2) {
-    std::printf("  [SKIP] Comm h5120_SP vs 1stage_push (requires >= 2 GPUs)\n");
-    return true;
-  }
-  OnecatSession sess[2] = {nullptr, nullptr};
-  OnecatComm comms[2] = {nullptr, nullptr};
-  OnecatStream streams[2] = {nullptr, nullptr};
-  for (int r = 0; r < 2; ++r) {
+bool test_comm_sp_vs_1stage_world(int32_t world) {
+  OnecatSession sess[4] = {};
+  OnecatComm comms[4] = {};
+  OnecatStream streams[4] = {};
+  for (int r = 0; r < world; ++r) {
     EXPECT_OK(onecat_session_create(r, &sess[r]));
     EXPECT_OK(onecat_stream_create(sess[r], 0, &streams[r]));
   }
-  EXPECT_OK(onecat_comm_create_local_p2p(sess, 2, comms));
+  EXPECT_OK(onecat_comm_create_local_p2p(sess, world, comms));
   if (!onecat_comm_has_nvlink_p2p(comms[0])) {
-    std::printf("  [SKIP] Comm h5120_SP vs 1stage_push (NVLink P2P unavailable)\n");
-    for (int r = 0; r < 2; ++r) {
+    std::printf("  [SKIP] Comm TP%d h5120_SP vs 1stage_push (NVLink P2P unavailable)\n",
+                world);
+    for (int r = 0; r < world; ++r) {
       onecat_comm_destroy(comms[r]);
       onecat_stream_destroy(streams[r]);
       onecat_session_destroy(sess[r]);
@@ -135,39 +132,38 @@ bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
   constexpr int32_t kH = 5120;
   constexpr int32_t kMBig = 1024;
   constexpr int32_t kMSm = 64;
-  std::mt19937 rng(123);
+  std::mt19937 rng(123 + world);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_real_distribution<float> wdist(-0.5f, 0.5f);
 
-  std::vector<__half> h0(static_cast<size_t>(kMBig) * kH);
-  std::vector<__half> h1(static_cast<size_t>(kMBig) * kH);
+  std::vector<__half> hr[4];
+  for (int r = 0; r < world; ++r) {
+    hr[r].resize(static_cast<size_t>(kMBig) * kH);
+    for (auto& x : hr[r]) x = __float2half_rn(dist(rng));
+  }
   std::vector<__half> res(static_cast<size_t>(kMBig) * kH);
   std::vector<__half> w(kH);
-  for (size_t i = 0; i < h0.size(); ++i) {
-    h0[i] = __float2half_rn(dist(rng));
-    h1[i] = __float2half_rn(dist(rng));
-    res[i] = __float2half_rn(dist(rng) * 2.5f);
-  }
+  for (auto& x : res) x = __float2half_rn(dist(rng) * 2.5f);
   for (int32_t i = 0; i < kH; ++i) w[i] = __float2half_rn(wdist(rng));
 
-  __half* d_h_sp[2] = {nullptr, nullptr};
-  __half* d_r_sp[2] = {nullptr, nullptr};
-  __half* d_h_1s[2] = {nullptr, nullptr};
-  __half* d_r_1s[2] = {nullptr, nullptr};
-  __half* d_w[2] = {nullptr, nullptr};
-  for (int r = 0; r < 2; ++r) {
+  __half* d_h_sp[4] = {};
+  __half* d_r_sp[4] = {};
+  __half* d_h_1s[4] = {};
+  __half* d_r_1s[4] = {};
+  __half* d_w[4] = {};
+  const size_t tail_off = static_cast<size_t>(kMBig - kMSm) * kH;
+  for (int r = 0; r < world; ++r) {
     EXPECT_CUDA(cudaSetDevice(r));
-    EXPECT_CUDA(cudaMalloc(&d_h_sp[r], h0.size() * 2));
+    EXPECT_CUDA(cudaMalloc(&d_h_sp[r], res.size() * 2));
     EXPECT_CUDA(cudaMalloc(&d_r_sp[r], res.size() * 2));
     EXPECT_CUDA(cudaMalloc(&d_h_1s[r], static_cast<size_t>(kMSm) * kH * 2));
     EXPECT_CUDA(cudaMalloc(&d_r_1s[r], static_cast<size_t>(kMSm) * kH * 2));
     EXPECT_CUDA(cudaMalloc(&d_w[r], static_cast<size_t>(kH) * 2));
-    EXPECT_CUDA(cudaMemcpy(d_h_sp[r], r == 0 ? h0.data() : h1.data(),
-                           h0.size() * 2, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaMemcpy(d_h_sp[r], hr[r].data(), res.size() * 2,
+                           cudaMemcpyHostToDevice));
     EXPECT_CUDA(cudaMemcpy(d_r_sp[r], res.data(), res.size() * 2,
                            cudaMemcpyHostToDevice));
-    const size_t tail_off = static_cast<size_t>(kMBig - kMSm) * kH;
-    EXPECT_CUDA(cudaMemcpy(d_h_1s[r], (r == 0 ? h0.data() : h1.data()) + tail_off,
+    EXPECT_CUDA(cudaMemcpy(d_h_1s[r], hr[r].data() + tail_off,
                            static_cast<size_t>(kMSm) * kH * 2,
                            cudaMemcpyHostToDevice));
     EXPECT_CUDA(cudaMemcpy(d_r_1s[r], res.data() + tail_off,
@@ -175,9 +171,10 @@ bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
                            cudaMemcpyHostToDevice));
     EXPECT_CUDA(cudaMemcpy(d_w[r], w.data(), static_cast<size_t>(kH) * 2,
                            cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaDeviceSynchronize());
   }
 
-  for (int r = 0; r < 2; ++r) {
+  for (int r = 0; r < world; ++r) {
     OnecatCommRmsNormDesc d{};
     d.hidden_inout = d_h_sp[r];
     d.residual_inout = d_r_sp[r];
@@ -188,7 +185,7 @@ bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
     d.gemma_style = true;
     EXPECT_OK(onecat_comm_prefill_push_rs_rms_norm_ag_fp16(comms[r], &d, streams[r]));
   }
-  for (int r = 0; r < 2; ++r) {
+  for (int r = 0; r < world; ++r) {
     OnecatCommRmsNormDesc d{};
     d.hidden_inout = d_h_1s[r];
     d.residual_inout = d_r_1s[r];
@@ -199,32 +196,34 @@ bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
     d.gemma_style = true;
     EXPECT_OK(onecat_comm_1stage_push_rms_norm_fp16(comms[r], &d, streams[r]));
   }
-  for (int r = 0; r < 2; ++r) EXPECT_OK(onecat_stream_sync(streams[r]));
+  for (int r = 0; r < world; ++r) EXPECT_OK(onecat_stream_sync(streams[r]));
 
   std::vector<__half> o_sp0(static_cast<size_t>(kMSm) * kH);
-  std::vector<__half> o_sp1(static_cast<size_t>(kMSm) * kH);
+  std::vector<__half> o_sp_r(static_cast<size_t>(kMSm) * kH);
   std::vector<__half> o_1s0(static_cast<size_t>(kMSm) * kH);
-  const size_t tail_off = static_cast<size_t>(kMBig - kMSm) * kH;
   EXPECT_CUDA(cudaSetDevice(0));
   EXPECT_CUDA(cudaMemcpy(o_sp0.data(), d_h_sp[0] + tail_off, o_sp0.size() * 2,
                          cudaMemcpyDeviceToHost));
   EXPECT_CUDA(cudaMemcpy(o_1s0.data(), d_h_1s[0], o_1s0.size() * 2,
                          cudaMemcpyDeviceToHost));
-  EXPECT_CUDA(cudaSetDevice(1));
-  EXPECT_CUDA(cudaMemcpy(o_sp1.data(), d_h_sp[1] + tail_off, o_sp1.size() * 2,
-                         cudaMemcpyDeviceToHost));
 
   bool ok = true;
-  ok &= check_bound("comm h5120_SP rank0 vs rank1 (1x)",
-                    compare_fp16(o_sp0.data(), o_sp1.data(), o_sp0.size()),
-                    0.0, 0.0);
-  ok &= check_bound("comm h5120_SP(M=1024) vs 1stage(M=64)",
-                    compare_fp16(o_sp0.data(), o_1s0.data(), o_sp0.size()),
+  char lbl[96];
+  for (int r = 1; r < world; ++r) {
+    EXPECT_CUDA(cudaSetDevice(r));
+    EXPECT_CUDA(cudaMemcpy(o_sp_r.data(), d_h_sp[r] + tail_off, o_sp_r.size() * 2,
+                           cudaMemcpyDeviceToHost));
+    std::snprintf(lbl, sizeof(lbl), "comm TP%d h5120_SP rank0 vs rank%d (1x)", world, r);
+    ok &= check_bound(lbl, compare_fp16(o_sp0.data(), o_sp_r.data(), o_sp0.size()),
+                      0.0, 0.0);
+  }
+  std::snprintf(lbl, sizeof(lbl), "comm TP%d h5120_SP(1024) vs 1stage(64)", world);
+  ok &= check_bound(lbl, compare_fp16(o_sp0.data(), o_1s0.data(), o_sp0.size()),
                     1e-4, 2e-3);
 
   // 128 back-to-back calls (64 layers x 2 norms) verify zero inter-call race on M=1008.
   for (int iter = 0; iter < 128; ++iter) {
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < world; ++r) {
       OnecatCommRmsNormDesc d{};
       d.hidden_inout = d_h_sp[r];
       d.residual_inout = d_r_sp[r];
@@ -236,19 +235,21 @@ bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
       EXPECT_OK(onecat_comm_prefill_push_rs_rms_norm_ag_fp16(comms[r], &d, streams[r]));
     }
   }
-  for (int r = 0; r < 2; ++r) EXPECT_OK(onecat_stream_sync(streams[r]));
-  std::vector<__half> stress0(1008u * kH), stress1(1008u * kH);
+  for (int r = 0; r < world; ++r) EXPECT_OK(onecat_stream_sync(streams[r]));
+  std::vector<__half> stress0(1008u * kH), stress_r(1008u * kH);
   EXPECT_CUDA(cudaSetDevice(0));
   EXPECT_CUDA(cudaMemcpy(stress0.data(), d_h_sp[0], stress0.size() * 2,
                          cudaMemcpyDeviceToHost));
-  EXPECT_CUDA(cudaSetDevice(1));
-  EXPECT_CUDA(cudaMemcpy(stress1.data(), d_h_sp[1], stress1.size() * 2,
-                         cudaMemcpyDeviceToHost));
-  ok &= check_bound("comm h5120_SP(M=1008) 128x rank0==rank1",
-                    compare_fp16(stress0.data(), stress1.data(), stress0.size()),
-                    0.0, 0.0);
+  for (int r = 1; r < world; ++r) {
+    EXPECT_CUDA(cudaSetDevice(r));
+    EXPECT_CUDA(cudaMemcpy(stress_r.data(), d_h_sp[r], stress_r.size() * 2,
+                           cudaMemcpyDeviceToHost));
+    std::snprintf(lbl, sizeof(lbl), "comm TP%d h5120_SP(1008) 128x r0==r%d", world, r);
+    ok &= check_bound(lbl, compare_fp16(stress0.data(), stress_r.data(), stress0.size()),
+                      0.0, 0.0);
+  }
 
-  for (int r = 0; r < 2; ++r) {
+  for (int r = 0; r < world; ++r) {
     EXPECT_CUDA(cudaSetDevice(r));
     cudaFree(d_h_sp[r]);
     cudaFree(d_r_sp[r]);
@@ -262,12 +263,26 @@ bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
   return ok;
 }
 
-bool test_paged_attn_v37_vs_bm96_bounds(OnecatSession sess,
-                                        OnecatStream stream) {
-  constexpr int32_t kNqh = 12, kNkvh = 2, kHd = 256, kBs = 16;
+bool test_comm_sp_vs_1stage_bounds(int32_t dev_count) {
+  if (dev_count < 2) {
+    std::printf("  [SKIP] Comm h5120_SP vs 1stage_push (requires >= 2 GPUs)\n");
+    return true;
+  }
+  bool ok = test_comm_sp_vs_1stage_world(2);
+  if (dev_count >= 4) {
+    ok &= test_comm_sp_vs_1stage_world(4);
+  }
+  return ok;
+}
+
+bool test_paged_attn_v37_vs_bm96_for_heads(OnecatSession sess,
+                                           OnecatStream stream,
+                                           int32_t kNqh, int32_t kNkvh,
+                                           const char* tp_tag) {
+  constexpr int32_t kHd = 256, kBs = 16;
   constexpr int32_t kKvLen = 1072, kNblk = kKvLen / kBs;
   constexpr int32_t kQBig = 64, kQSm = 48;
-  std::mt19937 rng(456);
+  std::mt19937 rng(456 + kNkvh);
   std::uniform_real_distribution<float> qdist(-2.0f, 2.0f);
   std::uniform_int_distribution<int> idist(-127, 127);
   std::uniform_real_distribution<float> sdist(0.01f, 0.06f);
@@ -371,9 +386,9 @@ bool test_paged_attn_v37_vs_bm96_bounds(OnecatSession sess,
     EXPECT_CUDA(cudaMemcpy(ob.data(), d_ob, ob.size() * 2, cudaMemcpyDeviceToHost));
     EXPECT_CUDA(cudaMemcpy(os.data(), d_os, os.size() * 2, cudaMemcpyDeviceToHost));
     const size_t off = static_cast<size_t>(kQBig - kQSm) * kNqh * kHd;
-    const char* label = (codec == ONECAT_KV_FP16)
-                            ? "paged_attn FP16 v37(q=64) vs bm96(q=48)"
-                            : "paged_attn INT8 v37(q=64) vs bm96(q=48)";
+    char label[96];
+    std::snprintf(label, sizeof(label), "paged_attn %s %s v37(64) vs bm96(48)",
+                  tp_tag, (codec == ONECAT_KV_FP16) ? "FP16" : "INT8");
     ok &= check_bound(label, compare_fp16(ob.data() + off, os.data(), os.size()),
                       5e-4, 1e-2);
   }
@@ -385,12 +400,21 @@ bool test_paged_attn_v37_vs_bm96_bounds(OnecatSession sess,
   return ok;
 }
 
-bool test_gdn_wy_cross_chunk_split_bounds(OnecatSession sess,
-                                          OnecatStream stream) {
-  constexpr int32_t kNkh = 8, kNvh = 24, kKd = 128, kVd = 128, kCk = 4;
+bool test_paged_attn_v37_vs_bm96_bounds(OnecatSession sess,
+                                        OnecatStream stream) {
+  bool ok = true;
+  ok &= test_paged_attn_v37_vs_bm96_for_heads(sess, stream, 12, 2, "TP2");
+  ok &= test_paged_attn_v37_vs_bm96_for_heads(sess, stream, 6, 1, "TP4");
+  return ok;
+}
+
+bool test_gdn_wy_cross_chunk_for_heads(OnecatSession sess, OnecatStream stream,
+                                       int32_t kNkh, int32_t kNvh,
+                                       const char* tp_tag) {
+  constexpr int32_t kKd = 128, kVd = 128, kCk = 4;
   constexpr int32_t kT = 1072;
-  constexpr int32_t kQkvDim = 2 * kNkh * kKd + kNvh * kVd;
-  std::mt19937 rng(789);
+  const int32_t kQkvDim = 2 * kNkh * kKd + kNvh * kVd;
+  std::mt19937 rng(789 + kNvh);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
   std::vector<__half> qkv(static_cast<size_t>(kT) * kQkvDim);
@@ -506,103 +530,137 @@ bool test_gdn_wy_cross_chunk_split_bounds(OnecatSession sess,
 
   const size_t row_elems = static_cast<size_t>(kNvh) * kVd;
   bool ok = true;
-  ok &= check_bound("GDN sub-64 out: (48) vs (16+32) exact",
-                    compare_fp16(o48.data(), o1632.data(), 48u * row_elems),
+  char lbl[96];
+  std::snprintf(lbl, sizeof(lbl), "GDN %s sub-64 out: (48) vs (16+32)", tp_tag);
+  ok &= check_bound(lbl, compare_fp16(o48.data(), o1632.data(), 48u * row_elems), 0.0, 0.0);
+  std::snprintf(lbl, sizeof(lbl), "GDN %s sub-64 out: (48) vs (32+16)", tp_tag);
+  ok &= check_bound(lbl, compare_fp16(o48.data(), o3216.data(), 48u * row_elems), 0.0, 0.0);
+  std::snprintf(lbl, sizeof(lbl), "GDN %s sub-64 state: (48) vs (16+32)", tp_tag);
+  ok &= check_bound(lbl, compare_f32(s48.data(), s1632.data(), s48.size()), 0.0, 0.0);
+  std::snprintf(lbl, sizeof(lbl), "GDN %s sub-64 state: (48) vs (32+16)", tp_tag);
+  ok &= check_bound(lbl, compare_f32(s48.data(), s3216.data(), s48.size()), 0.0, 0.0);
+  std::snprintf(lbl, sizeof(lbl), "GDN %s WY (1024+48) vs (1008+64) @1007", tp_tag);
+  ok &= check_bound(lbl, compare_fp16(o_cold.data() + 1007u * row_elems,
+                                      o_warm.data() + 1007u * row_elems, row_elems),
                     0.0, 0.0);
-  ok &= check_bound("GDN sub-64 out: (48) vs (32+16) exact",
-                    compare_fp16(o48.data(), o3216.data(), 48u * row_elems),
-                    0.0, 0.0);
-  ok &= check_bound("GDN sub-64 state: (48) vs (16+32) exact",
-                    compare_f32(s48.data(), s1632.data(), s48.size()),
-                    0.0, 0.0);
-  ok &= check_bound("GDN sub-64 state: (48) vs (32+16) exact",
-                    compare_f32(s48.data(), s3216.data(), s48.size()),
-                    0.0, 0.0);
-  ok &= check_bound("gdn WY (1024+48) vs (1008+64) tok=1007",
-                    compare_fp16(o_cold.data() + 1007u * row_elems,
-                                 o_warm.data() + 1007u * row_elems, row_elems),
-                    0.0, 0.0);
-  ok &= check_bound("gdn WY (1024+48) vs (1008+64) ssm_state",
-                    compare_f32(s_cold.data(), s_warm.data(), s_cold.size()),
+  std::snprintf(lbl, sizeof(lbl), "GDN %s WY (1024+48) vs (1008+64) state", tp_tag);
+  ok &= check_bound(lbl, compare_f32(s_cold.data(), s_warm.data(), s_cold.size()),
                     5e-4, 1e-3);
-  ok &= check_bound("gdn WY (1024+48) vs (1008+64) tail[1008..1072)",
-                    compare_fp16(o_cold.data() + 1008u * row_elems,
-                                 o_warm.data() + 1008u * row_elems,
-                                 64u * row_elems),
+  std::snprintf(lbl, sizeof(lbl), "GDN %s WY (1024+48) vs (1008+64) tail", tp_tag);
+  ok &= check_bound(lbl, compare_fp16(o_cold.data() + 1008u * row_elems,
+                                      o_warm.data() + 1008u * row_elems,
+                                      64u * row_elems),
                     1e-3, 5e-3);
-  ok &= check_bound("gdn WY (1008+64) vs seq FP32 tail[1008..1072)",
-                    compare_fp16(o_ref.data() + 1008u * row_elems,
-                                 o_warm.data() + 1008u * row_elems,
-                                 64u * row_elems),
+  std::snprintf(lbl, sizeof(lbl), "GDN %s WY (1008+64) vs seq FP32 tail", tp_tag);
+  ok &= check_bound(lbl, compare_fp16(o_ref.data() + 1008u * row_elems,
+                                      o_warm.data() + 1008u * row_elems,
+                                      64u * row_elems),
                     1e-3, 5e-3);
+  return ok;
+}
+
+bool test_gdn_wy_cross_chunk_split_bounds(OnecatSession sess,
+                                          OnecatStream stream) {
+  bool ok = true;
+  ok &= test_gdn_wy_cross_chunk_for_heads(sess, stream, 8, 24, "TP2");
+  ok &= test_gdn_wy_cross_chunk_for_heads(sess, stream, 4, 12, "TP4");
   return ok;
 }
 
 bool test_nvfp4_qpn2_cublaslt_vs_tiled_bounds(OnecatSession sess,
                                               OnecatStream stream) {
-  constexpr int32_t kMBig = 1024, kMSm = 64, kN = 5120, kK = 5120;
-  const size_t raw_c_bytes = static_cast<size_t>(kN) * (kK / 2);
-  const size_t raw_s_bytes = static_cast<size_t>(kN) * (kK / 16);
+  struct Shape {
+    int32_t n;
+    int32_t k;
+    const char* tag;
+  };
+  // Covers both TP2 (5120x5120) and TP4 QUASAR-27B shapes where unmasked
+  // cuBLASLt NN heuristics previously selected splitK=2..3 INPLACE FP16
+  // reduction (~100x worse relL2 and M=1024 vs M=1072 divergence).
+  const Shape shapes[] = {
+      {5120, 5120, "nvfp4 QPN2 5120x5120"},
+      {4096, 5120, "nvfp4 QPN2 TP4 gdn_qkvz 4096x5120"},
+      {3584, 5120, "nvfp4 QPN2 TP4 full_qkvg 3584x5120"},
+      {5120, 1536, "nvfp4 QPN2 TP4 o_proj 5120x1536"},
+      {5120, 4352, "nvfp4 QPN2 TP4 down_proj 5120x4352"},
+  };
+  constexpr int32_t kMaxM = 1072, kM1024 = 1024, kM1008 = 1008, kMSm = 64;
+  void* d_ws = nullptr;
+  EXPECT_CUDA(cudaSetDevice(0));
+  EXPECT_CUDA(cudaMalloc(&d_ws, 128u << 20));
+
+  bool ok = true;
   std::mt19937 rng(321);
   std::uniform_int_distribution<int> cdist(0, 255);
   std::uniform_int_distribution<int> sdist(0x30, 0x3F);
   std::uniform_real_distribution<float> adist(-2.0f, 2.0f);
 
-  std::vector<uint8_t> raw_c(raw_c_bytes), raw_s(raw_s_bytes);
-  std::vector<__half> a_big(static_cast<size_t>(kMBig) * kK);
-  for (auto& b : raw_c) b = static_cast<uint8_t>(cdist(rng));
-  for (auto& b : raw_s) b = static_cast<uint8_t>(sdist(rng));
-  for (auto& h : a_big) h = __float2half_rn(adist(rng));
+  for (const Shape& sh : shapes) {
+    const size_t raw_c_bytes = static_cast<size_t>(sh.n) * (sh.k / 2);
+    const size_t raw_s_bytes = static_cast<size_t>(sh.n) * (sh.k / 16);
+    std::vector<uint8_t> raw_c(raw_c_bytes), raw_s(raw_s_bytes);
+    std::vector<__half> a_all(static_cast<size_t>(kMaxM) * sh.k);
+    for (auto& b : raw_c) b = static_cast<uint8_t>(cdist(rng));
+    for (auto& b : raw_s) b = static_cast<uint8_t>(sdist(rng));
+    for (auto& h : a_all) h = __float2half_rn(adist(rng));
 
-  uint8_t *d_rc = nullptr, *d_rs = nullptr, *d_qc = nullptr, *d_qs = nullptr;
-  __half *d_a = nullptr, *d_ob = nullptr, *d_os = nullptr;
-  void* d_ws = nullptr;
-  EXPECT_CUDA(cudaSetDevice(0));
-  EXPECT_CUDA(cudaMalloc(&d_rc, raw_c_bytes));
-  EXPECT_CUDA(cudaMalloc(&d_rs, raw_s_bytes));
-  EXPECT_CUDA(cudaMalloc(&d_qc, raw_c_bytes));
-  EXPECT_CUDA(cudaMalloc(&d_qs, raw_s_bytes));
-  EXPECT_CUDA(cudaMalloc(&d_a, a_big.size() * 2));
-  EXPECT_CUDA(cudaMalloc(&d_ob, static_cast<size_t>(kMBig) * kN * 2));
-  EXPECT_CUDA(cudaMalloc(&d_os, static_cast<size_t>(kMSm) * kN * 2));
-  EXPECT_CUDA(cudaMalloc(&d_ws, 128u << 20));
-  EXPECT_CUDA(cudaMemcpy(d_rc, raw_c.data(), raw_c_bytes, cudaMemcpyHostToDevice));
-  EXPECT_CUDA(cudaMemcpy(d_rs, raw_s.data(), raw_s_bytes, cudaMemcpyHostToDevice));
-  EXPECT_CUDA(cudaMemcpy(d_a, a_big.data(), a_big.size() * 2, cudaMemcpyHostToDevice));
+    uint8_t *d_rc = nullptr, *d_rs = nullptr, *d_qc = nullptr, *d_qs = nullptr;
+    __half *d_a = nullptr, *d_out = nullptr;
+    EXPECT_CUDA(cudaMalloc(&d_rc, raw_c_bytes));
+    EXPECT_CUDA(cudaMalloc(&d_rs, raw_s_bytes));
+    EXPECT_CUDA(cudaMalloc(&d_qc, raw_c_bytes));
+    EXPECT_CUDA(cudaMalloc(&d_qs, raw_s_bytes));
+    EXPECT_CUDA(cudaMalloc(&d_a, a_all.size() * 2));
+    EXPECT_CUDA(cudaMalloc(&d_out, static_cast<size_t>(kMaxM) * sh.n * 2));
+    EXPECT_CUDA(cudaMemcpy(d_rc, raw_c.data(), raw_c_bytes, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaMemcpy(d_rs, raw_s.data(), raw_s_bytes, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaMemcpy(d_a, a_all.data(), a_all.size() * 2, cudaMemcpyHostToDevice));
+    EXPECT_CUDA(cudaDeviceSynchronize());
+    EXPECT_OK(onecat_repack_nvfp4_to_qpn2(sess, d_rc, d_rs, d_qc, d_qs, sh.n, sh.k, stream));
 
-  EXPECT_OK(onecat_repack_nvfp4_to_qpn2(sess, d_rc, d_rs, d_qc, d_qs, kN, kK, stream));
-  OnecatGemmNvfp4Desc db{};
-  db.input = d_a;
-  db.weight_codes = d_qc;
-  db.weight_scales = d_qs;
-  db.global_scale_host = 0.01f;
-  db.output = d_ob;
-  db.workspace = d_ws;
-  db.workspace_bytes = 128u << 20;
-  db.m = kMBig;
-  db.n = kN;
-  db.k = kK;
-  db.layout = ONECAT_LAYOUT_NVFP4_QPN2;
-  EXPECT_OK(onecat_gemm_nvfp4(sess, &db, stream));
+    auto run_head64 = [&](int32_t m, std::vector<__half>& dst) -> bool {
+      OnecatGemmNvfp4Desc d{};
+      d.input = d_a;
+      d.weight_codes = d_qc;
+      d.weight_scales = d_qs;
+      d.global_scale_host = 0.01f;
+      d.output = d_out;
+      d.workspace = d_ws;
+      d.workspace_bytes = 128u << 20;
+      d.m = m;
+      d.n = sh.n;
+      d.k = sh.k;
+      d.layout = ONECAT_LAYOUT_NVFP4_QPN2;
+      EXPECT_OK(onecat_gemm_nvfp4(sess, &d, stream));
+      EXPECT_OK(onecat_stream_sync(stream));
+      dst.resize(static_cast<size_t>(kMSm) * sh.n);
+      EXPECT_CUDA(cudaMemcpy(dst.data(), d_out, dst.size() * 2, cudaMemcpyDeviceToHost));
+      return true;
+    };
 
-  OnecatGemmNvfp4Desc ds = db;
-  ds.input = d_a + static_cast<size_t>(kMBig - kMSm) * kK;
-  ds.output = d_os;
-  ds.m = kMSm;
-  EXPECT_OK(onecat_gemm_nvfp4(sess, &ds, stream));
-  EXPECT_OK(onecat_stream_sync(stream));
+    std::vector<__half> o64, o1008, o1024, o1072;
+    if (!run_head64(kMSm, o64) || !run_head64(kM1008, o1008) ||
+        !run_head64(kM1024, o1024) || !run_head64(kMaxM, o1072)) {
+      cudaFree(d_rc); cudaFree(d_rs); cudaFree(d_qc); cudaFree(d_qs);
+      cudaFree(d_a); cudaFree(d_out); cudaFree(d_ws);
+      return false;
+    }
 
-  std::vector<__half> ob(static_cast<size_t>(kMSm) * kN);
-  std::vector<__half> os(static_cast<size_t>(kMSm) * kN);
-  EXPECT_CUDA(cudaMemcpy(ob.data(), d_ob + static_cast<size_t>(kMBig - kMSm) * kN,
-                         ob.size() * 2, cudaMemcpyDeviceToHost));
-  EXPECT_CUDA(cudaMemcpy(os.data(), d_os, os.size() * 2, cudaMemcpyDeviceToHost));
+    char label[96];
+    std::snprintf(label, sizeof(label), "%s 1024 vs 1008", sh.tag);
+    ok &= check_bound(label, compare_fp16(o1024.data(), o1008.data(), o64.size()), 0.0, 0.0);
+    std::snprintf(label, sizeof(label), "%s 1024 vs 1072", sh.tag);
+    ok &= check_bound(label, compare_fp16(o1024.data(), o1072.data(), o64.size()), 0.0, 0.0);
+    // Strict FP32-accum bound: catches any CUBLASLT_REDUCTION_SCHEME_INPLACE
+    // FP16 split-K regression (~3.3e-4 relL2) with >6x safety margin while
+    // permitting normal 1-ULP FP16 rounding (0.0078125 at |x| in [8, 16)).
+    std::snprintf(label, sizeof(label), "%s 1024 vs tiled(64)", sh.tag);
+    ok &= check_bound(label, compare_fp16(o1024.data(), o64.data(), o64.size()), 5e-5, 1e-2);
 
-  const bool ok = check_bound("nvfp4 QPN2 cuBLASLt(1024) vs tiled(64)",
-                              compare_fp16(ob.data(), os.data(), os.size()),
-                              1e-3, 1.5e-2);
-  cudaFree(d_rc); cudaFree(d_rs); cudaFree(d_qc); cudaFree(d_qs);
-  cudaFree(d_a); cudaFree(d_ob); cudaFree(d_os); cudaFree(d_ws);
+    cudaFree(d_rc); cudaFree(d_rs); cudaFree(d_qc); cudaFree(d_qs);
+    cudaFree(d_a); cudaFree(d_out);
+  }
+  cudaFree(d_ws);
   return ok;
 }
 

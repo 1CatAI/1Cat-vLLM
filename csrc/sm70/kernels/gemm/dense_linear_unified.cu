@@ -108,6 +108,7 @@ OnecatStatus launch_ba_tail(OnecatSession sess, const OnecatDenseLinearExDesc* d
   ba_desc.alpha = 1.0f;
   ba_desc.beta = 0.0f;
   ba_desc.out_fp32 = false;
+  ba_desc.accumulate_fp32 = true;
   return onecat_gemm_fp16(sess, &ba_desc, stream);
 }
 
@@ -725,6 +726,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
         fd.alpha = 1.0f;
         fd.beta = 0.0f;
         fd.out_fp32 = false;
+        fd.accumulate_fp32 = true;
         st = onecat_gemm_fp16(sess, &fd, stream);
       } else {
         OnecatGemmBf16Desc bd{};
