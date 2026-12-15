@@ -788,17 +788,3 @@ impl Drop for OnecatEngine {
         self.shutdown();
     }
 }
-
-/// Derives HuggingFace `mrope_position_deltas = max_coord + 1 - seq_len` from prompt 3D M-RoPE
-/// coordinates for backward-compatible callers of `submit_multimodal_mrope`.
-fn derive_mrope_position_delta(positions: &[[i32; 3]]) -> i32 {
-    if positions.is_empty() {
-        return 0;
-    }
-    let max_coord = positions
-        .iter()
-        .flat_map(|p| p.iter().copied())
-        .max()
-        .unwrap_or(0);
-    max_coord + 1 - positions.len() as i32
-}
