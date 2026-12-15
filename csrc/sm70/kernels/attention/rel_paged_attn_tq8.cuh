@@ -99,10 +99,17 @@ __global__ __launch_bounds__(kRelThreads, 2) void rel_paged_attn_d128_gqa_tq8_ke
     const int32_t g = qi - tq * kv_group;
     const int32_t th = (q_start + tq) * num_q_heads + (qh_base + g);
     const half* q_row = q_in + static_cast<int64_t>(th) * 128LL;
-    s_q[qi][lane + 0] = __float2half_rn(__half2float(q_row[lane + 0]) * softmax_scale);
-    s_q[qi][lane + 32] = __float2half_rn(__half2float(q_row[lane + 32]) * softmax_scale);
-    s_q[qi][lane + 64] = __float2half_rn(__half2float(q_row[lane + 64]) * softmax_scale);
-    s_q[qi][lane + 96] = __float2half_rn(__half2float(q_row[lane + 96]) * softmax_scale);
+    float qv0 = __half2float(q_row[lane + 0]) * softmax_scale;
+    float qv1 = __half2float(q_row[lane + 32]) * softmax_scale;
+    float qv2 = __half2float(q_row[lane + 64]) * softmax_scale;
+    float qv3 = __half2float(q_row[lane + 96]) * softmax_scale;
+    if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+      onecat::sm70::tq4_d128::fwht128_warp_ortho(qv0, qv1, qv2, qv3);
+    }
+    s_q[qi][lane + 0] = __float2half_rn(qv0);
+    s_q[qi][lane + 32] = __float2half_rn(qv1);
+    s_q[qi][lane + 64] = __float2half_rn(qv2);
+    s_q[qi][lane + 96] = __float2half_rn(qv3);
     if (use_rel && lane < d_rel && lane < kMaxDRel) {
       s_r[qi][lane] = __half2float(r_in[static_cast<int64_t>(th) * d_rel + lane]);
     }
@@ -226,6 +233,9 @@ __global__ __launch_bounds__(kRelThreads, 2) void rel_paged_attn_d128_gqa_tq8_ke
       float v1 = o1[r] * inv_l;
       float v2 = o2[r] * inv_l;
       float v3 = o3[r] * inv_l;
+      if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+        onecat::sm70::tq4_d128::fwht128_warp_ortho(v0, v1, v2, v3);
+      }
       if (num_splits == 1) {
         const float sink_fac =
             (sinks != nullptr) ? sigmoid_f32(lse - __half2float(sinks[th]))
@@ -308,6 +318,9 @@ inline OnecatStatus launch_rel_gqa_tq8(
           desc, o_part, lse_part, block_shift, num_splits, cu_stream);
     case ONECAT_KV_FP8_E4M3:
       return launch_rel_gqa_tq8_typed<ONECAT_KV_FP8_E4M3>(
+          desc, o_part, lse_part, block_shift, num_splits, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      return launch_rel_gqa_tq8_typed<ONECAT_KV_TQ4_NC>(
           desc, o_part, lse_part, block_shift, num_splits, cu_stream);
     default:
       onecat::detail::set_last_error(

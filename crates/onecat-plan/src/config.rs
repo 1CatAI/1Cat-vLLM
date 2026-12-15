@@ -13,6 +13,7 @@ pub enum KvCodecKind {
     Int8PerTokenHead,
     Fp8E4m3,
     Nvfp4Planar,
+    Tq4Nc,
 }
 
 impl KvCodecKind {
@@ -22,22 +23,23 @@ impl KvCodecKind {
             Self::Int8PerTokenHead => OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD,
             Self::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
             Self::Nvfp4Planar => OnecatKvCodec::ONECAT_KV_NVFP4_PLANAR,
+            Self::Tq4Nc => OnecatKvCodec::ONECAT_KV_TQ4_NC,
         }
     }
 
     pub fn bytes_per_elem_x2(self) -> usize {
-        // Numerator over 2 (so FP16 = 4/2 = 2B, INT8/FP8 = 2/2 = 1B, NVFP4 = 1/2 = 0.5B).
+        // Numerator over 2 (so FP16 = 4/2 = 2B, INT8/FP8 = 2/2 = 1B, NVFP4/TQ4 = 1/2 = 0.5B).
         match self {
             Self::Fp16 => 4,
             Self::Int8PerTokenHead | Self::Fp8E4m3 => 2,
-            Self::Nvfp4Planar => 1,
+            Self::Nvfp4Planar | Self::Tq4Nc => 1,
         }
     }
 
     pub fn has_scales(self) -> bool {
         matches!(
             self,
-            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Nvfp4Planar
+            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Nvfp4Planar | Self::Tq4Nc
         )
     }
 
@@ -47,6 +49,7 @@ impl KvCodecKind {
             Self::Int8PerTokenHead => "int8_per_token_head",
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::Nvfp4Planar => "nvfp4_planar",
+            Self::Tq4Nc => "tq4_nc",
         }
     }
 
@@ -56,8 +59,11 @@ impl KvCodecKind {
             "int8" | "int8_per_token_head" | "i8" => Ok(Self::Int8PerTokenHead),
             "fp8" | "fp8_e4m3" | "e4m3" => Ok(Self::Fp8E4m3),
             "nvfp4" | "nvfp4_planar" | "fp4" => Ok(Self::Nvfp4Planar),
+            "tq4" | "tq4_nc" | "turboquant" => Ok(Self::Tq4Nc),
             other => {
-                anyhow::bail!("unsupported kv_codec '{other}' (expected fp16, int8, fp8, nvfp4)")
+                anyhow::bail!(
+                    "unsupported kv_codec '{other}' (expected fp16, int8, fp8, nvfp4, tq4_nc)"
+                )
             }
         }
     }

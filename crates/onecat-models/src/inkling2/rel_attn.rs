@@ -212,23 +212,25 @@ impl Inkling2Rank {
         }
 
         // 4. Fused per-head K L2-clip + param-free V RMSNorm + paged KV cache write (for pass `pass_idx`).
-        let (kv, slot_mapping_ptr, block_table_ptr) = if rel.is_local && rel.sliding_window > 0 {
-            let swa = self
-                .swa_ring
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Inkling2Rank missing SWA ring for local layer"))?;
-            (
-                swa.arena.layer(rel.kv_layer_idx(pass_idx)),
-                swa.d_slot_mapping_ptr(),
-                swa.d_block_table_ptr(),
-            )
-        } else {
-            (
-                self.kv_arena.layer(rel.kv_layer_idx(pass_idx)),
-                self.step_io.d_slot_mapping.as_ptr() as *const i32,
-                self.step_io.d_block_table.as_ptr() as *const i32,
-            )
-        };
+        let (kv, slot_mapping_ptr, block_table_ptr, kv_codec) =
+            if rel.is_local && rel.sliding_window > 0 {
+                let swa = self.swa_ring.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("Inkling2Rank missing SWA ring for local layer")
+                })?;
+                (
+                    swa.arena.layer(rel.kv_layer_idx(pass_idx)),
+                    swa.d_slot_mapping_ptr(),
+                    swa.d_block_table_ptr(),
+                    swa.arena.kv_codec,
+                )
+            } else {
+                (
+                    self.kv_arena.layer(rel.kv_layer_idx(pass_idx)),
+                    self.step_io.d_slot_mapping.as_ptr() as *const i32,
+                    self.step_io.d_block_table.as_ptr() as *const i32,
+                    self.kv_arena.kv_codec,
+                )
+            };
         ops_attention::attn_kv_clip_norm_write(
             &OnecatKvClipNormWriteDesc {
                 k: self.d_k.as_ptr(),
@@ -245,7 +247,7 @@ impl Inkling2Rank {
                 qk_clip_threshold: self.qk_l2_clip_threshold,
                 eps: self.rms_eps,
                 normalize_v_no_gamma: self.use_value_norm_no_gamma,
-                kv_codec: self.kv_arena.kv_codec,
+                kv_codec,
             },
             stream,
         )?;
@@ -295,7 +297,7 @@ impl Inkling2Rank {
                 block_size: self.kv_arena.block_size,
                 sliding_window: rel.sliding_window,
                 softmax_scale,
-                kv_codec: self.kv_arena.kv_codec,
+                kv_codec,
             },
             stream,
         )?;

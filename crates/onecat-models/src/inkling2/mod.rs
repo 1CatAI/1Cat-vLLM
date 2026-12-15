@@ -194,17 +194,15 @@ impl Inkling2Rank {
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let prelim_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
 
-        let main_kv_data = ((block_size as usize)
-            * (local_kv_heads as usize)
-            * (head_dim as usize)
-            * plan.kv_codec.bytes_per_elem_x2())
-            / 2;
-        let main_kv_scale = if plan.kv_codec.has_scales() {
-            (block_size as usize) * (local_kv_heads as usize) * std::mem::size_of::<f32>()
-        } else {
-            0
-        };
-        let main_kv_per_block = num_kv_layers * 2 * (main_kv_data + main_kv_scale);
+        if plan.kv_codec == onecat_plan::KvCodecKind::Tq4Nc {
+            let info = onecat_ops::runtime::query_backend_info()?;
+            if (info.caps_mask & onecat_plan::BackendCapabilities::KV_TQ4_REL_D128) == 0 {
+                bail!("backend lacks ONECAT_CAP_KV_TQ4_REL_D128 (caps=0x{:x})", info.caps_mask);
+            }
+            if head_dim != 128 {
+                bail!("Inkling2 TQ4-NC requires head_dim=128 (got {head_dim})");
+            }
+        }
         let dspark_kv_budget = if plan.mtp_steps > 0 {
             Inkling2DSparkState::peek_kv_budget(&arena, plan, block_size as usize, stream)?
         } else {
@@ -236,7 +234,8 @@ impl Inkling2Rank {
             max_batch,
             num_prefix_state_slots,
         );
-                let num_swa_active_rings = cache_layout.num_active_rings;
+        let swa_codec = cache_layout.aux_codec;
+        let num_swa_active_rings = cache_layout.num_active_rings;
         let swa_ring_blocks = cache_layout.ring_blocks;
         let swa_tail_blocks = cache_layout.tail_blocks;
         let swa_ring_total_blocks = cache_layout.swa_ring_total_blocks;
@@ -365,7 +364,7 @@ impl Inkling2Rank {
                 block_size as usize,
                 local_kv_heads as usize,
                 head_dim as usize,
-                plan.kv_codec,
+                swa_codec,
                 total_state_slots,
                 dummy_state_slot,
                 prefix_slot_start,

@@ -103,6 +103,7 @@ impl BackendCapabilities {
     pub const LORA_BGMV: u32 = OnecatBackendCaps::ONECAT_CAP_LORA_BGMV as u32;
     pub const MOE_GEGLU: u32 = OnecatBackendCaps::ONECAT_CAP_MOE_GEGLU as u32;
     pub const GREEN_CTX_LANE: u32 = OnecatBackendCaps::ONECAT_CAP_GREEN_CTX_LANE as u32;
+    pub const KV_TQ4_REL_D128: u32 = OnecatBackendCaps::ONECAT_CAP_KV_TQ4_REL_D128 as u32;
 
     #[inline]
     pub const fn from_bits(bits: u32) -> Self {

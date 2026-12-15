@@ -46,7 +46,7 @@ impl Inkling2CacheLayout {
         let bpe_x2 = match codec {
             KvCodecKind::Fp16 => 4,
             KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3 => 2,
-            KvCodecKind::Nvfp4Planar => 1,
+            KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => 1,
         };
         let has_scales = !matches!(codec, KvCodecKind::Fp16);
         let data = (block_size * local_kv_heads * head_dim * bpe_x2) / 2;
@@ -98,6 +98,7 @@ impl Inkling2CacheLayout {
         num_prefix_slots: usize,
     ) -> Self {
         let aux_codec = match global_codec {
+            KvCodecKind::Tq4Nc => KvCodecKind::Fp8E4m3,
             other => other,
         };
         let num_active_rings = max_batch + 2;
@@ -165,7 +166,7 @@ mod tests {
         assert_eq!(Inkling2CacheLayout::compute_tail_blocks(1024, 16), 65);
         assert_eq!(Inkling2CacheLayout::compute_tail_blocks(1032, 16), 66);
 
-        for &codec in &[KvCodecKind::Fp8E4m3] {
+        for &codec in &[KvCodecKind::Fp8E4m3, KvCodecKind::Tq4Nc] {
             for &mtp in &[false, true] {
                 for &pfx in &[0usize, 16usize] {
                     for &(conc, chunk) in &[(4usize, 512usize), (16, 2048)] {
@@ -190,9 +191,15 @@ mod tests {
                             l.total_global_bytes_per_block,
                             l.main_global_bytes_per_block + l.dspark_global_bytes_per_block
                         );
-                        assert_eq!(l.main_global_bytes_per_block, 8 * 2 * (8192 + 256));
-                        if mtp {
-                            assert_eq!(l.dspark_global_bytes_per_block, 2 * (8192 + 256));
+                        if codec == KvCodecKind::Tq4Nc {
+                            // Main global block = 8 * 2 * (4096 + 256) = 69,632 B.
+                            assert_eq!(l.main_global_bytes_per_block, 8 * 2 * (4096 + 256));
+                            if mtp {
+                                // DSpark global stays FP8: 1 * 2 * (8192 + 256) = 16,896 B.
+                                assert_eq!(l.dspark_global_bytes_per_block, 2 * (8192 + 256));
+                            }
+                        } else {
+                            assert_eq!(l.main_global_bytes_per_block, 8 * 2 * (8192 + 256));
                         }
                         if pfx == 0 {
                             assert_eq!(l.swa_prefix_total_blocks, 0);

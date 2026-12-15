@@ -180,8 +180,13 @@ impl Inkling2DSparkState {
             }
         }
         let local_kv_heads = (total_kv_heads / tp_size).max(1);
-        let data = (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
-        let scale = if plan.kv_codec.has_scales() {
+        let ds_codec = if plan.kv_codec == onecat_plan::KvCodecKind::Tq4Nc {
+            onecat_plan::KvCodecKind::Fp8E4m3
+        } else {
+            plan.kv_codec
+        };
+        let data = (block_size * local_kv_heads * head_dim * ds_codec.bytes_per_elem_x2()) / 2;
+        let scale = if ds_codec.has_scales() {
             block_size * local_kv_heads * std::mem::size_of::<f32>()
         } else {
             0
@@ -365,6 +370,11 @@ impl Inkling2DSparkState {
             1.0,
             stream,
         )?;
+        let ds_codec = if plan.kv_codec == onecat_plan::KvCodecKind::Tq4Nc {
+            onecat_plan::KvCodecKind::Fp8E4m3
+        } else {
+            plan.kv_codec
+        };
         let kv_arena = PagedKvArena::alloc(
             sess,
             num_global_draft_layers,
@@ -372,7 +382,7 @@ impl Inkling2DSparkState {
             plan.block_size,
             local_kv_heads as usize,
             head_dim as usize,
-            plan.kv_codec,
+            ds_codec,
             stream,
         )?;
         let swa_kv_arena = if num_swa_draft_layers > 0 && swa_ring_total_blocks > 0 {
@@ -383,7 +393,7 @@ impl Inkling2DSparkState {
                 plan.block_size,
                 local_kv_heads as usize,
                 head_dim as usize,
-                plan.kv_codec,
+                ds_codec,
                 stream,
             )?)
         } else {
@@ -397,7 +407,7 @@ impl Inkling2DSparkState {
                 plan.block_size,
                 local_kv_heads as usize,
                 head_dim as usize,
-                plan.kv_codec,
+                ds_codec,
                 stream,
             )?)
         } else {

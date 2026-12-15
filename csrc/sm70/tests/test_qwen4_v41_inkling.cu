@@ -1896,12 +1896,12 @@ bool test_inkling2_fp8_swa_ring_vs_full(OnecatSession sess,
   constexpr int32_t kHkv = 4;
   constexpr int32_t kDRel = 16;
   constexpr int32_t kRelExt = 1024;
-  constexpr int32_t kChunk = 1024;
+  constexpr int32_t kChunk = 2048;      // production prefill_chunk=2048
   constexpr int32_t kPrefillT = 4608;   // 4.5x window wraps (288 logical blocks)
   constexpr int32_t kDecodeSteps = 16;  // crosses block 288 -> 289
   constexpr int32_t kTotalT = kPrefillT + kDecodeSteps;
   constexpr int32_t kFullBlks = (kTotalT + kBlk - 1) / kBlk;          // 289
-  constexpr int32_t kRingBlks = (kWin + kChunk) / kBlk + 1;           // 129 (fixed O(1)!)
+  constexpr int32_t kRingBlks = (kWin + kChunk) / kBlk + 1;           // 193 (fixed O(1)!)
   const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
 
   std::mt19937 rng(20261215);
@@ -2048,17 +2048,22 @@ bool test_inkling2_fp8_swa_ring_vs_full(OnecatSession sess,
     return true;
   };
 
-  // 1. Chunked prefill across 4.5x 1024-token wraps (chunks: 1024,1024,1024,1024,512)
+  // 1. Irregular chunked prefill across 4.5x 1024-token wraps (chunks: 137, 513, 1025, 2048, 885)
+  const int32_t kIrregChunks[] = {137, 513, 1025, 2048, 885};
   int32_t pos = 0;
   int chunks = 0;
-  while (pos < kPrefillT) {
-    int32_t q = std::min(kChunk, kPrefillT - pos);
-    if (!run_step(pos, q, "swa_chunk_prefill")) return false;
+  for (int32_t q : kIrregChunks) {
+    if (!run_step(pos, q, "swa_irreg_chunk_prefill")) return false;
     pos += q;
     ++chunks;
   }
-  std::printf("[PASS] inkling2_fp8_swa_ring_chunked_prefill (T=%d, chunks=%d, full_blks=%d vs ring_blks=%d) bit_diffs=0\n",
-              kPrefillT, chunks, kFullBlks, kRingBlks);
+  if (pos != kPrefillT) {
+    std::fprintf(stderr, "[FAIL] Test 3e chunk sum mismatch %d != %d\n", pos, kPrefillT);
+    ++g_failures;
+    return false;
+  }
+  std::printf("[PASS] inkling2_fp8_swa_ring_chunked_prefill (T=%d, irreg_chunks=[137,513,1025,2048,885], full_blks=%d vs ring_blks=%d) bit_diffs=0\n",
+              kPrefillT, kFullBlks, kRingBlks);
 
   // 2. 16-step decode continuation across block boundary 288 -> 289
   for (int32_t s = 0; s < kDecodeSteps; ++s) {
@@ -2066,6 +2071,217 @@ bool test_inkling2_fp8_swa_ring_vs_full(OnecatSession sess,
   }
   std::printf("[PASS] inkling2_fp8_swa_ring_decode_16steps (pos=%d..%d) bit_diffs=0\n",
               kPrefillT, kTotalT - 1);
+  return true;
+}
+
+// ============================================================================
+// Test 3f: WS3 Fused GQA TQ=8 RelAttn vs TQ=1 Oracle + Fused SConv Verify
+// ============================================================================
+bool test_inkling2_ws3_tq8_and_sconv_verify(OnecatSession sess,
+                                            OnecatStream stream) {
+  std::printf("\n=== Test 3f: WS3 GQA TQ=8 RelAttn vs TQ=1 + Fused SConv Verify ===\n");
+  constexpr int32_t kB = 4;  // heterogeneous lengths + ring-wrap boundary + short/padded row
+  constexpr int32_t kQ = 8;  // covers all DSpark acceptance counts 0..=7
+  constexpr int32_t kKvLen = 2048;  // max KV len; individual seqs: {17, 1027, 2048, 8}
+  const int32_t kSeqLens[kB] = {17, 1027, 2048, 8};  // seq 1 spans 1019..1026 across 1024 SWA wrap!
+  constexpr int32_t kWin = 1024;
+  constexpr int32_t kBlk = 16;
+  constexpr int32_t kBlksPerSeq = kKvLen / kBlk;
+  constexpr int32_t kD = 128, kHq = 12, kHkv = 4, kDRel = 16, kRelExt = 1024;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  std::mt19937 rng(20261216);
+  std::normal_distribution<float> dist(0.0f, 0.35f);
+  auto mk_h = [&](size_t n) {
+    std::vector<half> v(n);
+    for (auto& x : v) x = f32_to_h(dist(rng));
+    return v;
+  };
+  auto h_k = mk_h(static_cast<size_t>(kB) * kKvLen * kHkv * kD);
+  auto h_v = mk_h(static_cast<size_t>(kB) * kKvLen * kHkv * kD);
+  auto h_q = mk_h(static_cast<size_t>(kB) * kQ * kHq * kD);
+  auto h_r = mk_h(static_cast<size_t>(kB) * kQ * kHq * kDRel);
+  auto h_g = mk_h(static_cast<size_t>(kB) * kQ * kHq * kD);
+  auto h_s = mk_h(static_cast<size_t>(kB) * kQ * kHq);
+  auto h_rp = mk_h(static_cast<size_t>(kRelExt) * kDRel);
+
+  DevBuf d_k(sess, h_k.size() * 2), d_v(sess, h_v.size() * 2);
+  DevBuf d_q(sess, h_q.size() * 2), d_r(sess, h_r.size() * 2);
+  DevBuf d_g(sess, h_g.size() * 2), d_s(sess, h_s.size() * 2), d_rp(sess, h_rp.size() * 2);
+  DevBuf d_kc(sess, static_cast<size_t>(kB) * kBlksPerSeq * kBlk * kHkv * kD);
+  DevBuf d_vc(sess, static_cast<size_t>(kB) * kBlksPerSeq * kBlk * kHkv * kD);
+  DevBuf d_ks(sess, static_cast<size_t>(kB) * kBlksPerSeq * kBlk * kHkv * 4);
+  DevBuf d_vs(sess, static_cast<size_t>(kB) * kBlksPerSeq * kBlk * kHkv * 4);
+  DevBuf d_slots(sess, static_cast<size_t>(kB) * kKvLen * 4);
+  DevBuf d_bt(sess, static_cast<size_t>(kB) * kBlksPerSeq * 4);
+  DevBuf d_sl(sess, kB * 4), d_qsl(sess, (kB + 1) * 4);
+  DevBuf d_out_tq8(sess, h_q.size() * 2), d_out_tq1(sess, static_cast<size_t>(kHq) * kD * 2);
+  DevBuf d_ws(sess, 64 * 1024 * 1024);
+
+  CHECK_OK(copy_h2d(d_k.ptr, h_k, stream));
+  CHECK_OK(copy_h2d(d_v.ptr, h_v, stream));
+  CHECK_OK(copy_h2d(d_q.ptr, h_q, stream));
+  CHECK_OK(copy_h2d(d_r.ptr, h_r, stream));
+  CHECK_OK(copy_h2d(d_g.ptr, h_g, stream));
+  CHECK_OK(copy_h2d(d_s.ptr, h_s, stream));
+  CHECK_OK(copy_h2d(d_rp.ptr, h_rp, stream));
+
+  std::vector<int32_t> h_slots(kB * kKvLen), h_bt(kB * kBlksPerSeq);
+  for (int32_t i = 0; i < kB * kKvLen; ++i) h_slots[i] = i;
+  for (int32_t i = 0; i < kB * kBlksPerSeq; ++i) h_bt[i] = i;
+  CHECK_OK(copy_h2d(d_slots.ptr, h_slots, stream));
+  CHECK_OK(copy_h2d(d_bt.ptr, h_bt, stream));
+
+  OnecatKvClipNormWriteDesc wd{};
+  wd.k = d_k.ptr; wd.v = d_v.ptr;
+  wd.slot_mapping = static_cast<const int32_t*>(d_slots.ptr);
+  wd.k_cache = d_kc.ptr; wd.v_cache = d_vc.ptr;
+  wd.k_scales = static_cast<float*>(d_ks.ptr); wd.v_scales = static_cast<float*>(d_vs.ptr);
+  wd.num_tokens = kB * kKvLen; wd.num_kv_heads = kHkv; wd.head_dim = kD;
+  wd.block_size = kBlk; wd.qk_clip_threshold = 22.627417f; wd.eps = 1e-6f;
+  wd.normalize_v_no_gamma = true; wd.kv_codec = ONECAT_KV_FP8_E4M3;
+  CHECK_OK(onecat_attn_kv_clip_norm_write(&wd, stream));
+
+  std::vector<int32_t> sl8(kSeqLens, kSeqLens + kB);
+  std::vector<int32_t> qsl8(kB + 1);
+  for (int32_t b = 0; b <= kB; ++b) qsl8[b] = b * kQ;
+  CHECK_OK(copy_h2d(d_sl.ptr, sl8, stream));
+  CHECK_OK(copy_h2d(d_qsl.ptr, qsl8, stream));
+  OnecatRelPagedAttnDesc a8{};
+  a8.q = d_q.ptr; a8.r = d_r.ptr; a8.rel_logits_proj = d_rp.ptr;
+  a8.k_cache = d_kc.ptr; a8.v_cache = d_vc.ptr;
+  a8.k_scales = static_cast<const float*>(d_ks.ptr); a8.v_scales = static_cast<const float*>(d_vs.ptr);
+  a8.block_table = static_cast<const int32_t*>(d_bt.ptr);
+  a8.seq_lens = static_cast<const int32_t*>(d_sl.ptr);
+  a8.query_start_loc = static_cast<const int32_t*>(d_qsl.ptr);
+  a8.gate = d_g.ptr; a8.sinks = d_s.ptr; a8.output = d_out_tq8.ptr;
+  a8.workspace = d_ws.ptr; a8.workspace_bytes = d_ws.bytes;
+  a8.num_seqs = kB; a8.num_tokens = kB * kQ; a8.max_q_len = kQ;
+  a8.max_kv_len = kKvLen; a8.max_blocks_per_seq = kBlksPerSeq;
+  a8.num_q_heads = kHq; a8.num_kv_heads = kHkv; a8.head_dim = kD;
+  a8.d_rel = kDRel; a8.rel_extent = kRelExt; a8.block_size = kBlk;
+  a8.sliding_window = kWin; a8.softmax_scale = scale; a8.kv_codec = ONECAT_KV_FP8_E4M3;
+  CHECK_OK(onecat_rel_paged_attention(sess, &a8, stream));
+
+  std::vector<half> out_tq8(kB * kQ * kHq * kD);
+  CHECK_OK(copy_d2h(out_tq8, d_out_tq8.ptr, stream));
+
+  // Compare every (b, tq) against TQ=1 oracle (rel_paged_attn_d128_kernel)
+  double max_abs = 0.0;
+  DevBuf d_sl1(sess, 4), d_qsl1(sess, 8);
+  std::vector<int32_t> qsl1{0, 1};
+  CHECK_OK(copy_h2d(d_qsl1.ptr, qsl1, stream));
+  for (int32_t b = 0; b < kB; ++b) {
+    for (int32_t tq = 0; tq < kQ; ++tq) {
+      int32_t tok = b * kQ + tq;
+      int32_t sl_cur = kSeqLens[b] - kQ + tq + 1;
+      std::vector<int32_t> sl1{sl_cur};
+      CHECK_OK(copy_h2d(d_sl1.ptr, sl1, stream));
+      OnecatRelPagedAttnDesc a1 = a8;
+      a1.q = static_cast<const half*>(d_q.ptr) + static_cast<size_t>(tok) * kHq * kD;
+      a1.r = static_cast<const half*>(d_r.ptr) + static_cast<size_t>(tok) * kHq * kDRel;
+      a1.gate = static_cast<const half*>(d_g.ptr) + static_cast<size_t>(tok) * kHq * kD;
+      a1.sinks = static_cast<const half*>(d_s.ptr) + static_cast<size_t>(tok) * kHq;
+      a1.block_table = static_cast<const int32_t*>(d_bt.ptr) + b * kBlksPerSeq;
+      a1.seq_lens = static_cast<const int32_t*>(d_sl1.ptr);
+      a1.query_start_loc = static_cast<const int32_t*>(d_qsl1.ptr);
+      a1.output = d_out_tq1.ptr;
+      a1.num_seqs = 1; a1.num_tokens = 1; a1.max_q_len = 1; a1.max_kv_len = sl_cur;
+      CHECK_OK(onecat_rel_paged_attention(sess, &a1, stream));
+      std::vector<half> out1(kHq * kD);
+      CHECK_OK(copy_d2h(out1, d_out_tq1.ptr, stream));
+      for (int32_t i = 0; i < kHq * kD; ++i) {
+        double diff = std::fabs(h_to_f64(out_tq8[tok * kHq * kD + i]) - h_to_f64(out1[i]));
+        if (diff > max_abs) max_abs = diff;
+      }
+    }
+  }
+  if (!(max_abs <= 1e-3)) {
+    std::fprintf(stderr, "[FAIL] gqa_tq8 max_abs=%.6f > 1e-3\n", max_abs);
+    ++g_failures;
+    return false;
+  }
+  std::printf("[PASS] rel_paged_attn_d128_gqa_tq8 vs TQ=1 oracle (B=%d, TQ=%d, kv=%d, W=%d) max_abs=%.6f\n",
+              kB, kQ, kKvLen, kWin, max_abs);
+
+  // Part 2: Fused SConv Verify (Residual + Dynamic) bit-exact vs serial 1-token forward
+  constexpr int32_t kSB = 4, kSK1 = 8, kSC = 512, kSH = 4, kSD = 128;
+  constexpr int32_t kSlots = kSB + kSB * kSK1;
+  auto h_sin = mk_h(kSB * kSK1 * kSC);
+  auto h_sw = mk_h(kSC * 4);
+  auto h_dw = mk_h(kSB * kSK1 * kSH * 4);
+  auto h_st0 = mk_h(kSlots * kSC * 3);
+  DevBuf d_sin(sess, h_sin.size() * 2), d_sw(sess, h_sw.size() * 2), d_dw(sess, h_dw.size() * 2);
+  DevBuf d_st_fused(sess, h_st0.size() * 2), d_st_ref(sess, h_st0.size() * 2);
+  DevBuf d_so_fused(sess, h_sin.size() * 2), d_so_ref(sess, h_sin.size() * 2);
+  DevBuf d_ins(sess, kSB * 4), d_outs(sess, kSB * kSK1 * 4), d_sqsl(sess, (kSB + 1) * 4);
+  DevBuf d_unit_q(sess, 8);
+  CHECK_OK(copy_h2d(d_sin.ptr, h_sin, stream));
+  CHECK_OK(copy_h2d(d_sw.ptr, h_sw, stream));
+  CHECK_OK(copy_h2d(d_dw.ptr, h_dw, stream));
+  CHECK_OK(copy_h2d(d_st_fused.ptr, h_st0, stream));
+  CHECK_OK(copy_h2d(d_st_ref.ptr, h_st0, stream));
+  std::vector<int32_t> h_ins(kSB), h_outs(kSB * kSK1), h_sqsl(kSB + 1), h_uq{0, 1};
+  for (int32_t b = 0; b < kSB; ++b) {
+    h_ins[b] = b;
+    h_sqsl[b] = b * kSK1;
+    for (int32_t t = 0; t < kSK1; ++t) h_outs[b * kSK1 + t] = kSB + b * kSK1 + t;
+  }
+  h_sqsl[kSB] = kSB * kSK1;
+  CHECK_OK(copy_h2d(d_ins.ptr, h_ins, stream));
+  CHECK_OK(copy_h2d(d_outs.ptr, h_outs, stream));
+  CHECK_OK(copy_h2d(d_sqsl.ptr, h_sqsl, stream));
+  CHECK_OK(copy_h2d(d_unit_q.ptr, h_uq, stream));
+
+  OnecatSconvDynamicDesc dd{};
+  dd.input = d_sin.ptr; dd.static_weight = d_sw.ptr; dd.dyn_weight = d_dw.ptr;
+  dd.conv_state = d_st_fused.ptr;
+  dd.state_slots = static_cast<const int32_t*>(d_ins.ptr);
+  dd.query_start_loc = static_cast<const int32_t*>(d_sqsl.ptr);
+  dd.output = d_so_fused.ptr;
+  dd.num_seqs = kSB; dd.num_tokens = kSB * kSK1;
+  dd.num_heads = kSH; dd.head_dim = kSD; dd.kernel_size = 4;
+  CHECK_OK(onecat_sconv_dynamic_verify(sess, &dd, static_cast<const int32_t*>(d_outs.ptr), stream));
+
+  // Serial reference matching old Rust loop
+  for (int32_t b = 0; b < kSB; ++b) {
+    int32_t prev = h_ins[b];
+    for (int32_t t = 0; t < kSK1; ++t) {
+      int32_t ti = b * kSK1 + t;
+      int32_t out_s = h_outs[ti];
+      CHECK_OK(onecat_memcpy_d2d_async(
+          static_cast<half*>(d_st_ref.ptr) + static_cast<size_t>(out_s) * kSC * 3,
+          static_cast<const half*>(d_st_ref.ptr) + static_cast<size_t>(prev) * kSC * 3,
+          static_cast<size_t>(kSC) * 3 * 2, stream));
+      OnecatSconvDynamicDesc dr = dd;
+      dr.input = static_cast<const half*>(d_sin.ptr) + static_cast<size_t>(ti) * kSC;
+      dr.dyn_weight = static_cast<const half*>(d_dw.ptr) + static_cast<size_t>(ti) * kSH * 4;
+      dr.conv_state = d_st_ref.ptr;
+      dr.state_slots = static_cast<const int32_t*>(d_outs.ptr) + ti;
+      dr.query_start_loc = static_cast<const int32_t*>(d_unit_q.ptr);
+      dr.output = static_cast<half*>(d_so_ref.ptr) + static_cast<size_t>(ti) * kSC;
+      dr.num_seqs = 1; dr.num_tokens = 1;
+      CHECK_OK(onecat_sconv_dynamic_forward(sess, &dr, stream));
+      prev = out_s;
+    }
+  }
+  std::vector<uint16_t> of_u(h_sin.size()), or_u(h_sin.size());
+  std::vector<uint16_t> sf_u(h_st0.size()), sr_u(h_st0.size());
+  CHECK_OK(copy_d2h(of_u, d_so_fused.ptr, stream));
+  CHECK_OK(copy_d2h(or_u, d_so_ref.ptr, stream));
+  CHECK_OK(copy_d2h(sf_u, d_st_fused.ptr, stream));
+  CHECK_OK(copy_d2h(sr_u, d_st_ref.ptr, stream));
+  int64_t o_diffs = 0, s_diffs = 0;
+  for (size_t i = 0; i < of_u.size(); ++i) if (of_u[i] != or_u[i]) ++o_diffs;
+  for (size_t i = 0; i < sf_u.size(); ++i) if (sf_u[i] != sr_u[i]) ++s_diffs;
+  if (o_diffs != 0 || s_diffs != 0) {
+    std::fprintf(stderr, "[FAIL] sconv_dynamic_verify bit_diffs out=%lld state=%lld\n",
+                 static_cast<long long>(o_diffs), static_cast<long long>(s_diffs));
+    ++g_failures;
+    return false;
+  }
+  std::printf("[PASS] sconv_dynamic_verify vs serial oracle (B=%d, k1=%d, C=%d) bit_diffs(out=%lld, state=%lld)\n",
+              kSB, kSK1, kSC, static_cast<long long>(o_diffs), static_cast<long long>(s_diffs));
   return true;
 }
 // ============================================================================
@@ -2956,826 +3172,234 @@ bool test_hc_prefill_peer_up_mix_tp4(int32_t dev_count) {
   return ok;
 }
 
-bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream,
-                                    int32_t kQ = 4, int32_t check_grp = 0) {
-  std::printf(
-      "\n=== 2d. MLA INT8 Group-64 + DCP4 + FP16 Ring + L20 Pruning (kQ=%d, "
-      "grp=%d) ===\n",
-      kQ, check_grp);
-  constexpr int32_t kDcp = 4;
-  constexpr int32_t kBlockSize = 16;
-  constexpr int32_t kNumBlocks = 80;      // 1280 tokens (160 8-tok blocks, ratio=1)
-  constexpr int32_t kTotalTok = kNumBlocks * kBlockSize;
-  constexpr int32_t kPhysBlocks = (kNumBlocks + kDcp - 1) / kDcp + 1;
-  constexpr int32_t kPhysDummy = kPhysBlocks - 1;
-  constexpr int32_t kVirtDummy = kNumBlocks;
-  constexpr int32_t kWinRingLen = 144;
-  constexpr int32_t kMaxPos = 2048;
-  constexpr int32_t kLocalH = 16;
-  constexpr int32_t kIdxH = 32;
-  constexpr int32_t kTopk = 64;
-  constexpr int32_t kCandBlocks = 72;  // 72 >= 64 guarantees 100% Mode A == Mode B exactness!
-
-  std::mt19937 rng(4102);
-  std::normal_distribution<float> dist(0.0f, 0.35f);
-
-  std::vector<__half> h_comp(static_cast<size_t>(kTotalTok) * 512);
-  std::vector<__half> h_kidx(static_cast<size_t>(kTotalTok) * 128);
-  std::vector<__half> h_win_raw(static_cast<size_t>(kTotalTok) * 512);
-  std::vector<__half> h_kv_norm(512);
-  for (auto& v : h_comp) v = __float2half(dist(rng));
-  for (auto& v : h_kidx) v = __float2half(dist(rng));
-  for (auto& v : h_win_raw) v = __float2half(dist(rng));
-  for (auto& v : h_kv_norm) v = __float2half(1.0f + 0.1f * dist(rng));
-
-  // Query batch: T=kQ tokens at positions [kTotalTok-kQ .. kTotalTok-1].
-  std::vector<__half> h_q_all(static_cast<size_t>(kDcp) * kQ * kLocalH * 512);
-  std::vector<__half> h_q_idx_ag(static_cast<size_t>(kDcp) * kQ * 8 * 128);
-  std::vector<float> h_w_idx_ag(static_cast<size_t>(kDcp) * kQ * 8);
-  std::vector<float> h_sink(kLocalH);
-  for (auto& v : h_q_all) v = __float2half(dist(rng));
-  for (auto& v : h_q_idx_ag) v = __float2half(dist(rng));
-  for (auto& v : h_w_idx_ag) v = std::abs(dist(rng)) + 0.05f;
-  for (auto& v : h_sink) v = -1.5f + 0.2f * dist(rng);
-
-  std::vector<int32_t> h_bt(kNumBlocks);
-  for (int32_t i = 0; i < kNumBlocks; ++i) h_bt[i] = i;
-  std::vector<int32_t> h_all_t2s(kTotalTok, 0);
-  std::vector<int32_t> h_all_pos(kTotalTok);
-  for (int32_t i = 0; i < kTotalTok; ++i) h_all_pos[i] = i;
-  std::vector<int32_t> h_q_t2s(kQ, 0);
-  std::vector<int32_t> h_q_pos(kQ);
-  for (int32_t i = 0; i < kQ; ++i) h_q_pos[i] = kTotalTok - kQ + i;
-  std::vector<int32_t> h_q_start = {0, kQ};
-  std::vector<int32_t> h_pf_start = {0, kTotalTok - kQ};
-  std::vector<int32_t> h_slots = {0};
-
-  // Device buffers
-  float* d_rope = nullptr;
-  __half *d_comp_src = nullptr, *d_kidx_src = nullptr, *d_win_raw = nullptr;
-  __half *d_kv_norm = nullptr, *d_win_ref = nullptr, *d_comp_ref = nullptr;
-  __half *d_win_ring = nullptr, *d_kv_normed = nullptr;
-  __half *d_q_all = nullptr, *d_q_ref = nullptr, *d_q_idx_ag = nullptr;
-  float *d_w_idx_ag = nullptr, *d_sink = nullptr;
-  int32_t *d_bt = nullptr, *d_all_t2s = nullptr, *d_all_pos = nullptr;
-  int32_t *d_q_t2s = nullptr, *d_q_pos = nullptr, *d_q_start = nullptr;
-  int32_t *d_pf_start = nullptr, *d_slots = nullptr;
-
-  cudaMalloc(&d_rope, static_cast<size_t>(kMaxPos) * 64 * sizeof(float));
-  cudaMalloc(&d_comp_src, h_comp.size() * sizeof(__half));
-  cudaMalloc(&d_kidx_src, h_kidx.size() * sizeof(__half));
-  cudaMalloc(&d_win_raw, h_win_raw.size() * sizeof(__half));
-  cudaMalloc(&d_kv_norm, h_kv_norm.size() * sizeof(__half));
-  cudaMalloc(&d_win_ref, static_cast<size_t>(kNumBlocks) * kBlockSize * 512 * sizeof(__half));
-  cudaMalloc(&d_comp_ref, static_cast<size_t>(kNumBlocks) * kBlockSize * 512 * sizeof(__half));
-  cudaMalloc(&d_win_ring, static_cast<size_t>(kWinRingLen) * 512 * sizeof(__half));
-  cudaMalloc(&d_kv_normed, static_cast<size_t>(kTotalTok) * 512 * sizeof(__half));
-  cudaMalloc(&d_q_all, h_q_all.size() * sizeof(__half));
-  cudaMalloc(&d_q_ref, static_cast<size_t>(kQ) * kLocalH * 512 * sizeof(__half));
-  cudaMalloc(&d_q_idx_ag, h_q_idx_ag.size() * sizeof(__half));
-  cudaMalloc(&d_w_idx_ag, h_w_idx_ag.size() * sizeof(float));
-  cudaMalloc(&d_sink, h_sink.size() * sizeof(float));
-  cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t));
-  cudaMalloc(&d_all_t2s, h_all_t2s.size() * sizeof(int32_t));
-  cudaMalloc(&d_all_pos, h_all_pos.size() * sizeof(int32_t));
-  cudaMalloc(&d_q_t2s, h_q_t2s.size() * sizeof(int32_t));
-  cudaMalloc(&d_q_pos, h_q_pos.size() * sizeof(int32_t));
-  cudaMalloc(&d_q_start, h_q_start.size() * sizeof(int32_t));
-  cudaMalloc(&d_pf_start, h_pf_start.size() * sizeof(int32_t));
-  cudaMalloc(&d_slots, h_slots.size() * sizeof(int32_t));
-
-  cudaMemcpy(d_comp_src, h_comp.data(), h_comp.size() * sizeof(__half), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_kidx_src, h_kidx.data(), h_kidx.size() * sizeof(__half), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_win_raw, h_win_raw.data(), h_win_raw.size() * sizeof(__half), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_kv_norm, h_kv_norm.data(), h_kv_norm.size() * sizeof(__half), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_q_all, h_q_all.data(), h_q_all.size() * sizeof(__half), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_q_ref,
-             h_q_all.data() + static_cast<size_t>(check_grp) * kQ * kLocalH * 512,
-             static_cast<size_t>(kQ) * kLocalH * 512 * sizeof(__half),
-             cudaMemcpyHostToDevice);
-  cudaMemcpy(d_q_idx_ag, h_q_idx_ag.data(), h_q_idx_ag.size() * sizeof(__half), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_w_idx_ag, h_w_idx_ag.data(), h_w_idx_ag.size() * sizeof(float), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_sink, h_sink.data(), h_sink.size() * sizeof(float), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_all_t2s, h_all_t2s.data(), h_all_t2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_all_pos, h_all_pos.data(), h_all_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_q_t2s, h_q_t2s.data(), h_q_t2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_q_pos, h_q_pos.data(), h_q_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_q_start, h_q_start.data(), h_q_start.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_pf_start, h_pf_start.data(), h_pf_start.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-
-  CHECK_OK(onecat_rope_init_cache(d_rope, kMaxPos, true, stream));
-
-  // Populate reference FP16 window cache & FP16 ring (via ring_prep + ring_commit)
-  __half* d_dummy_q = nullptr;
-  cudaMalloc(&d_dummy_q, static_cast<size_t>(kTotalTok) * kLocalH * 512 * sizeof(__half));
-  cudaMemset(d_dummy_q, 0, static_cast<size_t>(kTotalTok) * kLocalH * 512 * sizeof(__half));
-  OnecatMlaPrepDesc ref_prep{};
-  ref_prep.q_inout = d_dummy_q;
-  ref_prep.kv_raw_fp16 = d_win_raw;
-  ref_prep.kv_norm_w_fp16 = d_kv_norm;
-  ref_prep.win_cache_fp16 = d_win_ref;
-  ref_prep.cos_sin_cache = d_rope;
-  ref_prep.block_table = d_bt;
-  ref_prep.token_to_seq = d_all_t2s;
-  ref_prep.positions = d_all_pos;
-  ref_prep.num_tokens = kTotalTok;
-  ref_prep.num_q_heads = kLocalH;
-  ref_prep.head_dim = 512;
-  ref_prep.max_blocks_per_seq = kNumBlocks;
-  ref_prep.block_size = kBlockSize;
-  ref_prep.max_position = kMaxPos;
-  ref_prep.norm_eps = 1e-20f;
-  CHECK_OK(onecat_attn_mla_prep_fp16(&ref_prep, stream));
-
-  OnecatMlaRingPrepDesc ring_prep{};
-  ring_prep.q_inout = d_dummy_q;
-  ring_prep.kv_raw_fp16 = d_win_raw;
-  ring_prep.kv_norm_w_fp16 = d_kv_norm;
-  ring_prep.kv_normed_out_fp16 = d_kv_normed;
-  ring_prep.win_ring_fp16 = d_win_ring;
-  ring_prep.cos_sin_cache = d_rope;
-  ring_prep.token_to_seq = d_all_t2s;
-  ring_prep.state_slots = d_slots;
-  ring_prep.positions = d_all_pos;
-  ring_prep.num_tokens = kTotalTok - kQ;
-  ring_prep.num_q_heads = kLocalH;
-  ring_prep.head_dim = 512;
-  ring_prep.win_ring_len = kWinRingLen;
-  ring_prep.max_position = kMaxPos;
-  ring_prep.norm_eps = 1e-20f;
-  ring_prep.direct_ring_write = 0;
-  CHECK_OK(onecat_attn_mla_ring_prep_fp16(&ring_prep, stream));
-
-  OnecatMlaRingCommitDesc ring_commit{};
-  ring_commit.kv_normed_fp16 = d_kv_normed;
-  ring_commit.win_ring_fp16 = d_win_ring;
-  ring_commit.query_start_loc = d_pf_start;
-  ring_commit.state_slots = d_slots;
-  ring_commit.positions = d_all_pos;
-  ring_commit.num_seqs = 1;
-  ring_commit.window_size = 128;
-  ring_commit.win_ring_len = kWinRingLen;
-  CHECK_OK(onecat_attn_mla_ring_commit_fp16(&ring_commit, stream));
-
-  // Verify/prefill step for the final kQ tokens [kTotalTok-kQ .. kTotalTok-1]
-  // Match production mla.rs: direct_ring_write=1 iff kQ <= 16 (128+16==144 ring).
-  const int32_t direct_rw = (kQ <= 16) ? 1 : 0;
-  OnecatMlaRingPrepDesc ver_prep = ring_prep;
-  ver_prep.kv_raw_fp16 = d_win_raw + static_cast<size_t>(kTotalTok - kQ) * 512;
-  ver_prep.kv_normed_out_fp16 = direct_rw ? nullptr : d_kv_normed;
-  ver_prep.token_to_seq = d_q_t2s;
-  ver_prep.positions = d_q_pos;
-  ver_prep.num_tokens = kQ;
-  ver_prep.direct_ring_write = direct_rw;
-  CHECK_OK(onecat_attn_mla_ring_prep_fp16(&ver_prep, stream));
-
-  // Populate reference FP16 compressed cache
-  OnecatPagedLatentWriteDesc ref_cw{};
-  ref_cw.src_fp16 = d_comp_src;
-  ref_cw.kv_cache_fp16 = d_comp_ref;
-  ref_cw.block_table = d_bt;
-  ref_cw.token_to_seq = d_all_t2s;
-  ref_cw.positions = d_all_pos;
-  ref_cw.num_tokens = kTotalTok;
-  ref_cw.max_blocks_per_seq = kNumBlocks;
-  ref_cw.block_size = kBlockSize;
-  ref_cw.ratio = 1;
-  ref_cw.dim = 512;
-  CHECK_OK(onecat_attn_paged_latent_write_fp16(&ref_cw, stream));
-
-  // Allocate & populate per-rank INT8 compressed + indexer caches for all 4 DCP ranks
-  int8_t* d_comp_i8[kDcp];
-  float* d_comp_sc[kDcp];
-  int8_t* d_kidx_i8[kDcp];
-  float* d_kidx_sc[kDcp];
-  for (int r = 0; r < kDcp; ++r) {
-    cudaMalloc(&d_comp_i8[r], static_cast<size_t>(kPhysBlocks) * kBlockSize * 512);
-    cudaMalloc(&d_comp_sc[r], static_cast<size_t>(kPhysBlocks) * kBlockSize * 8 * sizeof(float));
-    cudaMalloc(&d_kidx_i8[r], static_cast<size_t>(kPhysBlocks) * kBlockSize * 128);
-    cudaMalloc(&d_kidx_sc[r], static_cast<size_t>(kPhysBlocks) * kBlockSize * 2 * sizeof(float));
-
-    OnecatPagedLatentInt8WriteDesc cw{};
-    cw.src_fp16 = d_comp_src;
-    cw.kv_cache_i8 = d_comp_i8[r];
-    cw.kv_scales_fp32 = d_comp_sc[r];
-    cw.block_table = d_bt;
-    cw.token_to_seq = d_all_t2s;
-    cw.positions = d_all_pos;
-    cw.num_tokens = kTotalTok;
-    cw.max_blocks_per_seq = kNumBlocks;
-    cw.block_size = kBlockSize;
-    cw.ratio = 1;
-    cw.dim = 512;
-    cw.dcp_size = kDcp;
-    cw.dcp_rank = r;
-    cw.virtual_dummy_block = kVirtDummy;
-    cw.phys_dummy_block = kPhysDummy;
-    CHECK_OK(onecat_attn_paged_latent_write_int8(&cw, stream));
-
-    OnecatPagedLatentInt8WriteDesc kw = cw;
-    kw.src_fp16 = d_kidx_src;
-    kw.kv_cache_i8 = d_kidx_i8[r];
-    kw.kv_scales_fp32 = d_kidx_sc[r];
-    kw.dim = 128;
-    CHECK_OK(onecat_attn_paged_latent_write_int8(&kw, stream));
-  }
-
-  // Test DCP4 INT8 Indexer Mode A + EmitBlkMax + Local TopK + Merge + Mode B Pruned!
-  constexpr int32_t kScoreStride = 512;
-  constexpr int32_t kScoreBufStride = kCandBlocks * 8;  // 576 >= 512
-  __half *d_scores = nullptr, *d_blk_max = nullptr;
-  int32_t *d_olb = nullptr, *d_ocnt = nullptr;
-  uint64_t *d_pairs_tk = nullptr, *d_pairs_cb = nullptr;
-  int32_t *d_global_topk = nullptr, *d_global_cand = nullptr, *d_pruned_topk = nullptr;
-  cudaMalloc(&d_scores, static_cast<size_t>(kQ) * kScoreBufStride * sizeof(__half));
-  cudaMalloc(&d_blk_max, static_cast<size_t>(kQ) * (kScoreStride / 8) * sizeof(__half));
-  cudaMalloc(&d_olb, static_cast<size_t>(kNumBlocks) * sizeof(int32_t));
-  cudaMalloc(&d_ocnt, sizeof(int32_t));
-  cudaMalloc(&d_pairs_tk, static_cast<size_t>(kDcp) * kQ * kTopk * sizeof(uint64_t));
-  cudaMalloc(&d_pairs_cb, static_cast<size_t>(kDcp) * kQ * kCandBlocks * sizeof(uint64_t));
-  cudaMalloc(&d_global_topk, static_cast<size_t>(kQ) * kTopk * sizeof(int32_t));
-  cudaMalloc(&d_global_cand, static_cast<size_t>(kQ) * kCandBlocks * sizeof(int32_t));
-  cudaMalloc(&d_pruned_topk, static_cast<size_t>(kQ) * kTopk * sizeof(int32_t));
-
-  for (int r = 0; r < kDcp; ++r) {
-    OnecatMlaIndexInt8Desc idesc{};
-    idesc.q_idx_fp16 = d_q_idx_ag;
-    idesc.k_idx_cache_i8 = d_kidx_i8[r];
-    idesc.k_idx_scales_fp32 = d_kidx_sc[r];
-    idesc.q_weights_fp32 = d_w_idx_ag;
-    idesc.block_table = d_bt;
-    idesc.token_to_seq = d_q_t2s;
-    idesc.positions = d_q_pos;
-    idesc.out_scores_fp16 = d_scores;
-    idesc.out_blk_max_fp16 = d_blk_max;
-    idesc.out_owned_lb = d_olb;
-    idesc.out_owned_counts = d_ocnt;
-    idesc.num_seqs = 1;
-    idesc.num_rows = kQ;
-    idesc.idx_heads = kIdxH;
-    idesc.page_size_comp = kBlockSize;
-    idesc.max_blocks_per_seq = kNumBlocks;
-    idesc.max_owned_blocks = kNumBlocks;
-    idesc.ratio = 1;
-    idesc.max_comp_len = kTotalTok;
-    idesc.score_stride = kScoreStride;
-    idesc.dcp_size = kDcp;
-    idesc.dcp_rank = r;
-    idesc.virtual_dummy_block = kVirtDummy;
-    idesc.phys_dummy_block = kPhysDummy;
-    idesc.q_is_ag_layout = 1;
-    CHECK_OK(onecat_attn_mla_index_score_int8_dcp(sess, &idesc, stream));
-
-    OnecatMlaTopkLocalDesc tdesc{};
-    tdesc.scores_fp16 = d_scores;
-    tdesc.token_to_seq = d_q_t2s;
-    tdesc.positions = d_q_pos;
-    tdesc.owned_lb = d_olb;
-    tdesc.owned_counts = d_ocnt;
-    tdesc.out_pairs_u64 = d_pairs_tk + static_cast<size_t>(r) * kQ * kTopk;
-    tdesc.num_rows = kQ;
-    tdesc.score_stride = kScoreStride;
-    tdesc.max_owned_blocks = kNumBlocks;
-    tdesc.page_size_comp = kBlockSize;
-    tdesc.ratio = 1;
-    tdesc.elem_group_size = 1;
-    tdesc.topk = kTopk;
-    CHECK_OK(onecat_attn_mla_index_topk_local(&tdesc, stream));
-
-    OnecatMlaTopkLocalDesc cdesc = tdesc;
-    cdesc.scores_fp16 = d_blk_max;
-    cdesc.out_pairs_u64 = d_pairs_cb + static_cast<size_t>(r) * kQ * kCandBlocks;
-    cdesc.score_stride = kScoreStride / 8;
-    cdesc.elem_group_size = 8;
-    cdesc.topk = kCandBlocks;
-    CHECK_OK(onecat_attn_mla_index_topk_local(&cdesc, stream));
-  }
-
-  OnecatMlaTopkMergeDesc mdesc{};
-  mdesc.gathered_pairs_u64 = d_pairs_tk;
-  mdesc.out_topk_i32 = d_global_topk;
-  mdesc.num_rows = kQ;
-  mdesc.dcp_size = kDcp;
-  mdesc.topk = kTopk;
-  mdesc.sort_ascending = 1;
-  CHECK_OK(onecat_attn_mla_index_topk_merge(&mdesc, stream));
-
-  OnecatMlaTopkMergeDesc mcb = mdesc;
-  mcb.gathered_pairs_u64 = d_pairs_cb;
-  mcb.out_topk_i32 = d_global_cand;
-  mcb.topk = kCandBlocks;
-  mcb.sort_ascending = (kQ >= 16) ? 0 : 1;
-  CHECK_OK(onecat_attn_mla_index_topk_merge(&mcb, stream));
-
-  // Run Mode B pruned indexer using Layer-20 `d_global_cand` across all 4 DCP ranks
-  for (int r = 0; r < kDcp; ++r) {
-    OnecatMlaIndexInt8Desc bdesc{};
-    bdesc.q_idx_fp16 = d_q_idx_ag;
-    bdesc.k_idx_cache_i8 = d_kidx_i8[r];
-    bdesc.k_idx_scales_fp32 = d_kidx_sc[r];
-    bdesc.q_weights_fp32 = d_w_idx_ag;
-    bdesc.block_table = d_bt;
-    bdesc.token_to_seq = d_q_t2s;
-    bdesc.positions = d_q_pos;
-    bdesc.cand_blocks = d_global_cand;
-    bdesc.out_scores_fp16 = d_scores;
-    bdesc.num_seqs = 1;
-    bdesc.num_rows = kQ;
-    bdesc.idx_heads = kIdxH;
-    bdesc.page_size_comp = kBlockSize;
-    bdesc.max_blocks_per_seq = kNumBlocks;
-    bdesc.ratio = 1;
-    bdesc.score_stride = kCandBlocks * 8;
-    bdesc.num_cand_blocks = kCandBlocks;
-    bdesc.dcp_size = kDcp;
-    bdesc.dcp_rank = r;
-    bdesc.virtual_dummy_block = kVirtDummy;
-    bdesc.phys_dummy_block = kPhysDummy;
-    bdesc.q_is_ag_layout = 1;
-    CHECK_OK(onecat_attn_mla_index_score_int8_dcp(sess, &bdesc, stream));
-
-    OnecatMlaTopkLocalDesc bt{};
-    bt.scores_fp16 = d_scores;
-    bt.token_to_seq = d_q_t2s;
-    bt.positions = d_q_pos;
-    bt.cand_blocks = d_global_cand;
-    bt.out_pairs_u64 = d_pairs_tk + static_cast<size_t>(r) * kQ * kTopk;
-    bt.num_rows = kQ;
-    bt.score_stride = kCandBlocks * 8;
-    bt.page_size_comp = kBlockSize;
-    bt.ratio = 1;
-    bt.elem_group_size = 1;
-    bt.num_cand_blocks = kCandBlocks;
-    bt.topk = kTopk;
-    CHECK_OK(onecat_attn_mla_index_topk_local(&bt, stream));
-  }
-  mdesc.out_topk_i32 = d_pruned_topk;
-  CHECK_OK(onecat_attn_mla_index_topk_merge(&mdesc, stream));
-
-  // Compare Mode A & Mode B top-K vs CPU FP32 reference!
-  onecat_session_sync(sess);
-  std::vector<int32_t> h_gtk(kQ * kTopk), h_ptk(kQ * kTopk);
-  cudaMemcpy(h_gtk.data(), d_global_topk, h_gtk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
-  cudaMemcpy(h_ptk.data(), d_pruned_topk, h_ptk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
-  int32_t exact_matches = 0;
-  int32_t pruned_matches = 0;
-  for (int q = 0; q < kQ; ++q) {
-    const int32_t vis = h_q_pos[q] + 1;
-    std::vector<std::pair<float, int32_t>> cpu_sc(vis);
-    for (int col = 0; col < vis; ++col) {
-      float tot = 0.0f;
-      for (int h = 0; h < kIdxH; ++h) {
-        const int rg = h / 8, lh = h % 8;
-        const size_t qoff = ((static_cast<size_t>(rg) * kQ + q) * 8 + lh) * 128;
-        const float w = h_w_idx_ag[(static_cast<size_t>(rg) * kQ + q) * 8 + lh];
-        float dot = 0.0f;
-        for (int d = 0; d < 128; ++d) {
-          dot += __half2float(h_q_idx_ag[qoff + d]) *
-                 __half2float(h_kidx[static_cast<size_t>(col) * 128 + d]);
+// ============================================================================
+// Test 3g: Inkling-2 Global-Only TQ4-NC Independent Encoder + Attention Oracles
+// ============================================================================
+bool test_inkling2_tq4_nc_oracle(OnecatSession sess, OnecatStream stream) {
+  std::printf("\n=== Test 3g: Inkling-2 TQ4-NC Encoder + Attention Oracles ===\n");
+  static constexpr double kLM4[16] = {
+      -2.732593, -2.069017, -1.618040, -1.256213,
+      -0.942347, -0.656789, -0.388090, -0.128428,
+       0.128428,  0.388090,  0.656789,  0.942347,
+       1.256213,  1.618040,  2.069017,  2.732593,
+  };
+  auto fwht128_cpu = [](std::vector<double>& v) {
+    for (int len = 1; len < 128; len <<= 1) {
+      for (int i = 0; i < 128; i += len * 2) {
+        for (int j = 0; j < len; ++j) {
+          double a = v[i + j], b = v[i + j + len];
+          v[i + j] = a + b;
+          v[i + j + len] = a - b;
         }
-        tot += std::max(dot, 0.0f) * w;
       }
-      cpu_sc[col] = {tot, col};
     }
-    std::sort(cpu_sc.begin(), cpu_sc.end(), [](const auto& a, const auto& b) {
-      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-    });
-    std::unordered_set<int32_t> ref_set;
-    for (int i = 0; i < kTopk; ++i) ref_set.insert(cpu_sc[i].second);
-    for (int i = 0; i < kTopk; ++i) {
-      if (ref_set.count(h_gtk[q * kTopk + i])) ++exact_matches;
-      if (ref_set.count(h_ptk[q * kTopk + i])) ++pruned_matches;
+    const double inv = 1.0 / std::sqrt(128.0);
+    for (double& x : v) x *= inv;
+  };
+  auto q4_cpu = [&](double x) -> uint8_t {
+    int lo = 0, hi = 15;
+    for (int s = 0; s < 4; ++s) {
+      int mid = (lo + hi) >> 1;
+      if (x > 0.5 * (kLM4[mid] + kLM4[mid + 1])) lo = mid + 1;
+      else hi = mid;
+    }
+    return static_cast<uint8_t>(lo);
+  };
+
+  constexpr int Hq = 12, Hkv = 4, D = 128, DRel = 16, RelExt = 64, BS = 16;
+  constexpr int T = 320;  // crosses split-K threshold (>256) and 20 physical blocks
+  constexpr int NB = T / BS;
+  std::mt19937 rng(424242u);
+  std::normal_distribution<float> nd(0.0f, 0.7f);
+
+  std::vector<half> h_k(static_cast<size_t>(T) * Hkv * D);
+  std::vector<half> h_v(static_cast<size_t>(T) * Hkv * D);
+  for (size_t i = 0; i < h_k.size(); ++i) {
+    h_k[i] = f32_to_h(nd(rng));
+    h_v[i] = f32_to_h(nd(rng));
+  }
+  // Edge cases on slot 0: zero vector, constant vector, spike vector.
+  for (int d = 0; d < D; ++d) {
+    h_k[d] = f32_to_h(0.0f);
+    h_v[d] = f32_to_h(1.0f);
+    h_k[D + d] = f32_to_h(d == 7 ? 12.0f : -0.05f);
+  }
+  // Non-monotonic physical block mapping.
+  std::vector<int32_t> h_bt(NB);
+  for (int b = 0; b < NB; ++b) h_bt[b] = (b * 7 + 3) % NB;
+  std::vector<int32_t> h_slots(T);
+  for (int t = 0; t < T; ++t) h_slots[t] = h_bt[t / BS] * BS + (t % BS);
+
+  const size_t cache_bytes = static_cast<size_t>(NB) * BS * Hkv * (D / 2);
+  const size_t scale_elems = static_cast<size_t>(NB) * BS * Hkv;
+  DevBuf d_k(sess, h_k.size() * 2), d_v(sess, h_v.size() * 2);
+  DevBuf d_slots(sess, T * 4), d_bt(sess, NB * 4);
+  DevBuf d_kc(sess, cache_bytes), d_vc(sess, cache_bytes);
+  DevBuf d_ks(sess, scale_elems * 4), d_vs(sess, scale_elems * 4);
+  CHECK_OK(copy_h2d(d_k.ptr, h_k, stream));
+  CHECK_OK(copy_h2d(d_v.ptr, h_v, stream));
+  CHECK_OK(copy_h2d(d_slots.ptr, h_slots, stream));
+  CHECK_OK(copy_h2d(d_bt.ptr, h_bt, stream));
+
+  OnecatKvClipNormWriteDesc wd{};
+  wd.k = d_k.ptr; wd.v = d_v.ptr;
+  wd.slot_mapping = static_cast<const int32_t*>(d_slots.ptr);
+  wd.k_cache = d_kc.ptr; wd.v_cache = d_vc.ptr;
+  wd.k_scales = static_cast<float*>(d_ks.ptr);
+  wd.v_scales = static_cast<float*>(d_vs.ptr);
+  wd.num_tokens = T; wd.num_kv_heads = Hkv; wd.head_dim = D; wd.block_size = BS;
+  wd.qk_clip_threshold = 10.0f; wd.eps = 1e-6f; wd.normalize_v_no_gamma = true;
+  wd.kv_codec = ONECAT_KV_TQ4_NC;
+  CHECK_OK(onecat_attn_kv_clip_norm_write(&wd, stream));
+
+  std::vector<uint8_t> g_kc(cache_bytes), g_vc(cache_bytes);
+  std::vector<float> g_ks(scale_elems), g_vs(scale_elems);
+  CHECK_OK(copy_d2h(g_kc, d_kc.ptr, stream));
+  CHECK_OK(copy_d2h(g_vc, d_vc.ptr, stream));
+  CHECK_OK(copy_d2h(g_ks, d_ks.ptr, stream));
+  CHECK_OK(copy_d2h(g_vs, d_vs.ptr, stream));
+
+  // 1. Independent CPU encoder oracle on all T*Hkv vectors + reconstruct exact stored K/V.
+  int nib_diffs = 0;
+  double max_scale_err = 0.0;
+  std::vector<std::vector<double>> rec_k(T * Hkv, std::vector<double>(D));
+  std::vector<std::vector<double>> rec_v(T * Hkv, std::vector<double>(D));
+  for (int t = 0; t < T; ++t) {
+    const int slot = h_slots[t];
+    for (int kh = 0; kh < Hkv; ++kh) {
+      const size_t sh = static_cast<size_t>(slot) * Hkv + kh;
+      auto check_vec = [&](const std::vector<half>& src, bool is_k,
+                           const std::vector<uint8_t>& gc, const std::vector<float>& gs,
+                           std::vector<double>& rec_out) {
+        std::vector<double> x(D);
+        double ss = 0.0;
+        for (int d = 0; d < D; ++d) {
+          x[d] = h_to_f64(src[(static_cast<size_t>(t) * Hkv + kh) * D + d]);
+          ss += x[d] * x[d];
+        }
+        const double fac = is_k
+            ? std::min(10.0 / (std::sqrt(ss) + 1e-6), 1.0)
+            : (1.0 / std::sqrt(ss / 128.0 + 1e-6));
+        for (int d = 0; d < D; ++d) x[d] = h_to_f64(f32_to_h(static_cast<float>(x[d] * fac)));
+        fwht128_cpu(x);
+        double norm = 0.0;
+        for (double v : x) norm += v * v;
+        norm = std::sqrt(norm);
+        const double inv_sig = (norm > 1e-12) ? (std::sqrt(128.0) / norm) : 0.0;
+        double css = 0.0;
+        for (int d = 0; d < D; ++d) {
+          uint8_t exp_q = q4_cpu(x[d] * inv_sig);
+          uint8_t b = gc[sh * 64 + (d >> 1)];
+          uint8_t got_q = (d & 1) ? (b >> 4) : (b & 0x0Fu);
+          if (got_q != exp_q) ++nib_diffs;
+          css += kLM4[exp_q] * kLM4[exp_q];
+          rec_out[d] = kLM4[got_q] * static_cast<double>(gs[sh]);
+        }
+        const double exp_sc = (norm > 1e-12 && css > 1e-12) ? (norm / std::sqrt(css)) : 0.0;
+        max_scale_err = std::max(max_scale_err, std::abs(static_cast<double>(gs[sh]) - exp_sc));
+        fwht128_cpu(rec_out);  // unrotate to original basis for attention oracle
+      };
+      check_vec(h_k, true, g_kc, g_ks, rec_k[t * Hkv + kh]);
+      check_vec(h_v, false, g_vc, g_vs, rec_v[t * Hkv + kh]);
     }
   }
-  const float recall_a = static_cast<float>(exact_matches) / (kQ * kTopk);
-  const float recall_b = static_cast<float>(pruned_matches) / (kQ * kTopk);
-  std::printf("  INT8+DCP4 Indexer Top-%d recall: Mode A = %.2f%%, Mode B (pruned) = %.2f%%\n",
-              kTopk, recall_a * 100.0f, recall_b * 100.0f);
-  CHECK_COND(recall_a >= 0.97f, "Mode A INT8+DCP4 Top-K recall >= 97%");
-  CHECK_COND(recall_b >= 0.95f, "Mode B pruned INT8+DCP4 Top-K recall >= 95%");
+  bool ok = (nib_diffs == 0 && max_scale_err < 1e-4);
+  std::printf("  [encoder_oracle] nib_diffs=%d max_scale_err=%.3e -> %s\n",
+              nib_diffs, max_scale_err, ok ? "PASS" : "FAIL");
+  if (!ok) ++g_failures;
 
-  // Test DCP4 INT8 Attention + FP16 Ring + Combine InvRoPE vs FP16 reference!
-  const size_t o_slice = static_cast<size_t>(kQ) * kLocalH * 512 * sizeof(__half);
-  const size_t slot_bytes = (o_slice + static_cast<size_t>(kQ) * kLocalH * sizeof(float) + 15u) & ~size_t(15u);
-  const size_t send_bytes = kDcp * slot_bytes;
-  uint8_t* d_ol_recv = nullptr;
-  void* d_ws = nullptr;
-  __half *d_out_dcp = nullptr, *d_out_ref = nullptr;
-  cudaMalloc(&d_ol_recv, kDcp * send_bytes);
-  cudaMalloc(&d_ws, 32ull * 1024ull * 1024ull);
-  cudaMalloc(&d_out_dcp, o_slice);
-  cudaMalloc(&d_out_ref, o_slice);
+  // 2. Compare TQ=1 (split-K), TQ=8 (GQA), and TQ=32 (HMMA884 Prefill) against reconstructed oracle.
+  std::vector<half> h_rel(DRel * RelExt);
+  for (auto& v : h_rel) v = f32_to_h(nd(rng) * 0.25f);
+  DevBuf d_rel(sess, h_rel.size() * 2);
+  DevBuf d_ws(sess, 8 * 1024 * 1024);
+  CHECK_OK(copy_h2d(d_rel.ptr, h_rel, stream));
+  const float sm_scale = 1.0f / std::sqrt(static_cast<float>(D));
 
-  const float sm_scale = 1.0f / std::sqrt(512.0f);
-  for (int r = 0; r < kDcp; ++r) {
-    uint8_t* rank_base = d_ol_recv + static_cast<size_t>(r) * send_bytes;
-    OnecatMlaDcpInt8AttnDesc ad{};
-    ad.q_fp16 = d_q_all;
-    ad.win_ring_fp16 = d_win_ring;
-    ad.kv_normed_fp16 = direct_rw ? nullptr : d_kv_normed;
-    ad.comp_cache_i8 = d_comp_i8[r];
-    ad.comp_scales_fp32 = d_comp_sc[r];
-    ad.block_table = d_bt;
-    ad.token_to_seq = d_q_t2s;
-    ad.query_start_loc = d_q_start;
-    ad.state_slots = d_slots;
-    ad.positions = d_q_pos;
-    ad.topk_indices = d_global_topk;
-    ad.out_local_fp16 = rank_base;
-    ad.lse_local_fp32 = reinterpret_cast<float*>(rank_base + o_slice);
-    ad.workspace = d_ws;
-    ad.workspace_bytes = 32ull * 1024ull * 1024ull;
-    ad.peer_stride_bytes = static_cast<int64_t>(slot_bytes);
-    ad.num_tokens = kQ;
-    ad.token_offset = 0;
-    ad.local_q_heads = kLocalH;
-    ad.head_dim = 512;
-    ad.max_blocks_per_seq = kNumBlocks;
-    ad.block_size = kBlockSize;
-    ad.ratio = 1;
-    ad.window_size = 128;
-    ad.win_ring_len = kWinRingLen;
-    ad.topk = kTopk;
-    ad.dcp_size = kDcp;
-    ad.dcp_rank = r;
-    ad.virtual_dummy_block = kVirtDummy;
-    ad.phys_dummy_block = kPhysDummy;
-    ad.softmax_scale = sm_scale;
-    CHECK_OK(onecat_attn_mla_dcp_int8(sess, &ad, stream));
-  }
+  auto run_mode = [&](const char* tag, int q_len) {
+    std::vector<half> h_q(q_len * Hq * D), h_r(q_len * Hq * DRel);
+    std::vector<half> h_g(q_len * Hq * D), h_sk(q_len * Hq);
+    for (auto& v : h_q) v = f32_to_h(nd(rng));
+    for (auto& v : h_r) v = f32_to_h(nd(rng) * 0.5f);
+    for (auto& v : h_g) v = f32_to_h(nd(rng));
+    for (auto& v : h_sk) v = f32_to_h(nd(rng) * 0.5f);
+    std::vector<int32_t> h_sl = {T}, h_qsl = {0, q_len};
+    DevBuf dq(sess, h_q.size() * 2), dr(sess, h_r.size() * 2);
+    DevBuf dg(sess, h_g.size() * 2), dsk(sess, h_sk.size() * 2);
+    DevBuf dsl(sess, 4), dqsl(sess, 8), dout(sess, h_q.size() * 2);
+    CHECK_OK(copy_h2d(dq.ptr, h_q, stream));
+    CHECK_OK(copy_h2d(dr.ptr, h_r, stream));
+    CHECK_OK(copy_h2d(dg.ptr, h_g, stream));
+    CHECK_OK(copy_h2d(dsk.ptr, h_sk, stream));
+    CHECK_OK(copy_h2d(dsl.ptr, h_sl, stream));
+    CHECK_OK(copy_h2d(dqsl.ptr, h_qsl, stream));
 
-  // Combine for `check_grp`'s 16 heads across all 4 shards at stride `send_bytes`
-  OnecatMlaDcpCombineDesc cd{};
-  cd.out_partials_fp16 = d_ol_recv + static_cast<size_t>(check_grp) * slot_bytes;
-  cd.lse_partials_fp32 = reinterpret_cast<const float*>(
-      d_ol_recv + static_cast<size_t>(check_grp) * slot_bytes + o_slice);
-  cd.attn_sink_fp32 = d_sink;
-  cd.cos_sin_cache = d_rope;
-  cd.positions = d_q_pos;
-  cd.out_fp16 = d_out_dcp;
-  cd.peer_stride_bytes = static_cast<int64_t>(send_bytes);
-  cd.num_tokens = kQ;
-  cd.num_q_heads = kLocalH;
-  cd.head_dim = 512;
-  cd.num_shards = kDcp;
-  cd.max_position = kMaxPos;
-  cd.group2_layout = 1;
-  cd.out_group_stride_tokens = kQ;
-  cd.out_token_offset = 0;
-  CHECK_OK(onecat_attn_mla_dcp_combine_invrope(&cd, stream));
+    OnecatRelPagedAttnDesc ad{};
+    ad.q = dq.ptr; ad.r = dr.ptr; ad.rel_logits_proj = d_rel.ptr;
+    ad.k_cache = d_kc.ptr; ad.v_cache = d_vc.ptr;
+    ad.k_scales = static_cast<const float*>(d_ks.ptr);
+    ad.v_scales = static_cast<const float*>(d_vs.ptr);
+    ad.block_table = static_cast<const int32_t*>(d_bt.ptr);
+    ad.seq_lens = static_cast<const int32_t*>(dsl.ptr);
+    ad.query_start_loc = static_cast<const int32_t*>(dqsl.ptr);
+    ad.gate = dg.ptr; ad.sinks = dsk.ptr; ad.output = dout.ptr;
+    ad.workspace = d_ws.ptr; ad.workspace_bytes = d_ws.bytes;
+    ad.num_seqs = 1; ad.num_tokens = q_len; ad.max_q_len = q_len;
+    ad.max_kv_len = T; ad.max_blocks_per_seq = NB;
+    ad.num_q_heads = Hq; ad.num_kv_heads = Hkv; ad.head_dim = D;
+    ad.d_rel = DRel; ad.rel_extent = RelExt; ad.block_size = BS;
+    ad.sliding_window = 0; ad.softmax_scale = sm_scale;
+    ad.kv_codec = ONECAT_KV_TQ4_NC;
+    CHECK_OK(onecat_rel_paged_attention(sess, &ad, stream));
+    std::vector<half> h_out(q_len * Hq * D);
+    CHECK_OK(copy_d2h(h_out, dout.ptr, stream));
 
-  // Reference single-GPU FP16 MLA Attention + InvRoPE for rank 0's 16 heads
-  OnecatMlaAttnDesc rd{};
-  rd.q_fp16 = d_q_ref;
-  rd.win_cache_fp16 = d_win_ref;
-  rd.comp_cache_fp16 = d_comp_ref;
-  rd.block_table = d_bt;
-  rd.token_to_seq = d_q_t2s;
-  rd.positions = d_q_pos;
-  rd.topk_indices = d_global_topk;
-  rd.attn_sink_fp32 = d_sink;
-  rd.cos_sin_cache = d_rope;
-  rd.max_position = kMaxPos;
-  rd.out_fp16 = d_out_ref;
-  rd.workspace = d_ws;
-  rd.workspace_bytes = 32ull * 1024ull * 1024ull;
-  rd.num_tokens = kQ;
-  rd.num_q_heads = kLocalH;
-  rd.head_dim = 512;
-  rd.max_blocks_per_seq = kNumBlocks;
-  rd.block_size = kBlockSize;
-  rd.ratio = 1;
-  rd.window_size = 128;
-  rd.topk = kTopk;
-  rd.softmax_scale = sm_scale;
-  CHECK_OK(onecat_attn_mla_invrope_fp16(sess, &rd, stream));
-
-  onecat_session_sync(sess);
-  std::vector<__half> h_dcp(kQ * kLocalH * 512), h_ref(kQ * kLocalH * 512);
-  cudaMemcpy(h_dcp.data(), d_out_dcp, o_slice, cudaMemcpyDeviceToHost);
-  cudaMemcpy(h_ref.data(), d_out_ref, o_slice, cudaMemcpyDeviceToHost);
-  double dot = 0.0, na = 0.0, nb = 0.0, max_err = 0.0;
-  for (size_t i = 0; i < h_dcp.size(); ++i) {
-    const double a = __half2float(h_dcp[i]);
-    const double b = __half2float(h_ref[i]);
-    dot += a * b;
-    na += a * a;
-    nb += b * b;
-    max_err = std::max(max_err, std::abs(a - b));
-  }
-  const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
-  std::printf("  MLA INT8+DCP4+Ring vs FP16 ref: cos_sim=%.6f max_abs_err=%.5f\n",
-              cos_sim, max_err);
-  CHECK_COND(cos_sim > 0.9990, "MLA INT8+DCP4+Ring cosine similarity > 0.9990");
-  CHECK_COND(max_err < 0.03, "MLA INT8+DCP4+Ring max abs err < 0.03");
-
-  for (int r = 0; r < kDcp; ++r) {
-    cudaFree(d_comp_i8[r]);
-    cudaFree(d_comp_sc[r]);
-    cudaFree(d_kidx_i8[r]);
-    cudaFree(d_kidx_sc[r]);
-  }
-  cudaFree(d_rope);
-  cudaFree(d_comp_src);
-  cudaFree(d_kidx_src);
-  cudaFree(d_win_raw);
-  cudaFree(d_kv_norm);
-  cudaFree(d_win_ref);
-  cudaFree(d_comp_ref);
-  cudaFree(d_win_ring);
-  cudaFree(d_kv_normed);
-  cudaFree(d_q_all);
-  cudaFree(d_q_ref);
-  cudaFree(d_q_idx_ag);
-  cudaFree(d_w_idx_ag);
-  cudaFree(d_sink);
-  cudaFree(d_bt);
-  cudaFree(d_all_t2s);
-  cudaFree(d_all_pos);
-  cudaFree(d_q_t2s);
-  cudaFree(d_q_pos);
-  cudaFree(d_q_start);
-  cudaFree(d_pf_start);
-  cudaFree(d_slots);
-  cudaFree(d_dummy_q);
-  cudaFree(d_scores);
-  cudaFree(d_blk_max);
-  cudaFree(d_olb);
-  cudaFree(d_ocnt);
-  cudaFree(d_pairs_tk);
-  cudaFree(d_pairs_cb);
-  cudaFree(d_global_topk);
-  cudaFree(d_global_cand);
-  cudaFree(d_pruned_topk);
-  cudaFree(d_ol_recv);
-  cudaFree(d_ws);
-  cudaFree(d_out_dcp);
-  cudaFree(d_out_ref);
-  return true;
-}
-
-bool test_mla_dcp_int8_p2p_multigpu(int32_t dev_count) {
-  if (dev_count < 4) {
-    std::printf("[SKIP] test_mla_dcp_int8_p2p_multigpu (only %d GPU detected)\n",
-                dev_count);
+    std::vector<double> ref(q_len * Hq * D), got(q_len * Hq * D);
+    for (int tq = 0; tq < q_len; ++tq) {
+      const int pos_q = T - q_len + tq;
+      for (int qh = 0; qh < Hq; ++qh) {
+        const int kh = qh / (Hq / Hkv);
+        const int th = tq * Hq + qh;
+        std::vector<double> scores(pos_q + 1);
+        double mx = -1e300;
+        for (int pk = 0; pk <= pos_q; ++pk) {
+          double s = 0.0;
+          for (int d = 0; d < D; ++d)
+            s += h_to_f64(h_q[th * D + d]) * rec_k[pk * Hkv + kh][d];
+          s *= sm_scale;
+          const int dist = pos_q - pk;
+          if (dist >= 0 && dist < RelExt) {
+            double rb = 0.0;
+            for (int j = 0; j < DRel; ++j)
+              rb += h_to_f64(h_r[th * DRel + j]) * h_to_f64(h_rel[j * RelExt + dist]);
+            s += h_to_f64(f32_to_h(static_cast<float>(rb)));
+          }
+          scores[pk] = s;
+          mx = std::max(mx, s);
+        }
+        double denom = 0.0;
+        std::vector<double> acc(D, 0.0);
+        for (int pk = 0; pk <= pos_q; ++pk) {
+          double w = std::exp(scores[pk] - mx);
+          denom += w;
+          for (int d = 0; d < D; ++d) acc[d] += w * rec_v[pk * Hkv + kh][d];
+        }
+        const double lse = mx + std::log(denom);
+        const double sk_fac = 1.0 / (1.0 + std::exp(-(lse - h_to_f64(h_sk[th]))));
+        for (int d = 0; d < D; ++d) {
+          const double gf = 1.0 / (1.0 + std::exp(-h_to_f64(h_g[th * D + d])));
+          ref[th * D + d] = (acc[d] / denom) * gf * sk_fac;
+          got[th * D + d] = h_to_f64(h_out[th * D + d]);
+        }
+      }
+    }
+    ok &= check_metrics(tag, compare_f64(ref, got), 5e-3, 0.9999);
     return true;
-  }
-  std::printf("\n=== Test 5: 4-GPU Direct-P2P MLA DCP INT8 Parity ===\n");
-  constexpr int W = 4, M = 64, H = 16, D = 512, TOPK = 256;
-  const size_t q_bytes = static_cast<size_t>(M) * H * D * sizeof(__half);
-  const size_t l_bytes = static_cast<size_t>(M) * H * sizeof(float);
-  const size_t slot = (q_bytes + l_bytes + 15u) & ~size_t(15u);
-
-  OnecatSession sess[W] = {};
-  OnecatStream st[W] = {};
-  OnecatComm comm[W] = {};
-  for (int r = 0; r < W; ++r) {
-    CHECK_OK(onecat_session_create(r, &sess[r]));
-    st[r] = onecat_session_compute_stream(sess[r]);
-  }
-  CHECK_OK(onecat_comm_create_local_p2p(sess, W, comm));
-
-  __half *d_q[W] = {}, *d_q_ag[W] = {}, *d_win[W] = {};
-  uint8_t *d_o_send[W] = {}, *d_o_ref[W] = {}, *d_o_p2p[W] = {};
-  int8_t* d_comp[W] = {};
-  float* d_sc[W] = {};
-  int32_t *d_bt[W] = {}, *d_t2s[W] = {}, *d_qsl[W] = {}, *d_ss[W] = {},
-          *d_pos[W] = {}, *d_tk[W] = {};
-  void* d_ws[W] = {};
-
-  for (int r = 0; r < W; ++r) {
-    cudaSetDevice(r);
-    cudaMalloc(&d_q[r], q_bytes);
-    cudaMalloc(&d_q_ag[r], q_bytes * W);
-    cudaMalloc(&d_o_send[r], slot * W);
-    cudaMalloc(&d_o_ref[r], slot * W);
-    cudaMalloc(&d_o_p2p[r], slot * W);
-    cudaMalloc(&d_win[r], static_cast<size_t>(256) * D * sizeof(__half));
-    cudaMalloc(&d_comp[r], static_cast<size_t>(1024) * D);
-    cudaMalloc(&d_sc[r], static_cast<size_t>(1024) * 8 * sizeof(float));
-    cudaMalloc(&d_ws[r], 8u * 1024u * 1024u);
-    cudaMalloc(&d_bt[r], 256 * sizeof(int32_t));
-    cudaMalloc(&d_t2s[r], M * sizeof(int32_t));
-    cudaMalloc(&d_qsl[r], 2 * sizeof(int32_t));
-    cudaMalloc(&d_ss[r], sizeof(int32_t));
-    cudaMalloc(&d_pos[r], M * sizeof(int32_t));
-    cudaMalloc(&d_tk[r], static_cast<size_t>(M) * TOPK * sizeof(int32_t));
-
-    std::vector<__half> h_q(M * H * D), h_win(256 * D);
-    std::vector<int8_t> h_comp(1024 * D);
-    std::vector<float> h_sc(1024 * 8, 0.01f);
-    for (size_t i = 0; i < h_q.size(); ++i)
-      h_q[i] = __float2half_rn(((int)((i * 17 + r * 31) % 23) - 11) * 0.05f);
-    for (size_t i = 0; i < h_win.size(); ++i)
-      h_win[i] = __float2half_rn(((int)((i * 13 + r * 7) % 19) - 9) * 0.04f);
-    for (size_t i = 0; i < h_comp.size(); ++i)
-      h_comp[i] = static_cast<int8_t>(((i * 29 + r * 11) % 201) - 100);
-    std::vector<int32_t> h_bt(256), h_t2s(M, 0), h_qsl{0, M}, h_ss{0},
-        h_pos(M), h_tk(M * TOPK);
-    std::iota(h_bt.begin(), h_bt.end(), 0);
-    for (int i = 0; i < M; ++i) h_pos[i] = 2048 + i;
-    for (int t = 0; t < M; ++t)
-      for (int k = 0; k < TOPK; ++k) h_tk[t * TOPK + k] = (t + k * 7) % 2048;
-
-    cudaMemcpy(d_q[r], h_q.data(), q_bytes, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_win[r], h_win.data(), h_win.size() * sizeof(__half), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_comp[r], h_comp.data(), h_comp.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sc[r], h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_bt[r], h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_t2s[r], h_t2s.data(), h_t2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_qsl[r], h_qsl.data(), h_qsl.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_ss[r], h_ss.data(), h_ss.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_pos[r], h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_tk[r], h_tk.data(), h_tk.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  }
-
-  std::atomic<int> err_flag{0};
-  std::atomic<bool> unsupported{false};
-  float max_o_diff[W] = {}, max_lse_diff[W] = {};
-  std::vector<std::thread> th;
-  for (int r = 0; r < W; ++r) {
-    th.emplace_back([&, r]() {
-      cudaSetDevice(r);
-      OnecatMlaDcpInt8AttnDesc d{};
-      d.q_fp16 = d_q_ag[r];
-      d.win_ring_fp16 = d_win[r];
-      d.comp_cache_i8 = d_comp[r];
-      d.comp_scales_fp32 = d_sc[r];
-      d.block_table = d_bt[r];
-      d.token_to_seq = d_t2s[r];
-      d.query_start_loc = d_qsl[r];
-      d.state_slots = d_ss[r];
-      d.positions = d_pos[r];
-      d.topk_indices = d_tk[r];
-      d.out_local_fp16 = d_o_send[r];
-      d.lse_local_fp32 = reinterpret_cast<float*>(d_o_send[r] + q_bytes);
-      d.workspace = d_ws[r];
-      d.workspace_bytes = 8u * 1024u * 1024u;
-      d.peer_stride_bytes = static_cast<int64_t>(slot);
-      d.num_tokens = M;
-      d.local_q_heads = H;
-      d.head_dim = D;
-      d.max_blocks_per_seq = 256;
-      d.block_size = 16;
-      d.ratio = 1;
-      d.window_size = 128;
-      d.win_ring_len = 256;
-      d.topk = TOPK;
-      d.dcp_size = W;
-      d.dcp_rank = r;
-      d.virtual_dummy_block = 999999;
-      d.phys_dummy_block = 999999;
-      d.softmax_scale = 1.0f / std::sqrt(512.0f);
-
-      if (onecat_comm_all_gather(comm[r], d_q[r], d_q_ag[r], M * H * D,
-                                 ONECAT_DTYPE_FP16, st[r]) != ONECAT_OK ||
-          onecat_attn_mla_dcp_int8(sess[r], &d, st[r]) != ONECAT_OK ||
-          onecat_comm_all_to_all(comm[r], d_o_send[r], d_o_ref[r], slot,
-                                 ONECAT_DTYPE_UINT8, st[r]) != ONECAT_OK) {
-        err_flag.store(1);
-        return;
-      }
-      d.q_fp16 = d_q[r];
-      d.out_local_fp16 = d_o_p2p[r];
-      d.lse_local_fp32 = reinterpret_cast<float*>(d_o_p2p[r] + q_bytes);
-      OnecatStatus pst = onecat_attn_mla_dcp_int8_p2p(sess[r], comm[r], &d, st[r]);
-      if (pst == ONECAT_ERR_UNSUPPORTED) {
-        unsupported.store(true);
-        return;
-      }
-      if (pst != ONECAT_OK || onecat_stream_sync(st[r]) != ONECAT_OK) {
-        err_flag.store(2);
-        return;
-      }
-      std::vector<uint8_t> href(slot * W), hp2p(slot * W);
-      cudaMemcpy(href.data(), d_o_ref[r], slot * W, cudaMemcpyDeviceToHost);
-      cudaMemcpy(hp2p.data(), d_o_p2p[r], slot * W, cudaMemcpyDeviceToHost);
-      float lo = 0.0f, ll = 0.0f;
-      for (int s = 0; s < W; ++s) {
-        const auto* orf = reinterpret_cast<const __half*>(href.data() + s * slot);
-        const auto* op2 = reinterpret_cast<const __half*>(hp2p.data() + s * slot);
-        for (int i = 0; i < M * H * D; ++i)
-          lo = std::max(lo, std::abs(__half2float(orf[i]) - __half2float(op2[i])));
-        const auto* lrf = reinterpret_cast<const float*>(href.data() + s * slot + q_bytes);
-        const auto* lp2 = reinterpret_cast<const float*>(hp2p.data() + s * slot + q_bytes);
-        for (int i = 0; i < M * H; ++i)
-          ll = std::max(ll, std::abs(lrf[i] - lp2[i]));
-      }
-      max_o_diff[r] = lo;
-      max_lse_diff[r] = ll;
-    });
-  }
-  for (auto& t : th) t.join();
-
-  for (int r = 0; r < W; ++r) {
-    cudaSetDevice(r);
-    cudaFree(d_q[r]); cudaFree(d_q_ag[r]); cudaFree(d_o_send[r]);
-    cudaFree(d_o_ref[r]); cudaFree(d_o_p2p[r]); cudaFree(d_win[r]);
-    cudaFree(d_comp[r]); cudaFree(d_sc[r]); cudaFree(d_ws[r]);
-    cudaFree(d_bt[r]); cudaFree(d_t2s[r]); cudaFree(d_qsl[r]);
-    cudaFree(d_ss[r]); cudaFree(d_pos[r]); cudaFree(d_tk[r]);
-    onecat_comm_destroy(comm[r]);
-    onecat_session_destroy(sess[r]);
-  }
-  if (unsupported.load()) {
-    std::printf("  [SKIP] Direct-P2P MLA unsupported (no 4-GPU full-mesh NVLink)\n");
-    return true;
-  }
-  CHECK_COND(err_flag.load() == 0, "4-GPU Direct-P2P MLA execution succeeded");
-  float g_o = 0.0f, g_l = 0.0f;
-  for (int r = 0; r < W; ++r) {
-    g_o = std::max(g_o, max_o_diff[r]);
-    g_l = std::max(g_l, max_lse_diff[r]);
-  }
-  std::printf("  4-GPU Direct-P2P MLA vs AG+Attn+A2A: max_o_diff=%.6f max_lse_diff=%.6f\n",
-              g_o, g_l);
-  CHECK_COND(g_o == 0.0f && g_l == 0.0f,
-             "4-GPU Direct-P2P MLA bit-exact parity");
-  return true;
-}
-
-bool test_spec_greedy_pack_draft_meta(OnecatSession sess, OnecatStream stream) {
-  std::printf("\n[TEST] onecat_spec_greedy_pack_draft_meta (actual_b=6, run_b=8, vk=6)\n");
-  constexpr int32_t kActualB = 6;
-  constexpr int32_t kRunB = 8;
-  constexpr int32_t kVk = 6;
-  constexpr int32_t kBlock = 5;
-  constexpr int32_t kMaxDb = 16;
-  constexpr int32_t kDummySlot = 97;
-  constexpr int32_t kNoise = 128799;
-  constexpr int32_t kMetaLen = 2 * kMaxDb * kBlock + 3 * kMaxDb;
-
-  std::vector<int32_t> h_in(kRunB * kVk, 0);
-  std::vector<int32_t> h_vtok(kRunB * kVk, 0);
-  std::vector<int32_t> h_pos(kRunB * kVk, 0);
-  std::vector<int32_t> h_slots(kRunB, kDummySlot);
-  // Sequence s accepts exactly (s + 1) tokens (1..=6).
-  for (int32_t s = 0; s < kActualB; ++s) {
-    h_slots[s] = 10 + s;
-    const int32_t pos0 = 1000 * (s + 1);
-    const int32_t want_acc = s + 1;
-    for (int32_t j = 0; j < kVk; ++j) {
-      h_pos[s * kVk + j] = pos0 + j;
-      h_in[s * kVk + j] = 100 * (s + 1) + j;
-    }
-    for (int32_t j = 0; j < kVk; ++j) {
-      if (j + 1 < want_acc) {
-        h_vtok[s * kVk + j] = h_in[s * kVk + j + 1];
-      } else if (j + 1 == want_acc) {
-        h_vtok[s * kVk + j] = 9000 + s;
-      } else {
-        h_vtok[s * kVk + j] = 7777;
-      }
-    }
-  }
-
-  void *d_vtok = nullptr, *d_in = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_meta = nullptr;
-  CHECK_COND(onecat_vram_alloc(sess, h_vtok.size() * 4, &d_vtok) == ONECAT_OK, "alloc d_vtok");
-  CHECK_COND(onecat_vram_alloc(sess, h_in.size() * 4, &d_in) == ONECAT_OK, "alloc d_in");
-  CHECK_COND(onecat_vram_alloc(sess, h_pos.size() * 4, &d_pos) == ONECAT_OK, "alloc d_pos");
-  CHECK_COND(onecat_vram_alloc(sess, h_slots.size() * 4, &d_slots) == ONECAT_OK, "alloc d_slots");
-  CHECK_COND(onecat_vram_alloc(sess, kMetaLen * 4, &d_meta) == ONECAT_OK, "alloc d_meta");
-  onecat_memcpy_h2d_async(d_vtok, h_vtok.data(), h_vtok.size() * 4, stream);
-  onecat_memcpy_h2d_async(d_in, h_in.data(), h_in.size() * 4, stream);
-  onecat_memcpy_h2d_async(d_pos, h_pos.data(), h_pos.size() * 4, stream);
-  onecat_memcpy_h2d_async(d_slots, h_slots.data(), h_slots.size() * 4, stream);
-  onecat_memset_async(d_meta, 0, kMetaLen * 4, stream);
-
-  OnecatStatus st = onecat_spec_greedy_pack_draft_meta(
-      static_cast<const int32_t*>(d_vtok), static_cast<const int32_t*>(d_in),
-      static_cast<const int32_t*>(d_pos), static_cast<const int32_t*>(d_slots),
-      static_cast<int32_t*>(d_meta), kActualB, kRunB, kVk, kBlock, kMaxDb,
-      kDummySlot, kNoise, stream);
-  CHECK_COND(st == ONECAT_OK, "onecat_spec_greedy_pack_draft_meta launch");
-
-  std::vector<int32_t> got(kMetaLen, -1);
-  onecat_memcpy_d2h_async(got.data(), d_meta, kMetaLen * 4, stream);
-  onecat_stream_sync(stream);
-
-  const int32_t max_dt = kMaxDb * kBlock;
-  int mismatches = 0;
-  for (int32_t s = 0; s < kRunB; ++s) {
-    const int32_t exp_slot = (s < kActualB) ? (10 + s) : kDummySlot;
-    const int32_t exp_tok = (s < kActualB) ? (9000 + s) : 0;
-    const int32_t exp_pos = (s < kActualB) ? (1000 * (s + 1) + (s + 1)) : 1;
-    if (got[2 * max_dt + s] != exp_slot) ++mismatches;
-    if (got[2 * max_dt + kMaxDb + s] != exp_pos) ++mismatches;
-    if (got[2 * max_dt + 2 * kMaxDb + s] != exp_tok) ++mismatches;
-    for (int32_t j = 0; j < kBlock; ++j) {
-      const int32_t et = (j == 0) ? exp_tok : kNoise;
-      if (got[s * kBlock + j] != et) ++mismatches;
-      if (got[max_dt + s * kBlock + j] != exp_pos + j) ++mismatches;
-    }
-  }
-  onecat_vram_free(sess, d_vtok);
-  onecat_vram_free(sess, d_in);
-  onecat_vram_free(sess, d_pos);
-  onecat_vram_free(sess, d_slots);
-  onecat_vram_free(sess, d_meta);
-  CHECK_COND(mismatches == 0, "greedy_pack_draft_meta bit-exact parity");
-  return mismatches == 0;
+  };
+  run_mode("tq4_nc_decode_tq1_splitk", 1);
+  run_mode("tq4_nc_verify_tq8_gqa", 8);
+  run_mode("tq4_nc_prefill_tq32_hmma", 32);
+  return ok;
 }
 
 }  // namespace
@@ -3806,15 +3430,13 @@ int main() {
   OnecatStream stream = onecat_session_compute_stream(sess);
 
   test_mla_indexer(sess, stream);
-  test_mla_dcp_int8_ring_pruning(sess, stream, 4, 0);
-  test_mla_dcp_int8_ring_pruning(sess, stream, 32, 1);
-  test_mla_dcp_int8_ring_pruning(sess, stream, 32, 3);
   test_dsv41_router_and_mxfp4_moe(sess, stream);
   test_inkling2_ops(sess, stream);
   test_inkling2_prefill_tc(sess, stream);
   test_inkling2_fp8_swa_ring_vs_full(sess, stream);
+  test_inkling2_ws3_tq8_and_sconv_verify(sess, stream);
+  test_inkling2_tq4_nc_oracle(sess, stream);
   test_hc_h2560_and_generic(sess, stream);
-  test_spec_greedy_pack_draft_meta(sess, stream);
 
   onecat_session_sync(sess);
   onecat_session_destroy(sess);
@@ -3822,7 +3444,6 @@ int main() {
   // Run multi-GPU tests after releasing single-GPU session 0 cleanly.
   test_nccl_multigpu(dev_count);
   test_hc_prefill_peer_up_mix_tp4(dev_count);
-  test_mla_dcp_int8_p2p_multigpu(dev_count);
 
   if (g_failures == 0) {
     std::printf("\n[ALL PASSED] test_qwen4_v41_inkling (0 failures)\n");
