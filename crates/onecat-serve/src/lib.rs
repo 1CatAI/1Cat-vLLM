@@ -11,6 +11,7 @@ mod chat_templates_deepseek;
 pub mod embeddings;
 pub mod grammar;
 mod grammar_tok;
+mod json_extract;
 pub mod lora_api;
 mod media_parse;
 pub mod media_policy;

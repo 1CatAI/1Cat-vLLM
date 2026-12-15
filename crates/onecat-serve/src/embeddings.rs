@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -281,7 +282,7 @@ enum EmbedExecError {
 pub async fn embeddings_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<EmbeddingsRequest>,
+    ApiJson(req): ApiJson<EmbeddingsRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let validated = match validate_and_normalize_request(req) {

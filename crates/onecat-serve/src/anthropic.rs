@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -68,7 +69,11 @@ pub(crate) fn resolve_anthropic_thinking(
     (None, None)
 }
 
-fn anthropic_error(status: StatusCode, err_type: &str, msg: impl Into<String>) -> Response {
+pub(crate) fn anthropic_error(
+    status: StatusCode,
+    err_type: &str,
+    msg: impl Into<String>,
+) -> Response {
     (
         status,
         Json(json!({
@@ -209,7 +214,7 @@ pub(crate) fn prepare_anthropic_prompt(
 pub async fn anthropic_messages_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<AnthropicMessagesRequest>,
+    ApiJson(req): ApiJson<AnthropicMessagesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::AnthropicMessages);
