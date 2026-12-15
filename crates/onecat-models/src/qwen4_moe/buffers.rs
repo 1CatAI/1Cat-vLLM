@@ -105,6 +105,18 @@ pub(super) fn detect_moe_prepack_workspace_bytes(
     )
 }
 
+/// Maps the main QSA KV codec to the codec used by DFlash2's 5-layer context KV cache.
+/// When main QSA KV uses 4-bit `Tq4Nc`, DFlash2 keeps `Int8PerTokenHead` (~180 MB) so draft
+/// acceptance stays lossless without duplicating TQ4 kernels in DFlash2.
+#[inline]
+pub(super) fn effective_df_kv_codec(kv_codec: KvCodecKind) -> KvCodecKind {
+    if kv_codec == KvCodecKind::Tq4Nc {
+        KvCodecKind::Int8PerTokenHead
+    } else {
+        kv_codec
+    }
+}
+
 /// Computes `(total_bytes, scale_byte_offset, scale_bytes)` for one DFlash2 K or V layer buffer.
 /// For `Fp8E4m3` / `Int8PerTokenHead`, quantized KV elements occupy `[0..data_bytes)` and
 /// 256B-aligned per-token-head FP32 scales occupy `[scale_offset..total_bytes)` inside the buffer.
@@ -421,25 +433,29 @@ pub(super) fn alloc_kv_and_gdn_caches(
 ) -> Result<KvAndGdnCaches> {
     if !matches!(
         plan.kv_codec,
-        KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+        KvCodecKind::Fp16
+            | KvCodecKind::Fp8E4m3
+            | KvCodecKind::Int8PerTokenHead
+            | KvCodecKind::Tq4Nc
     ) {
         bail!(
-            "Qwen4Moe KV cache supports fp16, fp8_e4m3, or int8_per_token_head (got {})",
+            "Qwen4Moe KV cache supports fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
             plan.kv_codec.as_str()
         );
     }
 
     let dcp_size = plan.dcp_size.max(1);
     let dcp_rank = plan.dcp_rank(rank);
+    let df_kv_codec = effective_df_kv_codec(plan.kv_codec);
     let df_kv_per_block = if let Some(meta) = df_meta_early {
         let df_num_layers = meta[0] as usize;
         let df_kv_heads_total = meta[4] as usize;
         let df_head_dim = meta[5] as usize;
         let df_local_kv = (df_kv_heads_total / tp_size).max(1);
         let df_data_per_block =
-            ((block_size as usize) * df_local_kv * df_head_dim * plan.kv_codec.bytes_per_elem_x2())
+            ((block_size as usize) * df_local_kv * df_head_dim * df_kv_codec.bytes_per_elem_x2())
                 / 2;
-        let df_scale_per_block = if plan.kv_codec.has_scales() {
+        let df_scale_per_block = if df_kv_codec.has_scales() {
             (block_size as usize) * df_local_kv * std::mem::size_of::<f32>()
         } else {
             0

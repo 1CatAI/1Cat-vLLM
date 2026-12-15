@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../common/sm70_common.cuh"
+#include "tq4_nc_common.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -599,6 +600,45 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
           v3 ? make_uint2(int8x2_to_half2_div128(raw3.y, 0x4140u),
                           int8x2_to_half2_div128(raw3.y, 0x4342u))
              : z2;
+      return;
+    } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+      const bool v0 = (s_valid[r0] != 0u);
+      const bool v1 = (s_valid[r1] != 0u);
+      const bool v2 = (s_valid[r2] != 0u);
+      const bool v3 = (s_valid[r3] != 0u);
+      const int64_t o0 = (s_slot_head[r0] * kHeadDim + col_off) >> 1;
+      const int64_t o1 = (s_slot_head[r1] * kHeadDim + col_off) >> 1;
+      const int64_t o2 = (s_slot_head[r2] * kHeadDim + col_off) >> 1;
+      const int64_t o3 = (s_slot_head[r3] * kHeadDim + col_off) >> 1;
+      const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
+      const uint32_t raw0 =
+          v0 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o0))
+                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o0)))
+             : 0u;
+      const uint32_t raw1 =
+          v1 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o1))
+                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o1)))
+             : 0u;
+      const uint32_t raw2 =
+          v2 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o2))
+                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o2)))
+             : 0u;
+      const uint32_t raw3 =
+          v3 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o3))
+                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o3)))
+             : 0u;
+      const uint2 z2 = make_uint2(0u, 0u);
+      auto store_row = [&](int32_t r, bool vld, uint32_t raw) {
+        __half* d = s_kv + r * 128;
+        uint2 lo = z2, hi = z2;
+        if (vld) onecat::tq4::decode8_h8_unit_half2(raw, lo, hi);
+        *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) = lo;
+        *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) = hi;
+      };
+      store_row(r0, v0, raw0);
+      store_row(r1, v1, raw1);
+      store_row(r2, v2, raw2);
+      store_row(r3, v3, raw3);
       return;
     } else {
       const bool v0 = (s_valid[r0] != 0u);

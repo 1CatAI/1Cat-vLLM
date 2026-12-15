@@ -5682,6 +5682,195 @@ bool test_seeds_minp_and_full_vocab_logprobs(OnecatSession sess,
   return true;
 }
 
+bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
+  std::printf("[TEST] TQ4-NC KV Write + v37 FA2 Prefill + Paged/QSA Decode (D=256)...\n");
+  constexpr int32_t kT = 512;
+  constexpr int32_t kHq = 4;
+  constexpr int32_t kHkv = 1;
+  constexpr int32_t kD = 256;
+  constexpr int32_t kBlk = 16;
+  constexpr int32_t kPages = kT / kBlk;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  std::mt19937 rng(424242);
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  std::vector<__half> h_q(kT * kHq * kD), h_k(kT * kHkv * kD), h_v(kT * kHkv * kD);
+  for (auto& x : h_q) x = __float2half(dist(rng));
+  for (auto& x : h_k) x = __float2half(dist(rng));
+  for (auto& x : h_v) x = __float2half(dist(rng));
+  std::vector<__half> h_wn(kD, __float2half(1.0f));
+  std::vector<int32_t> h_pos(kT), h_slots(kT), h_bt(kPages), h_seq{kT}, h_qsl{0, kT};
+  for (int32_t i = 0; i < kT; ++i) {
+    h_pos[i] = i;
+    h_slots[i] = i;
+  }
+  for (int32_t p = 0; p < kPages; ++p) h_bt[p] = p;
+
+  // Initialize RoPE cache
+  std::vector<float> h_cs(kT * 64, 0.0f);
+  for (int32_t i = 0; i < kT; ++i) {
+    for (int32_t j = 0; j < 32; ++j) {
+      h_cs[i * 64 + j] = 1.0f;
+      h_cs[i * 64 + 32 + j] = 0.0f;
+    }
+  }
+  void *d_q_fp16 = nullptr, *d_k_fp16 = nullptr, *d_q_tq4 = nullptr, *d_k_tq4 = nullptr;
+  void *d_v = nullptr, *d_wn = nullptr, *d_cs = nullptr;
+  void *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr, *d_seq = nullptr, *d_qsl = nullptr;
+  void *d_kc_fp16 = nullptr, *d_vc_fp16 = nullptr;
+  void *d_kc_tq4 = nullptr, *d_vc_tq4 = nullptr, *d_ks_tq4 = nullptr, *d_vs_tq4 = nullptr;
+  void *d_out_fp16 = nullptr, *d_out_tq4 = nullptr, *d_ws = nullptr;
+  CHECK_OK(onecat_vram_alloc(sess, h_q.size() * 2, &d_q_fp16));
+  CHECK_OK(onecat_vram_alloc(sess, h_k.size() * 2, &d_k_fp16));
+  CHECK_OK(onecat_vram_alloc(sess, h_q.size() * 2, &d_q_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, h_k.size() * 2, &d_k_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, h_v.size() * 2, &d_v));
+  CHECK_OK(onecat_vram_alloc(sess, h_wn.size() * 2, &d_wn));
+  CHECK_OK(onecat_vram_alloc(sess, h_cs.size() * 4, &d_cs));
+  CHECK_OK(onecat_vram_alloc(sess, kT * 4, &d_pos));
+  CHECK_OK(onecat_vram_alloc(sess, kT * 4, &d_slots));
+  CHECK_OK(onecat_vram_alloc(sess, kPages * 4, &d_bt));
+  CHECK_OK(onecat_vram_alloc(sess, 4, &d_seq));
+  CHECK_OK(onecat_vram_alloc(sess, 8, &d_qsl));
+  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * kD * 2, &d_kc_fp16));
+  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * kD * 2, &d_vc_fp16));
+  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * (kD / 2), &d_kc_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * (kD / 2), &d_vc_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * 4, &d_ks_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, kT * kHkv * 4, &d_vs_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, h_q.size() * 2, &d_out_fp16));
+  CHECK_OK(onecat_vram_alloc(sess, h_q.size() * 2, &d_out_tq4));
+  CHECK_OK(onecat_vram_alloc(sess, 64 * 1024 * 1024, &d_ws));
+
+  CHECK_OK(onecat_memcpy_h2d_async(d_q_fp16, h_q.data(), h_q.size() * 2, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_k_fp16, h_k.data(), h_k.size() * 2, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_q_tq4, h_q.data(), h_q.size() * 2, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_k_tq4, h_k.data(), h_k.size() * 2, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_v, h_v.data(), h_v.size() * 2, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_wn, h_wn.data(), h_wn.size() * 2, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_cs, h_cs.data(), h_cs.size() * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_pos, h_pos.data(), kT * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_slots, h_slots.data(), kT * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_bt, h_bt.data(), kPages * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_seq, h_seq.data(), 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_qsl, h_qsl.data(), 8, st));
+
+  OnecatQkNormRopeKvDesc w_fp16{};
+  w_fp16.q = d_q_fp16; w_fp16.k = d_k_fp16; w_fp16.v = d_v;
+  w_fp16.q_norm_w = d_wn; w_fp16.k_norm_w = d_wn; w_fp16.cos_sin_cache = d_cs;
+  w_fp16.positions = static_cast<const int32_t*>(d_pos);
+  w_fp16.slot_mapping = static_cast<const int32_t*>(d_slots);
+  w_fp16.k_cache = d_kc_fp16; w_fp16.v_cache = d_vc_fp16;
+  w_fp16.num_tokens = kT; w_fp16.num_q_heads = kHq; w_fp16.num_kv_heads = kHkv;
+  w_fp16.head_dim = kD; w_fp16.rotary_dim = 64; w_fp16.block_size = kBlk;
+  w_fp16.rms_eps = 1e-6f; w_fp16.neox_style = true; w_fp16.kv_codec = ONECAT_KV_FP16;
+  CHECK_OK(onecat_qk_norm_rope_kv_write(&w_fp16, st));
+
+  OnecatQkNormRopeKvDesc w_tq4 = w_fp16;
+  w_tq4.q = d_q_tq4; w_tq4.k = d_k_tq4;
+  w_tq4.k_cache = d_kc_tq4; w_tq4.v_cache = d_vc_tq4;
+  w_tq4.k_scales = d_ks_tq4; w_tq4.v_scales = d_vs_tq4;
+  w_tq4.kv_codec = ONECAT_KV_TQ4_NC;
+  CHECK_OK(onecat_qk_norm_rope_kv_write(&w_tq4, st));
+
+  auto check_cos = [&](const char* label, size_t n_elems, double min_cos) -> bool {
+    std::vector<__half> a(n_elems), b(n_elems);
+    CHECK_OK(onecat_memcpy_d2h_async(a.data(), d_out_fp16, n_elems * 2, st));
+    CHECK_OK(onecat_memcpy_d2h_async(b.data(), d_out_tq4, n_elems * 2, st));
+    CHECK_OK(onecat_stream_sync(st));
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    int nans = 0;
+    for (size_t i = 0; i < n_elems; ++i) {
+      double fa = __half2float(a[i]), fb = __half2float(b[i]);
+      if (!std::isfinite(fb)) ++nans;
+      dot += fa * fb; na += fa * fa; nb += fb * fb;
+    }
+    const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    std::printf("       [%s] cos=%.6f nans=%d\n", label, cos_sim, nans);
+    CHECK_TRUE(nans == 0, "TQ4-NC produced non-finite output");
+    CHECK_TRUE(cos_sim >= min_cos, "TQ4-NC cosine below threshold");
+    return nans == 0 && cos_sim >= min_cos;
+  };
+
+  // 1. Prefill (v37 128x128 Q/O-Hadamard FA2)
+  OnecatPagedAttnDesc pa_fp16{};
+  pa_fp16.q = d_q_fp16; pa_fp16.k_cache = d_kc_fp16; pa_fp16.v_cache = d_vc_fp16;
+  pa_fp16.block_table = static_cast<const int32_t*>(d_bt);
+  pa_fp16.seq_lens = static_cast<const int32_t*>(d_seq);
+  pa_fp16.query_start_loc = static_cast<const int32_t*>(d_qsl);
+  pa_fp16.output = d_out_fp16; pa_fp16.workspace = d_ws;
+  pa_fp16.workspace_bytes = 64 * 1024 * 1024;
+  pa_fp16.num_seqs = 1; pa_fp16.num_tokens = kT; pa_fp16.max_blocks_per_seq = kPages;
+  pa_fp16.num_q_heads = kHq; pa_fp16.num_kv_heads = kHkv; pa_fp16.head_dim = kD;
+  pa_fp16.block_size = kBlk; pa_fp16.max_q_len = kT; pa_fp16.max_kv_len = kT;
+  pa_fp16.softmax_scale = scale; pa_fp16.is_causal = true; pa_fp16.kv_codec = ONECAT_KV_FP16;
+  CHECK_OK(onecat_paged_attention(sess, &pa_fp16, st));
+
+  OnecatPagedAttnDesc pa_tq4 = pa_fp16;
+  pa_tq4.q = d_q_tq4; pa_tq4.k_cache = d_kc_tq4; pa_tq4.v_cache = d_vc_tq4;
+  pa_tq4.k_scales = d_ks_tq4; pa_tq4.v_scales = d_vs_tq4;
+  pa_tq4.output = d_out_tq4; pa_tq4.kv_codec = ONECAT_KV_TQ4_NC;
+  CHECK_OK(onecat_paged_attention(sess, &pa_tq4, st));
+  bool ok = check_cos("v37_fa2_prefill_512", kT * kHq * kD, 0.990);
+
+  // 2. Paged Decode (q_len=1, kv_len=512)
+  std::vector<int32_t> h_qsl1{0, 1};
+  CHECK_OK(onecat_memcpy_h2d_async(d_qsl, h_qsl1.data(), 8, st));
+  pa_fp16.num_tokens = 1; pa_fp16.max_q_len = 1;
+  pa_tq4.num_tokens = 1; pa_tq4.max_q_len = 1;
+  CHECK_OK(onecat_paged_attention(sess, &pa_fp16, st));
+  CHECK_OK(onecat_paged_attention(sess, &pa_tq4, st));
+  ok &= check_cos("paged_decode_512", kHq * kD, 0.990);
+
+  // 3. QSA Sparse Decode (Q/O-Hadamard split-K with workspace)
+  void *d_topk = nullptr, *d_t2s = nullptr, *d_qpos = nullptr;
+  std::vector<int32_t> h_topk(kPages), h_t2s{0}, h_qpos{kT - 1};
+  for (int32_t p = 0; p < kPages; ++p) h_topk[p] = p;
+  CHECK_OK(onecat_vram_alloc(sess, kPages * 4, &d_topk));
+  CHECK_OK(onecat_vram_alloc(sess, 4, &d_t2s));
+  CHECK_OK(onecat_vram_alloc(sess, 4, &d_qpos));
+  CHECK_OK(onecat_memcpy_h2d_async(d_topk, h_topk.data(), kPages * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_t2s, h_t2s.data(), 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_qpos, h_qpos.data(), 4, st));
+
+  OnecatQsaSparseAttnDesc qs_fp16{};
+  qs_fp16.q = d_q_fp16; qs_fp16.k_cache = d_kc_fp16; qs_fp16.v_cache = d_vc_fp16;
+  qs_fp16.block_table = static_cast<const int32_t*>(d_bt);
+  qs_fp16.topk_pages = static_cast<const int32_t*>(d_topk);
+  qs_fp16.token_to_seq = static_cast<const int32_t*>(d_t2s);
+  qs_fp16.seq_lens = static_cast<const int32_t*>(d_seq);
+  qs_fp16.query_positions = static_cast<const int32_t*>(d_qpos);
+  qs_fp16.output = d_out_fp16; qs_fp16.workspace = d_ws;
+  qs_fp16.workspace_bytes = 64 * 1024 * 1024;
+  qs_fp16.num_seqs = 1; qs_fp16.num_tokens = 1; qs_fp16.topk_num_pages = kPages;
+  qs_fp16.max_blocks_per_seq = kPages; qs_fp16.num_q_heads = kHq;
+  qs_fp16.num_kv_heads = kHkv; qs_fp16.head_dim = kD; qs_fp16.block_size = kBlk;
+  qs_fp16.softmax_scale = scale; qs_fp16.kv_codec = ONECAT_KV_FP16;
+  CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_fp16, st));
+
+  OnecatQsaSparseAttnDesc qs_tq4 = qs_fp16;
+  qs_tq4.q = d_q_tq4; qs_tq4.k_cache = d_kc_tq4; qs_tq4.v_cache = d_vc_tq4;
+  qs_tq4.k_scales = d_ks_tq4; qs_tq4.v_scales = d_vs_tq4;
+  qs_tq4.output = d_out_tq4; qs_tq4.kv_codec = ONECAT_KV_TQ4_NC;
+  CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_tq4, st));
+  ok &= check_cos("qsa_sparse_splitk_512", kHq * kD, 0.990);
+
+  // Also test single-split path (workspace == nullptr)
+  qs_fp16.workspace = nullptr; qs_fp16.workspace_bytes = 0;
+  qs_tq4.workspace = nullptr; qs_tq4.workspace_bytes = 0;
+  CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_fp16, st));
+  CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_tq4, st));
+  ok &= check_cos("qsa_sparse_1split_512", kHq * kD, 0.990);
+
+  for (void* p : {d_q_fp16, d_k_fp16, d_q_tq4, d_k_tq4, d_v, d_wn, d_cs,
+                  d_pos, d_slots, d_bt, d_seq, d_qsl, d_kc_fp16, d_vc_fp16,
+                  d_kc_tq4, d_vc_tq4, d_ks_tq4, d_vs_tq4, d_out_fp16, d_out_tq4,
+                  d_ws, d_topk, d_t2s, d_qpos}) {
+    onecat_vram_free(sess, p);
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -5716,6 +5905,7 @@ int main() {
   ok &= test_qsa_batched_b1_to_16_and_dflash_g4(sess, st);
   ok &= test_dcp_sharded_attention_and_lse_combine(sess, st);
   ok &= test_seeds_minp_and_full_vocab_logprobs(sess, st);
+  ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
 
   onecat_session_destroy(sess);
 

@@ -3,6 +3,7 @@
 // NeoX RoPE + KV Write + Pre-Index Kernels. Zero getenv, LOCAL == 0 on SM70.
 
 #include "qsa_common.cuh"
+#include "tq4_nc_common.cuh"
 
 namespace {
 
@@ -699,6 +700,84 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
         if constexpr (kCodec == ONECAT_KV_FP16) {
           static_cast<__half*>(k_cache)[kv_base + tid] = out_h;
           static_cast<__half*>(v_cache)[kv_base + tid] = __ldg(v_src + tid);
+        } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+          const float vv = __half2float(__ldg(v_src + tid));
+          const float rk = onecat::tq4::h8_warp_norm(out_f, lane);
+          const float rv = onecat::tq4::h8_warp_norm(vv, lane);
+          float k_ss = rk * rk;
+          float v_ss = rv * rv;
+#pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) {
+            k_ss += __shfl_xor_sync(0xffffffffu, k_ss, offset);
+            v_ss += __shfl_xor_sync(0xffffffffu, v_ss, offset);
+          }
+          if (lane == 0) {
+            sm.kv.warp[warp] = k_ss;
+            sm.kv.warp_v[warp] = v_ss;
+          }
+          __syncthreads();
+          float kw = (lane < 8) ? sm.kv.warp[lane] : 0.0f;
+          float vw = (lane < 8) ? sm.kv.warp_v[lane] : 0.0f;
+#pragma unroll
+          for (int offset = 4; offset > 0; offset >>= 1) {
+            kw += __shfl_xor_sync(0xffffffffu, kw, offset);
+            vw += __shfl_xor_sync(0xffffffffu, vw, offset);
+          }
+          const float k_norm_sq = __shfl_sync(0xffffffffu, kw, 0);
+          const float v_norm_sq = __shfl_sync(0xffffffffu, vw, 0);
+          const float k_inv_rms =
+              rsqrtf(fmaxf(k_norm_sq * (1.0f / 256.0f), 1e-12f));
+          const float v_inv_rms =
+              rsqrtf(fmaxf(v_norm_sq * (1.0f / 256.0f), 1e-12f));
+          const uint8_t qk = onecat::tq4::quantize_scalar(rk * k_inv_rms);
+          const uint8_t qv = onecat::tq4::quantize_scalar(rv * v_inv_rms);
+          const float ck = onecat::tq4::centroid(qk);
+          const float cv = onecat::tq4::centroid(qv);
+          float qk_ss = ck * ck;
+          float qv_ss = cv * cv;
+#pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) {
+            qk_ss += __shfl_xor_sync(0xffffffffu, qk_ss, offset);
+            qv_ss += __shfl_xor_sync(0xffffffffu, qv_ss, offset);
+          }
+          __syncthreads();
+          if (lane == 0) {
+            sm.kv.warp[warp] = qk_ss;
+            sm.kv.warp_v[warp] = qv_ss;
+          }
+          __syncthreads();
+          float qkw = (lane < 8) ? sm.kv.warp[lane] : 0.0f;
+          float qvw = (lane < 8) ? sm.kv.warp_v[lane] : 0.0f;
+#pragma unroll
+          for (int offset = 4; offset > 0; offset >>= 1) {
+            qkw += __shfl_xor_sync(0xffffffffu, qkw, offset);
+            qvw += __shfl_xor_sync(0xffffffffu, qvw, offset);
+          }
+          const float qk_norm_sq = __shfl_sync(0xffffffffu, qkw, 0);
+          const float qv_norm_sq = __shfl_sync(0xffffffffu, qvw, 0);
+          const uint32_t qk_hi =
+              __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(qk), 1);
+          const uint32_t qv_hi =
+              __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(qv), 1);
+          if ((tid & 1) == 0) {
+            const int64_t byte_off = (kv_base >> 1) + (tid >> 1);
+            static_cast<uint8_t*>(k_cache)[byte_off] =
+                static_cast<uint8_t>((static_cast<uint32_t>(qk) & 15u) |
+                                     ((qk_hi & 15u) << 4));
+            static_cast<uint8_t*>(v_cache)[byte_off] =
+                static_cast<uint8_t>((static_cast<uint32_t>(qv) & 15u) |
+                                     ((qv_hi & 15u) << 4));
+          }
+          if (tid == 0) {
+            k_scales[slot_head_idx] =
+                (k_norm_sq > 1e-12f)
+                    ? sqrtf(k_norm_sq / fmaxf(qk_norm_sq, 1e-12f))
+                    : 0.0f;
+            v_scales[slot_head_idx] =
+                (v_norm_sq > 1e-12f)
+                    ? sqrtf(v_norm_sq / fmaxf(qv_norm_sq, 1e-12f))
+                    : 0.0f;
+          }
         } else {
           const float vv = __half2float(__ldg(v_src + tid));
           float k_amax = fabsf(out_f);
@@ -1044,7 +1123,8 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
   const int32_t num_tokens = desc->num_tokens;
   if (num_seqs == 0 || num_tokens == 0) return ONECAT_OK;
   const bool needs_scales = (kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD ||
-                             kv_codec == ONECAT_KV_FP8_E4M3);
+                             kv_codec == ONECAT_KV_FP8_E4M3 ||
+                             kv_codec == ONECAT_KV_TQ4_NC);
   if (kv_codec != ONECAT_KV_FP16 && !needs_scales) {
     onecat::detail::set_last_error(
         "onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant: unsupported codec");
@@ -1101,6 +1181,8 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_INT8_PER_TOKEN_HEAD>{});
   } else if (kv_codec == ONECAT_KV_FP8_E4M3) {
     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP8_E4M3>{});
+  } else if (kv_codec == ONECAT_KV_TQ4_NC) {
+    launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_TQ4_NC>{});
   } else {
     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP16>{});
   }

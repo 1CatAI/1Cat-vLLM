@@ -198,8 +198,8 @@ pub(super) fn init_dflash2_state(
         stream,
     )?;
 
-    // DFlash2 KV cache honors Qwen4's active KV codec (FP16, FP8_E4M3, or INT8 with packed scales).
-    let df_kv_codec = kv_codec;
+    // DFlash2 KV cache honors Qwen4's active KV codec (using INT8 when main QSA KV is TQ4-NC).
+    let df_kv_codec = super::buffers::effective_df_kv_codec(kv_codec);
     let (df_kv_bytes, _df_scale_off, df_scale_bytes) = super::buffers::df_kv_buffer_layout(
         total_kv_blocks,
         block_size as usize,

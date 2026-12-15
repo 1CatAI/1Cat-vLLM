@@ -75,6 +75,7 @@ pub enum OnecatKvCodec {
     ONECAT_KV_INT8_PER_TOKEN_HEAD = 1,
     ONECAT_KV_FP8_E4M3 = 2,
     ONECAT_KV_NVFP4_PLANAR = 3,
+    ONECAT_KV_TQ4_NC = 4,
 }
 
 #[repr(C)]
