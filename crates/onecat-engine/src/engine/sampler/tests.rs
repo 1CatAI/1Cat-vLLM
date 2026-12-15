@@ -205,36 +205,25 @@ fn per_sequence_seeds_are_independent_of_batch_position_and_step0_exact() {
     assert_ne!(seeds_order1[0], seeds_order1[1]);
     assert_ne!(seeds_order1[1], seeds_order1[2]);
 
-    let expanded = spec::expand_row_seeds(&seeds_order1, 3);
+    let params = [1001, 2002, 3003].map(|seed| SamplingParams {
+        seed,
+        ..SamplingParams::default()
+    });
+    let expanded = spec::expand_spec_row_seeds(&params, &seeds_order1, 3);
     assert_eq!(
         expanded,
         vec![
             seeds_order1[0],
-            seeds_order1[0],
-            seeds_order1[0],
+            derive_seq_seed(1001, 6),
+            derive_seq_seed(1001, 7),
             seeds_order1[1],
-            seeds_order1[1],
-            seeds_order1[1],
+            derive_seq_seed(2002, 1),
+            derive_seq_seed(2002, 2),
             seeds_order1[2],
-            seeds_order1[2],
-            seeds_order1[2],
+            derive_seq_seed(3003, 13),
+            derive_seq_seed(3003, 14),
         ]
     );
-}
-
-#[test]
-fn only_bounded_or_greedy_rows_can_use_a_shortlist() {
-    let row = |temperature, top_k| SamplingParams {
-        temperature,
-        top_k,
-        ..SamplingParams::default()
-    };
-    for k in [-1, 0, 65, 128] {
-        assert!(!supports_sparse_sampling(&[row(0.7, k)]));
-        assert!(!supports_sparse_sampling(&[row(1.0, 20), row(0.7, k)]));
-        assert!(supports_sparse_sampling(&[row(0.0, k), row(1.0, 20)]));
-    }
-    assert!(supports_sparse_sampling(&[row(1.0, 1), row(1.0, 64)]));
 }
 
 #[test]
@@ -305,14 +294,14 @@ fn topk_gt_64_routes_to_full_vocab_with_min_p_seeds_and_logprobs_parity() {
 }
 
 #[test]
-fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
+fn spec_rejection_matching_and_per_position_seeds_exact() {
     // 3 sequences, K=3 (verify_k=4):
     //   seq 0: all 3 drafts match [10, 20, 30] -> bonus token 40 -> count 4
     //   seq 1: draft 0 matches (50), draft 1 mismatches (99 != 60) -> count 2
     //   seq 2: draft 0 mismatches (88 != 70) -> count 1
     let drafts = [10, 20, 30, 50, 60, 70, 70, 71, 72];
     let sampled = [10, 20, 30, 40, 50, 99, 70, 71, 88, 71, 72, 73];
-    let (counts, out) = spec::match_full_vocab_spec_samples(&drafts, &sampled, 3, 4);
+    let (counts, out) = spec::match_spec_samples(&drafts, &sampled, 3, 4);
     assert_eq!(counts, vec![4, 2, 1]);
     assert_eq!(&out[0..4], &[10, 20, 30, 40]);
     assert_eq!(&out[4..6], &[50, 99]);
@@ -323,9 +312,9 @@ fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
         seed,
         ..SamplingParams::default()
     });
-    let s1 = spec::expand_full_vocab_spec_row_seeds(&params, &[1001, 2002], 4);
+    let s1 = spec::expand_spec_row_seeds(&params, &[1001, 2002], 4);
     let reversed = [params[1].clone(), params[0].clone()];
-    let s2 = spec::expand_full_vocab_spec_row_seeds(&reversed, &[2002, 1001], 4);
+    let s2 = spec::expand_spec_row_seeds(&reversed, &[2002, 1001], 4);
     assert_eq!(s1[0], 1001);
     assert_eq!(s1[4], 2002);
     assert_eq!(&s1[0..4], &s2[4..8]);
@@ -338,7 +327,7 @@ fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
     // or splitting a round must give the same draws at absolute positions.
     for start in [1, 2, 4, 65535] {
         let seeds = params.each_ref().map(|p| derive_seq_seed(p.seed, start));
-        let rows = spec::expand_full_vocab_spec_row_seeds(&params, &seeds, 8);
+        let rows = spec::expand_spec_row_seeds(&params, &seeds, 8);
         for (p, chunk) in params.iter().zip(rows.chunks_exact(8)) {
             for (j, &seed) in chunk.iter().enumerate() {
                 assert_eq!(seed, derive_seq_seed(p.seed, start + j as u64));

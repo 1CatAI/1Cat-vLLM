@@ -9,18 +9,19 @@ use anyhow::{Result, bail};
 use onecat_models::ModelRunner;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{
-    self as ops_spec, OnecatLocalTopkDesc, OnecatPenaltyMaskDesc, OnecatTpMergeSampleDesc,
-    SPARSE_TOPK_MAX_K, sparse_topk_packed_u32_stride,
+    self as ops_spec, OnecatPenaltyMaskDesc, OnecatTpMergeSampleDesc, SPARSE_TOPK_MAX_K,
+    sparse_topk_packed_u32_stride,
 };
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSampleDesc, OnecatStream,
-    Session, stream_sync,
+    Comm, DeviceBuffer, DeviceMutPtr, OnecatSampleDesc, OnecatStream, Session, stream_sync,
 };
 
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
 use crate::scheduler::PenaltyHistoryCsr;
 
+mod shortlist;
 mod spec;
+use self::shortlist::try_gather_shortlist;
 #[cfg(test)]
 mod tests;
 
@@ -54,15 +55,6 @@ fn validate_seeds(sampling: &[SamplingParams], seeds: &[u64], batch: usize) -> R
         );
     }
     Ok(())
-}
-
-/// A finite shortlist cannot sample the tail of an unrestricted distribution.
-/// Greedy rows only need the maximum, even when top-k is disabled.
-#[inline]
-fn supports_sparse_sampling(sampling: &[SamplingParams]) -> bool {
-    sampling
-        .iter()
-        .all(|s| s.is_greedy() || (1..=SPARSE_TOPK_K as i32).contains(&s.top_k))
 }
 
 /// Assembles per-sequence `Option<TokenLogprobInfo>` from device readback slices for both the
@@ -120,8 +112,6 @@ pub(in crate::engine) struct SamplerBuffers {
     d_bitmask: DeviceBuffer,
     d_row_bitmask_idx: DeviceBuffer,
     pub(super) d_draft_tokens: DeviceBuffer,
-    pub(super) d_accepted_counts: Option<DeviceBuffer>,
-    pub(super) d_accepted_tokens: Option<DeviceBuffer>,
     pub(super) d_out_logprobs: Option<DeviceBuffer>,
     pub(super) d_out_top_lp_vals: Option<DeviceBuffer>,
     pub(super) d_out_top_lp_ids: Option<DeviceBuffer>,
@@ -177,8 +167,6 @@ impl SamplerBuffers {
             d_bitmask: sess.alloc_zeroed(max_rows * bitmask_words * 4, stream)?,
             d_row_bitmask_idx: sess.alloc_zeroed(max_rows * 4, stream)?,
             d_draft_tokens: sess.alloc_zeroed(max_rows * 4, stream)?,
-            d_accepted_counts: alloc_r0(max_batch * 4)?,
-            d_accepted_tokens: alloc_r0(max_rows * 4)?,
             d_out_logprobs: alloc_r0(max_rows * 4)?,
             d_out_top_lp_vals: alloc_r0(max_rows * MAX_TOP_LOGPROBS * 4)?,
             d_out_top_lp_ids: alloc_r0(max_rows * MAX_TOP_LOGPROBS * 4)?,
@@ -477,61 +465,6 @@ pub(super) fn apply_penalties_bias_and_mask(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_local_topk_and_gather(
-    rank: usize,
-    world_size: usize,
-    comm: Option<&Comm>,
-    logits_ptr: *const c_void,
-    sharded: bool,
-    sb: &SamplerBuffers,
-    temperatures: &[f32],
-    num_rows: i32,
-    rows_per_seq: i32,
-    local_vocab: i32,
-    vocab_offset: i32,
-    stream: OnecatStream,
-) -> Result<*const u32> {
-    if sharded || rank == 0 {
-        if logits_ptr.is_null() {
-            bail!("local_topk_fp16: null logits_ptr on active rank {rank}");
-        }
-        sb.d_temperatures
-            .copy_from_host_slice(temperatures, stream)?;
-        let topk_desc = OnecatLocalTopkDesc {
-            logits: logits_ptr,
-            temperatures: sb.d_temperatures.as_ptr() as *const f32,
-            out_packed: sb.d_local_packed.as_mut_ptr() as *mut u32,
-            num_rows,
-            local_vocab_size: local_vocab,
-            vocab_offset,
-            k: SPARSE_TOPK_K as i32,
-            rows_per_seq,
-            logits_fp32: false,
-            ..OnecatLocalTopkDesc::default()
-        };
-        ops_spec::local_topk_fp16(&topk_desc, stream)?;
-    }
-    if sharded && world_size > 1 {
-        let d_gather = sb
-            .d_gather_packed
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("TP > 1 missing SamplerBuffers::d_gather_packed"))?;
-        let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
-        ops_comm::all_gather(
-            c,
-            DevicePtr::from_buf(&sb.d_local_packed),
-            DeviceMutPtr::from_buf(d_gather),
-            (num_rows as usize) * SPARSE_TOPK_PACK_STRIDE,
-            OnecatDtype::ONECAT_DTYPE_INT32,
-            stream,
-        )?;
-        Ok(d_gather.as_ptr() as *const u32)
-    } else {
-        Ok(sb.d_local_packed.as_ptr() as *const u32)
-    }
-}
-
 fn read_standard_logprobs(
     sb: &SamplerBuffers,
     sampling: &[SamplingParams],
@@ -606,7 +539,6 @@ pub(in crate::engine) fn sample_standard_step(
         stream,
     )?;
 
-    let temperatures: Vec<f32> = sampling.iter().map(|s| s.temperature).collect();
     let top_ps: Vec<f32> = sampling.iter().map(|s| s.top_p).collect();
     let top_ks: Vec<i32> = sampling.iter().map(|s| s.top_k).collect();
     let min_ps: Vec<f32> = sampling.iter().map(|s| s.min_p).collect();
@@ -618,23 +550,20 @@ pub(in crate::engine) fn sample_standard_step(
         .unwrap_or(0)
         .min(MAX_TOP_LOGPROBS);
 
-    let use_sparse = bu <= sb.max_rows && supports_sparse_sampling(sampling);
-
-    if use_sparse {
-        let gathered_ptr = run_local_topk_and_gather(
-            rank,
-            world_size,
-            comm,
-            runner.logits_ptr(),
-            sharded,
-            sb,
-            &temperatures,
-            b,
-            1,
-            local_vocab,
-            vocab_offset,
-            stream,
-        )?;
+    if let Some(gathered_ptr) = try_gather_shortlist(
+        rank,
+        world_size,
+        comm,
+        runner.logits_ptr(),
+        sharded,
+        sb,
+        sampling,
+        b,
+        1,
+        local_vocab,
+        vocab_offset,
+        stream,
+    )? {
         if rank == 0 {
             let d_top_p = sb
                 .d_top_ps
@@ -743,6 +672,7 @@ pub(in crate::engine) fn sample_standard_step(
             .d_out_top_lp_ids
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?;
+        let temperatures: Vec<_> = sampling.iter().map(|p| p.temperature).collect();
         sb.d_temperatures
             .copy_from_host_slice(&temperatures, stream)?;
         d_top_p.copy_from_host_slice(&top_ps, stream)?;

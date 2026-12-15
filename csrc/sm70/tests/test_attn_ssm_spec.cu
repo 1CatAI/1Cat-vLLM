@@ -5427,9 +5427,13 @@ bool test_seeds_minp_and_full_vocab_logprobs(OnecatSession sess,
       std::copy(src_a.begin(), src_a.end(), h_logits_a.begin() + b * V);
       std::copy(src_b.begin(), src_b.end(), h_logits_b.begin() + b * V);
     }
+    // Uniform logits force a tie across both the top-k and top-p cutoffs.
+    std::fill_n(h_logits_a.begin() + V, V, __float2half_rn(0.0f));
+    std::fill_n(h_logits_b.begin() + V, V, __float2half_rn(0.0f));
     const std::vector<uint64_t> seeds_a = {0xCAFEBABE1111ULL, 11ULL, 22ULL, 33ULL};
     const std::vector<uint64_t> seeds_b = {33ULL, 11ULL, 22ULL, 0xCAFEBABE1111ULL};
-    const std::vector<float> temps(B, 0.9f), top_ps(B, 0.95f), min_ps(B, 0.05f);
+    const std::vector<float> temps(B, 0.9f), min_ps(B, 0.05f);
+    const std::vector<float> top_ps = {0.95f, 0.45f, 0.95f, 0.95f};
     const std::vector<int32_t> top_ks_big(B, 128), top_ks_small(B, 32);
 
     DevBuf<__half> d_la(sess, h_logits_a.size()), d_lb(sess, h_logits_b.size());
@@ -5511,6 +5515,23 @@ bool test_seeds_minp_and_full_vocab_logprobs(OnecatSession sess,
       CHECK_TRUE(d_oa.download(oa, st) && d_ob.download(ob, st), "dl tp_merge");
       CHECK_TRUE(oa[0] == ob[3],
                  "tp_merge_topk_and_sample per-seq seed must be batch-position invariant");
+
+      // An unrestricted neighbor routes this same bounded row through the
+      // full-vocabulary sampler. Keep its seeded draw invariant to that choice.
+      OnecatSampleDesc dense{};
+      dense.logits = d_la.ptr;
+      dense.out_token_ids = d_ob.ptr;
+      dense.temperatures = d_t.ptr;
+      dense.top_ps = d_p.ptr;
+      dense.top_ks = d_ks.ptr;
+      dense.min_ps = d_mp.ptr;
+      dense.seeds = d_sa.ptr;
+      dense.step_offset = step;
+      dense.batch_size = B;
+      dense.vocab_size = V;
+      CHECK_OK(onecat_sample_tokens(&dense, st));
+      CHECK_TRUE(d_ob.download(ob, st), "dl full-vocab bounded rows");
+      CHECK_TRUE(oa == ob, "sparse and full-vocab seeded draws must agree");
     }
 
     // 3) onecat_spec_rejection_sample_topk (verify_k = 2, draft_tokens = [target_top])
