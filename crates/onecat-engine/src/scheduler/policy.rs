@@ -111,10 +111,11 @@ impl ContinuousScheduler {
                 has_short = true;
             }
         }
-        if has_short || !(2..=4).contains(&long_cnt) {
+        if has_short || long_cnt < 2 {
             return (0, false);
         }
-        let raw = (budget / long_cnt).min(budget / 2).max(1);
+        let pack_n = long_cnt.min(32);
+        let raw = (budget / pack_n).min(budget / 2).max(1);
         let res = if raw >= 64 { (raw / 64) * 64 } else { raw };
         let any_body = self.running.iter().any(|s| {
             s.is_prefilling()
@@ -421,6 +422,64 @@ mod tests {
             assert!(policy.decode_due());
         }
         assert!(!policy.decode_due());
+    }
+
+    #[test]
+    fn pp_prefill_tail_reserve_packs_eight_concurrent_16k_tails_together() {
+        let kv = PagedKvPool::new(16384, 16, false);
+        let mut sched = ContinuousScheduler::new(kv, 32, 32, 4096, 32768, false, 0, 0, vec![2]);
+        sched.policy.set_pp_stages(4);
+        let mut _rxs = Vec::new();
+        for i in 0..8i32 {
+            let mut prompt = vec![100 + i; 16384];
+            prompt[0] = 1000 + i;
+            let (tx, rx) = mpsc::unbounded_channel();
+            _rxs.push(rx);
+            sched.enqueue(GenerateRequest {
+                lora_adapter: None,
+                id: (i + 1) as u64,
+                prompt_tokens: prompt,
+                vision_images: Vec::new(),
+                mrope_positions: None,
+                mrope_position_delta: 0,
+                sampling: SamplingParams {
+                    max_tokens: 16,
+                    ..SamplingParams::default()
+                },
+                token_mask: None,
+                prefix_leader_id: None,
+                cancel: CancellationToken::new(),
+                tx,
+            });
+        }
+        let mut output_steps = 0usize;
+        let mut body_steps = 0usize;
+        for _ in 0..40 {
+            let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+                break;
+            };
+            let any_out = step.seqs.iter().any(|s| s.produces_output);
+            if any_out {
+                output_steps += 1;
+                assert_eq!(
+                    step.seqs.iter().filter(|s| s.produces_output).count(),
+                    8,
+                    "all 8 concurrent 16K prompts must finish in one packed 4096-tok tail step"
+                );
+                assert_eq!(step.input.num_tokens, 4096);
+                break;
+            } else {
+                body_steps += 1;
+                assert_eq!(step.input.num_tokens, 4096);
+                for meta in &step.seqs {
+                    if let Some(seq) = sched.running.iter_mut().find(|s| s.req.id == meta.seq_id) {
+                        seq.prompt_processed += meta.chunk_tokens;
+                    }
+                }
+            }
+        }
+        assert_eq!(body_steps, 31);
+        assert_eq!(output_steps, 1);
     }
 
     #[test]

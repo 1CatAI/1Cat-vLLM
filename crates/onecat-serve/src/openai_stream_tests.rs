@@ -718,3 +718,36 @@ fn test_rsi0013_matched_stop_truncation_and_split_utf8_offsets() {
     }
     assert_eq!(split_offsets, vec![0, 0, 1]);
 }
+
+#[test]
+fn chat_sse_continuous_usage_stats_emits_cumulative_usage_every_chunk() {
+    let parser = OutputStreamParser::new(ParserFamily::Qwen, false, false, false);
+    let mut driver = ChatSseDriver::new(
+        "chatcmpl-cont".to_string(),
+        "deepseek-v4.1-flash".to_string(),
+        123,
+        true,
+        16384,
+        parser,
+    )
+    .with_continuous_usage_stats(true);
+
+    let f1 = driver.push_token_full("Hello", None, 16384, 128, 1, None, None);
+    let f2 = driver.push_token_full(" world", None, 16384, 128, 2, None, None);
+    let f3 = driver.push_token_full("!", Some(FinishReason::Stop), 16384, 128, 3, None, None);
+
+    assert_eq!(f1.len(), 1);
+    assert_eq!(f2.len(), 1);
+    assert_eq!(f3.len(), 2);
+    let c1: Value = serde_json::from_str(&f1[0]).unwrap();
+    let c2: Value = serde_json::from_str(&f2[0]).unwrap();
+    let c3: Value = serde_json::from_str(&f3[0]).unwrap();
+    let cf: Value = serde_json::from_str(&f3[1]).unwrap();
+    assert_eq!(c1["usage"]["prompt_tokens"], 16384);
+    assert_eq!(c1["usage"]["completion_tokens"], 1);
+    assert_eq!(c1["usage"]["prompt_tokens_details"]["cached_tokens"], 128);
+    assert_eq!(c2["usage"]["completion_tokens"], 2);
+    assert_eq!(c3["usage"]["completion_tokens"], 3);
+    assert_eq!(cf["usage"]["completion_tokens"], 3);
+    assert_eq!(cf["choices"][0]["finish_reason"], "stop");
+}
