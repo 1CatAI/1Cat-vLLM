@@ -9,15 +9,19 @@
 //     or local-write + 1-CTA signal + 3-peer parallel NVLink RX gather (out_hidden).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "comm/comm_internal.hpp"
 #include "hc_common.cuh"
 #include "onecat/comm.h"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 
 struct OnecatHcPeerPoolImpl {
   int32_t device_id;
@@ -924,6 +928,63 @@ OnecatStatus dispatch_up_mix_allgather(
       cudaGetLastError(), "onecat_hc_prefill_peer_up_mix_allgather");
 }
 
+// Host-side 4-rank rendezvous keyed by OnecatComm's shared P2PGroup*.
+// Eliminates interleaving cudaMalloc/cudaFree with GPU-spinning NVLink
+// collectives + pageable D2H cudaMemcpyAsync (which deadlocks libcuda.so's
+// process-global UVA rwlock on R575+ drivers).
+struct HcPeerExchange {
+  std::mutex mu;
+  std::condition_variable cv;
+  int arrived = 0;
+  bool any_failed = false;
+  uint64_t meta[4][8] = {};
+};
+
+struct HcPeerExchangeSlot {
+  std::shared_ptr<HcPeerExchange> ex;
+  int claimed = 0;
+};
+
+bool hc_peer_host_rendezvous(const void* group_key, int rank,
+                             const uint64_t send_meta[8], bool local_ok,
+                             uint64_t recv_meta[4][8]) {
+  static std::mutex g_map_mu;
+  static std::unordered_map<const void*, HcPeerExchangeSlot> g_map;
+
+  std::shared_ptr<HcPeerExchange> ex;
+  {
+    std::lock_guard<std::mutex> lk(g_map_mu);
+    auto& slot = g_map[group_key];
+    if (!slot.ex) {
+      slot.ex = std::make_shared<HcPeerExchange>();
+      slot.claimed = 0;
+    }
+    ex = slot.ex;
+    slot.claimed += 1;
+    if (slot.claimed == 4) {
+      g_map.erase(group_key);
+    }
+  }
+
+  std::unique_lock<std::mutex> lk(ex->mu);
+  if (send_meta != nullptr && rank >= 0 && rank < 4) {
+    std::memcpy(ex->meta[rank], send_meta, sizeof(uint64_t) * 8);
+  }
+  if (!local_ok) {
+    ex->any_failed = true;
+  }
+  ex->arrived += 1;
+  if (ex->arrived == 4) {
+    ex->cv.notify_all();
+  } else {
+    ex->cv.wait(lk, [&]() { return ex->arrived == 4; });
+  }
+  if (recv_meta != nullptr) {
+    std::memcpy(recv_meta, ex->meta, sizeof(uint64_t) * 4 * 8);
+  }
+  return !ex->any_failed;
+}
+
 }  // namespace
 
 extern "C" {
@@ -939,17 +1000,18 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
     return ONECAT_ERR_INVALID_ARG;
   }
   *out_pool = nullptr;
-  if (onecat_comm_world_size(comm) != 4 || !onecat_comm_has_nvlink_p2p(comm)) {
+  if (onecat_comm_world_size(comm) != 4 || !onecat_comm_has_nvlink_p2p(comm) ||
+      comm->p2p_group == nullptr) {
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  const void* group_key = static_cast<const void*>(comm->p2p_group.get());
   const int32_t my_rank = onecat_comm_rank(comm);
+  if (my_rank < 0 || my_rank >= 4) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
   const int32_t my_dev = onecat::sm70::resolve_device(sess, stream);
   onecat::detail::ScopedDevice dev_guard(my_dev);
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_hc_prefill_peer_create");
-  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   const int32_t padded_max_rows = ((max_rows + 3) / 4) * 4;
@@ -959,14 +1021,27 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
   const size_t total_bytes = 4u * bank_bytes + 256u;
 
   void* local_alloc = nullptr;
-  cudaError_t err = cudaMalloc(&local_alloc, total_bytes);
-  if (err != cudaSuccess) {
-    return onecat::detail::check_cuda(err, "hc_prefill_peer cudaMalloc");
-  }
-  err = cudaMemsetAsync(local_alloc, 0, total_bytes, cu_stream);
-  if (err != cudaSuccess) {
-    cudaFree(local_alloc);
-    return onecat::detail::check_cuda(err, "hc_prefill_peer cudaMemsetAsync");
+  OnecatStatus local_status = ONECAT_OK;
+  if (dev_guard.err != cudaSuccess) {
+    local_status = onecat::detail::check_cuda(dev_guard.err,
+                                              "onecat_hc_prefill_peer_create");
+  } else {
+    cudaError_t err = cudaMalloc(&local_alloc, total_bytes);
+    if (err != cudaSuccess) {
+      local_status =
+          onecat::detail::check_cuda(err, "hc_prefill_peer cudaMalloc");
+    } else {
+      err = cudaMemsetAsync(local_alloc, 0, total_bytes, cu_stream);
+      if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(cu_stream);
+      }
+      if (err != cudaSuccess) {
+        cudaFree(local_alloc);
+        local_alloc = nullptr;
+        local_status =
+            onecat::detail::check_cuda(err, "hc_prefill_peer cudaMemsetAsync");
+      }
+    }
   }
 
   const uintptr_t base_addr = reinterpret_cast<uintptr_t>(local_alloc);
@@ -990,45 +1065,15 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
   uint64_t recv_meta[4][8];
   std::memset(recv_meta, 0, sizeof(recv_meta));
 
-  void* d_send = nullptr;
-  void* d_recv = nullptr;
-  err = cudaMalloc(&d_send, sizeof(send_meta));
-  if (err != cudaSuccess) {
-    cudaFree(local_alloc);
-    return onecat::detail::check_cuda(err, "hc_prefill_peer d_send");
-  }
-  err = cudaMalloc(&d_recv, sizeof(recv_meta));
-  if (err != cudaSuccess) {
-    cudaFree(d_send);
-    cudaFree(local_alloc);
-    return onecat::detail::check_cuda(err, "hc_prefill_peer d_recv");
-  }
-  err = cudaMemcpyAsync(d_send, send_meta, sizeof(send_meta),
-                        cudaMemcpyHostToDevice, cu_stream);
-  if (err != cudaSuccess) {
-    cudaFree(d_recv);
-    cudaFree(d_send);
-    cudaFree(local_alloc);
-    return onecat::detail::check_cuda(err, "hc_prefill_peer H2D meta");
-  }
-  OnecatStatus st = onecat_comm_all_gather(
-      comm, d_send, d_recv, sizeof(send_meta), ONECAT_DTYPE_UINT8, stream);
-  if (st != ONECAT_OK) {
-    cudaFree(d_recv);
-    cudaFree(d_send);
-    cudaFree(local_alloc);
-    return st;
-  }
-  err = cudaMemcpyAsync(recv_meta, d_recv, sizeof(recv_meta),
-                        cudaMemcpyDeviceToHost, cu_stream);
-  if (err == cudaSuccess) {
-    err = cudaStreamSynchronize(cu_stream);
-  }
-  cudaFree(d_recv);
-  cudaFree(d_send);
-  if (err != cudaSuccess) {
-    cudaFree(local_alloc);
-    return onecat::detail::check_cuda(err, "hc_prefill_peer D2H meta");
+  // Rendezvous #1: wait for all 4 ranks to finish cudaMalloc + zeroing on CPU,
+  // then exchange peer device pointers without touching GPU spin collectives.
+  const bool alloc_all_ok = hc_peer_host_rendezvous(
+      group_key, my_rank, send_meta, local_status == ONECAT_OK, recv_meta);
+  if (!alloc_all_ok) {
+    if (local_alloc != nullptr) {
+      cudaFree(local_alloc);
+    }
+    return local_status != ONECAT_OK ? local_status : ONECAT_ERR_CUDA;
   }
 
   bool ok = true;
@@ -1067,25 +1112,9 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
       }
     }
   }
-  if (!ok) {
-    cudaFree(local_alloc);
-    return ONECAT_ERR_UNSUPPORTED;
-  }
-
-  // Ensure all 4 ranks finished cudaMemset and P2P setup before returning.
-  st = onecat_comm_barrier(comm, stream);
-  if (st != ONECAT_OK) {
-    cudaFree(local_alloc);
-    return st;
-  }
-  err = cudaStreamSynchronize(cu_stream);
-  if (err != cudaSuccess) {
-    cudaFree(local_alloc);
-    return onecat::detail::check_cuda(err, "hc_prefill_peer barrier sync");
-  }
 
   // Configure max SMEM carveout once per device (mutex-protected for concurrent init).
-  {
+  if (ok) {
     static std::mutex g_attr_mu;
     static uint32_t g_attr_mask = 0u;
     const uint32_t dev_bit = 1u << (my_dev & 31);
@@ -1118,6 +1147,15 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
       (void)cudaGetLastError();
       g_attr_mask |= dev_bit;
     }
+  }
+
+  // Rendezvous #2: guarantee all 4 ranks finished P2P enablement and kernel
+  // attribute setup before any rank launches a peer HC kernel.
+  const bool setup_all_ok =
+      hc_peer_host_rendezvous(group_key, my_rank, nullptr, ok, nullptr);
+  if (!setup_all_ok) {
+    cudaFree(local_alloc);
+    return ONECAT_ERR_UNSUPPORTED;
   }
 
   auto* pool = new OnecatHcPeerPoolImpl{};

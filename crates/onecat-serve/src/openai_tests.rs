@@ -39,7 +39,16 @@ fn test_openai_tool_choice_parallel_false_and_n_seed_derivation() {
         derive_choice_seeds(req.seed, req.n.unwrap()),
         vec![100, 101, 102]
     );
-    assert_eq!(derive_choice_seeds(None, 2), vec![42, 43]);
+    let random_a = derive_choice_seeds(None, 2);
+    let random_b = derive_choice_seeds(None, 2);
+    assert_eq!(random_a.len(), 2);
+    assert_eq!(random_a[1], random_a[0].wrapping_add(1));
+    assert_eq!(random_b.len(), 2);
+    assert_eq!(random_b[1], random_b[0].wrapping_add(1));
+    assert_ne!(
+        random_a[0], random_b[0],
+        "omitted seed must generate fresh entropy across requests"
+    );
 
     let choice = parse_openai_tool_choice(req.tool_choice.as_ref()).unwrap();
     assert_eq!(choice, ToolChoice::Named("get_weather".to_string()));

@@ -141,6 +141,16 @@ pub(crate) struct SamplingInput<'a> {
     pub n: Option<usize>,
 }
 
+/// Generates a fresh 64-bit random seed for requests that omit `seed`.
+///
+/// Using OS-backed UUIDv4 entropy ensures independent requests with `temperature > 0`
+/// sample distinct stochastic trajectories instead of replaying a fixed default seed,
+/// while requests passing an explicit `seed` remain strictly deterministic.
+pub(crate) fn random_request_seed() -> u64 {
+    let bits = uuid::Uuid::new_v4().as_u128();
+    (bits as u64) ^ ((bits >> 64) as u64)
+}
+
 /// Builds engine `SamplingParams` from HTTP request parameters.
 pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
     let mut logit_bias = Vec::new();
@@ -165,7 +175,7 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         max_tokens: inp.max_tokens.max(1),
         stop_token_ids: Vec::new(),
         stop_strings: inp.stop_strings,
-        seed: inp.seed.unwrap_or(42),
+        seed: inp.seed.unwrap_or_else(random_request_seed),
         repetition_penalty: inp.repetition_penalty.unwrap_or(1.0).max(1e-4),
         presence_penalty: inp.presence_penalty.unwrap_or(0.0),
         frequency_penalty: inp.frequency_penalty.unwrap_or(0.0),
