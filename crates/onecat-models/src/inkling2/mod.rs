@@ -14,6 +14,7 @@ mod rel_attn;
 mod runner;
 mod sconv;
 mod swa_ring;
+mod swa_ring_ops;
 mod types;
 mod weights;
 mod weights_helpers;
@@ -210,17 +211,18 @@ impl Inkling2Rank {
         } else {
             None
         };
-        let num_prefix_state_slots =
-            if plan.enable_prefix_cache && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
-            {
-                16usize
-            } else {
-                0usize
-            };
+        let num_prefix_state_slots = if plan.enable_prefix_cache
+            && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
+        {
+            16usize
+        } else {
+            0usize
+        };
         let max_swa_window = resolved
             .max_swa_window
             .max(dspark_kv_budget.map_or(0, |b| b.swa_window));
-        let dspark_global_layers = dspark_kv_budget.map_or(0, |b| usize::from(b.global_bytes_per_block > 0));
+        let dspark_global_layers =
+            dspark_kv_budget.map_or(0, |b| usize::from(b.global_bytes_per_block > 0));
         let dspark_swa_layers = dspark_kv_budget.map_or(0, |b| b.num_swa_layers);
         let cache_layout = onecat_plan::Inkling2CacheLayout::resolve(
             num_kv_layers,
@@ -236,7 +238,7 @@ impl Inkling2Rank {
             max_batch,
             num_prefix_state_slots,
         );
-                let num_swa_active_rings = cache_layout.num_active_rings;
+        let num_swa_active_rings = cache_layout.num_active_rings;
         let swa_ring_blocks = cache_layout.ring_blocks;
         let swa_tail_blocks = cache_layout.tail_blocks;
         let swa_ring_total_blocks = cache_layout.swa_ring_total_blocks;

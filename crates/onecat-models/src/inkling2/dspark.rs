@@ -261,8 +261,8 @@ impl Inkling2Rank {
                         .swa_kv_arena
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("DSpark SWA KV arena missing"))?;
-                    let (sp, bp) = swa_ptrs
-                        .ok_or_else(|| anyhow::anyhow!("DSpark SWA staging missing"))?;
+                    let (sp, bp) =
+                        swa_ptrs.ok_or_else(|| anyhow::anyhow!("DSpark SWA staging missing"))?;
                     (swa_arena.layer(layer.kv_layer_idx), sp, bp)
                 } else {
                     (
@@ -643,7 +643,8 @@ impl Inkling2Rank {
             return Ok(());
         }
         let total = b * k1;
-        let has_swa_ctx = dspark.swa_kv_arena.is_some() && dspark.last_verify_swa_slots.len() >= total;
+        let has_swa_ctx =
+            dspark.swa_kv_arena.is_some() && dspark.last_verify_swa_slots.len() >= total;
         let mut commit_slots = vec![-1i32; total];
         let mut commit_swa_slots = if has_swa_ctx {
             vec![-1i32; total]

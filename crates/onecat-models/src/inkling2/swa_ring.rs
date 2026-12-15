@@ -2,123 +2,19 @@
 // 1Cat-vLLM 2.0.0 — Bounded per-sequence Sliding-Window Attention (SWA) modulo-ring KV manager.
 //
 // Inkling-2-Mini has 40 SWA-1024 main visits + 2 SWA-1032 DSpark visits alongside 8+1 global visits.
-// Allocating full-length paged KV for SWA visits wastes 82.4% of KV VRAM on dead tokens outside
-// the sliding window. Because `rel_paged_attention` and `paged_attention` index physical blocks
-// exclusively through `block_table[seq, lb]` and `slot_mapping[tok]`, mapping each active
-// sequence's SWA layers into a fixed `O(1)` modulo ring of `R = ceil((W + max_chunk) / block) + 1`
-// blocks gives bit-exact FP8 parity with zero CUDA kernel changes.
 
 use std::collections::VecDeque;
 
 use anyhow::{Result, bail};
-use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_plan::KvCodecKind;
 
 use crate::blocks::PagedKvArena;
 use crate::{MtpRoundInput, StepInput};
 
 /// Computes the exact `(start_blk, count)` logical block range covering every live token in
-/// `[seq_len.saturating_sub(window), seq_len)` for arbitrary unaligned `seq_len % block_size`.
-/// Fails explicitly if `needed > max_tail_blocks` (undersized tail arena) rather than clamping.
-#[inline]
-pub(super) fn live_tail_block_range(
-    seq_len: usize,
-    window: usize,
-    block_size: usize,
-    max_tail_blocks: usize,
-) -> Result<(usize, usize)> {
-    if seq_len == 0 || block_size == 0 || max_tail_blocks == 0 {
-        return Ok((0, 0));
-    }
-    let hi_blk = seq_len.div_ceil(block_size);
-    let lo_tok = seq_len.saturating_sub(window);
-    let lo_blk = lo_tok / block_size;
-    let needed = hi_blk.saturating_sub(lo_blk);
-    if needed > max_tail_blocks {
-        bail!(
-            "SwaRingManager::live_tail_block_range: undersized tail arena (needed={needed} > max_tail_blocks={max_tail_blocks}, seq_len={seq_len}, window={window}, block_size={block_size})"
-        );
-    }
-    Ok((hi_blk.saturating_sub(needed), needed))
-}
+pub(super) use super::swa_ring_ops::{copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs};
 
-/// Splits a `[start_blk .. end_blk)` logical block range into at most 2 contiguous physical
-/// runs inside a modulo-`ring_blocks` ring starting at `ring_base`.
-#[inline]
-fn ring_tail_runs(
-    ring_base: usize,
-    ring_blocks: usize,
-    start_blk: usize,
-    count: usize,
-) -> [(usize, usize, usize); 2] {
-    if count == 0 || ring_blocks == 0 {
-        return [(0, 0, 0), (0, 0, 0)];
-    }
-    let ring_off = start_blk % ring_blocks;
-    let first = count.min(ring_blocks - ring_off);
-    let second = count - first;
-    [(ring_base + ring_off, 0, first), (ring_base, first, second)]
-}
-
-/// Copies `num_blks` contiguous blocks across every layer from `src[src_blk..]` to `dst[dst_blk..]`.
-fn copy_kv_blocks_d2d(
-    src: &PagedKvArena,
-    src_blk: usize,
-    dst: &PagedKvArena,
-    dst_blk: usize,
-    num_blks: usize,
-    stream: OnecatStream,
-) -> Result<()> {
-    if num_blks == 0 {
-        return Ok(());
-    }
-    let data_bytes = num_blks * src.data_bytes_per_block;
-    let scale_bytes = num_blks * src.scale_bytes_per_block;
-    let src_data_off = src_blk * src.data_bytes_per_block;
-    let dst_data_off = dst_blk * dst.data_bytes_per_block;
-    let src_scale_off = src_blk * src.scale_bytes_per_block;
-    let dst_scale_off = dst_blk * dst.scale_bytes_per_block;
-    for (sl, dl) in src.layers.iter().zip(dst.layers.iter()) {
-        if data_bytes > 0 {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&dl.k_cache, dst_data_off),
-                DevicePtr::from_buf_offset(&sl.k_cache, src_data_off),
-                data_bytes,
-                stream,
-            )?;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&dl.v_cache, dst_data_off),
-                DevicePtr::from_buf_offset(&sl.v_cache, src_data_off),
-                data_bytes,
-                stream,
-            )?;
-        }
-        if scale_bytes > 0
-            && let (Some(sk), Some(dk)) = (sl.k_scales.as_ref(), dl.k_scales.as_ref())
-        {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(dk, dst_scale_off),
-                DevicePtr::from_buf_offset(sk, src_scale_off),
-                scale_bytes,
-                stream,
-            )?;
-        }
-        if scale_bytes > 0
-            && let (Some(sv), Some(dv)) = (sl.v_scales.as_ref(), dl.v_scales.as_ref())
-        {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(dv, dst_scale_off),
-                DevicePtr::from_buf_offset(sv, src_scale_off),
-                scale_bytes,
-                stream,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Per-rank bounded SWA modulo-ring KV storage, prefix tail snapshots, and device metadata staging.
 pub(super) struct SwaRingManager {
     pub(super) arena: PagedKvArena,
     prefix_arena: Option<PagedKvArena>,
@@ -142,7 +38,6 @@ pub(super) struct SwaRingManager {
     next_gen: u64,
     free_rings: VecDeque<usize>,
     /// Cached `(ring_idx)` per row for `d_swa_block_table` at `last_bt_stride` so steady-state
-    /// decode skips redundant H2D uploads of invariant `ring_base + (lb % R)` rows.
     last_bt_stride: usize,
     last_row_ring: Vec<Option<usize>>,
     max_batch: usize,
@@ -329,7 +224,6 @@ impl SwaRingManager {
     }
 
     /// Transfers ring ownership from `old_slot` to `new_slot` in O(1) (0 GPU bytes copied)
-    /// after speculative verify commits `chosen_gdn_slot`.
     pub(super) fn migrate_slot(&mut self, old_slot: i32, new_slot: i32) {
         if old_slot == new_slot || old_slot < 0 || old_slot == self.dummy_state_slot {
             return;
@@ -403,7 +297,11 @@ impl SwaRingManager {
 
         let mut any_bt_dirty = false;
         for s in 0..num_seqs {
-            let slot = input.state_slots.get(s).copied().unwrap_or(self.dummy_state_slot);
+            let slot = input
+                .state_slots
+                .get(s)
+                .copied()
+                .unwrap_or(self.dummy_state_slot);
             let ring = self.bind_slot(slot)?;
             if slot >= 0 && slot != self.dummy_state_slot {
                 let kv_len = input.seq_lens.get(s).copied().unwrap_or(0).max(0) as usize;
@@ -478,7 +376,11 @@ impl SwaRingManager {
         let mut any_bt_dirty = false;
         for s in 0..bucket_size {
             let ring = if s < actual_b {
-                let slot = input.state_slots.get(s).copied().unwrap_or(self.dummy_state_slot);
+                let slot = input
+                    .state_slots
+                    .get(s)
+                    .copied()
+                    .unwrap_or(self.dummy_state_slot);
                 let r = self.bind_slot(slot)?;
                 if slot >= 0 && slot != self.dummy_state_slot {
                     let kv_len = input.seq_lens.get(s).copied().unwrap_or(0).max(0) as usize;
@@ -509,7 +411,6 @@ impl SwaRingManager {
     }
 
     /// Stages SWA `block_table` and `slot_mapping` for an MTP (DSpark or N-gram) verify round,
-    /// returning the flat `[actual_b * (K + 1)]` SWA slots for post-verify DSpark sync.
     pub(super) fn stage_mtp_verify(
         &mut self,
         round: &MtpRoundInput,
@@ -537,7 +438,11 @@ impl SwaRingManager {
         let mut any_bt_dirty = false;
         for s in 0..eff_b {
             let ring = if s < actual_b {
-                let slot = round.state_slots.get(s).copied().unwrap_or(self.dummy_state_slot);
+                let slot = round
+                    .state_slots
+                    .get(s)
+                    .copied()
+                    .unwrap_or(self.dummy_state_slot);
                 let r = self.bind_slot(slot)?;
                 let base = round.base_kv_lens.get(s).copied().unwrap_or(0);
                 if slot >= 0 && slot != self.dummy_state_slot {
@@ -581,15 +486,10 @@ impl SwaRingManager {
     }
 
     /// Commits O(1) SWA ring migration from `old_state_slot` to `chosen_out_state_slot`
-    /// after speculative verify acceptance.
     pub(super) fn commit_mtp_sync(&mut self, accept_indices: &[i32]) {
         let saved = std::mem::take(&mut self.last_mtp_slots);
         for (s, (old_slot, cands)) in saved.into_iter().enumerate() {
-            let acc = accept_indices
-                .get(s)
-                .copied()
-                .unwrap_or(0)
-                .max(0) as usize;
+            let acc = accept_indices.get(s).copied().unwrap_or(0).max(0) as usize;
             if let Some(&chosen) = cands.get(acc) {
                 self.migrate_slot(old_slot, chosen);
             }
@@ -606,10 +506,6 @@ impl SwaRingManager {
     }
 
     /// Saves the exact live SWA tail covering `[seq_len - W, seq_len)` from each
-    /// `(src_active, dst_prefix)` ring into the disjoint `prefix_arena` snapshot pool.
-    /// When `defer_dspark=true`, the snapshot stays unpublished (`prefix_valid=false`) until
-    /// `flush_dspark_prefix_saves` verifies matching slot & prefix generation IDs and completes
-    /// the DSpark tail copy (all-or-nothing publication).
     pub(super) fn save_prefix_tails(
         &mut self,
         copies: &[(i32, i32)],
@@ -672,8 +568,6 @@ impl SwaRingManager {
     }
 
     /// Flushes deferred DSpark SWA tail snapshots right after `dspark_prefill_sync_impl` commits
-    /// DFlare context K/V. Rejects any entry whose active or prefix slot generation changed
-    /// (cancellation, reset, or slot recycle between save and flush).
     pub(super) fn flush_dspark_prefix_saves(
         &mut self,
         dspark_src: &PagedKvArena,
@@ -725,7 +619,6 @@ impl SwaRingManager {
     }
 
     /// Validates that every requested `(src_prefix, _)` snapshot is finalized before any
-    /// destination conv or SWA state is mutated (atomic all-or-nothing pre-check).
     pub(super) fn validate_prefix_restores(&self, copies: &[(i32, i32)]) -> Result<()> {
         if self.prefix_arena.is_none() {
             return Ok(());
@@ -744,7 +637,6 @@ impl SwaRingManager {
     }
 
     /// Restores the saved live SWA tail from each `(src_prefix, dst_active)` snapshot into
-    /// `dst_active`'s private ring. Fails closed if the snapshot was never finalized.
     pub(super) fn restore_prefix_tails(
         &mut self,
         copies: &[(i32, i32)],

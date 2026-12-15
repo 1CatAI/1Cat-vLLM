@@ -113,7 +113,8 @@ impl Inkling2CacheLayout {
         } else {
             0
         };
-        let aux_bpb = Self::bytes_per_block_per_visit(block_size, local_kv_heads, head_dim, aux_codec);
+        let aux_bpb =
+            Self::bytes_per_block_per_visit(block_size, local_kv_heads, head_dim, aux_codec);
         let global_bpb =
             Self::bytes_per_block_per_visit(block_size, local_kv_heads, head_dim, global_codec);
 
@@ -185,7 +186,10 @@ mod tests {
                             pfx,
                         );
                         assert_eq!(l.aux_codec, KvCodecKind::Fp8E4m3);
-                        assert_eq!(l.total_swa_fixed_bytes, l.main_swa_fixed_bytes + l.dspark_swa_fixed_bytes);
+                        assert_eq!(
+                            l.total_swa_fixed_bytes,
+                            l.main_swa_fixed_bytes + l.dspark_swa_fixed_bytes
+                        );
                         assert_eq!(
                             l.total_global_bytes_per_block,
                             l.main_global_bytes_per_block + l.dspark_global_bytes_per_block

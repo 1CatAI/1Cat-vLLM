@@ -374,12 +374,10 @@ impl ModelRunner for Inkling2Rank {
         }
         self.copy_sconv_state_slots(copies, stream)?;
         if let Some(ref mut swa) = self.swa_ring {
-            let dspark_arenas = self.dspark.as_ref().and_then(|ds| {
-                Some((
-                    ds.prefix_swa_kv_arena.as_ref()?,
-                    ds.swa_kv_arena.as_ref()?,
-                ))
-            });
+            let dspark_arenas = self
+                .dspark
+                .as_ref()
+                .and_then(|ds| Some((ds.prefix_swa_kv_arena.as_ref()?, ds.swa_kv_arena.as_ref()?)));
             swa.restore_prefix_tails(copies, dspark_arenas, stream)?;
         }
         Ok(())

@@ -149,8 +149,8 @@ fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> 
     let tail_blocks = 66usize;
     let mut mgr = SwaRingManager::alloc(
         &sess,
-        2,  // num_swa_layers
-        4,  // num_active_rings
+        2, // num_swa_layers
+        4, // num_active_rings
         ring_blocks,
         tail_blocks,
         1032, // max_swa_window (DSpark)
@@ -158,17 +158,35 @@ fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> 
         4,    // local_kv_heads
         128,  // head_dim
         KvCodecKind::Fp8E4m3,
-        12,   // total_state_slots
-        7,    // dummy_state_slot
-        8,    // prefix_slot_start
-        4,    // num_prefix_slots
-        4,    // max_batch
-        64,   // max_step_tokens
-        256,  // max_blocks_per_seq
+        12,  // total_state_slots
+        7,   // dummy_state_slot
+        8,   // prefix_slot_start
+        4,   // num_prefix_slots
+        4,   // max_batch
+        64,  // max_step_tokens
+        256, // max_blocks_per_seq
         stream,
     )?;
-    let dspark_src = PagedKvArena::alloc(&sess, 1, 5 * ring_blocks + 1, 16, 4, 128, KvCodecKind::Fp8E4m3, stream)?;
-    let dspark_pfx = PagedKvArena::alloc(&sess, 1, 4 * tail_blocks + 1, 16, 4, 128, KvCodecKind::Fp8E4m3, stream)?;
+    let dspark_src = PagedKvArena::alloc(
+        &sess,
+        1,
+        5 * ring_blocks + 1,
+        16,
+        4,
+        128,
+        KvCodecKind::Fp8E4m3,
+        stream,
+    )?;
+    let dspark_pfx = PagedKvArena::alloc(
+        &sess,
+        1,
+        4 * tail_blocks + 1,
+        16,
+        4,
+        128,
+        KvCodecKind::Fp8E4m3,
+        stream,
+    )?;
 
     // 1. Bind active slot 1 at unaligned seq_len=40967 (mod 16 == 7), save deferred to prefix slot 8.
     let _r1 = mgr.bind_slot(1)?;
@@ -183,7 +201,10 @@ fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> 
     mgr.flush_dspark_prefix_saves(&dspark_src, &dspark_pfx, stream)?;
     // Stale deferred flush MUST have been rejected, leaving prefix slot 8 unpublished (fail-closed)!
     assert!(mgr.validate_prefix_restores(&[(8, 2)]).is_err());
-    assert!(mgr.restore_prefix_tails(&[(8, 2)], Some((&dspark_pfx, &dspark_src)), stream).is_err());
+    assert!(
+        mgr.restore_prefix_tails(&[(8, 2)], Some((&dspark_pfx, &dspark_src)), stream)
+            .is_err()
+    );
 
     // 3. Happy path: fresh save at unaligned seq_len=40967 -> flush with matching generations -> restore succeeds!
     mgr.slot_seq_len[1] = 40_967;

@@ -643,7 +643,11 @@ fn compute_generic_vram_budget(
             } else {
                 (block_size * 5) / 2
             };
-            (kv_cache_bytes, 0u64, (comp_rows_per_block * 680).div_ceil(dcp_div))
+            (
+                kv_cache_bytes,
+                0u64,
+                (comp_rows_per_block * 680).div_ceil(dcp_div),
+            )
         } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
             let global_main = (local_full_layers / 6).max(1);
             let swa_main = local_full_layers.saturating_sub(global_main);
@@ -676,7 +680,11 @@ fn compute_generic_vram_budget(
                 (layout.total_global_bytes_per_block as u64).max(1),
             )
         } else {
-            (kv_cache_bytes, 0u64, full_layers * 2 * (data_per_kv + scale_per_kv))
+            (
+                kv_cache_bytes,
+                0u64,
+                full_layers * 2 * (data_per_kv + scale_per_kv),
+            )
         };
     let num_kv_blocks = eff_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
     let kv_capacity_tokens = num_kv_blocks
