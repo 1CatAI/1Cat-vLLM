@@ -83,8 +83,9 @@ pub(crate) enum Commands {
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
         #[arg(long)]
         max_context: Option<usize>,
-        #[arg(long, default_value_t = 64)]
-        max_concurrency: usize,
+        /// Maximum concurrent active sequences (default: VRAM-aware auto, up to 64).
+        #[arg(long)]
+        max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
         #[arg(long, default_value = "fp16")]
@@ -332,8 +333,9 @@ pub(crate) enum Commands {
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
         #[arg(long)]
         max_context: Option<usize>,
-        #[arg(long, default_value_t = 64)]
-        max_concurrency: usize,
+        /// Maximum concurrent active sequences (default: VRAM-aware auto, up to 64).
+        #[arg(long)]
+        max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
         #[arg(long, default_value = "fp16")]
@@ -441,6 +443,23 @@ pub(crate) fn parse_lora_spec(spec: &str) -> anyhow::Result<(String, PathBuf)> {
     Ok((name.to_string(), PathBuf::from(path)))
 }
 
+/// Resolves `--max-concurrency` for `onecat plan` and `onecat serve`.
+///
+/// - Omitted (`None`): returns `0`, letting `SM70ExecutionPlan::resolve` pick the highest healthy
+///   VRAM-aware concurrency (up to 64) without starving context or GDN prefix snapshots.
+/// - Explicit (`Some(n)`): validates `n >= 1` and passes `n` verbatim (never silently downgraded).
+pub(crate) fn resolve_explicit_or_auto_concurrency(
+    max_concurrency: Option<usize>,
+) -> anyhow::Result<usize> {
+    match max_concurrency {
+        None => Ok(0),
+        Some(0) => anyhow::bail!(
+            "--max-concurrency must be >= 1 (omit --max-concurrency for VRAM-aware auto)"
+        ),
+        Some(n) => Ok(n),
+    }
+}
+
 /// Resolves the engine resource concurrency cap for `onecat bench`.
 ///
 /// - When `--max-concurrency <N>` is explicitly passed, requires `N >= concurrency` and uses `N`
@@ -491,295 +510,5 @@ pub(crate) fn resolve_bench_max_context(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verify_fixed_width_is_local_only() {
-        let args = ["onecat", "verify", "--model", "m", "--no-spec-dynamic"];
-        let cli = Cli::try_parse_from(args).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Verify {
-                no_spec_dynamic: true,
-                ..
-            }
-        ));
-        assert!(
-            Cli::try_parse_from(args.into_iter().chain(["--base-url", "http://localhost"]))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn cli_phase1_commercial_defaults_and_flags_parse() {
-        let cli = Cli::try_parse_from(["onecat", "serve", "--model", "/models/qwen"]).unwrap();
-        match cli.command {
-            Commands::Serve {
-                hicache_gb,
-                no_spec_dynamic,
-                otel_endpoint,
-                ..
-            } => {
-                assert_eq!(hicache_gb, 0.0);
-                assert!(!no_spec_dynamic);
-                assert!(otel_endpoint.is_none());
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        let cli = Cli::try_parse_from([
-            "onecat",
-            "serve",
-            "--model",
-            "/models/qwen",
-            "--hicache-gb",
-            "32.5",
-            "--no-spec-dynamic",
-            "--otel-endpoint",
-            "http://127.0.0.1:4318/v1/traces",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Serve {
-                hicache_gb,
-                no_spec_dynamic,
-                otel_endpoint,
-                ..
-            } => {
-                assert_eq!(hicache_gb, 32.5);
-                assert!(no_spec_dynamic);
-                assert_eq!(
-                    otel_endpoint.as_deref(),
-                    Some("http://127.0.0.1:4318/v1/traces")
-                );
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        let bench = Cli::try_parse_from([
-            "onecat",
-            "bench",
-            "--model",
-            "/models/qwen",
-            "--hicache-gb",
-            "16",
-            "--no-spec-dynamic",
-        ])
-        .unwrap();
-        match bench.command {
-            Commands::Bench {
-                hicache_gb,
-                no_spec_dynamic,
-                ..
-            } => {
-                assert_eq!(hicache_gb, 16.0);
-                assert!(no_spec_dynamic);
-            }
-            other => panic!("expected Bench, got {other:?}"),
-        }
-
-        let router = Cli::try_parse_from([
-            "onecat",
-            "router",
-            "--workers",
-            "http://127.0.0.1:18000,http://127.0.0.1:18001",
-            "--tokenizer",
-            "/models/qwen/tokenizer.json",
-        ])
-        .unwrap();
-        match router.command {
-            Commands::Router { tokenizer, .. } => {
-                assert_eq!(
-                    tokenizer,
-                    Some(PathBuf::from("/models/qwen/tokenizer.json"))
-                );
-            }
-            other => panic!("expected Router, got {other:?}"),
-        }
-
-        let serve_auto = Cli::try_parse_from([
-            "onecat",
-            "serve",
-            "--model",
-            "/models/qwen",
-            "--served-model-name",
-            "qwen4-alias",
-            "--dflash2-dir",
-            "/models/dflash2",
-            "--allowed-local-media-path",
-            "/data/imgs,/tmp/imgs",
-        ])
-        .unwrap();
-        match serve_auto.command {
-            Commands::Serve {
-                max_context,
-                served_name,
-                dflash2_dir,
-                allowed_local_media_path,
-                tp,
-                min_sm_clock,
-                default_greedy,
-                ..
-            } => {
-                assert_eq!(max_context, None);
-                assert_eq!(tp, None);
-                assert_eq!(min_sm_clock, None);
-                assert!(!default_greedy);
-                assert_eq!(served_name.as_deref(), Some("qwen4-alias"));
-                assert_eq!(dflash2_dir, Some(PathBuf::from("/models/dflash2")));
-                assert_eq!(allowed_local_media_path.len(), 2);
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        let doc = Cli::try_parse_from(["onecat", "doctor", "--json"]).unwrap();
-        assert!(matches!(doc.command, Commands::Doctor { json: true, .. }));
-        let pl =
-            Cli::try_parse_from(["onecat", "plan", "--model", "/models/qwen", "--json"]).unwrap();
-        assert!(matches!(
-            pl.command,
-            Commands::Plan {
-                json: true,
-                max_context: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn cli_serve_lora_flags_and_spec_parser() {
-        let cli = Cli::try_parse_from([
-            "onecat",
-            "serve",
-            "--model",
-            "/models/qwen",
-            "--lora",
-            "sql=/models/loras/sql",
-            "--lora",
-            "code=/models/loras/code=v2",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Serve { lora, .. } => {
-                assert_eq!(
-                    lora,
-                    vec![
-                        "sql=/models/loras/sql".to_string(),
-                        "code=/models/loras/code=v2".to_string()
-                    ]
-                );
-                let parsed: Vec<_> = lora.iter().map(|s| parse_lora_spec(s).unwrap()).collect();
-                assert_eq!(
-                    parsed,
-                    vec![
-                        ("sql".to_string(), PathBuf::from("/models/loras/sql")),
-                        ("code".to_string(), PathBuf::from("/models/loras/code=v2")),
-                    ]
-                );
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        assert_eq!(
-            parse_lora_spec("  adapter-a = /tmp/lora_a  ").unwrap(),
-            ("adapter-a".to_string(), PathBuf::from("/tmp/lora_a"))
-        );
-        assert!(parse_lora_spec("missing_equals").is_err());
-        assert!(parse_lora_spec("=/tmp/lora").is_err());
-        assert!(parse_lora_spec("name=").is_err());
-        assert!(parse_lora_spec("   =   ").is_err());
-        assert!(parse_lora_spec("").is_err());
-    }
-
-    #[test]
-    fn bench_prefix_mode_defaults_to_cold_and_accepts_warm() {
-        let default_bench = Cli::try_parse_from(["onecat", "bench", "--model", "/m"]).unwrap();
-        assert!(matches!(
-            default_bench.command,
-            Commands::Bench {
-                prefix_mode: BenchPrefixMode::Cold,
-                ..
-            }
-        ));
-
-        let cold_args = ["onecat", "bench", "--model", "/m", "--prefix-mode", "cold"];
-        let cold_bench = Cli::try_parse_from(cold_args).unwrap();
-        assert!(matches!(
-            cold_bench.command,
-            Commands::Bench {
-                prefix_mode: BenchPrefixMode::Cold,
-                ..
-            }
-        ));
-
-        let warm_args = ["onecat", "bench", "--model", "/m", "--prefix-mode", "warm"];
-        let warm_bench = Cli::try_parse_from(warm_args).unwrap();
-        assert!(matches!(
-            warm_bench.command,
-            Commands::Bench {
-                prefix_mode: BenchPrefixMode::Warm,
-                ..
-            }
-        ));
-
-        let bad_args = ["onecat", "bench", "--model", "/m", "--prefix-mode", "hot"];
-        assert!(Cli::try_parse_from(bad_args).is_err());
-
-        // RSI-0049: --spec-gpu-timing defaults to false and toggles cleanly when passed.
-        assert!(matches!(
-            default_bench.command,
-            Commands::Bench {
-                spec_gpu_timing: false,
-                ..
-            }
-        ));
-        let timed_bench =
-            Cli::try_parse_from(["onecat", "bench", "--model", "/m", "--spec-gpu-timing"]).unwrap();
-        assert!(matches!(
-            timed_bench.command,
-            Commands::Bench {
-                spec_gpu_timing: true,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn verify_prefix_contract_flags_parse_with_defaults_and_overrides() {
-        let default_v = Cli::try_parse_from(["onecat", "verify"]).unwrap();
-        assert!(matches!(
-            default_v.command,
-            Commands::Verify {
-                prefix_contract: false,
-                cold_base_url: None,
-                max_prefix_logprob_delta,
-                ..
-            } if (max_prefix_logprob_delta - 0.02).abs() < 1e-12
-        ));
-
-        let custom_v = Cli::try_parse_from([
-            "onecat",
-            "verify",
-            "--base-url",
-            "http://127.0.0.1:29702",
-            "--cold-base-url",
-            "http://127.0.0.1:29701",
-            "--model",
-            "m",
-            "--prefix-contract",
-            "--max-prefix-logprob-delta",
-            "0.015",
-        ])
-        .unwrap();
-        assert!(matches!(
-            custom_v.command,
-            Commands::Verify {
-                prefix_contract: true,
-                cold_base_url: Some(ref u),
-                max_prefix_logprob_delta,
-                ..
-            } if u == "http://127.0.0.1:29701" && (max_prefix_logprob_delta - 0.015).abs() < 1e-12
-        ));
-    }
-}
+#[path = "cli_args_tests.rs"]
+mod tests;

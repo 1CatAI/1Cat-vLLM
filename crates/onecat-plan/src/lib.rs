@@ -9,6 +9,8 @@ pub mod config;
 pub mod lane;
 pub mod model_config;
 pub mod plan;
+mod qwen4_budget;
+mod vram_budget;
 
 pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
@@ -22,3 +24,4 @@ pub use config::{EngineConfig, KvCodecKind};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget};
+pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

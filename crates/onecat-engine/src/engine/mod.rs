@@ -167,7 +167,7 @@ impl OnecatEngine {
                 usable_gdn_slots,
                 num_prefix_slots,
             );
-            print_ready_and_kv_banner(&startup);
+            print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
             let shared = Arc::new(SharedState::new(EngineStats {
                 ready_secs: startup.total_ready_s,
@@ -414,7 +414,7 @@ impl OnecatEngine {
             usable_gdn_slots,
             num_gdn_prefix_slots,
         );
-        print_ready_and_kv_banner(&startup);
+        print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
         let lane_pool = lane_boot::try_boot_prefill_lane(&mut plan, &devices, &starting.txs);
         let shared = Arc::new(SharedState::new(EngineStats {

@@ -21,17 +21,27 @@ const MAX_ONECW_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Deserialize)]
 struct MinimalOnecwManifest {
     #[serde(default)]
-    tensors: Vec<MinimalTensorName>,
+    arena_bytes: u64,
+    #[serde(default)]
+    tensors: Vec<MinimalTensorMeta>,
 }
 
 #[derive(Deserialize)]
-struct MinimalTensorName {
+struct MinimalTensorMeta {
     name: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    nbytes: u64,
+    #[serde(default)]
+    dtype: String,
+    #[serde(default)]
+    layout: String,
 }
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
 /// and sidecars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DrafterPresence {
     pub(crate) has_dflash2: bool,
     pub(crate) has_dflash2_selector: bool,
@@ -39,10 +49,25 @@ pub(crate) struct DrafterPresence {
     pub(crate) has_dspark: bool,
 }
 
+/// Read-only `.1cw` manifest summary from `rank0.1cw` used by both speculative routing and
+/// accurate pre-load VRAM budgeting without loading weights onto GPUs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OnecwPackProbe {
+    pub(crate) drafters: DrafterPresence,
+    pub(crate) arena_bytes: u64,
+    pub(crate) use_hc: bool,
+    pub(crate) has_qsa_indexer: bool,
+    pub(crate) mtp_kv_layers: usize,
+    pub(crate) has_raw_nvfp4_moe: bool,
+    pub(crate) has_fp8_block_moe: bool,
+    /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
+    pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
+}
+
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
-/// packed speculative drafter weights without requiring `pack_meta.json` or depending on
-/// `onecat-weights`.
-pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
+/// packed speculative drafter weights, exact rank-0 arena size, and structural features without
+/// requiring `pack_meta.json` or depending on `onecat-weights`.
+pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     if pack_dir.as_os_str().is_empty() {
         return None;
     }
@@ -63,6 +88,9 @@ pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
     let manifest_bytes = u64::from_le_bytes([
         hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
     ]);
+    let data_offset = u64::from_le_bytes([
+        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
+    ]);
     if manifest_bytes == 0 || manifest_bytes > MAX_ONECW_MANIFEST_BYTES {
         return None;
     }
@@ -72,15 +100,27 @@ pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
     let manifest: MinimalOnecwManifest = serde_json::from_slice(&buf).ok()?;
 
     let mut has_df_meta = false;
+    let mut df_meta_span: Option<(u64, u64)> = None;
     let mut has_df_fc = false;
     let mut has_sel_hp = false;
     let mut has_sel_pred = false;
     let mut has_sel_succ = false;
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
+    let mut use_hc = false;
+    let mut has_qsa_indexer = false;
+    let mut mtp_layer_mask: u16 = 0;
+    let mut has_raw_nvfp4_moe = false;
+    let mut has_fp8_block_moe = false;
     for t in &manifest.tensors {
-        match t.name.as_str() {
-            "dflash2.meta" | "dflash2.config_meta" => has_df_meta = true,
+        let name = t.name.as_str();
+        match name {
+            "dflash2.meta" | "dflash2.config_meta" => {
+                has_df_meta = true;
+                if t.nbytes >= 24 && (df_meta_span.is_none() || name == "dflash2.config_meta") {
+                    df_meta_span = Some((t.offset, t.nbytes));
+                }
+            }
             "dflash2.fc.weight" | "dflash2.fc.weight_packed" | "dflash2.fc.qweight" => {
                 has_df_fc = true;
             }
@@ -99,16 +139,77 @@ pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
+            "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
+        }
+        if name.contains(".indexer.index_qk_proj.") {
+            has_qsa_indexer = true;
+        }
+        if let Some(rest) = name.strip_prefix("mtp.layers.")
+            && let Some((idx_str, suffix)) = rest.split_once('.')
+            && matches!(
+                suffix,
+                "self_attn.q_proj.weight"
+                    | "self_attn.q_proj.weight_packed"
+                    | "self_attn.q_proj.qweight"
+            )
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < 16
+        {
+            mtp_layer_mask |= 1u16 << idx;
+        }
+        if name.ends_with(".experts.w13.weight_packed")
+            && t.layout.eq_ignore_ascii_case("nvfp4_raw")
+        {
+            has_raw_nvfp4_moe = true;
+        }
+        if name.ends_with(".experts.w13.weight")
+            && t.dtype.eq_ignore_ascii_case("fp8_e4m3")
+            && t.layout.eq_ignore_ascii_case("fp8_block32")
+        {
+            has_fp8_block_moe = true;
         }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
-    Some(DrafterPresence {
-        has_dflash2,
-        has_dflash2_selector: has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ,
-        has_mtp: has_mtp_fc,
-        has_dspark: has_dspark_meta,
+    let df_kv_geom = if has_dflash2
+        && let Some((off, _)) = df_meta_span
+        && let Some(pos) = data_offset.checked_add(off)
+    {
+        let mut raw = [0u8; 24];
+        if file.seek(SeekFrom::Start(pos)).is_ok() && file.read_exact(&mut raw).is_ok() {
+            let r = |i: usize| i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
+            let (layers, kv_heads, head_dim) = (r(0), r(16), r(20));
+            if layers > 0 && kv_heads > 0 && head_dim > 0 {
+                Some((layers as usize, kv_heads as usize, head_dim as usize))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
+    Some(OnecwPackProbe {
+        drafters: DrafterPresence {
+            has_dflash2,
+            has_dflash2_selector: has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ,
+            has_mtp: has_mtp_fc,
+            has_dspark: has_dspark_meta,
+        },
+        arena_bytes: manifest.arena_bytes,
+        use_hc,
+        has_qsa_indexer,
+        mtp_kv_layers,
+        has_raw_nvfp4_moe,
+        has_fp8_block_moe,
+        df_kv_geom,
     })
+}
+
+pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
+    probe_onecw_pack(pack_dir).map(|p| p.drafters)
 }
 
 /// Canonical DFlash2 presence check shared by `ModelConfig::load`, `onecat plan`, `bench`,

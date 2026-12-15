@@ -8,7 +8,7 @@
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, KvCodecKind};
 use crate::model_config::{ModelConfig, ModelFamily};
 
 pub const DEFAULT_MIN_PROMPT_TOKENS: usize = 2048;
@@ -205,11 +205,17 @@ impl PrefillLanePlan {
             true,
         );
         let chunk_cap = config.prefill_chunk.max(1);
+        let flash_spacious_min_bytes: u64 =
+            if model_cfg.has_dflash2 && config.kv_codec == KvCodecKind::Fp16 {
+                4_200 * 1024 * 1024
+            } else {
+                3_584 * 1024 * 1024
+            };
         let spacious_vram = post_weights_free_vram_bytes >= SPACIOUS_LANE_MIN_FREE_VRAM_BYTES
             || (model_cfg.family == ModelFamily::Qwen4Moe
                 && model_cfg.num_experts >= 512
                 && first_gpu.total_vram_bytes >= 28 * 1024 * 1024 * 1024
-                && post_weights_free_vram_bytes >= 5 * 1024 * 1024 * 1024);
+                && post_weights_free_vram_bytes >= flash_spacious_min_bytes);
         let target_chunk_full = if spacious_vram {
             SPACIOUS_CHUNK_FULL
         } else {

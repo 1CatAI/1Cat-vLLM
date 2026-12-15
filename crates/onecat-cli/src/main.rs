@@ -30,7 +30,7 @@ use crate::cache_cmd::{
 };
 use crate::cli_args::{
     CacheAction, Cli, Commands, parse_lora_spec, resolve_bench_max_concurrency,
-    resolve_bench_max_context,
+    resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
 };
 use crate::doctor::run_doctor;
 use crate::verify_ci::{VerifyArgs, run_verify};
@@ -234,7 +234,7 @@ async fn main() -> Result<()> {
                 pp_size: pp,
                 devices,
                 max_context: max_context.unwrap_or(0),
-                max_concurrency,
+                max_concurrency: resolve_explicit_or_auto_concurrency(max_concurrency)?,
                 prefill_chunk,
                 kv_codec: KvCodecKind::parse_str(&kv_codec)?,
                 gpu_memory_util,
@@ -440,7 +440,7 @@ async fn main() -> Result<()> {
                 pp_master,
                 devices,
                 max_context: max_context.unwrap_or(0),
-                max_concurrency,
+                max_concurrency: resolve_explicit_or_auto_concurrency(max_concurrency)?,
                 prefill_chunk,
                 kv_codec: KvCodecKind::parse_str(&kv_codec)?,
                 gpu_memory_util,
