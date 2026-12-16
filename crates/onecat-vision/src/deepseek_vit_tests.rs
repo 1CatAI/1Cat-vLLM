@@ -282,6 +282,43 @@ fn discovery_returns_none_for_text_only_and_rejects_broken_towers() {
     assert!(err.contains("mlp.w1.weight"), "got: {err}");
     assert!(err.contains("2D"), "got: {err}");
 
+    // A zero-width (or odd-width) MLP is rejected: an inter of 0 would silently strip every
+    // block's MLP instead of failing at load (Codex review case).
+    for bad_width in [0usize, 1, 3] {
+        let zero_mlp = flash_vision_shapes(1)
+            .with_override("vision.blocks.0.mlp.w1.weight", vec![bad_width, 1024]);
+        let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&zero_mlp, &root, 5120)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("positive even intermediate"), "got: {err}");
+    }
+
+    // A hidden size admitting no multiple-of-four head_dim is rejected: the 2D RoPE tables
+    // would be read out of bounds by the rope kernel (Codex review case).
+    let rope_unsafe = MetaSource::new()
+        .with("vision.patch_embed.proj.weight", vec![2, 3, 14, 14])
+        .with("vision.patch_embed.proj.bias", vec![2])
+        .with("vision.norm.weight", vec![2])
+        .with("vision.blocks.0.norm1.weight", vec![2])
+        .with("vision.blocks.0.norm2.weight", vec![2])
+        .with("vision.blocks.0.attn.wqkv.weight", vec![6, 2])
+        .with("vision.blocks.0.attn.wqkv.bias", vec![6])
+        .with("vision.blocks.0.attn.wo.weight", vec![2, 2])
+        .with("vision.blocks.0.attn.wo.bias", vec![2])
+        .with("vision.blocks.0.mlp.w1.weight", vec![4, 2])
+        .with("vision.blocks.0.mlp.w2.weight", vec![2, 2])
+        .with("aligner.w1.weight", vec![5120, 2 * 9])
+        .with("aligner.w1.bias", vec![5120])
+        .with("aligner.w2.weight", vec![5120, 5120])
+        .with("aligner.w2.bias", vec![5120])
+        .with("image_start", vec![5120])
+        .with("image_end", vec![5120])
+        .with("image_newline", vec![5120]);
+    let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&rope_unsafe, &root, 5120)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("multiple-of-four head_dim"), "got: {err}");
+
     // Delimiters (image_start/end/newline) are required once vision weights are present:
     // a fully-shaped tower without them is still rejected.
     let no_delims = flash_vision_shapes(1)

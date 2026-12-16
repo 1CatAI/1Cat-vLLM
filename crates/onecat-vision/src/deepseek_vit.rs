@@ -197,15 +197,23 @@ impl DeepseekV41VisionConfig {
             );
         }
 
-        // DeepSeek-V4.1 ViT uses 64-dim heads (1024/16 by default); fall back to any head count
-        // that divides the hidden size instead of guessing a wrong head_dim.
+        // DeepSeek-V4.1 ViT uses 64-dim heads (1024/16 by default). The 2D RoPE kernel indexes
+        // `head_dim/2` values per token, so only head counts yielding a multiple-of-four
+        // head_dim are safe; geometries without one are rejected instead of risking an
+        // out-of-bounds read past the rope tables.
         let num_attention_heads = if hidden_size % 64 == 0 {
             hidden_size / 64
         } else {
-            [16usize, 8, 4, 2, 1]
+            match [16usize, 8, 4, 2, 1]
                 .into_iter()
-                .find(|&h| hidden_size % h == 0)
-                .unwrap_or(1)
+                .find(|&h| hidden_size % h == 0 && (hidden_size / h) % 4 == 0)
+            {
+                Some(h) => h,
+                None => bail!(
+                    "hidden_size {hidden_size} admits no head count with a multiple-of-four \
+                     head_dim (required by the 2D RoPE tables)"
+                ),
+            }
         };
 
         // Validate EVERY discovered tensor against the inferred geometry before anything is
@@ -214,10 +222,10 @@ impl DeepseekV41VisionConfig {
         // Rank-check before indexing: safetensors permits scalar shapes, and `[0]` on an empty
         // shape would panic (zero-panic bound). The per-tensor loop re-validates the width.
         let mlp_w1 = shape_of("vision.blocks.0.mlp.w1.weight")?;
-        if mlp_w1.len() != 2 {
+        if mlp_w1.len() != 2 || mlp_w1[0] < 2 || mlp_w1[0] % 2 != 0 {
             bail!(
                 "vision.blocks.0.mlp.w1.weight shape {mlp_w1:?} is not a 2D [2*intermediate, \
-                 hidden] matrix"
+                 hidden] matrix with a positive even intermediate width"
             );
         }
         let inter = mlp_w1[0] / 2;
