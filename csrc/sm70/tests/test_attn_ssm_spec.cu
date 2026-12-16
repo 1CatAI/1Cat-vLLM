@@ -5682,6 +5682,143 @@ bool test_seeds_minp_and_full_vocab_logprobs(OnecatSession sess,
   return true;
 }
 
+// ============================================================================
+// Test: Sub-step 1A Batched AttnRes Message Mixing — PRODUCTION GEOMETRY.
+//
+// The earlier fixture used H=256 and compared Q=48 against individual Q=1
+// queries. Legacy actually issues Q=4 groups and Inkling-2 uses H=2304, so this
+// gate compares one batched Q=48 launch against twelve dedicated Q=4 calls at
+// the production hidden size, requires the 4 streams within each core layer to
+// be distinct, and requires successive loop passes with different bank contents
+// to produce different (but individually bitwise-correct) outputs.
+// ============================================================================
+bool run_attn_res_1a_bank(OnecatSession sess, OnecatStream st,
+                          const std::vector<__half>& h_bank, int32_t T,
+                          std::vector<float>* out_batched) {
+  constexpr int32_t H = 2304;
+  constexpr int32_t max_tokens = 16;
+  constexpr int32_t num_core = 12;         // 12 core layers
+  constexpr int32_t Q = num_core * 4;      // 48 message queries per pass
+  constexpr int32_t num_stack = 4;         // bank: 4 stack blocks + last
+  const size_t block_elems = (size_t)max_tokens * H;
+  const size_t bank_elems = (size_t)(num_stack + 1) * block_elems;
+  const size_t q_elems = (size_t)Q * H;
+
+  std::mt19937 rng(2304 + T * 7);
+  std::uniform_real_distribution<float> qdist(-0.15f, 0.15f);
+  std::vector<float> h_queries(q_elems);
+  for (auto& v : h_queries) v = qdist(rng);
+
+  DevBuf<__half> d_bank(sess, bank_elems);
+  DevBuf<float> d_queries(sess, q_elems);
+  DevBuf<float> d_batched(sess, (size_t)Q * max_tokens * H);
+  DevBuf<float> d_quartet(sess, (size_t)4 * max_tokens * H);
+  CHECK_TRUE(d_bank.ptr && d_queries.ptr && d_batched.ptr && d_quartet.ptr,
+             "alloc 1A production buffers");
+  CHECK_TRUE(d_bank.upload(h_bank, st), "upload bank");
+  CHECK_TRUE(d_queries.upload(h_queries, st), "upload queries");
+
+  const float sentinel = -12345.0f;
+  const size_t batched_cap = (size_t)Q * max_tokens * H;
+  std::vector<float> h_sentinel(batched_cap, sentinel);
+  std::vector<float> h_batch(batched_cap);
+  CHECK_TRUE(d_batched.upload(h_sentinel, st), "reset batched sentinel");
+
+  OnecatAttnResStackDesc batch{};
+  batch.stack = d_bank.ptr;
+  batch.last = d_bank.ptr + (size_t)num_stack * block_elems;
+  batch.addend = nullptr;
+  batch.queries_fp32 = d_queries.ptr;
+  batch.norm_weight = nullptr;  // FP32 message output, matches loop_ctrl usage
+  batch.output = d_batched.ptr;
+  batch.num_tokens = T;
+  batch.num_stack = num_stack;
+  batch.num_queries = Q;
+  batch.hidden_size = H;
+  batch.stack_stride_tokens = max_tokens;
+  batch.eps = 1e-6f;
+  batch.norm_eps = 1e-5f;
+  batch.normalize_values = true;
+  CHECK_OK(onecat_attn_res_stack_mix(&batch, st));
+  CHECK_TRUE(d_batched.download(h_batch, st), "download batched");
+
+  // Compare each Q=4 group against a dedicated Q=4 call (the legacy path issues
+  // Q=4 groups), and require the 4 streams within a group to be distinct.
+  std::vector<float> h_quartet((size_t)4 * max_tokens * H);
+  for (int32_t g = 0; g < num_core; ++g) {
+    OnecatAttnResStackDesc quart{};
+    quart.stack = d_bank.ptr;
+    quart.last = batch.last;
+    quart.addend = nullptr;
+    quart.queries_fp32 = d_queries.ptr + (size_t)(g * 4) * H;
+    quart.norm_weight = nullptr;
+    quart.output = d_quartet.ptr;
+    quart.num_tokens = T;
+    quart.num_stack = num_stack;
+    quart.num_queries = 4;
+    quart.hidden_size = H;
+    quart.stack_stride_tokens = max_tokens;
+    quart.eps = 1e-6f;
+    quart.norm_eps = 1e-5f;
+    quart.normalize_values = true;
+    CHECK_OK(onecat_attn_res_stack_mix(&quart, st));
+    CHECK_TRUE(d_quartet.download(h_quartet, st), "download Q=4 group");
+    for (int32_t s = 0; s < 4; ++s) {
+      const float* got = h_batch.data() + ((size_t)(g * 4 + s) * T * H);
+      const float* ref = h_quartet.data() + ((size_t)s * T * H);
+      CHECK_TRUE(std::memcmp(got, ref, (size_t)T * H * sizeof(float)) == 0,
+                 "batched Q slice differs from dedicated Q=4 group call");
+      if (s > 0) {
+        const float* prev =
+            h_batch.data() + ((size_t)(g * 4 + s - 1) * T * H);
+        CHECK_TRUE(std::memcmp(got, prev, (size_t)T * H * sizeof(float)) != 0,
+                   "streams within a core layer must be distinct");
+      }
+    }
+  }
+  // Trailing scratch beyond the [Q, T, H] extent must stay untouched.
+  for (size_t i = (size_t)Q * T * H; i < batched_cap; ++i) {
+    CHECK_TRUE(h_batch[i] == sentinel,
+               "1A batched write overran [Q, T, H] output extent");
+  }
+  *out_batched = std::move(h_batch);
+  return true;
+}
+
+bool test_attn_res_batched_messages_1a_production(OnecatSession sess,
+                                                  OnecatStream st) {
+  std::printf("[RUN ] test_attn_res_batched_messages_1a_production "
+              "(H=2304 Q=48 batched vs 12xQ=4, distinct streams, distinct banks)\n");
+  constexpr int32_t H = 2304;
+  constexpr int32_t max_tokens = 16;
+  constexpr int32_t num_stack = 4;
+  const size_t bank_elems = (size_t)(num_stack + 1) * max_tokens * H;
+
+  std::mt19937 rng(90210);
+  std::uniform_real_distribution<float> hdist(-1.5f, 1.5f);
+  std::vector<__half> h_bank_a(bank_elems), h_bank_b(bank_elems);
+  for (auto& v : h_bank_a) v = __float2half(hdist(rng));
+  for (auto& v : h_bank_b) v = __float2half(hdist(rng));
+  CHECK_TRUE(std::memcmp(h_bank_a.data(), h_bank_b.data(),
+                         bank_elems * sizeof(__half)) != 0,
+             "test banks must differ");
+
+  // Batched cap is T=16; also exercise a sub-cap T so the stride path is checked.
+  for (int32_t T : {1, 8, 16}) {
+    std::vector<float> out_a, out_b;
+    CHECK_TRUE(run_attn_res_1a_bank(sess, st, h_bank_a, T, &out_a),
+               "1A production bank A");
+    CHECK_TRUE(run_attn_res_1a_bank(sess, st, h_bank_b, T, &out_b),
+               "1A production bank B");
+    // Successive loop passes with different bank contents must differ.
+    const size_t used = (size_t)48 * T * H;
+    CHECK_TRUE(std::memcmp(out_a.data(), out_b.data(),
+                           used * sizeof(float)) != 0,
+               "different bank contents must change batched message output");
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -5716,6 +5853,7 @@ int main() {
   ok &= test_qsa_batched_b1_to_16_and_dflash_g4(sess, st);
   ok &= test_dcp_sharded_attention_and_lse_combine(sess, st);
   ok &= test_seeds_minp_and_full_vocab_logprobs(sess, st);
+  ok &= test_attn_res_batched_messages_1a_production(sess, st);
 
   onecat_session_destroy(sess);
 
