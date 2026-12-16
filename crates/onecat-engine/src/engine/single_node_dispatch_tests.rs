@@ -143,7 +143,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
         released_gdn_slots: Vec::new(),
         hicache_evict_ops: Vec::new(),
         hicache_prefetch_ops: Vec::new(),
-        use_restricted_stream: false,
+        stream_slot: super::super::lane_controller::MainStreamSlot::Primary,
         record_gpu_timing: false,
         prev_sync: None,
         bt_recycle: Some(Arc::clone(&pool)),

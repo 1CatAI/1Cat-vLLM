@@ -13,11 +13,18 @@ use crate::model_config::{ModelConfig, ModelFamily};
 
 pub const DEFAULT_MIN_PROMPT_TOKENS: usize = 2048;
 pub const DEFAULT_CHUNK_RESTRICTED: usize = 1024;
+pub const DEFAULT_CHUNK_DECODE_HEAVY: usize = 1024;
 pub const DEFAULT_CHUNK_FULL: usize = 2048;
 pub const SPACIOUS_CHUNK_FULL: usize = 4096;
 pub const SPACIOUS_LANE_MIN_FREE_VRAM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 4;
-pub const DEFAULT_RESTRICTED_SM_PCT: i32 = 60;
+/// MBU/MFU-calibrated default Profile A (`PrefillHeavy`) share: 70% SMs to Prefill Lane,
+/// 30% SMs to Main Decode (e.g. `56P/24D` on V100-80SM where 24 SMs saturate >90% HBM2 MBU
+/// at B=1..4 while boosting concurrent Prefill MFU by +17%..+200%).
+pub const DEFAULT_RESTRICTED_SM_PCT: i32 = 70;
+/// Profile B (`DecodeHeavy`) share activated by the closed-loop SLO controller under high
+/// Decode concurrency (`B >= 5`), tight KV (`> 75%`), or TPOT SLO guard (`> 1.18x`).
+pub const DEFAULT_DECODE_HEAVY_SM_PCT: i32 = 40;
 pub const MIN_KV_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const LANE_ACTIVATION_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 pub const LANE_COMM_STAGING_BYTES: usize = 96 * 1024 * 1024;
@@ -28,8 +35,10 @@ pub const LANE_CUBLAS_HANDLE_BYTES: usize = 32 * 1024 * 1024;
 pub enum PrefillLaneTier {
     /// Main Decode is idle: run on full GPU with larger chunks (`chunk_full`).
     Full,
-    /// Main Decode is active: confine to hardware SM partition (`restricted_sms`).
+    /// Profile A (`PrefillHeavy`): Main Decode active at low/normal concurrency (`restricted_sms`).
     Restricted,
+    /// Profile B (`DecodeHeavy`): High Decode batch / KV pressure / TPOT SLO guard (`decode_heavy_sms`).
+    RestrictedDecodeHeavy,
 }
 
 /// Declarative Same-GPU Mini-PD Prefill Lane execution plan.
@@ -38,8 +47,10 @@ pub struct PrefillLanePlan {
     pub enabled: bool,
     pub min_prompt_tokens: usize,
     pub restricted_sms: i32,
+    pub decode_heavy_sms: i32,
     pub full_sms: i32,
     pub chunk_restricted: usize,
+    pub chunk_decode_heavy: usize,
     pub chunk_full: usize,
     pub max_concurrent_jobs: usize,
     pub estimated_vram_reserve_bytes: usize,
@@ -101,6 +112,17 @@ impl PrefillLanePlan {
             let down = full_sms - step_sm;
             restricted_sms = if down >= min_sm { down } else { 0 };
         }
+        let raw_dec_heavy = full_sms.saturating_mul(DEFAULT_DECODE_HEAVY_SM_PCT) / 100;
+        let decode_heavy_sms = if restricted_sms > min_sm {
+            let rounded = Self::round_up_granularity(raw_dec_heavy, sm_major, sm_minor);
+            if rounded < restricted_sms && rounded >= min_sm {
+                rounded
+            } else {
+                0
+            }
+        } else {
+            0
+        };
 
         let comm_bytes = if tp_size > 1 {
             LANE_COMM_STAGING_BYTES
@@ -141,13 +163,22 @@ impl PrefillLanePlan {
             enabled: disabled_reason.is_none(),
             min_prompt_tokens: DEFAULT_MIN_PROMPT_TOKENS,
             restricted_sms,
+            decode_heavy_sms,
             full_sms,
             chunk_restricted: DEFAULT_CHUNK_RESTRICTED,
+            chunk_decode_heavy: DEFAULT_CHUNK_DECODE_HEAVY,
             chunk_full: DEFAULT_CHUNK_FULL,
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             estimated_vram_reserve_bytes,
             disabled_reason,
         }
+    }
+
+    /// Returns `true` when this plan defines a distinct Profile B (`DecodeHeavy`) partition
+    /// giving Main Decode strictly more SMs than Profile A (`restricted_sms`).
+    #[inline]
+    pub const fn has_decode_heavy_profile(&self) -> bool {
+        self.enabled && self.decode_heavy_sms > 0 && self.decode_heavy_sms < self.restricted_sms
     }
 
     /// Choose `Full` when Main Decode is idle (`main_active_seqs == 0`), else `Restricted`.
@@ -165,6 +196,7 @@ impl PrefillLanePlan {
         match tier {
             PrefillLaneTier::Full => self.chunk_full,
             PrefillLaneTier::Restricted => self.chunk_restricted,
+            PrefillLaneTier::RestrictedDecodeHeavy => self.chunk_decode_heavy,
         }
     }
 
@@ -173,12 +205,24 @@ impl PrefillLanePlan {
         match tier {
             PrefillLaneTier::Full => self.full_sms,
             PrefillLaneTier::Restricted => self.restricted_sms,
+            PrefillLaneTier::RestrictedDecodeHeavy => self.decode_heavy_sms,
         }
     }
 
     #[inline]
     pub const fn decode_reserved_sms(&self) -> i32 {
         self.full_sms.saturating_sub(self.restricted_sms)
+    }
+
+    #[inline]
+    pub const fn decode_sms_for_tier(&self, tier: PrefillLaneTier) -> i32 {
+        match tier {
+            PrefillLaneTier::Full => 0,
+            PrefillLaneTier::Restricted => self.full_sms.saturating_sub(self.restricted_sms),
+            PrefillLaneTier::RestrictedDecodeHeavy => {
+                self.full_sms.saturating_sub(self.decode_heavy_sms)
+            }
+        }
     }
 
     #[inline]
@@ -223,6 +267,7 @@ impl PrefillLanePlan {
         };
         plan.chunk_full = target_chunk_full.min(chunk_cap);
         plan.chunk_restricted = plan.chunk_restricted.min(plan.chunk_full);
+        plan.chunk_decode_heavy = plan.chunk_decode_heavy.min(plan.chunk_restricted);
         if config.pp_size > 1 {
             plan.disable("PP > 1 pipeline parallelism disables Same-GPU Mini-PD");
         } else if !matches!(
@@ -237,13 +282,13 @@ impl PrefillLanePlan {
             ));
         } else if plan.enabled && model_cfg.family == ModelFamily::Qwen35Dense {
             // On spacious 32GB+ dense hosts (chunk_full == 4096), allow up to 8 concurrent lane
-            // jobs (CPU-only metadata backed by already-budgeted KV/GDN/MTP slots) and 2048-token
-            // restricted chunks so single-chunk C8/C9 bursts demote cleanly onto the 48-SM lane
-            // while decoders stream stall-free on the complementary 32 SMs (RSI-0021).
+            // jobs and 2048-token Profile A restricted chunks (`56P/24D` <-> `32P/48D` on V100)
+            // so single-chunk C8/C9 bursts and mixed long arrivals stream stall-free (RSI-0021).
             if spacious_vram {
                 plan.max_concurrent_jobs =
                     config.max_concurrency.clamp(DEFAULT_MAX_CONCURRENT_JOBS, 8);
                 plan.chunk_restricted = 2048.min(plan.chunk_full);
+                plan.chunk_decode_heavy = 1024.min(plan.chunk_restricted);
             }
             // Dense hybrid models at TP=1/TP=2 (e.g., 27B `inter_local=17408/8704`) allocate a
             // second `Qwen35Scratch` on the Prefill Lane whose `d_workspace` + activations exceed
@@ -289,16 +334,17 @@ impl PrefillLanePlan {
                     "free VRAM ({post_weights_free_vram_bytes} B) below Qwen4 TP={tp} lane min ({min_required} B)"
                 ));
             } else if config.tp_size == 4 && matches!(model_cfg.hidden_size, 2048 | 2560) {
-                // Qwen4/Flash-Next TP4 1-hop HyperConnection kernels launch 64 CTAs at 1 CTA/SM
-                // (H=2048) or 80 CTAs at 2 CTAs/SM (H=2560 -> needs >=40 SMs) with an intra-grid
-                // barrier, and QSA CoopMerge caps at 128 CTAs at 2 CTAs/SM.
-                // Guarantee >= 64 SMs on Main Decode's complementary Green Context partition so
-                // captured DFlash2/MTP decode graphs stay 100% simultaneously resident (e.g., 16/64
-                // SMs on V100-80SM, 44/64 on A100-108SM, 64/68 on H100-132SM).
-                const MIN_QWEN4_HC_MAIN_SMS: i32 = 64;
+                // Mini-PD v2 empirically calibrated MoE SM split (respecting both the hardware
+                // 1-hop TP4 HCX + QSA floors — >=32 SMs for H=2048, >=40 SMs for H=2560 — AND
+                // Volta HBM2/L2 bandwidth balance across 256E/512E NVFP4 expert weights):
+                // - Profile A (`PrefillHeavy`, B<=4): 40% lane / 60% decode (`32P/48D` on V100:
+                //   2.0x legacy 16P SMs & 4.0x chunk_restricted=2048 without MoE L2 thrashing).
+                // - Profile B (`DecodeHeavy`, B>=5 / KV>75% / SLO): 20% lane / 80% decode
+                //   (`16P/64D` on V100: preserves full 64-SM high-concurrency MoE Decode).
+                const MIN_MOE_HC_MAIN_SMS: i32 = 48;
                 let (min_sm, step_sm) =
                     Self::sm_granularity(first_gpu.sm_major, first_gpu.sm_minor);
-                let max_lane_raw = plan.full_sms.saturating_sub(MIN_QWEN4_HC_MAIN_SMS);
+                let max_lane_raw = plan.full_sms.saturating_sub(MIN_MOE_HC_MAIN_SMS);
                 let max_lane_aligned = if step_sm > 1 {
                     (max_lane_raw / step_sm) * step_sm
                 } else {
@@ -306,13 +352,31 @@ impl PrefillLanePlan {
                 };
                 if max_lane_aligned < min_sm {
                     plan.disable(format!(
-                        "insufficient SMs ({}) for 64-SM Qwen4 HC Main Decode + Prefill Lane split",
+                        "insufficient SMs ({}) for {MIN_MOE_HC_MAIN_SMS}-SM Qwen4 HC Main Decode + Prefill Lane split",
                         plan.full_sms
                     ));
-                } else if plan.restricted_sms > max_lane_aligned {
-                    plan.restricted_sms = max_lane_aligned;
-                    if plan.restricted_sms < 32 {
+                } else {
+                    if plan.restricted_sms > max_lane_aligned {
+                        plan.restricted_sms = max_lane_aligned;
+                    }
+                    let raw_b = plan.full_sms.saturating_mul(20) / 100;
+                    let b_aligned =
+                        Self::round_up_granularity(raw_b, first_gpu.sm_major, first_gpu.sm_minor);
+                    plan.decode_heavy_sms =
+                        if b_aligned >= min_sm && b_aligned < plan.restricted_sms {
+                            b_aligned
+                        } else {
+                            0
+                        };
+                    if spacious_vram && plan.restricted_sms >= 32 {
+                        plan.chunk_restricted = 2048.min(plan.chunk_full);
+                        plan.chunk_decode_heavy = 1024.min(plan.chunk_restricted);
+                    } else if plan.restricted_sms < 32 {
                         plan.chunk_restricted = plan.chunk_restricted.min(512);
+                        plan.chunk_decode_heavy =
+                            plan.chunk_decode_heavy.min(plan.chunk_restricted);
+                    } else {
+                        plan.chunk_decode_heavy = 512.min(plan.chunk_restricted);
                     }
                 }
             }
@@ -337,11 +401,27 @@ impl PrefillLanePlan {
     /// Single-line human-readable manifest summary.
     pub fn summary_line(&self) -> String {
         if self.enabled {
+            let split_desc = if self.has_decode_heavy_profile() {
+                format!(
+                    "{}P/{}D <-> {}P/{}D of {} SMs",
+                    self.restricted_sms,
+                    self.decode_reserved_sms(),
+                    self.decode_heavy_sms,
+                    self.full_sms.saturating_sub(self.decode_heavy_sms),
+                    self.full_sms,
+                )
+            } else {
+                format!(
+                    "{}P/{}D of {} SMs",
+                    self.restricted_sms,
+                    self.decode_reserved_sms(),
+                    self.full_sms,
+                )
+            };
             format!(
-                "enabled ({}/{} SMs restricted, chunk={}/{}, min_prompt={}, reserve={:.0} MiB)",
-                self.restricted_sms,
-                self.full_sms,
+                "enabled ({split_desc}, chunk={}/{}/{}, min_prompt={}, reserve={:.0} MiB)",
                 self.chunk_restricted,
+                self.chunk_decode_heavy,
                 self.chunk_full,
                 self.min_prompt_tokens,
                 self.estimated_vram_reserve_bytes as f64 / (1024.0 * 1024.0),
@@ -454,297 +534,5 @@ fn estimate_qwen4_lane_reserve_bytes(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const GIB: u64 = 1024 * 1024 * 1024;
-
-    #[test]
-    fn v100_80sm_48_32_partition_and_defaults() {
-        let plan = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 4, true, 8, true);
-        assert!(plan.enabled);
-        assert_eq!(plan.disabled_reason, None);
-        assert_eq!(plan.restricted_sms, 48);
-        assert_eq!(plan.decode_reserved_sms(), 32);
-        assert_eq!(plan.full_sms, 80);
-        assert_eq!(plan.min_prompt_tokens, 2048);
-        assert_eq!(plan.chunk_restricted, 1024);
-        assert_eq!(plan.chunk_full, 2048);
-        assert_eq!(plan.max_concurrent_jobs, 4);
-        assert_eq!(
-            plan.estimated_vram_reserve_bytes,
-            LANE_ACTIVATION_SCRATCH_BYTES + LANE_COMM_STAGING_BYTES + LANE_CUBLAS_HANDLE_BYTES
-        );
-        assert!(!plan.should_offload(2047));
-        assert!(plan.should_offload(2048));
-    }
-
-    #[test]
-    fn arch_granularity_rounding_sm80_and_sm90() {
-        let a100 = PrefillLanePlan::resolve(108, 8, 0, 16 * GIB, 1, false, 4, true);
-        assert!(a100.enabled && a100.restricted_sms == 64 && a100.decode_reserved_sms() == 44);
-        assert_eq!(
-            a100.estimated_vram_reserve_bytes,
-            LANE_ACTIVATION_SCRATCH_BYTES + LANE_CUBLAS_HANDLE_BYTES
-        );
-        let h100 = PrefillLanePlan::resolve(132, 9, 0, 32 * GIB, 4, true, 4, true);
-        assert!(h100.enabled && h100.restricted_sms == 80 && h100.decode_reserved_sms() == 52);
-    }
-
-    #[test]
-    fn auto_disables_on_low_vram() {
-        let reserve = (LANE_ACTIVATION_SCRATCH_BYTES
-            + LANE_COMM_STAGING_BYTES
-            + LANE_CUBLAS_HANDLE_BYTES) as u64;
-        let low = PrefillLanePlan::resolve(80, 7, 0, reserve + 2 * GIB - 1, 4, true, 4, true);
-        assert!(!low.enabled);
-        assert!(
-            low.disabled_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("free VRAM"))
-        );
-        let exact = PrefillLanePlan::resolve(80, 7, 0, reserve + 2 * GIB, 4, true, 4, true);
-        assert!(exact.enabled && exact.disabled_reason.is_none());
-    }
-
-    #[test]
-    fn auto_disables_on_driver_concurrency_and_p2p() {
-        let no_drv = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 4, true, 4, false);
-        assert!(!no_drv.enabled);
-        assert!(
-            no_drv
-                .disabled_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("Green Context"))
-        );
-        let c1 = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 4, true, 1, true);
-        assert!(!c1.enabled);
-        assert!(
-            c1.disabled_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("max_concurrency"))
-        );
-        let no_p2p = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 4, false, 4, true);
-        assert!(!no_p2p.enabled);
-        assert!(
-            no_p2p
-                .disabled_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("NVLink P2P"))
-        );
-    }
-
-    #[test]
-    fn tier_selection_and_budgets() {
-        let plan = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 4, true, 8, true);
-        assert_eq!(plan.select_tier(0), PrefillLaneTier::Full);
-        assert_eq!(plan.select_tier(1), PrefillLaneTier::Restricted);
-        assert_eq!(plan.chunk_size_for_tier(PrefillLaneTier::Full), 2048);
-        assert_eq!(plan.chunk_size_for_tier(PrefillLaneTier::Restricted), 1024);
-        assert_eq!(plan.sms_for_tier(PrefillLaneTier::Full), 80);
-        assert_eq!(plan.sms_for_tier(PrefillLaneTier::Restricted), 48);
-    }
-
-    #[test]
-    fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
-        let cfg = EngineConfig {
-            tp_size: 4,
-            max_concurrency: 16,
-            ..EngineConfig::default()
-        };
-        let gpu = DeviceInfo {
-            device_id: 0,
-            sm_major: 7,
-            sm_minor: 0,
-            sm_count: 80,
-            sm_clock_mhz: 1530,
-            mem_clock_mhz: 877,
-            total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 20 * GIB,
-            nvlink_peers_mask: 0b1110,
-            ecc_uncorrected: 0,
-            name: "Tesla V100-SXM2-32GB".into(),
-        };
-        let qwen4_cfg = ModelConfig::from_json_value(&serde_json::json!({
-            "architectures": ["Qwen4MoeForCausalLM"],
-            "model_type": "qwen4_moe",
-            "vocab_size": 248320,
-            "hidden_size": 2048,
-            "intermediate_size": 512,
-            "num_hidden_layers": 40,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 4,
-            "head_dim": 256,
-            "num_experts": 256,
-            "num_experts_per_tok": 8
-        }))
-        .expect("qwen4 config");
-        let plan = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 12 * GIB);
-        assert!(plan.enabled);
-        assert_eq!(plan.restricted_sms, 16);
-        assert_eq!(plan.decode_reserved_sms(), 64);
-        assert_eq!(plan.chunk_restricted, 512);
-        assert_eq!(plan.chunk_full, 4096);
-        assert!(
-            plan.estimated_vram_reserve_bytes > 750 * 1024 * 1024,
-            "expected Qwen4 4096 lane reserve > 750 MiB, got {} MiB",
-            plan.estimated_vram_reserve_bytes / (1024 * 1024)
-        );
-
-        // Tighter VRAM (< 12 GiB) stays at chunk_full = 2048 with lower reserve.
-        let tight = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 8 * GIB);
-        assert!(tight.enabled);
-        assert_eq!(tight.chunk_full, 2048);
-        assert_eq!(tight.chunk_restricted, 512);
-        assert!(tight.estimated_vram_reserve_bytes < plan.estimated_vram_reserve_bytes);
-        assert!(tight.estimated_vram_reserve_bytes > 400 * 1024 * 1024);
-
-        // Explicit `prefill_chunk = 2048` caps `chunk_full` even on spacious 32 GiB GPUs.
-        let cfg_cap = EngineConfig {
-            prefill_chunk: 2048,
-            ..cfg
-        };
-        let capped = PrefillLanePlan::resolve_for_plan(&cfg_cap, &gpu, &qwen4_cfg, true, 20 * GIB);
-        assert!(capped.enabled);
-        assert_eq!(capped.chunk_full, 2048);
-    }
-
-    #[test]
-    fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
-        let gpu = DeviceInfo {
-            device_id: 0,
-            sm_major: 7,
-            sm_minor: 0,
-            sm_count: 80,
-            sm_clock_mhz: 1530,
-            mem_clock_mhz: 877,
-            total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 28 * GIB,
-            nvlink_peers_mask: 0b1110,
-            ecc_uncorrected: 0,
-            name: "Tesla V100-SXM2-32GB".into(),
-        };
-        let mut layer_types = Vec::with_capacity(64);
-        for i in 0..64 {
-            layer_types.push(if (i + 1) % 4 == 0 {
-                "full_attention"
-            } else {
-                "linear_attention"
-            });
-        }
-        let q27_cfg = ModelConfig::from_json_value(&serde_json::json!({
-            "architectures": ["Qwen3_5ForConditionalGeneration"],
-            "text_config": {
-                "model_type": "qwen3_5_text",
-                "vocab_size": 248320,
-                "hidden_size": 5120,
-                "intermediate_size": 17408,
-                "num_hidden_layers": 64,
-                "num_attention_heads": 24,
-                "num_key_value_heads": 4,
-                "head_dim": 256,
-                "layer_types": layer_types,
-                "linear_num_key_heads": 16,
-                "linear_num_value_heads": 48,
-                "linear_key_head_dim": 128,
-                "linear_value_head_dim": 128
-            }
-        }))
-        .expect("qwen35 27b config");
-        let cfg_tp4 = EngineConfig {
-            tp_size: 4,
-            max_concurrency: 16,
-            ..EngineConfig::default()
-        };
-        // 4x16GB V100 (~7.65 GiB post-weight free): MUST keep chunk_full = 2048 for KV budget.
-        let free_16gb = 7 * GIB + 665 * 1024 * 1024;
-        let plan_16gb =
-            PrefillLanePlan::resolve_for_plan(&cfg_tp4, &gpu, &q27_cfg, true, free_16gb);
-        assert!(plan_16gb.enabled);
-        assert_eq!(plan_16gb.chunk_full, 2048);
-        assert_eq!(plan_16gb.chunk_restricted, 1024);
-        assert_eq!(plan_16gb.max_concurrent_jobs, 4);
-        assert!(plan_16gb.estimated_vram_reserve_bytes < 512 * 1024 * 1024);
-
-        // 4x32GB V100 (~22 GiB post-weight free): unlocks chunk_full = 4096 with scaled reserve.
-        let plan_32gb = PrefillLanePlan::resolve_for_plan(&cfg_tp4, &gpu, &q27_cfg, true, 22 * GIB);
-        assert!(plan_32gb.enabled);
-        assert_eq!(plan_32gb.chunk_full, 4096);
-        assert_eq!(plan_32gb.chunk_restricted, 2048);
-        assert_eq!(plan_32gb.max_concurrent_jobs, 8);
-        assert!(plan_32gb.estimated_vram_reserve_bytes > 600 * 1024 * 1024);
-
-        let cfg_tp2 = EngineConfig {
-            tp_size: 2,
-            max_concurrency: 8,
-            ..EngineConfig::default()
-        };
-        let plan_tp2 = PrefillLanePlan::resolve_for_plan(&cfg_tp2, &gpu, &q27_cfg, true, 12 * GIB);
-        assert!(plan_tp2.enabled);
-        assert_eq!(plan_tp2.chunk_full, 4096);
-        assert!(
-            plan_tp2.estimated_vram_reserve_bytes > 500 * 1024 * 1024,
-            "expected TP=2 27B lane reserve > 500 MiB, got {} MiB",
-            plan_tp2.estimated_vram_reserve_bytes / (1024 * 1024)
-        );
-        let cfg_tp1 = EngineConfig {
-            tp_size: 1,
-            max_concurrency: 8,
-            ..EngineConfig::default()
-        };
-        let plan_tp1 = PrefillLanePlan::resolve_for_plan(&cfg_tp1, &gpu, &q27_cfg, true, 12 * GIB);
-        assert!(plan_tp1.enabled);
-        assert_eq!(plan_tp1.chunk_full, 4096);
-        assert!(
-            plan_tp1.estimated_vram_reserve_bytes > 900 * 1024 * 1024,
-            "expected TP=1 27B lane reserve > 900 MiB, got {} MiB",
-            plan_tp1.estimated_vram_reserve_bytes / (1024 * 1024)
-        );
-        // Tight single-GPU free VRAM disables the lane instead of OOMing.
-        let tight_tp1 =
-            PrefillLanePlan::resolve_for_plan(&cfg_tp1, &gpu, &q27_cfg, true, 2500 * 1024 * 1024);
-        assert!(!tight_tp1.enabled);
-    }
-
-    #[test]
-    fn flash_next_48l_32gb_unlocks_chunk4096_and_reserves_64_main_sms() {
-        let cfg = EngineConfig {
-            tp_size: 4,
-            max_concurrency: 16,
-            ..EngineConfig::default()
-        };
-        let gpu_32gb = DeviceInfo {
-            device_id: 0,
-            sm_major: 7,
-            sm_minor: 0,
-            sm_count: 80,
-            sm_clock_mhz: 1530,
-            mem_clock_mhz: 877,
-            total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
-            nvlink_peers_mask: 0b1110,
-            ecc_uncorrected: 0,
-            name: "Tesla V100-SXM2-32GB".into(),
-        };
-        let flash_cfg = ModelConfig::from_json_value(&serde_json::json!({
-            "architectures": ["Qwen4ExpForConditionalGeneration"],
-            "model_type": "qwen4_moe",
-            "vocab_size": 248320,
-            "hidden_size": 2560,
-            "moe_intermediate_size": 640,
-            "shared_expert_intermediate_size": 640,
-            "num_hidden_layers": 48,
-            "num_attention_heads": 24,
-            "num_key_value_heads": 2,
-            "head_dim": 256,
-            "num_experts": 512,
-            "num_experts_per_tok": 10
-        }))
-        .expect("flash-next config");
-        let plan = PrefillLanePlan::resolve_for_plan(&cfg, &gpu_32gb, &flash_cfg, true, 6 * GIB);
-        assert!(plan.enabled);
-        assert_eq!(plan.chunk_full, 4096);
-        assert_eq!(plan.decode_reserved_sms(), 64);
-        assert_eq!(plan.restricted_sms, 16);
-    }
-}
+#[path = "lane_tests.rs"]
+mod tests;

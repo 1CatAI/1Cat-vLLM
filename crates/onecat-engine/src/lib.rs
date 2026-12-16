@@ -9,8 +9,8 @@ pub mod request;
 pub mod scheduler;
 
 pub use engine::{
-    EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary,
-    SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
+    EngineStats, MiniPdProfileTelemetry, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample,
+    SpecGpuTimingSummary, SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
 pub use request::{

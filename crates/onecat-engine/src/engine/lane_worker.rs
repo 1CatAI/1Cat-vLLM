@@ -15,11 +15,12 @@ use tracing::info;
 use super::types::SharedState;
 
 /// Per-rank resources moved into a `LaneWorker` OS thread.
-/// Field order enforces `runner` -> `part_restricted` -> `lane_comm` -> `lane_sess` drop order.
+/// Field order enforces `runner` -> `part_restricted` -> `part_decode_heavy` -> `lane_comm` -> `lane_sess` drop order.
 pub(super) struct LaneRankBundle {
     pub(super) rank: usize,
     pub(super) runner: Box<dyn PrefillLaneRunner>,
     pub(super) part_restricted: SmPartition,
+    pub(super) part_decode_heavy: Option<SmPartition>,
     pub(super) lane_comm: Option<Comm>,
     pub(super) lane_sess: Session,
 }
@@ -446,11 +447,15 @@ impl Drop for LaneWorkerPool {
 
 fn sync_and_drop_lane_runner(
     part_restricted: &SmPartition,
+    part_decode_heavy: Option<&SmPartition>,
     part_full: &SmPartition,
     runner: &mut Option<Box<dyn PrefillLaneRunner>>,
     lane_sess: &Option<Session>,
 ) {
     let _ = part_restricted.sync();
+    if let Some(pb) = part_decode_heavy {
+        let _ = pb.sync();
+    }
     let _ = part_full.sync();
     *runner = None;
     if let Some(sess) = lane_sess {
@@ -471,6 +476,7 @@ fn lane_worker_main(
         rank,
         mut runner,
         part_restricted,
+        part_decode_heavy,
         lane_comm,
         lane_sess,
     } = bundle;
@@ -482,23 +488,30 @@ fn lane_worker_main(
         let part_full = SmPartition::whole_gpu(&lane_sess)?;
         if rank == 0 {
             if let (Ok(ri), Ok(fi)) = (part_restricted.info(), part_full.info()) {
+                let profile_b = part_decode_heavy
+                    .as_ref()
+                    .and_then(|p| p.info().ok())
+                    .map_or_else(
+                        || "none".to_string(),
+                        |bi| format!("{}P/{}D", bi.granted_sms, bi.total_sms - bi.granted_sms),
+                    );
                 info!(
                     rank,
                     device_id = ri.device_id,
-                    restricted_sms = format_args!("{}/{}", ri.granted_sms, ri.total_sms),
-                    main_complementary_sms =
-                        format_args!("{}/{}", ri.total_sms - ri.granted_sms, ri.total_sms),
+                    profile_a = format_args!("{}P/{}D", ri.granted_sms, ri.total_sms - ri.granted_sms),
+                    profile_b = %profile_b,
                     full_sms = format_args!("{}/{}", fi.granted_sms, fi.total_sms),
                     green_ctx_active = ri.green_ctx_active,
                     driver_version = ri.driver_version,
-                    "Same-GPU Mini-PD hardware-disjoint SM partitions ready"
+                    "Same-GPU Mini-PD v2 Dual-Profile hardware-disjoint SM partitions ready"
                 );
             } else {
                 info!(
                     rank,
                     restricted_sms = plan.restricted_sms,
+                    decode_heavy_sms = plan.decode_heavy_sms,
                     full_sms = plan.full_sms,
-                    "Same-GPU Mini-PD hardware-disjoint SM partitions ready"
+                    "Same-GPU Mini-PD v2 hardware-disjoint SM partitions ready"
                 );
             }
         }
@@ -508,12 +521,25 @@ fn lane_worker_main(
     let part_full = match init_res {
         Ok(pf) if init_tx.send(Ok(())).is_ok() => pf,
         Ok(pf) => {
-            drop((runner, part_restricted, pf, lane_comm, lane_sess));
+            drop((
+                runner,
+                part_restricted,
+                part_decode_heavy,
+                pf,
+                lane_comm,
+                lane_sess,
+            ));
             return;
         }
         Err(e) => {
             let _ = init_tx.send(Err(e));
-            drop((runner, part_restricted, lane_comm, lane_sess));
+            drop((
+                runner,
+                part_restricted,
+                part_decode_heavy,
+                lane_comm,
+                lane_sess,
+            ));
             return;
         }
     };
@@ -527,6 +553,9 @@ fn lane_worker_main(
                     let stream = match tier {
                         PrefillLaneTier::Full => part_full.stream(),
                         PrefillLaneTier::Restricted => part_restricted.stream(),
+                        PrefillLaneTier::RestrictedDecodeHeavy => part_decode_heavy
+                            .as_ref()
+                            .map_or_else(|| part_restricted.stream(), SmPartition::stream),
                     };
                     r.execute_lane_chunk(sess, lane_comm.as_ref(), &chunk, stream)
                         .and_then(|()| stream_sync(stream).map_err(anyhow::Error::from))
@@ -535,7 +564,13 @@ fn lane_worker_main(
                 _ => LaneAck::Err(anyhow::anyhow!("Prefill Lane rank {rank} is suspended")),
             },
             LaneCmd::Suspend => {
-                sync_and_drop_lane_runner(&part_restricted, &part_full, &mut runner, &lane_sess);
+                sync_and_drop_lane_runner(
+                    &part_restricted,
+                    part_decode_heavy.as_ref(),
+                    &part_full,
+                    &mut runner,
+                    &lane_sess,
+                );
                 LaneAck::Ok
             }
             LaneCmd::TakeSession => lane_sess.take().map_or_else(
@@ -562,7 +597,13 @@ fn lane_worker_main(
                 res.map_or_else(LaneAck::Err, |()| LaneAck::Ok)
             }
             LaneCmd::Shutdown => {
-                sync_and_drop_lane_runner(&part_restricted, &part_full, &mut runner, &lane_sess);
+                sync_and_drop_lane_runner(
+                    &part_restricted,
+                    part_decode_heavy.as_ref(),
+                    &part_full,
+                    &mut runner,
+                    &lane_sess,
+                );
                 break;
             }
         };
@@ -576,5 +617,12 @@ fn lane_worker_main(
     }
     // Explicit CUDA resource drop order (tuple drops left-to-right):
     // runner -> partitions -> comm -> session.
-    drop((runner, part_restricted, part_full, lane_comm, lane_sess));
+    drop((
+        runner,
+        part_restricted,
+        part_decode_heavy,
+        part_full,
+        lane_comm,
+        lane_sess,
+    ));
 }

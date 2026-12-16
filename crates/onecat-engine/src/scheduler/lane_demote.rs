@@ -9,6 +9,8 @@
 // on the complementary SM partition while remaining long prefills progress on the hardware-disjoint
 // Restricted Lane (and automatically accelerate back to 80-SM Full Lane once decoders drain).
 
+use std::time::Instant;
+
 use onecat_plan::PrefillLanePlan;
 
 use crate::request::GenerateRequest;
@@ -50,6 +52,12 @@ impl ContinuousScheduler {
         let target = self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
         let remaining_lane = target.saturating_sub(seq.prompt_processed);
         remaining_lane >= plan.min_prompt_tokens
+    }
+
+    /// Returns the number of currently decoding (post-prefill) sequences on the Main Path.
+    #[inline]
+    pub fn active_decoder_count(&self) -> usize {
+        self.running.iter().filter(|s| !s.is_prefilling()).count()
     }
 
     /// Returns `true` when at least one non-cancelled short prompt (`< plan.min_prompt_tokens`)
@@ -210,6 +218,7 @@ impl ContinuousScheduler {
                         computed_tokens: seq.prompt_processed,
                         target_lane_tokens,
                         preempted_generated_tokens: seq.generated_tokens,
+                        enqueued_at: Instant::now(),
                         in_flight: false,
                     });
                     moved_to_lane += 1;
@@ -233,30 +242,11 @@ impl ContinuousScheduler {
 
     #[inline]
     pub(super) fn pick_next_lane_job_idx(&mut self) -> Option<usize> {
-        let n = self.lane.jobs.len();
-        if n == 0 {
-            return None;
-        }
-        let all_single_chunk = self
-            .lane
-            .jobs
-            .iter()
-            .all(|j| j.target_lane_tokens <= self.prefill_chunk);
-        if all_single_chunk {
-            (0..n).find(|&i| {
-                let j = &self.lane.jobs[i];
-                !j.in_flight && j.computed_tokens < j.target_lane_tokens
-            })
-        } else {
-            let idx = (0..n)
-                .map(|off| (self.lane.rr_cursor + off) % n)
-                .find(|&i| {
-                    let j = &self.lane.jobs[i];
-                    !j.in_flight && j.computed_tokens < j.target_lane_tokens
-                })?;
-            self.lane.rr_cursor = (idx + 1) % n;
-            Some(idx)
-        }
+        super::lane_policy::select_next_lane_job(
+            &self.lane.jobs,
+            self.prefill_chunk,
+            Instant::now(),
+        )
     }
 
     #[inline]

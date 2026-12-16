@@ -281,6 +281,21 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "decode_tps": st.last_decode_tps,
             "gpu_step_in_flight": st.gpu_step_in_flight,
             "gpu_step_tokens": st.gpu_step_tokens,
+            "mini_pd": {
+                "enabled": st.prefill_lane_enabled,
+                "active_jobs": st.prefill_lane_active_jobs,
+                "chunks_completed": st.prefill_lane_chunks_completed,
+                "tokens_prefilled": st.prefill_lane_tokens_prefilled,
+                "active_profile": match st.mini_pd.active_profile {
+                    1 => "prefill_heavy",
+                    2 => "decode_heavy",
+                    _ => "full_gpu",
+                },
+                "active_lane_sms": st.mini_pd.active_lane_sms,
+                "active_decode_sms": st.mini_pd.active_decode_sms,
+                "profile_switches": st.mini_pd.profile_switches,
+                "slo_guard_trips": st.mini_pd.slo_guard_trips,
+            },
         },
         "acceleration": {
             "overall": if accel_enabled == accel_total { "ok" } else { "degraded" },

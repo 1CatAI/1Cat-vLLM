@@ -82,7 +82,7 @@ fn long_prompt_offloads_short_prompt_stays_on_main_path() {
 }
 
 #[test]
-fn round_robin_across_three_long_prompts_with_dynamic_full_vs_restricted_chunks() {
+fn aging_srpt_finishes_first_job_continuously_across_dynamic_full_and_restricted_tiers() {
     let kv = PagedKvPool::new(1024, 16, false);
     let mut sched = ContinuousScheduler::new(kv, 16, 8, 2048, 8192, false, 0, 0, vec![63])
         .with_prefill_lane(lane_plan());
@@ -94,34 +94,27 @@ fn round_robin_across_three_long_prompts_with_dynamic_full_vs_restricted_chunks(
         keep.push(rx);
     }
     assert_eq!(sched.try_admit_to_lane(), 3);
-    let mut order = Vec::new();
-    for (idx, tier) in [
-        PrefillLaneTier::Full,
-        PrefillLaneTier::Restricted,
-        PrefillLaneTier::Full,
-        PrefillLaneTier::Restricted,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    // Aging-SRPT finishes job 10 continuously (Full 2048 -> Restricted 1024 -> DecodeHeavy 1023 ->
+    // promotes to running!) before starting job 20 (Full 2048), eliminating RR lockstep TTFT bloat.
+    let expected = [
+        (PrefillLaneTier::Full, 10u64, 2048i32, 2048usize, false),
+        (PrefillLaneTier::Restricted, 10, 1024, 3072, false),
+        (PrefillLaneTier::RestrictedDecodeHeavy, 10, 1023, 4095, true),
+        (PrefillLaneTier::Full, 20, 2048, 2048, false),
+    ];
+    for (tier, exp_id, exp_len, exp_next, exp_done) in expected {
         let task = sched.next_lane_chunk(tier).unwrap();
-        let expected_len = if tier == PrefillLaneTier::Full {
-            2048
-        } else {
-            1024
-        };
-        assert_eq!(task.input.step.num_tokens, expected_len);
+        assert_eq!(task.req_id, exp_id);
+        assert_eq!(task.input.step.num_tokens, exp_len);
         assert!(task.input.step.logit_token_indices.is_empty());
-        order.push(task.req_id);
-        let expected_next = if idx < 3 {
-            expected_len as usize
-        } else {
-            2048 + 1024
-        };
-        assert_eq!(task.next_computed_tokens, expected_next);
-        assert!(!sched.complete_lane_chunk(task.req_id, task.next_computed_tokens));
+        assert_eq!(task.next_computed_tokens, exp_next);
+        assert_eq!(
+            sched.complete_lane_chunk(task.req_id, task.next_computed_tokens),
+            exp_done
+        );
     }
-    assert_eq!(order, vec![10, 20, 30, 10]);
+    assert_eq!(sched.running_count(), 1);
+    assert_eq!(sched.lane_active_jobs(), 2);
 }
 
 #[test]

@@ -4,15 +4,19 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
+use std::time::Instant;
 
 use anyhow::Result;
 use onecat_models::PrefillLaneRunner;
-use onecat_ops::{Comm, Session, SmPartition};
+use onecat_ops::{Comm, Session};
 use onecat_plan::{PrefillLaneTier, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
+use super::lane_controller::{
+    MainStreamDirty, MainStreamSlot, MiniPdController, create_dual_sm_pairs,
+};
 use super::lane_worker::{LaneRankBundle, LaneWorkerPool};
 use super::single_node_control::{PendingAck, drain_pending_acks};
 use super::types::{LoopMetrics, SharedState, WorkerCmd, WorkerResult};
@@ -163,35 +167,34 @@ pub(super) fn try_boot_prefill_lane(
         plan.prefill_lane.chunk_restricted = plan.prefill_lane.chunk_restricted.min(min_c);
     }
 
-    // Split each GPU ONCE into a hardware-disjoint SM pair:
-    //   lane_part (e.g. 48/80 SMs) for Prefill Lane Restricted tier
-    //   main_part (e.g. 32/80 SMs) for Main Decode while Prefill Lane is active.
-    // Because {lane_part} ∩ {main_part} = ∅, concurrent TP4 P2P collectives never starve.
-    let mut lane_parts = Vec::with_capacity(lane_sessions.len());
-    let mut main_parts = Vec::with_capacity(lane_sessions.len());
-    for sess in &lane_sessions {
-        match SmPartition::create_pair(sess, plan.prefill_lane.restricted_sms) {
-            Ok((lp, mp)) => {
-                lane_parts.push(lp);
-                main_parts.push(mp);
-            }
-            Err(e) => {
-                warn!(error = %e, "Prefill Lane disjoint SM pair init failed; falling back to Main Path");
-                plan.prefill_lane
-                    .disable(format!("disjoint SM pair init failed: {e}"));
-                drop((runners, lane_parts, main_parts, lane_comms, lane_sessions));
+    let (lane_parts_a, main_parts_a, lane_parts_b, main_parts_b) =
+        match create_dual_sm_pairs(&lane_sessions, &mut plan.prefill_lane) {
+            Ok(pairs) => pairs,
+            Err(reason) => {
+                warn!(
+                    reason,
+                    "Prefill Lane disjoint SM pair init failed; falling back"
+                );
+                plan.prefill_lane.disable(reason);
+                drop((runners, lane_comms, lane_sessions));
                 return None;
             }
-        }
-    }
-    for (tx, mp) in worker_txs.iter().zip(main_parts) {
+        };
+
+    for ((tx, mp_a), mp_b) in worker_txs.iter().zip(main_parts_a).zip(main_parts_b) {
         if tx
-            .send(WorkerCmd::SetMainRestrictedPartition(Some(mp)))
+            .send(WorkerCmd::SetMainRestrictedPartitions([Some(mp_a), mp_b]))
             .is_err()
         {
             plan.prefill_lane
                 .disable("rank worker closed during SM pair install");
-            drop((runners, lane_parts, lane_comms, lane_sessions));
+            drop((
+                runners,
+                lane_parts_a,
+                lane_parts_b,
+                lane_comms,
+                lane_sessions,
+            ));
             return None;
         }
     }
@@ -199,16 +202,20 @@ pub(super) fn try_boot_prefill_lane(
     let bundles = lane_sessions
         .into_iter()
         .zip(lane_comms)
-        .zip(lane_parts)
+        .zip(lane_parts_a)
+        .zip(lane_parts_b)
         .zip(runners)
         .enumerate()
         .map(
-            |(rank, (((lane_sess, lane_comm), part_restricted), runner))| LaneRankBundle {
-                rank,
-                runner,
-                part_restricted,
-                lane_comm,
-                lane_sess,
+            |(rank, ((((lane_sess, lane_comm), part_restricted), part_decode_heavy), runner))| {
+                LaneRankBundle {
+                    rank,
+                    runner,
+                    part_restricted,
+                    part_decode_heavy,
+                    lane_comm,
+                    lane_sess,
+                }
             },
         )
         .collect();
@@ -217,7 +224,7 @@ pub(super) fn try_boot_prefill_lane(
         Err(e) => {
             warn!(error = %e, "Prefill Lane SM partition boot failed; falling back to Main Path");
             for tx in worker_txs {
-                let _ = tx.send(WorkerCmd::SetMainRestrictedPartition(None));
+                let _ = tx.send(WorkerCmd::SetMainRestrictedPartitions([None, None]));
             }
             plan.prefill_lane
                 .disable(format!("SM partition boot failed: {e}"));
@@ -394,41 +401,9 @@ pub(super) fn drain_any_lane_chunk(
     }
 }
 
-/// Tracks un-synced main-path GPU work across `primary` (80 SMs) and `main_restricted` (32 SMs)
-/// so the coordinator always drains overlapping streams before transitioning into `LaneOnly (80 SMs)`
-/// or from `MainOnly (80 SMs)` into `DualDisjoint (32+48 SMs)`, with zero steady-state sync cost.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MainStreamDirty {
-    pub(super) primary: bool,
-    pub(super) restricted: bool,
-}
-
-impl MainStreamDirty {
-    #[inline]
-    pub(super) fn mark(&mut self, on_primary: bool) {
-        if on_primary {
-            self.primary = true;
-            self.restricted = false;
-        } else {
-            self.restricted = true;
-        }
-    }
-
-    #[inline]
-    pub(super) fn clear(&mut self) {
-        self.primary = false;
-        self.restricted = false;
-    }
-
-    #[inline]
-    pub(super) fn needs_drain(&self, tier: PrefillLaneTier) -> bool {
-        self.primary || (tier == PrefillLaneTier::Full && self.restricted)
-    }
-}
-
-/// Ensures every TP rank's main-path GPU streams (`primary` + `main_restricted`) are synced
-/// before `pump_prefill_lane` transitions into `LaneOnly (Full 80 SMs)` or from `MainOnly (80 SMs)`
-/// into `DualDisjoint (32+48 SMs)` (zero overhead in steady-state `DualDisjoint`).
+/// Ensures every TP rank's main-path GPU streams (`primary` + `main_restricted[0..2]`) are synced
+/// before `pump_prefill_lane` transitions into an overlapping tier/profile (zero overhead in
+/// steady-state Dual-A or Dual-B).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drain_primary_before_lane(
     lane_pool: &Option<LaneWorkerPool>,
@@ -473,22 +448,30 @@ pub(super) fn drain_primary_before_lane(
 }
 
 /// Drains any in-flight whole-GPU (`Full`) lane chunk (or any active lane chunk before a one-time
-/// lazy CUDA Graph capture) and returns whether Main Path should run on `main_restricted`.
+/// lazy CUDA Graph capture) and returns the strictly disjoint `MainStreamSlot` for Main Path.
 pub(super) fn prepare_main_dispatch_stream(
     lane_pool: &mut Option<LaneWorkerPool>,
     scheduler: &mut ContinuousScheduler,
     metrics: &mut LoopMetrics,
     shared: &SharedState,
+    mini_pd_ctrl: &MiniPdController,
     needs_lazy_capture: bool,
-) -> bool {
+) -> MainStreamSlot {
     if needs_lazy_capture {
         drain_any_lane_chunk(lane_pool, scheduler, metrics, shared);
-        return false;
+        return MainStreamSlot::Primary;
     }
     drain_full_lane_chunk(lane_pool, scheduler, metrics, shared);
-    lane_pool.is_some()
-        && (lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
-            || scheduler.has_active_lane_jobs())
+    let Some(pool) = lane_pool.as_ref() else {
+        return MainStreamSlot::Primary;
+    };
+    if let Some(tier) = pool.in_flight_tier() {
+        return MainStreamSlot::for_lane_tier(tier);
+    }
+    if scheduler.has_active_lane_jobs() {
+        return MainStreamSlot::for_lane_tier(mini_pd_ctrl.active_restricted_tier());
+    }
+    MainStreamSlot::Primary
 }
 
 /// Drains an in-flight whole-GPU (`Full` tier) lane chunk before Main Path launches work so
@@ -526,7 +509,7 @@ pub(super) fn drain_full_lane_chunk(
 }
 
 /// Coordinator bundle for `pump_prefill_lane`, keeping call sites compact and enforcing strict
-/// 3-mode SM disjointness (`MainOnly 80` / `LaneOnly 80` / `DualDisjoint 32+48`).
+/// 4-state SM disjointness (`MainOnly` / `LaneOnly` / `Dual-A PrefillHeavy` / `Dual-B DecodeHeavy`).
 pub(super) struct LanePumpCtx<'a> {
     pub(super) lane_pool: &'a mut Option<LaneWorkerPool>,
     pub(super) scheduler: &'a mut ContinuousScheduler,
@@ -536,6 +519,7 @@ pub(super) struct LanePumpCtx<'a> {
     pub(super) worker_done_rxs: &'a [std_mpsc::Receiver<Result<WorkerResult>>],
     pub(super) pending_acks: &'a mut VecDeque<PendingAck>,
     pub(super) main_dirty: &'a mut MainStreamDirty,
+    pub(super) mini_pd_ctrl: &'a mut MiniPdController,
 }
 
 /// Coordinator flags for `pump_prefill_lane`.
@@ -545,14 +529,13 @@ pub(super) struct LanePumpCtx<'a> {
 pub(super) struct LanePumpOpts {
     pub(super) allow_admit: bool,
     pub(super) allow_demote: bool,
-    pub(super) main_in_flight_on_primary: bool,
-    pub(super) main_has_in_flight: bool,
+    pub(super) main_in_flight_slot: Option<MainStreamSlot>,
     pub(super) can_drain_primary: bool,
 }
 
 /// Non-blocking Coordinator pump: polls completed chunks, cancels idle aborted jobs,
 /// admits waiting long prompts, and dispatches the next dynamic-tier chunk while enforcing
-/// strict 3-mode SM disjointness (`MainOnly 80` / `LaneOnly 80` / `DualDisjoint 32+48`).
+/// strict SM disjointness across `MainOnly`, `LaneOnly`, `Dual-A`, and `Dual-B`.
 /// Returns `false` only if a rank worker channel fails during `DrainPrimary`.
 pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -> bool {
     let Some(pool) = ctx.lane_pool.as_mut() else {
@@ -587,7 +570,7 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
         ctx.metrics.dirty = true;
     }
     if opts.allow_demote && ctx.scheduler.demote_running_long_prefills_to_lane() > 0 {
-        ctx.main_dirty.mark(true);
+        ctx.main_dirty.mark(MainStreamSlot::Primary);
         ctx.metrics.dirty = true;
     }
     if opts.allow_admit && ctx.scheduler.try_admit_to_lane() > 0 {
@@ -596,17 +579,27 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
     if ctx.scheduler.flush_ready_lane_jobs_if_needed() > 0 {
         ctx.metrics.dirty = true;
     }
-    if !ctx.lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
-        && !opts.main_in_flight_on_primary
-    {
+    let main_in_flight_on_primary = opts.main_in_flight_slot == Some(MainStreamSlot::Primary);
+    let main_has_in_flight = opts.main_in_flight_slot.is_some();
+    if !ctx.lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy) && !main_in_flight_on_primary {
         let tier = if ctx.scheduler.running_count() == 0
-            && !opts.main_has_in_flight
+            && !main_has_in_flight
             && ctx.pending_acks.is_empty()
             && !ctx.scheduler.has_waiting_short_prompt()
         {
             PrefillLaneTier::Full
+        } else if !opts.can_drain_primary {
+            match opts.main_in_flight_slot {
+                Some(MainStreamSlot::RestrictedB) => PrefillLaneTier::RestrictedDecodeHeavy,
+                _ => PrefillLaneTier::Restricted,
+            }
         } else {
-            PrefillLaneTier::Restricted
+            let active_decoders = ctx.scheduler.active_decoder_count().max(1);
+            ctx.mini_pd_ctrl.select_restricted_tier(
+                active_decoders,
+                ctx.scheduler.kv_utilization(),
+                Instant::now(),
+            )
         };
         if ctx.main_dirty.needs_drain(tier) {
             if !opts.can_drain_primary {
@@ -648,6 +641,12 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
             }
         }
     }
+    ctx.metrics.mini_pd = ctx.mini_pd_ctrl.telemetry(
+        ctx.lane_pool
+            .as_ref()
+            .and_then(LaneWorkerPool::in_flight_tier),
+        ctx.scheduler.has_active_lane_jobs(),
+    );
     true
 }
 
@@ -771,27 +770,5 @@ mod tests {
 
         let plain_decode = dummy_step(2, true);
         assert!(!tracker.needs_exclusive_primary(&plain_decode, &buckets, &buckets, 128));
-    }
-
-    #[test]
-    fn main_stream_dirty_drains_restricted_only_before_full_tier() {
-        let mut dirty = MainStreamDirty::default();
-        assert!(!dirty.needs_drain(PrefillLaneTier::Restricted));
-        assert!(!dirty.needs_drain(PrefillLaneTier::Full));
-
-        // DualDisjoint (main_restricted) needs NO sync before Restricted (48 SMs),
-        // but MUST drain before LaneOnly Full (80 SMs).
-        dirty.mark(false);
-        assert!(!dirty.needs_drain(PrefillLaneTier::Restricted));
-        assert!(dirty.needs_drain(PrefillLaneTier::Full));
-
-        // MainOnly (primary 80 SMs) must drain before both Restricted and Full tiers.
-        dirty.mark(true);
-        assert!(dirty.needs_drain(PrefillLaneTier::Restricted));
-        assert!(dirty.needs_drain(PrefillLaneTier::Full));
-        assert!(!dirty.restricted);
-
-        dirty.clear();
-        assert!(!dirty.needs_drain(PrefillLaneTier::Full));
     }
 }

@@ -32,6 +32,7 @@ pub(super) struct LaneJob {
     pub(super) computed_tokens: usize,
     pub(super) target_lane_tokens: usize,
     pub(super) preempted_generated_tokens: Vec<i32>,
+    pub(super) enqueued_at: Instant,
     pub(super) in_flight: bool,
 }
 
@@ -47,7 +48,6 @@ pub struct LaneChunkTask {
 pub(super) struct LaneState {
     pub(super) plan: Option<PrefillLanePlan>,
     pub(super) jobs: Vec<LaneJob>,
-    pub(super) rr_cursor: usize,
     pub(super) chunks_completed: u64,
     pub(super) tokens_prefilled: u64,
     pub(super) aborted_jobs: u64,
@@ -108,7 +108,6 @@ impl ContinuousScheduler {
     pub fn disable_prefill_lane_and_requeue(&mut self, reason: impl Into<String>) {
         self.disable_prefill_lane(reason);
         let jobs = std::mem::take(&mut self.lane.jobs);
-        self.lane.rr_cursor = 0;
         for job in jobs.into_iter().rev() {
             self.requeue_lane_job_to_waiting(job);
         }
@@ -146,16 +145,7 @@ impl ContinuousScheduler {
     }
 
     pub(super) fn remove_lane_job_at(&mut self, pos: usize) -> LaneJob {
-        let job = self.lane.jobs.remove(pos);
-        if pos < self.lane.rr_cursor {
-            self.lane.rr_cursor -= 1;
-        }
-        self.lane.rr_cursor = self
-            .lane
-            .rr_cursor
-            .checked_rem(self.lane.jobs.len())
-            .unwrap_or(0);
-        job
+        self.lane.jobs.remove(pos)
     }
 
     fn release_lane_job_slots(&mut self, job: &mut LaneJob) {
@@ -362,17 +352,31 @@ impl ContinuousScheduler {
             self.coalesce_lane_burst_to_main();
             return 0;
         }
-        if !self.pending_hicache_prefetch.is_empty()
-            || self.lane.jobs.len() >= plan.max_concurrent_jobs
-            || self.has_held_ready_lane_job()
-        {
+        if !self.pending_hicache_prefetch.is_empty() || self.has_held_ready_lane_job() {
             return 0;
         }
         self.sync_hybrid_evictions();
         let (bs, prefill_chunk) = (self.kv_pool.block_size().max(1), self.prefill_chunk);
-        let (mut admitted, mut idx) = (0usize, 0usize);
+        let has_multi_chunk = self
+            .lane
+            .jobs
+            .iter()
+            .any(|j| j.target_lane_tokens > prefill_chunk)
+            || self
+                .waiting
+                .iter()
+                .any(|w| w.req.prompt_tokens.len() > prefill_chunk);
+        let admit_cap = super::lane_policy::effective_lane_admit_cap(
+            plan.max_concurrent_jobs,
+            self.kv_utilization(),
+            has_multi_chunk,
+        );
+        if self.lane.jobs.len() >= admit_cap {
+            return 0;
+        }
+        let mut admitted = 0usize;
 
-        while idx < self.waiting.len() && self.lane.jobs.len() < plan.max_concurrent_jobs {
+        while self.lane.jobs.len() < admit_cap {
             let short_blocks = if self.running.is_empty() {
                 self.waiting
                     .iter()
@@ -389,20 +393,30 @@ impl ContinuousScheduler {
                 break;
             }
             let headroom_blocks = short_blocks.unwrap_or(self.running.len());
-            let w = &self.waiting[idx];
-            let req = &w.req;
-            let eligible = !self.is_waiting_on_prefix_leader(w)
-                && !req.cancel.is_cancelled()
-                && !req.tx.is_closed()
-                && req.sampling.max_tokens > 0
-                && req.vision_images.is_empty()
-                && req.mrope_positions.is_none()
-                && req.lora_adapter.as_ref().is_none_or(|a| a.slot_id() < 0)
-                && self.lane_prefix_fits(req, &plan, headroom_blocks);
-            if !eligible {
-                idx += 1;
-                continue;
-            }
+            let candidates: Vec<(usize, usize, Instant)> = self
+                .waiting
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, w.req.prompt_tokens.len(), w.enqueued_at))
+                .collect();
+            let Some(idx) = super::lane_policy::select_waiting_lane_candidate(
+                candidates,
+                Instant::now(),
+                |i| {
+                    let w = &self.waiting[i];
+                    let r = &w.req;
+                    !self.is_waiting_on_prefix_leader(w)
+                        && !r.cancel.is_cancelled()
+                        && !r.tx.is_closed()
+                        && r.sampling.max_tokens > 0
+                        && r.vision_images.is_empty()
+                        && r.mrope_positions.is_none()
+                        && r.lora_adapter.as_ref().is_none_or(|a| a.slot_id() < 0)
+                        && self.lane_prefix_fits(r, &plan, headroom_blocks)
+                },
+            ) else {
+                break;
+            };
 
             let Some(entry) = self.waiting.remove(idx) else {
                 break;
@@ -419,8 +433,7 @@ impl ContinuousScheduler {
                 Err(e) => {
                     warn!(seq_id, error = %e, "Prefill Lane failed to register KV prefix");
                     self.waiting.insert(idx, entry);
-                    idx += 1;
-                    continue;
+                    break;
                 }
             };
             let need_tokens = prompt_len.saturating_sub(pfx.cached_tokens);
@@ -431,8 +444,7 @@ impl ContinuousScheduler {
             {
                 self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
                 self.waiting.insert(idx, entry);
-                idx += 1;
-                continue;
+                break;
             }
             let Some(gdn_slot) = self.free_gdn_slots.pop_front() else {
                 self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
@@ -444,7 +456,8 @@ impl ContinuousScheduler {
             } else {
                 self.alloc_mtp_slot()
             };
-            self.record_queue_wait_ms(entry.enqueued_at.elapsed().as_secs_f64() * 1000.0);
+            let enqueued_at = entry.enqueued_at;
+            self.record_queue_wait_ms(enqueued_at.elapsed().as_secs_f64() * 1000.0);
             self.detok_states.entry(seq_id).or_insert_with(|| {
                 SeqDetokState::new(
                     prompt_len,
@@ -478,6 +491,7 @@ impl ContinuousScheduler {
                 computed_tokens: pfx.cached_tokens,
                 target_lane_tokens,
                 preempted_generated_tokens: entry.preempted_generated_tokens,
+                enqueued_at,
                 in_flight: false,
             });
             admitted += 1;

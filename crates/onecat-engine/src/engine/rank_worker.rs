@@ -18,6 +18,7 @@ use tracing::info;
 
 use crate::request::TokenLogprobInfo;
 
+use super::lane_controller::MainStreamSlot;
 use super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
     query_used_vram, rank_worker_init,
@@ -78,37 +79,38 @@ pub(super) fn rank_worker_main(
     }
 
     let primary_stream = ctx.sess.compute_stream();
-    let mut main_restricted: Option<SmPartition> = None;
-    let mut last_restricted = false;
+    let mut main_restricted: [Option<SmPartition>; 2] = [None, None];
+    let mut last_slot = MainStreamSlot::Primary;
     let mut rank_gpu_timer = super::telemetry::RankGpuTimer::default();
     let vocab_size = ctx.model_cfg.vocab_size as i32;
 
-    let select_stream = |restricted: Option<&SmPartition>,
-                         last_r: &mut bool,
-                         want_restricted: bool|
+    let stream_for = |parts: &[Option<SmPartition>; 2], slot: MainStreamSlot| -> OnecatStream {
+        slot.partition_index()
+            .and_then(|i| parts[i].as_ref())
+            .map_or(primary_stream, SmPartition::stream)
+    };
+    let select_stream = |parts: &[Option<SmPartition>; 2],
+                         last: &mut MainStreamSlot,
+                         want: MainStreamSlot|
      -> OnecatStream {
-        let use_r = want_restricted && restricted.is_some();
-        if use_r != *last_r {
-            let prev = if *last_r {
-                restricted.map_or(primary_stream, SmPartition::stream)
-            } else {
-                primary_stream
-            };
-            let _ = stream_sync(prev);
-            *last_r = use_r;
+        let resolved = match want.partition_index() {
+            Some(i) if parts[i].is_some() => want,
+            Some(_) if parts[0].is_some() => MainStreamSlot::RestrictedA,
+            _ => MainStreamSlot::Primary,
+        };
+        if resolved != *last {
+            let _ = stream_sync(stream_for(parts, *last));
+            *last = resolved;
         }
-        if use_r {
-            restricted.map_or(primary_stream, SmPartition::stream)
-        } else {
-            primary_stream
-        }
+        stream_for(parts, resolved)
     };
 
     let mut cmd_pacer = super::single_node_dispatch::WorkerCmdPacer::new(world_size > 1);
     while let Ok(cmd) = cmd_pacer.recv(&cmd_rx) {
         match cmd {
             WorkerCmd::Adapter(update) => {
-                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                let stream =
+                    select_stream(&main_restricted, &mut last_slot, MainStreamSlot::Primary);
                 update.apply(
                     &ctx.sess,
                     active
@@ -138,17 +140,17 @@ pub(super) fn rank_worker_main(
                 };
                 let _ = reply_tx.send((lane_sess, res));
             }
-            WorkerCmd::SetMainRestrictedPartition(part) => {
-                if let Some(ref prev) = main_restricted {
+            WorkerCmd::SetMainRestrictedPartitions(parts) => {
+                for prev in main_restricted.iter().flatten() {
                     let _ = prev.sync();
                 }
-                last_restricted = false;
-                main_restricted = part;
+                last_slot = MainStreamSlot::Primary;
+                main_restricted = parts;
             }
             WorkerCmd::DrainPrimary => {
                 let res = stream_sync(primary_stream)
                     .and_then(|()| {
-                        if let Some(ref p) = main_restricted {
+                        for p in main_restricted.iter().flatten() {
                             p.sync()?;
                         }
                         Ok(WorkerResult::Synced)
@@ -159,7 +161,8 @@ pub(super) fn rank_worker_main(
                 }
             }
             WorkerCmd::Shutdown => {
-                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                let stream =
+                    select_stream(&main_restricted, &mut last_slot, MainStreamSlot::Primary);
                 step_io::clear_active_decode_ring();
                 if let Some(st) = active.as_mut() {
                     let _ = st.overlap.drain_streams(stream);
@@ -169,14 +172,15 @@ pub(super) fn rank_worker_main(
                 } else {
                     let _ = stream_sync(stream);
                 }
-                if let Some(ref p) = main_restricted {
+                for p in main_restricted.iter().flatten() {
                     let _ = p.sync();
                 }
                 drop(main_restricted);
                 break;
             }
             WorkerCmd::Sleep => {
-                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                let stream =
+                    select_stream(&main_restricted, &mut last_slot, MainStreamSlot::Primary);
                 let before_used = query_used_vram(ctx.sess.device_id());
                 step_io::clear_active_decode_ring();
                 if let Some(st) = active.as_mut() {
@@ -185,7 +189,7 @@ pub(super) fn rank_worker_main(
                         let _ = hc.sync_stream();
                     }
                 }
-                if let Some(ref p) = main_restricted {
+                for p in main_restricted.iter().flatten() {
                     let _ = p.sync();
                 }
                 let _ = ctx.sess.sync();
@@ -228,11 +232,7 @@ pub(super) fn rank_worker_main(
                 }
             }
             WorkerCmd::Step(step) => {
-                let stream = select_stream(
-                    main_restricted.as_ref(),
-                    &mut last_restricted,
-                    step.use_restricted_stream,
-                );
+                let stream = select_stream(&main_restricted, &mut last_slot, step.stream_slot);
                 let res = match active.as_mut() {
                     Some(st) => execute_rank_step(&ctx, st, &step, vocab_size, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
@@ -245,7 +245,8 @@ pub(super) fn rank_worker_main(
                 next_lookahead,
                 batch_size,
             } => {
-                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                let stream =
+                    select_stream(&main_restricted, &mut last_slot, MainStreamSlot::Primary);
                 let res = match active.as_mut() {
                     Some(st) => st.overlap.continue_lookahead(
                         (ctx.rank, ctx.world_size, ctx.model_cfg.family, batch_size),
@@ -263,11 +264,7 @@ pub(super) fn rank_worker_main(
                 }
             }
             WorkerCmd::MtpRound(dispatch) => {
-                let stream = select_stream(
-                    main_restricted.as_ref(),
-                    &mut last_restricted,
-                    dispatch.use_restricted_stream,
-                );
+                let stream = select_stream(&main_restricted, &mut last_slot, dispatch.stream_slot);
                 let res = match active.as_mut() {
                     Some(st) => execute_rank_mtp_round(
                         &ctx,
@@ -288,13 +285,9 @@ pub(super) fn rank_worker_main(
             }
             WorkerCmd::MtpSync {
                 input: sync_input,
-                use_restricted_stream,
+                stream_slot,
             } => {
-                let stream = select_stream(
-                    main_restricted.as_ref(),
-                    &mut last_restricted,
-                    use_restricted_stream,
-                );
+                let stream = select_stream(&main_restricted, &mut last_slot, stream_slot);
                 let res = match active.as_mut() {
                     Some(st) => st
                         .runner
@@ -316,7 +309,8 @@ pub(super) fn rank_worker_main(
                 step,
                 hicache_evict_ops,
             } => {
-                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                let stream =
+                    select_stream(&main_restricted, &mut last_slot, MainStreamSlot::Primary);
                 let res = match active.as_mut() {
                     Some(st) => {
                         execute_rank_embed_chunk(&ctx, st, &step, &hicache_evict_ops, stream)

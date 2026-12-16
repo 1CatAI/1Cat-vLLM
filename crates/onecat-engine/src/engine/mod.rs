@@ -3,6 +3,7 @@
 // and Full MTP k=1..4 Speculative Decoding.
 
 mod lane_boot;
+mod lane_controller;
 mod lane_worker;
 mod lora;
 mod pp_loop;
@@ -39,6 +40,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 
+pub use self::lane_controller::MiniPdProfileTelemetry;
 use self::pp_loop::pp_coordinator_loop;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;

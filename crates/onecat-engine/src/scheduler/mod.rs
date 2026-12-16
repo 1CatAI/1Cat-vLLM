@@ -11,6 +11,7 @@ mod detokenizer;
 pub(crate) mod hybrid_checkpoint;
 mod lane;
 mod lane_demote;
+mod lane_policy;
 mod policy;
 mod prefix;
 mod spec_cost;

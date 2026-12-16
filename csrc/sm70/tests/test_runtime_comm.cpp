@@ -2022,6 +2022,222 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
   return true;
 }
 
+// ---- Test 10: Mini-PD v2 Dual-Pair Green Contexts + Single-Graph Cross-Partition Replay ----
+// Proves on real SM70 silicon (Zero-Degradation Contract):
+//   1. Creating TWO complementary Green Context pairs simultaneously on the same
+//      GPU (Profile A = 56P/24D, Profile B = 24P/56D) succeeds with exact SM grants.
+//   2. ONE single OnecatGraphCache bucket captured once on `primary` (80 SMs)
+//      containing FP16 GEMM + 1-RTT LL AllReduce (80 CTAs @ 4/SM = 20 SM floor)
+//      replays bit-exact with zero re-capture across primary (80), Profile A (24),
+//      and Profile B (56) while the complementary Prefill Lane runs concurrent GEMM!
+bool test_multi_pair_green_ctx_graph_replay(int32_t dev_count) {
+  if (dev_count < 4) {
+    std::printf("[SKIP] test_multi_pair_green_ctx_graph_replay (need 4 GPUs)\n");
+    return true;
+  }
+  bool green_ok = false;
+  int32_t drv_ver = 0, min_gran = 0;
+  CHECK_OK(onecat_sm_partition_supported(0, &drv_ver, &min_gran, &green_ok));
+  if (!green_ok) {
+    std::printf("[SKIP] test_multi_pair_green_ctx_graph_replay (no Green Ctx)\n");
+    return true;
+  }
+  OnecatDeviceInfo info0{};
+  CHECK_OK(onecat_device_query(0, &info0));
+  if (info0.sm_count < 64) {
+    std::printf("[SKIP] test_multi_pair_green_ctx_graph_replay (sm_count=%d < 64)\n",
+                info0.sm_count);
+    return true;
+  }
+
+  constexpr int32_t W = 4;
+  const int32_t prof_a_lane = (info0.sm_count >= 80) ? 56 : (info0.sm_count - 24);
+  const int32_t prof_b_lane = 24;
+  std::vector<OnecatSession> main_s(W, nullptr), lane_s(W, nullptr);
+  std::vector<OnecatComm> main_c(W, nullptr);
+  std::vector<OnecatSmPartition> lane_a(W, nullptr), main_a(W, nullptr);
+  std::vector<OnecatSmPartition> lane_b(W, nullptr), main_b(W, nullptr);
+  std::vector<OnecatGraphCache> gcache(W, nullptr);
+  std::vector<void*> dm_a(W, nullptr), dm_b(W, nullptr), dm_c(W, nullptr), dm_ar(W, nullptr);
+  std::vector<void*> dl_a(W, nullptr), dl_b(W, nullptr), dl_c(W, nullptr);
+
+  constexpr int32_t kM = 16, kN = 1024, kK = 1024;
+  constexpr int32_t kLM = 256, kLN = 1024, kLK = 1024;
+  const size_t ma_bytes = static_cast<size_t>(kM) * kK * sizeof(uint16_t);
+  const size_t mb_bytes = static_cast<size_t>(kN) * kK * sizeof(uint16_t);
+  const size_t mc_bytes = static_cast<size_t>(kM) * kN * sizeof(uint16_t);
+  const size_t la_bytes = static_cast<size_t>(kLM) * kLK * sizeof(uint16_t);
+  const size_t lb_bytes = static_cast<size_t>(kLN) * kLK * sizeof(uint16_t);
+  const size_t lc_bytes = static_cast<size_t>(kLM) * kLN * sizeof(uint16_t);
+
+  for (int32_t r = 0; r < W; ++r) {
+    CHECK_OK(onecat_session_create(r, &main_s[r]));
+    CHECK_OK(onecat_session_create(r, &lane_s[r]));
+    CHECK_OK(onecat_sm_partition_create_pair(lane_s[r], prof_a_lane, &lane_a[r], &main_a[r]));
+    CHECK_OK(onecat_sm_partition_create_pair(lane_s[r], prof_b_lane, &lane_b[r], &main_b[r]));
+    OnecatSmPartitionInfo ia_l{}, ia_m{}, ib_l{}, ib_m{};
+    CHECK_OK(onecat_sm_partition_query(lane_a[r], &ia_l));
+    CHECK_OK(onecat_sm_partition_query(main_a[r], &ia_m));
+    CHECK_OK(onecat_sm_partition_query(lane_b[r], &ib_l));
+    CHECK_OK(onecat_sm_partition_query(main_b[r], &ib_m));
+    CHECK_TRUE(ia_l.green_ctx_active && ia_m.green_ctx_active &&
+                   ib_l.green_ctx_active && ib_m.green_ctx_active,
+               "dual-pair Green Contexts must all be active");
+    CHECK_TRUE(ia_l.granted_sms + ia_m.granted_sms == info0.sm_count,
+               "Profile A disjoint SM sum mismatch");
+    CHECK_TRUE(ib_l.granted_sms + ib_m.granted_sms == info0.sm_count,
+               "Profile B disjoint SM sum mismatch");
+    CHECK_OK(onecat_graph_cache_create(main_s[r], &gcache[r]));
+    CHECK_OK(onecat_vram_alloc(main_s[r], ma_bytes, &dm_a[r]));
+    CHECK_OK(onecat_vram_alloc(main_s[r], mb_bytes, &dm_b[r]));
+    CHECK_OK(onecat_vram_alloc(main_s[r], mc_bytes, &dm_c[r]));
+    CHECK_OK(onecat_vram_alloc(main_s[r], mc_bytes, &dm_ar[r]));
+    CHECK_OK(onecat_vram_alloc(lane_s[r], la_bytes, &dl_a[r]));
+    CHECK_OK(onecat_vram_alloc(lane_s[r], lb_bytes, &dl_b[r]));
+    CHECK_OK(onecat_vram_alloc(lane_s[r], lc_bytes, &dl_c[r]));
+  }
+  CHECK_OK(onecat_comm_create_local_p2p(main_s.data(), W, main_c.data()));
+
+  // Initialize deterministic FP16 inputs per rank.
+  std::vector<uint16_t> h_ma(kM * kK), h_mb(kN * kK, float_to_fp16(0.03125f));
+  std::vector<uint16_t> h_la(kLM * kLK, float_to_fp16(0.0625f));
+  for (int32_t r = 0; r < W; ++r) {
+    const uint16_t val = float_to_fp16(0.125f * static_cast<float>(r + 1));
+    std::fill(h_ma.begin(), h_ma.end(), val);
+    OnecatStream st = onecat_session_compute_stream(main_s[r]);
+    CHECK_OK(onecat_memcpy_h2d_async(dm_a[r], h_ma.data(), ma_bytes, st));
+    CHECK_OK(onecat_memcpy_h2d_async(dm_b[r], h_mb.data(), mb_bytes, st));
+    CHECK_OK(onecat_memset_async(dm_c[r], 0, mc_bytes, st));
+    CHECK_OK(onecat_memset_async(dm_ar[r], 0, mc_bytes, st));
+    CHECK_OK(onecat_stream_sync(st));
+    OnecatStream lst = onecat_session_compute_stream(lane_s[r]);
+    CHECK_OK(onecat_memcpy_h2d_async(dl_a[r], h_la.data(), la_bytes, lst));
+    CHECK_OK(onecat_memcpy_h2d_async(dl_b[r], h_mb.data(), lb_bytes, lst));
+    CHECK_OK(onecat_memset_async(dl_c[r], 0, lc_bytes, lst));
+    CHECK_OK(onecat_stream_sync(lst));
+  }
+
+  // Warmup + capture ONE single Graph bucket (key=0x42) on primary_stream (80 SMs).
+  constexpr uint64_t kBucket = 0x42ull;
+  auto run_body = [&](int32_t r, OnecatStream st) -> OnecatStatus {
+    OnecatGemmFp16Desc gd{};
+    gd.a = dm_a[r];
+    gd.b = dm_b[r];
+    gd.c = dm_c[r];
+    gd.m = kM;
+    gd.n = kN;
+    gd.k = kK;
+    gd.alpha = 1.0f;
+    gd.beta = 0.0f;
+    gd.accumulate_fp32 = true;
+    OnecatStatus s = onecat_gemm_fp16(main_s[r], &gd, st);
+    if (s != ONECAT_OK) return s;
+    return onecat_comm_all_reduce(main_c[r], dm_c[r], dm_ar[r],
+                                  static_cast<size_t>(kM) * kN,
+                                  ONECAT_DTYPE_FP16, st);
+  };
+
+  std::atomic<bool> cap_ok{true};
+  {
+    std::vector<std::thread> th;
+    for (int32_t r = 0; r < W; ++r) {
+      th.emplace_back([&, r]() {
+        OnecatStream st = onecat_session_compute_stream(main_s[r]);
+        if (run_body(r, st) != ONECAT_OK || onecat_stream_sync(st) != ONECAT_OK) {
+          cap_ok.store(false);
+          return;
+        }
+        if (onecat_graph_begin_capture(gcache[r], st) != ONECAT_OK ||
+            run_body(r, st) != ONECAT_OK ||
+            onecat_graph_end_capture(gcache[r], kBucket, st) != ONECAT_OK) {
+          cap_ok.store(false);
+        }
+      });
+    }
+    for (auto& t : th) t.join();
+  }
+  CHECK_TRUE(cap_ok.load(), "failed to capture single 4-GPU GEMM+LL_AR graph");
+
+  // Replay the EXACT SAME graph bucket on: (0) primary 80 SM, (1) Profile A 24D + 56P, (2) Profile B 56D + 24P.
+  std::vector<uint16_t> ref_out(kM * kN), cur_out(kM * kN);
+  for (int mode = 0; mode < 3; ++mode) {
+    std::atomic<bool> mode_ok{true};
+    std::vector<std::thread> th;
+    for (int32_t r = 0; r < W; ++r) {
+      OnecatStream dst =
+          (mode == 0) ? onecat_session_compute_stream(main_s[r])
+                      : onecat_sm_partition_stream(mode == 1 ? main_a[r] : main_b[r]);
+      th.emplace_back([&, r, dst]() {
+        for (int it = 0; it < 16; ++it) {
+          if (onecat_graph_launch(gcache[r], kBucket, dst) != ONECAT_OK) {
+            mode_ok.store(false);
+            return;
+          }
+        }
+        if (onecat_stream_sync(dst) != ONECAT_OK) mode_ok.store(false);
+      });
+      if (mode > 0) {
+        OnecatStream lst =
+            onecat_sm_partition_stream(mode == 1 ? lane_a[r] : lane_b[r]);
+        th.emplace_back([&, r, lst]() {
+          OnecatGemmFp16Desc gd{};
+          gd.a = dl_a[r];
+          gd.b = dl_b[r];
+          gd.c = dl_c[r];
+          gd.m = kLM;
+          gd.n = kLN;
+          gd.k = kLK;
+          gd.alpha = 1.0f;
+          gd.beta = 0.0f;
+          gd.accumulate_fp32 = true;
+          for (int it = 0; it < 16; ++it) {
+            if (onecat_gemm_fp16(lane_s[r], &gd, lst) != ONECAT_OK) {
+              mode_ok.store(false);
+              return;
+            }
+          }
+          if (onecat_stream_sync(lst) != ONECAT_OK) mode_ok.store(false);
+        });
+      }
+    }
+    for (auto& t : th) t.join();
+    CHECK_TRUE(mode_ok.load(),
+               "single-graph cross-partition replay failed or deadlocked");
+    OnecatStream s0 =
+        (mode == 0) ? onecat_session_compute_stream(main_s[0])
+                    : onecat_sm_partition_stream(mode == 1 ? main_a[0] : main_b[0]);
+    CHECK_OK(onecat_memcpy_d2h_async(
+        mode == 0 ? ref_out.data() : cur_out.data(), dm_ar[0], mc_bytes, s0));
+    CHECK_OK(onecat_stream_sync(s0));
+    if (mode > 0) {
+      CHECK_TRUE(std::memcmp(ref_out.data(), cur_out.data(), mc_bytes) == 0,
+                 "single-graph replay across Green Context profiles not bit-exact!");
+    }
+  }
+
+  for (int32_t r = 0; r < W; ++r) {
+    onecat_vram_free(lane_s[r], dl_c[r]);
+    onecat_vram_free(lane_s[r], dl_b[r]);
+    onecat_vram_free(lane_s[r], dl_a[r]);
+    onecat_vram_free(main_s[r], dm_ar[r]);
+    onecat_vram_free(main_s[r], dm_c[r]);
+    onecat_vram_free(main_s[r], dm_b[r]);
+    onecat_vram_free(main_s[r], dm_a[r]);
+    onecat_graph_cache_destroy(gcache[r]);
+    onecat_comm_destroy(main_c[r]);
+    onecat_sm_partition_destroy(main_b[r]);
+    onecat_sm_partition_destroy(lane_b[r]);
+    onecat_sm_partition_destroy(main_a[r]);
+    onecat_sm_partition_destroy(lane_a[r]);
+    onecat_session_destroy(lane_s[r]);
+    onecat_session_destroy(main_s[r]);
+  }
+  std::printf(
+      "[PASS] test_multi_pair_green_ctx_graph_replay (80D -> 24D/56P -> 56D/24P "
+      "single-graph bit-exact + concurrent 4-GPU LL_AR)\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2054,6 +2270,7 @@ int main() {
   ok &= test_cuda_tracer();
   ok &= test_nvlink_p2p_collectives(dev_count);
   ok &= test_sm_partition_and_dual_comm(dev_count);
+  ok &= test_multi_pair_green_ctx_graph_replay(dev_count);
 
   if (!ok || g_failures > 0) {
     std::fprintf(stderr, "=== FAILED (%d failure(s)) ===\n", g_failures);

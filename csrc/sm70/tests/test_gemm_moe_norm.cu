@@ -4987,7 +4987,7 @@ bool test_hc_1hop_tp4_row_invariance(int32_t dev_count) {
   constexpr int32_t kHc = 4;
   constexpr int32_t kK = kHc * kH;  // 8192
   constexpr int32_t kM = 8;
-  constexpr int32_t kMaxM = 36;
+  constexpr int32_t kMaxM = 64;
   constexpr int32_t kOxK = 1024;
   constexpr float kEps = 1e-6f;
   constexpr size_t kWdPackedBytes = 64u * 8u * 4u * 32u * 16u;
@@ -5309,9 +5309,9 @@ bool test_hc_1hop_tp4_row_invariance(int32_t dev_count) {
         "(4 ranks x 8 rows bit-exact vs M=1; blk_max=%.4f inj_max=%.4f)\n",
         mode, blk_max, inj_max);
 
-    // Also verify M=13 and M=36 (`hc_1hop_tp4_batch.cu`, spanning multiple
-    // `r_base += 16` iterations and cross-CTA `sq4`/`dpart` grid barriers).
-    for (int32_t mb : {13, kMaxM}) {
+    // Also verify M=13, M=36, and M=64 (`hc_1hop_tp4_batch.cu`, spanning multiple
+    // `r_base += 16` iterations, 96 KiB SMEM carveout for M_TILE=64, and barriers).
+    for (int32_t mb : {13, 36, kMaxM}) {
       std::vector<half> blkm[4], injm[4], resm[4];
       if (!run_tp4_batch(mb, blkm, injm, resm)) return false;
       double max_blk_diff = 0.0, max_inj_diff = 0.0, max_res_diff = 0.0;
@@ -5356,6 +5356,103 @@ bool test_hc_1hop_tp4_row_invariance(int32_t dev_count) {
           "[PASS] hc_1hop_tp4_mbatch_invariance qpn8_mode=%d M=%d "
           "(4 ranks x %d rows bit-exact; max_diff vs M=1: blk=%.5f inj=%.5f res=%.5f)\n",
           mode, mb, mb, max_blk_diff, max_inj_diff, max_res_diff);
+    }
+  }
+
+  // Mini-PD v2 Green Context hardware-floor verification: all 64 CTAs of the
+  // 8-warp H=2048 kernels MUST sit simultaneously resident (2 CTAs/SM) on a
+  // 32-SM Green Context (including M=64 with 96 KiB SMEM carveout) with zero
+  // deadlock and bit-exact output vs 80-SM whole-GPU execution.
+  bool gc_sup = false;
+  int32_t gc_drv = 0, gc_gran = 0;
+  if (onecat_sm_partition_supported(0, &gc_drv, &gc_gran, &gc_sup) ==
+          ONECAT_OK &&
+      gc_sup) {
+    OnecatSmPartition lane_p[4] = {}, main32_p[4] = {};
+    struct PartCleanup {
+      OnecatSmPartition* a;
+      OnecatSmPartition* b;
+      ~PartCleanup() {
+        for (int r = 0; r < 4; ++r) {
+          if (a[r]) onecat_sm_partition_destroy(a[r]);
+          if (b[r]) onecat_sm_partition_destroy(b[r]);
+        }
+      }
+    } pc{lane_p, main32_p};
+    int32_t total_sms = 0;
+    for (int r = 0; r < 4; ++r) {
+      OnecatDeviceInfo di{};
+      CHECK_OK(onecat_device_query(r, &di));
+      total_sms = di.sm_count;
+      const int32_t lane_req = (total_sms > 32) ? (total_sms - 32) : 0;
+      if (lane_req >= 16) {
+        CHECK_OK(onecat_sm_partition_create_pair(sess4[r], lane_req, &lane_p[r],
+                                                 &main32_p[r]));
+      }
+    }
+    if (main32_p[0] != nullptr) {
+      for (int32_t m_toks : {8, 64}) {
+        for (int32_t mode : {0, 1, 4}) {
+          std::vector<half> ref_blk[4], gc_blk[4];
+          for (int pass = 0; pass < 2; ++pass) {
+            const bool use_gc = (pass == 1);
+            auto& dst_blk = use_gc ? gc_blk : ref_blk;
+            OnecatStatus rst[4] = {};
+            std::thread workers[4];
+            for (int r = 0; r < 4; ++r) {
+              workers[r] = std::thread([&, r]() {
+                if ((rst[r] = onecat_session_bind_thread(sess4[r])) !=
+                    ONECAT_OK)
+                  return;
+                OnecatStream cs =
+                    use_gc ? onecat_sm_partition_stream(main32_p[r])
+                           : onecat_session_compute_stream(sess4[r]);
+                OnecatHc1HopDesc hd{};
+                hd.p2p_ll_handle = p2p_ll[r];
+                hd.qpn8_mode = mode;
+                if (mode == 0) {
+                  hd.partial = rb[r]->part8.ptr;
+                } else if (mode == 1) {
+                  hd.partial = rb[r]->ox8.ptr;
+                  hd.oproj_codes = rb[r]->ocodes.ptr;
+                  hd.oproj_scales = rb[r]->oscales.ptr;
+                }
+                hd.res_in = rb[r]->res8.ptr;
+                hd.inj_in = (mode == 4) ? nullptr : rb[r]->inj8.ptr;
+                hd.norm_w = rb[r]->nw.ptr;
+                hd.wd_fp16 = rb[r]->wd_p.ptr;
+                hd.inj_w = rb[r]->inj_p.ptr;
+                hd.wu_fp16 = rb[r]->wu_p.ptr;
+                hd.res_out = (mode == 4) ? nullptr : rb[r]->res_out8.ptr;
+                hd.blk_out = rb[r]->blk_out8.ptr;
+                hd.inj_out = rb[r]->inj_out8.ptr;
+                hd.num_tokens = m_toks;
+                hd.hidden_size = kH;
+                hd.lora_dim = kLora;
+                hd.hc_count = kHc;
+                hd.per_branch_norm = true;
+                hd.eps = kEps;
+                if ((rst[r] = onecat_hc_1hop_ex(&hd, cs)) != ONECAT_OK) return;
+                dst_blk[r].resize(static_cast<size_t>(m_toks) * kH);
+                rst[r] = copy_d2h(dst_blk[r], rb[r]->blk_out8.ptr, cs);
+              });
+            }
+            for (int r = 0; r < 4; ++r) workers[r].join();
+            for (int r = 0; r < 4; ++r) CHECK_OK(rst[r]);
+          }
+          for (int r = 0; r < 4; ++r) {
+            CHECK_COND(std::memcmp(ref_blk[r].data(), gc_blk[r].data(),
+                                   ref_blk[r].size() * sizeof(half)) == 0,
+                       "H=2048 32-SM Green Context HCX must be bit-exact vs 80-SM");
+          }
+        }
+      }
+      OnecatSmPartitionInfo pi{};
+      CHECK_OK(onecat_sm_partition_query(main32_p[0], &pi));
+      std::printf(
+          "[PASS] hc_1hop_tp4_h2048_green_ctx (%d-SM/%d-SM floor: M=8 & M=64 "
+          "modes 0/1/4 0-deadlock + bit-exact vs 80-SM)\n",
+          pi.granted_sms, pi.total_sms);
     }
   }
   return true;
@@ -5484,7 +5581,7 @@ bool test_hc_1hop_tp4_h2560_parity_and_invariance(int32_t dev_count) {
   constexpr int32_t kLora = 320;
   constexpr int32_t kHc = 4;
   constexpr int32_t kK = kHc * kH;  // 10240
-  constexpr int32_t kMaxM = 32;
+  constexpr int32_t kMaxM = 64;
   constexpr int32_t kOxK = 1536;
   constexpr float kEps = 1e-6f;
   constexpr size_t kWdPackedBytes = 80u * 10u * 4u * 32u * 16u;    // 1,638,400 B
@@ -6073,6 +6170,103 @@ bool test_hc_1hop_tp4_h2560_parity_and_invariance(int32_t dev_count) {
   std::printf(
       "[PASS] hc_1hop_ar_combine H=2560 (M=1/6/8/16/32, prepushed=false/true: "
       "TP4 bit-exact, row-invariant vs M=1, CPU FP64 parity)\n");
+
+  // Mini-PD v2 Green Context hardware-floor verification: all 80 CTAs of the
+  // 8-warp H=2560 kernels MUST sit simultaneously resident (2 CTAs/SM) on a
+  // 40-SM Green Context (including M=64 with 96 KiB SMEM carveout) with zero
+  // deadlock and bit-exact output vs 80-SM whole-GPU execution.
+  bool gc_sup = false;
+  int32_t gc_drv = 0, gc_gran = 0;
+  if (onecat_sm_partition_supported(0, &gc_drv, &gc_gran, &gc_sup) ==
+          ONECAT_OK &&
+      gc_sup) {
+    OnecatSmPartition lane_p[4] = {}, main20_p[4] = {};
+    struct PartCleanup {
+      OnecatSmPartition* a;
+      OnecatSmPartition* b;
+      ~PartCleanup() {
+        for (int r = 0; r < 4; ++r) {
+          if (a[r]) onecat_sm_partition_destroy(a[r]);
+          if (b[r]) onecat_sm_partition_destroy(b[r]);
+        }
+      }
+    } pc{lane_p, main20_p};
+    int32_t total_sms = 0;
+    for (int r = 0; r < 4; ++r) {
+      OnecatDeviceInfo di{};
+      CHECK_OK(onecat_device_query(r, &di));
+      total_sms = di.sm_count;
+      const int32_t lane_req = (total_sms > 40) ? (total_sms - 40) : 0;
+      if (lane_req >= 20) {
+        CHECK_OK(onecat_sm_partition_create_pair(sess4[r], lane_req, &lane_p[r],
+                                                 &main20_p[r]));
+      }
+    }
+    if (main20_p[0] != nullptr) {
+      for (int32_t m_toks : {8, 64}) {
+        for (int32_t mode : {0, 1, 4}) {
+          std::vector<half> ref_blk[4], gc_blk[4];
+          for (int pass = 0; pass < 2; ++pass) {
+            const bool use_gc = (pass == 1);
+            auto& dst_blk = use_gc ? gc_blk : ref_blk;
+            OnecatStatus rst[4] = {};
+            std::thread workers[4];
+            for (int r = 0; r < 4; ++r) {
+              workers[r] = std::thread([&, r]() {
+                if ((rst[r] = onecat_session_bind_thread(sess4[r])) !=
+                    ONECAT_OK)
+                  return;
+                OnecatStream cs =
+                    use_gc ? onecat_sm_partition_stream(main20_p[r])
+                           : onecat_session_compute_stream(sess4[r]);
+                OnecatHc1HopDesc hd{};
+                hd.p2p_ll_handle = p2p_ll[r];
+                hd.qpn8_mode = mode;
+                if (mode == 0) {
+                  hd.partial = rb[r]->part_rep.ptr;
+                } else if (mode == 1) {
+                  hd.partial = rb[r]->ox_rep.ptr;
+                  hd.oproj_codes = rb[r]->ocodes.ptr;
+                  hd.oproj_scales = rb[r]->oscales.ptr;
+                }
+                hd.res_in = rb[r]->res_rep.ptr;
+                hd.inj_in = (mode == 4) ? nullptr : rb[r]->inj_rep.ptr;
+                hd.norm_w = rb[r]->nw.ptr;
+                hd.wd_fp16 = rb[r]->wd_p.ptr;
+                hd.inj_w = rb[r]->inj_p.ptr;
+                hd.wu_fp16 = rb[r]->wu_p.ptr;
+                hd.res_out = (mode == 4) ? nullptr : rb[r]->res_out.ptr;
+                hd.blk_out = rb[r]->blk_out.ptr;
+                hd.inj_out = rb[r]->inj_out.ptr;
+                hd.num_tokens = m_toks;
+                hd.hidden_size = kH;
+                hd.lora_dim = kLora;
+                hd.hc_count = kHc;
+                hd.per_branch_norm = true;
+                hd.eps = kEps;
+                if ((rst[r] = onecat_hc_1hop_ex(&hd, cs)) != ONECAT_OK) return;
+                dst_blk[r].resize(static_cast<size_t>(m_toks) * kH);
+                rst[r] = copy_d2h(dst_blk[r], rb[r]->blk_out.ptr, cs);
+              });
+            }
+            for (int r = 0; r < 4; ++r) workers[r].join();
+            for (int r = 0; r < 4; ++r) CHECK_OK(rst[r]);
+          }
+          for (int r = 0; r < 4; ++r) {
+            CHECK_COND(std::memcmp(ref_blk[r].data(), gc_blk[r].data(),
+                                   ref_blk[r].size() * sizeof(half)) == 0,
+                       "H=2560 20-SM Green Context HCX must be bit-exact vs 80-SM");
+          }
+        }
+      }
+      OnecatSmPartitionInfo pi{};
+      CHECK_OK(onecat_sm_partition_query(main20_p[0], &pi));
+      std::printf(
+          "[PASS] hc_1hop_tp4_h2560_green_ctx (%d-SM/%d-SM floor: M=8 & M=64 "
+          "modes 0/1/4 0-deadlock + bit-exact vs 80-SM)\n",
+          pi.granted_sms, pi.total_sms);
+    }
+  }
   return true;
 }
 
