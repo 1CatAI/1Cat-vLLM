@@ -21,7 +21,16 @@ using onecat::sm70::fp8_e4m3_to_half2_pow7_dup;
 using onecat::sm70::moe_gated_act_f32;
 using onecat::sm70::qpn2_col_from_lane;
 using onecat::sm70::qpn2_lane_from_col;
+using onecat::sm70::sigmoid_f32;
 using onecat::sm70::silu_f32;
+
+__device__ __forceinline__ float nvfp4_softcap_swiglu_f32(float g, float u,
+                                                          float gate_cap,
+                                                          float up_cap) {
+  const float gf = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
+  const float uf = (up_cap > 0.0f) ? (up_cap * tanhf(u / up_cap)) : u;
+  return gf * sigmoid_f32(g) * uf;
+}
 using onecat::sm70::warp_reduce_sum;
 using onecat::sm70::skinny_moe_detail::apply_swiglu_limit;
 using onecat::sm70::wload::decode_fp8_scale_pair_pow7;
@@ -101,7 +110,8 @@ __device__ __forceinline__ void nvfp4_w13_flush_half_rows(
     int warp, int lane, int tid, int c0_swz, int c4_swz, int tile_col,
     int inter_size, const int* __restrict__ perm, int slot_base, int row_off,
     int rows_cur, float ep_scale, float swiglu_limit, int32_t activation,
-    half* __restrict__ inter_slots) {
+    half* __restrict__ inter_slots, float gate_softcap = 0.0f,
+    float up_softcap = 0.0f) {
   if (write_lanes) {
     const int r0 = lane & 1, r2 = r0 + 2;
     auto st2 = [&](int off, float a, float b) {
@@ -127,9 +137,15 @@ __device__ __forceinline__ void nvfp4_w13_flush_half_rows(
       vu += cs[w][128 + idx_g];
     }
     float gf = vg * ep_scale, uf = vu * ep_scale;
-    apply_swiglu_limit(gf, uf, swiglu_limit);
+    float y;
+    if (gate_softcap > 0.0f || up_softcap > 0.0f) {
+      y = nvfp4_softcap_swiglu_f32(gf, uf, gate_softcap, up_softcap);
+    } else {
+      apply_swiglu_limit(gf, uf, swiglu_limit);
+      y = moe_gated_act_f32(gf, uf, activation);
+    }
     inter_slots[static_cast<size_t>(out_slot) * inter_size + tile_col + lane] =
-        __float2half_rn(moe_gated_act_f32(gf, uf, activation));
+        __float2half_rn(y);
   }
 }
 
@@ -137,17 +153,18 @@ __device__ __forceinline__ void nvfp4_w13_flush_8rows(
     float (&cs)[8][256], const float cg[8], const float cu[8], int warp,
     int lane, int tid, int c0_swz, int c4_swz, int tile_col, int inter_size,
     const int* __restrict__ perm, int slot_base, int rows_cur, float ep_scale,
-    float swiglu_limit, int32_t activation, half* __restrict__ inter_slots) {
+    float swiglu_limit, int32_t activation, half* __restrict__ inter_slots,
+    float gate_softcap = 0.0f, float up_softcap = 0.0f) {
   nvfp4_w13_flush_half_rows(cs, cg, cu, lane < 16, warp, lane, tid, c0_swz,
                             c4_swz, tile_col, inter_size, perm, slot_base, 0,
                             rows_cur, ep_scale, swiglu_limit, activation,
-                            inter_slots);
+                            inter_slots, gate_softcap, up_softcap);
   if (rows_cur > 4) {
     __syncthreads();
     nvfp4_w13_flush_half_rows(cs, cg, cu, lane >= 16, warp, lane, tid, c0_swz,
                               c4_swz, tile_col, inter_size, perm, slot_base, 4,
                               rows_cur, ep_scale, swiglu_limit, activation,
-                              inter_slots);
+                              inter_slots, gate_softcap, up_softcap);
   }
 }
 
@@ -352,10 +369,18 @@ __device__ __forceinline__ void nvfp4_w2_store_hmma(half (&s_y)[4][8][32],
 
 OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
                                         int32_t activation,
-                                        OnecatStream stream);
+                                        OnecatStream stream,
+                                        float gate_softcap = 0.0f,
+                                        float up_softcap = 0.0f);
 
 OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
-                                      int dev_id, cudaStream_t cs);
+                                      int dev_id, cudaStream_t cs,
+                                      float gate_softcap = 0.0f,
+                                      float up_softcap = 0.0f);
+
+OnecatStatus launch_moe_nvfp4_grouped_softcap(
+    OnecatSession sess, const OnecatMoeNvfp4SoftcapDesc* desc,
+    OnecatStream stream);
 
 }  // namespace nvfp4_moe_detail
 }  // namespace sm70

@@ -6,10 +6,10 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMoeDenseDesc,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMoeDenseDesc,
     OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeNvfp4GroupedDesc,
-    OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeWna16Desc, OnecatQuantLayout,
-    OnecatStream, Session,
+    OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeWna16Desc,
+    OnecatQuantLayout, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 
@@ -117,6 +117,7 @@ pub(super) fn resolve_inkling2_moe_opt(
                 w2_gscales,
                 w2_global_scale,
                 layout: m13.layout,
+                vec4_interleaved: false,
             },
         }));
     }
@@ -307,6 +308,7 @@ impl Inkling2Rank {
                 w2_gscales,
                 w2_global_scale,
                 layout,
+                vec4_interleaved,
             } => {
                 if moe.swiglu_gate_cap > 0.0 || moe.swiglu_up_cap > 0.0 {
                     ops_moe::moe_nvfp4_softcap_forward(
@@ -334,6 +336,7 @@ impl Inkling2Rank {
                             gate_softcap: moe.swiglu_gate_cap,
                             up_softcap: moe.swiglu_up_cap,
                             layout: *layout,
+                            vec4_interleaved: *vec4_interleaved,
                         },
                         stream,
                     )?;
@@ -364,7 +367,7 @@ impl Inkling2Rank {
                             intermediate_size: moe.inter_local,
                             swiglu_limit: moe.swiglu_limit,
                             layout: *layout,
-                            vec4_interleaved: false,
+                            vec4_interleaved: *vec4_interleaved,
                             ..Default::default()
                         },
                         stream,
@@ -543,4 +546,146 @@ impl Inkling2Rank {
             stream,
         )
     }
+}
+
+/// Optional in-place GPU prepack of Inkling-2 NVFP4 MoE experts from `NVFP4_RAW` into
+/// `NVFP4_QPN2` (`vec4_interleaved=true` for `ONECAT_INKLING2_QPN2_MOE=1`, or plain QPN2
+/// for `ONECAT_INKLING2_QPN2_MOE=qpn2`). Uses `d_workspace` in-place (0 extra resident VRAM).
+pub(super) fn maybe_prepack_inkling2_nvfp4_moe_qpn2(
+    sess: &Session,
+    layers: &mut [super::types::Inkling2LayerWeights],
+    hidden_size: i32,
+    d_workspace: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<(usize, bool, f64)> {
+    let mode = std::env::var("ONECAT_INKLING2_QPN2_MOE").unwrap_or_default();
+    let use_vec4 = match mode.as_str() {
+        "1" | "vec4" | "true" => true,
+        "qpn2" | "plain" => false,
+        _ => return Ok((0, false, 0.0)),
+    };
+    if hidden_size <= 0 || (hidden_size % 32) != 0 {
+        return Ok((0, use_vec4, 0.0));
+    }
+    let align256 = |n: usize| (n + 255) & !255;
+    let mut need_ws = 0usize;
+    for layer in layers.iter() {
+        if let super::types::Inkling2Mlp::Moe(ref moe) = layer.mlp
+            && let Inkling2MoeFormat::Nvfp4 { layout, .. } = moe.format
+            && layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW
+            && (moe.inter_local % 32) == 0
+        {
+            let e = moe.num_experts as usize;
+            let h = hidden_size as usize;
+            let i = moe.inter_local as usize;
+            let w13_need = align256(e * (2 * i) * (h / 2)) + align256(e * (2 * i) * (h / 16));
+            let w2_need = align256(e * h * (i / 2)) + align256(e * h * (i / 16));
+            need_ws = need_ws.max(w13_need).max(w2_need);
+        }
+    }
+    if need_ws == 0 {
+        return Ok((0, use_vec4, 0.0));
+    }
+    let tmp_ws = if d_workspace.len() < need_ws {
+        Some(sess.alloc_buffer(need_ws)?)
+    } else {
+        None
+    };
+    let ws_buf = tmp_ws.as_ref().unwrap_or(d_workspace);
+    let t0 = std::time::Instant::now();
+    let mut packed_indices = Vec::new();
+    for (idx, layer) in layers.iter().enumerate() {
+        if let super::types::Inkling2Mlp::Moe(ref moe) = layer.mlp
+            && let Inkling2MoeFormat::Nvfp4 {
+                w13_codes,
+                w13_scales,
+                w2_codes,
+                w2_scales,
+                layout,
+                ..
+            } = moe.format
+            && layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW
+            && (moe.inter_local % 32) == 0
+        {
+            let e = moe.num_experts as usize;
+            let h = hidden_size as usize;
+            let i = moe.inter_local as usize;
+            let w13_cb = e * (2 * i) * (h / 2);
+            let w13_sb = e * (2 * i) * (h / 16);
+            let w2_cb = e * h * (i / 2);
+            let w2_sb = e * h * (i / 16);
+            let ws_c = DeviceMutPtr::from_buf(ws_buf);
+            let ws_s13 = DeviceMutPtr::from_buf_offset(ws_buf, align256(w13_cb));
+            ops_moe::moe_nvfp4_qpn_prepack(
+                &OnecatMoeNvfp4PrepackDesc {
+                    raw_codes: w13_codes.as_ptr(),
+                    raw_scales: w13_scales.as_ptr(),
+                    dst_qcodes: ws_c.as_mut_ptr(),
+                    dst_qscales: ws_s13.as_mut_ptr(),
+                    num_experts: moe.num_experts,
+                    n_rows: 2 * moe.inter_local,
+                    k_cols: hidden_size,
+                    vec4_interleaved: use_vec4,
+                    is_w13: true,
+                },
+                stream,
+            )?;
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_raw_u64(w13_codes.as_u64()),
+                DevicePtr::from_buf(ws_buf),
+                w13_cb,
+                stream,
+            )?;
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_raw_u64(w13_scales.as_u64()),
+                DevicePtr::from_buf_offset(ws_buf, align256(w13_cb)),
+                w13_sb,
+                stream,
+            )?;
+            let ws_s2 = DeviceMutPtr::from_buf_offset(ws_buf, align256(w2_cb));
+            ops_moe::moe_nvfp4_qpn_prepack(
+                &OnecatMoeNvfp4PrepackDesc {
+                    raw_codes: w2_codes.as_ptr(),
+                    raw_scales: w2_scales.as_ptr(),
+                    dst_qcodes: ws_c.as_mut_ptr(),
+                    dst_qscales: ws_s2.as_mut_ptr(),
+                    num_experts: moe.num_experts,
+                    n_rows: hidden_size,
+                    k_cols: moe.inter_local,
+                    vec4_interleaved: use_vec4,
+                    is_w13: false,
+                },
+                stream,
+            )?;
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_raw_u64(w2_codes.as_u64()),
+                DevicePtr::from_buf(ws_buf),
+                w2_cb,
+                stream,
+            )?;
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_raw_u64(w2_scales.as_u64()),
+                DevicePtr::from_buf_offset(ws_buf, align256(w2_cb)),
+                w2_sb,
+                stream,
+            )?;
+            packed_indices.push(idx);
+        }
+    }
+    // Synchronize before publishing the one-way layout transition so no reader
+    // or CUDA graph capture can observe partially repacked weights.
+    ops_mem::stream_sync(stream)?;
+    for &idx in &packed_indices {
+        if let super::types::Inkling2Mlp::Moe(ref mut moe) = layers[idx].mlp
+            && let Inkling2MoeFormat::Nvfp4 {
+                ref mut layout,
+                ref mut vec4_interleaved,
+                ..
+            } = moe.format
+        {
+            *layout = OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2;
+            *vec4_interleaved = use_vec4;
+        }
+    }
+    Ok((packed_indices.len(), use_vec4, t0.elapsed().as_secs_f64()))
 }
