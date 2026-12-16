@@ -176,7 +176,7 @@ impl DeepseekV41Rank {
         let total_state_slots = max_batch + 1 + num_prefix_slots;
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
+        let graph_max_kv_len = plan.max_context as i32;
         let max_comp_cap = plan.max_context.max(32768);
         let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 16) + 1024)
             .min(max_comp_cap)

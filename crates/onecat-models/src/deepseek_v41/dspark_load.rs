@@ -75,9 +75,10 @@ impl DeepseekV41Rank {
         }
         let count = src_indices.len();
         if count > 0 {
+            dspark.h_aux_src_idx[..count].copy_from_slice(&src_indices);
             dspark
                 .d_aux_src_idx
-                .copy_from_host_slice(&src_indices, stream)?;
+                .copy_from_host_slice(&dspark.h_aux_src_idx[..count], stream)?;
         }
         dspark.aux_capture_count = count as i32;
         dspark.aux_capture_direct = false;
@@ -472,6 +473,7 @@ impl DeepseekV41Rank {
             d_markov_gather_pair,
             d_markov_state_ws,
             d_draft_out,
+            h_aux_src_idx: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
             h_ctx_slots: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, -1)?,
             h_ctx_positions: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
             h_draft_meta,

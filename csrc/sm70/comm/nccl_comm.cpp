@@ -47,6 +47,8 @@ struct NcclApi {
   ncclResult_t (*getUniqueId)(ncclUniqueId*) = nullptr;
   ncclResult_t (*commInitRank)(ncclComm_t*, int, ncclUniqueId, int) = nullptr;
   ncclResult_t (*commDestroy)(ncclComm_t) = nullptr;
+  ncclResult_t (*commAbort)(ncclComm_t) = nullptr;
+  ncclResult_t (*commGetAsyncError)(ncclComm_t, ncclResult_t*) = nullptr;
   ncclResult_t (*allReduce)(const void*, void*, size_t, ncclDataType_t,
                             ncclRedOp_t, ncclComm_t, cudaStream_t) = nullptr;
   ncclResult_t (*broadcast)(const void*, void*, size_t, ncclDataType_t, int,
@@ -127,6 +129,10 @@ OnecatStatus ensure_nccl_loaded() {
     (void)dlclose(handle);
     return ONECAT_ERR_COMM;
   }
+  api.commAbort = reinterpret_cast<decltype(api.commAbort)>(
+      dlsym(handle, "ncclCommAbort"));
+  api.commGetAsyncError = reinterpret_cast<decltype(api.commGetAsyncError)>(
+      dlsym(handle, "ncclCommGetAsyncError"));
 
   g_nccl = api;
   g_nccl_loaded = true;
@@ -182,6 +188,19 @@ namespace onecat::comm {
 void nccl_destroy_handle(void* nccl_comm_ptr, int32_t device_id,
                          void* barrier_buf) {
   detail::ScopedDevice sd(device_id);
+  const cudaError_t sticky = cudaPeekAtLastError();
+  ncclResult_t async_err = ncclSuccess;
+  if (nccl_comm_ptr != nullptr && g_nccl_loaded && g_nccl.commGetAsyncError) {
+    (void)g_nccl.commGetAsyncError(static_cast<ncclComm_t>(nccl_comm_ptr),
+                                   &async_err);
+  }
+  const bool unhealthy = (sticky != cudaSuccess) || (async_err != ncclSuccess);
+  if (unhealthy) {
+    if (nccl_comm_ptr != nullptr && g_nccl_loaded && g_nccl.commAbort) {
+      (void)g_nccl.commAbort(static_cast<ncclComm_t>(nccl_comm_ptr));
+    }
+    return;
+  }
   if (barrier_buf != nullptr) {
     (void)cudaFree(barrier_buf);
   }

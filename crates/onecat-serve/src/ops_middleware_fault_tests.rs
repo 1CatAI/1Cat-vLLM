@@ -170,10 +170,16 @@ async fn rsi_0011_engine_fault_fails_ready_and_rejects_all_inference_routes_fast
 
     // Explicit manual fault flag also blocks and recovers cleanly when cleared.
     alive.store(true, Ordering::Release);
+    assert_eq!(health_status(&ops), (StatusCode::OK, "ok"));
     ops.set_engine_unavailable(true);
     assert!(!ops.is_engine_alive());
+    assert_eq!(
+        health_status(&ops),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
     ops.set_engine_unavailable(false);
     assert!(ops.is_engine_alive());
+    assert_eq!(health_status(&ops), (StatusCode::OK, "ok"));
     let recovered = app
         .oneshot(
             Request::builder()

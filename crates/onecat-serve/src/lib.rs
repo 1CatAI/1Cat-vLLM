@@ -65,7 +65,7 @@ use crate::openai::{
 };
 use crate::openai_types::openai_error;
 use crate::ops_middleware::{
-    OpsState, apply_ops_layers, ready_response, shutdown_signal_with_drain,
+    OpsState, apply_ops_layers, health_status, ready_response, shutdown_signal_with_drain,
 };
 use crate::parsers::ParserFamily;
 use crate::responses::responses_handler;
@@ -373,7 +373,11 @@ pub(crate) fn unix_now() -> u64 {
         .as_secs()
 }
 
-async fn health_handler(State(state): State<ServeState>) -> Json<HealthResponse> {
+async fn health_handler(State(state): State<ServeState>) -> Response {
+    if !state.engine.is_alive() {
+        state.ops.set_engine_unavailable(true);
+    }
+    let (code, status) = health_status(&state.ops);
     let st = state.engine.stats();
     let plan = state.engine.plan();
     let plan_summary = format!(
@@ -385,8 +389,8 @@ async fn health_handler(State(state): State<ServeState>) -> Json<HealthResponse>
         st.kv_blocks_total,
         state.engine.startup().captured_buckets
     );
-    Json(HealthResponse {
-        status: "ok",
+    let body = HealthResponse {
+        status,
         ready_secs: st.ready_secs,
         model: state.served_name.clone(),
         plan_summary,
@@ -394,7 +398,8 @@ async fn health_handler(State(state): State<ServeState>) -> Json<HealthResponse>
         kv_blocks_total: st.kv_blocks_total,
         running_reqs: st.running_reqs,
         waiting_reqs: st.waiting_reqs,
-    })
+    };
+    (code, Json(body)).into_response()
 }
 
 async fn ready_handler(State(state): State<ServeState>) -> Response {

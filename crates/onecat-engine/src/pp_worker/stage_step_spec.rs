@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Barrier;
 
 use anyhow::Result;
 use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
@@ -14,11 +15,12 @@ use onecat_ops::{Comm, DeviceMutPtr, OnecatSampleDesc, Session, stream_sync};
 use crate::request::TokenLogprobInfo;
 
 use super::stage_sparse_state::{
-    B_ACNT, B_MINP, B_TEMP, B_TOPK, B_TOPP, SPARSE_K, StageSparseState, build_step_csr, d2h, h2d,
-    with_sparse_state,
+    B_ACNT, B_MINP, B_TEMP, B_TOPK, B_TOPP, SPARSE_K, StageSparseState, build_step_csr, pinned_d2h,
+    pinned_h2d, with_sparse_state,
 };
 pub(super) use super::stage_sparse_state::{
-    record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
+    preinit_sparse_state_tls, record_output_tokens_tls, record_prompt_tokens_tls,
+    reset_sparse_slots_tls,
 };
 use super::stage_step_pack::{
     build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,
@@ -35,6 +37,7 @@ pub(super) fn run_verify6_sparse_rejection(
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
+    tp_barrier: &Barrier,
     runner: &DeepseekV41Rank,
     step: &PpStepWire,
     verify_k: usize,
@@ -63,9 +66,12 @@ pub(super) fn run_verify6_sparse_rejection(
             bias_csr.ids.len(),
             packed_masks.num_masked_rows,
             packed_masks.bitmask_words,
+            Some(tp_barrier),
+            Some(stream),
         )?;
-        h2d(
+        pinned_h2d(
             st.d_draft_tokens,
+            &mut st.h_draft_tokens,
             &step.input.token_ids[..total_verify],
             stream,
         )?;
@@ -137,30 +143,16 @@ pub(super) fn run_verify6_sparse_rejection(
                 stream,
             )?;
         }
-        let mut lp_vals = if emit_lp {
-            vec![0.0f32; total_verify]
-        } else {
-            Vec::new()
-        };
-        let mut top_vals = if emit_lp && max_top_lp > 0 {
-            vec![0.0f32; total_verify * max_top_lp]
-        } else {
-            Vec::new()
-        };
-        let mut top_ids = if emit_lp && max_top_lp > 0 {
-            vec![-1i32; total_verify * max_top_lp]
-        } else {
-            Vec::new()
-        };
+        let top_n = total_verify * max_top_lp;
         if emit_lp && max_top_lp > 0 {
             let row_temps = expand_row_temperatures(&temps, vk);
-            h2d(st.d_spec_row_temps, &row_temps, stream)?;
+            pinned_h2d(st.d_spec_row_temps, &mut st.h_row_temps, &row_temps, stream)?;
             let row_seeds: Vec<_> = step
                 .seeds
                 .iter()
                 .flat_map(|&seed| std::iter::repeat_n(seed, vk))
                 .collect();
-            h2d(st.d_seeds, &row_seeds, stream)?;
+            pinned_h2d(st.d_seeds, &mut st.h_seeds, &row_seeds, stream)?;
             ops_spec::tp_merge_topk_and_sample(
                 &OnecatTpMergeSampleDesc {
                     gathered_packed: gathered,
@@ -178,17 +170,42 @@ pub(super) fn run_verify6_sparse_rejection(
                 },
                 stream,
             )?;
-            d2h(&mut top_vals, st.d_out_top_lp_vals as *const c_void, stream)?;
-            d2h(&mut top_ids, st.d_out_top_lp_ids as *const c_void, stream)?;
+            pinned_d2h(
+                &mut st.h_top_vals,
+                st.d_out_top_lp_vals as *const c_void,
+                top_n,
+                stream,
+            )?;
+            pinned_d2h(
+                &mut st.h_top_ids,
+                st.d_out_top_lp_ids as *const c_void,
+                top_n,
+                stream,
+            )?;
         }
-        let mut counts = vec![0i32; b];
-        let mut tokens = vec![0i32; total_verify];
-        d2h(&mut counts, st.d_seq[B_ACNT] as *const c_void, stream)?;
-        d2h(&mut tokens, st.d_acc_tokens as *const c_void, stream)?;
+        pinned_d2h(
+            &mut st.h_counts,
+            st.d_seq[B_ACNT] as *const c_void,
+            b,
+            stream,
+        )?;
+        pinned_d2h(
+            &mut st.h_tokens,
+            st.d_acc_tokens as *const c_void,
+            total_verify,
+            stream,
+        )?;
         if emit_lp {
-            d2h(&mut lp_vals, st.d_out_logprobs as *const c_void, stream)?;
+            pinned_d2h(
+                &mut st.h_lp_vals,
+                st.d_out_logprobs as *const c_void,
+                total_verify,
+                stream,
+            )?;
         }
         stream_sync(stream)?;
+        let mut counts = st.h_counts[..b].to_vec();
+        let tokens = st.h_tokens[..total_verify].to_vec();
         if packed_masks.num_masked_rows > 0 {
             clamp_masked_verify_counts(step, &mut counts);
         }
@@ -197,8 +214,25 @@ pub(super) fn run_verify6_sparse_rejection(
                 .record_verify_accepts(&step.input.state_slots, &counts, &tokens, vk);
         }
         let logprobs = if emit_lp {
+            let top_vals = if max_top_lp > 0 {
+                &st.h_top_vals[..top_n]
+            } else {
+                &[]
+            };
+            let top_ids = if max_top_lp > 0 {
+                &st.h_top_ids[..top_n]
+            } else {
+                &[]
+            };
             build_verify_accepted_logprobs(
-                step, b, vk, &counts, &lp_vals, &top_vals, &top_ids, max_top_lp,
+                step,
+                b,
+                vk,
+                &counts,
+                &st.h_lp_vals[..total_verify],
+                top_vals,
+                top_ids,
+                max_top_lp,
             )
         } else {
             Vec::new()
@@ -213,6 +247,7 @@ pub(super) fn run_standard_sample(
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
+    tp_barrier: &Barrier,
     runner: &mut DeepseekV41Rank,
     sb: &StageSamplerBufs,
     step: &PpStepWire,
@@ -243,6 +278,8 @@ pub(super) fn run_standard_sample(
             bias_csr.ids.len(),
             packed_masks.num_masked_rows,
             packed_masks.bitmask_words,
+            Some(tp_barrier),
+            Some(stream),
         )?;
         let gathered = st.run_penalties_and_topk_gather(
             rank,
@@ -304,7 +341,7 @@ pub(super) fn run_standard_sample(
                     stream,
                 )?;
             } else {
-                h2d(st.d_seq[B_TEMP], &temps, stream)?;
+                pinned_h2d(st.d_seq[B_TEMP], &mut st.h_temps, &temps, stream)?;
                 ops_spec::sample_tokens(
                     &OnecatSampleDesc {
                         logits: full_logits,
@@ -352,17 +389,45 @@ pub(super) fn run_standard_sample(
             )?;
         }
         if emit_lp {
-            let mut lp_vals = vec![0.0f32; b];
-            d2h(&mut lp_vals, st.d_out_logprobs as *const c_void, stream)?;
-            let mut top_vals = vec![0.0f32; b * max_top_lp];
-            let mut top_ids = vec![-1i32; b * max_top_lp];
+            pinned_d2h(
+                &mut st.h_lp_vals,
+                st.d_out_logprobs as *const c_void,
+                b,
+                stream,
+            )?;
+            let top_n = b * max_top_lp;
             if max_top_lp > 0 {
-                d2h(&mut top_vals, st.d_out_top_lp_vals as *const c_void, stream)?;
-                d2h(&mut top_ids, st.d_out_top_lp_ids as *const c_void, stream)?;
+                pinned_d2h(
+                    &mut st.h_top_vals,
+                    st.d_out_top_lp_vals as *const c_void,
+                    top_n,
+                    stream,
+                )?;
+                pinned_d2h(
+                    &mut st.h_top_ids,
+                    st.d_out_top_lp_ids as *const c_void,
+                    top_n,
+                    stream,
+                )?;
             }
             stream_sync(stream)?;
+            let top_vals = if max_top_lp > 0 {
+                &st.h_top_vals[..top_n]
+            } else {
+                &[]
+            };
+            let top_ids = if max_top_lp > 0 {
+                &st.h_top_ids[..top_n]
+            } else {
+                &[]
+            };
             return Ok(build_standard_logprobs(
-                step, b, &lp_vals, &top_vals, &top_ids, max_top_lp,
+                step,
+                b,
+                &st.h_lp_vals[..b],
+                top_vals,
+                top_ids,
+                max_top_lp,
             ));
         }
         Ok(Vec::new())

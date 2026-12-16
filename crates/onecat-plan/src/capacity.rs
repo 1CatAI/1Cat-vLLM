@@ -70,7 +70,9 @@ impl VramBudget {
     /// on post-load usable KV tokens across all 5 supported model families:
     /// - `Qwen35Dense` / `Inkling2`: rank init caps KV bytes by `self.kv_cache_bytes` via
     ///   `for_loaded_rank` and excludes 1 graph-padding block, so `self.kv_capacity_tokens` is exact.
-    /// - `DeepseekV41`: same `for_loaded_rank` cap plus the 20,480-block MLA arena ceiling.
+    /// - `DeepseekV41`: sizes INT8+DCP compressed KV directly to post-load free VRAM up to the
+    ///   2,250,000-block virtual MLA arena ceiling (`init.rs`); `hard_max` is bounded by fitting
+    ///   KV pages within `usable_vram_bytes` capped at 2,250,000 virtual blocks.
     /// - `Qwen4Moe`: rank init computes exact post-load KV blocks after optional PLE host eviction
     ///   without capping at `self.num_kv_blocks`; its hard ceiling is bounded by fitting full-attn
     ///   KV pages alone within `usable_vram_bytes` (never rejecting a runnable boundary).
@@ -87,7 +89,16 @@ impl VramBudget {
         let max_indexable = (i32::MAX as usize) / block_size - 1;
         let hard_max = match model_cfg.family {
             ModelFamily::Qwen35Dense | ModelFamily::Inkling2 => conservative,
-            ModelFamily::DeepseekV41 => conservative.min(20_479usize.saturating_mul(block_size)),
+            ModelFamily::DeepseekV41 => {
+                let arena_cap = 2_250_000usize.saturating_mul(block_size);
+                let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;
+                let phys_cap = phys_blocks
+                    .min(2_250_000)
+                    .min(max_indexable)
+                    .saturating_sub(1)
+                    .saturating_mul(block_size);
+                conservative.min(arena_cap).max(phys_cap)
+            }
             ModelFamily::Qwen4Moe => {
                 let local_full_layers = model_cfg
                     .num_kv_layers()
@@ -498,5 +509,43 @@ mod tests {
             ..impossible_cfg
         };
         assert!(SM70ExecutionPlan::resolve(&impossible_relaxed, &hw4, &model).is_ok());
+    }
+
+    #[test]
+    fn deepseek_v41_pp4_tp4_allows_1m_context_and_rejects_impossible_ceiling() {
+        let hw4 = full_mesh_v100s(4);
+        let model = ModelConfig::from_json_value(&json!({
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "model_type": "deepseek_v41",
+            "vocab_size": 129280,
+            "hidden_size": 5120,
+            "intermediate_size": 12288,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "head_dim": 128,
+            "num_experts": 128,
+            "num_experts_per_tok": 6,
+            "moe_intermediate_size": 1536,
+            "shared_expert_intermediate_size": 3072,
+            "max_position_embeddings": 1048576
+        }))
+        .unwrap();
+        let cfg_1m = EngineConfig {
+            tp_size: 4,
+            pp_size: 4,
+            max_context: 1_048_576,
+            max_concurrency: 32,
+            strict_plan: true,
+            ..EngineConfig::default()
+        };
+        let plan = SM70ExecutionPlan::resolve(&cfg_1m, &hw4, &model).unwrap();
+        assert_eq!(plan.max_context, 1_048_576);
+
+        let cfg_impossible = EngineConfig {
+            max_context: 100_000_000,
+            ..cfg_1m
+        };
+        assert!(SM70ExecutionPlan::resolve(&cfg_impossible, &hw4, &model).is_err());
     }
 }

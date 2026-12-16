@@ -30,6 +30,7 @@ impl PpCoordinator {
     /// across prefill -> decode / reset / slot-release / shutdown transitions.
     pub(super) fn drain_in_flight_prefill(&mut self) -> Result<()> {
         if self.in_flight_prefill_replies == 0 {
+            self.in_flight_prefill_slots.clear();
             return Ok(());
         }
         let last_sock = self
@@ -45,6 +46,7 @@ impl PpCoordinator {
             let _ = StageStepReply::decode(&reply)?;
             self.in_flight_prefill_replies -= 1;
         }
+        self.in_flight_prefill_slots.clear();
         Ok(())
     }
 
@@ -124,6 +126,11 @@ impl PpCoordinator {
             let _ = self.stage0_pool.execute_local_step(frame)?;
             if !is_output_step {
                 self.in_flight_prefill_replies += 1;
+                for &slot in &step.input.state_slots {
+                    if !self.in_flight_prefill_slots.contains(&slot) {
+                        self.in_flight_prefill_slots.push(slot);
+                    }
+                }
                 return Ok(StageStepReply::Standard {
                     tokens: vec![0i32; num_seqs],
                     logprobs: Vec::new(),
@@ -307,6 +314,11 @@ impl PpCoordinator {
         if !is_output_step {
             // Keep all `CTX_ONLY` micro-chunks flowing continuously into the next scheduler chunk!
             self.in_flight_prefill_replies = pending.len();
+            for &slot in &step.input.state_slots {
+                if !self.in_flight_prefill_slots.contains(&slot) {
+                    self.in_flight_prefill_slots.push(slot);
+                }
+            }
             return Ok(StageStepReply::Standard {
                 tokens: vec![0i32; num_seqs],
                 logprobs: Vec::new(),
@@ -323,6 +335,7 @@ impl PpCoordinator {
                 &mut has_any_drafts,
             )?;
         }
+        self.in_flight_prefill_slots.clear();
 
         if use_dspark && has_any_drafts {
             Ok(StageStepReply::PrefillDspark {
