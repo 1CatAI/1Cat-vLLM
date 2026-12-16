@@ -2,7 +2,8 @@
 // 1Cat-vLLM 2.3.0 — DeepSeek-V4.1 Native Vision Geometry, ImageOps.pad Patchification,
 // 2D Split-Half RoPE Tables, Channel-Major 3x3 Unfold, and Pure-SM70 GPU ViT Tower (ZERO unsafe).
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use onecat_weights::WeightSource;
 use onecat_weights::f32_to_f16;
 use serde_json::Value;
 
@@ -103,6 +104,130 @@ impl DeepseekV41VisionConfig {
             .and_then(Value::as_i64)
             .map_or(cfg.image_token_id, |v| v as i32);
         Some(cfg)
+    }
+
+    /// Discovers the tower configuration from checkpoint tensor shapes when `config.json` has no
+    /// usable `vision_config` section (e.g. the public DeepSeek-V4.1-Flash checkpoints ship
+    /// `vision.*` + `aligner.*` tensors without one).
+    ///
+    /// Returns `Ok(None)` when the checkpoint carries no `vision.patch_embed.proj.weight` (a
+    /// text-only model). When vision tensors ARE present, every geometry field is derived from
+    /// the tensor shapes and a mismatch or missing tensor is an error instead of a silent
+    /// text-only fallback that only fails later on the first image request.
+    pub fn from_checkpoint_shapes(
+        src: &dyn WeightSource,
+        root: &Value,
+        expected_text_hidden: usize,
+    ) -> Result<Option<Self>> {
+        let patch_meta = match src.meta("vision.patch_embed.proj.weight") {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        let patch_shape = patch_meta.shape.as_slice();
+        let (hidden_size, patch_size) = match patch_shape {
+            [dim, c, p, q] if *c == 3 && p == q => (*dim, *p),
+            [dim, flat] => {
+                let patch = ((flat / 3) as f64).sqrt();
+                if flat % 3 != 0 || patch.fract() != 0.0 {
+                    bail!(
+                        "vision.patch_embed.proj.weight shape {patch_shape:?} is neither \
+                         [dim, 3, p, p] nor [dim, 3*patch*patch]"
+                    );
+                }
+                (*dim, patch as usize)
+            }
+            _ => bail!("vision.patch_embed.proj.weight shape {patch_shape:?} is not 2D/4D"),
+        };
+        if hidden_size == 0 || patch_size == 0 {
+            bail!("degenerate vision patch geometry {patch_shape:?}");
+        }
+
+        let shape_of = |name: &str| -> Result<Vec<usize>> {
+            let meta = src
+                .meta(name)
+                .with_context(|| format!("missing DeepSeek-V4.1 vision tensor '{name}'"))?;
+            Ok(meta.shape.clone())
+        };
+        let wqkv = shape_of("vision.blocks.0.attn.wqkv.weight")?;
+        if wqkv.as_slice() != [3 * hidden_size, hidden_size] {
+            bail!(
+                "vision.blocks.0.attn.wqkv.weight shape {wqkv:?} != [3*hidden, hidden] for \
+                 hidden_size {hidden_size}"
+            );
+        }
+        let mlp_w1 = shape_of("vision.blocks.0.mlp.w1.weight")?;
+        if mlp_w1.len() != 2 || mlp_w1[0] % 2 != 0 || mlp_w1[1] != hidden_size {
+            bail!(
+                "vision.blocks.0.mlp.w1.weight shape {mlp_w1:?} is not [2*intermediate, \
+                 hidden_size {hidden_size}]"
+            );
+        }
+        let num_hidden_layers = src
+            .tensor_names()
+            .into_iter()
+            .filter(|n| {
+                n.starts_with("vision.blocks.")
+                    && n.ends_with(".norm1.weight")
+                    && n.strip_prefix("vision.blocks.")
+                        .and_then(|r| r.strip_suffix(".norm1.weight"))
+                        .is_some_and(|idx| idx.parse::<usize>().is_ok())
+            })
+            .count();
+        if num_hidden_layers == 0 {
+            bail!("checkpoint has vision.patch_embed but no vision.blocks.<i>.norm1.weight");
+        }
+
+        // The aligner projects downsampled patches straight into the text hidden size.
+        let align_w1 = shape_of("aligner.w1.weight")?;
+        if align_w1.len() != 2 || align_w1[0] != expected_text_hidden {
+            bail!(
+                "aligner.w1.weight shape {align_w1:?} does not output the text hidden size \
+                 {expected_text_hidden}"
+            );
+        }
+        let align_in = align_w1[1];
+        let ratio_sq = align_in / hidden_size;
+        let ratio = (ratio_sq as f64).sqrt();
+        if ratio.fract() != 0.0 || ratio < 1.0 || align_in % hidden_size != 0 {
+            bail!(
+                "aligner input {align_in} is not hidden_size {hidden_size} times a square \
+                 downsample ratio"
+            );
+        }
+
+        // DeepSeek-V4.1 ViT uses 64-dim heads (1024/16 by default); fall back to any head count
+        // that divides the hidden size instead of guessing a wrong head_dim.
+        let num_attention_heads = if hidden_size % 64 == 0 {
+            hidden_size / 64
+        } else {
+            [16usize, 8, 4, 2, 1]
+                .into_iter()
+                .find(|&h| hidden_size % h == 0)
+                .unwrap_or(1)
+        };
+        for name in ["image_start", "image_end", "image_newline"] {
+            shape_of(name)?;
+        }
+
+        let text = root.get("text_config").unwrap_or(root);
+        let image_token_id = root
+            .get("image_token_id")
+            .or_else(|| text.get("image_token_id"))
+            .and_then(Value::as_i64)
+            .map_or(Self::default().image_token_id, |v| v as i32);
+        let cfg = Self {
+            num_hidden_layers,
+            hidden_size,
+            num_attention_heads,
+            head_dim: hidden_size / num_attention_heads.max(1),
+            intermediate_size: mlp_w1[0] / 2,
+            patch_size,
+            downsample_ratio: ratio as usize,
+            text_hidden_size: expected_text_hidden,
+            image_token_id,
+            ..Self::default()
+        };
+        Ok(Some(cfg))
     }
 }
 
@@ -485,5 +610,167 @@ mod tests {
         assert_eq!(prep.patches_fp16[right_base], 0xBC00); // R = -1.0
         assert_eq!(prep.patches_fp16[right_base + 2 * p * p], 0x3C00); // B = +1.0
         Ok(())
+    }
+
+    /// In-memory metadata-only `WeightSource`: discovery reads shapes, never payload bytes.
+    struct MetaSource {
+        metas: std::collections::HashMap<String, onecat_weights::SourceTensorMeta>,
+    }
+
+    impl MetaSource {
+        fn new() -> Self {
+            Self {
+                metas: std::collections::HashMap::new(),
+            }
+        }
+
+        fn with(mut self, name: &str, shape: Vec<usize>) -> Self {
+            let elems: usize = shape.iter().product();
+            self.metas.insert(
+                name.to_string(),
+                onecat_weights::SourceTensorMeta {
+                    name: name.to_string(),
+                    dtype: onecat_weights::SourceDtype::Bf16,
+                    shape,
+                    byte_len: elems * 2,
+                },
+            );
+            self
+        }
+    }
+
+    impl WeightSource for MetaSource {
+        fn format(&self) -> onecat_weights::SourceFormat {
+            onecat_weights::SourceFormat::Safetensors
+        }
+        fn tensor_names(&self) -> Vec<&str> {
+            self.metas.keys().map(String::as_str).collect()
+        }
+        fn meta(&self, name: &str) -> Option<&onecat_weights::SourceTensorMeta> {
+            self.metas.get(name)
+        }
+        fn read_tensor_bytes(&self, _name: &str, _dst: &mut [u8]) -> Result<()> {
+            bail!("discovery reads shapes only")
+        }
+        fn read_row_slice(&self, _n: &str, _r: usize, _c: usize) -> Result<Vec<u8>> {
+            bail!("unused")
+        }
+        fn read_col_slice(&self, _n: &str, _c: usize, _k: usize) -> Result<Vec<u8>> {
+            bail!("unused")
+        }
+    }
+
+    /// Public DeepSeek-V4.1-Flash tower layout scaled down to `blocks` layers (1024-dim ViT,
+    /// 14x14 patches, 3x3 aligner into text hidden 5120).
+    fn flash_vision_shapes(blocks: usize) -> MetaSource {
+        let mut src = MetaSource::new()
+            .with("vision.patch_embed.proj.weight", vec![1024, 3, 14, 14])
+            .with("vision.norm.weight", vec![1024])
+            .with("vision.blocks.0.norm1.weight", vec![1024])
+            .with("vision.blocks.0.norm2.weight", vec![1024])
+            .with("vision.blocks.0.attn.wqkv.weight", vec![3 * 1024, 1024])
+            .with("vision.blocks.0.attn.wo.weight", vec![1024, 1024])
+            .with("vision.blocks.0.mlp.w1.weight", vec![2 * 2816, 1024])
+            .with("vision.blocks.0.mlp.w2.weight", vec![1024, 2816])
+            .with("aligner.w1.weight", vec![5120, 1024 * 9])
+            .with("aligner.w2.weight", vec![5120, 5120])
+            .with("image_start", vec![5120])
+            .with("image_end", vec![5120])
+            .with("image_newline", vec![5120]);
+        for i in 1..blocks {
+            src = src
+                .with(&format!("vision.blocks.{i}.norm1.weight"), vec![1024])
+                .with(&format!("vision.blocks.{i}.norm2.weight"), vec![1024])
+                .with(
+                    &format!("vision.blocks.{i}.attn.wqkv.weight"),
+                    vec![3 * 1024, 1024],
+                )
+                .with(
+                    &format!("vision.blocks.{i}.attn.wo.weight"),
+                    vec![1024, 1024],
+                )
+                .with(
+                    &format!("vision.blocks.{i}.mlp.w1.weight"),
+                    vec![2 * 2816, 1024],
+                )
+                .with(
+                    &format!("vision.blocks.{i}.mlp.w2.weight"),
+                    vec![1024, 2816],
+                );
+        }
+        src
+    }
+
+    #[test]
+    fn discovery_infers_full_geometry_from_flash_tensor_shapes() {
+        let root = serde_json::json!({"model_type": "deepseek_v4_1_flash"});
+        let cfg =
+            DeepseekV41VisionConfig::from_checkpoint_shapes(&flash_vision_shapes(2), &root, 5120)
+                .expect("discovery must succeed")
+                .expect("vision tensors are present");
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.hidden_size, 1024);
+        assert_eq!(cfg.patch_size, 14);
+        assert_eq!(cfg.intermediate_size, 2816);
+        assert_eq!(cfg.downsample_ratio, 3);
+        assert_eq!(cfg.text_hidden_size, 5120);
+        assert_eq!(cfg.num_attention_heads, 16);
+        assert_eq!(cfg.head_dim, 64);
+        assert_eq!(cfg.image_token_id, DSV41_DEFAULT_IMAGE_TOKEN_ID);
+
+        // An explicit image_token_id in config.json is honored.
+        let root = serde_json::json!({"image_token_id": 129_999});
+        let cfg =
+            DeepseekV41VisionConfig::from_checkpoint_shapes(&flash_vision_shapes(2), &root, 5120)
+                .expect("discovery must succeed")
+                .expect("vision tensors are present");
+        assert_eq!(cfg.image_token_id, 129_999);
+    }
+
+    #[test]
+    fn discovery_accepts_preflattened_patch_projection() {
+        let src = flash_vision_shapes(1).with("vision.patch_embed.proj.weight", vec![1024, 588]);
+        let cfg =
+            DeepseekV41VisionConfig::from_checkpoint_shapes(&src, &serde_json::json!({}), 5120)
+                .expect("discovery must succeed")
+                .expect("vision tensors are present");
+        assert_eq!(cfg.patch_size, 14);
+        assert_eq!(cfg.hidden_size, 1024);
+    }
+
+    #[test]
+    fn discovery_returns_none_for_text_only_and_rejects_broken_towers() {
+        let root = serde_json::json!({});
+        // No vision tensors at all -> text-only model, no error.
+        assert!(
+            DeepseekV41VisionConfig::from_checkpoint_shapes(&MetaSource::new(), &root, 5120)
+                .unwrap()
+                .is_none()
+        );
+
+        // Aligner targeting a different text hidden size is a hard error, not a silent skip.
+        let mismatched = flash_vision_shapes(1).with("aligner.w1.weight", vec![4096, 1024 * 9]);
+        let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&mismatched, &root, 5120)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("aligner.w1.weight"), "got: {err}");
+        assert!(err.contains("5120"), "got: {err}");
+
+        // A patch projection that is not 3*p*p flat is a hard error.
+        let bad_patch =
+            flash_vision_shapes(1).with("vision.patch_embed.proj.weight", vec![1024, 500]);
+        assert!(DeepseekV41VisionConfig::from_checkpoint_shapes(&bad_patch, &root, 5120).is_err());
+
+        // Delimiters (image_start/end/newline) are required once vision weights are present.
+        let no_delims = MetaSource::new()
+            .with("vision.patch_embed.proj.weight", vec![1024, 3, 14, 14])
+            .with("vision.blocks.0.attn.wqkv.weight", vec![3072, 1024])
+            .with("vision.blocks.0.mlp.w1.weight", vec![5632, 1024])
+            .with("vision.blocks.0.norm1.weight", vec![1024])
+            .with("aligner.w1.weight", vec![5120, 9216]);
+        let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&no_delims, &root, 5120)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("image_start"), "got: {err}");
     }
 }

@@ -85,8 +85,38 @@ impl DeepseekV41VisionTower {
         let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw_cfg) else {
             return Ok(None);
         };
-        let Some(cfg) = DeepseekV41VisionConfig::from_config_json(&root) else {
-            return Ok(None);
+        let cfg = match DeepseekV41VisionConfig::from_config_json(&root) {
+            Some(cfg) => cfg,
+            None => {
+                // Public checkpoints (e.g. DeepSeek-V4.1-Flash) ship `vision.*` + `aligner.*`
+                // tensors without a `vision_config` section; derive the tower geometry from
+                // the tensor shapes instead of silently serving text-only.
+                let Ok(sf) = SafetensorsSource::open(model_dir) else {
+                    return Ok(None);
+                };
+                let discovered = DeepseekV41VisionConfig::from_checkpoint_shapes(
+                    &sf,
+                    &root,
+                    expected_text_hidden.max(0) as usize,
+                )
+                .with_context(|| {
+                    "config.json has no DeepSeek-V4.1 vision_config and the checkpoint's \
+                     vision.*/aligner.* tensors could not be mapped to a tower configuration"
+                })?;
+                let Some(discovered) = discovered else {
+                    return Ok(None);
+                };
+                info!(
+                    layers = discovered.num_hidden_layers,
+                    dim = discovered.hidden_size,
+                    heads = discovered.num_attention_heads,
+                    patch_size = discovered.patch_size,
+                    downsample_ratio = discovered.downsample_ratio,
+                    text_hidden = discovered.text_hidden_size,
+                    "discovered DeepSeek-V4.1 Vision Tower from checkpoint tensor shapes"
+                );
+                discovered
+            }
         };
         if cfg.text_hidden_size as i32 != expected_text_hidden {
             bail!(
