@@ -121,7 +121,23 @@ impl DeepseekV41VisionConfig {
     ) -> Result<Option<Self>> {
         let patch_meta = match src.meta("vision.patch_embed.proj.weight") {
             Some(m) => m,
-            None => return Ok(None),
+            None => {
+                // No patch projection: a text-only model stays silent, but a checkpoint that
+                // carries other vision/aligner tensors without it is a broken tower and must
+                // fail here rather than silently serving text-only.
+                if src
+                    .tensor_names()
+                    .into_iter()
+                    .any(|n| n.starts_with("vision.") || n.starts_with("aligner."))
+                {
+                    bail!(
+                        "checkpoint carries vision.*/aligner.* tensors but no \
+                         vision.patch_embed.proj.weight; the DeepSeek-V4.1 vision tower is \
+                         incomplete and cannot be loaded"
+                    );
+                }
+                return Ok(None);
+            }
         };
         let patch_shape = patch_meta.shape.as_slice();
         let (hidden_size, patch_size) = match patch_shape {
@@ -195,7 +211,16 @@ impl DeepseekV41VisionConfig {
         // Validate EVERY discovered tensor against the inferred geometry before anything is
         // uploaded: a malformed tower must be rejected here, not surface later as an
         // out-of-bounds device read sized to the inferred hidden width.
-        let inter = shape_of("vision.blocks.0.mlp.w1.weight")?[0] / 2;
+        // Rank-check before indexing: safetensors permits scalar shapes, and `[0]` on an empty
+        // shape would panic (zero-panic bound). The per-tensor loop re-validates the width.
+        let mlp_w1 = shape_of("vision.blocks.0.mlp.w1.weight")?;
+        if mlp_w1.len() != 2 {
+            bail!(
+                "vision.blocks.0.mlp.w1.weight shape {mlp_w1:?} is not a 2D [2*intermediate, \
+                 hidden] matrix"
+            );
+        }
+        let inter = mlp_w1[0] / 2;
         for i in 0..num_hidden_layers {
             let bp = format!("vision.blocks.{i}");
             for (suffix, expected) in [

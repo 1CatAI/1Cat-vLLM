@@ -263,6 +263,25 @@ fn discovery_returns_none_for_text_only_and_rejects_broken_towers() {
     let bad_patch = flash_vision_shapes(1).with("vision.patch_embed.proj.weight", vec![1024, 500]);
     assert!(DeepseekV41VisionConfig::from_checkpoint_shapes(&bad_patch, &root, 5120).is_err());
 
+    // Other vision/aligner tensors without the patch projection are a broken tower, not a
+    // text-only model (Codex review case).
+    let partial_tower = flash_vision_shapes(1).without("vision.patch_embed.proj.weight");
+    let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&partial_tower, &root, 5120)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("no vision.patch_embed.proj.weight"),
+        "got: {err}"
+    );
+
+    // A scalar-shaped mlp.w1 must be a named error, not a panic on `[0]` (zero-panic bound).
+    let scalar_mlp = flash_vision_shapes(1).with("vision.blocks.0.mlp.w1.weight", vec![]);
+    let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&scalar_mlp, &root, 5120)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mlp.w1.weight"), "got: {err}");
+    assert!(err.contains("2D"), "got: {err}");
+
     // Delimiters (image_start/end/newline) are required once vision weights are present:
     // a fully-shaped tower without them is still rejected.
     let no_delims = flash_vision_shapes(1)

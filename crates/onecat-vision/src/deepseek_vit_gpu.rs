@@ -623,11 +623,12 @@ fn run_linear(
     )
 }
 
-/// Whether `dir` contains any `*.safetensors` shard or index file (an unreadable shard set is
-/// then a hard error rather than a reason to silently skip the vision tower).
+/// Whether `dir` contains any `*.safetensors` shard or index file. Fails closed: a directory
+/// that cannot even be enumerated (ACL/permission-restricted) is reported as carrying shards,
+/// so an unreadable model dir fails startup instead of silently skipping the vision tower.
 fn dir_has_safetensors_shards(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+        return true;
     };
     entries.filter_map(std::result::Result::ok).any(|e| {
         let name = e.file_name();
