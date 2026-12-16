@@ -472,7 +472,7 @@ __global__ __launch_bounds__(512, 2) void v41_markov_5step_persistent_kernel(
       const uint32_t tag =
           (peers.has_p2p != 0) ? (mk_ld_vol_u32(peers.seq_ptr) + 1u) : 0u;
       const size_t slot_off =
-          static_cast<size_t>(tag & 1u) * kTop1SlotStrideU4;
+          static_cast<size_t>(tag & 3u) * kTop1SlotStrideU4;
 
       for (int r = warp; r < num_seqs; r += kWarps) {
         float bv = -INFINITY;
@@ -514,6 +514,9 @@ __global__ __launch_bounds__(512, 2) void v41_markov_5step_persistent_kernel(
             mk_st_vol_i32(prev_tok + r, clamped);
           }
         }
+      }
+      if (peers.has_p2p != 0) {
+        __threadfence_system();
       }
       __syncthreads();
 
@@ -695,12 +698,12 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
                                  dev_id);
   }
-  // Reserve 4 SMs so concurrent full-duplex PP IB NCCL recv/send CTAs on
-  // Stage-3 Rank 0 never deadlock against this persistent cooperative grid!
+  // Reserve 16 SMs (cap 64 CTAs on V100) so concurrent high-priority PP IB
+  // NCCL recv/send CTAs on Stage-3 Rank 0 never starve this cooperative grid.
   const int32_t target_ctas =
-      (sm_count > 4) ? (sm_count - 4) : ((sm_count > 0) ? sm_count : 1);
+      (sm_count > 16) ? (sm_count - 16) : ((sm_count > 0) ? sm_count : 1);
   const int32_t num_ctas =
-      (target_ctas < kMkMaxCtas) ? target_ctas : kMkMaxCtas;
+      (target_ctas < 64) ? target_ctas : 64;
 
   int32_t* base_i32 = static_cast<int32_t*>(desc->workspace);
   int32_t* ctrl = base_i32;

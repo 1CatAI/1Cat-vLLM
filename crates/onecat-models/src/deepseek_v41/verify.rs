@@ -317,15 +317,22 @@ impl DeepseekV41Rank {
         }
 
         let max_pairs = (self.d_kv_copy_src.len() / std::mem::size_of::<i32>())
-            .min(self.d_kv_copy_dst.len() / std::mem::size_of::<i32>());
+            .min(self.d_kv_copy_dst.len() / std::mem::size_of::<i32>())
+            .min(self.h_kv_copy_src.len())
+            .min(self.h_kv_copy_dst.len());
         if !same_src.is_empty() && max_pairs > 0 {
             let mut off = 0usize;
             while off < same_src.len() {
+                if off > 0 {
+                    ops_mem::stream_sync(stream)?;
+                }
                 let chunk = (same_src.len() - off).min(max_pairs);
+                self.h_kv_copy_src[..chunk].copy_from_slice(&same_src[off..off + chunk]);
+                self.h_kv_copy_dst[..chunk].copy_from_slice(&same_dst[off..off + chunk]);
                 self.d_kv_copy_src
-                    .copy_from_host_slice(&same_src[off..off + chunk], stream)?;
+                    .copy_from_host_slice(&self.h_kv_copy_src[..chunk], stream)?;
                 self.d_kv_copy_dst
-                    .copy_from_host_slice(&same_dst[off..off + chunk], stream)?;
+                    .copy_from_host_slice(&self.h_kv_copy_dst[..chunk], stream)?;
                 let dcp_i32 = dcp as i32;
                 let rank_i32 = self.dcp_rank as i32;
                 for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {

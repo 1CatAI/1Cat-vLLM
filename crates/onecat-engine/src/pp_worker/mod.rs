@@ -254,20 +254,20 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
 
     let abnormal_exit =
         reader_aborted || loop_err.is_some() || worker_failed.load(Ordering::Acquire);
-    if abnormal_exit {
-        // Bound fatal teardown so a peer-wedged `ncclCommDestroy` / `cuMemFree_v2` can never
-        // leave a dead PP stage holding GPU VRAM indefinitely.
-        let _ = std::thread::Builder::new()
-            .name(format!("onecat-pp{pp_stage}-exit-wd"))
-            .spawn(move || {
-                std::thread::sleep(Duration::from_secs(5));
-                error!(
-                    pp_stage,
-                    "PP stage teardown timed out after 5s on fatal exit; forcing process exit to release VRAM"
-                );
-                std::process::exit(1);
-            });
-    }
+    // Bound teardown on BOTH abnormal exit (5s) and TAG_SHUTDOWN (10s) so an in-flight
+    // peer IB send (`ncclSend` -> dead downstream stage) can never hang `pool.shutdown()`.
+    let exit_code = i32::from(abnormal_exit);
+    let timeout_secs = if abnormal_exit { 5 } else { 10 };
+    let _ = std::thread::Builder::new()
+        .name(format!("onecat-pp{pp_stage}-exit-wd"))
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(timeout_secs));
+            error!(
+                pp_stage,
+                timeout_secs, "PP stage teardown timed out; forcing process exit to release VRAM"
+            );
+            std::process::exit(exit_code);
+        });
     if reader_aborted {
         pool.abort_ib_recv("PP worker reader stopped");
     }

@@ -62,10 +62,10 @@ constexpr size_t kDfPushCtrlBytes =
     static_cast<size_t>(kDfPushMaxChunks) * kDfPushCtrlStride;  // 1 KiB
 constexpr size_t kDfPushTotalBytes = kDfPushEpochOff + kDfPushCtrlBytes;
 
-// Top1x 1-hop full-mesh 2-slot tagged ring (up to 512 rows: C=1..64 DFlash2-7)
+// Top1x 1-hop full-mesh 4-slot tagged ring (up to 512 rows: C=1..64 DFlash2-7 / DSpark5)
 constexpr int32_t kTop1MaxRows = 512;
 constexpr size_t kTop1SlotStrideU4 = 4u * kTop1MaxRows;  // 2048 uint4s = 32 KiB
-constexpr size_t kTop1TotalBytes = 2u * kTop1SlotStrideU4 * 16u;  // 64 KiB
+constexpr size_t kTop1TotalBytes = 4u * kTop1SlotStrideU4 * 16u;  // 128 KiB
 
 // POD layout shared with L2 hyperconnection.cu via onecat_p2p_ll_get_tp4_bufs.
 struct Tp4HcxBufsPod {
@@ -213,7 +213,7 @@ __device__ __forceinline__ uint2 ll_poll_top1_peer(const uint4* ptr,
 __global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
   const int32_t row = static_cast<int32_t>(threadIdx.x);
   const uint32_t tag = ll_ld_vol_u32(a.seq_ptr) + 1u;
-  const uint32_t slot = tag & 1u;
+  const uint32_t slot = tag & 3u;
   const size_t slot_off = static_cast<size_t>(slot) * kTop1SlotStrideU4;
 
   const int32_t rk = a.rank;
@@ -237,6 +237,7 @@ __global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
     ll_st_vol_u4(a.buf_p0 + own_idx, pkt);
     ll_st_vol_u4(a.buf_p1 + own_idx, pkt);
     ll_st_vol_u4(a.buf_p2 + own_idx, pkt);
+    __threadfence_system();
 
     const uint2 own_pk = make_uint2(v_bits, id_u);
     const uint4* const base_self = a.buf_self + slot_off + row;

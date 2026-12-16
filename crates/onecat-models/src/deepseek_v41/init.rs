@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Event, Session, Stream, device_query};
+use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_query};
 use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -302,6 +302,8 @@ impl DeepseekV41Rank {
         let max_kv_copy_pairs = (max_batch * 2).max(16);
         let d_kv_copy_src = sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?;
         let d_kv_copy_dst = sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?;
+        let h_kv_copy_src = PinnedBuf::zeroed(max_kv_copy_pairs)?;
+        let h_kv_copy_dst = PinnedBuf::zeroed(max_kv_copy_pairs)?;
 
         let d_attn_out = sess.alloc_buffer(max_step_tokens * (q_flat_dim as usize) * 2)?;
         let d_o_mid = sess.alloc_buffer(max_step_tokens * (wo_a_out_dim as usize) * 2)?;
@@ -718,6 +720,8 @@ impl DeepseekV41Rank {
             c2_slot_hists,
             d_kv_copy_src,
             d_kv_copy_dst,
+            h_kv_copy_src,
+            h_kv_copy_dst,
             verify_save_c2: false,
             dspark: None,
             d_hidden_fp32,
