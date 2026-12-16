@@ -75,6 +75,7 @@ pub enum OnecatKvCodec {
     ONECAT_KV_INT8_PER_TOKEN_HEAD = 1,
     ONECAT_KV_FP8_E4M3 = 2,
     ONECAT_KV_NVFP4_PLANAR = 3,
+    ONECAT_KV_TQ4_NC = 4,
 }
 
 #[repr(C)]
@@ -260,6 +261,7 @@ pub enum OnecatBackendCaps {
     ONECAT_CAP_LORA_BGMV = 1 << 6,
     ONECAT_CAP_MOE_GEGLU = 1 << 7,
     ONECAT_CAP_GREEN_CTX_LANE = 1 << 8,
+    ONECAT_CAP_KV_TQ4_REL_D128 = 1 << 10,
 }
 
 #[repr(C)]
@@ -6913,9 +6915,21 @@ unsafe extern "C" {
         desc: *const OnecatSconvResidualDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_sconv_residual_verify(
+        sess: OnecatSession,
+        desc: *const OnecatSconvResidualDesc,
+        out_state_slots: *const i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_sconv_dynamic_forward(
         sess: OnecatSession,
         desc: *const OnecatSconvDynamicDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_sconv_dynamic_verify(
+        sess: OnecatSession,
+        desc: *const OnecatSconvDynamicDesc,
+        out_state_slots: *const i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_res_stack_mix(

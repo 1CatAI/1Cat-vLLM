@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -316,6 +317,9 @@ __device__ __forceinline__ float load_kv_elem(const void* cache,
   } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
     return static_cast<float>(static_cast<const int8_t*>(cache)[off]) *
            scales[slot_head_idx];
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    return onecat::sm70::tq4_d128::load_tq4_d128_elem(cache, scales,
+                                                      slot_head_idx, d);
   } else {
     return fp8_e4m3fn_to_f32(static_cast<const uint8_t*>(cache)[off]) *
            scales[slot_head_idx];
@@ -394,10 +398,13 @@ __global__ __launch_bounds__(kRelThreads, 2) void rel_paged_attn_d128_kernel(
   __syncthreads();
 
   const half* q_row = q_in + static_cast<int64_t>(th) * 128LL;
-  const float q0 = __half2float(q_row[lane + 0]) * softmax_scale;
-  const float q1 = __half2float(q_row[lane + 32]) * softmax_scale;
-  const float q2 = __half2float(q_row[lane + 64]) * softmax_scale;
-  const float q3 = __half2float(q_row[lane + 96]) * softmax_scale;
+  float q0 = __half2float(q_row[lane + 0]) * softmax_scale;
+  float q1 = __half2float(q_row[lane + 32]) * softmax_scale;
+  float q2 = __half2float(q_row[lane + 64]) * softmax_scale;
+  float q3 = __half2float(q_row[lane + 96]) * softmax_scale;
+  if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    onecat::sm70::tq4_d128::fwht128_warp_ortho(q0, q1, q2, q3);
+  }
 
   float o0 = 0.0f;
   float o1 = 0.0f;
@@ -487,8 +494,23 @@ __global__ __launch_bounds__(kRelThreads, 2) void rel_paged_attn_d128_kernel(
     }
   }
 
-  const float o_norm = (l_all > 0.0f) ? (o_sum / l_all) : 0.0f;
+  float o_norm = (l_all > 0.0f) ? (o_sum / l_all) : 0.0f;
   const float lse = (l_all > 0.0f) ? (m_all + logf(l_all)) : -INFINITY;
+  if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    s_o[0][tid] = o_norm;
+    __syncthreads();
+    if (warp == 0) {
+      float v0 = s_o[0][lane + 0], v1 = s_o[0][lane + 32];
+      float v2 = s_o[0][lane + 64], v3 = s_o[0][lane + 96];
+      onecat::sm70::tq4_d128::fwht128_warp_ortho(v0, v1, v2, v3);
+      s_o[0][lane + 0] = v0;
+      s_o[0][lane + 32] = v1;
+      s_o[0][lane + 64] = v2;
+      s_o[0][lane + 96] = v3;
+    }
+    __syncthreads();
+    o_norm = s_o[0][tid];
+  }
 
   if (num_splits == 1) {
     float val = o_norm;
@@ -696,6 +718,9 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_combine_d128_kernel(
   }
   output[static_cast<int64_t>(th) * 128LL + d] = __float2half_rn(val);
 }
+
+#include "rel_paged_attn_tq4.cuh"
+#include "rel_paged_attn_tq8.cuh"
 
 // ============================================================================
 // 5. Volta SM70 HMMA884 TensorCore Prefill Kernel for D=128 (max_q_len >= 16)
@@ -957,6 +982,10 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_prefill_d128_kernel(
     s_sink[tid] = 1.0f;
   }
   __syncthreads();
+  if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    tq4_fwht_swizzled_smem_rows<kBM>(s_q, warp, lane);
+    __syncthreads();
+  }
 
   const int32_t r_e = warp * 8 + ((lane & 16) >> 2) + (lane & 1);
   const int32_t c0 = ((lane >> 2) & 3) * 8 + (lane & 2);
@@ -997,6 +1026,9 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_prefill_d128_kernel(
           } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
             ks = __ldg(p.k_scales + sh) * 256.0f;
             vs = __ldg(p.v_scales + sh) * 256.0f;
+          } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+            ks = __ldg(p.k_scales + sh);
+            vs = __ldg(p.v_scales + sh);
           }
         }
       }
@@ -1074,6 +1106,10 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_prefill_d128_kernel(
     }
   }
   __syncthreads();
+  if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    tq4_fwht_linear_smem_rows<kBM>(s_q, warp, lane);
+    __syncthreads();
+  }
 
   const int32_t q_start_ep = __ldg(p.query_start_loc + seq);
   const int32_t q_len_ep = __ldg(p.query_start_loc + seq + 1) - q_start_ep;
@@ -1215,29 +1251,35 @@ OnecatStatus onecat_attn_kv_clip_norm_write(
 
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
-      attn_kv_clip_norm_write_kernel<ONECAT_KV_FP16>
-          <<<grid, 128, 0, cu_stream>>>(
-              k_h, v_h, desc->slot_mapping, desc->k_cache, desc->v_cache,
-              desc->k_scales, desc->v_scales, desc->num_tokens,
-              desc->num_kv_heads, desc->head_dim, desc->block_size,
-              desc->qk_clip_threshold, desc->eps, desc->normalize_v_no_gamma);
+      attn_kv_clip_norm_write_kernel<ONECAT_KV_FP16><<<grid, 128, 0, cu_stream>>>(
+          k_h, v_h, desc->slot_mapping, desc->k_cache, desc->v_cache, desc->k_scales,
+          desc->v_scales, desc->num_tokens, desc->num_kv_heads, desc->head_dim,
+          desc->block_size, desc->qk_clip_threshold, desc->eps, desc->normalize_v_no_gamma);
       break;
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
-      attn_kv_clip_norm_write_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD>
-          <<<grid, 128, 0, cu_stream>>>(
-              k_h, v_h, desc->slot_mapping, desc->k_cache, desc->v_cache,
-              desc->k_scales, desc->v_scales, desc->num_tokens,
-              desc->num_kv_heads, desc->head_dim, desc->block_size,
-              desc->qk_clip_threshold, desc->eps, desc->normalize_v_no_gamma);
+      attn_kv_clip_norm_write_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD><<<grid, 128, 0, cu_stream>>>(
+          k_h, v_h, desc->slot_mapping, desc->k_cache, desc->v_cache, desc->k_scales,
+          desc->v_scales, desc->num_tokens, desc->num_kv_heads, desc->head_dim,
+          desc->block_size, desc->qk_clip_threshold, desc->eps, desc->normalize_v_no_gamma);
       break;
     case ONECAT_KV_FP8_E4M3:
-      attn_kv_clip_norm_write_kernel<ONECAT_KV_FP8_E4M3>
-          <<<grid, 128, 0, cu_stream>>>(
-              k_h, v_h, desc->slot_mapping, desc->k_cache, desc->v_cache,
-              desc->k_scales, desc->v_scales, desc->num_tokens,
-              desc->num_kv_heads, desc->head_dim, desc->block_size,
-              desc->qk_clip_threshold, desc->eps, desc->normalize_v_no_gamma);
+      attn_kv_clip_norm_write_kernel<ONECAT_KV_FP8_E4M3><<<grid, 128, 0, cu_stream>>>(
+          k_h, v_h, desc->slot_mapping, desc->k_cache, desc->v_cache, desc->k_scales,
+          desc->v_scales, desc->num_tokens, desc->num_kv_heads, desc->head_dim,
+          desc->block_size, desc->qk_clip_threshold, desc->eps, desc->normalize_v_no_gamma);
       break;
+    case ONECAT_KV_TQ4_NC: {
+      if (desc->head_dim != 128) {
+        onecat::detail::set_last_error("onecat_attn_kv_clip_norm_write: TQ4_NC requires head_dim==128");
+        return ONECAT_ERR_UNSUPPORTED;
+      }
+      const uint32_t tq_blocks = static_cast<uint32_t>(ceil_div(desc->num_tokens * desc->num_kv_heads, 4));
+      attn_kv_clip_norm_write_tq4_d128_kernel<<<tq_blocks, 128, 0, cu_stream>>>(
+          k_h, v_h, desc->slot_mapping, desc->k_cache, desc->v_cache, desc->k_scales,
+          desc->v_scales, desc->num_tokens, desc->num_kv_heads, desc->block_size,
+          desc->qk_clip_threshold, desc->eps, desc->normalize_v_no_gamma);
+      return check_kernel_launch("attn_kv_clip_norm_write_tq4_d128_kernel");
+    }
     default:
       onecat::detail::set_last_error(
           "onecat_attn_kv_clip_norm_write: unsupported kv_codec");
@@ -1293,29 +1335,13 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
     const int32_t q_tiles = ceil_div(desc->max_q_len, 32);
     if (desc->max_q_len >= 16 && desc->num_seqs <= 65535 && q_tiles > 0 &&
         q_tiles <= 65535) {
-      RelPrefillD128Params pf{};
-      pf.q_in = q_h;
-      pf.r_in = r_h;
-      pf.rel_proj = rp_h;
-      pf.k_cache = desc->k_cache;
-      pf.v_cache = desc->v_cache;
-      pf.k_scales = desc->k_scales;
-      pf.v_scales = desc->v_scales;
-      pf.block_table = desc->block_table;
-      pf.seq_lens = desc->seq_lens;
-      pf.query_start_loc = desc->query_start_loc;
-      pf.gate = g_h;
-      pf.sinks = sk_h;
-      pf.output = out_h;
-      pf.max_blocks_per_seq = desc->max_blocks_per_seq;
-      pf.num_q_heads = desc->num_q_heads;
-      pf.num_kv_heads = desc->num_kv_heads;
-      pf.d_rel = desc->d_rel;
-      pf.rel_extent = desc->rel_extent;
-      pf.block_size = desc->block_size;
-      pf.block_size_shift = block_shift;
-      pf.sliding_window = desc->sliding_window;
-      pf.softmax_scale = desc->softmax_scale;
+      RelPrefillD128Params pf{
+          q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
+          desc->v_scales, desc->block_table, desc->seq_lens,
+          desc->query_start_loc, g_h, sk_h, out_h, desc->max_blocks_per_seq,
+          desc->num_q_heads, desc->num_kv_heads, desc->d_rel, desc->rel_extent,
+          desc->block_size, block_shift, desc->sliding_window,
+          desc->softmax_scale};
       const dim3 pf_grid(static_cast<uint32_t>(desc->num_q_heads),
                          static_cast<uint32_t>(q_tiles),
                          static_cast<uint32_t>(desc->num_seqs));
@@ -1330,6 +1356,10 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
           break;
         case ONECAT_KV_FP8_E4M3:
           rel_paged_attn_prefill_d128_kernel<ONECAT_KV_FP8_E4M3>
+              <<<pf_grid, 128, 0, cu_stream>>>(pf);
+          break;
+        case ONECAT_KV_TQ4_NC:
+          rel_paged_attn_prefill_d128_kernel<ONECAT_KV_TQ4_NC>
               <<<pf_grid, 128, 0, cu_stream>>>(pf);
           break;
         default:
@@ -1375,45 +1405,51 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
       lse_part = reinterpret_cast<float*>(ws + o_bytes);
     }
 
-    const dim3 grid(static_cast<uint32_t>(total_th),
-                    static_cast<uint32_t>(num_splits));
+    const int32_t kv_group = desc->num_q_heads / desc->num_kv_heads;
+    const bool use_gqa_tq8 = desc->max_q_len >= 2 && desc->max_q_len <= 8 &&
+                             kv_group >= 1 && kv_group <= 4 &&
+                             (desc->max_q_len * kv_group) <= 32;
+    if (use_gqa_tq8) {
+      OnecatStatus st = launch_rel_gqa_tq8(desc, o_part, lse_part, block_shift,
+                                           num_splits, cu_stream);
+      if (st != ONECAT_OK) {
+        return st;
+      }
+      if (num_splits > 1) {
+        rel_paged_attn_combine_d128_kernel<<<static_cast<uint32_t>(total_th),
+                                             128, 0, cu_stream>>>(
+            o_part, lse_part, g_h, sk_h, out_h, total_th, num_splits);
+        return check_kernel_launch("rel_paged_attn_combine_d128_kernel");
+      }
+      return ONECAT_OK;
+    }
+
+    const dim3 grid(static_cast<uint32_t>(total_th), static_cast<uint32_t>(num_splits));
+    auto launch_d128 = [&](auto codec_tag) {
+      constexpr OnecatKvCodec kC = decltype(codec_tag)::value;
+      rel_paged_attn_d128_kernel<kC><<<grid, kRelThreads, 0, cu_stream>>>(
+          q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
+          desc->v_scales, desc->block_table, desc->seq_lens, desc->query_start_loc,
+          g_h, sk_h, out_h, o_part, lse_part, desc->num_seqs, desc->num_tokens,
+          desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
+          desc->d_rel, desc->rel_extent, desc->block_size, block_shift,
+          desc->sliding_window, desc->softmax_scale, num_splits);
+    };
     switch (desc->kv_codec) {
       case ONECAT_KV_FP16:
-        rel_paged_attn_d128_kernel<ONECAT_KV_FP16>
-            <<<grid, kRelThreads, 0, cu_stream>>>(
-                q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
-                desc->v_scales, desc->block_table, desc->seq_lens,
-                desc->query_start_loc, g_h, sk_h, out_h, o_part, lse_part,
-                desc->num_seqs, desc->num_tokens, desc->max_blocks_per_seq,
-                desc->num_q_heads, desc->num_kv_heads, desc->d_rel,
-                desc->rel_extent, desc->block_size, block_shift,
-                desc->sliding_window, desc->softmax_scale, num_splits);
+        launch_d128(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP16>{});
         break;
       case ONECAT_KV_INT8_PER_TOKEN_HEAD:
-        rel_paged_attn_d128_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD>
-            <<<grid, kRelThreads, 0, cu_stream>>>(
-                q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
-                desc->v_scales, desc->block_table, desc->seq_lens,
-                desc->query_start_loc, g_h, sk_h, out_h, o_part, lse_part,
-                desc->num_seqs, desc->num_tokens, desc->max_blocks_per_seq,
-                desc->num_q_heads, desc->num_kv_heads, desc->d_rel,
-                desc->rel_extent, desc->block_size, block_shift,
-                desc->sliding_window, desc->softmax_scale, num_splits);
+        launch_d128(std::integral_constant<OnecatKvCodec, ONECAT_KV_INT8_PER_TOKEN_HEAD>{});
         break;
       case ONECAT_KV_FP8_E4M3:
-        rel_paged_attn_d128_kernel<ONECAT_KV_FP8_E4M3>
-            <<<grid, kRelThreads, 0, cu_stream>>>(
-                q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
-                desc->v_scales, desc->block_table, desc->seq_lens,
-                desc->query_start_loc, g_h, sk_h, out_h, o_part, lse_part,
-                desc->num_seqs, desc->num_tokens, desc->max_blocks_per_seq,
-                desc->num_q_heads, desc->num_kv_heads, desc->d_rel,
-                desc->rel_extent, desc->block_size, block_shift,
-                desc->sliding_window, desc->softmax_scale, num_splits);
+        launch_d128(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP8_E4M3>{});
+        break;
+      case ONECAT_KV_TQ4_NC:
+        launch_d128(std::integral_constant<OnecatKvCodec, ONECAT_KV_TQ4_NC>{});
         break;
       default:
-        onecat::detail::set_last_error(
-            "onecat_rel_paged_attention: unsupported kv_codec");
+        onecat::detail::set_last_error("onecat_rel_paged_attention: unsupported kv_codec");
         return ONECAT_ERR_UNSUPPORTED;
     }
     OnecatStatus st = check_kernel_launch("rel_paged_attn_d128_kernel");
@@ -1431,39 +1467,26 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
 
   // General head_dim <= 256 path.
   const dim3 grid(static_cast<uint32_t>(total_th));
+  auto launch_general = [&](auto codec_tag) {
+    constexpr OnecatKvCodec kC = decltype(codec_tag)::value;
+    rel_paged_attn_general_kernel<kC><<<grid, kRelThreads, 0, cu_stream>>>(
+        q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
+        desc->v_scales, desc->block_table, desc->seq_lens,
+        desc->query_start_loc, g_h, sk_h, out_h, desc->num_seqs,
+        desc->num_tokens, desc->max_blocks_per_seq, desc->num_q_heads,
+        desc->num_kv_heads, desc->head_dim, desc->d_rel, desc->rel_extent,
+        desc->block_size, block_shift, desc->sliding_window,
+        desc->softmax_scale);
+  };
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
-      rel_paged_attn_general_kernel<ONECAT_KV_FP16>
-          <<<grid, kRelThreads, 0, cu_stream>>>(
-              q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
-              desc->v_scales, desc->block_table, desc->seq_lens,
-              desc->query_start_loc, g_h, sk_h, out_h, desc->num_seqs,
-              desc->num_tokens, desc->max_blocks_per_seq, desc->num_q_heads,
-              desc->num_kv_heads, desc->head_dim, desc->d_rel, desc->rel_extent,
-              desc->block_size, block_shift, desc->sliding_window,
-              desc->softmax_scale);
+      launch_general(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP16>{});
       break;
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
-      rel_paged_attn_general_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD>
-          <<<grid, kRelThreads, 0, cu_stream>>>(
-              q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
-              desc->v_scales, desc->block_table, desc->seq_lens,
-              desc->query_start_loc, g_h, sk_h, out_h, desc->num_seqs,
-              desc->num_tokens, desc->max_blocks_per_seq, desc->num_q_heads,
-              desc->num_kv_heads, desc->head_dim, desc->d_rel, desc->rel_extent,
-              desc->block_size, block_shift, desc->sliding_window,
-              desc->softmax_scale);
+      launch_general(std::integral_constant<OnecatKvCodec, ONECAT_KV_INT8_PER_TOKEN_HEAD>{});
       break;
     case ONECAT_KV_FP8_E4M3:
-      rel_paged_attn_general_kernel<ONECAT_KV_FP8_E4M3>
-          <<<grid, kRelThreads, 0, cu_stream>>>(
-              q_h, r_h, rp_h, desc->k_cache, desc->v_cache, desc->k_scales,
-              desc->v_scales, desc->block_table, desc->seq_lens,
-              desc->query_start_loc, g_h, sk_h, out_h, desc->num_seqs,
-              desc->num_tokens, desc->max_blocks_per_seq, desc->num_q_heads,
-              desc->num_kv_heads, desc->head_dim, desc->d_rel, desc->rel_extent,
-              desc->block_size, block_shift, desc->sliding_window,
-              desc->softmax_scale);
+      launch_general(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP8_E4M3>{});
       break;
     default:
       onecat::detail::set_last_error(

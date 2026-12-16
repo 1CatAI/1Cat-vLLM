@@ -168,6 +168,10 @@ OnecatStatus onecat_sconv_residual_forward(
     OnecatSession sess, const OnecatSconvResidualDesc* desc,
     OnecatStream stream);
 
+OnecatStatus onecat_sconv_residual_verify(
+    OnecatSession sess, const OnecatSconvResidualDesc* desc,
+    const int32_t* out_state_slots, OnecatStream stream);
+
 typedef struct OnecatSconvDynamicDesc {
   const void* input;               // [num_tokens, num_heads * head_dim] FP16
   const void* static_weight;       // [kernel_size, num_heads * head_dim] FP16 (newest tap first)
@@ -187,6 +191,11 @@ typedef struct OnecatSconvDynamicDesc {
 OnecatStatus onecat_sconv_dynamic_forward(OnecatSession sess,
                                           const OnecatSconvDynamicDesc* desc,
                                           OnecatStream stream);
+
+OnecatStatus onecat_sconv_dynamic_verify(OnecatSession sess,
+                                         const OnecatSconvDynamicDesc* desc,
+                                         const int32_t* out_state_slots,
+                                         OnecatStream stream);
 
 typedef struct OnecatAttnResStackDesc {
   const void* stack;           // Optional [num_stack, stack_stride_tokens, hidden_size] FP16

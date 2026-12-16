@@ -127,7 +127,8 @@ OnecatStatus onecat_query_backend_info(OnecatBackendInfo* out) {
                    static_cast<uint32_t>(ONECAT_CAP_FP8_EMULATED) |
                    static_cast<uint32_t>(ONECAT_CAP_LORA_BGMV) |
                    static_cast<uint32_t>(ONECAT_CAP_MOE_GEGLU) |
-                   static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE);
+                   static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE) |
+                   static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_REL_D128);
   std::snprintf(out->arch_name, sizeof(out->arch_name), "%s", "sm70");
   std::snprintf(out->backend_lib, sizeof(out->backend_lib), "%s",
                 "lib1cat_sm70.so");

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../common/sm70_common.cuh"
+#include "tq4_nc_d128.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -599,6 +600,45 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
           v3 ? make_uint2(int8x2_to_half2_div128(raw3.y, 0x4140u),
                           int8x2_to_half2_div128(raw3.y, 0x4342u))
              : z2;
+      return;
+    } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+      const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
+      const uint2 z2 = make_uint2(0u, 0u);
+      auto unpack_tq4_4bytes = [&](uint32_t raw, uint2& out_lo, uint2& out_hi) {
+        const half2 h01 = __floats2half2_rn(
+            onecat::sm70::tq4_d128::kLloydMax4[raw & 0xFu],
+            onecat::sm70::tq4_d128::kLloydMax4[(raw >> 4) & 0xFu]);
+        const half2 h23 = __floats2half2_rn(
+            onecat::sm70::tq4_d128::kLloydMax4[(raw >> 8) & 0xFu],
+            onecat::sm70::tq4_d128::kLloydMax4[(raw >> 12) & 0xFu]);
+        const half2 h45 = __floats2half2_rn(
+            onecat::sm70::tq4_d128::kLloydMax4[(raw >> 16) & 0xFu],
+            onecat::sm70::tq4_d128::kLloydMax4[(raw >> 20) & 0xFu]);
+        const half2 h67 = __floats2half2_rn(
+            onecat::sm70::tq4_d128::kLloydMax4[(raw >> 24) & 0xFu],
+            onecat::sm70::tq4_d128::kLloydMax4[(raw >> 28) & 0xFu]);
+        out_lo = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                            *reinterpret_cast<const uint32_t*>(&h23));
+        out_hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h45),
+                            *reinterpret_cast<const uint32_t*>(&h67));
+      };
+      const int32_t rows[4] = {r0, r1, r2, r3};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int32_t rr = rows[i];
+        __half* dst = s_kv + rr * 128;
+        if (s_valid[rr] != 0u) {
+          const int64_t boff = s_slot_head[rr] * (kHeadDim >> 1) + (col_off >> 1);
+          const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(base_u8 + boff));
+          uint2 u_lo, u_hi;
+          unpack_tq4_4bytes(raw, u_lo, u_hi);
+          *reinterpret_cast<uint2*>(dst + swizzle_c4(rr, c8 * 2 + 0) * 4) = u_lo;
+          *reinterpret_cast<uint2*>(dst + swizzle_c4(rr, c8 * 2 + 1) * 4) = u_hi;
+        } else {
+          *reinterpret_cast<uint2*>(dst + swizzle_c4(rr, c8 * 2 + 0) * 4) = z2;
+          *reinterpret_cast<uint2*>(dst + swizzle_c4(rr, c8 * 2 + 1) * 4) = z2;
+        }
+      }
       return;
     } else {
       const bool v0 = (s_valid[r0] != 0u);
