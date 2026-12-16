@@ -191,7 +191,74 @@ fn vision_weight_detection_across_config_declarations_and_checkpoint_tensors() {
     write_min_safetensors(&d7_pack, "visual.patch_embed.proj.weight");
     assert!(VisionModelMetadata::from_model_dirs(&d7_model, &d7_pack).has_vision_weights);
 
-    for d in [&d1, &d2, &d3, &d4, &d5, &d6, &d7_model, &d7_pack] {
+    // 8. A VL deployment serving only its generated `.1cw` pack (source safetensors gone,
+    //    config.json without vision_config) still reports vision-capable via rank0.1cw's
+    //    manifest; a text-only `.1cw` pack reports text-only (Codex review case).
+    let d8_model = temp_model_dir("cw_m");
+    let d8_vl = temp_model_dir("cw_vl");
+    let d8_text = temp_model_dir("cw_text");
+    fs::write(d8_model.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    let mut w = onecat_weights::OnecwWriter::create(
+        d8_vl.join("rank0.1cw"),
+        0,
+        1,
+        1,
+        1,
+        "Qwen2",
+        true,
+        false,
+    )
+    .unwrap();
+    w.add_tensor(
+        "visual.patch_embed.proj.weight",
+        Some(&[0u8; 32]),
+        "fp16",
+        "row_major",
+        vec![4, 4],
+        32,
+        true,
+        1.0,
+        false,
+    )
+    .unwrap();
+    w.finish().unwrap();
+    assert!(
+        VisionModelMetadata::from_model_dirs(&d8_model, &d8_vl).has_vision_weights,
+        "a .1cw pack carrying the tower must keep vision enabled"
+    );
+
+    let mut w = onecat_weights::OnecwWriter::create(
+        d8_text.join("rank0.1cw"),
+        0,
+        1,
+        1,
+        1,
+        "Qwen2",
+        true,
+        false,
+    )
+    .unwrap();
+    w.add_tensor(
+        "model.layers.0.self_attn.q_proj.weight",
+        Some(&[0u8; 32]),
+        "fp16",
+        "row_major",
+        vec![4, 4],
+        32,
+        false,
+        1.0,
+        false,
+    )
+    .unwrap();
+    w.finish().unwrap();
+    assert!(
+        !VisionModelMetadata::from_model_dirs(&d8_model, &d8_text).has_vision_weights,
+        "a .1cw pack without vision tensors must report text-only"
+    );
+
+    for d in [
+        &d1, &d2, &d3, &d4, &d5, &d6, &d7_model, &d7_pack, &d8_model, &d8_vl, &d8_text,
+    ] {
         let _ = fs::remove_dir_all(d);
     }
 }

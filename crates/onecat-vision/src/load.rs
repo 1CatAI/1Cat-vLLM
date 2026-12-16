@@ -609,19 +609,39 @@ fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value
 /// `visual.*` / `model.visual.*`, DeepSeek-V4.1-Flash-style `vision.*`); `Some(false)` when the
 /// checkpoint is readable but carries no vision tensors; `None` when the directory holds no
 /// readable safetensors checkpoint (GGUF, `.1cw`-only packs, missing) and proves nothing.
+/// Known locations of the vision patch projection across tower families (Qwen-style
+/// `visual.*` / `model.visual.*`, DeepSeek-V4.1-Flash-style `vision.*`).
+const VISION_PATCH_PROJECTION_KEYS: [&str; 3] = [
+    "visual.patch_embed.proj.weight",
+    "model.visual.patch_embed.proj.weight",
+    "vision.patch_embed.proj.weight",
+];
+
+/// Vision-tensor evidence from one directory: `Some(true)` when a vision patch projection
+/// exists, `Some(false)` when a readable weight source carries no vision tensors, `None` when
+/// the directory holds no readable weight source (proves nothing).
+///
+/// Both containers are probed: HuggingFace Safetensors checkpoints (`SafetensorsSource`) and
+/// `.1cw` packs (`rank0.1cw` manifest, header-only read), so packing away the source
+/// safetensors does not disable vision for a Qwen VL deployment.
 fn checkpoint_vision_state(dir: &Path) -> Option<bool> {
     if dir.as_os_str().is_empty() || !dir.is_dir() {
         return None;
     }
-    let sf = onecat_weights::SafetensorsSource::open(dir).ok()?;
+    if let Ok(sf) = onecat_weights::SafetensorsSource::open(dir) {
+        return Some(
+            VISION_PATCH_PROJECTION_KEYS
+                .iter()
+                .any(|k| sf.meta(k).is_some()),
+        );
+    }
+    let (_, manifest) =
+        onecat_weights::WeightArena::read_header_and_manifest(&dir.join("rank0.1cw")).ok()?;
     Some(
-        [
-            "visual.patch_embed.proj.weight",
-            "model.visual.patch_embed.proj.weight",
-            "vision.patch_embed.proj.weight",
-        ]
-        .iter()
-        .any(|k| sf.meta(k).is_some()),
+        manifest
+            .tensors
+            .iter()
+            .any(|t| VISION_PATCH_PROJECTION_KEYS.contains(&t.name.as_str())),
     )
 }
 
