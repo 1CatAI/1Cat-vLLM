@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
-use super::{ARM_MARKER_ENV, ARM_NAME_ENV, ArmCapture};
+use super::{ARM_MARKER_ENV, ARM_NAME_ENV, ArmCapture, REPLAY_MODE_ENV, ReplayMode};
 
 /// Little-endian scalar IO for capture files (unsafe-free; onecat-models is
 /// hygiene-forbidden from `unsafe`).
@@ -181,6 +181,7 @@ pub(super) fn spawn_arm_child(
     pack: &Path,
     batch_all_messages: bool,
     blend: &str,
+    replay_mode: ReplayMode,
 ) -> Result<()> {
     let exe = std::env::current_exe()?;
     let log_path = out_dir.join(format!("{arm_name}_child.log"));
@@ -191,6 +192,7 @@ pub(super) fn spawn_arm_child(
         .env("ONECAT_INKLING_TEST_OUT", out_dir)
         .env(ARM_MARKER_ENV, "1")
         .env(ARM_NAME_ENV, arm_name)
+        .env(REPLAY_MODE_ENV, replay_mode.as_str())
         .env(
             "ONECAT_INKLING2_BATCH_ALL_MESSAGES",
             if batch_all_messages { "1" } else { "0" },
