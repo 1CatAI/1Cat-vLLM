@@ -91,8 +91,20 @@ impl DeepseekV41VisionTower {
                 // Public checkpoints (e.g. DeepSeek-V4.1-Flash) ship `vision.*` + `aligner.*`
                 // tensors without a `vision_config` section; derive the tower geometry from
                 // the tensor shapes instead of silently serving text-only.
-                let Ok(sf) = SafetensorsSource::open(model_dir) else {
-                    return Ok(None);
+                let sf = match SafetensorsSource::open(model_dir) {
+                    Ok(sf) => sf,
+                    Err(err) => {
+                        // A directory with no safetensors source is a `.1cw`-only pack: skip
+                        // quietly. Safetensors shards that exist but cannot be opened must
+                        // fail startup instead of silently dropping the vision tower.
+                        if !dir_has_safetensors_shards(model_dir) {
+                            return Ok(None);
+                        }
+                        return Err(err.context(
+                            "model_dir carries safetensors shards that cannot be opened; \
+                             refusing to silently skip the DeepSeek-V4.1 vision tower",
+                        ));
+                    }
                 };
                 let discovered = DeepseekV41VisionConfig::from_checkpoint_shapes(
                     &sf,
@@ -609,6 +621,19 @@ fn run_linear(
         },
         stream,
     )
+}
+
+/// Whether `dir` contains any `*.safetensors` shard or index file (an unreadable shard set is
+/// then a hard error rather than a reason to silently skip the vision tower).
+fn dir_has_safetensors_shards(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.filter_map(std::result::Result::ok).any(|e| {
+        let name = e.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        lower.ends_with(".safetensors") || lower.ends_with(".safetensors.index.json")
+    })
 }
 
 fn load_fp16_buf(
