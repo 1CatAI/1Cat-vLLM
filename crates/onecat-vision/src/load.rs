@@ -482,15 +482,21 @@ impl VisionModelMetadata {
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
             meta.arch = VisionArch::from_config_json(&root);
             let vc = root.get("vision_config");
-            // Vision capability needs tensor evidence from the checkpoint the engine will
-            // actually load. The pack dir is probed first and is authoritative whenever it
-            // holds any readable weights (a text-only `.1cw` pack must disable vision even
-            // when the unpacked model dir still carries the tower), the model dir's
-            // safetensors are the fallback, and a `vision_config` section alone is trusted
+            // Vision capability needs tensor evidence from the source the tower is actually
+            // loaded from. Qwen/Gemma towers load from the packed arena, so the pack dir is
+            // authoritative (a text-only `.1cw` pack must disable vision even when the
+            // unpacked model dir still carries the tower); the DeepSeek-V4.1 tower is read
+            // directly from the model dir — its `vision.*` tensors never enter the `.1cw`
+            // pack — so that source wins instead. A `vision_config` section alone is trusted
             // only while neither directory proves anything (`.1cw`-only deployment with the
             // source safetensors already deleted).
+            let (primary, secondary) = if meta.arch == VisionArch::DeepSeekVl {
+                (model_dir, pack_dir)
+            } else {
+                (pack_dir, model_dir)
+            };
             let active =
-                checkpoint_vision_state(pack_dir).or_else(|| checkpoint_vision_state(model_dir));
+                checkpoint_vision_state(primary).or_else(|| checkpoint_vision_state(secondary));
             meta.has_vision_weights = active.unwrap_or(vc.is_some());
             if let Some(p) = vc.and_then(|v| v.get("patch_size")).and_then(Value::as_u64)
                 && p > 0
@@ -611,10 +617,15 @@ fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value
 /// readable safetensors checkpoint (GGUF, `.1cw`-only packs, missing) and proves nothing.
 /// Known locations of the vision patch projection across tower families (Qwen-style
 /// `visual.*` / `model.visual.*`, DeepSeek-V4.1-Flash-style `vision.*`).
-const VISION_PATCH_PROJECTION_KEYS: [&str; 3] = [
+const VISION_PATCH_PROJECTION_KEYS: [&str; 7] = [
     "visual.patch_embed.proj.weight",
     "model.visual.patch_embed.proj.weight",
     "vision.patch_embed.proj.weight",
+    // Gemma 4 Unified path: `Gemma4UnifiedEmbedder::from_arena` consumes these two.
+    "vision_embedder.patch_dense.weight",
+    "model.vision_embedder.patch_dense.weight",
+    "embed_vision.embedding_projection.weight",
+    "model.embed_vision.embedding_projection.weight",
 ];
 
 /// Vision-tensor evidence from one directory: `Some(true)` when a vision patch projection
@@ -623,10 +634,25 @@ const VISION_PATCH_PROJECTION_KEYS: [&str; 3] = [
 ///
 /// Both containers are probed: HuggingFace Safetensors checkpoints (`SafetensorsSource`) and
 /// `.1cw` packs (`rank0.1cw` manifest, header-only read), so packing away the source
-/// safetensors does not disable vision for a Qwen VL deployment.
+/// safetensors does not disable vision for a Qwen VL deployment. When a directory holds both,
+/// the `.1cw` rank pack wins: that is the container `WeightArena::load_rank` actually loads,
+/// so a stale source checkpoint sitting beside an active text-only pack must not re-enable
+/// vision.
 fn checkpoint_vision_state(dir: &Path) -> Option<bool> {
     if dir.as_os_str().is_empty() || !dir.is_dir() {
         return None;
+    }
+    let rank_pack = dir.join("rank0.1cw");
+    if rank_pack.is_file() {
+        // A present-but-unreadable pack proves nothing; the loader would fail on it anyway.
+        let (_, manifest) =
+            onecat_weights::WeightArena::read_header_and_manifest(&rank_pack).ok()?;
+        return Some(
+            manifest
+                .tensors
+                .iter()
+                .any(|t| VISION_PATCH_PROJECTION_KEYS.contains(&t.name.as_str())),
+        );
     }
     if let Ok(sf) = onecat_weights::SafetensorsSource::open(dir) {
         return Some(
@@ -635,14 +661,7 @@ fn checkpoint_vision_state(dir: &Path) -> Option<bool> {
                 .any(|k| sf.meta(k).is_some()),
         );
     }
-    let (_, manifest) =
-        onecat_weights::WeightArena::read_header_and_manifest(&dir.join("rank0.1cw")).ok()?;
-    Some(
-        manifest
-            .tensors
-            .iter()
-            .any(|t| VISION_PATCH_PROJECTION_KEYS.contains(&t.name.as_str())),
-    )
+    None
 }
 
 fn bind_ln(arena: &WeightArena, prefix: &str) -> Result<VisionLayerNormWeights> {

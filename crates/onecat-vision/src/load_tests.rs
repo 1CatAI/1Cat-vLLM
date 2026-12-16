@@ -297,9 +297,90 @@ fn vision_weight_detection_across_config_declarations_and_checkpoint_tensors() {
         "the active text-only pack must override the VL model dir checkpoint"
     );
 
+    // 10. The DeepSeek-V4.1 tower is loaded straight from the model dir (its `vision.*`
+    //     tensors never enter the `.1cw` pack), so a text-only pack must NOT disable
+    //     vision for it: the model-dir source is probed first (Codex re-review case).
+    let d10_model = temp_model_dir("dsv41_m");
+    let d10_pack = temp_model_dir("dsv41_p");
+    fs::write(
+        d10_model.join("config.json"),
+        r#"{"model_type":"deepseek_v4_1_flash"}"#,
+    )
+    .unwrap();
+    write_min_safetensors(&d10_model, "vision.patch_embed.proj.weight");
+    let mut w = onecat_weights::OnecwWriter::create(
+        d10_pack.join("rank0.1cw"),
+        0,
+        1,
+        1,
+        1,
+        "Qwen2",
+        true,
+        false,
+    )
+    .unwrap();
+    w.add_tensor(
+        "model.layers.0.self_attn.q_proj.weight",
+        Some(&[0u8; 32]),
+        "fp16",
+        "row_major",
+        vec![4, 4],
+        32,
+        false,
+        1.0,
+        false,
+    )
+    .unwrap();
+    w.finish().unwrap();
+    assert!(
+        VisionModelMetadata::from_model_dirs(&d10_model, &d10_pack).has_vision_weights,
+        "the DeepSeek tower loads from the model dir, so its vision tensors win over the text-only pack"
+    );
+
+    // 11. Gemma 4 Unified vision weights are detected through their own tensor names.
+    let d11 = temp_model_dir("gemma4");
+    fs::write(d11.join("config.json"), r#"{"model_type":"gemma4"}"#).unwrap();
+    write_min_safetensors(&d11, "vision_embedder.patch_dense.weight");
+    assert!(VisionModelMetadata::from_model_dirs(&d11, &d11).has_vision_weights);
+
+    // 12. A directory holding both a `.1cw` rank pack and the source safetensors follows
+    //     the loader: `WeightArena::load_rank` consumes rank0.1cw, so a text-only pack
+    //     beside a stale VL checkpoint still reports text-only.
+    let d12 = temp_model_dir("mixed");
+    fs::write(d12.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    write_min_safetensors(&d12, "visual.patch_embed.proj.weight");
+    let mut w = onecat_weights::OnecwWriter::create(
+        d12.join("rank0.1cw"),
+        0,
+        1,
+        1,
+        1,
+        "Qwen2",
+        true,
+        false,
+    )
+    .unwrap();
+    w.add_tensor(
+        "model.layers.0.self_attn.q_proj.weight",
+        Some(&[0u8; 32]),
+        "fp16",
+        "row_major",
+        vec![4, 4],
+        32,
+        false,
+        1.0,
+        false,
+    )
+    .unwrap();
+    w.finish().unwrap();
+    assert!(
+        !VisionModelMetadata::from_model_dirs(&d12, &d12).has_vision_weights,
+        "the rank pack is the container the loader actually reads"
+    );
+
     for d in [
         &d1, &d2, &d3, &d4, &d5, &d6, &d7_model, &d7_pack, &d8_model, &d8_vl, &d8_text, &d9_model,
-        &d9_pack,
+        &d9_pack, &d10_model, &d10_pack, &d11, &d12,
     ] {
         let _ = fs::remove_dir_all(d);
     }
