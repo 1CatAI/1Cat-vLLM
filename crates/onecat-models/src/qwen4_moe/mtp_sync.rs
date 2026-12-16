@@ -162,7 +162,7 @@ impl Qwen4MoeRank {
             (
                 active_k.clamp(1, df.shared.steps) + 1,
                 df.ver_slot_ptr(1),
-                df.ver_slot_ptr(2),
+                df.sync_slots(),
             )
         };
         let num_tokens = (bucket_size * k1) as i32;
@@ -188,12 +188,19 @@ impl Qwen4MoeRank {
         } else {
             DevicePtr::from_buf(&self.step_io.d_positions)
         };
+        let slots = if let Some(df) = &mut self.dflash2
+            && let Some(r) = &mut df.ring
+        {
+            r.prefill(input, &self.shared.gdn_pool, df.shared.max_batch, stream)?
+        } else {
+            DevicePtr::from_buf(&self.step_io.d_slot_mapping)
+        };
         self.populate_dflash2_context_kv(
             sess,
             input.num_tokens,
             input.max_q_len,
             pos_ptr,
-            DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            slots,
             stream,
         )
     }
@@ -236,7 +243,7 @@ impl Qwen4MoeRank {
         } else {
             df.ver_slot_ptr(1)
         };
-        let slot_ptr = df.ver_slot_ptr(2);
+        let slot_ptr = df.sync_slots();
         let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, verified_k, max_k);
         if !self.has_rope_pos_delta && sync.bucket_size == Some(eff_b) && graph_cache.has(sync_key)
         {

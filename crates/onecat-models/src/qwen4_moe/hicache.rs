@@ -11,7 +11,7 @@ use super::Qwen4MoeRank;
 pub(super) const PLE_NGRAM_SLOT_BYTES: usize = std::mem::size_of::<[i64; 2]>();
 
 /// Contiguous L2 CPU HiCache host-buffer byte layout for one Qwen4-MoE recurrent slot:
-/// `[gdn_pool | qsa_raw_k_rings | ple_conv_state | ple_ngram_ctx]`.
+/// `[gdn_pool | qsa_raw_k_rings | ple_conv_state | ple_ngram_ctx | draft window]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Qwen4RecurrentHostLayout {
     pub(super) gdn_bytes: usize,
@@ -154,14 +154,16 @@ impl Qwen4MoeRank {
             Some(ple) => (true, ple.conv_slot_bytes),
             None => (false, 0),
         };
-        Qwen4RecurrentHostLayout::new(
+        let mut layout = Qwen4RecurrentHostLayout::new(
             sh.gdn_pool.host_bytes_per_slot(),
             sh.has_qsa_indexer,
             sh.qsa_raw_k_rings.len(),
             sh.qsa_ring_slot_bytes,
             has_ple,
             ple_conv_slot_bytes,
-        )
+        );
+        layout.total_bytes += self.draft_snapshot_bytes();
+        layout
     }
 
     #[inline]
@@ -541,6 +543,13 @@ impl Qwen4MoeRank {
             );
         }
 
+        self.draft_host_copy(
+            slot,
+            layout.total_bytes,
+            Some(dst_host_buf),
+            None,
+            dma_stream,
+        )?;
         ops_mem::event_record(done_event, dma_stream)?;
         Ok(layout.total_bytes)
     }
@@ -636,6 +645,13 @@ impl Qwen4MoeRank {
             ple.set_ctx(slot as i32, restored_ctx);
         }
 
+        self.draft_host_copy(
+            slot,
+            layout.total_bytes,
+            None,
+            Some(src_host_buf),
+            dma_stream,
+        )?;
         ops_mem::event_record(done_event, dma_stream)?;
         Ok(layout.total_bytes)
     }

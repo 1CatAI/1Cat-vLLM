@@ -327,6 +327,7 @@ pub(super) struct DFlash2LayerWeights {
 /// Shared immutable weights + disjoint-block context KV caches for Qwen4 DFlash2
 /// (`Send + Sync`, shared via `Arc<Qwen4DFlash2Shared>` between Main Path and Prefill Lane).
 pub(super) struct Qwen4DFlash2Shared {
+    pub(super) kv_blocks: usize,
     pub(super) steps: usize,
     pub(super) max_batch: usize,
     pub(super) num_layers: usize,
@@ -420,6 +421,7 @@ pub(super) struct Qwen4DFlash2CtxScratchRef<'a> {
 }
 
 pub(super) struct DFlash2State {
+    pub(super) ring: Option<super::dflash2_ring::Ring>,
     pub(super) shared: Arc<Qwen4DFlash2Shared>,
 
     // Aux hidden capture buffers during target forward ([max_step_tokens, hidden_size])
@@ -480,6 +482,20 @@ pub(super) struct DFlash2State {
 }
 
 impl DFlash2State {
+    // Slot 13 is private to draft sync. The next draft DMA can overwrite its own
+    // metadata while the previous round is still committing target features.
+    pub(super) fn sync_slots(&self) -> DevicePtr {
+        self.ver_slot_ptr(if self.ring.is_some() { 13 } else { 2 })
+    }
+    pub(super) fn verify_slots(&self, rope: bool) -> usize {
+        if self.ring.is_some() {
+            14
+        } else if rope {
+            13
+        } else {
+            12
+        }
+    }
     // Draft slab slots: 0=tokens, 1=positions, 2=slots, 3=seq_lens, 4=q_start
     #[inline]
     pub(super) fn df_slot_ptr(&self, slot: usize) -> DevicePtr {

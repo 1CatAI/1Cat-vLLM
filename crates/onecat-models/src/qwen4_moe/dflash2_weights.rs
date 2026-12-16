@@ -32,6 +32,7 @@ pub(super) fn init_dflash2_state(
     kv_codec: KvCodecKind,
     max_pos: usize,
     total_kv_blocks: usize,
+    layout: Option<super::dflash2_ring::Layout>,
     max_step_tokens: usize,
     max_batch: usize,
     max_blocks_per_seq_cap: usize,
@@ -199,8 +200,9 @@ pub(super) fn init_dflash2_state(
     )?;
 
     // DFlash2 KV cache honors Qwen4's active KV codec (FP16, FP8_E4M3, or INT8 with packed scales).
+    let total_kv_blocks = layout.map_or(total_kv_blocks, |l| l.blocks());
     let df_kv_codec = kv_codec;
-    let (df_kv_bytes, _df_scale_off, df_scale_bytes) = super::buffers::df_kv_buffer_layout(
+    let (df_kv_bytes, df_scale_off, df_scale_bytes) = super::buffers::df_kv_buffer_layout(
         total_kv_blocks,
         block_size as usize,
         df_local_kv as usize,
@@ -256,7 +258,7 @@ pub(super) fn init_dflash2_state(
     for i in 0..df_max_batch {
         h_df_meta_slab[3 * meta_slot_elems + i] = 1;
     }
-    let mut h_ver_meta_slab = PinnedBuf::filled(13 * meta_slot_elems, 0i32)?;
+    let mut h_ver_meta_slab = PinnedBuf::filled(14 * meta_slot_elems, 0i32)?;
     for i in 0..df_max_batch {
         h_ver_meta_slab[3 * meta_slot_elems + i] = 1;
         h_ver_meta_slab[7 * meta_slot_elems + i] = dummy_gdn_slot;
@@ -337,6 +339,7 @@ pub(super) fn init_dflash2_state(
     })?;
 
     let shared = Arc::new(Qwen4DFlash2Shared {
+        kv_blocks: total_kv_blocks,
         steps: df_steps,
         max_batch: df_max_batch,
         num_layers: df_num_layers,
@@ -392,6 +395,26 @@ pub(super) fn init_dflash2_state(
     // Keyed by 2D `spec_graph_key(0, bucket, k, max_k)` so `max_bucket = 0` allows secondary k tiers.
     let graph_policy = GraphBucketPolicy::priority_eager_with_lazy(0);
     Ok(DFlash2State {
+        ring: layout
+            .map(|l| {
+                let head_count = block_size as usize * df_local_kv as usize;
+                let data = head_count * df_head_dim as usize * kv_codec.bytes_per_elem_x2() / 2;
+                let scale = if kv_codec.has_scales() {
+                    head_count * 4
+                } else {
+                    0
+                };
+                super::dflash2_ring::Ring::alloc(
+                    sess,
+                    l,
+                    df_max_batch,
+                    [(0, data), (df_scale_off, scale)],
+                    bt_cap,
+                    max_step_tokens,
+                    stream,
+                )
+            })
+            .transpose()?,
         shared,
         d_aux_taps,
         d_aux_cat,
@@ -400,7 +423,7 @@ pub(super) fn init_dflash2_state(
         meta_slot_elems,
         d_df_meta_slab: sess.alloc_zeroed(5 * meta_slot_elems * 4, stream)?,
         h_df_meta_slab,
-        d_ver_meta_slab: sess.alloc_zeroed(13 * meta_slot_elems * 4, stream)?,
+        d_ver_meta_slab: sess.alloc_zeroed(14 * meta_slot_elems * 4, stream)?,
         h_ver_meta_slab,
         short_verify_graphs: BucketedGraphRunner::new(sess, 0, graph_policy.clone())?,
         verify_l0_graphs: BucketedGraphRunner::new(sess, 0, graph_policy.clone())?,

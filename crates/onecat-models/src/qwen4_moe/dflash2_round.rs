@@ -129,6 +129,15 @@ impl Qwen4MoeRank {
                 stream
             };
 
+            if let Some(r) = &mut df.ring {
+                r.draft(
+                    Some(round),
+                    dst_stride,
+                    k1,
+                    &mut df.h_df_meta_slab[2 * s..2 * s + eff_b * k1],
+                    upload_stream,
+                )?;
+            }
             df.d_df_meta_slab
                 .copy_from_host_slice(&df.h_df_meta_slab[..5 * s], upload_stream)?;
 
@@ -255,8 +264,10 @@ impl Qwen4MoeRank {
 
                 // Upload `d_ver_meta_slab` on `copy_stream` once prior round's MTP_SYNC finishes.
                 ops_mem::stream_wait_event(copy_stream, &df.ver_meta_safe_ev)?;
-                df.d_ver_meta_slab
-                    .copy_from_host_slice(&df.h_ver_meta_slab[..12 * s], copy_stream)?;
+                df.d_ver_meta_slab.copy_from_host_slice(
+                    &df.h_ver_meta_slab[..df.verify_slots(false) * s],
+                    copy_stream,
+                )?;
                 df.ver_meta_h2d_done_ev.record(copy_stream)?;
 
                 // Queue Layer-0 Verify (includes captured scatter) directly behind Draft on `stream` (ZERO host bubble!).
@@ -393,7 +404,7 @@ impl Qwen4MoeRank {
                     )?;
                 }
 
-                let slab_slots = if has_rope_delta { 13 } else { 12 };
+                let slab_slots = df.verify_slots(has_rope_delta);
                 df.d_ver_meta_slab
                     .copy_from_host_slice(&df.h_ver_meta_slab[..slab_slots * s], stream)?;
             }
@@ -497,7 +508,7 @@ impl Qwen4MoeRank {
                 } else {
                     df.ver_slot_ptr(1)
                 };
-                (p, df.ver_slot_ptr(2))
+                (p, df.sync_slots())
             };
             self.populate_dflash2_context_kv(
                 sess,
@@ -604,6 +615,10 @@ fn fill_verify_meta_slab(
             df.h_ver_meta_slab[11 * s + i * k1 + j] = dummy_gdn_slot;
             df.h_ver_meta_slab[12 * s + i * k1 + j] = j as i32;
         }
+    }
+    if df.ring.is_some() {
+        df.h_ver_meta_slab[13 * s..13 * s + eff_b * k1]
+            .copy_from_slice(&df.h_df_meta_slab[2 * s..2 * s + eff_b * k1]);
     }
     df.h_ver_meta_slab[6 * s + eff_b] = (eff_b * k1) as i32;
 }

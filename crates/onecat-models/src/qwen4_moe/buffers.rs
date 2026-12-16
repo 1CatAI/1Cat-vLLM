@@ -129,6 +129,7 @@ pub(super) fn df_kv_buffer_layout(
 }
 
 pub(super) struct KvAndGdnCaches {
+    pub df_ring: Option<super::dflash2_ring::Layout>,
     pub(super) workspace_bytes: usize,
     pub(super) qsa_ring_slot_bytes: usize,
     pub(super) kv_arena: PagedKvArena,
@@ -454,7 +455,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     } else {
         0
     };
-    let budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+    let mut budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
         arena_bytes: arena.manifest.arena_bytes as usize,
         tp_size,
@@ -491,6 +492,41 @@ pub(super) fn alloc_kv_and_gdn_caches(
         prefill_lane_reserve_bytes,
         min_kv_tokens_for_ctx: plan.max_context,
     });
+    // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
+    // with context when a rank owns an independent per-sequence draft window.
+    let df_ring = df_meta_early
+        .and_then(|m| {
+            if plan.prefill_lane.enabled
+                || plan.pp_size != 1
+                || !has_qsa_indexer
+                || num_gdn_layers == 0
+            {
+                return None;
+            }
+            super::dflash2_ring::Layout::new(
+                *m.get(10)?,
+                block_size as usize,
+                spec_rbuf_nmax + phys_gdn_slots + 1 + budget.prefix_gdn_slots,
+                spec_steps,
+            )
+        })
+        .filter(|r| r.blocks() < budget.total_kv_blocks);
+    if let Some(r) = df_ring {
+        let table_bytes = spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
+        let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
+        budget.avail_kv_bytes = budget.avail_kv_bytes.saturating_sub(reserved);
+        budget.total_per_block -= df_kv_per_block;
+        budget.total_kv_blocks = (budget.avail_kv_bytes / budget.total_per_block)
+            .min(i32::MAX as usize / block_size as usize - 1);
+        if rank == 0 {
+            info!(
+                window = r.window,
+                draft_blocks = r.blocks(),
+                reserved,
+                "DFlash2 sliding KV ring"
+            );
+        }
+    }
     let workspace_bytes = budget.workspace_bytes;
     let total_kv_blocks = onecat_plan::VramBudget::require_blocks(budget.total_kv_blocks, 64)?;
     if rank == 0 {
@@ -562,6 +598,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     }
 
     Ok(KvAndGdnCaches {
+        df_ring,
         workspace_bytes,
         qsa_ring_slot_bytes,
         kv_arena,

@@ -418,6 +418,17 @@ pub trait ModelRunner: Send {
         bail!("MTP sync forward not supported by this model runner")
     }
 
+    /// Restore before and snapshot after the draft consumes the target's prefill taps.
+    fn draft_prefix_sync(
+        &self,
+        _input: &StepInput,
+        _copies: &[(i32, i32)],
+        _restore: bool,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Populates MTP KV cache after a target prefill chunk and saves `m_{L-1}` + `draft_0`
     /// for every sequence that finished prefill on this step.
     fn mtp_prefill_sync(
