@@ -137,7 +137,8 @@ fn temp_model_dir(tag: &str) -> std::path::PathBuf {
 fn vision_weight_detection_across_config_declarations_and_checkpoint_tensors() {
     use std::fs;
 
-    // 1. config.json with a vision_config section declares a VL model.
+    // 1. config.json with a vision_config section and no readable safetensors checkpoint
+    //    (e.g. a `.1cw`-only pack): the declaration stays authoritative.
     let d1 = temp_model_dir("vc");
     fs::write(
         d1.join("config.json"),
@@ -168,9 +169,14 @@ fn vision_weight_detection_across_config_declarations_and_checkpoint_tensors() {
     write_min_safetensors(&d4, "model.visual.patch_embed.proj.weight");
     assert!(VisionModelMetadata::from_model_dirs(&d4, &d4).has_vision_weights);
 
-    // 5. A checkpoint without any vision tensor stays text-only.
+    // 5. A checkpoint without any vision tensor stays text-only — even when config.json
+    //    still declares a vision_config section (text-only checkpoint retaining a VL config).
     let d5 = temp_model_dir("plain");
-    fs::write(d5.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    fs::write(
+        d5.join("config.json"),
+        r#"{"model_type":"qwen3_5","vision_config":{"model_type":"qwen3_5_vision"}}"#,
+    )
+    .unwrap();
     write_min_safetensors(&d5, "model.layers.0.self_attn.q_proj.weight");
     assert!(!VisionModelMetadata::from_model_dirs(&d5, &d5).has_vision_weights);
 
@@ -178,7 +184,14 @@ fn vision_weight_detection_across_config_declarations_and_checkpoint_tensors() {
     let d6 = temp_model_dir("noconfig");
     assert!(!VisionModelMetadata::from_model_dirs(&d6, &d6).has_vision_weights);
 
-    for d in [&d1, &d2, &d3, &d4, &d5, &d6] {
+    // 7. Vision tensors in the pack dir are detected through a text-only model dir config.
+    let d7_model = temp_model_dir("pack_m");
+    let d7_pack = temp_model_dir("pack_p");
+    fs::write(d7_model.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    write_min_safetensors(&d7_pack, "visual.patch_embed.proj.weight");
+    assert!(VisionModelMetadata::from_model_dirs(&d7_model, &d7_pack).has_vision_weights);
+
+    for d in [&d1, &d2, &d3, &d4, &d5, &d6, &d7_model, &d7_pack] {
         let _ = fs::remove_dir_all(d);
     }
 }

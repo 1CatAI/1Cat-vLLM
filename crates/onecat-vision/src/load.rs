@@ -482,9 +482,16 @@ impl VisionModelMetadata {
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
             meta.arch = VisionArch::from_config_json(&root);
             let vc = root.get("vision_config");
-            meta.has_vision_weights = vc.is_some()
-                || checkpoint_has_vision_weights(model_dir)
-                || checkpoint_has_vision_weights(pack_dir);
+            // Vision capability needs tensor evidence: a `vision_config` section alone is only
+            // trusted while no readable safetensors checkpoint contradicts it (a text-only
+            // checkpoint that retained a VL config.json must still report text-only), and a
+            // `.1cw`-only pack with no readable checkpoint keeps the declaration authoritative.
+            let probed = [
+                checkpoint_vision_state(model_dir),
+                checkpoint_vision_state(pack_dir),
+            ];
+            meta.has_vision_weights =
+                probed.contains(&Some(true)) || (vc.is_some() && !probed.contains(&Some(false)));
             if let Some(p) = vc.and_then(|v| v.get("patch_size")).and_then(Value::as_u64)
                 && p > 0
             {
@@ -597,24 +604,25 @@ fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value
     None
 }
 
-/// Whether `dir` is a HuggingFace Safetensors checkpoint carrying a vision patch projection
-/// tensor under any known tower prefix: Qwen-style `visual.*` / `model.visual.*`, or
-/// DeepSeek-V4.1-Flash-style `vision.*`. Non-safetensors directories (GGUF, `.1cw` packs) and
-/// directories without vision tensors report `false` without erroring.
-fn checkpoint_has_vision_weights(dir: &Path) -> bool {
+/// Vision-tensor evidence from one directory's HuggingFace Safetensors checkpoint:
+/// `Some(true)` when a patch projection tensor exists under any known tower prefix (Qwen-style
+/// `visual.*` / `model.visual.*`, DeepSeek-V4.1-Flash-style `vision.*`); `Some(false)` when the
+/// checkpoint is readable but carries no vision tensors; `None` when the directory holds no
+/// readable safetensors checkpoint (GGUF, `.1cw`-only packs, missing) and proves nothing.
+fn checkpoint_vision_state(dir: &Path) -> Option<bool> {
     if dir.as_os_str().is_empty() || !dir.is_dir() {
-        return false;
+        return None;
     }
-    let Ok(sf) = onecat_weights::SafetensorsSource::open(dir) else {
-        return false;
-    };
-    [
-        "visual.patch_embed.proj.weight",
-        "model.visual.patch_embed.proj.weight",
-        "vision.patch_embed.proj.weight",
-    ]
-    .iter()
-    .any(|k| sf.meta(k).is_some())
+    let sf = onecat_weights::SafetensorsSource::open(dir).ok()?;
+    Some(
+        [
+            "visual.patch_embed.proj.weight",
+            "model.visual.patch_embed.proj.weight",
+            "vision.patch_embed.proj.weight",
+        ]
+        .iter()
+        .any(|k| sf.meta(k).is_some()),
+    )
 }
 
 fn bind_ln(arena: &WeightArena, prefix: &str) -> Result<VisionLayerNormWeights> {
