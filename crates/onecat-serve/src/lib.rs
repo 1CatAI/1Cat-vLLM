@@ -15,6 +15,7 @@ pub mod lora_api;
 mod media_parse;
 pub mod media_policy;
 pub mod metrics;
+mod metrics_spec;
 pub mod openai;
 mod openai_completion_stream;
 mod openai_multi_stream;

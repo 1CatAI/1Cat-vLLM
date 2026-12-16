@@ -54,12 +54,39 @@ fn test_metrics_counters_and_prometheus_output() {
         hicache_prefetches: 22,
         gpu_step_in_flight: true,
         gpu_step_tokens: 4096,
+        spec: onecat_engine::SpecTelemetryStats {
+            spec_batch_rounds: 20,
+            draft_proposed: 100,
+            draft_accepted: 80,
+            verified_tokens: 120,
+            delivered_tokens: 62,
+            trimmed_tokens: 18,
+            spec_round_wall_us: 400_000,
+            rounds_by_k: [0, 2, 4, 6, 8, 0, 0, 0],
+            regular_decode_steps: 50,
+            regular_decode_tokens: 50,
+            regular_decode_wall_us: 750_000,
+            ..onecat_engine::SpecTelemetryStats::default()
+        },
         ..EngineStats::default()
     };
     let body = render_prometheus_with_serve(&stats, Some(&metrics), "qwen4-moe");
     assert!(body.contains("onecat_gpu_step_in_flight{model=\"qwen4-moe\"} 1"));
     assert!(body.contains("onecat_gpu_step_tokens{model=\"qwen4-moe\"} 4096"));
     assert!(body.contains("onecat_spec_decode_avg_accept_length{model=\"qwen4-moe\"} 2.9000"));
+    // RSI-0049 speculative-decode telemetry: token flow, ratios, wall time, width distribution
+    // and the regular-decode baseline.
+    assert!(body.contains("onecat_spec_decode_draft_tokens_total{model=\"qwen4-moe\"} 100"));
+    assert!(body.contains("onecat_spec_decode_draft_accepted_total{model=\"qwen4-moe\"} 80"));
+    assert!(body.contains("onecat_spec_decode_verified_tokens_total{model=\"qwen4-moe\"} 120"));
+    assert!(body.contains("onecat_spec_decode_delivered_tokens_total{model=\"qwen4-moe\"} 62"));
+    assert!(body.contains("onecat_spec_decode_trimmed_tokens_total{model=\"qwen4-moe\"} 18"));
+    assert!(body.contains("onecat_spec_decode_accept_ratio{model=\"qwen4-moe\"} 0.800000"));
+    assert!(body.contains("onecat_spec_decode_avg_round_seconds{model=\"qwen4-moe\"} 0.020000"));
+    assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"4\"} 8"));
+    assert!(body.contains("onecat_regular_decode_steps_total{model=\"qwen4-moe\"} 50"));
+    assert!(body.contains("onecat_regular_decode_tokens_total{model=\"qwen4-moe\"} 50"));
+    assert!(body.contains("onecat_regular_decode_avg_step_seconds{model=\"qwen4-moe\"} 0.015000"));
     assert!(body.contains("onecat_prefix_cache_hit_ratio{model=\"qwen4-moe\"} 0.800000"));
     assert!(body.contains("onecat_prefix_cache_cached_tokens_total{model=\"qwen4-moe\"} 96"));
     assert!(body.contains("onecat_prefix_cache_hit_rate{model=\"qwen4-moe\"} 0.500000"));

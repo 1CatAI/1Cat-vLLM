@@ -559,6 +559,8 @@ pub fn render_prometheus_with_serve(
         hicache_l2_bytes,
     );
 
+    super::metrics_spec::append_spec_telemetry(&mut out, &escaped, &stats.spec);
+
     if let Some(m) = serve {
         let ttft_cnt = m.ttft_count.load(Ordering::Relaxed);
         let ttft_sum_s = m.ttft_sum_us.load(Ordering::Relaxed) as f64 / 1e6;
