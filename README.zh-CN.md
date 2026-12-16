@@ -1298,7 +1298,7 @@ LongBench: 44.740
 
 表中换算使用约 3.9 个产出 token/DSpark 轮，各档的实际接受率有所不同。PR 另报告 1K、C64 为 **1809 tok/s** 总吞吐，单请求 HumanEval 为 **249 tok/s**。源码构建的测试还记录 **GSM8K 297/300**、**MMLU 349/400**、16K/128K/512K 的大海捞针 **9/9**，以及 20 分钟压力测试 **722 个请求、0 错误**。并发与单请求的 token 输出可能不同。 [PR 测试](https://github.com/1CatAI/1Cat-vLLM/pull/1482) · [发布启动报告](http://156.226.174.161:48152/1.5.3/#launch)
 
-按 [C4140 handoff](benchmarks/deepseek_v41/native/HANDOFF.md) 在每个节点构建原生扩展，准备 checkpoint、Engram 数据和 DSpark 草稿。长上下文 YAML 见发布报告。启动前按集群实际情况设置模型路径、主节点地址、节点 IP、NCCL 网卡和 CPU 亲和性。标签中的 [run_pp4.sh](benchmarks/deepseek_v41/native/run_pp4.sh) 包含 C4140 专用路径与地址。适配脚本后，依次启动 rank 3、2、1、0，rank 0 为 API 节点。
+在每个节点构建原生扩展，准备 checkpoint、Engram 数据和 DSpark 草稿。V1 时代的 C4140 handoff 笔记已随 V1 归档移出代码树；V2 下可用 `onecat engram --model <checkpoint> --out <目录>` 直接从 checkpoint 生成 Engram 侧车，完整 PP4×TP4 流程见 [docs/sm70_deployment_guide.md](docs/sm70_deployment_guide.md) 第三节。长上下文 YAML 见发布报告。启动前按集群实际情况设置模型路径、主节点地址、节点 IP、NCCL 网卡和 CPU 亲和性。V1 树中标签内的 `run_pp4.sh` 含 C4140 专用路径与地址。适配脚本后，依次启动 rank 3、2、1、0，rank 0 为 API 节点。
 
 ```bash
 export V41_CONFIG="$HOME/v41/serve-native-pp4-long.yaml"

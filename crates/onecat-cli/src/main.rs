@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
+// 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | engram | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
 
 mod audit_ptx;
 mod bench;
@@ -7,6 +7,7 @@ mod bench_report;
 mod cache_cmd;
 mod cli_args;
 mod doctor;
+mod engram_cmd;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -33,6 +34,7 @@ use crate::cli_args::{
     resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
 };
 use crate::doctor::run_doctor;
+use crate::engram_cmd::run_engram;
 use crate::preflight::{PreflightInput, preflight_model_and_overlays, resolve_preflight_plan};
 use crate::verify_ci::{VerifyArgs, run_verify};
 
@@ -55,6 +57,12 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
+        Commands::Engram {
+            model,
+            out,
+            layers,
+            no_verify,
+        } => run_engram(&model, &out, &layers, no_verify),
         Commands::Pack {
             model,
             out,
