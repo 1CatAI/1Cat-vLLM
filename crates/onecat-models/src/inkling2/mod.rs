@@ -8,6 +8,8 @@ mod dspark_load;
 mod dspark_markov;
 mod forward;
 mod hicache;
+mod loop_blend;
+mod loop_blend_mode;
 mod loop_ctrl;
 mod moe;
 mod rel_attn;
@@ -37,6 +39,9 @@ use crate::blocks::{
 
 use self::attn_res::AttnResStackState;
 use self::dspark_load::Inkling2DSparkState;
+use self::loop_blend_mode::{
+    LoopBlendMode, effective_loop_blend_mode, loop_blend_buffer_plan, resolve_loop_blend_mode,
+};
 use self::swa_ring::SwaRingManager;
 use self::types::{AttnResBlend, Inkling2LayerWeights, LoopConfig, SConvStateStorage};
 use self::weights::resolve_weights;
@@ -114,6 +119,7 @@ pub struct Inkling2Rank {
     pub(super) d_ctrl_pair: DeviceBuffer,
     pub(super) d_ctrl_mid: DeviceBuffer,
     pub(super) d_ctrl_gf: DeviceBuffer,
+    loop_blend_mode: LoopBlendMode,
     pub(super) d_rel_k_in: DeviceBuffer,
     pub(super) d_rel_v_in: DeviceBuffer,
     pub(super) d_rel_r: DeviceBuffer,
@@ -496,13 +502,27 @@ impl Inkling2Rank {
             .loop_cfg
             .as_ref()
             .map_or(0, |lc| lc.gate_rank as usize);
-        let d_ctrl_pair = sess.alloc_buffer(if has_loop { 2 * hidden_buf_bytes } else { 0 })?;
+        // Sub-step 1B (ref only): resolve the loop-blend mode before scratch allocation so
+        // each mode allocates only its own buffer layout (a fallback never reads the other
+        // mode's buffers). `ref` reuses existing C ABI entry points, so this is ABI-neutral.
+        let requested_loop_mode = if has_loop {
+            resolve_loop_blend_mode()
+        } else {
+            LoopBlendMode::Legacy
+        };
+        let loop_blend_mode =
+            effective_loop_blend_mode(has_loop, requested_loop_mode, hidden_size, gate_rank);
+        let blend_plan = loop_blend_buffer_plan(has_loop, loop_blend_mode, hidden_buf_bytes);
+        let d_ctrl_pair = sess.alloc_buffer(blend_plan.pair_bytes)?;
         let d_ctrl_mid = sess.alloc_buffer(if has_loop {
-            max_step_tokens * gate_rank * 2
+            max_step_tokens * gate_rank * blend_plan.mid_streams * 2
         } else {
             0
         })?;
-        let d_ctrl_gf = sess.alloc_buffer(if has_loop { 4 * hidden_buf_bytes } else { 0 })?;
+        let d_ctrl_gf = sess.alloc_buffer(blend_plan.gf_bytes)?;
+        let loop_blend_mid_bytes = d_ctrl_mid.len();
+        let loop_blend_scratch_bytes =
+            blend_plan.pair_bytes + loop_blend_mid_bytes + blend_plan.gf_bytes;
 
         let d_rel_k_in = sess.alloc_buffer(
             if resolved.has_separate_qkv_norms && attn_res_stack.is_none() {
@@ -619,6 +639,16 @@ impl Inkling2Rank {
 
         ops_mem::stream_sync(stream)?;
 
+        // Sub-step 1A/1B scratch budget: make the allocated loop-blend and batched
+        // pass-message scratch plus the post-load KV capacity explicit per rank so the
+        // memory cost of `ref` + 1A is observable on every serving profile.
+        let pass_messages_scratch_bytes = attn_res_stack
+            .as_ref()
+            .map_or(0, |s| s.d_pass_messages_f32.len());
+        let pass_messages_max_tokens = attn_res_stack
+            .as_ref()
+            .map_or(0, |s| s.pass_messages_max_tokens);
+
         info!(
             rank,
             layers = num_layers,
@@ -628,6 +658,11 @@ impl Inkling2Rank {
             has_loop,
             has_rel_attn = resolved.has_rel_attn,
             has_attn_res_stack = attn_res_stack.is_some(),
+            loop_blend_mode_requested = ?requested_loop_mode,
+            loop_blend_mode_resolved = ?loop_blend_mode,
+            loop_blend_scratch_bytes,
+            pass_messages_max_tokens,
+            pass_messages_scratch_bytes,
             moe_experts = resolved.max_moe_experts,
             moe_top_k = resolved.max_moe_top_k,
             unpadded_vocab_size,
@@ -717,6 +752,7 @@ impl Inkling2Rank {
             d_ctrl_pair,
             d_ctrl_mid,
             d_ctrl_gf,
+            loop_blend_mode,
             d_rel_k_in,
             d_rel_v_in,
             d_rel_r,
