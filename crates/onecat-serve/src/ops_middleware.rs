@@ -243,6 +243,17 @@ pub fn apply_ops_layers(router: Router, ops: Arc<OpsState>) -> Router {
         .layer(DefaultBodyLimit::max(max_body))
 }
 
+/// Resolves the HTTP status code and status label for `/health`:
+/// returns `(200, "ok")` while the engine loop is alive, or `(503, "unavailable")`
+/// once the inference worker has exited or been marked unavailable.
+pub fn health_status(ops: &OpsState) -> (StatusCode, &'static str) {
+    if ops.is_engine_alive() {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    }
+}
+
 /// Builds the `/ready` readiness probe response (`200 OK` normally, `503` while draining, unavailable, or sleeping).
 pub fn ready_response(ops: &OpsState, model: &str) -> Response {
     let inflight = ops.inflight();

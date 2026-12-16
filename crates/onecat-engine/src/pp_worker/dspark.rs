@@ -43,7 +43,16 @@ impl PpCoordinator {
             if !self.in_flight.is_empty() {
                 self.drain_in_flight()?;
             }
-            if !step.input.reset_state_slots.is_empty() {
+            // Only drain in-flight prefill replies if a slot being reset is currently
+            // in flight (e.g. reused slot). Fresh concurrent sequences carry disjoint
+            // slots and reset strictly in FIFO frame order on every stage, so draining
+            // unconditionally would insert a ~0.75s 4-stage bubble per new sequence.
+            if step
+                .input
+                .reset_state_slots
+                .iter()
+                .any(|s| self.in_flight_prefill_slots.contains(s))
+            {
                 self.drain_in_flight_prefill()?;
             }
             for &slot in &step.input.reset_state_slots {

@@ -69,6 +69,17 @@ impl ContinuousScheduler {
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
         let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
+        if hold_tails {
+            let any_parked = self.running.iter().any(|s| {
+                s.is_prefilling()
+                    && s.req.prompt_tokens.len().saturating_sub(s.prompt_processed) <= tail_reserve
+            });
+            if any_parked {
+                self.policy.note_pp_tail_hold();
+            }
+        } else {
+            self.policy.clear_pp_tail_hold();
+        }
 
         for idx in 0..self.running.len() {
             if !self.running[idx].is_prefilling() || remaining_budget == 0 {

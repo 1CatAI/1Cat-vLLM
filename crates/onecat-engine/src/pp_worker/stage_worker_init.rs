@@ -112,6 +112,9 @@ pub(super) fn stage_rank_init(
     // Pre-warm NVLink P2P-LL handles & pin Direct-P2P MLA peer pointers in lockstep before any
     // graph capture so both standard decode and verify graphs use zero-AG/zero-A2A P2P paths.
     runner.warmup_comm(sess, tp_comm, stream)?;
+    if runner.is_last_stage() {
+        super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
+    }
     tp_barrier.wait();
 
     let graph_cache = GraphCache::new(sess)?;

@@ -12,6 +12,7 @@ pub(super) struct StepPolicy {
     pp_stages: usize,
     pp_prefill_streak: usize,
     pp_decode_burst: usize,
+    pp_tail_hold_steps: usize,
     pub(super) prefill_yields: u64,
 }
 
@@ -29,6 +30,15 @@ impl StepPolicy {
         self.ordinary_due = false;
         self.pp_prefill_streak = 0;
         self.pp_decode_burst = 0;
+        self.pp_tail_hold_steps = 0;
+    }
+
+    pub(super) fn note_pp_tail_hold(&mut self) {
+        self.pp_tail_hold_steps = self.pp_tail_hold_steps.saturating_add(1);
+    }
+
+    pub(super) fn clear_pp_tail_hold(&mut self) {
+        self.pp_tail_hold_steps = 0;
     }
 
     pub(super) fn clear_prefill_turn(&mut self) {
@@ -96,7 +106,11 @@ impl StepPolicy {
 
 impl ContinuousScheduler {
     pub(super) fn pp_prefill_tail_reserve(&self, budget: usize) -> (usize, bool) {
-        if self.policy.pp_stages() <= 1 {
+        const MAX_PP_TAIL_PACK_SEQS: usize = 8;
+        const MAX_PP_TAIL_HOLD_BODY_TOKENS: usize = 160_000;
+        const MAX_PP_TAIL_HOLD_STEPS: usize = 36;
+        if self.policy.pp_stages() <= 1 || self.policy.pp_tail_hold_steps >= MAX_PP_TAIL_HOLD_STEPS
+        {
             return (0, false);
         }
         let mut long_cnt = 0usize;
@@ -111,18 +125,25 @@ impl ContinuousScheduler {
                 has_short = true;
             }
         }
-        if has_short || long_cnt < 2 {
+        if has_short || !(2..=MAX_PP_TAIL_PACK_SEQS).contains(&long_cnt) {
             return (0, false);
         }
-        let pack_n = long_cnt.min(32);
-        let raw = (budget / pack_n).min(budget / 2).max(1);
+        let raw = (budget / long_cnt).min(budget / 2).max(1);
         let res = if raw >= 64 { (raw / 64) * 64 } else { raw };
-        let any_body = self.running.iter().any(|s| {
-            s.is_prefilling()
-                && s.req.prompt_tokens.len() - s.prompt_processed > res
-                && self.can_ensure_kv(s.req.id, s.prompt_processed, 1)
-        });
-        (res, any_body)
+        let mut total_body_rem = 0usize;
+        for s in &self.running {
+            if !s.is_prefilling() {
+                continue;
+            }
+            let left = s.req.prompt_tokens.len().saturating_sub(s.prompt_processed);
+            if left > res && self.can_ensure_kv(s.req.id, s.prompt_processed, 1) {
+                total_body_rem = total_body_rem.saturating_add(left - res);
+            }
+        }
+        if total_body_rem == 0 || total_body_rem > MAX_PP_TAIL_HOLD_BODY_TOKENS {
+            return (0, false);
+        }
+        (res, true)
     }
 
     pub(crate) fn observe_prefill(&mut self, tokens: usize, seconds: f64) {
@@ -480,6 +501,115 @@ mod tests {
         }
         assert_eq!(body_steps, 31);
         assert_eq!(output_steps, 1);
+    }
+
+    #[test]
+    fn pp_prefill_tail_reserve_never_starves_high_concurrency_or_staggered_arrivals() {
+        // 1. 20 concurrent 16K prompts exceed MAX_PP_TAIL_PACK_SEQS (8): first prompt MUST emit
+        //    its first token right after its own 4 prefill chunks (not held for all 20 prompts!).
+        let kv = PagedKvPool::new(32768, 16, false);
+        let mut sched = ContinuousScheduler::new(kv, 32, 32, 4096, 32768, false, 0, 0, vec![2]);
+        sched.policy.set_pp_stages(4);
+        let mut _rxs = Vec::new();
+        for i in 0..20i32 {
+            let mut prompt = vec![200 + i; 16384];
+            prompt[0] = 2000 + i;
+            let (tx, rx) = mpsc::unbounded_channel();
+            _rxs.push(rx);
+            sched.enqueue(GenerateRequest {
+                lora_adapter: None,
+                id: (i + 1) as u64,
+                prompt_tokens: prompt,
+                vision_images: Vec::new(),
+                mrope_positions: None,
+                mrope_position_delta: 0,
+                sampling: SamplingParams {
+                    max_tokens: 16,
+                    ..SamplingParams::default()
+                },
+                token_mask: None,
+                prefix_leader_id: None,
+                cancel: CancellationToken::new(),
+                tx,
+            });
+        }
+        let mut first_out_step = None;
+        for step_idx in 1..=8usize {
+            let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+                break;
+            };
+            if step.seqs.iter().any(|s| s.produces_output) {
+                first_out_step = Some(step_idx);
+                break;
+            }
+            for meta in &step.seqs {
+                if let Some(seq) = sched.running.iter_mut().find(|s| s.req.id == meta.seq_id) {
+                    seq.prompt_processed += meta.chunk_tokens;
+                }
+            }
+        }
+        assert_eq!(
+            first_out_step,
+            Some(4),
+            "at C=20, first 16K prompt must emit Token 1 on chunk 4 without tail-reserve starvation"
+        );
+
+        // 2. Staggered 16K arrivals at C=3..4 MUST flush parked tails within MAX_PP_TAIL_HOLD_STEPS.
+        let kv2 = PagedKvPool::new(32768, 16, false);
+        let mut sched2 = ContinuousScheduler::new(kv2, 32, 32, 4096, 32768, false, 0, 0, vec![2]);
+        sched2.policy.set_pp_stages(4);
+        let mut _rxs2 = Vec::new();
+        let mut next_id = 1u64;
+        let enqueue_one = |s: &mut ContinuousScheduler, rxs: &mut Vec<_>, id: u64| {
+            let mut prompt = vec![300 + (id as i32); 16384];
+            prompt[0] = 3000 + (id as i32);
+            let (tx, rx) = mpsc::unbounded_channel();
+            rxs.push(rx);
+            s.enqueue(GenerateRequest {
+                lora_adapter: None,
+                id,
+                prompt_tokens: prompt,
+                vision_images: Vec::new(),
+                mrope_positions: None,
+                mrope_position_delta: 0,
+                sampling: SamplingParams {
+                    max_tokens: 16,
+                    ..SamplingParams::default()
+                },
+                token_mask: None,
+                prefix_leader_id: None,
+                cancel: CancellationToken::new(),
+                tx,
+            });
+        };
+        for _ in 0..3 {
+            enqueue_one(&mut sched2, &mut _rxs2, next_id);
+            next_id += 1;
+        }
+        let mut released_at = None;
+        for step_idx in 1..=45usize {
+            // Keep trickling a new 16K prompt every 6 steps while staying <= 8 concurrent.
+            if step_idx % 6 == 0 && sched2.running.len() < 8 {
+                enqueue_one(&mut sched2, &mut _rxs2, next_id);
+                next_id += 1;
+            }
+            let Some(ScheduledWork::Standard(step)) = sched2.schedule_next() else {
+                break;
+            };
+            if step.seqs.iter().any(|s| s.produces_output) {
+                released_at = Some(step_idx);
+                break;
+            }
+            for meta in &step.seqs {
+                if let Some(seq) = sched2.running.iter_mut().find(|s| s.req.id == meta.seq_id) {
+                    seq.prompt_processed += meta.chunk_tokens;
+                }
+            }
+        }
+        assert!(
+            released_at.is_some_and(|s| s <= 42),
+            "staggered long arrivals must never starve parked tails indefinitely (got {released_at:?})"
+        );
     }
 
     #[test]
