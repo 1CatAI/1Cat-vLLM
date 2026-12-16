@@ -70,6 +70,7 @@ fn test_vision_meta() -> VisionModelMetadata {
         vision_start_token_id: 248053,
         vision_end_token_id: 248054,
         image_token_id: 248056,
+        has_vision_weights: true,
     }
 }
 
@@ -691,6 +692,7 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
         vision_start_token_id: -1,
         vision_end_token_id: -1,
         image_token_id: 129_264,
+        has_vision_weights: true,
     };
     let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
     let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();

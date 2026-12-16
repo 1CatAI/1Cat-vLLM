@@ -665,6 +665,14 @@ pub async fn prepare_media_prompt_async(
     rendered_text: &str,
     request_bounds: VisionPixelBounds,
 ) -> Result<PreparedMultimodalPrompt> {
+    if !media_parts.is_empty() && !state.vision_meta.has_vision_weights {
+        bail!(
+            "vision_unsupported: this deployment has no VisionTower weights (config.json has \
+             no vision_config and the checkpoint has no visual.*/vision.* patch projection), \
+             so it cannot process image or video content; remove the media content or serve \
+             a vision-capable checkpoint"
+        );
+    }
     let policy = &state.ops.config.media_policy;
     let decoded_media = decode_media_parts_with_budget(
         media_parts,

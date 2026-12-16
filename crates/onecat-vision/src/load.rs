@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, OnecatStream, Session};
+use onecat_weights::WeightSource as _;
 use onecat_weights::{WeightArena, f16_to_f32, f32_to_f16};
 use serde_json::Value;
 use tracing::info;
@@ -449,6 +450,12 @@ pub struct VisionModelMetadata {
     pub vision_start_token_id: i32,
     pub vision_end_token_id: i32,
     pub image_token_id: i32,
+    /// Whether serving this model can process image/video content at all: either `config.json`
+    /// declares a `vision_config` section (Qwen-style VL configs) or the checkpoint carries a
+    /// vision patch projection tensor (`visual.*` / `model.visual.*` / `vision.*`). Surfaced so
+    /// the serving layer can reject multimodal requests with HTTP 400 up front instead of
+    /// failing them inside the engine (which tears down PP stage workers).
+    pub has_vision_weights: bool,
 }
 
 impl Default for VisionModelMetadata {
@@ -464,6 +471,7 @@ impl Default for VisionModelMetadata {
             vision_start_token_id: DEFAULT_VISION_START_TOKEN_ID,
             vision_end_token_id: DEFAULT_VISION_END_TOKEN_ID,
             image_token_id: DEFAULT_IMAGE_TOKEN_ID,
+            has_vision_weights: false,
         }
     }
 }
@@ -474,6 +482,9 @@ impl VisionModelMetadata {
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
             meta.arch = VisionArch::from_config_json(&root);
             let vc = root.get("vision_config");
+            meta.has_vision_weights = vc.is_some()
+                || checkpoint_has_vision_weights(model_dir)
+                || checkpoint_has_vision_weights(pack_dir);
             if let Some(p) = vc.and_then(|v| v.get("patch_size")).and_then(Value::as_u64)
                 && p > 0
             {
@@ -584,6 +595,26 @@ fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value
         }
     }
     None
+}
+
+/// Whether `dir` is a HuggingFace Safetensors checkpoint carrying a vision patch projection
+/// tensor under any known tower prefix: Qwen-style `visual.*` / `model.visual.*`, or
+/// DeepSeek-V4.1-Flash-style `vision.*`. Non-safetensors directories (GGUF, `.1cw` packs) and
+/// directories without vision tensors report `false` without erroring.
+fn checkpoint_has_vision_weights(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return false;
+    }
+    let Ok(sf) = onecat_weights::SafetensorsSource::open(dir) else {
+        return false;
+    };
+    [
+        "visual.patch_embed.proj.weight",
+        "model.visual.patch_embed.proj.weight",
+        "vision.patch_embed.proj.weight",
+    ]
+    .iter()
+    .any(|k| sf.meta(k).is_some())
 }
 
 fn bind_ln(arena: &WeightArena, prefix: &str) -> Result<VisionLayerNormWeights> {

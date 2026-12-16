@@ -107,3 +107,78 @@ fn test_infer_patch_embed_dims() {
     );
     assert_eq!(infer_vision_heads(1152).unwrap(), (16, 72));
 }
+
+/// Writes a minimal single-tensor HuggingFace safetensors file into `dir`.
+fn write_min_safetensors(dir: &std::path::Path, tensor: &str) {
+    use std::fs;
+    let body = vec![0u8; 4];
+    let header = format!(r#"{{"{tensor}":{{"dtype":"F32","shape":[1,1],"data_offsets":[0,4]}}}}"#);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(header.as_bytes());
+    bytes.extend_from_slice(&body);
+    fs::write(dir.join("model.safetensors"), bytes).unwrap();
+}
+
+fn temp_model_dir(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "onecat_vision_meta_{tag}_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn vision_weight_detection_across_config_declarations_and_checkpoint_tensors() {
+    use std::fs;
+
+    // 1. config.json with a vision_config section declares a VL model.
+    let d1 = temp_model_dir("vc");
+    fs::write(
+        d1.join("config.json"),
+        r#"{"model_type":"qwen3_5","vision_config":{"model_type":"qwen3_5_vision","patch_size":16}}"#,
+    )
+    .unwrap();
+    assert!(VisionModelMetadata::from_model_dirs(&d1, &d1).has_vision_weights);
+
+    // 2. Text-only config (no vision_config, no safetensors) stays text-only.
+    let d2 = temp_model_dir("text");
+    fs::write(d2.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    assert!(!VisionModelMetadata::from_model_dirs(&d2, &d2).has_vision_weights);
+
+    // 3. DeepSeek-V4.1-Flash layout: no vision_config, but the checkpoint carries
+    //    vision.patch_embed tensors -> vision-capable.
+    let d3 = temp_model_dir("flash");
+    fs::write(
+        d3.join("config.json"),
+        r#"{"model_type":"deepseek_v4_1_flash"}"#,
+    )
+    .unwrap();
+    write_min_safetensors(&d3, "vision.patch_embed.proj.weight");
+    assert!(VisionModelMetadata::from_model_dirs(&d3, &d3).has_vision_weights);
+
+    // 4. Qwen-style prefix in the model dir is detected with a text-only pack config.
+    let d4 = temp_model_dir("qwen");
+    fs::write(d4.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    write_min_safetensors(&d4, "model.visual.patch_embed.proj.weight");
+    assert!(VisionModelMetadata::from_model_dirs(&d4, &d4).has_vision_weights);
+
+    // 5. A checkpoint without any vision tensor stays text-only.
+    let d5 = temp_model_dir("plain");
+    fs::write(d5.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    write_min_safetensors(&d5, "model.layers.0.self_attn.q_proj.weight");
+    assert!(!VisionModelMetadata::from_model_dirs(&d5, &d5).has_vision_weights);
+
+    // 6. No config.json at all (GGUF-only directory) -> default metadata, text-only.
+    let d6 = temp_model_dir("noconfig");
+    assert!(!VisionModelMetadata::from_model_dirs(&d6, &d6).has_vision_weights);
+
+    for d in [&d1, &d2, &d3, &d4, &d5, &d6] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
