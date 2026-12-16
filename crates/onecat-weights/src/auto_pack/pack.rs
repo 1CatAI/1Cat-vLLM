@@ -9,14 +9,14 @@ use crate::hf_attn::{
     emit_fused_full_attn_qkv, emit_fused_gdn_ba, emit_fused_gdn_qkvz, emit_gdn_qkv_sharded,
 };
 use crate::hf_linear::{
-    RankCtx, ShardMode, emit_fp16_tensor, emit_fused_gate_up, emit_sharded_linear,
-    slice_gdn_qkv_rows,
+    RankCtx, ShardMode, dequant_fp8_row_slice_to_fp16, emit_fp16_tensor, emit_fused_gate_up,
+    emit_sharded_linear, slice_gdn_qkv_rows,
 };
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_ops::{bytes_to_f32, bytes_to_fp16};
 use crate::pack_vision::emit_vision_tensors_for_rank;
 use crate::safetensors::SafetensorsSource;
-use crate::source::WeightSource;
+use crate::source::{SourceDtype, WeightSource};
 
 use super::detect::HfPackSpec;
 
@@ -158,13 +158,23 @@ pub(super) fn emit_hf_sharded_phase(
             );
         }
         let vocab_local = meta.shape[0] / ctx.tp_size;
-        let raw = src.read_row_slice(lmk, ctx.rank * vocab_local, vocab_local)?;
-        let fp16 = bytes_to_fp16(meta.dtype, &raw).with_context(|| {
-            format!(
-                "failed to convert sharded lm_head '{lmk}' (dtype={:?}, shape={:?}) to FP16",
-                meta.dtype, meta.shape
-            )
-        })?;
+        let fp16 = if meta.dtype == SourceDtype::Fp8E4m3 {
+            dequant_fp8_row_slice_to_fp16(src, lmk, ctx.rank * vocab_local, vocab_local)
+                .with_context(|| {
+                    format!(
+                        "failed to dequantize sharded FP8 lm_head '{lmk}' (shape={:?}) to FP16",
+                        meta.shape
+                    )
+                })?
+        } else {
+            let raw = src.read_row_slice(lmk, ctx.rank * vocab_local, vocab_local)?;
+            bytes_to_fp16(meta.dtype, &raw).with_context(|| {
+                format!(
+                    "failed to convert sharded lm_head '{lmk}' (dtype={:?}, shape={:?}) to FP16",
+                    meta.dtype, meta.shape
+                )
+            })?
+        };
         emit_fp16_tensor(
             writer,
             "lm_head.weight".to_string(),
@@ -420,13 +430,22 @@ fn emit_replicated_fp16(
             false,
         );
     }
-    let raw = src.read_tensor_vec(src_key)?;
-    let fp16 = bytes_to_fp16(meta.dtype, &raw).with_context(|| {
-        format!(
-            "failed to convert replicated tensor '{src_key}' (dtype={:?}, shape={:?}) to FP16",
-            meta.dtype, meta.shape
-        )
-    })?;
+    let fp16 = if meta.dtype == SourceDtype::Fp8E4m3 && meta.shape.len() == 2 {
+        dequant_fp8_row_slice_to_fp16(src, src_key, 0, meta.shape[0]).with_context(|| {
+            format!(
+                "failed to dequantize replicated FP8 tensor '{src_key}' (shape={:?}) to FP16",
+                meta.shape
+            )
+        })?
+    } else {
+        let raw = src.read_tensor_vec(src_key)?;
+        bytes_to_fp16(meta.dtype, &raw).with_context(|| {
+            format!(
+                "failed to convert replicated tensor '{src_key}' (dtype={:?}, shape={:?}) to FP16",
+                meta.dtype, meta.shape
+            )
+        })?
+    };
     writer.add_tensor(
         canon_name,
         Some(&fp16),
