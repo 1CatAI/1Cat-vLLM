@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::config::KvCodecKind;
 use crate::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
 
 /// Pre-load KV context bounds distinguishing the conservative pre-load estimate from the
@@ -168,12 +169,18 @@ impl VramBudget {
         let bounds = self.context_capacity_bounds(config, model_cfg, dcp_size);
         if config.max_context > bounds.hard_max_tokens {
             let est_blocks = self.num_kv_blocks.saturating_sub(1);
+            // Switching to INT8 only buys capacity for a family that currently stores FP16.
+            let kv_hint = if config.kv_codec == KvCodecKind::Fp16 {
+                ", switch --kv-codec int8"
+            } else {
+                ""
+            };
             let msg = format!(
                 "requested max_context={} exceeds maximum possible GPU KV capacity of {} tokens \
                  (pre-load hard ceiling; conservative pre-load estimate: {} tokens, {est_blocks} blocks x {} tokens; \
                  actual resident capacity is still verified after weight load). \
                  Lower --max-context to <= {}, omit --max-context for auto, reduce --max-concurrency, \
-                 increase --tp, switch --kv-codec int8, or pass --no-strict to clamp after load",
+                 increase --tp{kv_hint}, or pass --no-strict to clamp after load",
                 config.max_context,
                 bounds.hard_max_tokens,
                 bounds.conservative_est_tokens,
