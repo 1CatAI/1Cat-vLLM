@@ -409,6 +409,10 @@ impl Inkling2Rank {
         )?;
 
         let vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
+        let num_core_layers = resolved
+            .loop_cfg
+            .as_ref()
+            .map_or(0, |lc| lc.core_end.saturating_sub(lc.core_start));
         let attn_res_stack = if let Some(stack_w) = resolved.attn_res_stack {
             Some(AttnResStackState::alloc(
                 sess,
@@ -417,6 +421,7 @@ impl Inkling2Rank {
                 max_step_tokens,
                 hidden_size,
                 has_loop,
+                num_core_layers,
             )?)
         } else {
             None
