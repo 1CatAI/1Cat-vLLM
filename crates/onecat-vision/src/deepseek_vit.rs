@@ -164,19 +164,45 @@ impl DeepseekV41VisionConfig {
                 .with_context(|| format!("missing DeepSeek-V4.1 vision tensor '{name}'"))?;
             Ok(meta.shape.clone())
         };
-        let num_hidden_layers = src
-            .tensor_names()
-            .into_iter()
-            .filter(|n| {
-                n.starts_with("vision.blocks.")
-                    && n.ends_with(".norm1.weight")
-                    && n.strip_prefix("vision.blocks.")
-                        .and_then(|r| r.strip_suffix(".norm1.weight"))
-                        .is_some_and(|idx| idx.parse::<usize>().is_ok())
-            })
-            .count();
-        if num_hidden_layers == 0 {
-            bail!("checkpoint has vision.patch_embed but no vision.blocks.<i>.norm1.weight");
+        // Depth comes from the highest block index present, and the index set must cover
+        // 0..=max contiguously with a norm1 in every block: counting norm1 tensors alone
+        // would let an orphaned higher-index block (present, minus its norm1) silently
+        // truncate the tower instead of failing the load.
+        let block_index = |n: &str| -> Option<usize> {
+            n.strip_prefix("vision.blocks.")?
+                .split('.')
+                .next()?
+                .parse()
+                .ok()
+        };
+        let mut block_ids = std::collections::BTreeSet::new();
+        let mut norm1_ids = std::collections::BTreeSet::new();
+        for n in src.tensor_names() {
+            if let Some(i) = block_index(n) {
+                block_ids.insert(i);
+                if n.ends_with(".norm1.weight") {
+                    norm1_ids.insert(i);
+                }
+            }
+        }
+        let Some(&max_block) = block_ids.last() else {
+            bail!("checkpoint has vision.patch_embed but no vision.blocks.<i> tensors");
+        };
+        let num_hidden_layers = max_block + 1;
+        let contiguous: std::collections::BTreeSet<usize> = (0..num_hidden_layers).collect();
+        let gaps: Vec<usize> = contiguous.difference(&block_ids).copied().collect();
+        if !gaps.is_empty() {
+            bail!(
+                "vision.blocks indices must cover 0..={max_block} contiguously; blocks {gaps:?} \
+                 are missing while higher-index blocks exist"
+            );
+        }
+        let no_norm1: Vec<usize> = contiguous.difference(&norm1_ids).copied().collect();
+        if !no_norm1.is_empty() {
+            bail!(
+                "vision.blocks {no_norm1:?} have tensors but no norm1.weight; the tower is \
+                 incomplete"
+            );
         }
 
         // The aligner projects downsampled patches straight into the text hidden size.

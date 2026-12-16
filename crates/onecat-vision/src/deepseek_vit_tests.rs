@@ -293,6 +293,25 @@ fn discovery_returns_none_for_text_only_and_rejects_broken_towers() {
         assert!(err.contains("positive even intermediate"), "got: {err}");
     }
 
+    // An orphaned higher-index block (present minus its norm1) must not silently truncate
+    // the tower: depth is derived from the highest index and every block needs its norm1
+    // (Codex review case).
+    let orphan_block =
+        flash_vision_shapes(1).with("vision.blocks.1.mlp.w1.weight", vec![2 * 2816, 1024]);
+    let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&orphan_block, &root, 5120)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no norm1.weight"), "got: {err}");
+
+    // A gap in the block indices while a higher-index block exists is a hard error.
+    let gapped = flash_vision_shapes(1)
+        .with("vision.blocks.2.norm1.weight", vec![1024])
+        .with("vision.blocks.2.mlp.w1.weight", vec![2 * 2816, 1024]);
+    let err = DeepseekV41VisionConfig::from_checkpoint_shapes(&gapped, &root, 5120)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("contiguously"), "got: {err}");
+
     // A hidden size admitting no multiple-of-four head_dim is rejected: the 2D RoPE tables
     // would be read out of bounds by the rope kernel (Codex review case).
     let rope_unsafe = MetaSource::new()
