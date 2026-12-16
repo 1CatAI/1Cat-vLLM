@@ -83,10 +83,20 @@ fn test_metrics_counters_and_prometheus_output() {
     assert!(body.contains("onecat_spec_decode_trimmed_tokens_total{model=\"qwen4-moe\"} 18"));
     assert!(body.contains("onecat_spec_decode_accept_ratio{model=\"qwen4-moe\"} 0.800000"));
     assert!(body.contains("onecat_spec_decode_avg_round_seconds{model=\"qwen4-moe\"} 0.020000"));
-    assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"4\"} 8"));
+    assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"2\"} 2"));
+    assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"4\"} 6"));
+    assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"8\"} 0"));
     assert!(body.contains("onecat_regular_decode_steps_total{model=\"qwen4-moe\"} 50"));
     assert!(body.contains("onecat_regular_decode_tokens_total{model=\"qwen4-moe\"} 50"));
     assert!(body.contains("onecat_regular_decode_avg_step_seconds{model=\"qwen4-moe\"} 0.015000"));
+    // Every family must start on its own line: the HiCache block, the spec block and the
+    // HTTP block each end with a newline so no `# HELP` is glued to a sample value.
+    assert!(body.contains(
+        "onecat_hicache_l2_bytes{model=\"qwen4-moe\"} 8388608\n# HELP onecat_spec_decode_draft_tokens_total"
+    ));
+    assert!(body.contains(
+        "onecat_regular_decode_avg_step_seconds{model=\"qwen4-moe\"} 0.015000\n# HELP onecat_http_requests_active"
+    ));
     assert!(body.contains("onecat_prefix_cache_hit_ratio{model=\"qwen4-moe\"} 0.800000"));
     assert!(body.contains("onecat_prefix_cache_cached_tokens_total{model=\"qwen4-moe\"} 96"));
     assert!(body.contains("onecat_prefix_cache_hit_rate{model=\"qwen4-moe\"} 0.500000"));
