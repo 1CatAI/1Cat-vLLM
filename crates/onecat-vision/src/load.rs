@@ -482,16 +482,16 @@ impl VisionModelMetadata {
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
             meta.arch = VisionArch::from_config_json(&root);
             let vc = root.get("vision_config");
-            // Vision capability needs tensor evidence: a `vision_config` section alone is only
-            // trusted while no readable safetensors checkpoint contradicts it (a text-only
-            // checkpoint that retained a VL config.json must still report text-only), and a
-            // `.1cw`-only pack with no readable checkpoint keeps the declaration authoritative.
-            let probed = [
-                checkpoint_vision_state(model_dir),
-                checkpoint_vision_state(pack_dir),
-            ];
-            meta.has_vision_weights =
-                probed.contains(&Some(true)) || (vc.is_some() && !probed.contains(&Some(false)));
+            // Vision capability needs tensor evidence from the checkpoint the engine will
+            // actually load. The pack dir is probed first and is authoritative whenever it
+            // holds any readable weights (a text-only `.1cw` pack must disable vision even
+            // when the unpacked model dir still carries the tower), the model dir's
+            // safetensors are the fallback, and a `vision_config` section alone is trusted
+            // only while neither directory proves anything (`.1cw`-only deployment with the
+            // source safetensors already deleted).
+            let active =
+                checkpoint_vision_state(pack_dir).or_else(|| checkpoint_vision_state(model_dir));
+            meta.has_vision_weights = active.unwrap_or(vc.is_some());
             if let Some(p) = vc.and_then(|v| v.get("patch_size")).and_then(Value::as_u64)
                 && p > 0
             {

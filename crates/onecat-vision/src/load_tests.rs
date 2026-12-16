@@ -256,8 +256,50 @@ fn vision_weight_detection_across_config_declarations_and_checkpoint_tensors() {
         "a .1cw pack without vision tensors must report text-only"
     );
 
+    // 9. A text-only `.1cw` pack overrides a model dir that still carries the full VL
+    //    checkpoint (config vision_config + tower safetensors): the pack is the weights
+    //    the engine actually loads, so positive evidence from the unpacked source must
+    //    not re-enable vision (Codex re-review case).
+    let d9_model = temp_model_dir("cw_override_m");
+    let d9_pack = temp_model_dir("cw_override_p");
+    fs::write(
+        d9_model.join("config.json"),
+        r#"{"model_type":"qwen3_5","vision_config":{"model_type":"qwen3_5_vision"}}"#,
+    )
+    .unwrap();
+    write_min_safetensors(&d9_model, "vision.patch_embed.proj.weight");
+    let mut w = onecat_weights::OnecwWriter::create(
+        d9_pack.join("rank0.1cw"),
+        0,
+        1,
+        1,
+        1,
+        "Qwen2",
+        true,
+        false,
+    )
+    .unwrap();
+    w.add_tensor(
+        "model.layers.0.self_attn.q_proj.weight",
+        Some(&[0u8; 32]),
+        "fp16",
+        "row_major",
+        vec![4, 4],
+        32,
+        false,
+        1.0,
+        false,
+    )
+    .unwrap();
+    w.finish().unwrap();
+    assert!(
+        !VisionModelMetadata::from_model_dirs(&d9_model, &d9_pack).has_vision_weights,
+        "the active text-only pack must override the VL model dir checkpoint"
+    );
+
     for d in [
-        &d1, &d2, &d3, &d4, &d5, &d6, &d7_model, &d7_pack, &d8_model, &d8_vl, &d8_text,
+        &d1, &d2, &d3, &d4, &d5, &d6, &d7_model, &d7_pack, &d8_model, &d8_vl, &d8_text, &d9_model,
+        &d9_pack,
     ] {
         let _ = fs::remove_dir_all(d);
     }
