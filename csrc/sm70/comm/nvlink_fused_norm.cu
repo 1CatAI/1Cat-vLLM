@@ -961,6 +961,15 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
   }
   auto& g = *comm->p2p_group;
   const int W = g.world_size;
+  const size_t total_bytes =
+      static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size) *
+      sizeof(__half);
+  if (g.pcie_p2p && W == 4 &&
+      total_bytes > onecat::comm::kPciePairwiseThresholdBytes) {
+    // Route large prefill (>256 KiB) on PCIe Switch through congestion-free
+    // Pairwise Butterfly AllReduce + standalone RMSNorm instead of 3-to-1 push.
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(hidden_inout) |
                              reinterpret_cast<uintptr_t>(residual_inout) |
                              reinterpret_cast<uintptr_t>(norm_weight);

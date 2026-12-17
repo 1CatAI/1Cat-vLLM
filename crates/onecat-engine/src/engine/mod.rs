@@ -3,6 +3,7 @@
 // and Full MTP k=1..4 Speculative Decoding.
 
 mod lane_boot;
+mod lane_controller;
 mod lane_worker;
 mod lora;
 mod pp_loop;
@@ -39,6 +40,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 
+pub use self::lane_controller::MiniPdProfileTelemetry;
 use self::pp_loop::pp_coordinator_loop;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
@@ -96,40 +98,47 @@ pub struct OnecatEngine {
 }
 
 impl OnecatEngine {
-    /// Boots the single-process multi-thread TP1/TP2/TP4 engine:
-    /// probe -> plan -> sessions -> NVLink P2P comm -> parallel .1cw load -> CUDA graph capture.
+    /// Boots the single-process multi-thread TP1/TP2/TP4 engine with automatic interconnect detection.
     pub fn start(config: EngineConfig) -> Result<Self> {
-        let t_total = Instant::now();
-        let t_boot = Instant::now();
+        Self::start_with_comm(config, onecat_plan::CommBackendMode::Auto)
+    }
 
+    /// Boots the single-process multi-thread engine with an explicit communication backend mode.
+    pub fn start_with_comm(
+        config: EngineConfig,
+        comm_mode: onecat_plan::CommBackendMode,
+    ) -> Result<Self> {
+        let (t_total, t_boot) = (Instant::now(), Instant::now());
         let abi = verify_abi_version()?;
-        if config.pp_size <= 1 {
+        if config.pp_size <= 1 && comm_mode != onecat_plan::CommBackendMode::Nccl {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
         let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
-        let mut plan = SM70ExecutionPlan::resolve(&config, &hw_infos, &model_cfg)?;
+        let mut plan = SM70ExecutionPlan::resolve_with_comm(
+            &config,
+            &hw_infos,
+            &model_cfg,
+            model_cfg.dcp_enabled,
+            comm_mode,
+        )?;
         if plan.prefill_lane.enabled {
-            let all_supported = plan.devices.iter().all(|&dev| {
-                SmPartition::supported(dev)
+            let all_ok = plan.devices.iter().all(|&d| {
+                SmPartition::supported(d)
                     .map(|s| s.supported)
                     .unwrap_or(false)
             });
-            plan.prefill_lane.apply_driver_support(all_supported);
+            plan.prefill_lane.apply_driver_support(all_ok);
         }
         plan.print_manifest();
         info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
 
-        let tok_path = {
-            let primary = config.model_path.join("tokenizer.json");
-            let packed = config.pack_dir.join("tokenizer.json");
-            if primary.is_file() {
-                primary
-            } else if packed.is_file() {
-                packed
-            } else {
-                primary
-            }
+        let primary_tok = config.model_path.join("tokenizer.json");
+        let packed_tok = config.pack_dir.join("tokenizer.json");
+        let tok_path = if primary_tok.is_file() || !packed_tok.is_file() {
+            primary_tok
+        } else {
+            packed_tok
         };
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");
@@ -248,32 +257,22 @@ impl OnecatEngine {
         let devices = plan.devices.clone();
         let world_size = devices.len();
         onecat_weights::WeightArena::validate_pack(&config.pack_dir, world_size, 1, 0)?;
-        let mut sessions: Vec<Session> = if world_size > 1 {
-            let results: Vec<Result<Session>> = thread::scope(|s| {
-                let handles: Vec<_> = devices
-                    .iter()
-                    .copied()
-                    .map(|dev_id| s.spawn(move || Ok(Session::new(dev_id)?)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!("Session::new thread panicked"))
-                        })
-                    })
-                    .collect()
-            });
-            results.into_iter().collect::<Result<Vec<_>>>()?
-        } else {
+        let mut sessions: Vec<Session> = thread::scope(|s| {
             devices
                 .iter()
-                .map(|&dev_id| Ok(Session::new(dev_id)?))
-                .collect::<Result<Vec<_>>>()?
-        };
+                .copied()
+                .map(|dev_id| s.spawn(move || Ok(Session::new(dev_id)?)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Session::new thread panicked")))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
 
         let mut comms: Vec<Option<Comm>> = if world_size > 1 {
-            Comm::create_local_p2p(&sessions)?
+            Comm::create_local(&sessions, plan.interconnect.main_comm_ffi())?
                 .into_iter()
                 .map(Some)
                 .collect()

@@ -43,7 +43,7 @@ impl Layout {
         (self.blocks() - 1) as i32
     }
 
-    fn prefill(
+    pub(super) fn prefill(
         self,
         input: &StepInput,
         pool: &crate::blocks::HybridGdnPool,
@@ -70,10 +70,16 @@ impl Layout {
     }
 }
 
-pub(super) struct Ring {
+/// Read-only DFlash2 sliding-ring geometry shared lock-free between Main Path and Prefill Lane.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RingMeta {
     pub layout: Layout,
-    active: usize,
-    parts: [(usize, usize); 2],
+    pub active: usize,
+    pub parts: [(usize, usize); 2],
+}
+
+pub(super) struct Ring {
+    pub meta: RingMeta,
     pub table: DeviceBuffer,
     host: PinnedBuf<i32>,
     prefill_device: DeviceBuffer,
@@ -82,19 +88,15 @@ pub(super) struct Ring {
 impl Ring {
     pub fn alloc(
         sess: &Session,
-        layout: Layout,
-        active: usize,
-        parts: [(usize, usize); 2],
+        meta: RingMeta,
         entries: usize,
         tokens: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
         Ok(Self {
-            layout,
-            active,
-            parts,
+            meta,
             table: sess.alloc_zeroed(entries * 4, stream)?,
-            host: PinnedBuf::filled(entries, layout.dummy())?,
+            host: PinnedBuf::filled(entries, meta.layout.dummy())?,
             prefill_device: sess.alloc_buffer(tokens * 4)?,
             prefill_host: PinnedBuf::filled(tokens, -1)?,
         })
@@ -107,7 +109,7 @@ impl Ring {
         stream: OnecatStream,
     ) -> Result<DevicePtr> {
         let host = &mut self.prefill_host[..input.num_tokens as usize];
-        self.layout.prefill(input, pool, active, host)?;
+        self.meta.layout.prefill(input, pool, active, host)?;
         self.prefill_device.copy_from_host_slice(host, stream)?;
         Ok(DevicePtr::from_buf(&self.prefill_device))
     }
@@ -120,13 +122,13 @@ impl Ring {
         slots: &mut [i32],
         stream: OnecatStream,
     ) -> Result<()> {
-        let l = self.layout;
+        let l = self.meta.layout;
         for (i, row) in slots.chunks_exact_mut(k1).enumerate() {
             let (lo, hi) = if let Some(r) = round.filter(|r| i < r.num_seqs as usize) {
                 let slot = r.mtp_seq_slots[i] as usize;
                 let p = r.base_kv_lens[i] as usize;
                 ensure!(
-                    slot < self.active && p <= i32::MAX as usize && k1 <= l.page,
+                    slot < self.meta.active && p <= i32::MAX as usize && k1 <= l.page,
                     "invalid draft ring row"
                 );
                 let lo = p.saturating_sub(l.window - 1) / l.page;
@@ -183,8 +185,8 @@ fn active_slot(input: &StepInput, i: usize, pool: &HybridGdnPool, active: usize)
     Ok(slot as usize)
 }
 
-impl Ring {
-    fn bytes(&self, s: &Qwen4DFlash2Shared) -> usize {
+impl RingMeta {
+    pub(super) fn bytes(&self, s: &Qwen4DFlash2Shared) -> usize {
         self.layout.pages * (self.parts[0].1 + self.parts[1].1) * 2 * s.num_layers
     }
     fn visit(
@@ -207,7 +209,7 @@ impl Ring {
         Ok(())
     }
 
-    pub fn sync_prefix(
+    pub(super) fn sync_prefix(
         &self,
         s: &Qwen4DFlash2Shared,
         pool: &HybridGdnPool,
@@ -263,11 +265,26 @@ impl Ring {
         Ok(())
     }
 }
+
+impl Ring {
+    pub fn sync_prefix(
+        &self,
+        s: &Qwen4DFlash2Shared,
+        pool: &HybridGdnPool,
+        input: &StepInput,
+        copies: &[(i32, i32)],
+        restore: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.meta
+            .sync_prefix(s, pool, input, copies, restore, stream)
+    }
+}
 impl Qwen4MoeRank {
     pub(super) fn draft_snapshot_bytes(&self) -> usize {
-        self.dflash2
-            .as_ref()
-            .map_or(0, |df| df.ring.as_ref().map_or(0, |r| r.bytes(&df.shared)))
+        self.dflash2.as_ref().map_or(0, |df| {
+            df.ring.as_ref().map_or(0, |r| r.meta.bytes(&df.shared))
+        })
     }
     pub(super) fn draft_host_copy(
         &self,
@@ -281,10 +298,11 @@ impl Qwen4MoeRank {
             return Ok(());
         };
         let Some(r) = &df.ring else { return Ok(()) };
-        let idx = r.active + physical(&self.shared.gdn_pool, slot as i32)?;
-        ensure!(idx < r.layout.slots, "draft host slot outside ring");
-        let mut host = total - r.bytes(&df.shared);
-        r.visit(&df.shared, |buf, off, n| {
+        let m = r.meta;
+        let idx = m.active + physical(&self.shared.gdn_pool, slot as i32)?;
+        ensure!(idx < m.layout.slots, "draft host slot outside ring");
+        let mut host = total - m.bytes(&df.shared);
+        m.visit(&df.shared, |buf, off, n| {
             ensure!(host + n <= total, "short draft checkpoint");
             if let Some(d) = dst {
                 mem::memcpy_d2h_host_async(

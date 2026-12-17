@@ -121,10 +121,12 @@ struct PairMailbox {
 struct P2PGroup {
   int32_t world_size = 0;
   bool all_p2p = false;
+  bool pcie_p2p = false;
   bool host_mapped = false;
   int32_t device_ids[kMaxP2PRanks] = {};
 
   bool has_device_comm() const noexcept { return all_p2p || host_mapped; }
+  bool has_nvlink() const noexcept { return all_p2p && !pcie_p2p; }
 
   // Per-rank on-device NVLink P2P buffers & synchronization flags.
   void* stage_in[2][kMaxP2PRanks] = {};

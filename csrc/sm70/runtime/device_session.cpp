@@ -183,27 +183,44 @@ OnecatStatus onecat_device_query(int32_t device_id,
     out_info->total_vram_bytes = static_cast<uint64_t>(total_bytes);
   }
 
-  uint32_t peers_mask = 0;
-  if (!onecat::detail::is_nvlink_disabled_by_env()) {
-    const int32_t max_peers = std::min<int32_t>(count, 32);
-    for (int32_t peer = 0; peer < max_peers; ++peer) {
-      if (peer == device_id) {
-        continue;
-      }
-      int can_access = 0;
-      int native_atomic = 0;
-      cudaError_t perr = cudaDeviceCanAccessPeer(&can_access, device_id, peer);
-      cudaError_t aerr = cudaDeviceGetP2PAttribute(
-          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, device_id, peer);
-      if (perr == cudaSuccess && aerr == cudaSuccess && can_access != 0 &&
-          native_atomic != 0) {
-        peers_mask |= (1u << static_cast<uint32_t>(peer));
-      } else if (perr != cudaSuccess || aerr != cudaSuccess) {
-        (void)cudaGetLastError();
-      }
+  uint32_t nvlink_mask = 0;
+  uint32_t p2p_mask = 0;
+  uint32_t atomic_mask = 0;
+  const bool nvlink_disabled = onecat::detail::is_nvlink_disabled_by_env();
+  const int32_t max_peers = std::min<int32_t>(count, 32);
+  for (int32_t peer = 0; peer < max_peers; ++peer) {
+    if (peer == device_id) {
+      continue;
+    }
+    int can_access = 0;
+    int native_atomic = 0;
+    cudaError_t perr = cudaDeviceCanAccessPeer(&can_access, device_id, peer);
+    cudaError_t aerr = cudaDeviceGetP2PAttribute(
+        &native_atomic, cudaDevP2PAttrNativeAtomicSupported, device_id, peer);
+    if (perr == cudaSuccess && can_access != 0) {
+      p2p_mask |= (1u << static_cast<uint32_t>(peer));
+    }
+    if (aerr == cudaSuccess && native_atomic != 0) {
+      atomic_mask |= (1u << static_cast<uint32_t>(peer));
+    }
+    if (!nvlink_disabled && perr == cudaSuccess && aerr == cudaSuccess &&
+        can_access != 0 && native_atomic != 0) {
+      nvlink_mask |= (1u << static_cast<uint32_t>(peer));
+    }
+    if (perr != cudaSuccess || aerr != cudaSuccess) {
+      (void)cudaGetLastError();
     }
   }
-  out_info->nvlink_peers_mask = peers_mask;
+  int can_map_host = 0;
+  if (cudaDeviceGetAttribute(&can_map_host, cudaDevAttrCanMapHostMemory,
+                             device_id) != cudaSuccess) {
+    (void)cudaGetLastError();
+    can_map_host = 0;
+  }
+  out_info->nvlink_peers_mask = nvlink_mask;
+  out_info->p2p_peers_mask = p2p_mask;
+  out_info->peer_atomic_mask = atomic_mask;
+  out_info->can_map_host_memory = (can_map_host != 0) ? 1u : 0u;
   out_info->ecc_uncorrected = 0;
 
   return ONECAT_OK;

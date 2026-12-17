@@ -338,6 +338,21 @@ pub(super) fn init_dflash2_state(
         0
     })?;
 
+    let ring_meta = layout.map(|l| {
+        let head_count = block_size as usize * df_local_kv as usize;
+        let data = head_count * df_head_dim as usize * df_kv_codec.bytes_per_elem_x2() / 2;
+        let scale = if df_kv_codec.has_scales() {
+            head_count * 4
+        } else {
+            0
+        };
+        super::dflash2_ring::RingMeta {
+            layout: l,
+            active: df_max_batch,
+            parts: [(0, data), (df_scale_off, scale)],
+        }
+    });
+
     let shared = Arc::new(Qwen4DFlash2Shared {
         kv_blocks: total_kv_blocks,
         steps: df_steps,
@@ -364,6 +379,7 @@ pub(super) fn init_dflash2_state(
         k_caches: df_k_caches,
         v_caches: df_v_caches,
         m8_all_ctx_kv,
+        ring_meta,
     });
     let bt_cap = df_max_batch * max_blocks_per_seq_cap;
     let draft_mask_stride = df_max_batch * df_steps;
@@ -395,25 +411,8 @@ pub(super) fn init_dflash2_state(
     // Keyed by 2D `spec_graph_key(0, bucket, k, max_k)` so `max_bucket = 0` allows secondary k tiers.
     let graph_policy = GraphBucketPolicy::priority_eager_with_lazy(0);
     Ok(DFlash2State {
-        ring: layout
-            .map(|l| {
-                let head_count = block_size as usize * df_local_kv as usize;
-                let data = head_count * df_head_dim as usize * kv_codec.bytes_per_elem_x2() / 2;
-                let scale = if kv_codec.has_scales() {
-                    head_count * 4
-                } else {
-                    0
-                };
-                super::dflash2_ring::Ring::alloc(
-                    sess,
-                    l,
-                    df_max_batch,
-                    [(0, data), (df_scale_off, scale)],
-                    bt_cap,
-                    max_step_tokens,
-                    stream,
-                )
-            })
+        ring: ring_meta
+            .map(|m| super::dflash2_ring::Ring::alloc(sess, m, bt_cap, max_step_tokens, stream))
             .transpose()?,
         shared,
         d_aux_taps,

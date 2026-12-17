@@ -5,10 +5,12 @@
 // Mini-PD Green Context Deadlock Safety:
 //   - EVERY kernel uses grid=80 (NC_T=80, 32 cols/CTA), block=256 (8 warps),
 //     __launch_bounds__(256, 2), and static SMEM <= 35.5 KiB (<= 48 KiB).
-//   - On Volta SM70 (96 KiB SMEM, 65536 regs/SM), (256T, 2 CTAs/SM) grants the
-//     full 128 regs/thread (lmem == 0B) and fits all 80 CTAs simultaneously on
-//     any >=40-SM (e.g. 64-SM) Mini-PD Main Decode Green Context.
+//   - On Volta SM70 (96 KiB SMEM carveout, 65536 regs/SM), (256T, 2 CTAs/SM) grants
+//     the full 128 regs/thread (lmem == 0B) and fits all 80 CTAs simultaneously on
+//     any >=40-SM Mini-PD Main Decode Green Context (unlocking 40P/40D & 24P/56D).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
+
+#include <atomic>
 
 #include "hc_common.cuh"
 
@@ -1334,6 +1336,26 @@ Hcx1HopArgs make_h2560_args(const OnecatHc1HopDesc* desc,
   return a;
 }
 
+// Guarantee 96 KiB SMEM carveout on Volta SM70 so 2 CTAs/SM (<= 71 KiB) fit on >= 40-SM Green Contexts.
+void ensure_h2560_smem_carveout() {
+  static std::atomic<bool> done{false};
+  if (done.load(std::memory_order_acquire)) return;
+  auto set100 = [](const void* fn) {
+    (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+  };
+#define SET_H2560_CARVEOUT(MODE)                                                     \
+  set100(reinterpret_cast<const void*>(hcx_h2560_m8_1hop_w8_kernel<MODE>));          \
+  set100(reinterpret_cast<const void*>(hcx_h2560_m_batch_1hop_w8_kernel<16, MODE>)); \
+  set100(reinterpret_cast<const void*>(hcx_h2560_m_batch_1hop_w8_kernel<32, MODE>)); \
+  set100(reinterpret_cast<const void*>(hcx_h2560_m_batch_1hop_w8_kernel<64, MODE>))
+  SET_H2560_CARVEOUT(0);
+  SET_H2560_CARVEOUT(1);
+  SET_H2560_CARVEOUT(3);
+  SET_H2560_CARVEOUT(4);
+#undef SET_H2560_CARVEOUT
+  done.store(true, std::memory_order_release);
+}
+
 }  // namespace
 
 namespace onecat::sm70::hc_detail {
@@ -1341,6 +1363,7 @@ namespace onecat::sm70::hc_detail {
 OnecatStatus launch_hcx_1hop_h2560(const OnecatHc1HopDesc* desc,
                                    const HcxTp4LlBufs& bufs,
                                    cudaStream_t cu_stream) {
+  ensure_h2560_smem_carveout();
   const int32_t num_tokens = desc->num_tokens, qpn8_mode = desc->qpn8_mode;
   if (qpn8_mode == 3 && num_tokens > 64) {
     onecat::detail::set_last_error(

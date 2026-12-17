@@ -138,7 +138,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                 match cmd {
                     WorkerCmd::Adapter(_)
                     | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
+                    | WorkerCmd::SetMainRestrictedPartitions(_)
                     | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
@@ -315,7 +315,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                 match cmd {
                     WorkerCmd::Adapter(_)
                     | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
+                    | WorkerCmd::SetMainRestrictedPartitions(_)
                     | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
@@ -538,7 +538,7 @@ fn run_overlap_v2_scenario(enable_lookahead: bool) -> (TokenStreamOut, TokenStre
                 match cmd {
                     WorkerCmd::Adapter(_)
                     | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
+                    | WorkerCmd::SetMainRestrictedPartitions(_)
                     | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Step(step) => {

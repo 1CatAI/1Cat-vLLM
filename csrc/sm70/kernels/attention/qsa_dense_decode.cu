@@ -1263,10 +1263,13 @@ OnecatStatus onecat_qsa_dense_decode_g4_m8_fp16(
       use_h1 ? (num_seqs * num_q_heads) : (num_seqs * num_g4);
   const int32_t rt_per_group = use_h1 ? 8 : kQsaDenseRT;
   int32_t eff_splits = kQsaDenseMaxSplits;
-  // Cap CoopMerge grid at 128 CTAs (64 SMs x 2 CTAs/SM) so captured Qwen4 decode
-  // graphs remain 100% simultaneously resident inside 64-SM complementary Green Contexts.
-  if (groups * eff_splits > 128) {
-    eff_splits = 128 / groups;
+  // Cap CoopMerge grid at <= 64 CTAs for groups<=4 (32 SMs x 2 CTAs/SM) or <= 78 CTAs for
+  // groups==6 (39 SMs x 2 CTAs/SM) so captured Qwen4/Flash-Next decode graphs remain 100%
+  // simultaneously resident inside 32-SM / 40-SM complementary Mini-PD Green Contexts.
+  // (`!use_h1` / B>=2 uses single-last-CTA merge with zero spin-wait barrier.)
+  const int32_t max_grid_ctas = use_h1 ? ((groups <= 4) ? 64 : 78) : 128;
+  if (groups * eff_splits > max_grid_ctas) {
+    eff_splits = max_grid_ctas / groups;
     if (eff_splits < 1) eff_splits = 1;
   }
   const size_t per_split_bytes =

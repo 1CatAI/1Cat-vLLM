@@ -10,6 +10,7 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::interconnect::{CommBackendMode, InterconnectProfile};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
@@ -42,6 +43,8 @@ pub struct SM70ExecutionPlan {
     pub sm_version: String,
     pub min_observed_sm_clock_mhz: i32,
     pub nvlink_full_mesh: bool,
+    #[serde(default)]
+    pub interconnect: InterconnectProfile,
     pub kv_codec: KvCodecKind,
     pub block_size: usize,
     pub max_context: usize,
@@ -116,6 +119,23 @@ impl SM70ExecutionPlan {
         hw_infos: &[DeviceInfo],
         model_cfg: &ModelConfig,
         enable_dcp: bool,
+    ) -> Result<Self> {
+        Self::resolve_with_comm(
+            config,
+            hw_infos,
+            model_cfg,
+            enable_dcp,
+            CommBackendMode::Auto,
+        )
+    }
+
+    /// Same as [`Self::resolve_with_dcp`], with an explicit communication backend override.
+    pub fn resolve_with_comm(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        comm_mode: CommBackendMode,
     ) -> Result<Self> {
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
@@ -219,25 +239,19 @@ impl SM70ExecutionPlan {
             min_clock = 0;
         }
 
-        // 2. Validate NVLink topology for TP > 1
-        let mut nvlink_full_mesh = true;
-        if config.tp_size > 1 {
-            for info in &selected_hw {
-                for &peer_id in &selected_ids {
-                    if peer_id != info.device_id
-                        && (info.nvlink_peers_mask & 1u32.checked_shl(peer_id as u32).unwrap_or(0))
-                            == 0
-                    {
-                        nvlink_full_mesh = false;
-                    }
-                }
-            }
-            if !nvlink_full_mesh {
-                warn!(
-                    "NVLink full-mesh not detected across TP{} devices {:?}; using SM70 host-mapped zero-copy PCIe LL collectives (CUDA Graphs supported)",
-                    config.tp_size, selected_ids
-                );
-            }
+        // 2. Classify physical interconnect & resolve Main / Mini-PD Lane comm backend
+        let interconnect = InterconnectProfile::resolve(&selected_hw, &selected_ids, comm_mode)?;
+        let nvlink_full_mesh = interconnect.all_nvlink;
+        if config.tp_size > 1 && !interconnect.is_nvlink_active() {
+            warn!(
+                "TP{} devices {:?} resolved interconnect={} comm={} lane_comm={} (device_comm={})",
+                config.tp_size,
+                selected_ids,
+                interconnect.tier,
+                interconnect.effective_mode,
+                interconnect.lane_mode,
+                interconnect.has_device_comm(),
+            );
         }
 
         // 3. Validate model head & FFN sharding divisibility
@@ -375,13 +389,7 @@ impl SM70ExecutionPlan {
         } else {
             "none"
         };
-        let comm_kernel = if config.tp_size == 1 {
-            "single_gpu_noop"
-        } else if nvlink_full_mesh {
-            "nvlink_p2p_fused_ar_rmsnorm"
-        } else {
-            "pcie_host_mapped_ll_sm70"
-        };
+        let comm_kernel = interconnect.kernel_comm_label(config.tp_size);
 
         let kernels = KernelSelection {
             gemm: gemm_kernel.to_string(),
@@ -393,7 +401,12 @@ impl SM70ExecutionPlan {
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
 
-        let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        let accel = AccelerationRegistry::resolve_with_interconnect(
+            config,
+            hw_infos,
+            model_cfg,
+            &interconnect,
+        );
         let mtp_steps = if accel.spec.active
             && matches!(
                 accel.spec.policy,
@@ -421,7 +434,7 @@ impl SM70ExecutionPlan {
             &effective,
             model_cfg,
             first,
-            nvlink_full_mesh,
+            &interconnect,
             spec_budget,
             dcp_size,
             min_total_vram,
@@ -491,6 +504,7 @@ impl SM70ExecutionPlan {
             sm_version: format!("SM{}{}", first.sm_major, first.sm_minor),
             min_observed_sm_clock_mhz: min_clock,
             nvlink_full_mesh,
+            interconnect,
             kv_codec,
             block_size: config.block_size,
             max_context: resolved_max_context,

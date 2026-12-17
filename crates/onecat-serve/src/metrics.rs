@@ -498,7 +498,22 @@ pub fn render_prometheus_with_serve(
          onecat_prefix_cache_hits_total{{model=\"{escaped}\"}} {}\n\
          # HELP onecat_prefix_cache_lookups_total Cumulative engine prefix cache lookups.\n\
          # TYPE onecat_prefix_cache_lookups_total counter\n\
-         onecat_prefix_cache_lookups_total{{model=\"{escaped}\"}} {}",
+         onecat_prefix_cache_lookups_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_mini_pd_active_profile Active Mini-PD SM profile (0=full_gpu, 1=prefill_heavy, 2=decode_heavy).\n\
+         # TYPE onecat_mini_pd_active_profile gauge\n\
+         onecat_mini_pd_active_profile{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_mini_pd_lane_sms Hardware SMs currently allocated to Prefill Lane.\n\
+         # TYPE onecat_mini_pd_lane_sms gauge\n\
+         onecat_mini_pd_lane_sms{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_mini_pd_decode_sms Hardware SMs currently allocated to Main Decode.\n\
+         # TYPE onecat_mini_pd_decode_sms gauge\n\
+         onecat_mini_pd_decode_sms{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_mini_pd_profile_switches_total Cumulative Dual-Profile SM partition switches.\n\
+         # TYPE onecat_mini_pd_profile_switches_total counter\n\
+         onecat_mini_pd_profile_switches_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_mini_pd_slo_guard_trips_total Cumulative live Decode TPOT SLO guard trips.\n\
+         # TYPE onecat_mini_pd_slo_guard_trips_total counter\n\
+         onecat_mini_pd_slo_guard_trips_total{{model=\"{escaped}\"}} {}",
         stats.ready_secs,
         stats.running_reqs,
         stats.waiting_reqs,
@@ -519,6 +534,11 @@ pub fn render_prometheus_with_serve(
         stats.prefix_cache_hit_tokens,
         stats.prefix_cache_hits,
         stats.prefix_cache_lookups,
+        stats.mini_pd.active_profile,
+        stats.mini_pd.active_lane_sms,
+        stats.mini_pd.active_decode_sms,
+        stats.mini_pd.profile_switches,
+        stats.mini_pd.slo_guard_trips,
     );
 
     let (serve_l2_hits, serve_l2_evicts, hicache_l2_bytes) = serve.map_or((0, 0, 0), |m| {

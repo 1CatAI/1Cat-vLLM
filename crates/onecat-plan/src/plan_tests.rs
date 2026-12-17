@@ -24,6 +24,9 @@ fn make_v100(id: i32, nvlink_mask: u32, sm_clock_mhz: i32, ecc: u64) -> DeviceIn
         total_vram_bytes: 32 * GIB,
         free_vram_bytes: 31 * GIB,
         nvlink_peers_mask: nvlink_mask,
+        p2p_peers_mask: nvlink_mask,
+        peer_atomic_mask: nvlink_mask,
+        can_map_host_memory: true,
         ecc_uncorrected: ecc,
         name: "Tesla V100-SXM2-32GB".to_string(),
     }

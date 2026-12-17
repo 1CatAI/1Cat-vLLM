@@ -90,6 +90,9 @@ pub(crate) enum Commands {
         prefill_chunk: usize,
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
+        /// Multi-GPU intra-node communication backend: auto, nvlink, pcie-p2p, host-mapped, or nccl.
+        #[arg(long, default_value = "auto")]
+        comm_backend: String,
         #[arg(long, default_value_t = 0.90)]
         gpu_memory_util: f32,
         /// Optional minimum SM clock threshold in MHz (omitted: warn only, never refuse idle P8 GPUs).
@@ -275,6 +278,9 @@ pub(crate) enum Commands {
         prefill_chunk: usize,
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
+        /// Multi-GPU intra-node communication backend: auto, nvlink, pcie-p2p, host-mapped, or nccl.
+        #[arg(long, default_value = "auto")]
+        comm_backend: String,
         #[arg(long, default_value_t = 0.90)]
         gpu_memory_util: f32,
         #[arg(long, default_value = "The capital of France is")]
@@ -355,6 +361,9 @@ pub(crate) enum Commands {
         prefill_chunk: usize,
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
+        /// Multi-GPU intra-node communication backend: auto, nvlink, pcie-p2p, host-mapped, or nccl.
+        #[arg(long, default_value = "auto")]
+        comm_backend: String,
         #[arg(long, default_value_t = 0.90)]
         gpu_memory_util: f32,
         /// Optional minimum SM clock gate in MHz (omitted: warn on idle P8 GPUs without refusing startup).

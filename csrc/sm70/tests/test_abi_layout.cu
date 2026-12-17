@@ -17,7 +17,7 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20302u, "expected v2.3.0 ABI 20302");
+  static_assert(ONECAT_ABI_VERSION == 20303u, "expected v2.3.0 Comm HAL ABI 20303");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -114,14 +114,15 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 129u) {
+  if (num_structs != 130u) {
     std::fprintf(stderr,
-                 "[FAIL] expected 129 guarded ABI structs, got %zu\n",
+                 "[FAIL] expected 130 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
   const char* kRequiredStructs[] = {
       "OnecatDeviceInfo",         "OnecatBackendInfo",
+      "OnecatCommCaps",
       "OnecatSmPartitionInfo",
       "OnecatVramPoolStats",      "OnecatAbiLayoutEntry",
       "OnecatMoeSkinnyW2Desc",    "OnecatQkNormMropeKvDesc",
@@ -150,6 +151,7 @@ int main() {
   static_assert(sizeof(OnecatAbiLayoutEntry) >= 3 * sizeof(size_t),
                 "unexpected OnecatAbiLayoutEntry layout");
   static_assert(sizeof(OnecatDeviceInfo) > 0, "empty OnecatDeviceInfo");
+  static_assert(sizeof(OnecatCommCaps) > 0, "empty OnecatCommCaps");
   static_assert(sizeof(OnecatSmPartitionInfo) > 0,
                 "empty OnecatSmPartitionInfo");
   static_assert(sizeof(OnecatVramPoolStats) > 0, "empty OnecatVramPoolStats");

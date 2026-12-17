@@ -8,6 +8,7 @@ use onecat_ops::{
     BackendInfo, DeviceInfo, probe_all_devices, query_backend_info, verify_abi_version,
 };
 use onecat_plan::backend::{ArchBackend, BackendCapabilities};
+use onecat_plan::{CommBackendMode, InterconnectProfile};
 use serde_json::{Value, json};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -122,10 +123,18 @@ fn build_doctor_report(
             "total_vram_gib": (g.total_vram_bytes as f64 / GIB * 100.0).round() / 100.0,
             "ecc_uncorrected": g.ecc_uncorrected,
             "nvlink_peers_mask": g.nvlink_peers_mask,
+            "p2p_peers_mask": g.p2p_peers_mask,
+            "peer_atomic_mask": g.peer_atomic_mask,
+            "can_map_host_memory": g.can_map_host_memory,
             "target_backend": target_backend.map(ArchBackend::arch_name),
             "target_backend_lib": target_backend.map(ArchBackend::backend_lib_name),
         }));
     }
+
+    let all_ids: Vec<i32> = gpus.iter().map(|g| g.device_id).collect();
+    let all_refs: Vec<&DeviceInfo> = gpus.iter().collect();
+    let interconnect = InterconnectProfile::resolve(&all_refs, &all_ids, CommBackendMode::Auto)
+        .unwrap_or_default();
 
     if has_idle_clock {
         hints.push(
@@ -162,6 +171,15 @@ fn build_doctor_report(
             "resolved_library_path": resolved_path_str,
         },
         "healthy": !has_non_sm70 && gpus.iter().all(|g| g.ecc_uncorrected == 0),
+        "interconnect": {
+            "tier": interconnect.tier.as_str(),
+            "comm_backend": interconnect.effective_mode.as_str(),
+            "lane_comm_backend": interconnect.lane_mode.as_str(),
+            "all_nvlink": interconnect.all_nvlink,
+            "all_p2p": interconnect.all_p2p,
+            "all_peer_atomic": interconnect.all_peer_atomic,
+            "all_host_mapped": interconnect.all_host_mapped,
+        },
         "warnings": warnings,
         "hints": hints,
         "gpu_count": gpus.len(),
@@ -238,7 +256,15 @@ pub(crate) fn run_doctor(min_sm_clock: i32, json_out: bool) -> Result<()> {
         println!("  [HINT] {h}");
     }
 
-    println!("\nNVLink Peer Matrix (P2P):");
+    let all_ids: Vec<i32> = gpus.iter().map(|g| g.device_id).collect();
+    let all_refs: Vec<&DeviceInfo> = gpus.iter().collect();
+    let ic = InterconnectProfile::resolve(&all_refs, &all_ids, CommBackendMode::Auto)
+        .unwrap_or_default();
+    println!(
+        "\nInterconnect Topology: tier={} | default_comm={} | lane_comm={}",
+        ic.tier, ic.effective_mode, ic.lane_mode
+    );
+    println!("Peer Link Matrix (NVL = NVLink P2P, P2P = PCIe Switch P2P, HOST = Host-Mapped):");
     print!("     ");
     for g in &gpus {
         print!(" GPU{:<2}", g.device_id);
@@ -253,6 +279,10 @@ pub(crate) fn run_doctor(min_sm_clock: i32, json_out: bool) -> Result<()> {
                 let bit = 1u32.checked_shl(peer.device_id as u32).unwrap_or(0);
                 if (g.nvlink_peers_mask & bit) != 0 {
                     print!("  NVL ");
+                } else if (g.p2p_peers_mask & bit) != 0 {
+                    print!("  P2P ");
+                } else if g.can_map_host_memory && peer.can_map_host_memory {
+                    print!(" HOST ");
                 } else {
                     print!("  NO  ");
                 }
@@ -320,6 +350,9 @@ mod tests {
             total_vram_bytes: 32 * 1024 * 1024 * 1024,
             free_vram_bytes: 31 * 1024 * 1024 * 1024,
             nvlink_peers_mask: 0,
+            p2p_peers_mask: 0,
+            peer_atomic_mask: 0,
+            can_map_host_memory: true,
             ecc_uncorrected: 0,
             name: name.to_string(),
         }

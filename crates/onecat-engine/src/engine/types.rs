@@ -27,6 +27,7 @@ use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMas
 use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr};
 
+use super::lane_controller::{MainStreamSlot, MiniPdProfileTelemetry};
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
@@ -89,6 +90,8 @@ pub struct EngineStats {
     pub prefill_lane_tokens_prefilled: u64,
     /// Tokens in the currently executing Prefill Lane GPU chunk (`0` when lane is idle).
     pub prefill_lane_step_tokens: usize,
+    /// Live Dual-Profile Same-GPU Mini-PD SM partition & SLO-guard telemetry.
+    pub mini_pd: MiniPdProfileTelemetry,
     /// `true` while rank workers (Main Path or Prefill Lane) are executing a GPU forward step.
     pub gpu_step_in_flight: bool,
     /// Total tokens in the currently active GPU forward step(s) across Main Path + Prefill Lane.
@@ -218,7 +221,7 @@ pub(super) struct StepDispatch {
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
     pub(super) token_masks: Vec<Option<(Arc<dyn TokenMaskProvider>, String)>>,
-    pub(super) use_restricted_stream: bool,
+    pub(super) stream_slot: MainStreamSlot,
     pub(super) cancel_gate: Option<Arc<StepCancelGate>>,
 }
 
@@ -235,7 +238,7 @@ pub(super) struct MtpRoundDispatch {
     pub(super) released_gdn_slots: Vec<i32>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
-    pub(super) use_restricted_stream: bool,
+    pub(super) stream_slot: MainStreamSlot,
     pub(super) record_gpu_timing: bool,
     pub(super) prev_sync: Option<Arc<MtpSyncInput>>,
     pub(super) bt_recycle: Option<BtRecyclePool>,
@@ -251,9 +254,8 @@ pub(super) enum WorkerCmd {
         max_chunk_tokens: usize,
         reply_tx: CreateLaneReplyTx,
     },
-    SetMainRestrictedPartition(Option<SmPartition>),
-    /// Explicitly syncs every rank's whole-GPU `primary` stream before Mini-PD transitions into
-    /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
+    SetMainRestrictedPartitions([Option<SmPartition>; 2]),
+    /// Explicitly syncs every rank's main-path streams before Mini-PD profile/tier transitions.
     DrainPrimary,
     Step(Arc<StepDispatch>),
     /// Consumes the in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
@@ -264,7 +266,7 @@ pub(super) enum WorkerCmd {
     MtpRound(Arc<MtpRoundDispatch>),
     MtpSync {
         input: Arc<MtpSyncInput>,
-        use_restricted_stream: bool,
+        stream_slot: MainStreamSlot,
     },
     EmbedChunk {
         step: Arc<StepInput>,
@@ -650,6 +652,7 @@ pub(super) struct LoopMetrics {
     pub(super) total_mtp_rounds: u64,
     pub(super) total_mtp_accepted: u64,
     pub(super) spec: SpecTelemetryStats,
+    pub(super) mini_pd: MiniPdProfileTelemetry,
     pub(super) last_prefill_tps: f64,
     pub(super) last_decode_tps: f64,
     pub(super) last_published_running: usize,
@@ -666,6 +669,7 @@ impl LoopMetrics {
             total_mtp_rounds: 0,
             total_mtp_accepted: 0,
             spec: SpecTelemetryStats::default(),
+            mini_pd: MiniPdProfileTelemetry::default(),
             last_prefill_tps: 0.0,
             last_decode_tps: 0.0,
             last_published_running: 0,
@@ -688,19 +692,7 @@ impl LoopMetrics {
             scheduler.prefix_cache_lookups(),
         );
         let refresh_digest = digest_key != self.last_digest_key;
-        update_stats(
-            shared,
-            scheduler,
-            self.total_prompt_tokens,
-            self.total_completion_tokens,
-            self.last_prefill_tps,
-            self.last_decode_tps,
-            mtp_steps,
-            self.total_mtp_rounds,
-            self.total_mtp_accepted,
-            &self.spec,
-            refresh_digest,
-        );
+        update_stats(shared, scheduler, self, mtp_steps, refresh_digest);
         if refresh_digest {
             self.last_digest_key = digest_key;
         }
@@ -728,18 +720,11 @@ pub(super) fn take_control_cmd(shared: &SharedState) -> Option<ControlCmd> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn update_stats(
     shared: &Arc<SharedState>,
     scheduler: &ContinuousScheduler,
-    total_prompt_tokens: u64,
-    total_completion_tokens: u64,
-    last_prefill_tps: f64,
-    last_decode_tps: f64,
+    m: &LoopMetrics,
     mtp_steps: usize,
-    total_mtp_rounds: u64,
-    total_mtp_accepted: u64,
-    spec: &SpecTelemetryStats,
     refresh_digest: bool,
 ) {
     let (lane_active, lane_chunks, lane_tokens, _) = scheduler.lane_metrics();
@@ -752,26 +737,27 @@ pub(super) fn update_stats(
     st.kv_blocks_free = scheduler.kv_blocks_free();
     st.kv_blocks_total = scheduler.kv_blocks_total();
     st.kv_util = scheduler.kv_utilization();
-    st.total_prompt_tokens = total_prompt_tokens;
-    st.total_completion_tokens = total_completion_tokens;
-    st.last_prefill_tps = last_prefill_tps;
-    st.last_decode_tps = last_decode_tps;
+    st.total_prompt_tokens = m.total_prompt_tokens;
+    st.total_completion_tokens = m.total_completion_tokens;
+    st.last_prefill_tps = m.last_prefill_tps;
+    st.last_decode_tps = m.last_decode_tps;
     st.last_queue_wait_ms = scheduler.last_queue_wait_ms();
     st.avg_queue_wait_ms = scheduler.avg_queue_wait_ms();
     st.mtp_steps = mtp_steps;
-    st.mtp_rounds = total_mtp_rounds;
+    st.mtp_rounds = m.total_mtp_rounds;
     (
         st.spec_cost_samples_by_k,
         st.spec_cost_overrides,
         st.prefill_yields,
     ) = scheduler.policy_counts();
-    st.mtp_accepted_tokens = total_mtp_accepted;
-    st.avg_accept_len = if total_mtp_rounds > 0 {
-        total_mtp_accepted as f64 / total_mtp_rounds as f64
+    st.mtp_accepted_tokens = m.total_mtp_accepted;
+    st.avg_accept_len = if m.total_mtp_rounds > 0 {
+        m.total_mtp_accepted as f64 / m.total_mtp_rounds as f64
     } else {
         0.0
     };
-    st.spec = spec.clone();
+    st.spec = m.spec.clone();
+    st.mini_pd = m.mini_pd;
     st.prefix_cache_hit_tokens = scheduler.prefix_cache_hit_tokens();
     st.prefix_cache_total_prompt_tokens = scheduler.prefix_cache_total_prompt_tokens();
     st.prefix_cache_hits = scheduler.prefix_cache_hits();

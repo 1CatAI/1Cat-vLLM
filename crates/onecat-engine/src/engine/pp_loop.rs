@@ -11,6 +11,7 @@ use tracing::error;
 use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
+use super::types::LoopMetrics;
 use super::{SharedState, update_stats};
 
 pub(super) fn pp_coordinator_loop(
@@ -24,14 +25,8 @@ pub(super) fn pp_coordinator_loop(
 ) {
     let _exit_guard = super::single_node_control::CoordinatorExitGuard::new(&shared);
     let vocab_size = pp_coord.vocab_size();
-    let mut total_prompt_tokens = 0u64;
-    let mut total_completion_tokens = 0u64;
-    let mut last_prefill_tps = 0.0f64;
-    let mut last_decode_tps = 0.0f64;
-    let mut mtp_rounds = 0u64;
-    let mut mtp_accepted_tokens = 0u64;
+    let mut metrics = LoopMetrics::new();
     let mut step_counter = 0u64;
-    let mut spec_telemetry = super::telemetry::SpecTelemetryStats::default();
 
     loop {
         {
@@ -59,19 +54,7 @@ pub(super) fn pp_coordinator_loop(
             if scheduler.running_count() == 0 && scheduler.waiting_count() > 0 {
                 let _ = scheduler.reject_unadmittable_waiting();
             }
-            update_stats(
-                &shared,
-                &scheduler,
-                total_prompt_tokens,
-                total_completion_tokens,
-                last_prefill_tps,
-                last_decode_tps,
-                mtp_steps,
-                mtp_rounds,
-                mtp_accepted_tokens,
-                &spec_telemetry,
-                true,
-            );
+            update_stats(&shared, &scheduler, &metrics, mtp_steps, true);
             continue;
         };
 
@@ -262,9 +245,9 @@ pub(super) fn pp_coordinator_loop(
                 &tokenizer,
             );
             if is_dspark_round {
-                mtp_rounds += cs.mtp_rounds as u64;
-                mtp_accepted_tokens += cs.mtp_accepted_tokens as u64;
-                spec_telemetry.record_spec_batch(
+                metrics.total_mtp_rounds += cs.mtp_rounds as u64;
+                metrics.total_mtp_accepted += cs.mtp_accepted_tokens as u64;
+                metrics.spec.record_spec_batch(
                     scheduled.seqs.len(),
                     mtp_steps,
                     cs.mtp_rounds,
@@ -299,7 +282,7 @@ pub(super) fn pp_coordinator_loop(
                 cs
             };
             if cs.prefill_tokens == 0 && cs.decode_tokens > 0 {
-                spec_telemetry.record_regular_decode_step(
+                metrics.spec.record_regular_decode_step(
                     scheduled.seqs.len(),
                     cs.decode_tokens,
                     (step_s.max(0.0) * 1_000_000.0).round() as u64,
@@ -315,31 +298,19 @@ pub(super) fn pp_coordinator_loop(
                 pp_coord.release_finished_slot(slot);
             }
         }
-        total_prompt_tokens += commit_stats.prefill_tokens as u64;
-        total_completion_tokens += commit_stats.decode_tokens as u64;
+        metrics.total_prompt_tokens += commit_stats.prefill_tokens as u64;
+        metrics.total_completion_tokens += commit_stats.decode_tokens as u64;
         if step_s > 0.0 {
             if commit_stats.prefill_tokens > 0 {
                 scheduler.observe_prefill(commit_stats.prefill_tokens, step_s);
-                last_prefill_tps = commit_stats.prefill_tokens as f64 / step_s;
+                metrics.last_prefill_tps = commit_stats.prefill_tokens as f64 / step_s;
             }
             if commit_stats.decode_tokens > 0 {
-                last_decode_tps = commit_stats.decode_tokens as f64 / step_s;
+                metrics.last_decode_tps = commit_stats.decode_tokens as f64 / step_s;
             }
         }
 
-        update_stats(
-            &shared,
-            &scheduler,
-            total_prompt_tokens,
-            total_completion_tokens,
-            last_prefill_tps,
-            last_decode_tps,
-            mtp_steps,
-            mtp_rounds,
-            mtp_accepted_tokens,
-            &spec_telemetry,
-            true,
-        );
+        update_stats(&shared, &scheduler, &metrics, mtp_steps, true);
     }
 
     let aborted = scheduler.abort_all_requests();

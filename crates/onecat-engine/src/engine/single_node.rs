@@ -19,9 +19,10 @@ use tokenizers::Tokenizer;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledWork};
 
 use super::lane_boot::{
-    CapturedGraphTracker, LanePumpCtx, LanePumpOpts, MainStreamDirty, prepare_main_dispatch_stream,
+    CapturedGraphTracker, LanePumpCtx, LanePumpOpts, prepare_main_dispatch_stream,
     pump_prefill_lane,
 };
+use super::lane_controller::{MainStreamDirty, MainStreamSlot, MiniPdController};
 use super::lane_worker::LaneWorkerPool;
 use super::single_node_control::{
     CoordinatorExitGuard, PendingAck, PendingControls, absorb_awake_controls, drain_pending_acks,
@@ -69,23 +70,24 @@ pub(super) fn coordinator_loop(
     let mut pending_controls = PendingControls::default();
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
+    let mut mini_pd_ctrl = MiniPdController::new(lane_pool.as_ref().map(LaneWorkerPool::plan));
     let mut captured_graphs = CapturedGraphTracker::default();
     let mut fatal_exit = false;
     let world_size = worker_done_rxs.len();
     let mut mtp_pacer = RoundWakePacer::default();
     let bt_recycle: BtRecyclePool = Arc::new(Mutex::new(Vec::with_capacity(4)));
-    let mut deferred_mtp_sync: Option<(Arc<MtpSyncInput>, bool)> = None;
+    let mut deferred_mtp_sync: Option<(Arc<MtpSyncInput>, MainStreamSlot)> = None;
 
     macro_rules! flush_deferred_sync {
         () => {{
-            if let Some((sync_arc, sync_restricted)) = deferred_mtp_sync.take() {
+            if let Some((sync_arc, sync_slot)) = deferred_mtp_sync.take() {
                 if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
                     input: Arc::clone(&sync_arc),
-                    use_restricted_stream: sync_restricted,
+                    stream_slot: sync_slot,
                 }) {
                     false
                 } else {
-                    main_dirty.mark(!sync_restricted);
+                    main_dirty.mark(sync_slot);
                     pending_acks.push_back(PendingAck::MtpSyncAll);
                     true
                 }
@@ -96,7 +98,7 @@ pub(super) fn coordinator_loop(
     }
 
     macro_rules! pump_lane {
-        ($admit:expr, $demote:expr, $on_prim:expr, $has_inf:expr, $can_drain:expr) => {{
+        ($admit:expr, $demote:expr, $in_flight_slot:expr, $can_drain:expr) => {{
             let (allow_admit, allow_demote) = ($admit, $demote);
             if lane_pool.is_none()
                 || (!lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
@@ -104,13 +106,18 @@ pub(super) fn coordinator_loop(
                     && (!allow_admit || scheduler.waiting_count() == 0)
                     && (!allow_demote || !scheduler.has_demotable_long_prefill()))
             {
+                if !lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
+                    && !scheduler.has_active_lane_jobs()
+                {
+                    mini_pd_ctrl.reset_on_idle();
+                }
+                metrics.mini_pd = mini_pd_ctrl.telemetry(None, false);
                 true
             } else {
                 let opts = LanePumpOpts {
                     allow_admit,
                     allow_demote,
-                    main_in_flight_on_primary: $on_prim,
-                    main_has_in_flight: $has_inf,
+                    main_in_flight_slot: $in_flight_slot,
                     can_drain_primary: $can_drain,
                 };
                 let mut lctx = LanePumpCtx {
@@ -122,6 +129,7 @@ pub(super) fn coordinator_loop(
                     worker_done_rxs: &worker_done_rxs,
                     pending_acks: &mut pending_acks,
                     main_dirty: &mut main_dirty,
+                    mini_pd_ctrl: &mut mini_pd_ctrl,
                 };
                 let ok = pump_prefill_lane(&mut lctx, opts);
                 if ok && metrics.dirty {
@@ -156,11 +164,12 @@ pub(super) fn coordinator_loop(
                     &mtp_graph_buckets,
                     graph_max_kv_len,
                 );
-                let use_restricted = prepare_main_dispatch_stream(
+                let stream_slot = prepare_main_dispatch_stream(
                     &mut lane_pool,
                     &mut scheduler,
                     &mut metrics,
                     &shared,
+                    &mini_pd_ctrl,
                     needs_excl,
                 );
                 let ctrl = pending_controls.sleep.is_some() || !pending_controls.embeds.is_empty();
@@ -180,13 +189,13 @@ pub(super) fn coordinator_loop(
                     &mtp_graph_buckets,
                     &la_ctx,
                     DispatchOpts {
-                        use_restricted_stream: use_restricted,
+                        stream_slot,
                         prev_sync,
                         bt_recycle: is_mtp.then(|| Arc::clone(&bt_recycle)),
                     },
                 );
                 if let Some(ref inf) = inflight {
-                    main_dirty.mark(inf.on_primary);
+                    main_dirty.mark(inf.stream_slot);
                     if is_prefill || metrics.last_published_running == 0 {
                         metrics.publish(&shared, &scheduler, mtp_steps);
                     }
@@ -241,7 +250,7 @@ pub(super) fn coordinator_loop(
             }
 
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            if !pump_lane!(awake, awake, None, true) {
                 fatal_exit = true;
                 break;
             }
@@ -309,7 +318,7 @@ pub(super) fn coordinator_loop(
                 break;
             }
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            if !pump_lane!(awake, awake, None, true) {
                 fatal_exit = true;
                 break;
             }
@@ -372,8 +381,7 @@ pub(super) fn coordinator_loop(
         if !pump_lane!(
             pending_controls.sleep.is_none() && !cur.lookahead_armed,
             false,
-            cur.on_primary,
-            true,
+            Some(cur.stream_slot),
             false
         ) {
             fatal_exit = true;
@@ -401,6 +409,14 @@ pub(super) fn coordinator_loop(
                     pending_acks.push_back(PendingAck::StandardTail);
                 }
                 if let Some((sampled_tokens, step_logprobs, lookahead_launched)) = reply {
+                    let step_s = cur.started_at.elapsed().as_secs_f64();
+                    if mtp_steps == 0 && scheduled.input.is_pure_decode {
+                        mini_pd_ctrl.observe_decode_step(
+                            cur.stream_slot,
+                            scheduled.seqs.len(),
+                            step_s * 1_000_000.0,
+                        );
+                    }
                     commit_standard_step(
                         &mut scheduler,
                         &scheduled,
@@ -408,7 +424,7 @@ pub(super) fn coordinator_loop(
                         step_logprobs.as_deref(),
                         &tokenizer,
                         (&mut pending_emissions, &mut seq_generated, &mut metrics),
-                        cur.started_at.elapsed().as_secs_f64(),
+                        step_s,
                     );
                     if lookahead_launched {
                         let prev_b = scheduled.input.num_seqs;
@@ -460,11 +476,11 @@ pub(super) fn coordinator_loop(
                                     work: ScheduledWork::Standard(sched_n1),
                                     bucket: cur.bucket,
                                     lookahead_armed: next_la.is_some(),
-                                    on_primary: true,
+                                    stream_slot: MainStreamSlot::Primary,
                                     started_at: Instant::now(),
                                     cancel_gate_flag: None,
                                 });
-                                main_dirty.mark(true);
+                                main_dirty.mark(MainStreamSlot::Primary);
                                 continue;
                             }
                             other => {
@@ -583,37 +599,56 @@ pub(super) fn coordinator_loop(
                     pending_emissions.extend(deferred);
                     (cs, sync)
                 };
-                if !cur.on_primary && commit_stats.finished_seqs > 0 && lane_pool.is_some() {
-                    // If a sequence finished on `main_restricted` while an overlapped MTP_SYNC_GRAPH
+                if !cur.stream_slot.is_primary()
+                    && commit_stats.finished_seqs > 0
+                    && lane_pool.is_some()
+                {
+                    // If a sequence finished on a restricted stream while an overlapped MTP_SYNC
                     // is still reading/writing its KV blocks on GPU, force a main-stream drain
                     // before the Prefill Lane can allocate those freshly-freed blocks.
-                    main_dirty.mark(true);
+                    main_dirty.mark(MainStreamSlot::Primary);
                 }
                 if let Some(sync_input) = maybe_sync {
                     let sync_arc = Arc::new(sync_input);
-                    let sync_restricted = lane_pool.is_some()
-                        && (!cur.on_primary
-                            || lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
-                            || scheduler.has_active_lane_jobs());
+                    let sync_slot = if !cur.stream_slot.is_primary() {
+                        cur.stream_slot
+                    } else if let Some(ref p) = lane_pool {
+                        if let Some(t) = p.in_flight_tier() {
+                            MainStreamSlot::for_lane_tier(t)
+                        } else if scheduler.has_active_lane_jobs() {
+                            MainStreamSlot::for_lane_tier(mini_pd_ctrl.active_restricted_tier())
+                        } else {
+                            MainStreamSlot::Primary
+                        }
+                    } else {
+                        MainStreamSlot::Primary
+                    };
                     if reply.sync_launched_in_round {
                         scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                         scheduler.retire_sync_sample();
-                        deferred_mtp_sync = Some((sync_arc, sync_restricted));
+                        deferred_mtp_sync = Some((sync_arc, sync_slot));
                     } else {
                         if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
                             input: Arc::clone(&sync_arc),
-                            use_restricted_stream: sync_restricted,
+                            stream_slot: sync_slot,
                         }) {
                             fatal_exit = true;
                             break;
                         }
-                        main_dirty.mark(!sync_restricted);
+                        main_dirty.mark(sync_slot);
                         scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                         pending_acks.push_back(PendingAck::MtpSyncAll);
                     }
                 }
                 let round_s = cur.started_at.elapsed().as_secs_f64();
                 let round_us = (round_s.max(0.0) * 1_000_000.0).round() as u64;
+                if active_k == mtp_steps {
+                    mini_pd_ctrl.observe_decode_step(
+                        cur.stream_slot,
+                        active_seqs,
+                        round_s * 1_000_000.0,
+                    );
+                }
                 metrics.total_completion_tokens += commit_stats.decode_tokens as u64;
                 metrics.total_mtp_rounds += commit_stats.mtp_rounds as u64;
                 metrics.total_mtp_accepted += commit_stats.mtp_accepted_tokens as u64;
@@ -633,7 +668,7 @@ pub(super) fn coordinator_loop(
                     wall_us: round_us as f32,
                     active_batch: active_seqs.min(u16::MAX as usize) as u16,
                     active_k: active_k.min(u8::MAX as usize) as u8,
-                    overlapped_with_lane: !cur.on_primary,
+                    overlapped_with_lane: !cur.stream_slot.is_primary(),
                     had_trim,
                     proposed: commit_stats.mtp_draft_proposed.min(u16::MAX as usize) as u16,
                     accepted: commit_stats.mtp_draft_accepted.min(u16::MAX as usize) as u16,
@@ -647,7 +682,7 @@ pub(super) fn coordinator_loop(
                         wall_us: round_us as f32,
                         active_batch: active_seqs.min(u16::MAX as usize) as u16,
                         active_k: active_k.min(u8::MAX as usize) as u8,
-                        overlapped_with_lane: !cur.on_primary,
+                        overlapped_with_lane: !cur.stream_slot.is_primary(),
                         had_trim,
                         fused_super_graph: t.fused_super_graph,
                     });
@@ -672,7 +707,7 @@ pub(super) fn coordinator_loop(
             drain_incoming_fast(&shared, &mut scheduler);
         }
         let awake = pending_controls.sleep.is_none();
-        if !pump_lane!(awake, awake, false, !pending_acks.is_empty(), true) {
+        if !pump_lane!(awake, awake, None, true) {
             fatal_exit = true;
             break;
         }

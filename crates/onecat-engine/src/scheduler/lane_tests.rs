@@ -82,7 +82,7 @@ fn long_prompt_offloads_short_prompt_stays_on_main_path() {
 }
 
 #[test]
-fn round_robin_across_three_long_prompts_with_dynamic_full_vs_restricted_chunks() {
+fn aging_srpt_finishes_first_job_continuously_across_dynamic_full_and_restricted_tiers() {
     let kv = PagedKvPool::new(1024, 16, false);
     let mut sched = ContinuousScheduler::new(kv, 16, 8, 2048, 8192, false, 0, 0, vec![63])
         .with_prefill_lane(lane_plan());
@@ -94,34 +94,27 @@ fn round_robin_across_three_long_prompts_with_dynamic_full_vs_restricted_chunks(
         keep.push(rx);
     }
     assert_eq!(sched.try_admit_to_lane(), 3);
-    let mut order = Vec::new();
-    for (idx, tier) in [
-        PrefillLaneTier::Full,
-        PrefillLaneTier::Restricted,
-        PrefillLaneTier::Full,
-        PrefillLaneTier::Restricted,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    // Aging-SRPT finishes job 10 continuously (Full 2048 -> Restricted 1024 -> DecodeHeavy 1023 ->
+    // promotes to running!) before starting job 20 (Full 2048), eliminating RR lockstep TTFT bloat.
+    let expected = [
+        (PrefillLaneTier::Full, 10u64, 2048i32, 2048usize, false),
+        (PrefillLaneTier::Restricted, 10, 1024, 3072, false),
+        (PrefillLaneTier::RestrictedDecodeHeavy, 10, 1023, 4095, true),
+        (PrefillLaneTier::Full, 20, 2048, 2048, false),
+    ];
+    for (tier, exp_id, exp_len, exp_next, exp_done) in expected {
         let task = sched.next_lane_chunk(tier).unwrap();
-        let expected_len = if tier == PrefillLaneTier::Full {
-            2048
-        } else {
-            1024
-        };
-        assert_eq!(task.input.step.num_tokens, expected_len);
+        assert_eq!(task.req_id, exp_id);
+        assert_eq!(task.input.step.num_tokens, exp_len);
         assert!(task.input.step.logit_token_indices.is_empty());
-        order.push(task.req_id);
-        let expected_next = if idx < 3 {
-            expected_len as usize
-        } else {
-            2048 + 1024
-        };
-        assert_eq!(task.next_computed_tokens, expected_next);
-        assert!(!sched.complete_lane_chunk(task.req_id, task.next_computed_tokens));
+        assert_eq!(task.next_computed_tokens, exp_next);
+        assert_eq!(
+            sched.complete_lane_chunk(task.req_id, task.next_computed_tokens),
+            exp_done
+        );
     }
-    assert_eq!(order, vec![10, 20, 30, 10]);
+    assert_eq!(sched.running_count(), 1);
+    assert_eq!(sched.lane_active_jobs(), 2);
 }
 
 #[test]
@@ -732,4 +725,49 @@ fn rsi0065_tight_kv_two_long_prompts_with_lane_serialize_cleanly_and_allow_short
     assert!(o1.iter().all(|o| o.token_id >= 0));
     assert!(o2.iter().all(|o| o.token_id >= 0));
     assert_eq!(sched.kv_blocks_free(), 56);
+}
+
+#[test]
+fn lane_admission_prioritizes_warm_cached_followup_by_uncached_tokens() {
+    let kv = PagedKvPool::new(512, 16, true);
+    let mut plan = lane_plan();
+    plan.min_prompt_tokens = 128;
+    plan.max_concurrent_jobs = 1;
+    let mut sched =
+        ContinuousScheduler::new(kv, 8, 8, 256, 4096, true, 0, 0, vec![2]).with_prefill_lane(plan);
+    let tok = dummy_tokenizer();
+
+    // Seed RadixCache with a 512-token shared prefix via req 1.
+    let shared_prefix: Vec<i32> = (100..612).collect();
+    let (mut seed_req, _c0, _rx0) = make_req(1, shared_prefix.clone());
+    seed_req.sampling.max_tokens = 1;
+    sched.enqueue(seed_req);
+    while sched.has_work() || sched.has_active_lane_jobs() {
+        let _ = sched.try_admit_to_lane();
+        if let Some(task) = sched.next_lane_chunk(PrefillLaneTier::Full) {
+            sched.complete_lane_chunk(task.req_id, task.next_computed_tokens);
+        }
+        if let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+            let n = step.seqs.len();
+            sched.commit_step(&step, &vec![2; n], &tok);
+        }
+    }
+
+    // Queue cold req 2 (400 uncached tokens) BEFORE warm req 3 (672 total, 512 cached = 160 uncached).
+    let (cold_req, _c_cold, _rx_cold) = make_req(2, (5000..5400).collect());
+    let mut warm_prompt = shared_prefix;
+    warm_prompt.extend(7000..7160);
+    let (warm_req, _c_warm, _rx_warm) = make_req(3, warm_prompt);
+    sched.enqueue(cold_req);
+    sched.enqueue(warm_req);
+
+    // Aging-SRPT scores by uncached tokens (160 < 400), so warm follow-up req 3 admits first!
+    assert_eq!(sched.try_admit_to_lane(), 1);
+    let task = sched
+        .next_lane_chunk(PrefillLaneTier::Restricted)
+        .expect("lane chunk");
+    assert_eq!(
+        task.req_id, 3,
+        "warm cached follow-up (160 uncached) must outrank cold 400-tok prompt"
+    );
 }

@@ -1152,12 +1152,23 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   const size_t total_bytes =
       count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
 
+  // Congestion-free PCIe Switch P2P Pairwise Butterfly AllReduce (>256 KiB, TP4):
+  // strictly 1-to-1 peer transfers avoid 3-way PCIe switch ingress contention.
+  constexpr size_t kPciePairwiseThresholdBytes = 262144u;
+  if (g.pcie_p2p && W == 4 && ptrs_vec16 &&
+      total_bytes > kPciePairwiseThresholdBytes && (total_bytes & 63u) == 0u) {
+    return pcie_pairwise_all_reduce(comm, send_buf, recv_buf, count, dtype,
+                                    stream);
+  }
+
   // 1-RTT zero-barrier sentinel-push LL AllReduce for small/medium TP2/TP4
-  // tensors (<= 1,920 KiB, 16B aligned): tuned for full-mesh NVLink (80 CTAs).
+  // tensors (<= 1,920 KiB on NVLink; <= 256 KiB on PCIe Switch P2P).
   // Host-mapped PCIe skips the fixed 80-CTA spin grid to avoid PCIe Root
   // Complex contention and uses compact 1-shot / RS+AG instead (3x-9x faster).
+  const size_t ll_max_bytes =
+      g.pcie_p2p ? kPciePairwiseThresholdBytes : (kLlArMaxPayloadU4 << 4);
   if (g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
-      (total_bytes >> 4) <= kLlArMaxPayloadU4) {
+      total_bytes <= ll_max_bytes) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const uint4* in_v = static_cast<const uint4*>(send_buf);
     uint4* out_v = static_cast<uint4*>(recv_buf);
@@ -1282,10 +1293,17 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
+    if (g.pcie_p2p && W == 4 && slice_bytes > 262144u && ptrs_a16 &&
+        (slice_bytes & 15u) == 0u) {
+      return pcie_pairwise_all_gather(comm, send_buf, recv_buf, slice_bytes,
+                                      stream);
+    }
+    const size_t ll_ag_max_bytes =
+        g.pcie_p2p ? 262144u : (kLlArMaxPayloadU4 << 4);
     if (g.all_p2p && (W == 2 || W == 4) &&
         (dtype == ONECAT_DTYPE_FP16 || dtype == ONECAT_DTYPE_FP32) &&
         ptrs_a16 && (slice_bytes & 15u) == 0u &&
-        (slice_bytes >> 4) <= kLlArMaxPayloadU4) {
+        slice_bytes <= ll_ag_max_bytes) {
       const int npack = static_cast<int>(slice_bytes >> 4);
       const auto* iv = static_cast<const uint4*>(send_buf);
       auto* ov = static_cast<uint4*>(recv_buf);

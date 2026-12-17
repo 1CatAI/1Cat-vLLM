@@ -37,7 +37,7 @@ struct QsaSparseH1Args {
   float* ws_ml;
   int64_t sq_row, sq_head, sk_block, sk_tok, sk_head, sv_block, sv_tok, sv_head;
   int64_t so_row, so_head, sg_row, sg_head;
-  int32_t stab, T, B, HQ, HK, gqa_ratio, S, u_stride, min_sparse_kv_len;
+  int32_t stab, T, B, HQ, HK, gqa_ratio, S, u_stride, min_sparse_kv_len, allow_coop;
   float scale_log2;
 };
 
@@ -627,7 +627,7 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
   __threadfence();
   __syncthreads();
 
-  if (active_splits >= 7) {
+  if (a.allow_coop && active_splits >= 7) {
     const bool half_d_mode = (active_splits >= 16);
     const int32_t merge_jobs = half_d_mode ? (nt * 2) : nt;
     if (tid == 0) {
@@ -849,7 +849,7 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
     return;
   }
 
-  // Single-last-CTA merge for 2 <= active_splits <= 6
+  // Single-last-CTA merge (zero spin-wait; deadlock-free on any SM count for 2 <= active_splits <= 32).
   if (tid == 0) {
     unsigned prev;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
@@ -870,32 +870,32 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
   __threadfence();
 
   if (warp < nt) {
+    constexpr int32_t kStrideU4 = 8 * 32;
     const float2* bml =
         reinterpret_cast<const float2*>(a.ws_ml) +
         (static_cast<int64_t>(group_idx) * 8 + warp) * a.S;
-    float2 ml_arr[6];
-    float M = -1.0e30f;
+    const float2 ml = (lane < active_splits) ? qd_ldcg_f2(bml + lane)
+                                             : make_float2(-1.0e30f, 0.f);
+    float M = (ml.y > 0.f) ? ml.x : -1.0e30f;
 #pragma unroll
-    for (int32_t s = 0; s < 6; ++s) {
-      if (s < active_splits) {
-        ml_arr[s] = qd_ldcg_f2(bml + s);
-        if (ml_arr[s].y > 0.f) M = fmaxf(M, ml_arr[s].x);
-      } else {
-        ml_arr[s] = make_float2(-1.0e30f, 0.f);
-      }
+    for (int32_t o = 16; o > 0; o >>= 1) {
+      M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
     }
+    const float my_w = (ml.y > 0.f) ? (qsa_fast_exp2(ml.x - M) * ml.y) : 0.f;
+    float den = my_w;
+#pragma unroll
+    for (int32_t o = 16; o > 0; o >>= 1) {
+      den += __shfl_xor_sync(0xffffffffu, den, o);
+    }
+    const float inv_den = den > 0.f ? (1.f / fmaxf(den, 1.0e-20f)) : 0.f;
     const uint4* row_u4 = reinterpret_cast<const uint4*>(
         a.ws_o + static_cast<int64_t>(group_idx) * a.S * (8 * kQsaDenseD) +
         warp * kQsaDenseD + c8);
-    constexpr int32_t kStrideU4 = 8 * 32;
-    float den = 0.f;
     float4 acc_lo = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 acc_hi = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-    for (int32_t s = 0; s < 6; ++s) {
-      if (s < active_splits && ml_arr[s].y > 0.f) {
-        const float w = qsa_fast_exp2(ml_arr[s].x - M) * ml_arr[s].y;
-        den += w;
+    for (int32_t s = 0; s < active_splits; ++s) {
+      const float sw = __shfl_sync(0xffffffffu, my_w, s);
+      if (sw > 0.f) {
         const uint4 v = qd_ldcg_u4(row_u4 + s * kStrideU4);
         const float2 f01 =
             __half22float2(*reinterpret_cast<const half2*>(&v.x));
@@ -905,17 +905,16 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
             __half22float2(*reinterpret_cast<const half2*>(&v.z));
         const float2 f67 =
             __half22float2(*reinterpret_cast<const half2*>(&v.w));
-        acc_lo.x = fmaf(w, f01.x, acc_lo.x);
-        acc_lo.y = fmaf(w, f01.y, acc_lo.y);
-        acc_lo.z = fmaf(w, f23.x, acc_lo.z);
-        acc_lo.w = fmaf(w, f23.y, acc_lo.w);
-        acc_hi.x = fmaf(w, f45.x, acc_hi.x);
-        acc_hi.y = fmaf(w, f45.y, acc_hi.y);
-        acc_hi.z = fmaf(w, f67.x, acc_hi.z);
-        acc_hi.w = fmaf(w, f67.y, acc_hi.w);
+        acc_lo.x = fmaf(sw, f01.x, acc_lo.x);
+        acc_lo.y = fmaf(sw, f01.y, acc_lo.y);
+        acc_lo.z = fmaf(sw, f23.x, acc_lo.z);
+        acc_lo.w = fmaf(sw, f23.y, acc_lo.w);
+        acc_hi.x = fmaf(sw, f45.x, acc_hi.x);
+        acc_hi.y = fmaf(sw, f45.y, acc_hi.y);
+        acc_hi.z = fmaf(sw, f67.x, acc_hi.z);
+        acc_hi.w = fmaf(sw, f67.y, acc_hi.w);
       }
     }
-    const float inv_den = den > 0.f ? (1.f / fmaxf(den, 1.0e-20f)) : 0.f;
     qs_write_gated_out4(a, t0 + warp, qh, c8, acc_lo, inv_den);
     qs_write_gated_out4(a, t0 + warp, qh, c8 + 4, acc_hi, inv_den);
   }
@@ -971,10 +970,15 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
     const int32_t max_rows_per_seq =
         (desc->num_seqs == 1) ? desc->num_tokens : 8;
     const int32_t u_stride = max_rows_per_seq * desc->topk_num_pages;
-    // B=1: 80 CTAs (S=20 <= 128 resident on 64 SMs @ 2 CTAs/SM);
-    // B=2..16: 128-CTA 2-CTA/SM budget (100% resident inside 64-SM complementary Green Context).
-    int32_t eff_splits =
-        (desc->num_seqs == 1) ? (80 / desc->num_q_heads) : (128 / total_groups);
+    // Mini-PD v2 Green Context deadlock safety:
+    // - B=1, HQ<=4 (Qwen4-35B): 64 CTAs (S=16 -> 32 SMs @ 2 CTAs/SM, half_d CoopMerge).
+    // - B=1, HQ>=5 (Flash-Next): <=78 CTAs (S=13 -> 39 SMs <= 40 SMs @ 2 CTAs/SM, CoopMerge).
+    // - B>=2: keep full 128-CTA Split-K parallelism on MainOnly while using zero-spin-wait
+    //   single-last-CTA merge whenever grid > 64 CTAs so any >=32-SM Green Context is 100% safe.
+    int32_t eff_splits = (desc->num_seqs == 1)
+                             ? (((desc->num_q_heads <= 4) ? 64 : 80) /
+                                desc->num_q_heads)
+                             : (128 / total_groups);
     if (eff_splits > kQsaDenseMaxSplits) eff_splits = kQsaDenseMaxSplits;
     if (eff_splits < 1) eff_splits = 1;
     const size_t total_u_elems =
@@ -1068,6 +1072,9 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
       a.S = eff_splits;
       a.u_stride = u_stride;
       a.min_sparse_kv_len = min_sparse_kv_len;
+      const int32_t coop_cta_budget =
+          (desc->num_seqs == 1 && desc->num_q_heads > 4) ? 80 : 64;
+      a.allow_coop = (total_groups * eff_splits <= coop_cta_budget) ? 1 : 0;
       a.scale_log2 = desc->softmax_scale * 1.4426950408889634074f;
 
       const dim3 grid_tc(static_cast<unsigned int>(desc->num_q_heads),

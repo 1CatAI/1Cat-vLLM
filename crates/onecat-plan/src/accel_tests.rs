@@ -23,6 +23,9 @@ fn make_v100(id: i32, nvlink_mask: u32) -> DeviceInfo {
         total_vram_bytes: 32 * GIB,
         free_vram_bytes: 31 * GIB,
         nvlink_peers_mask: nvlink_mask,
+        p2p_peers_mask: nvlink_mask,
+        peer_atomic_mask: nvlink_mask,
+        can_map_host_memory: true,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),
     }
@@ -736,4 +739,53 @@ fn rsi0075_flash_next_nvfp4_moe_discloses_active_path_and_preserves_fallbacks() 
     assert_eq!(p_sm80.moe.policy, MoeAccelPolicy::None);
     assert!(!p_sm80.moe.active);
     assert!(p_sm80.moe.reason.contains("non-SM70 GPU"));
+}
+
+#[test]
+fn pcie_switch_p2p_tier_resolves_pairwise_comm_and_p2p_ll_top1() {
+    let hw_pcie_p2p: Vec<DeviceInfo> = (0..4)
+        .map(|id| DeviceInfo {
+            nvlink_peers_mask: 0,
+            p2p_peers_mask: 0xF & !(1u32 << id),
+            peer_atomic_mask: 0,
+            can_map_host_memory: true,
+            ..make_v100(id, 0)
+        })
+        .collect();
+    let cfg = EngineConfig {
+        tp_size: 4,
+        ..EngineConfig::default()
+    };
+    let mcfg = ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "model_type": "qwen4_moe",
+        "vocab_size": 248320,
+        "hidden_size": 2048,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "num_experts": 256,
+        "num_experts_per_tok": 8
+    }))
+    .unwrap();
+    let plan = crate::SM70ExecutionPlan::resolve(&cfg, &hw_pcie_p2p, &mcfg).unwrap();
+    assert!(!plan.nvlink_full_mesh);
+    assert_eq!(
+        plan.interconnect.tier,
+        crate::InterconnectTier::PcieSwitchP2p
+    );
+    assert_eq!(
+        plan.interconnect.effective_mode,
+        crate::CommBackendMode::PcieP2p
+    );
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::PcieSwitchP2p);
+    assert!(plan.accel.comm.active);
+    assert_eq!(
+        plan.accel.lm_head_top1.policy,
+        LmHeadTop1Policy::P2pLl1HopTop1x
+    );
+    assert!(plan.prefill_lane.enabled);
 }

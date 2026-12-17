@@ -354,6 +354,7 @@ pub(super) struct Qwen4DFlash2Shared {
     pub(super) k_caches: Vec<DeviceBuffer>,
     pub(super) v_caches: Vec<DeviceBuffer>,
     pub(super) m8_all_ctx_kv: Option<PackedM8Weight>,
+    pub(super) ring_meta: Option<super::dflash2_ring::RingMeta>,
 }
 
 /// Private per-runner DFlash2 aux-tap and context-KV scratch allocated on the Prefill Lane.
@@ -363,6 +364,8 @@ pub(super) struct Qwen4DFlash2CtxScratch {
     pub(super) d_ctx_hidden: DeviceBuffer,
     pub(super) d_draft_k: DeviceBuffer,
     pub(super) d_draft_v: DeviceBuffer,
+    pub(super) d_ring_slots: Option<DeviceBuffer>,
+    pub(super) h_ring_slots: Option<PinnedBuf<i32>>,
     pub(super) ctx_chunk_cap: usize,
 }
 
@@ -380,12 +383,22 @@ impl Qwen4DFlash2CtxScratch {
         for _ in 0..shared.target_layer_ids.len() {
             d_aux_taps.push(sess.alloc_buffer(max_tokens * h * 2)?);
         }
+        let (d_ring_slots, h_ring_slots) = if shared.ring_meta.is_some() {
+            (
+                Some(sess.alloc_buffer(max_tokens * 4)?),
+                Some(PinnedBuf::filled(max_tokens, -1)?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
             d_aux_taps,
             d_aux_cat: sess.alloc_buffer(cap * shared.target_layer_ids.len() * h * 2)?,
             d_ctx_hidden: sess.alloc_buffer(cap * h * 2)?,
             d_draft_k: sess.alloc_buffer(cap * df_kv_dim * 2)?,
             d_draft_v: sess.alloc_buffer(cap * df_kv_dim * 2)?,
+            d_ring_slots,
+            h_ring_slots,
             ctx_chunk_cap: cap,
         })
     }

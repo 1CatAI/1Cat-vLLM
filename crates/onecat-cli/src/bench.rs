@@ -9,7 +9,7 @@ use onecat_engine::{
     FinishReason, GenerationHandle, OnecatEngine, SamplingParams, SpecGpuTimingSummary,
     SpecSteadySummary, TokenOutput,
 };
-use onecat_plan::EngineConfig;
+use onecat_plan::{CommBackendMode, EngineConfig};
 
 use crate::bench_report::{
     compute_stream_overlap, format_bench_concurrency_line, format_bench_spec_line,
@@ -28,6 +28,7 @@ pub(crate) struct BenchOptions<'a> {
     pub(crate) bench_sampling: SamplingParams,
     pub(crate) prefix_mode: BenchPrefixMode,
     pub(crate) spec_gpu_timing: bool,
+    pub(crate) comm_mode: CommBackendMode,
 }
 
 /// Derives a deterministic per-stream sampling seed from the configured benchmark seed.
@@ -404,8 +405,9 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         bench_sampling,
         prefix_mode,
         spec_gpu_timing,
+        comm_mode,
     } = opts;
-    let engine = Arc::new(OnecatEngine::start(cfg)?);
+    let engine = Arc::new(OnecatEngine::start_with_comm(cfg, comm_mode)?);
     let plan = engine.plan();
     let st = engine.startup();
     let spec_tag = format_bench_spec_tag(plan, st.mtp_steps);

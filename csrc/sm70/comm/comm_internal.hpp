@@ -85,9 +85,30 @@ OnecatStatus launch_rms_norm_residual_fp16(
     const void* norm_weight, float eps, bool gemma_style, int32_t num_tokens,
     int32_t hidden_size, OnecatStream stream);
 
-// NCCL backend teardown (implemented in nccl_comm.cpp).
+// NCCL backend helpers (implemented in nccl_comm.cpp).
 void nccl_destroy_handle(void* nccl_comm_ptr, int32_t device_id,
                          void* barrier_buf);
+
+OnecatStatus nccl_create_local_group(const OnecatSession* sessions,
+                                     int32_t world_size,
+                                     OnecatInterconnectTier detected_tier,
+                                     OnecatComm* out_comms);
+
+// Congestion-free PCIe Switch P2P Pairwise Butterfly collectives (TP=4, >256 KiB).
+constexpr size_t kPciePairwiseThresholdBytes = 262144u;
+
+OnecatStatus pcie_pairwise_all_reduce(OnecatComm comm, const void* send_buf,
+                                      void* recv_buf, size_t count,
+                                      OnecatDtype dtype, OnecatStream stream);
+
+OnecatStatus pcie_pairwise_all_gather(OnecatComm comm, const void* send_buf,
+                                      void* recv_buf, size_t slice_bytes,
+                                      OnecatStream stream);
+
+OnecatStatus pcie_pairwise_broadcast(OnecatComm comm, void* buf, size_t nbytes,
+                                     int32_t root_rank, OnecatStream stream);
+
+void preload_comm_pcie_pairwise_module();
 
 // Internal L1->L2 accessor for P2P-LL top1x mailbox buffers (not part of public C ABI).
 OnecatStatus p2p_ll_get_top1_bufs(void* handle, void* out_bufs);
@@ -116,6 +137,9 @@ struct OnecatCommImpl {
   int32_t world_size = 1;
   int32_t device_id = 0;
   bool has_nvlink_p2p = false;
+  OnecatInterconnectTier interconnect_tier = ONECAT_INTERCONNECT_SINGLE_GPU;
+  OnecatCommMode active_mode = ONECAT_COMM_MODE_AUTO;
+  uint32_t cap_flags = ONECAT_COMM_CAP_GRAPH_SAFE;
 
   // Owned for LOCAL_P2P backend (shared across all ranks in the group).
   std::shared_ptr<onecat::comm::P2PGroup> p2p_group;

@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20302;
+pub const ONECAT_ABI_VERSION: u32 = 20303;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -205,6 +205,9 @@ pub struct OnecatDeviceInfo {
     pub total_vram_bytes: u64,
     pub free_vram_bytes: u64,
     pub nvlink_peers_mask: u32,
+    pub p2p_peers_mask: u32,
+    pub peer_atomic_mask: u32,
+    pub can_map_host_memory: u32,
     pub ecc_uncorrected: u64,
     pub name: [c_char; 64],
 }
@@ -221,10 +224,51 @@ impl Default for OnecatDeviceInfo {
             total_vram_bytes: 0,
             free_vram_bytes: 0,
             nvlink_peers_mask: 0,
+            p2p_peers_mask: 0,
+            peer_atomic_mask: 0,
+            can_map_host_memory: 0,
             ecc_uncorrected: 0,
             name: [0; 64],
         }
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum OnecatInterconnectTier {
+    ONECAT_INTERCONNECT_SINGLE_GPU = 0,
+    ONECAT_INTERCONNECT_NVLINK_FULL_MESH = 1,
+    ONECAT_INTERCONNECT_PCIE_SWITCH_P2P = 2,
+    ONECAT_INTERCONNECT_PCIE_HOST_MAPPED = 3,
+    ONECAT_INTERCONNECT_NCCL_ONLY = 4,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum OnecatCommMode {
+    ONECAT_COMM_MODE_AUTO = 0,
+    ONECAT_COMM_MODE_NVLINK_P2P = 1,
+    ONECAT_COMM_MODE_PCIE_P2P = 2,
+    ONECAT_COMM_MODE_HOST_MAPPED = 3,
+    ONECAT_COMM_MODE_NCCL = 4,
+}
+
+pub const ONECAT_COMM_CAP_P2P_LL: u32 = 1 << 0;
+pub const ONECAT_COMM_CAP_DIRECT_PUSH: u32 = 1 << 1;
+pub const ONECAT_COMM_CAP_PEER_ATOMIC: u32 = 1 << 2;
+pub const ONECAT_COMM_CAP_GRAPH_SAFE: u32 = 1 << 3;
+pub const ONECAT_COMM_CAP_PAIRWISE_LARGE: u32 = 1 << 4;
+pub const ONECAT_COMM_CAP_HOST_MAPPED: u32 = 1 << 5;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatCommCaps {
+    pub tier: i32,
+    pub active_mode: i32,
+    pub flags: u32,
+    pub world_size: i32,
+    pub rank: i32,
+    pub device_id: i32,
 }
 
 // ============================================================================
@@ -5726,11 +5770,18 @@ unsafe extern "C" {
         ipc_shm_prefix: *const c_char,
         out_comm: *mut OnecatComm,
     ) -> OnecatStatus;
+    pub fn onecat_comm_create_local(
+        sessions: *const OnecatSession,
+        world_size: i32,
+        requested_mode: OnecatCommMode,
+        out_comms: *mut OnecatComm,
+    ) -> OnecatStatus;
     pub fn onecat_comm_create_local_p2p(
         sessions: *const OnecatSession,
         world_size: i32,
         out_comms: *mut OnecatComm,
     ) -> OnecatStatus;
+    pub fn onecat_comm_get_caps(comm: OnecatComm, out_caps: *mut OnecatCommCaps) -> OnecatStatus;
     pub fn onecat_comm_destroy(comm: OnecatComm);
     pub fn onecat_comm_rank(comm: OnecatComm) -> i32;
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;

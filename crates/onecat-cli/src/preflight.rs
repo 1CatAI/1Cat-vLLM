@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{CommBackendMode, EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{
     ExternalDraftKind, SourceFormat, WeightArena, synthesize_gguf_config_json,
     validate_onecw_pack_for_plan, validate_overlays_for_source,
@@ -176,11 +176,23 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
 }
 
 /// Resolves an `SM70ExecutionPlan` against preflighted model metadata without packing or loading GPU weights.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_preflight_plan(
+    pre: &PreflightModel,
+    cfg: EngineConfig,
+    requested_mtp_steps: Option<usize>,
+    hw: &[DeviceInfo],
+) -> Result<SM70ExecutionPlan> {
+    resolve_preflight_plan_with_comm(pre, cfg, requested_mtp_steps, hw, CommBackendMode::Auto)
+}
+
+/// Resolves an `SM70ExecutionPlan` with an explicit intra-node communication backend override.
+pub(crate) fn resolve_preflight_plan_with_comm(
     pre: &PreflightModel,
     mut cfg: EngineConfig,
     requested_mtp_steps: Option<usize>,
     hw: &[DeviceInfo],
+    comm_mode: CommBackendMode,
 ) -> Result<SM70ExecutionPlan> {
     let default_k = if pre.external_dflash2 {
         7
@@ -190,7 +202,13 @@ pub(crate) fn resolve_preflight_plan(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
-    SM70ExecutionPlan::resolve(&cfg, hw, &pre.model_cfg)
+    SM70ExecutionPlan::resolve_with_comm(
+        &cfg,
+        hw,
+        &pre.model_cfg,
+        pre.model_cfg.dcp_enabled,
+        comm_mode,
+    )
 }
 
 fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<()> {
@@ -272,6 +290,9 @@ mod tests {
                 total_vram_bytes: 32 * GIB,
                 free_vram_bytes: 31 * GIB,
                 nvlink_peers_mask: all_bits & !(1u32 << id),
+                p2p_peers_mask: all_bits & !(1u32 << id),
+                peer_atomic_mask: all_bits & !(1u32 << id),
+                can_map_host_memory: true,
                 ecc_uncorrected: 0,
                 name: "Tesla V100-SXM2-32GB".to_string(),
             })

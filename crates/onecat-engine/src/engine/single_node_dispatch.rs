@@ -14,6 +14,7 @@ use tracing::error;
 use crate::request::TokenLogprobInfo;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledStep, ScheduledWork};
 
+use super::lane_controller::MainStreamSlot;
 use super::single_node_control::{Rank0TokenReply, recv_rank0_tokens};
 use super::types::{
     BtRecyclePool, LookaheadPlan, LoopMetrics, MtpRoundDispatch, SchedulerRebuildConfig,
@@ -30,7 +31,7 @@ pub(super) struct InFlightWork {
     pub(super) work: ScheduledWork,
     pub(super) bucket: Option<usize>,
     pub(super) lookahead_armed: bool,
-    pub(super) on_primary: bool,
+    pub(super) stream_slot: MainStreamSlot,
     pub(super) started_at: Instant,
     pub(super) cancel_gate_flag: Option<Arc<AtomicBool>>,
 }
@@ -256,7 +257,7 @@ fn pick_bucket(buckets: &[usize], num_seqs: i32, kv_len: i32, max_kv: i32) -> Op
 }
 
 pub(super) struct DispatchOpts {
-    pub(super) use_restricted_stream: bool,
+    pub(super) stream_slot: MainStreamSlot,
     pub(super) prev_sync: Option<Arc<MtpSyncInput>>,
     pub(super) bt_recycle: Option<BtRecyclePool>,
 }
@@ -293,7 +294,7 @@ pub(super) fn dispatch_work(
     la_ctx: &LookaheadCtx<'_>,
     opts: DispatchOpts,
 ) -> Option<InFlightWork> {
-    let use_restricted_stream = opts.use_restricted_stream;
+    let stream_slot = opts.stream_slot;
     let max_kv = la_ctx.limits.0;
     match work {
         ScheduledWork::Standard(scheduled) => {
@@ -354,7 +355,7 @@ pub(super) fn dispatch_work(
                 hicache_prefetch_ops: scheduled.hicache_prefetch_ops.clone(),
                 ngram_prefix_seeds: scheduled.ngram_prefix_seeds.clone(),
                 token_masks,
-                use_restricted_stream,
+                stream_slot,
                 cancel_gate,
             });
             let started_at = Instant::now();
@@ -372,7 +373,7 @@ pub(super) fn dispatch_work(
                 work: ScheduledWork::Standard(scheduled),
                 bucket: graph_bucket,
                 lookahead_armed: lookahead.is_some(),
-                on_primary: !use_restricted_stream,
+                stream_slot,
                 started_at,
                 cancel_gate_flag,
             })
@@ -413,7 +414,7 @@ pub(super) fn dispatch_work(
                 released_gdn_slots: std::mem::take(&mut scheduled_mtp.released_gdn_slots),
                 hicache_evict_ops: scheduled_mtp.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled_mtp.hicache_prefetch_ops.clone(),
-                use_restricted_stream,
+                stream_slot,
                 record_gpu_timing: la_ctx
                     .shared
                     .spec_gpu_timing_enabled
@@ -438,7 +439,7 @@ pub(super) fn dispatch_work(
                 work: ScheduledWork::MtpRound(scheduled_mtp),
                 bucket: mtp_bucket,
                 lookahead_armed: false,
-                on_primary: !use_restricted_stream,
+                stream_slot,
                 started_at,
                 cancel_gate_flag: None,
             })
