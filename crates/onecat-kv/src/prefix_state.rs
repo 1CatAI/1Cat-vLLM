@@ -70,7 +70,7 @@ impl HybridPrefixCache {
         // checkpoints to zero, while small/tight pools (`cap < 64`, e.g. `cap=17` at C=16) keep
         // full `Endpoint` capacity (`RSI-0076` / `RSI-0081`).
         let periodic_reserve = if gdn_checkpoint_slots >= 64 {
-            (gdn_checkpoint_slots / 8).clamp(4, 128)
+            (gdn_checkpoint_slots / 8).clamp(4, 256)
         } else {
             0
         };
