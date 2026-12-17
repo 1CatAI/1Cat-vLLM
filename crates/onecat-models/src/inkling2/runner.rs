@@ -369,6 +369,11 @@ impl ModelRunner for Inkling2Rank {
     }
 
     #[inline]
+    fn has_vision_tower(&self) -> bool {
+        self.vision.has_vision()
+    }
+
+    #[inline]
     fn mtp_max_batch(&self) -> usize {
         if let Some(ref ds) = self.dspark {
             ds.max_batch()

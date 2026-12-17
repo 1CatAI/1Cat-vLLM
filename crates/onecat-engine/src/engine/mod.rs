@@ -92,6 +92,7 @@ pub struct OnecatEngine {
     coordinator: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
     worker_txs: Vec<std_mpsc::Sender<WorkerCmd>>,
+    has_vision_tower: bool,
 }
 
 impl OnecatEngine {
@@ -156,6 +157,7 @@ impl OnecatEngine {
                     num_prefix_slots,
                     captured_buckets,
                     graph_max_kv_len,
+                    has_vision_tower,
                 },
             ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
             plan.reconcile_context(&config, usable_kv_blocks)?;
@@ -239,6 +241,7 @@ impl OnecatEngine {
                 coordinator: Some(coordinator),
                 workers: Vec::new(),
                 worker_txs: Vec::new(),
+                has_vision_tower,
             });
         }
 
@@ -402,6 +405,7 @@ impl OnecatEngine {
             .min()
             .unwrap_or(0);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
+        let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
         let startup = build_single_node_startup(
             &reports,
@@ -500,6 +504,7 @@ impl OnecatEngine {
             coordinator: Some(coordinator),
             workers: std::mem::take(&mut starting.handles),
             worker_txs: std::mem::take(&mut starting.txs),
+            has_vision_tower,
         })
     }
 

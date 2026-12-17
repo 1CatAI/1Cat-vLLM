@@ -291,6 +291,7 @@ pub(super) fn stage_rank_init(
         captured_verify_buckets,
         captured_verify_shapes,
         has_dspark: runner.has_dspark(),
+        has_vision_tower: runner.has_vision_tower(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),

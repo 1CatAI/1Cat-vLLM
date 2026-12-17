@@ -509,6 +509,7 @@ pub(super) struct RankInitReport {
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) supports_embeddings: bool,
+    pub(super) has_vision_tower: bool,
 }
 
 /// Intersects per-bucket captured speculative widths across all TP ranks (sorted ascending by

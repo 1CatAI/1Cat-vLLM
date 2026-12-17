@@ -208,6 +208,12 @@ impl OnecatEngine {
             None,
         )
     }
+    /// Returns `true` when every rank (or Stage 0 in PP mode) loaded an executable vision tower.
+    #[inline]
+    pub fn has_vision_tower(&self) -> bool {
+        self.has_vision_tower
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_with_lora(
         &self,
@@ -223,6 +229,7 @@ impl OnecatEngine {
         let (tx, rx) = tokio_mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         if is_rejecting_incoming(&self.shared)
+            || (!vision_images.is_empty() && !self.has_vision_tower)
             || lora_adapter.as_ref().is_some_and(|a| !self.loras.owns(a))
         {
             cancel.cancel();
@@ -266,6 +273,7 @@ impl OnecatEngine {
             return handles;
         }
         let rejecting = is_rejecting_incoming(&self.shared)
+            || (!vision_images.is_empty() && !self.has_vision_tower)
             || lora_adapter.as_ref().is_some_and(|a| !self.loras.owns(a));
         if rejecting {
             for _ in choices {

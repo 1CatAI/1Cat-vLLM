@@ -50,6 +50,7 @@ pub(crate) struct PpClusterGeometry {
     pub(crate) num_prefix_slots: usize,
     pub(crate) captured_buckets: Vec<usize>,
     pub(crate) graph_max_kv_len: i32,
+    pub(crate) has_vision_tower: bool,
 }
 
 pub(crate) struct PpCoordinator {
@@ -328,6 +329,7 @@ impl PpCoordinator {
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };
 
+        let stage0_has_vision_tower = stage0_pool.has_vision_tower;
         Ok((
             Self {
                 stage0_pool,
@@ -365,6 +367,7 @@ impl PpCoordinator {
                 num_prefix_slots,
                 captured_buckets,
                 graph_max_kv_len,
+                has_vision_tower: stage0_has_vision_tower,
             },
         ))
     }
