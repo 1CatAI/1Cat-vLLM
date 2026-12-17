@@ -16,7 +16,7 @@
        |                                       Adaptive SpecDecode, Single-Node TP & Multi-Node PP4xTP4 IB, Graph Runner)
 [L3] crates/onecat-plan, onecat-weights,      (Deterministic SM70ExecutionPlan, Pure-Rust HF/GGUF/WNA16/ViT .1cw Packer
      onecat-kv, onecat-vision, onecat-models   & Cache, SGLang RadixCache + Hybrid Snapshots, SM70 Vision Tower,
-       |                                       Zero-Unsafe Modular Model Recipes <= 800 LOC/file + Shared blocks/*)
+       |                                       Zero-Unsafe Modular Model Recipes (default <= 800 LOC) + Shared blocks/*)
 [L2.5] crates/onecat-ops -> onecat-sys        (Safe typed GPU/Host/Pinned/P2P-LL wrappers; single-source FFI)
        |  pure C ABI: csrc/sm70/include/onecat/*.h (292 symbols, ABI 20300 layout-checked structs, zero CUDA/Torch headers)
 [L2] csrc/sm70/kernels/{common,gemm,          (AOT sm_70 kernels across 8 capability families; max_lmem == 0B)
@@ -37,8 +37,8 @@ Dependencies strictly flow top-down (`L5 -> L4 -> L3 -> L2.5 -> L2/L1/L0`). Neve
 2. **Capability-Family Kernel Taxonomy**: Every SM70 kernel lives under `csrc/sm70/kernels/<family>/` (`common`, `gemm`, `attention`, `moe`, `norm_quant`, `ssm`, `spec_decode`, `vision`). Never add model-named kernel directories or scattered build scripts.
 3. **Generic C ABI Naming & 1:1 FFI Parity**: Never expose model- or shape-prefixed C ABI functions under `csrc/sm70/include/onecat/` (use capability names such as `onecat_rel_paged_attention`, `onecat_sconv_*`, `onecat_moe_nvfp4_*`). Every header declaration must match `crates/onecat-sys/src/ffi.rs` 1:1.
 4. **Single-Source FFI & Zero `unsafe` in Upper Crates**: `extern "C"` lives exclusively in `crates/onecat-sys/`. `crates/onecat-ops/` wraps raw pointers into typed descriptors (zero `clippy::too_many_arguments` exemptions). `onecat-{models,engine,serve,vision}` must contain **zero `unsafe` blocks**.
-5. **Anti-Monolith LOC Caps**:
-   - Non-`onecat-sys` Rust files: **`<= 800 LOC`**
+5. **Cohesive-First Anti-Monolith LOC Caps**:
+   - Non-`onecat-sys` Rust files: **`<= 800 LOC` default**; genuinely cohesive core engine state machines / data structures may be explicitly allowlisted in `tools/v2/loc_allowlist.txt` (with a `// onecat-loc-exempt: <reason>` header in the first 10 lines) up to a **hard ceiling of `1,600 LOC`**. Never use exemptions for helper bags or duplicated code.
    - CUDA `.cu` / `.cuh` files under `csrc/sm70/{kernels,comm}`: **`<= 1,500 LOC`**
    - Public C ABI headers under `csrc/sm70/include/onecat/*.h`: **`<= 800 LOC`**
 6. **Zero Panic / Zero Env-Var Zoo**: Zero production `.unwrap()` / `.expect()` across `crates/onecat-{kv,weights,vision,plan,models,engine,serve,cli}/src/` (allowed inside `#[cfg(test)]`). Zero `getenv()` in `csrc/sm70/kernels/`. All runtime knobs flow through `onecat-plan::EngineConfig` (**`<= 25` typed fields**) into `SM70ExecutionPlan`.
@@ -82,7 +82,7 @@ Follow this exact order when onboarding a new model architecture or quantization
    - Share a single VRAM budget when main + draft KV arenas coexist; auto-step `mtp_max_batch` on tight VRAM (16 GB V100) rather than leaving starvation KV pools.
    - Gate draft loading strictly on `plan.mtp_steps > 0`.
    - Implement `ModelRunner` prefix-snapshot hooks for any recurrent/conv state so Radix Prefix Cache stays enabled.
-   - Keep every `.rs` file `<= 800 LOC` by splitting `weights.rs`, `forward.rs`, `moe.rs`, `mtp_round.rs`, etc.
+   - Keep model files `<= 800 LOC` by default by splitting `weights.rs`, `forward.rs`, `moe.rs`, `mtp_round.rs`, etc. (only cohesive core state machines qualify for `tools/v2/loc_allowlist.txt` up to `1,600 LOC`).
 6. **Serving Parity (`onecat-serve`)**: Wire chat template, reasoning parser (strip tags cleanly even when `enable_thinking=false`), tool parser, and embeddings without adding model-name hacks inside `onecat-engine`.
 7. **Hardware Sign-Off Gate (L0–L4)**:
    - L0: 20/20 `check_v2_hygiene.sh`, `audit-ptx --strict`, `ctest`, `cargo test --workspace`.
