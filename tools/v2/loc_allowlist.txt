@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# 1Cat-vLLM V2 Cohesive-Module LOC Allowlist
+#
+# Default hard cap for non-onecat-sys Rust files is 800 LOC.
+# Only genuinely cohesive core engine state machines or data structures may be
+# allowlisted here, up to the hard ceiling of 1600 LOC. Do NOT use exemptions
+# for miscellaneous helper bags or duplicated code.
+#
+# Format: <repo-relative-path> <max-loc> # <cohesion rationale>
+# Any listed file exceeding 800 LOC must also carry `// onecat-loc-exempt: <reason>`
+# within its first 10 lines so reviewers see the rationale inline.
