@@ -111,6 +111,21 @@ pub(crate) enum Commands {
         json: bool,
     },
 
+    /// Generate the DeepSeek-V4.1 Engram sidecar set (engram_hash / engram_small safetensors
+    /// and per-layer `engram-XX.rows` + `.json`) from a HuggingFace checkpoint (#1887).
+    Engram {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Engram layer ids (default: `engram_layer_ids` from the model's config.json).
+        #[arg(long, value_delimiter = ',')]
+        layers: Vec<usize>,
+        /// Skip the rows read-back CRC verification after writing.
+        #[arg(long)]
+        no_verify: bool,
+    },
+
     /// Pack a HuggingFace Safetensors directory or GGUF file into `.1cw` v1 rank files (pure Rust).
     Pack {
         #[arg(long)]
