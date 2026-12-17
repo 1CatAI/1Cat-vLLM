@@ -1,6 +1,95 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Hybrid Prefix Cache Types, Sparse Checkpoint Policy & FlashStates Cost Model.
 
+/// Eviction ranking policy for hybrid/stateful prefix checkpoints (SGLang `--radix-eviction-policy`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RadixEvictionPolicy {
+    /// SGLang FlashStates GreedyDual-Size + Aging (`state_cost`, PR #50122): protects expensive
+    /// long-context endpoints and high-fanout shared system forks against short-prompt storms.
+    #[default]
+    StateCost,
+    /// Pure recency LRU ordering (`lru`).
+    Lru,
+}
+
+impl RadixEvictionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StateCost => "state_cost",
+            Self::Lru => "lru",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> anyhow::Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "state_cost" | "cost" | "flashstates" => Ok(Self::StateCost),
+            "lru" => Ok(Self::Lru),
+            other => anyhow::bail!(
+                "unsupported radix eviction policy '{other}' (expected state_cost or lru)"
+            ),
+        }
+    }
+}
+
+/// Checkpoint retention level for hybrid/stateful prefix caching
+/// (SGLang `--hybrid-cache-checkpoints-level 1|2|3`, PR #49886).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HybridCheckpointLevel {
+    /// Level 1 (`minimal`): endpoints & shared forks only (disables periodic reserve, demotes
+    /// linear-continuation parent turns to `Superseded`).
+    Minimal,
+    /// Level 2 (`fork_endpoint`, default): active endpoints + shared forks + bounded `Periodic`
+    /// reserve floor with automatic linear-parent `Superseded` demotion.
+    #[default]
+    ForkEndpoint,
+    /// Level 3 (`chunked`): keeps full linear-turn history and periodic checkpoints without
+    /// demoting linear parents to `Superseded` (for heavy rewind / branching workloads).
+    Chunked,
+}
+
+impl HybridCheckpointLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::ForkEndpoint => "fork_endpoint",
+            Self::Chunked => "chunked",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> anyhow::Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "1" | "minimal" | "endpoint" => Ok(Self::Minimal),
+            "2" | "fork_endpoint" | "fork" | "default" => Ok(Self::ForkEndpoint),
+            "3" | "chunked" | "full" => Ok(Self::Chunked),
+            other => anyhow::bail!(
+                "unsupported hybrid checkpoint level '{other}' (expected minimal|1, fork_endpoint|2, or chunked|3)"
+            ),
+        }
+    }
+}
+
+/// Evicted state checkpoint queued for FlashStates Unit Eviction in `UnifiedRadixCache`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedStateEviction {
+    pub block_hash: u64,
+    pub state: HybridStateKind,
+}
+
+/// Snapshot of state-checkpoint tier occupancy, policy settings, and FlashStates eviction metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HybridCacheTierMetrics {
+    pub capacity: usize,
+    pub free_slots: usize,
+    pub endpoint_count: usize,
+    pub fork_count: usize,
+    pub periodic_count: usize,
+    pub superseded_count: usize,
+    pub periodic_reserve: usize,
+    pub evictions: u64,
+    pub eviction_policy: RadixEvictionPolicy,
+    pub checkpoint_level: HybridCheckpointLevel,
+}
+
 /// Cached non-KV hybrid state anchored at the end of a full KV prefix block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HybridStateKind {
@@ -44,6 +133,8 @@ pub struct HybridPrefixEntry {
     pub cost_priority: f64,
     /// First child hash observed extending this checkpoint; a second distinct child proves a true fork.
     pub last_child_hash: Option<u64>,
+    /// Optional logical session identifier for session-aware soft retention (`--enable-session-radix-cache`).
+    pub session_id: Option<u64>,
 }
 
 /// Telemetry snapshot for [`crate::HybridPrefixCache`].

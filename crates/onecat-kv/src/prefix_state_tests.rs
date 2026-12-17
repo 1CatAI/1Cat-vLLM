@@ -464,3 +464,126 @@ fn touch_resident_ancestors_fast_refreshes_arbitrary_split_forks_and_skips_super
         "Superseded turns must NOT be refreshed by ancestor touches"
     );
 }
+
+#[test]
+fn eviction_policy_lru_vs_state_cost_and_checkpoint_levels() {
+    // 1. Pure LRU policy evicts an older 195K entry strictly before newer 2K entries.
+    let mut lru = HybridPrefixCache::new_gdn(0, 4);
+    lru.set_eviction_policy(RadixEvictionPolicy::Lru);
+    let s0 = lru.alloc_checkpoint_slot().unwrap();
+    lru.insert_checkpoint_with_meta(
+        0x1950,
+        195_888,
+        HybridStateKind::GdnSlot(s0),
+        CheckpointTier::Endpoint,
+        false,
+        195_888,
+    );
+    for i in 1..=4u64 {
+        let s = lru.alloc_checkpoint_slot().unwrap();
+        lru.insert_checkpoint_with_meta(
+            0x2000 + i,
+            2_048,
+            HybridStateKind::GdnSlot(s),
+            CheckpointTier::Endpoint,
+            false,
+            2_048,
+        );
+    }
+    assert!(
+        !lru.contains(0x1950),
+        "RadixEvictionPolicy::Lru must evict oldest entry regardless of token length"
+    );
+    let detached = lru.drain_detached_evictions();
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].block_hash, 0x1950);
+
+    // 2. HybridCheckpointLevel::Minimal zeroes periodic reserve and interval; Chunked skips Superseded demotion.
+    let mut min_cache = HybridPrefixCache::new_gdn(0, 64);
+    assert_eq!(min_cache.periodic_reserve(), 8);
+    min_cache.set_checkpoint_level(HybridCheckpointLevel::Minimal);
+    assert_eq!(min_cache.periodic_reserve(), 0);
+    assert_eq!(min_cache.policy().retention_interval_tokens, 0);
+
+    let mut chunked = HybridPrefixCache::new_gdn(0, 64);
+    chunked.set_checkpoint_level(HybridCheckpointLevel::Chunked);
+    let sc1 = chunked.alloc_checkpoint_slot().unwrap();
+    chunked.insert_checkpoint(0xA1, 4096, HybridStateKind::GdnSlot(sc1));
+    chunked.mark_parent_extended(0xA1, 0xA2);
+    assert_eq!(
+        chunked.get(0xA1).unwrap().tier,
+        CheckpointTier::Endpoint,
+        "Level 3 (Chunked) must retain linear parent as Endpoint without Superseded demotion"
+    );
+    // 2nd distinct child STILL promotes to Fork in Level 3!
+    chunked.mark_parent_extended(0xA1, 0xA3);
+    assert!(chunked.get(0xA1).unwrap().is_fork);
+
+    // 3. Session soft-protection keeps latest 2 turns as Endpoint and demotes 3rd oldest to Superseded.
+    let mut sess = HybridPrefixCache::new_gdn(0, 16);
+    for (idx, h) in [0x5101u64, 0x5102, 0x5103].into_iter().enumerate() {
+        let slot = sess.alloc_checkpoint_slot().unwrap();
+        sess.insert_checkpoint(h, (idx + 1) * 4096, HybridStateKind::GdnSlot(slot));
+        sess.record_session_checkpoint(42, h);
+    }
+    assert_eq!(sess.get(0x5101).unwrap().tier, CheckpointTier::Superseded);
+    assert_eq!(sess.get(0x5102).unwrap().tier, CheckpointTier::Endpoint);
+    assert_eq!(sess.get(0x5103).unwrap().tier, CheckpointTier::Endpoint);
+    let tm = sess.tier_metrics();
+    assert_eq!(
+        (
+            tm.capacity,
+            tm.free_slots,
+            tm.endpoint_count,
+            tm.superseded_count
+        ),
+        (16, 13, 2, 1)
+    );
+}
+
+#[test]
+fn paged_kv_pool_and_hybrid_cache_unit_eviction_reclaims_exclusive_kv_and_offloads_to_l2() {
+    let mut pool = PagedKvPool::new(16, 4, true);
+    pool.enable_state_unit_eviction();
+    pool.enable_hicache(1024 * 1024, 1024);
+    let mut hc = HybridPrefixCache::new_gdn(10, 2);
+
+    // Register 2 distinct 16-token prompts (4 KV blocks each) occupying both GDN slots.
+    let p1: Vec<i32> = (1..=16).collect();
+    let p2: Vec<i32> = (101..=116).collect();
+    let p3: Vec<i32> = (201..=216).collect();
+
+    for (seq_id, prompt) in [(1u64, &p1), (2u64, &p2)] {
+        pool.register_sequence(seq_id, prompt, true).unwrap();
+        pool.append_slots(seq_id, prompt.len()).unwrap();
+        pool.commit_prefix_blocks(seq_id, prompt);
+        let (_, last_h) = pool.sequence_last_block_hash(seq_id).unwrap();
+        let slot = hc.alloc_checkpoint_slot().unwrap();
+        hc.insert_checkpoint(last_h, prompt.len(), HybridStateKind::GdnSlot(slot));
+        assert!(pool.attach_state_anchor(last_h));
+        pool.free_sequence(seq_id);
+    }
+    assert_eq!(pool.radix_cached_blocks(), 8);
+
+    // 3rd prompt forces slot eviction of p1 -> Unit Eviction MUST immediately reclaim all 4 KV
+    // blocks of p1 back into unhashed free shards AND offload p1's KV+GDN snapshot atomically to L2!
+    let _slot3 = hc.alloc_checkpoint_slot().unwrap();
+    let detached = hc.drain_detached_evictions();
+    assert_eq!(detached.len(), 1);
+    let reclaimed =
+        pool.reclaim_unit_evicted_state(detached[0].block_hash, &detached[0].state, true);
+    assert_eq!(reclaimed, 4);
+    assert_eq!(pool.radix_cached_blocks(), 4);
+    assert_eq!(pool.unit_evictions(), 1);
+    assert_eq!(pool.unit_kv_blocks_reclaimed(), 4);
+    assert!(
+        pool.hicache()
+            .unwrap()
+            .has_gdn_snapshot(detached[0].block_hash)
+    );
+    assert!(!pool.take_evict_ops().is_empty());
+
+    // Confirm p3 registers cleanly with zero orphan KV remaining.
+    pool.register_sequence(3, &p3, true).unwrap();
+    pool.free_sequence(3);
+}

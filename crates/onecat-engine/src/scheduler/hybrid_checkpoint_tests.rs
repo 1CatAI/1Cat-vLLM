@@ -786,4 +786,7 @@ fn sglang_paused_long_session_survives_fast_multi_turn_agent_churn_on_64_slot_po
         hc.periodic_count()
     );
     assert_eq!(hc.len() + hc.free_gdn_slots(), 64);
+    let tiers = sched.hybrid_cache_tier_metrics().unwrap();
+    assert_eq!(tiers.capacity, 64);
+    assert!(tiers.endpoint_count >= 1 && tiers.periodic_count >= 1);
 }
