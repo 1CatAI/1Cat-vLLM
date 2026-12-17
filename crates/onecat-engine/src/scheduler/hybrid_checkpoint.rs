@@ -62,6 +62,7 @@ pub(crate) fn plan_multiscale_boundaries(
 /// Any offset in `all_targets` absent from `periodic_targets` (terminal replay endpoints and
 /// shared-prefix split boundaries) carries [`CheckpointTier::Endpoint`] priority, whereas
 /// offsets in `periodic_targets` carry [`CheckpointTier::Periodic`] priority (`RSI-0076`).
+#[cfg(test)]
 pub(crate) fn plan_multiscale_boundaries_with_tiers(
     prompt_len: usize,
     block_size: usize,
@@ -71,29 +72,60 @@ pub(crate) fn plan_multiscale_boundaries_with_tiers(
     gdn_slot_capacity: usize,
     max_concurrency: usize,
 ) -> (Vec<usize>, Vec<usize>) {
-    if block_size == 0 || prompt_len <= block_size {
-        return (Vec::new(), Vec::new());
-    }
-    if policy.retention_interval_tokens == 0 {
-        return (
-            policy.plan_boundaries(prompt_len, block_size, cached_tokens, split_boundaries),
-            Vec::new(),
-        );
-    }
+    let (all, periodic, _) = plan_multiscale_boundaries_with_roles(
+        prompt_len,
+        block_size,
+        cached_tokens,
+        split_boundaries,
+        policy,
+        gdn_slot_capacity,
+        max_concurrency,
+    );
+    (all, periodic)
+}
 
+/// Plans `(all_targets, periodic_targets, split_targets)` strictly inside `(cached_tokens, prompt_len)`.
+///
+/// - `split_targets`: detected shared-prefix fork boundaries (protected `is_fork = true`, never
+///   demoted to `Superseded`).
+/// - `periodic_targets`: interior periodic mid-prompt checkpoints (`CheckpointTier::Periodic`).
+/// - Remaining entries in `all_targets`: terminal replay endpoint (`CheckpointTier::Endpoint`).
+pub(crate) fn plan_multiscale_boundaries_with_roles(
+    prompt_len: usize,
+    block_size: usize,
+    cached_tokens: usize,
+    split_boundaries: &[usize],
+    policy: SparseCheckpointPolicy,
+    gdn_slot_capacity: usize,
+    max_concurrency: usize,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    if block_size == 0 || prompt_len <= block_size {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let replay = ((prompt_len - 1) / block_size) * block_size;
-    let mut targets = Vec::new();
-    let mut periodic_targets = Vec::new();
+    let mut split_targets = Vec::new();
     if policy.retain_split_boundaries {
         // Require >= 2 blocks past `cached_tokens` so 1-block RadixTree leaf stubs never chop
         // prefill into a decode-path M=16 step or consume an extra GDN endpoint slot.
         let min_split_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
         for &b in split_boundaries {
             if b >= min_split_offset && b <= replay && b.is_multiple_of(block_size) {
-                targets.push(b);
+                split_targets.push(b);
             }
         }
+        split_targets.sort_unstable();
+        split_targets.dedup();
     }
+    if policy.retention_interval_tokens == 0 {
+        return (
+            policy.plan_boundaries(prompt_len, block_size, cached_tokens, split_boundaries),
+            Vec::new(),
+            split_targets,
+        );
+    }
+
+    let mut targets = split_targets.clone();
+    let mut periodic_targets = Vec::new();
     if policy.retain_replay_boundary && replay > cached_tokens && replay > 0 {
         targets.push(replay);
     }
@@ -108,7 +140,7 @@ pub(crate) fn plan_multiscale_boundaries_with_tiers(
     if max_periodic == 0 {
         targets.sort_unstable();
         targets.dedup();
-        return (targets, Vec::new());
+        return (targets, Vec::new(), split_targets);
     }
 
     let base_grid = (policy.retention_interval_tokens / block_size).max(1) * block_size;
@@ -168,11 +200,12 @@ pub(crate) fn plan_multiscale_boundaries_with_tiers(
     targets.dedup();
     periodic_targets.sort_unstable();
     periodic_targets.dedup();
-    (targets, periodic_targets)
+    (targets, periodic_targets, split_targets)
 }
 
-/// Refreshes LRU recency on cached interior periodic checkpoints along a prefix hit so hot
-/// long documents retain mid-prompt edit checkpoints alongside their terminal replay snapshot.
+/// Refreshes recency & FlashStates `state_cost` priority on ALL resident `Periodic` and shared
+/// `is_fork` ancestors (including arbitrary non-8K system-prompt split boundaries like 432/736/1936)
+/// strictly before `matched_blocks`, while skipping obsolete `Superseded` linear-turn parents.
 /// Called before touching/pinning the terminal `boundary_hash` so the endpoint stays hottest.
 pub(crate) fn touch_resident_ancestors(
     hc: &mut HybridPrefixCache,
@@ -180,19 +213,31 @@ pub(crate) fn touch_resident_ancestors(
     matched_blocks: usize,
     block_size: usize,
 ) {
-    let interval = hc.policy().retention_interval_tokens;
-    if interval == 0 || block_size == 0 || matched_blocks <= 1 {
-        return;
-    }
-    let step_blocks = (interval / block_size).max(1);
-    let limit = matched_blocks.min(resident.len()).saturating_sub(1);
-    let mut blk = step_blocks;
-    while blk <= limit {
-        let _ = hc.touch(resident[blk - 1]);
-        match blk.checked_add(step_blocks) {
-            Some(next) => blk = next,
-            None => break,
-        }
+    hc.touch_resident_ancestors_fast(resident, matched_blocks, block_size);
+}
+
+/// Computes the FlashStates incremental rebuild span for a checkpoint at `token_count`:
+/// - For `Periodic` checkpoints: distance above the nearest shallower planned target (so equal-stride
+///   mid-prompt checkpoints compete cleanly by recency across concurrent documents).
+/// - For `Endpoint` / `Fork` checkpoints: full `token_count` (reflecting the actual prefill cost to
+///   reconstruct a long session endpoint or shared system-prompt fork if evicted).
+#[inline]
+pub(super) fn checkpoint_rebuild_tokens(
+    token_count: usize,
+    tier: CheckpointTier,
+    is_fork: bool,
+    checkpoint_targets: &[usize],
+) -> usize {
+    if tier == CheckpointTier::Periodic && !is_fork {
+        let prev = checkpoint_targets
+            .iter()
+            .copied()
+            .take_while(|&t| t < token_count)
+            .last()
+            .unwrap_or(0);
+        token_count.saturating_sub(prev).max(1)
+    } else {
+        token_count
     }
 }
 
@@ -203,9 +248,9 @@ impl ContinuousScheduler {
         bs: usize,
         cached_tokens: usize,
         split_boundaries: &[usize],
-    ) -> (Vec<usize>, Vec<usize>) {
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         let Some(ref hc) = self.hybrid_cache else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         };
         let cap = hc.gdn_slot_capacity();
         let observed_docs = hc
@@ -220,7 +265,7 @@ impl ContinuousScheduler {
         } else {
             observed_docs.clamp(1, cap.max(1))
         };
-        plan_multiscale_boundaries_with_tiers(
+        plan_multiscale_boundaries_with_roles(
             prompt_len,
             bs,
             cached_tokens,
@@ -328,6 +373,44 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Commits one completed Prefill Lane GDN checkpoint snapshot with FlashStates metadata &
+    /// SGLang level=2 linear-parent demotion, recycling the slot if unresident or already cached.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_lane_gdn_checkpoint(
+        &mut self,
+        boundary_hash: u64,
+        token_count: usize,
+        dst_prefix_slot: i32,
+        tier: CheckpointTier,
+        split_checkpoints: &[usize],
+        checkpoint_targets: &[usize],
+        restored_prefix_hash: Option<u64>,
+    ) {
+        let resident = self.kv_pool.contains_prefix_hash(boundary_hash);
+        let is_fork = split_checkpoints.binary_search(&token_count).is_ok();
+        let rebuild = checkpoint_rebuild_tokens(token_count, tier, is_fork, checkpoint_targets);
+        if let Some(ref mut hc) = self.hybrid_cache {
+            if resident && !hc.contains(boundary_hash) {
+                hc.insert_checkpoint_with_meta(
+                    boundary_hash,
+                    token_count,
+                    HybridStateKind::GdnSlot(dst_prefix_slot),
+                    tier,
+                    is_fork,
+                    rebuild,
+                );
+                if tier == CheckpointTier::Endpoint
+                    && !is_fork
+                    && let Some(ph) = restored_prefix_hash
+                {
+                    hc.mark_parent_extended(ph, boundary_hash);
+                }
+            } else {
+                hc.recycle_gdn_slot(dst_prefix_slot);
+            }
+        }
+    }
+
     /// Commits materialized post-forward GDN snapshots into `HybridPrefixCache` once their KV
     /// blocks are registered in `PagedKvPool`, recycling any slot whose sequence was cancelled.
     pub(super) fn commit_pending_gdn_saves(
@@ -338,19 +421,40 @@ impl ContinuousScheduler {
             return;
         }
         for &(seq_id, token_count, dst_prefix_slot, boundary_hash, tier) in pending {
-            let alive = self
+            let seq_meta = self
                 .running
                 .iter()
-                .any(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count);
-            let resident = alive && self.kv_pool.contains_prefix_hash(boundary_hash);
+                .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count)
+                .map(|s| {
+                    let is_fork = s.split_checkpoints.binary_search(&token_count).is_ok();
+                    let rebuild = checkpoint_rebuild_tokens(
+                        token_count,
+                        tier,
+                        is_fork,
+                        &s.checkpoint_targets,
+                    );
+                    (is_fork, rebuild, s.restored_prefix_hash)
+                });
+            let resident = seq_meta.is_some() && self.kv_pool.contains_prefix_hash(boundary_hash);
             if let Some(ref mut hc) = self.hybrid_cache {
-                if resident {
-                    hc.insert_checkpoint_with_tier(
+                if resident && let Some((is_fork, rebuild_tokens, parent_hash)) = seq_meta {
+                    hc.insert_checkpoint_with_meta(
                         boundary_hash,
                         token_count,
                         HybridStateKind::GdnSlot(dst_prefix_slot),
                         tier,
+                        is_fork,
+                        rebuild_tokens,
                     );
+                    // SGLang level=2 linear-parent reclamation: once a multi-turn continuation
+                    // commits its new terminal Endpoint, demote the single-branch parent turn so
+                    // obsolete historical turns are evicted first instead of hogging snapshot slots.
+                    if tier == CheckpointTier::Endpoint
+                        && !is_fork
+                        && let Some(ph) = parent_hash
+                    {
+                        hc.mark_parent_extended(ph, boundary_hash);
+                    }
                 } else {
                     hc.recycle_gdn_slot(dst_prefix_slot);
                 }
@@ -484,7 +588,7 @@ mod budget_tests {
         for cap in [2usize, 3, 4, 5, 6, 7, 8, 12, 16, 17, 44, 64] {
             for max_conc in [1usize, 2, 3, 4, 8, 16] {
                 let sched = make_sched(max_conc, cap);
-                let (targets, periodic) = sched.plan_hybrid_checkpoints(15_638, 16, 0, &[]);
+                let (targets, periodic, _) = sched.plan_hybrid_checkpoints(15_638, 16, 0, &[]);
                 assert!(
                     periodic.contains(&8192) && targets.contains(&15_632),
                     "single idle doc cap={cap} max_conc={max_conc} lost periodic 8192: targets={targets:?} periodic={periodic:?}"

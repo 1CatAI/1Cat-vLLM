@@ -24,7 +24,85 @@ pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
 pub(super) const DSV41_WIN_RING_LEN: i32 = 144;
 pub(super) const DSV41_CAND_SOURCE_LAYER: usize = 20;
 pub(super) const DSV41_CAND_TOPK_BLOCKS: i32 = 2048;
-pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS: usize = 64;
+/// Dynamic VRAM-proportional prefix-snapshot bounds for DeepSeek-V4.1 (SGLang
+/// `--swa-full-tokens-ratio` style). Replaces the legacy hardcoded 64-slot cap that thrashed
+/// multi-turn Agent sessions every 2-3 minutes despite >95% free INT8 KV VRAM.
+pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS_MIN: usize = 64;
+pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS_MAX: usize = 1024;
+/// Default share of post-headroom free VRAM allocated to prefix snapshot rings (25%, capped at
+/// `DSV41_PREFIX_SNAPSHOT_SLOTS_MAX = 1024`). On PP4 V100-32GB (~1.55 MiB/slot on Stage 0/1),
+/// 1024 slots consume ~1.55 GiB while leaving ~18.5M-19.5M INT8 KV tokens (~18K-20K KV tokens per
+/// snapshot slot — balanced 1:1 for multi-turn Agent workloads).
+pub(super) const DSV41_PREFIX_SNAPSHOT_VRAM_NUM: usize = 25;
+pub(super) const DSV41_PREFIX_SNAPSHOT_VRAM_DEN: usize = 100;
+/// Hard ceiling on prefix-snapshot VRAM share even when explicitly overridden via env var.
+const DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT: usize = 35;
+
+/// Computes dedicated DeepSeek-V4.1 prefix-snapshot slot count from post-load free VRAM
+/// (after reserving active sequence slots and stage headroom).
+pub(super) fn compute_dsv41_prefix_snapshot_slots(
+    enable_prefix_cache: bool,
+    avail_vram_bytes: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+    env_override: Option<usize>,
+) -> usize {
+    if !enable_prefix_cache || num_layers == 0 || avail_vram_bytes == 0 {
+        return 0;
+    }
+    let per_slot_bytes = num_layers
+        .saturating_mul((DSV41_WIN_RING_LEN as usize) * 512 * 2)
+        .saturating_add(num_c2_states.saturating_mul(2 * 512 * 4));
+    if per_slot_bytes == 0 {
+        return 0;
+    }
+    let hard_max_slots = (avail_vram_bytes / 100)
+        .saturating_mul(DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT)
+        / per_slot_bytes;
+    if hard_max_slots == 0 {
+        return 0;
+    }
+    if let Some(requested) = env_override {
+        return requested
+            .min(hard_max_slots)
+            .min(DSV41_PREFIX_SNAPSHOT_SLOTS_MAX);
+    }
+    let target_bytes = (avail_vram_bytes / DSV41_PREFIX_SNAPSHOT_VRAM_DEN)
+        .saturating_mul(DSV41_PREFIX_SNAPSHOT_VRAM_NUM);
+    let proportional = target_bytes / per_slot_bytes;
+    let safe_floor = DSV41_PREFIX_SNAPSHOT_SLOTS_MIN.min(hard_max_slots);
+    proportional.clamp(
+        safe_floor,
+        DSV41_PREFIX_SNAPSHOT_SLOTS_MAX.min(hard_max_slots),
+    )
+}
+
+/// Resolves prefix snapshot slot count from post-load `free_vram_bytes`, active slot reserve,
+/// and optional `ONECAT_PREFIX_SNAPSHOT_SLOTS` override.
+pub(super) fn resolve_dsv41_prefix_snapshot_slots(
+    enable_prefix_cache: bool,
+    free_vram_bytes: u64,
+    headroom_bytes: u64,
+    active_state_slots: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+) -> usize {
+    let active_bytes = active_state_slots
+        .saturating_mul(num_layers * (DSV41_WIN_RING_LEN as usize) * 512 * 2)
+        .saturating_add(active_state_slots.saturating_mul(num_c2_states * 2 * 512 * 4));
+    let avail =
+        (free_vram_bytes.saturating_sub(headroom_bytes) as usize).saturating_sub(active_bytes);
+    let env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    compute_dsv41_prefix_snapshot_slots(
+        enable_prefix_cache,
+        avail,
+        num_layers,
+        num_c2_states,
+        env_override,
+    )
+}
 pub(super) const DSV41_DCP_CHUNK_ROWS: usize = 240;
 pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
@@ -433,5 +511,56 @@ impl DsparkDrafter {
     #[inline]
     pub(super) fn markov_prev_mut_ptr(&self) -> DeviceMutPtr {
         DeviceMutPtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_MARKOV_PREV * 4)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_slot_tests {
+    use super::*;
+
+    const GIB: usize = 1024 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn dynamic_dsv41_prefix_slots_scale_proportionally_on_pp4_v100() {
+        // Disabled prefix caching -> 0 slots.
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(false, 16 * GIB, 10, 3, None),
+            0
+        );
+
+        // Typical V100-32GB PP4 Stage-0 (~6.6 GiB avail after 2 GiB headroom, 11 layers, 2 C2):
+        // 25% budget (~1.65 GiB) / ~1.56 MiB per slot -> capped cleanly at 1024 slots!
+        let stage0_v100 = compute_dsv41_prefix_snapshot_slots(true, 6_750 * MIB, 11, 2, None);
+        assert_eq!(
+            stage0_v100, 1024,
+            "PP4 Stage-0 V100-32GB must reach full 1024-slot balanced pool (got {stage0_v100})"
+        );
+
+        // Typical V100-32GB PP4 Stage-1 (~8.1 GiB avail, 11 layers, 2 C2): 1024 slots (~1.56 GiB),
+        // keeping ~6.5 GiB (~19M tokens) for INT8 KV cache.
+        let stage1_v100 = compute_dsv41_prefix_snapshot_slots(true, 8_290 * MIB, 11, 2, None);
+        assert_eq!(stage1_v100, 1024);
+
+        // Tighter VRAM (~2 GiB avail): scales proportionally (~350 slots, keeping 75% for KV).
+        let mid = compute_dsv41_prefix_snapshot_slots(true, 2 * GIB, 10, 3, None);
+        assert!(
+            (300..=400).contains(&mid),
+            "2 GiB VRAM must scale proportionally (~350 slots, got {mid})"
+        );
+
+        // Very tight VRAM (~200 MiB avail): degrades gracefully under 35% VRAM ceiling.
+        let tiny = compute_dsv41_prefix_snapshot_slots(true, 200 * MIB, 10, 3, None);
+        assert!(tiny > 0 && tiny < 64);
+
+        // Explicit env override is respected and safely clamped to hard VRAM ceiling & 1024 max.
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(512)),
+            512
+        );
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(9999)),
+            1024
+        );
     }
 }

@@ -19,6 +19,7 @@ pub(super) struct AdmittedPrefixPlan {
     pub(super) pending_gdn_restore: Option<(i32, u64)>,
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
+    pub(super) split_checkpoints: Vec<usize>,
 }
 
 impl ContinuousScheduler {
@@ -292,24 +293,46 @@ impl ContinuousScheduler {
                 .and_then(|(idx, w)| self.can_admit_request(&w.req).then_some(idx));
         }
 
-        // 4. Longest Prefix Match (L1 > L2 warm > cold) among KV-admissible waiting requests.
-        let mut best: Option<(usize, (usize, usize, usize), u64)> = None;
+        // 4. Longest Prefix Match (L1 > L2 warm > cold) among KV-admissible waiting requests,
+        //    breaking equal-LPM ties by smaller uncached token count (SGLang LPM + short-uncached
+        //    tie-breaker so short cold prompts don't sit behind 180K cold prompts), then FIFO.
+        struct LpmCandidate {
+            idx: usize,
+            score: (usize, usize, usize),
+            uncached: usize,
+            cycle: u64,
+        }
+        let bs = self.kv_pool.block_size();
+        let mut best: Option<LpmCandidate> = None;
         for (idx, w) in self.waiting.iter().enumerate() {
             if self.is_waiting_on_prefix_leader(w) || !self.can_admit_request(&w.req) {
                 continue;
             }
             let score = self.waiting_lpm_score(&w.req);
-            let is_better = match best {
+            let uncached = w
+                .req
+                .prompt_tokens
+                .len()
+                .saturating_sub(score.0.saturating_mul(bs));
+            let is_better = match &best {
                 None => true,
-                Some((_, best_score, best_cycle)) => {
-                    score > best_score || (score == best_score && w.enqueued_at_cycle < best_cycle)
+                Some(b) => {
+                    score > b.score
+                        || (score == b.score
+                            && (uncached < b.uncached
+                                || (uncached == b.uncached && w.enqueued_at_cycle < b.cycle)))
                 }
             };
             if is_better {
-                best = Some((idx, score, w.enqueued_at_cycle));
+                best = Some(LpmCandidate {
+                    idx,
+                    score,
+                    uncached,
+                    cycle: w.enqueued_at_cycle,
+                });
             }
         }
-        best.map(|(idx, _, _)| idx)
+        best.map(|b| b.idx)
     }
 
     /// Total unallocated KV blocks still required to finish the remaining prompts of already-admitted
@@ -466,6 +489,10 @@ impl ContinuousScheduler {
                         peer.checkpoint_targets.push(aligned);
                         peer.checkpoint_targets.sort_unstable();
                     }
+                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
+                        peer.split_checkpoints.push(aligned);
+                        peer.split_checkpoints.sort_unstable();
+                    }
                 }
             }
         }
@@ -495,6 +522,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
+                split_checkpoints: Vec::new(),
             });
         }
 
@@ -549,7 +577,7 @@ impl ContinuousScheduler {
                     self.sync_hybrid_evictions();
                     if m.cached_blocks == l2_total_blocks && m.cached_tokens > 0 {
                         self.pending_hicache_prefetch.extend(prefetch_ops);
-                        let (targets, periodic) = self.plan_hybrid_checkpoints(
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                             prompt_tokens.len(),
                             bs,
                             m.cached_tokens,
@@ -572,6 +600,7 @@ impl ContinuousScheduler {
                             pending_gdn_restore: Some((dst_slot, boundary_hash)),
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
+                            split_checkpoints: splits,
                         });
                     }
                     // Partial L2 restore did not reach `boundary_hash`: strip GDN target from
@@ -608,7 +637,7 @@ impl ContinuousScheduler {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;
                 if m.cached_blocks == matched_blocks && m.cached_tokens > 0 {
-                    let (targets, periodic) = self.plan_hybrid_checkpoints(
+                    let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                         prompt_tokens.len(),
                         bs,
                         m.cached_tokens,
@@ -626,6 +655,7 @@ impl ContinuousScheduler {
                         pending_gdn_restore: Some((src_slot, boundary_hash)),
                         checkpoint_targets: targets,
                         periodic_checkpoints: periodic,
+                        split_checkpoints: splits,
                     });
                 }
                 // Partial L1 match did not reach `boundary_hash`: release the partial KV
@@ -653,7 +683,7 @@ impl ContinuousScheduler {
                         shorter_blocks,
                     )?;
                     if m2.cached_blocks == shorter_blocks && m2.cached_tokens > 0 {
-                        let (targets, periodic) = self.plan_hybrid_checkpoints(
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                             prompt_tokens.len(),
                             bs,
                             m2.cached_tokens,
@@ -671,13 +701,14 @@ impl ContinuousScheduler {
                             pending_gdn_restore: Some((shorter_slot, shorter_hash)),
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
+                            split_checkpoints: splits,
                         });
                     }
                     self.kv_pool.free_sequence(seq_id);
                 }
             }
             let m = self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, 0)?;
-            let (targets, periodic) =
+            let (targets, periodic, splits) =
                 self.plan_hybrid_checkpoints(prompt_tokens.len(), bs, 0, &split_boundaries);
             return Ok(AdmittedPrefixPlan {
                 cached_tokens: m.cached_tokens,
@@ -685,6 +716,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: targets,
                 periodic_checkpoints: periodic,
+                split_checkpoints: splits,
             });
         }
 
@@ -710,6 +742,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
+                split_checkpoints: Vec::new(),
             });
         }
 
@@ -724,6 +757,7 @@ impl ContinuousScheduler {
             pending_gdn_restore: None,
             checkpoint_targets: Vec::new(),
             periodic_checkpoints: Vec::new(),
+            split_checkpoints: Vec::new(),
         })
     }
 }
