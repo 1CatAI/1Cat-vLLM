@@ -502,6 +502,28 @@ impl ModelRunner for Qwen4MoeRank {
         self.forward_mtp_sync_prepared_impl(sess, comm, bucket_size, stream)
     }
 
+    fn draft_prefix_sync(
+        &self,
+        input: &StepInput,
+        copies: &[(i32, i32)],
+        restore: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(df) = &self.dflash2
+            && let Some(ring) = &df.ring
+        {
+            ring.sync_prefix(
+                &df.shared,
+                &self.shared.gdn_pool,
+                input,
+                copies,
+                restore,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     fn mtp_prefill_sync(
         &mut self,
         sess: &Session,

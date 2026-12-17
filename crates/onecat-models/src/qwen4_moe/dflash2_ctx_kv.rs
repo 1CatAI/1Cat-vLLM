@@ -52,7 +52,7 @@ impl Qwen4DFlash2Shared {
         let kv_codec_kind = kv_arena.kv_codec_kind;
         let kv_codec = kv_arena.kv_codec;
         let (df_kv_bytes, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
-            kv_arena.total_blocks,
+            self.kv_blocks,
             kv_arena.block_size as usize,
             self.local_kv_heads as usize,
             self.head_dim as usize,
