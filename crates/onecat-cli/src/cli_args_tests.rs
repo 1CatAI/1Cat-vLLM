@@ -339,7 +339,7 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
             onecat_plan::HybridCheckpointLevelKind::ForkEndpoint
         );
         assert!((sched.schedule_conservativeness - 1.0).abs() < 1e-6);
-        assert!((sched.prefix_state_vram_ratio - 0.25).abs() < 1e-6);
+        assert!((sched.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
 
         let custom = Cli::try_parse_from([
             "onecat",

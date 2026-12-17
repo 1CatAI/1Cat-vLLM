@@ -101,10 +101,12 @@ impl HybridCheckpointLevelKind {
     }
 }
 
-/// Default share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots (25%).
-pub const DEFAULT_PREFIX_STATE_VRAM_RATIO: f32 = 0.25;
+/// Default share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots (50%).
+/// On DeepSeek-V4.1 PP4 V100-32GB, 50% scales cleanly to the 2,048-slot tier (~2.8–3.2 GiB/GPU)
+/// while retaining ~12M–19M tokens of INT8+DCP KV cache.
+pub const DEFAULT_PREFIX_STATE_VRAM_RATIO: f32 = 0.50;
 pub const MIN_PREFIX_STATE_VRAM_RATIO: f32 = 0.05;
-pub const MAX_PREFIX_STATE_VRAM_RATIO: f32 = 0.35;
+pub const MAX_PREFIX_STATE_VRAM_RATIO: f32 = 0.55;
 
 /// Default SGLang admission conservativeness multiplier (`1.0`).
 pub const DEFAULT_SCHEDULE_CONSERVATIVENESS: f32 = 1.0;
@@ -186,7 +188,7 @@ mod tests {
             HybridCheckpointLevelKind::ForkEndpoint
         );
         assert!((cfg.schedule_conservativeness - 1.0).abs() < 1e-6);
-        assert!((cfg.prefix_state_vram_ratio - 0.25).abs() < 1e-6);
+        assert!((cfg.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
         assert!(cfg.validate().is_ok());
 
         assert_eq!(
@@ -236,7 +238,7 @@ mod tests {
                 "expected error for conservativeness={bad}"
             );
         }
-        for bad in [0.0, 0.04, 0.36, f32::NAN, f32::INFINITY] {
+        for bad in [0.0, 0.04, 0.56, f32::NAN, f32::INFINITY] {
             let cfg = SchedulerPolicyConfig {
                 prefix_state_vram_ratio: bad,
                 ..SchedulerPolicyConfig::default()
@@ -248,7 +250,7 @@ mod tests {
         }
         let edge = SchedulerPolicyConfig {
             schedule_conservativeness: 0.0,
-            prefix_state_vram_ratio: 0.35,
+            prefix_state_vram_ratio: 0.55,
             ..SchedulerPolicyConfig::default()
         };
         assert!(edge.validate().is_ok());
