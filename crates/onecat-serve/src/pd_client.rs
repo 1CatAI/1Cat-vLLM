@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use onecat_engine::{
     PdBoxFuture, PdHandshakeRequest, PdHandshakeResponse, PdPrefillRequest, PdPrefillResponse,
-    PdPrefillTransport, PdReleaseRequest, PdSendRequest, PdSendResponse,
+    PdPrefillTransport, PdReleaseRequest, PdSendRequest, PdSendResponse, PdStatusSnapshot,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -87,6 +87,36 @@ impl HttpPdPrefillTransport {
 }
 
 impl PdPrefillTransport for HttpPdPrefillTransport {
+    fn probe_ready<'a>(&'a self, peer_url: &'a str) -> PdBoxFuture<'a, ()> {
+        Box::pin(async move {
+            let url = format!("{}/v1/internal/pd/status", peer_url.trim_end_matches('/'));
+            let mut rb = self.client.get(&url).timeout(Duration::from_secs(5));
+            if let Some(ref key) = self.api_key {
+                rb = rb.bearer_auth(key);
+            }
+            let resp = rb
+                .send()
+                .await
+                .with_context(|| format!("PD pre-flight GET {url} failed"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = resp.text().await.unwrap_or_default();
+                bail!("PD pre-flight GET {url} returned {status}: {err_text}");
+            }
+            let snap: PdStatusSnapshot = resp
+                .json()
+                .await
+                .with_context(|| format!("PD pre-flight GET {url} returned invalid JSON"))?;
+            if snap.role != "prefill" {
+                bail!(
+                    "PD pre-flight GET {url} returned role {:?}, expected \"prefill\"",
+                    snap.role
+                );
+            }
+            Ok(())
+        })
+    }
+
     fn handshake<'a>(
         &'a self,
         peer_url: &'a str,
