@@ -209,7 +209,8 @@ pub(crate) fn resolve_budget_and_concurrency(
         } else {
             true
         };
-        if ctx_ok && prefix_ok && lane_ok {
+        let chunk_ok = cand <= 16 || eval.prefill_chunk >= ref4.prefill_chunk;
+        if ctx_ok && prefix_ok && lane_ok && chunk_ok {
             chosen = Some(eval);
             break;
         }
@@ -327,6 +328,7 @@ fn evaluate_single(
         prefill_chunk,
         total_vram_bytes,
         free_vram_bytes,
+        pack_probe,
     );
     let mut lane_cfg = config.clone();
     lane_cfg.prefill_chunk = prefill_chunk;
@@ -466,6 +468,7 @@ pub(crate) fn bytes_per_linear_param(model_cfg: &ModelConfig) -> f64 {
 
 /// Preserved deterministic VRAM budget for non-Qwen4 model families (`Qwen35Dense`,
 /// `DeepseekV41`, `Inkling2`, `Gemma4`, `Llama/Qwen2/Qwen3`).
+#[allow(clippy::too_many_arguments)]
 fn compute_generic_vram_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
@@ -474,6 +477,7 @@ fn compute_generic_vram_budget(
     prefill_chunk: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
+    pack_probe: Option<OnecwPackProbe>,
 ) -> VramBudget {
     let (_spec_policy, mtp_steps) = spec_budget;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
@@ -522,6 +526,11 @@ fn compute_generic_vram_budget(
     let mtp_weight_bytes = if mtp_steps > 0 {
         if model_cfg.family == ModelFamily::DeepseekV41 {
             2.0 * (GIB as f64)
+        } else if model_cfg.family == ModelFamily::Inkling2 {
+            let n_mtp = model_cfg.mtp_num_hidden_layers.max(1) as f64;
+            let dense_mlp =
+                3.0 * h * (model_cfg.intermediate_size.max(model_cfg.hidden_size * 4) as f64);
+            ((n_mtp * (full_params_per_layer + dense_mlp) / tp) * 2.0) + (0.6 * (GIB as f64))
         } else {
             let mtp_fc_params = 2.0 * h * h;
             ((mtp_fc_params + full_params_per_layer + mlp_params_per_layer) / tp) * 2.0
@@ -529,20 +538,27 @@ fn compute_generic_vram_budget(
     } else {
         0.0
     };
-    let gemma4_ple_vision_bytes = if model_cfg.family == ModelFamily::Gemma4 {
+    let aux_vision_ple_bytes = if model_cfg.family == ModelFamily::Gemma4 {
         let ple_bytes = if model_cfg.num_experts == 0 && model_cfg.hidden_size <= 2560 {
             (model_cfg.vocab_size as f64) * (model_cfg.num_hidden_layers as f64) * 256.0 * 2.0
         } else {
             0.0
         };
         ple_bytes + (1.5 * (GIB as f64))
+    } else if model_cfg.family == ModelFamily::Inkling2 && model_cfg.loop_extra_kv_layers > 0 {
+        1.5 * (GIB as f64)
     } else {
         0.0
     };
-    let estimated_weights_bytes =
-        ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + gemma4_ple_vision_bytes)
+    let formula_weights_bytes =
+        ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + aux_vision_ple_bytes)
             * 1.03)
             .ceil() as u64;
+    let estimated_weights_bytes =
+        match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
+            Some(p) => p.arena_bytes,
+            None => formula_weights_bytes,
+        };
 
     let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
     let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
@@ -631,22 +647,70 @@ fn compute_generic_vram_budget(
         0
     };
     let dcp_div = dcp_size.max(1) as u64;
-    let kv_block_bytes = if model_cfg.family == ModelFamily::DeepseekV41 {
-        // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
-        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
-        // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
-        // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
-        // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
-        let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
-            block_size
+    let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes) =
+        if model_cfg.family == ModelFamily::DeepseekV41 {
+            // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
+            // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
+            // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
+            // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
+            // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
+            let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
+                block_size
+            } else {
+                (block_size * 5) / 2
+            };
+            (
+                kv_cache_bytes,
+                0u64,
+                (comp_rows_per_block * 680).div_ceil(dcp_div),
+            )
+        } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
+            let global_main = (local_full_layers / 6).max(1);
+            let swa_main = local_full_layers.saturating_sub(global_main);
+            let global_mtp = usize::from(mtp_steps > 0);
+            let swa_mtp = if mtp_steps > 0 {
+                (mtp_kv_layers as usize).saturating_sub(1)
+            } else {
+                0
+            };
+            let max_swa_window = if mtp_steps > 0 { 1032 } else { 1024 };
+            let num_prefix_slots = if config.enable_prefix_cache { 16 } else { 0 };
+            let layout = crate::Inkling2CacheLayout::resolve(
+                global_main,
+                swa_main,
+                global_mtp,
+                swa_mtp,
+                config.kv_codec,
+                config.block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                max_swa_window,
+                prefill_chunk.max(mtp_steps + 1),
+                config.max_concurrency.clamp(1, 64),
+                num_prefix_slots,
+            );
+            let swa_fixed = layout.total_swa_fixed_bytes as u64;
+            let extra_scratch = (if mtp_steps > 0 { 640 } else { 256 }
+                + if model_cfg.loop_extra_kv_layers > 0 {
+                    192
+                } else {
+                    0
+                })
+                * MIB;
+            let fixed_reserve = swa_fixed.saturating_add(extra_scratch);
+            (
+                kv_cache_bytes.saturating_sub(fixed_reserve),
+                fixed_reserve,
+                (layout.total_global_bytes_per_block as u64).max(1),
+            )
         } else {
-            (block_size * 5) / 2
+            (
+                kv_cache_bytes,
+                0u64,
+                full_layers * 2 * (data_per_kv + scale_per_kv),
+            )
         };
-        (comp_rows_per_block * 680).div_ceil(dcp_div)
-    } else {
-        full_layers * 2 * (data_per_kv + scale_per_kv)
-    };
-    let num_kv_blocks = kv_cache_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+    let num_kv_blocks = eff_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
     let kv_capacity_tokens = num_kv_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
@@ -657,7 +721,9 @@ fn compute_generic_vram_budget(
         estimated_weights_bytes,
         activation_workspace_bytes,
         gdn_state_bytes,
-        kv_cache_bytes: (num_kv_blocks as u64).saturating_mul(kv_block_bytes),
+        kv_cache_bytes: (num_kv_blocks as u64)
+            .saturating_mul(kv_block_bytes)
+            .saturating_add(swa_fixed_bytes),
         kv_block_bytes,
         num_kv_blocks,
         kv_capacity_tokens,

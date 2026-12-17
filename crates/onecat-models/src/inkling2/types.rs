@@ -426,6 +426,8 @@ pub(super) struct ResolvedWeights {
     pub(super) loop_cfg: Option<LoopConfig>,
     pub(super) layers: Vec<Inkling2LayerWeights>,
     pub(super) num_kv_layers: usize,
+    pub(super) num_swa_kv_layers: usize,
+    pub(super) max_swa_window: usize,
     pub(super) num_layer_visits: usize,
     pub(super) sconv_specs: Vec<(i32, i32)>,
     pub(super) inter_local: i32,
