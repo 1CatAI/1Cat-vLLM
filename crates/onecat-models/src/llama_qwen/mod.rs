@@ -32,7 +32,7 @@ use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput, VisionStepInput,
 };
 
-use self::weights::{LlamaQwenLayerWeights, resolve_weights};
+use self::weights::{LlamaQwenLayerWeights, resolve_llama_qwen_kv_blocks, resolve_weights};
 
 pub struct LlamaQwenRank {
     lora: crate::blocks::lora::LoraPool,
@@ -131,11 +131,20 @@ impl LlamaQwenRank {
             stream,
         )?;
 
-        // 3. Allocate shared PagedKvArena (1 reserved dummy block for graph padding)
+        // 3. Allocate shared PagedKvArena (1 reserved dummy block; clamped by actual loaded arena)
+        let total_kv_blocks = resolve_llama_qwen_kv_blocks(
+            plan,
+            arena.manifest.arena_bytes as usize,
+            plan.vram.activation_workspace_bytes as usize,
+            num_layers,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+        )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
             num_layers,
-            onecat_plan::VramBudget::require_blocks(plan.vram.num_kv_blocks, 16)?,
+            total_kv_blocks,
             block_size as usize,
             local_kv_heads as usize,
             head_dim as usize,

@@ -512,3 +512,94 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
     assert!(plan.vram.kv_capacity_tokens >= 262_144);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
+    static SEQ: AtomicU64 = AtomicU64::new(200);
+    let tmp = std::env::temp_dir().join(format!(
+        "onecat_q4_tq4_ring_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    // 11-int32 dflash2.config_meta with meta[10] = 2048 sliding window.
+    let meta_i32s: [i32; 11] = [5, 2560, 7680, 32, 8, 128, 8, 248077, 4, 16, 2048];
+    let mut meta_bytes = Vec::with_capacity(44);
+    for v in meta_i32s {
+        meta_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let manifest = serde_json::to_vec(&json!({
+        "format": "1cw_v1",
+        "model_arch": "qwen4_moe",
+        "rank": 0,
+        "world_size": 4,
+        "tp_size": 4,
+        "pp_size": 1,
+        "arena_bytes": 22_838_847_744u64,
+        "data_bytes": 44u64,
+        "tensors": [
+            {"name": "hyper_connection_mixer.hc_norm.weight", "offset": 0, "nbytes": 256, "dtype": "fp16", "layout": "row_major", "shape": [1]},
+            {"name": "layers.3.self_attn.indexer.index_qk_proj.weight", "offset": 0, "nbytes": 256, "dtype": "fp16", "layout": "row_major", "shape": [1]},
+            {"name": "dflash2.config_meta", "offset": 0, "nbytes": 44, "dtype": "int32", "layout": "row_major", "shape": [11]},
+            {"name": "dflash2.fc.weight", "offset": 0, "nbytes": 256, "dtype": "fp16", "layout": "row_major", "shape": [1]}
+        ]
+    }))
+    .unwrap();
+    let mut hdr = [0u8; 80];
+    hdr[0..8].copy_from_slice(b"1CW00001");
+    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+    hdr[12..16].copy_from_slice(&80u32.to_le_bytes());
+    hdr[16..24].copy_from_slice(&80u64.to_le_bytes());
+    hdr[24..32].copy_from_slice(&(manifest.len() as u64).to_le_bytes());
+    let data_off = (80u64 + manifest.len() as u64).next_multiple_of(4096);
+    hdr[32..40].copy_from_slice(&data_off.to_le_bytes());
+    hdr[40..48].copy_from_slice(&44u64.to_le_bytes());
+    let mut buf = Vec::with_capacity(data_off as usize + 44);
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(&manifest);
+    buf.resize(data_off as usize, 0);
+    buf.extend_from_slice(&meta_bytes);
+    fs::write(tmp.join("rank0.1cw"), buf).unwrap();
+
+    let mut model = flash_next_model_cfg();
+    model.has_dflash2 = true;
+
+    // 1. NVLink + Mini-PD enabled -> DFlash2 stays full-context at INT8 under TQ4-NC:
+    //    main TQ4-NC (12L / DCP2 * 2 * (2048+64) = 25,344 B) + QSA idx (12,288 B) +
+    //    DFlash2 INT8 (5L * 2 * (4096+128) = 42,240 B) = 79,872 B = 78 KiB/block.
+    let hw_nv = v100_ecc_on_32gb(4);
+    let cfg_nv = EngineConfig {
+        pack_dir: tmp.clone(),
+        tp_size: 4,
+        max_context: 262_144,
+        max_concurrency: 32,
+        kv_codec: KvCodecKind::Tq4Nc,
+        mtp_steps: 7,
+        ..EngineConfig::default()
+    };
+    let plan_nv = SM70ExecutionPlan::resolve(&cfg_nv, &hw_nv, &model).unwrap();
+    assert!(plan_nv.prefill_lane.enabled);
+    assert_eq!(plan_nv.vram.kv_block_bytes, 79_872);
+
+    // 2. PCIe (Mini-PD disabled) + C=8 -> DFlash2 2048 sliding ring activates, dropping per-block
+    //    cost to main TQ4-NC + QSA idx = 37,632 B and expanding resident KV pool past 100K blocks.
+    let mut hw_pcie = v100_ecc_on_32gb(4);
+    for d in &mut hw_pcie {
+        d.nvlink_peers_mask = 0;
+    }
+    let cfg_ring = EngineConfig {
+        pack_dir: tmp.clone(),
+        tp_size: 4,
+        max_context: 262_144,
+        max_concurrency: 8,
+        kv_codec: KvCodecKind::Tq4Nc,
+        mtp_steps: 7,
+        ..EngineConfig::default()
+    };
+    let plan_ring = SM70ExecutionPlan::resolve(&cfg_ring, &hw_pcie, &model).unwrap();
+    assert!(!plan_ring.prefill_lane.enabled);
+    assert_eq!(plan_ring.vram.kv_block_bytes, 37_632);
+    assert!(plan_ring.vram.num_kv_blocks > 100_000);
+    let _ = fs::remove_dir_all(&tmp);
+}

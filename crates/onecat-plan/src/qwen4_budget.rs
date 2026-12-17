@@ -6,7 +6,7 @@ use onecat_ops::DeviceInfo;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, QuantScheme};
 
@@ -143,7 +143,7 @@ pub(crate) fn evaluate_qwen4_single(
     let free_after_base =
         free_before_lane.saturating_sub(lane_reserve_bytes.saturating_add(lane_extra_gdn_bytes));
 
-    let kv_block_bytes = compute_qwen4_kv_block_bytes(
+    let (mut kv_block_bytes, df_kv_bytes) = compute_qwen4_kv_block_bytes(
         config,
         model_cfg,
         dcp_size,
@@ -171,14 +171,64 @@ pub(crate) fn evaluate_qwen4_single(
         (prefix_gdn_slots.min(16) as u64).saturating_mul(gdn_slot_bytes)
     };
     let gdn_state_bytes = base_gdn_bytes.saturating_add(charged_prefix_bytes);
-    let activation_workspace_bytes = runtime_and_scratch_bytes.saturating_add(lane_reserve_bytes);
-    let avail_kv_bytes = free_after_base.saturating_sub(charged_prefix_bytes);
-    let num_kv_blocks = avail_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+    let mut activation_workspace_bytes =
+        runtime_and_scratch_bytes.saturating_add(lane_reserve_bytes);
+    let mut avail_kv_bytes = free_after_base.saturating_sub(charged_prefix_bytes);
+    let mut exact_avail_kv = free_after_base.saturating_sub(prefix_gdn_budget_bytes);
+    let mut num_kv_blocks = avail_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+    let mut exact_blocks = exact_avail_kv.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+
+    // Mirror `qwen4_moe::buffers::alloc_kv_and_gdn_caches` DFlash2 2048 sliding KV ring decoupling
+    // when Mini-PD is inactive, PP==1, QSA+GDN are present, and `meta[10]` carries a positive window.
+    let phys_gdn_slots = phys_gdn_no_lane + lane_extra_gdn_slots;
+    if has_dflash2
+        && df_kv_bytes > 0
+        && !prefill_lane.enabled
+        && config.pp_size == 1
+        && has_qsa_indexer
+        && num_gdn_layers > 0
+        && config.block_size > 0
+        && mtp_steps < config.block_size
+        && let Some(df_win) = pack_probe.and_then(|p| p.df_sliding_window)
+        && df_win > 0
+    {
+        let pages =
+            (df_win as usize + mtp_steps + config.block_size - 1).div_ceil(config.block_size);
+        let slots = spec_rbuf_nmax + phys_gdn_slots + 1 + prefix_gdn_slots;
+        if let Some(ring_blocks) = pages
+            .checked_mul(slots)
+            .and_then(|b| b.checked_add(1))
+            .filter(|&b| b < exact_blocks)
+        {
+            let ctx_for_tbl = if config.max_context > 0 {
+                config.max_context
+            } else if model_cfg.max_position_embeddings > 0 {
+                model_cfg.max_position_embeddings
+            } else {
+                32_768
+            };
+            let table_bytes = (spec_rbuf_nmax
+                .saturating_mul(ctx_for_tbl.div_ceil(config.block_size) + 1)
+                .saturating_mul(4)) as u64;
+            let ring_reserved = (ring_blocks as u64)
+                .saturating_mul(df_kv_bytes)
+                .saturating_add(table_bytes)
+                .saturating_add((max_step_tokens as u64) * 4)
+                .saturating_add(65_536);
+            kv_block_bytes = kv_block_bytes.saturating_sub(df_kv_bytes).max(1);
+            activation_workspace_bytes = activation_workspace_bytes.saturating_add(ring_reserved);
+            avail_kv_bytes = avail_kv_bytes.saturating_sub(ring_reserved);
+            exact_avail_kv = exact_avail_kv.saturating_sub(ring_reserved);
+            let max_blocks_cap = (i32::MAX as usize / config.block_size).saturating_sub(1);
+            num_kv_blocks = (avail_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize)
+                .min(max_blocks_cap);
+            exact_blocks = (exact_avail_kv.checked_div(kv_block_bytes).unwrap_or(0) as usize)
+                .min(max_blocks_cap);
+        }
+    }
     let kv_capacity_tokens = num_kv_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
-    let exact_avail_kv = free_after_base.saturating_sub(prefix_gdn_budget_bytes);
-    let exact_blocks = exact_avail_kv.checked_div(kv_block_bytes).unwrap_or(0) as usize;
     let effective_kv_tokens = exact_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
@@ -214,7 +264,7 @@ fn compute_qwen4_kv_block_bytes(
     has_dflash2: bool,
     df_kv_geom: Option<(usize, usize, usize)>,
     mtp_kv_layers: usize,
-) -> u64 {
+) -> (u64, u64) {
     let qsa_layers = (local_full_layers as u64).max(1);
     let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size.max(1)).max(1) as u64;
     let head_dim = model_cfg.head_dim as u64;
@@ -233,23 +283,37 @@ fn compute_qwen4_kv_block_bytes(
     } else {
         0
     };
-    let spec_kv_bytes = if has_dflash2 {
+    let (spec_kv_bytes, df_kv_bytes) = if has_dflash2 {
+        // Mirror `qwen4_moe::buffers::effective_df_kv_codec`: DFlash2 retains INT8 under TQ4-NC.
+        let df_codec = if config.kv_codec == KvCodecKind::Tq4Nc {
+            KvCodecKind::Int8PerTokenHead
+        } else {
+            config.kv_codec
+        };
         let (df_layers, df_kv_total, df_hd) =
             df_kv_geom.unwrap_or((5, model_cfg.num_key_value_heads, 128));
         let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;
-        let df_data = (block_size * df_local_kv * (df_hd as u64) * kv_bpe_x2) / 2;
-        let df_scale = if config.kv_codec.has_scales() {
+        let df_data =
+            (block_size * df_local_kv * (df_hd as u64) * df_codec.bytes_per_elem_x2() as u64) / 2;
+        let df_scale = if df_codec.has_scales() {
             block_size * df_local_kv * 4
         } else {
             0
         };
-        (df_layers as u64) * 2 * (df_data + df_scale)
+        let df_b = (df_layers as u64) * 2 * (df_data + df_scale);
+        (df_b, df_b)
     } else if mtp_kv_layers > 0 {
-        ((mtp_kv_layers as u64) * 2 * (data_per_kv + scale_per_kv)) / dcp_div
+        (
+            ((mtp_kv_layers as u64) * 2 * (data_per_kv + scale_per_kv)) / dcp_div,
+            0,
+        )
     } else {
-        0
+        (0, 0)
     };
-    (main_bytes + qsa_idx_bytes + spec_kv_bytes).max(1)
+    (
+        (main_bytes + qsa_idx_bytes + spec_kv_bytes).max(1),
+        df_kv_bytes,
+    )
 }
 
 fn estimate_qwen4_weights_bytes(
