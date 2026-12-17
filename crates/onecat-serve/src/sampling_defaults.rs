@@ -700,6 +700,48 @@ impl TokenMaskProvider for ThinkingBudgetMask {
     }
 }
 
+/// Resolves `(enable_thinking, thinking_budget)` for OpenAI `/v1/chat/completions`, honoring
+/// `enable_thinking`, `thinking_token_budget` (aliases `thinking_budget` / `max_thinking_tokens`),
+/// and optional Anthropic-style `thinking: { type, budget_tokens }` (#1862).
+pub fn resolve_openai_thinking_controls(
+    enable_thinking: Option<bool>,
+    thinking_token_budget: Option<usize>,
+    thinking: Option<&crate::anthropic_types::AnthropicThinkingConfig>,
+) -> (Option<bool>, Option<usize>) {
+    let eff_enable = enable_thinking
+        .or_else(|| thinking.map(|th| !th.kind.eq_ignore_ascii_case("disabled")))
+        .or_else(|| (thinking_token_budget == Some(0)).then_some(false));
+    if eff_enable == Some(false) {
+        return (Some(false), None);
+    }
+    let budget = thinking_token_budget.filter(|&b| b > 0).or_else(|| {
+        thinking
+            .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
+            .and_then(|th| th.budget_tokens)
+            .filter(|&b| b > 0)
+    });
+    (eff_enable, budget)
+}
+
+/// Wraps an optional base token mask with [`ThinkingBudgetMask`] when a positive budget and
+/// model closing-reasoning token are both present.
+pub fn wrap_thinking_budget(
+    base_mask: Option<Arc<dyn TokenMaskProvider>>,
+    budget: Option<usize>,
+    close_think_token: Option<(i32, &'static str)>,
+    open_think_token: Option<i32>,
+    implicit_thinking: bool,
+) -> Option<Arc<dyn TokenMaskProvider>> {
+    if let (Some(b), Some((close_id, close_tag))) = (budget.filter(|&n| n > 0), close_think_token) {
+        Some(Arc::new(
+            ThinkingBudgetMask::new(b, close_id, close_tag, implicit_thinking, base_mask)
+                .with_open_think_token(open_think_token),
+        ))
+    } else {
+        base_mask
+    }
+}
+
 #[cfg(test)]
 #[path = "sampling_defaults_tests.rs"]
 mod tests;

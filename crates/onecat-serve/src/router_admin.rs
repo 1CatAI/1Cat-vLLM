@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+use crate::json_extract::ApiJson;
 use crate::openai_types::openai_error;
 use crate::ops_middleware::DEFAULT_DRAIN_TIMEOUT_SECS;
 use crate::router_proxy::{build_dp_router, spawn_radix_digest_heartbeat};
@@ -215,7 +216,7 @@ pub(crate) async fn list_workers_handler(
 
 pub(crate) async fn add_worker_handler(
     State(state): State<Arc<PrefixAwareRouter>>,
-    Json(req): Json<AddWorkerRequest>,
+    ApiJson(req): ApiJson<AddWorkerRequest>,
 ) -> Response {
     match state.add_worker(&req.url) {
         Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
@@ -230,7 +231,7 @@ pub(crate) async fn add_worker_handler(
 
 pub(crate) async fn delete_worker_handler(
     State(state): State<Arc<PrefixAwareRouter>>,
-    Json(req): Json<DeleteWorkerRequest>,
+    ApiJson(req): ApiJson<DeleteWorkerRequest>,
 ) -> Response {
     match state.remove_worker(&req.url, req.force) {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),

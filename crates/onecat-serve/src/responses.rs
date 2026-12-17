@@ -33,7 +33,7 @@ use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai::openai_prompt::{openai_kv_capacity_error, validate_kv_capacity};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
-    validate_sampling_input,
+    resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
 };
 use crate::openai_types::{
     StopParam, inject_constraint_instruction, openai_error, openai_stream_eof_error,
@@ -75,44 +75,28 @@ pub struct ResponseTextConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesRequest {
-    #[serde(default)]
     pub model: Option<String>,
     pub input: ResponseInput,
-    #[serde(default)]
     pub instructions: Option<String>,
-    #[serde(default)]
     pub previous_response_id: Option<String>,
-    #[serde(default)]
     pub store: Option<bool>,
-    #[serde(default)]
     pub user: Option<String>,
-    #[serde(default)]
     pub tools: Option<Vec<Value>>,
-    #[serde(default)]
     pub tool_choice: Option<Value>,
-    #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
-    #[serde(default)]
     pub max_output_tokens: Option<usize>,
-    #[serde(default)]
     pub temperature: Option<f32>,
-    #[serde(default)]
     pub top_p: Option<f32>,
-    #[serde(default)]
     pub top_k: Option<i32>,
-    #[serde(default)]
     pub seed: Option<u64>,
-    #[serde(default)]
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub stream: bool,
-    #[serde(default)]
     pub reasoning: Option<ResponseReasoningConfig>,
-    #[serde(default)]
+    #[serde(default, alias = "thinking_budget", alias = "max_thinking_tokens")]
+    pub thinking_token_budget: Option<usize>,
     pub text: Option<ResponseTextConfig>,
-    #[serde(default)]
     pub min_pixels: Option<usize>,
-    #[serde(default)]
     pub max_pixels: Option<usize>,
 }
 
@@ -407,8 +391,11 @@ pub async fn responses_handler(
     }
 
     let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let enable_thinking =
-        reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off"));
+    let (enable_thinking, thinking_budget) = resolve_openai_thinking_controls(
+        reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")),
+        req.thinking_token_budget,
+        None,
+    );
     let parse_reasoning = enable_thinking != Some(false)
         || matches!(
             state.parser_family,
@@ -539,7 +526,7 @@ pub async fn responses_handler(
 
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());
-    let token_mask = match state.prepare_request_token_mask(
+    let base_mask = match state.prepare_request_token_mask(
         active_mask_constraint,
         has_tools,
         &tool_choice,
@@ -552,6 +539,13 @@ pub async fn responses_handler(
             return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
         }
     };
+    let token_mask = wrap_thinking_budget(
+        base_mask,
+        thinking_budget,
+        state.close_think_token,
+        state.open_think_token,
+        implicit_thinking,
+    );
 
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();

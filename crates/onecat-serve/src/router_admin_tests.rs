@@ -419,3 +419,41 @@ async fn worker_changes_require_a_configured_key() {
     }
     assert_eq!(router.worker_count(), 1);
 }
+
+#[tokio::test]
+async fn worker_admin_invalid_json_returns_400_openai_error() {
+    let router = PrefixAwareRouter::new(RouterConfig {
+        workers: vec!["http://127.0.0.1:19101".into()],
+        api_key: Some("admin-secret".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let app = build_dp_router(Arc::clone(&router));
+    for (method, body, ct) in [
+        ("POST", r#"{"url":123}"#, Some("application/json")),
+        (
+            "DELETE",
+            r#"{"url":"x","force":"nope"}"#,
+            Some("application/json"),
+        ),
+        ("POST", r#"{"url":"http://127.0.0.1:19102"}"#, None),
+    ] {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri("/v1/router/workers")
+            .header("authorization", "Bearer admin-secret");
+        if let Some(c) = ct {
+            builder = builder.header("content-type", c);
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), 65_536).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["error"]["type"], "invalid_request_error");
+        assert_eq!(val["error"]["code"], 400);
+    }
+}

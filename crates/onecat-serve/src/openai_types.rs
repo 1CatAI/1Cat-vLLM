@@ -141,6 +141,10 @@ pub struct ChatCompletionRequest {
     pub chat_template_kwargs: Option<Map<String, Value>>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[serde(default, alias = "thinking_budget", alias = "max_thinking_tokens")]
+    pub thinking_token_budget: Option<usize>,
+    #[serde(default)]
+    pub thinking: Option<crate::anthropic_types::AnthropicThinkingConfig>,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
