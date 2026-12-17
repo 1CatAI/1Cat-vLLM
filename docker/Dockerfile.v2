@@ -57,11 +57,12 @@ LABEL org.opencontainers.image.title="1Cat-vLLM V2 (SM70)" \
 ARG ONECAT_UID=1000
 ARG ONECAT_GID=1000
 
-# Minimal runtime deps: zero PyTorch, zero Python, zero compile-time NCCL
+# Minimal runtime deps: zero PyTorch, zero Python, zero compile-time NCCL. cuBLAS comes with the
+# runtime base image, where it is held at its version (listing it here makes apt refuse to install).
 # (multi-node IB PP deployments may layer `libnccl2` separately if needed).
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl libcublas-12-8 \
+      ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${ONECAT_GID}" onecat \
     && useradd --uid "${ONECAT_UID}" --gid onecat --create-home --shell /usr/sbin/nologin onecat \
