@@ -5,6 +5,7 @@
 // STACK == 0) on SM70.
 
 #include "../common/sm70_common.cuh"
+#include "tq4_nc_common.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -273,6 +274,59 @@ __device__ __forceinline__ void write_kv_slot_from_smem(
     if (tid == 0) {
       v_scales[slot_head_idx] = v_scale;
     }
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    const int32_t num_g = head_dim >> 3;
+    auto write_tq4_vec = [&](void* dst_base, float* sc_dst) {
+      float norm_sq = 0.0f;
+      for (int32_t g = tid; g < num_g; g += kBlockThreads) {
+        float x0 = s_buf[g * 8 + 0], x1 = s_buf[g * 8 + 1];
+        float x2 = s_buf[g * 8 + 2], x3 = s_buf[g * 8 + 3];
+        float x4 = s_buf[g * 8 + 4], x5 = s_buf[g * 8 + 5];
+        float x6 = s_buf[g * 8 + 6], x7 = s_buf[g * 8 + 7];
+        onecat::tq4::h8_reg_norm(x0, x1, x2, x3, x4, x5, x6, x7);
+        s_buf[g * 8 + 0] = x0;
+        s_buf[g * 8 + 1] = x1;
+        s_buf[g * 8 + 2] = x2;
+        s_buf[g * 8 + 3] = x3;
+        s_buf[g * 8 + 4] = x4;
+        s_buf[g * 8 + 5] = x5;
+        s_buf[g * 8 + 6] = x6;
+        s_buf[g * 8 + 7] = x7;
+        norm_sq += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 + x4 * x4 + x5 * x5 +
+                   x6 * x6 + x7 * x7;
+      }
+      norm_sq = block_reduce_sum<kWarps>(norm_sq, s_warp);
+      const float inv_rms = rsqrtf(
+          fmaxf(norm_sq / static_cast<float>(head_dim), 1e-12f));
+      float q_norm_sq = 0.0f;
+      auto* dst32 = static_cast<uint32_t*>(dst_base) + (kv_base >> 3);
+      for (int32_t g = tid; g < num_g; g += kBlockThreads) {
+        uint32_t packed = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const uint8_t c =
+              onecat::tq4::quantize_scalar(s_buf[g * 8 + i] * inv_rms);
+          const float cv = onecat::tq4::centroid(c);
+          q_norm_sq += cv * cv;
+          packed |= (static_cast<uint32_t>(c) << (i * 4));
+        }
+        dst32[g] = packed;
+      }
+      q_norm_sq = block_reduce_sum<kWarps>(q_norm_sq, s_warp);
+      if (tid == 0) {
+        sc_dst[slot_head_idx] =
+            (norm_sq > 1e-12f)
+                ? sqrtf(norm_sq / fmaxf(q_norm_sq, 1e-12f))
+                : 0.0f;
+      }
+    };
+    write_tq4_vec(k_cache, k_scales);
+    __syncthreads();
+    for (int32_t d = tid; d < head_dim; d += kBlockThreads) {
+      s_buf[d] = __half2float(v_src[d]);
+    }
+    __syncthreads();
+    write_tq4_vec(v_cache, v_scales);
   }
 }
 
@@ -673,6 +727,35 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
             pack4(vals[0], vals[1], vals[2], vals[3]);
       }
       if (lane == 0) scales[slot_head_idx] = sc;
+    } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+      if constexpr (kElems == 8) {
+        float r0 = vals[0], r1 = vals[1], r2 = vals[2], r3 = vals[3];
+        float r4 = vals[4], r5 = vals[5], r6 = vals[6], r7 = vals[7];
+        onecat::tq4::h8_reg_norm(r0, r1, r2, r3, r4, r5, r6, r7);
+        float ss = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3 + r4 * r4 + r5 * r5 +
+                   r6 * r6 + r7 * r7;
+        const float norm_sq = warp_reduce_sum(ss);
+        const float inv_rms =
+            rsqrtf(fmaxf(norm_sq * (1.0f / static_cast<float>(kHeadDim)), 1e-12f));
+        const float rs[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+        uint32_t packed = 0u;
+        float q_ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const uint8_t c = onecat::tq4::quantize_scalar(rs[i] * inv_rms);
+          const float cv = onecat::tq4::centroid(c);
+          q_ss += cv * cv;
+          packed |= (static_cast<uint32_t>(c) << (i * 4));
+        }
+        const float q_norm_sq = warp_reduce_sum(q_ss);
+        static_cast<uint32_t*>(cache)[(kv_base >> 3) + lane] = packed;
+        if (lane == 0) {
+          scales[slot_head_idx] =
+              (norm_sq > 1e-12f)
+                  ? sqrtf(norm_sq / fmaxf(q_norm_sq, 1e-12f))
+                  : 0.0f;
+        }
+      }
     } else {
       float amax = 0.0f;
 #pragma unroll
@@ -893,9 +976,15 @@ template <OnecatKvCodec kCodec, int kHeadDim>
 bool can_use_warp_fast_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
                                        bool do_kv_write) {
   constexpr int kElems = kHeadDim / 32;
+  if constexpr (kCodec == ONECAT_KV_TQ4_NC && kElems != 8) {
+    return false;
+  }
   constexpr uintptr_t kHalfAlign = static_cast<uintptr_t>(kElems * 2 - 1);
   constexpr uintptr_t kCacheAlign =
-      (kCodec == ONECAT_KV_FP16) ? kHalfAlign : static_cast<uintptr_t>(kElems - 1);
+      (kCodec == ONECAT_KV_FP16)
+          ? kHalfAlign
+          : ((kCodec == ONECAT_KV_TQ4_NC) ? static_cast<uintptr_t>(3u)
+                                          : static_cast<uintptr_t>(kElems - 1));
   auto aligned = [](const void* p, uintptr_t mask) {
     return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & mask) == 0u);
   };
@@ -1144,6 +1233,8 @@ OnecatStatus onecat_qk_norm_rope_kv_write(const OnecatQkNormRopeKvDesc* desc,
                                                                    cu_stream);
     case ONECAT_KV_FP8_E4M3:
       return launch_qk_norm_rope_kv<ONECAT_KV_FP8_E4M3>(desc, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      return launch_qk_norm_rope_kv<ONECAT_KV_TQ4_NC>(desc, cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_qk_norm_rope_kv_write: unsupported kv_codec");
@@ -1236,6 +1327,9 @@ OnecatStatus onecat_attn_qk_norm_mrope_kv_write(
           desc, neg_log_theta_over_dim, cu_stream);
     case ONECAT_KV_FP8_E4M3:
       return launch_qk_norm_mrope_kv<ONECAT_KV_FP8_E4M3>(
+          desc, neg_log_theta_over_dim, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      return launch_qk_norm_mrope_kv<ONECAT_KV_TQ4_NC>(
           desc, neg_log_theta_over_dim, cu_stream);
     default:
       onecat::detail::set_last_error(

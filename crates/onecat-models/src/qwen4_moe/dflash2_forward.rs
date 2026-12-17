@@ -90,8 +90,8 @@ impl Qwen4MoeRank {
         )?;
 
         // 2. Execute 5 DFlash2 layers (exact dflash_sm70 BF16-RNE + causal SWA=2048 attn + grouped conv + SwiGLU)
-        let kv_codec_kind = sh.kv_arena.kv_codec_kind;
-        let kv_codec = sh.kv_arena.kv_codec;
+        let kv_codec_kind = super::buffers::effective_df_kv_codec(sh.kv_arena.kv_codec_kind);
+        let kv_codec = kv_codec_kind.to_ffi();
         let (df_kv_bytes, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
             s.kv_blocks,
             sh.kv_arena.block_size as usize,

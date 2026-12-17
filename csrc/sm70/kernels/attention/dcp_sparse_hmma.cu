@@ -534,6 +534,9 @@ __global__ __launch_bounds__(512, 1) void dcp_sparse_hmma_d256_prefill_bn64_kern
             } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
               ks = __ldg(k_scales + sh) * (256.0f * scale_log2);
               vs = __ldg(v_scales + sh) * 256.0f;
+            } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+              ks = __ldg(k_scales + sh) * scale_log2;
+              vs = __ldg(v_scales + sh);
             }
           }
         }
@@ -1310,6 +1313,8 @@ OnecatStatus launch_dcp_sparse_hmma_d256(const OnecatDcpPagedLseDesc* d,
       return launch_dcp_sparse_hmma_typed<ONECAT_KV_FP8_E4M3>(d, dev_id, cu_stream);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return launch_dcp_sparse_hmma_typed<ONECAT_KV_INT8_PER_TOKEN_HEAD>(d, dev_id, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      return launch_dcp_sparse_hmma_typed<ONECAT_KV_TQ4_NC>(d, dev_id, cu_stream);
     default:
       return ONECAT_ERR_UNSUPPORTED;
   }

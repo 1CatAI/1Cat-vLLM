@@ -166,7 +166,8 @@ bool test_abi_and_error() {
       static_cast<uint32_t>(ONECAT_CAP_FP8_EMULATED) |
       static_cast<uint32_t>(ONECAT_CAP_LORA_BGMV) |
       static_cast<uint32_t>(ONECAT_CAP_MOE_GEGLU) |
-      static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE);
+      static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE) |
+      static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_QSA_D256);
   CHECK_TRUE((bi.caps_mask & expected_caps) == expected_caps,
              "expected SM70 backend capability bits missing");
   std::printf("[PASS] test_abi_and_error (ABI=%u, arch=%s, lib=%s, caps=0x%x)\n",

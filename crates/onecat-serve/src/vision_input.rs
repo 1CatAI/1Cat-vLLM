@@ -579,7 +579,9 @@ where
                 &mut prompt_tokens,
             )?;
             vision_images.push(entry);
-            media_spans.push((token_offset, grid_thw));
+            if eff.image_token_id != onecat_vision::INKLING2_IMAGE_TOKEN_ID {
+                media_spans.push((token_offset, grid_thw));
+            }
         }
         if let Some(tail) = segments.last()
             && !tail.is_empty()

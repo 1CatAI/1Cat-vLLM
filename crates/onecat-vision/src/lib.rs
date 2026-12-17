@@ -10,6 +10,7 @@ pub mod arch;
 pub mod audio;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
+pub mod inkling2_vit;
 pub mod load;
 pub mod mrope;
 pub mod preprocess;
@@ -23,6 +24,11 @@ pub use audio::{
     AudioFeatures, AudioMelConfig, DEFAULT_AUDIO_SAMPLE_RATE, DecodedAudio, MAX_AUDIO_BYTES,
     MAX_AUDIO_SAMPLES, MAX_AUDIO_SECS, MelScale, decode_wav_mono_f32, decode_wav_mono_f32_to_rate,
     extract_log_mel_spectrogram,
+};
+pub use inkling2_vit::{
+    INKLING2_CONTENT_IMAGE_TOKEN_ID, INKLING2_CONTENT_TEXT_TOKEN_ID, INKLING2_IMAGE_TOKEN_ID,
+    INKLING2_MAX_IMAGE_TOKENS, INKLING2_MERGE_SIZE, INKLING2_PATCH_SIZE, INKLING2_TILE_SIZE,
+    Inkling2VisionTower, detect_inkling2_vision_prefix, prepare_inkling2_image,
 };
 pub use load::{
     DEFAULT_IMAGE_TOKEN_ID, DEFAULT_MAX_PIXELS, DEFAULT_MIN_PIXELS, DEFAULT_VISION_END_TOKEN_ID,

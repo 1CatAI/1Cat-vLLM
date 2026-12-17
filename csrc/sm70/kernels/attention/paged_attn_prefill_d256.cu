@@ -1459,6 +1459,7 @@ OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess, const OnecatPaged
     case ONECAT_KV_FP16: return try_launch_paged_prefill_d256_impl<ONECAT_KV_FP16>(sess, desc, cur_dev, cu_stream, handled);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD: return try_launch_paged_prefill_d256_impl<ONECAT_KV_INT8_PER_TOKEN_HEAD>(sess, desc, cur_dev, cu_stream, handled);
     case ONECAT_KV_FP8_E4M3: return try_launch_paged_prefill_d256_impl<ONECAT_KV_FP8_E4M3>(sess, desc, cur_dev, cu_stream, handled);
+    case ONECAT_KV_TQ4_NC: return onecat::paged_attn_detail::try_launch_v37_prefill_d256(desc, cu_stream, handled);
     default:
       onecat::detail::set_last_error("onecat_paged_attention: unsupported kv_codec");
       return ONECAT_ERR_UNSUPPORTED;

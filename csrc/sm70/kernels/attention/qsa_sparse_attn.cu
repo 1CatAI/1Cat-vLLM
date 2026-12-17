@@ -10,6 +10,7 @@
 
 
 #include "qsa_common.cuh"
+#include "tq4_nc_common.cuh"
 
 namespace {
 
@@ -261,6 +262,11 @@ struct QsaRegVec<8> {
            kv_scale;
       v7 = static_cast<float>(static_cast<int8_t>((hi >> 24) & 0xFFu)) *
            kv_scale;
+    } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+      const uint32_t packed = __ldg(reinterpret_cast<const uint32_t*>(
+          static_cast<const uint8_t*>(base) + (elem_off >> 1)));
+      onecat::tq4::decode8_rot_f32(packed, kv_scale, v0, v1, v2, v3, v4, v5, v6,
+                                   v7);
     } else {
       const uint2 packed = __ldg(reinterpret_cast<const uint2*>(
           static_cast<const uint8_t*>(base) + elem_off));
@@ -399,6 +405,10 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_gqa_splitk_kernel(
       q + (static_cast<int64_t>(tok) * num_q_heads + q_head) * kHeadDim +
       lane * kElems);
   q_reg.scale(softmax_scale);
+  if constexpr (kCodec == ONECAT_KV_TQ4_NC && kElems == 8) {
+    onecat::tq4::h8_reg_norm(q_reg.v0, q_reg.v1, q_reg.v2, q_reg.v3, q_reg.v4,
+                             q_reg.v5, q_reg.v6, q_reg.v7);
+  }
 
   QsaRegVec<kElems> o_reg;
   o_reg.zero();
@@ -462,6 +472,10 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_gqa_splitk_kernel(
 
   if (num_splits == 1) {
     const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    if constexpr (kCodec == ONECAT_KV_TQ4_NC && kElems == 8) {
+      onecat::tq4::h8_reg_norm(o_reg.v0, o_reg.v1, o_reg.v2, o_reg.v3, o_reg.v4,
+                               o_reg.v5, o_reg.v6, o_reg.v7);
+    }
     o_reg.store_half(
         output + (static_cast<int64_t>(tok) * num_q_heads + q_head) * kHeadDim +
             lane * kElems,
@@ -701,7 +715,7 @@ __launch_bounds__(128, 4) void qsa_sparse_gqa_page16_smem_d256_fp16_kernel(
 }
 
 
-template <int kHeadDim>
+template <int kHeadDim, bool kUnrotateH8 = false>
 __global__ __launch_bounds__(128, 4) void qsa_sparse_splitk_combine_kernel(
     const float* __restrict__ partial_out, const float* __restrict__ partial_m,
     const float* __restrict__ partial_l,
@@ -758,6 +772,10 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_splitk_combine_kernel(
   const int64_t out_off =
       static_cast<int64_t>(row_head) * kHeadDim + lane * kElems;
   if constexpr (kHeadDim == 256) {
+    if constexpr (kUnrotateH8) {
+      onecat::tq4::h8_reg_norm(acc.v0, acc.v1, acc.v2, acc.v3, acc.v4, acc.v5,
+                               acc.v6, acc.v7);
+    }
     const __half* gate_ptr = (q_gate != nullptr) ? (q_gate + out_off) : nullptr;
     *reinterpret_cast<uint4*>(output + out_off) = apply_gate_u4(
         acc.v0, acc.v1, acc.v2, acc.v3, acc.v4, acc.v5, acc.v6, acc.v7, inv_l,
@@ -1008,7 +1026,8 @@ OnecatStatus dispatch_qsa_sparse_specialized(const OnecatQsaSparseAttnDesc* d,
   if (num_splits > 1) {
     const int32_t total_rh = d->num_tokens * d->num_q_heads;
     const unsigned int c_blocks = static_cast<unsigned int>((total_rh + 3) / 4);
-    qsa_sparse_splitk_combine_kernel<kHeadDim><<<c_blocks, 128, 0, stream>>>(
+    qsa_sparse_splitk_combine_kernel<kHeadDim, kCodec == ONECAT_KV_TQ4_NC>
+        <<<c_blocks, 128, 0, stream>>>(
         partial_out, partial_m, partial_l, nullptr, nullptr, nullptr,
         static_cast<__half*>(d->output), d->num_seqs, d->num_tokens,
         d->num_q_heads, num_splits, 0);
@@ -1024,25 +1043,31 @@ OnecatStatus dispatch_qsa_sparse_codec(const OnecatQsaSparseAttnDesc* d,
   if (d->head_dim == 256) {
     return dispatch_qsa_sparse_specialized<256, kCodec>(d, stream);
   }
-  if (d->head_dim == 128) {
-    return dispatch_qsa_sparse_specialized<128, kCodec>(d, stream);
+  if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    onecat::detail::set_last_error(
+        "onecat_qsa_sparse_attention: ONECAT_KV_TQ4_NC requires head_dim==256");
+    return ONECAT_ERR_UNSUPPORTED;
+  } else {
+    if (d->head_dim == 128) {
+      return dispatch_qsa_sparse_specialized<128, kCodec>(d, stream);
+    }
+    if (d->head_dim == 64) {
+      return dispatch_qsa_sparse_specialized<64, kCodec>(d, stream);
+    }
+    const int32_t total_rh = d->num_tokens * d->num_q_heads;
+    const unsigned int blocks = static_cast<unsigned int>((total_rh + 3) / 4);
+    const size_t smem = static_cast<size_t>(4 * d->head_dim) * sizeof(float);
+    qsa_sparse_general_kernel<kCodec><<<blocks, 128, smem, stream>>>(
+        static_cast<const __half*>(d->q), d->k_cache, d->v_cache,
+        static_cast<const float*>(d->k_scales),
+        static_cast<const float*>(d->v_scales), d->block_table, d->topk_pages,
+        d->token_to_seq, d->seq_lens, d->query_positions,
+        static_cast<__half*>(d->output), d->num_seqs, d->num_tokens,
+        d->topk_num_pages, d->max_blocks_per_seq, d->num_q_heads,
+        d->num_kv_heads, d->head_dim, d->block_size, d->softmax_scale);
+    return onecat::detail::check_cuda(cudaGetLastError(),
+                                      "onecat_qsa_sparse_attention(general)");
   }
-  if (d->head_dim == 64) {
-    return dispatch_qsa_sparse_specialized<64, kCodec>(d, stream);
-  }
-  const int32_t total_rh = d->num_tokens * d->num_q_heads;
-  const unsigned int blocks = static_cast<unsigned int>((total_rh + 3) / 4);
-  const size_t smem = static_cast<size_t>(4 * d->head_dim) * sizeof(float);
-  qsa_sparse_general_kernel<kCodec><<<blocks, 128, smem, stream>>>(
-      static_cast<const __half*>(d->q), d->k_cache, d->v_cache,
-      static_cast<const float*>(d->k_scales),
-      static_cast<const float*>(d->v_scales), d->block_table, d->topk_pages,
-      d->token_to_seq, d->seq_lens, d->query_positions,
-      static_cast<__half*>(d->output), d->num_seqs, d->num_tokens,
-      d->topk_num_pages, d->max_blocks_per_seq, d->num_q_heads, d->num_kv_heads,
-      d->head_dim, d->block_size, d->softmax_scale);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_qsa_sparse_attention(general)");
 }
 
 
@@ -1182,6 +1207,8 @@ OnecatStatus onecat_qsa_sparse_attention(OnecatSession sess,
           desc, cu_stream);
     case ONECAT_KV_FP8_E4M3:
       return dispatch_qsa_sparse_codec<ONECAT_KV_FP8_E4M3>(desc, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      return dispatch_qsa_sparse_codec<ONECAT_KV_TQ4_NC>(desc, cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_qsa_sparse_attention: unsupported kv_codec");
