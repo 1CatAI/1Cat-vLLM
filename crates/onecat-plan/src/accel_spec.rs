@@ -62,6 +62,8 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) has_fp8_block_moe: bool,
     /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
+    /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
+    pub(crate) df_sliding_window: Option<i32>,
 }
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
@@ -171,24 +173,30 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
-    let df_kv_geom = if has_dflash2
-        && let Some((off, _)) = df_meta_span
+    let (df_kv_geom, df_sliding_window) = if has_dflash2
+        && let Some((off, nbytes)) = df_meta_span
         && let Some(pos) = data_offset.checked_add(off)
     {
-        let mut raw = [0u8; 24];
-        if file.seek(SeekFrom::Start(pos)).is_ok() && file.read_exact(&mut raw).is_ok() {
+        let read_len = (nbytes as usize).min(44);
+        let mut raw = [0u8; 44];
+        if read_len >= 24
+            && file.seek(SeekFrom::Start(pos)).is_ok()
+            && file.read_exact(&mut raw[..read_len]).is_ok()
+        {
             let r = |i: usize| i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
             let (layers, kv_heads, head_dim) = (r(0), r(16), r(20));
-            if layers > 0 && kv_heads > 0 && head_dim > 0 {
+            let geom = if layers > 0 && kv_heads > 0 && head_dim > 0 {
                 Some((layers as usize, kv_heads as usize, head_dim as usize))
             } else {
                 None
-            }
+            };
+            let win = (read_len >= 44).then(|| r(40)).filter(|&w| w > 0);
+            (geom, win)
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
     Some(OnecwPackProbe {
@@ -205,6 +213,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
         df_kv_geom,
+        df_sliding_window,
     })
 }
 
