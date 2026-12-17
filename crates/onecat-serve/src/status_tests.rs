@@ -330,6 +330,7 @@ fn rsi_0048_and_0049_status_kv_and_speculative_json_contract() {
     assert_eq!(kv["kv_full_ctx_slots"], 3);
     assert_eq!(kv["usable_gdn_slots"], 16);
     assert_eq!(kv["prefix_gdn_slots"], 48);
+    assert_eq!(kv["prefix_state_slots"], 48);
     assert_eq!(kv["warm_prefix_streams"], 16);
     assert_eq!(kv["warm_prefix_limited_by"], "configured_max_conc");
 

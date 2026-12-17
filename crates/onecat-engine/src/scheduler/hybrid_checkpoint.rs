@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Multi-Scale Pool-Bounded Hybrid GDN Checkpoint Planning & Ancestor LRU Refresh.
 
-use onecat_kv::{CheckpointTier, HybridPrefixCache, HybridStateKind, SparseCheckpointPolicy};
+use onecat_kv::{
+    CheckpointTier, HybridCacheTierMetrics, HybridCheckpointLevel, HybridPrefixCache,
+    HybridStateKind, RadixEvictionPolicy, SparseCheckpointPolicy,
+};
 
 use super::ContinuousScheduler;
 use super::vision_prefix::last_block_hash_for_prefix;
@@ -242,6 +245,47 @@ pub(super) fn checkpoint_rebuild_tokens(
 }
 
 impl ContinuousScheduler {
+    /// Configures the SGLang `--radix-eviction-policy` (`StateCost` | `Lru`) for state checkpoints.
+    pub fn with_radix_eviction_policy(mut self, policy: RadixEvictionPolicy) -> Self {
+        if let Some(ref mut hc) = self.hybrid_cache {
+            hc.set_eviction_policy(policy);
+        }
+        self
+    }
+
+    /// Configures the SGLang `--hybrid-cache-checkpoints-level` (`Minimal` | `ForkEndpoint` | `Chunked`).
+    pub fn with_hybrid_checkpoint_level(mut self, level: HybridCheckpointLevel) -> Self {
+        if let Some(ref mut hc) = self.hybrid_cache {
+            hc.set_checkpoint_level(level);
+        }
+        self
+    }
+
+    #[inline]
+    pub fn hybrid_cache_tier_metrics(&self) -> Option<HybridCacheTierMetrics> {
+        self.hybrid_cache
+            .as_ref()
+            .map(HybridPrefixCache::tier_metrics)
+    }
+
+    #[inline]
+    pub fn unit_eviction_stats(&self) -> onecat_kv::UnitEvictionStats {
+        self.kv_pool.unit_eviction_stats()
+    }
+
+    /// Drains detached state-checkpoint evictions from `HybridPrefixCache` and executes FlashStates
+    /// Unit Eviction in `PagedKvPool` to immediately reclaim exclusive unpinned KV tails.
+    pub(super) fn sync_state_unit_evictions(&mut self, allow_l2_offload: bool) {
+        let detached = match self.hybrid_cache.as_mut() {
+            Some(hc) => hc.drain_detached_evictions(),
+            None => return,
+        };
+        for ev in detached {
+            self.kv_pool
+                .reclaim_unit_evicted_state(ev.block_hash, &ev.state, allow_l2_offload);
+        }
+    }
+
     pub(super) fn plan_hybrid_checkpoints(
         &self,
         prompt_len: usize,
@@ -360,14 +404,17 @@ impl ContinuousScheduler {
         {
             return;
         }
-        let Some(ref mut hc) = self.hybrid_cache else {
+        let allocated = if let Some(ref mut hc) = self.hybrid_cache {
+            if hc.contains(boundary_hash) {
+                hc.touch(boundary_hash);
+                return;
+            }
+            hc.alloc_checkpoint_slot_with_tier(tier)
+        } else {
             return;
         };
-        if hc.contains(boundary_hash) {
-            hc.touch(boundary_hash);
-            return;
-        }
-        if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier) {
+        self.sync_state_unit_evictions(true);
+        if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
         }
@@ -389,6 +436,7 @@ impl ContinuousScheduler {
         let resident = self.kv_pool.contains_prefix_hash(boundary_hash);
         let is_fork = split_checkpoints.binary_search(&token_count).is_ok();
         let rebuild = checkpoint_rebuild_tokens(token_count, tier, is_fork, checkpoint_targets);
+        let mut attached = false;
         if let Some(ref mut hc) = self.hybrid_cache {
             if resident && !hc.contains(boundary_hash) {
                 hc.insert_checkpoint_with_meta(
@@ -399,6 +447,7 @@ impl ContinuousScheduler {
                     is_fork,
                     rebuild,
                 );
+                attached = true;
                 if tier == CheckpointTier::Endpoint
                     && !is_fork
                     && let Some(ph) = restored_prefix_hash
@@ -409,6 +458,10 @@ impl ContinuousScheduler {
                 hc.recycle_gdn_slot(dst_prefix_slot);
             }
         }
+        if attached {
+            self.kv_pool.attach_state_anchor(boundary_hash);
+        }
+        self.sync_state_unit_evictions(false);
     }
 
     /// Commits materialized post-forward GDN snapshots into `HybridPrefixCache` once their KV
@@ -436,6 +489,7 @@ impl ContinuousScheduler {
                     (is_fork, rebuild, s.restored_prefix_hash)
                 });
             let resident = seq_meta.is_some() && self.kv_pool.contains_prefix_hash(boundary_hash);
+            let mut attached = false;
             if let Some(ref mut hc) = self.hybrid_cache {
                 if resident && let Some((is_fork, rebuild_tokens, parent_hash)) = seq_meta {
                     hc.insert_checkpoint_with_meta(
@@ -446,6 +500,7 @@ impl ContinuousScheduler {
                         is_fork,
                         rebuild_tokens,
                     );
+                    attached = true;
                     // SGLang level=2 linear-parent reclamation: once a multi-turn continuation
                     // commits its new terminal Endpoint, demote the single-branch parent turn so
                     // obsolete historical turns are evicted first instead of hogging snapshot slots.
@@ -459,7 +514,11 @@ impl ContinuousScheduler {
                     hc.recycle_gdn_slot(dst_prefix_slot);
                 }
             }
+            if attached {
+                self.kv_pool.attach_state_anchor(boundary_hash);
+            }
         }
+        self.sync_state_unit_evictions(true);
     }
 }
 

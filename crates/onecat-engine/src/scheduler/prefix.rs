@@ -36,10 +36,12 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Attaches a GPU GDN prefix-snapshot checkpoint cache covering dedicated slots
-    /// `[slot_start .. slot_start + num_prefix_slots)` disjoint from active slots.
+    /// Attaches a GPU state prefix-snapshot checkpoint cache covering dedicated slots
+    /// `[slot_start .. slot_start + num_prefix_slots)` disjoint from active slots, and enables
+    /// FlashStates Unit Eviction + Orphan-First KV eviction on `PagedKvPool`.
     pub fn with_hybrid_prefix_cache(mut self, slot_start: i32, num_prefix_slots: usize) -> Self {
         if self.allow_prefix_reuse && num_prefix_slots > 0 {
+            self.kv_pool.enable_state_unit_eviction();
             self.hybrid_cache = Some(HybridPrefixCache::new_gdn(slot_start, num_prefix_slots));
         }
         self
@@ -103,6 +105,7 @@ impl ContinuousScheduler {
                 }
             }
         }
+        self.sync_state_unit_evictions(true);
     }
 
     pub(super) fn unpin_hybrid_hash(&mut self, block_hash: u64) {
@@ -564,6 +567,7 @@ impl ContinuousScheduler {
                         .as_mut()
                         .and_then(HybridPrefixCache::alloc_checkpoint_slot)
                 {
+                    self.sync_state_unit_evictions(true);
                     l2_attempted = true;
                     let (m, mut prefetch_ops) = self.register_kv_prefix_with_l2(
                         seq_id,
@@ -592,6 +596,8 @@ impl ContinuousScheduler {
                             );
                             hc.pin(boundary_hash);
                         }
+                        self.kv_pool.attach_state_anchor(boundary_hash);
+                        self.sync_state_unit_evictions(true);
                         self.prefix_cache_hits += 1;
                         self.prefix_cache_hit_tokens += m.cached_tokens as u64;
                         return Ok(AdmittedPrefixPlan {

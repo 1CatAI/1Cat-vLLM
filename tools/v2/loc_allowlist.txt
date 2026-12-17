@@ -9,3 +9,7 @@
 # Format: <repo-relative-path> <max-loc> # <cohesion rationale>
 # Any listed file exceeding 800 LOC must also carry `// onecat-loc-exempt: <reason>`
 # within its first 10 lines so reviewers see the rationale inline.
+
+crates/onecat-kv/src/unified_radix.rs 1500 # Cohesive UnifiedRadixCache tree topology, pin/split, and FlashStates Unit Eviction
+crates/onecat-kv/src/block_pool.rs 950 # Cohesive PagedKvPool physical block allocator, DCP parity shards, and Unit Eviction reclaim
+crates/onecat-kv/src/prefix_state.rs 1050 # Cohesive HybridPrefixCache FlashStates cost model, session protection, and state-slot lifecycle

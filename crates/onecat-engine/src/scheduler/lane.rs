@@ -627,6 +627,7 @@ impl ContinuousScheduler {
                         planned_gdn_save = Some((end, dst_prefix_slot, bh, tier));
                     }
                 }
+                self.sync_state_unit_evictions(false);
             }
         }
 

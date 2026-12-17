@@ -7,16 +7,17 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, PagedKvPool, SparseCheckpointPolicy};
+use onecat_kv::{
+    HiCacheEvictOp, HiCachePrefetchOp, HybridCacheTierMetrics, PagedKvPool, SparseCheckpointPolicy,
+    UnitEvictionStats,
+};
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
     ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate, StepInput,
 };
-use onecat_ops::comm as ops_comm;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
-    Session, SmPartition, Stream, stream_sync,
+    Session, SmPartition, Stream, comm as ops_comm, mem as ops_mem, stream_sync,
 };
 use onecat_plan::{ModelFamily, PrefillLanePlan};
 use onecat_weights::LoadTimings;
@@ -78,6 +79,8 @@ pub struct EngineStats {
     pub prefix_cache_total_prompt_tokens: u64,
     pub prefix_cache_hits: u64,
     pub prefix_cache_lookups: u64,
+    pub prefix_state_tiers: Option<HybridCacheTierMetrics>,
+    pub prefix_unit_eviction: UnitEvictionStats,
     pub hicache_l2_blocks: usize,
     pub hicache_hits: u64,
     pub hicache_misses: u64,
@@ -103,20 +106,17 @@ pub(super) fn hicache_per_rank_bytes(hicache_cpu_gb: f32, tp_size: usize) -> usi
     if !hicache_cpu_gb.is_finite() || hicache_cpu_gb <= 0.0 {
         return 0;
     }
-    let total_bytes = (hicache_cpu_gb as f64) * 1024.0 * 1024.0 * 1024.0;
-    (total_bytes / (tp_size.max(1) as f64)) as usize
+    ((hicache_cpu_gb as f64) * (1024.0 * 1024.0 * 1024.0) / (tp_size.max(1) as f64)) as usize
 }
 
 /// Effective per-block byte accounting shared by `L2HostHiCache` & `RankHiCacheHost`.
 #[inline]
-pub(super) fn hicache_effective_block_bytes(
-    kv_host_bytes_per_block: usize,
-    gdn_host_bytes_per_slot: usize,
-) -> usize {
-    if kv_host_bytes_per_block == 0 {
-        return 0;
+pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> usize {
+    if kv_bpb == 0 {
+        0
+    } else {
+        kv_bpb.saturating_add(gdn_bps / 16)
     }
-    kv_host_bytes_per_block.saturating_add(gdn_host_bytes_per_slot / 16)
 }
 
 #[derive(Clone)]
@@ -614,8 +614,9 @@ impl SharedState {
 
     pub(crate) fn snapshot_stats(&self) -> EngineStats {
         let mut st = self.stats.read().clone();
-        let inc = self.incoming_reqs.load(Ordering::Acquire);
-        st.waiting_reqs = st.waiting_reqs.saturating_add(inc);
+        st.waiting_reqs = st
+            .waiting_reqs
+            .saturating_add(self.incoming_reqs.load(Ordering::Acquire));
         let lane_toks = self.lane_step_tokens.load(Ordering::Acquire);
         let gpu_toks = self
             .gpu_step_tokens
@@ -716,16 +717,15 @@ pub(super) use super::submit::{drain_incoming_fast, reject_incoming_fast};
 
 #[inline]
 pub(super) fn take_control_cmd(shared: &SharedState) -> Option<ControlCmd> {
-    if shared.has_control.load(Ordering::Acquire) {
-        let mut ctrl = shared.control_cmd.lock();
-        let next = ctrl.pop_front();
-        if ctrl.is_empty() {
-            shared.has_control.store(false, Ordering::Release);
-        }
-        next
-    } else {
-        None
+    if !shared.has_control.load(Ordering::Acquire) {
+        return None;
     }
+    let mut ctrl = shared.control_cmd.lock();
+    let next = ctrl.pop_front();
+    if ctrl.is_empty() {
+        shared.has_control.store(false, Ordering::Release);
+    }
+    next
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -776,6 +776,8 @@ pub(super) fn update_stats(
     st.prefix_cache_total_prompt_tokens = scheduler.prefix_cache_total_prompt_tokens();
     st.prefix_cache_hits = scheduler.prefix_cache_hits();
     st.prefix_cache_lookups = scheduler.prefix_cache_lookups();
+    st.prefix_state_tiers = scheduler.hybrid_cache_tier_metrics();
+    st.prefix_unit_eviction = scheduler.unit_eviction_stats();
     let hm = scheduler.hicache_metrics();
     st.hicache_l2_blocks = hm.l2_blocks_stored;
     st.hicache_hits = hm.l2_prefetch_hits;

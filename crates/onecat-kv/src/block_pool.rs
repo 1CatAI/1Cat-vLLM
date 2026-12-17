@@ -1,13 +1,15 @@
+// onecat-loc-exempt: Cohesive PagedKvPool physical block allocator, DCP parity shards, and Unit Eviction reclaim
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Unified Paged KV Block Pool backed by Pure-Rust Compressed RadixCache.
+// 1Cat-vLLM 2.3.1 — Unified Paged KV Block Pool backed by Pure-Rust UnifiedRadixCache.
 
 use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Result, bail};
 
 use crate::hicache::{HiCacheEvictOp, HiCachePrefetchOp, L2HostHiCache};
-use crate::radix_cache::{
-    NodeId, PrefixKey, RadixCache, TextBlockHashIter, hash_text_block, root_prefix_seed,
+use crate::prefix_state::HybridStateKind;
+use crate::unified_radix::{
+    NodeId, PrefixKey, TextBlockHashIter, UnifiedRadixCache, hash_text_block, root_prefix_seed,
 };
 
 #[derive(Debug, Clone)]
@@ -52,8 +54,9 @@ pub struct PagedKvPool {
     pub(crate) free_unhashed_shards: Vec<VecDeque<i32>>,
     /// O(1) total count across all `free_unhashed_shards`.
     pub(crate) free_unhashed_count: usize,
-    /// Compressed RadixTree owning all cached prefix blocks and leaf-first LRU eviction.
-    pub(crate) radix: RadixCache,
+    /// Compressed UnifiedRadixCache owning all cached prefix blocks, state-anchor liveness,
+    /// FlashStates Unit Eviction, and Orphan-First Leaf-LRU eviction.
+    pub(crate) radix: UnifiedRadixCache,
     /// Optional L2 pinned CPU RAM HiCache storing evicted L1 blocks + GDN boundary snapshots.
     pub(crate) hicache: Option<L2HostHiCache>,
     /// Queued L1 -> L2 DMA eviction ops awaiting async D2H execution.
@@ -87,7 +90,7 @@ impl PagedKvPool {
             blocks,
             free_unhashed_shards: vec![free_unhashed],
             free_unhashed_count: num_blocks,
-            radix: RadixCache::new(),
+            radix: UnifiedRadixCache::new(),
             hicache: None,
             pending_evict_ops: Vec::new(),
             pending_prefetch_ops: Vec::new(),
@@ -159,6 +162,79 @@ impl PagedKvPool {
     #[inline]
     pub fn radix_node_count(&self) -> usize {
         self.radix.live_node_count()
+    }
+
+    /// Enables stateful/hybrid FlashStates Unit Eviction and Orphan-First KV eviction on the
+    /// underlying [`UnifiedRadixCache`].
+    pub fn enable_state_unit_eviction(&mut self) {
+        self.radix.set_requires_state_component(true);
+    }
+
+    /// Marks `block_hash` as carrying a live hybrid/SWA state checkpoint in [`UnifiedRadixCache`].
+    #[inline]
+    pub fn attach_state_anchor(&mut self, block_hash: u64) -> bool {
+        self.radix.attach_state_anchor(block_hash)
+    }
+
+    /// Executes SGLang FlashStates **Unit Eviction** when a state checkpoint at `block_hash` is
+    /// evicted due to slot/memory pressure: detaches the anchor from [`UnifiedRadixCache`],
+    /// immediately returns all exclusive trailing unpinned KV blocks to `free_unhashed_shards`
+    /// (preserving DCP shard parity), and when `allow_l2_offload` is `true`, offloads those KV
+    /// blocks + the evicted state snapshot together as one atomic unit into `L2HostHiCache`.
+    pub fn reclaim_unit_evicted_state(
+        &mut self,
+        block_hash: u64,
+        state: &HybridStateKind,
+        allow_l2_offload: bool,
+    ) -> usize {
+        let evicted = self.radix.detach_state_anchor_and_reclaim_unit(block_hash);
+        let reclaimed = evicted.block_ids.len();
+        for (&ev_hash, &phys_id) in evicted.hashes.iter().zip(evicted.block_ids.iter()) {
+            if allow_l2_offload
+                && let Some(ref mut l2) = self.hicache
+                && let Some(op) = l2.record_evict(ev_hash, phys_id as usize, None, None)
+            {
+                self.pending_evict_ops.push(op);
+            }
+            let blk = &mut self.blocks[phys_id as usize];
+            debug_assert!(blk.ref_count == 0 && blk.in_radix);
+            blk.in_radix = false;
+            let shard = (phys_id as usize) % self.dcp_size;
+            self.free_unhashed_shards[shard].push_back(phys_id);
+            self.free_unhashed_count += 1;
+        }
+        if allow_l2_offload && self.hicache.is_some() {
+            match state {
+                HybridStateKind::GdnSlot(slot) if *slot >= 0 => {
+                    self.attach_evicted_gdn_snapshot(block_hash, *slot as usize, None);
+                }
+                HybridStateKind::CompactBoundary(bytes) => {
+                    self.attach_evicted_gdn_snapshot(block_hash, 0, Some(bytes.clone()));
+                }
+                _ => {}
+            }
+        }
+        reclaimed
+    }
+
+    #[inline]
+    pub fn unit_evictions(&self) -> u64 {
+        self.radix.unit_evictions()
+    }
+
+    #[inline]
+    pub fn unit_kv_blocks_reclaimed(&self) -> u64 {
+        self.radix.unit_kv_blocks_reclaimed()
+    }
+
+    #[inline]
+    pub fn orphan_kv_blocks_reclaimed(&self) -> u64 {
+        self.radix.orphan_kv_blocks_reclaimed()
+    }
+
+    #[inline]
+    pub fn unit_eviction_stats(&self) -> crate::unified_radix::UnitEvictionStats {
+        self.radix.unit_eviction_stats()
     }
 
     pub fn utilization(&self) -> f64 {
