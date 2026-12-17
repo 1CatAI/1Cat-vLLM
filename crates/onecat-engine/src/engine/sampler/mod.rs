@@ -13,7 +13,8 @@ use onecat_ops::spec::{
     sparse_topk_packed_u32_stride,
 };
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, OnecatSampleDesc, OnecatStream, Session, stream_sync,
+    Comm, DeviceBuffer, DeviceMutPtr, Event, OnecatSampleDesc, OnecatStream, PinnedBuf, Session,
+    stream_sync,
 };
 
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
@@ -27,7 +28,8 @@ mod tests;
 
 #[allow(unused_imports)]
 pub(in crate::engine) use self::spec::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
+    execute_pre_gathered_spec_rejection, execute_sparse_spec_rejection,
+    execute_sparse_spec_rejection_masked,
 };
 
 pub(in crate::engine) const SPARSE_TOPK_K: usize = SPARSE_TOPK_MAX_K;
@@ -115,8 +117,12 @@ pub(in crate::engine) struct SamplerBuffers {
     pub(super) d_out_logprobs: Option<DeviceBuffer>,
     pub(super) d_out_top_lp_vals: Option<DeviceBuffer>,
     pub(super) d_out_top_lp_ids: Option<DeviceBuffer>,
-    pub(super) d_spec_row_temps: Option<DeviceBuffer>,
     pub(super) d_spec_scratch_tokens: Option<DeviceBuffer>,
+    pub(super) h_spec_sample_slab: Option<PinnedBuf<u32>>,
+    pub(super) d_spec_sample_slab: Option<DeviceBuffer>,
+    pub(super) h_spec_out_tokens: Option<PinnedBuf<i32>>,
+    pub(super) spec_sample_done_ev: Option<Event>,
+    pub(super) spec_d2h_done_ev: Option<Event>,
     pub(super) max_batch: usize,
     pub(super) max_rows: usize,
     bitmask_words: usize,
@@ -139,6 +145,24 @@ impl SamplerBuffers {
             } else {
                 None
             })
+        };
+        let slab_u32_cap = 6 * max_rows.max(1).next_multiple_of(16);
+        let (
+            h_spec_sample_slab,
+            d_spec_sample_slab,
+            h_spec_out_tokens,
+            spec_sample_done_ev,
+            spec_d2h_done_ev,
+        ) = if rank == 0 {
+            (
+                Some(PinnedBuf::filled(slab_u32_cap, 0u32)?),
+                Some(sess.alloc_zeroed(slab_u32_cap * 4, stream)?),
+                Some(PinnedBuf::filled(max_rows.max(1), 0i32)?),
+                Some(Event::new(sess, false)?),
+                Some(Event::new(sess, false)?),
+            )
+        } else {
+            (None, None, None, None, None)
         };
         Ok(Self {
             d_out_tokens: sess.alloc_zeroed(max_batch * 4, stream)?,
@@ -170,8 +194,12 @@ impl SamplerBuffers {
             d_out_logprobs: alloc_r0(max_rows * 4)?,
             d_out_top_lp_vals: alloc_r0(max_rows * MAX_TOP_LOGPROBS * 4)?,
             d_out_top_lp_ids: alloc_r0(max_rows * MAX_TOP_LOGPROBS * 4)?,
-            d_spec_row_temps: alloc_r0(max_rows * 4)?,
             d_spec_scratch_tokens: alloc_r0(max_rows * 4)?,
+            h_spec_sample_slab,
+            d_spec_sample_slab,
+            h_spec_out_tokens,
+            spec_sample_done_ev,
+            spec_d2h_done_ev,
             max_batch,
             max_rows,
             bitmask_words,

@@ -160,12 +160,6 @@ __device__ __forceinline__ void qsa_radix_select_u64(
   }
 }
 
-__device__ __forceinline__ uint64_t qsa_shfl_xor_u64(uint64_t v, int mask) {
-  const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(v), mask);
-  const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(v >> 32), mask);
-  return (static_cast<uint64_t>(hi) << 32) | lo;
-}
-
 template <int kWarps, typename EmitFn>
 __device__ __forceinline__ void qsa_emit_zero_bin_chunk(
     int32_t idx, uint32_t key, bool valid, uint32_t K, uint32_t gt_target,
@@ -707,17 +701,6 @@ __device__ __forceinline__ void qsa_hist_add_fast_u32(
   if (ok && bin != 32u) atomicAdd(&s_hist[bin], 1u);
 }
 
-__device__ __forceinline__ uint64_t qsa_warp_bitonic_merge_compact(
-    uint64_t v, bool desc, int32_t lane, int start_j) {
-#pragma unroll 1
-  for (int j = start_j; j >= 1; j >>= 1) {
-    const uint64_t o = qsa_shfl_xor_u64(v, j);
-    const bool take_max = ((lane & j) == 0) ? desc : !desc;
-    v = take_max ? ((v >= o) ? v : o) : ((v <= o) ? v : o);
-  }
-  return v;
-}
-
 __device__ __forceinline__ void qsa_bitonic_sort_u64_512_emit(
     uint64_t* __restrict__ s_t64, uint64_t tv, uint32_t nt, uint32_t rem,
     uint64_t* __restrict__ out_dst, int32_t tid, int32_t warp, int32_t lane) {
@@ -725,33 +708,35 @@ __device__ __forceinline__ void qsa_bitonic_sort_u64_512_emit(
   const bool wdesc = (n_pow2 == 32u) ? true : ((warp & 1) == 0);
   if (static_cast<uint32_t>(tid) < n_pow2) {
 #pragma unroll 1
-    for (int k = 2; k <= 32; k <<= 1) {
-      tv = qsa_warp_bitonic_merge_compact(tv, (((lane & k) != 0) != wdesc), lane, k >> 1);
+    for (int k = 2; k <= 32; k <<= 1) tv = qsa_warp_bitonic_merge_compact(tv, (((lane & k) != 0) != wdesc), lane, k >> 1);
+    if (n_pow2 == 32u) {
+      if (out_dst != nullptr) { if (static_cast<uint32_t>(tid) < rem) out_dst[tid] = tv; return; }
+      s_t64[tid] = tv;
+    } else {
+      s_t64[tid] = tv;
     }
-    if (n_pow2 == 32u) { if (static_cast<uint32_t>(tid) < rem) out_dst[tid] = tv; return; }
-    s_t64[tid] = tv;
+  } else if (out_dst == nullptr && static_cast<uint32_t>(tid) < 256u) {
+    s_t64[tid] = 0ULL;
   }
   __syncthreads();
+  if (n_pow2 == 32u) return;
 #pragma unroll 1
   for (uint32_t kbit = 64u; kbit <= n_pow2; kbit <<= 1) {
 #pragma unroll 1
     for (uint32_t j = kbit >> 1; j >= 32u; j >>= 1) {
       if (static_cast<uint32_t>(tid) < (n_pow2 >> 1)) {
-        const uint32_t i = ((static_cast<uint32_t>(tid) & ~(j - 1u)) << 1) | (static_cast<uint32_t>(tid) & (j - 1u));
-        const uint32_t ixj = i | j;
+        const uint32_t i = ((static_cast<uint32_t>(tid) & ~(j - 1u)) << 1) | (static_cast<uint32_t>(tid) & (j - 1u)), ixj = i | j;
         const uint64_t a = s_t64[i], b = s_t64[ixj];
-        const bool desc = (kbit == n_pow2) ? true : ((i & kbit) == 0u);
-        if (desc ? (b > a) : (a > b)) { s_t64[i] = b; s_t64[ixj] = a; }
+        if (((kbit == n_pow2) ? true : ((i & kbit) == 0u)) ? (b > a) : (a > b)) { s_t64[i] = b; s_t64[ixj] = a; }
       }
       __syncthreads();
     }
     if (static_cast<uint32_t>(tid) < n_pow2) {
-      const bool desc = (kbit == n_pow2) ? true : ((static_cast<uint32_t>(tid) & kbit) == 0u);
-      const uint64_t mv = qsa_warp_bitonic_merge_compact(s_t64[tid], desc, lane, 16);
-      if (kbit == n_pow2) { if (static_cast<uint32_t>(tid) < rem) out_dst[tid] = mv; }
+      const uint64_t mv = qsa_warp_bitonic_merge_compact(s_t64[tid], (kbit == n_pow2) ? true : ((static_cast<uint32_t>(tid) & kbit) == 0u), lane, 16);
+      if (kbit == n_pow2 && out_dst != nullptr) { if (static_cast<uint32_t>(tid) < rem) out_dst[tid] = mv; }
       else s_t64[tid] = mv;
     }
-    if (kbit < n_pow2) __syncthreads();
+    if (kbit < n_pow2 || out_dst == nullptr) __syncthreads();
   }
 }
 
@@ -798,15 +783,18 @@ __global__ __launch_bounds__(512, 1) void qsa_scores_to_local_topk_pairs_kernel(
 
   if (my_valid_pages <= topk_num_pages) {
     for (int32_t i = tid; i < topk_num_pages; i += kThreads) {
-      if (i < my_valid_pages) {
-        const int32_t gp = qsa_sharded_local_to_global_page(i, shard_rank, shard_count);
-        out_row[i] = qsa_pack_key_page(
-            qsa_load_sharded_page_key_p4(score_row, i, gp, tail_page, causal_cblocks),
-            gp);
-      } else {
-        out_row[i] = 0ULL;
-      }
+      const int32_t gp = (i < my_valid_pages) ? qsa_sharded_local_to_global_page(i, shard_rank, shard_count) : 0;
+      out_row[i] = (i < my_valid_pages) ? qsa_pack_key_page(qsa_load_sharded_page_key_p4(score_row, i, gp, tail_page, causal_cblocks), gp) : 0ULL;
     }
+    return;
+  }
+  if (my_valid_pages <= 512 && topk_num_pages <= 256) {
+    uint64_t* s_a = reinterpret_cast<uint64_t*>(s_hist_packed);
+    const int32_t gp = (tid < my_valid_pages) ? qsa_sharded_local_to_global_page(tid, shard_rank, shard_count) : 0;
+    const uint64_t tv = (tid < my_valid_pages)
+                            ? qsa_pack_key_page(qsa_load_sharded_page_key_p4(score_row, tid, gp, tail_page, causal_cblocks), gp)
+                            : 0ULL;
+    qsa_bitonic_sort_u64_512_emit(s_a, tv, static_cast<uint32_t>(my_valid_pages), static_cast<uint32_t>(topk_num_pages), out_row, tid, warp, lane);
     return;
   }
 
@@ -975,8 +963,7 @@ __device__ uint64_t g_qsa_loc4_ties[kQsaLoc4MaxTok][512];
 __device__ uint32_t g_qsa_loc4_ctrl[kQsaLoc4MaxTok][8];
 
 // 4-CTA x 512t sharded local top-K (32 CTAs on 80 SMs for M=8; Green-Context safe on >=16 SMs).
-// Direct L2-hot histogram, REG<=32, ~21 KB SASS (9x smaller than 1-CTA), 100% exact up to 256K.
-template <bool TwoChunks>
+// Dynamic even 4-way split (<=2048 1-reg, <=4096 2-reg, >4096 loop), REG<=32, zero carveout flip.
 __global__ __launch_bounds__(512, 2) void qsa_scores_to_local_topk_4cta_kernel(
     const float* __restrict__ scores, const int32_t* __restrict__ token_to_seq,
     const int32_t* __restrict__ query_positions, const int32_t* __restrict__ seq_lens,
@@ -987,6 +974,7 @@ __global__ __launch_bounds__(512, 2) void qsa_scores_to_local_topk_4cta_kernel(
   constexpr uint32_t kParts = 4u;
   __shared__ uint32_t s_fhist[16], s_warp_tot[16], s_b_thr, s_rem, s_tie_tot, s_is_last;
   __shared__ __align__(16) uint64_t s_t64[512];
+  __shared__ __align__(16) uint64_t s_ex[32];
 
   const uint32_t part = blockIdx.x;
   const int32_t tok = static_cast<int32_t>(blockIdx.y);
@@ -1019,26 +1007,63 @@ __global__ __launch_bounds__(512, 2) void qsa_scores_to_local_topk_4cta_kernel(
     }
     return;
   }
-
-  const int32_t p_beg = static_cast<int32_t>(part) * (TwoChunks ? 1024 : 512);
-  const int32_t lp0 = p_beg + tid;
-  const bool ok0 = (lp0 < my_valid_pages);
-  const int32_t gp0 = ok0 ? qsa_sharded_local_to_global_page(lp0, shard_rank, shard_count) : 0;
-  const uint32_t k0 = ok0 ? qsa_load_sharded_page_key_p4(score_row, lp0, gp0, tail_page, causal_cblocks) : 0u;
-  [[maybe_unused]] int32_t gp1 = 0; [[maybe_unused]] uint32_t k1 = 0u, b1 = 0u;
-  [[maybe_unused]] bool ok1 = false;
-  if constexpr (TwoChunks) {
-    const int32_t lp1 = p_beg + 512 + tid;
-    ok1 = (lp1 < my_valid_pages);
-    gp1 = ok1 ? qsa_sharded_local_to_global_page(lp1, shard_rank, shard_count) : 0;
-    k1 = ok1 ? qsa_load_sharded_page_key_p4(score_row, lp1, gp1, tail_page, causal_cblocks) : 0u;
+  if (my_valid_pages <= 256 && topk_num_pages <= 256) {
+    if (part == 0u) {
+      const int32_t gp = (tid < my_valid_pages) ? qsa_sharded_local_to_global_page(tid, shard_rank, shard_count) : 0;
+      const uint64_t tv = (tid < my_valid_pages) ? qsa_pack_key_page(qsa_load_sharded_page_key_p4(score_row, tid, gp, tail_page, causal_cblocks), gp) : 0ULL;
+      qsa_bitonic_sort_u64_512_emit(s_t64, tv, static_cast<uint32_t>(my_valid_pages), static_cast<uint32_t>(topk_num_pages), out_row, tid, warp, lane);
+    }
+    return;
+  }
+  if (topk_num_pages <= 256 &&
+      (my_valid_pages <= 512 || (my_valid_pages <= 544 && (my_valid_pages - 512) <= topk_num_pages))) {
+    if (part == 0u) {
+      auto ld_p = [&](int32_t lp) -> uint64_t {
+        if (lp >= my_valid_pages) return 0ULL;
+        const int32_t gp = qsa_sharded_local_to_global_page(lp, shard_rank, shard_count);
+        return qsa_pack_key_page(qsa_load_sharded_page_key_p4(score_row, lp, gp, tail_page, causal_cblocks), gp);
+      };
+      const uint64_t v = ld_p(tid);
+      const uint64_t vex = (warp == 8 && my_valid_pages > 512) ? ld_p(512 + lane) : 0ULL;
+      const uint64_t win = qsa_bitonic_top256_of_544(
+          s_t64, s_ex, v, vex, static_cast<uint32_t>(my_valid_pages), topk_num_pages, tid, warp, lane);
+      if (tid < topk_num_pages) out_row[tid] = win;
+    }
+    return;
   }
 
-  const uint32_t b0 = ok0 ? qsa_coarse_bin_512(k0) : 0u;
-  qsa_hist_add_fast_u32(g_qsa_loc4_hist[tok], b0, ok0, lane);
-  if constexpr (TwoChunks) {
-    b1 = ok1 ? qsa_coarse_bin_512(k1) : 0u;
-    qsa_hist_add_fast_u32(g_qsa_loc4_hist[tok], b1, ok1, lane);
+  const int32_t chunk = (my_valid_pages + 3) >> 2;
+  const int32_t p_beg = static_cast<int32_t>(part) * chunk;
+  const int32_t p_end = min(my_valid_pages, p_beg + chunk);
+  const bool one_chunk = (chunk <= 512);
+  const bool two_chunks = (!one_chunk && chunk <= 1024);
+
+  int32_t gp0 = 0, gp1 = 0;
+  uint32_t k0 = 0u, b0 = 0u, k1 = 0u, b1 = 0u;
+  bool ok0 = false, ok1 = false;
+  if (one_chunk || two_chunks) {
+    const int32_t lp0 = p_beg + tid;
+    ok0 = (lp0 < p_end);
+    gp0 = ok0 ? qsa_sharded_local_to_global_page(lp0, shard_rank, shard_count) : 0;
+    k0 = ok0 ? qsa_load_sharded_page_key_p4(score_row, lp0, gp0, tail_page, causal_cblocks) : 0u;
+    b0 = ok0 ? qsa_coarse_bin_512(k0) : 0u;
+    qsa_hist_add_fast_u32(g_qsa_loc4_hist[tok], b0, ok0, lane);
+    if (two_chunks) {
+      const int32_t lp1 = p_beg + 512 + tid;
+      ok1 = (lp1 < p_end);
+      gp1 = ok1 ? qsa_sharded_local_to_global_page(lp1, shard_rank, shard_count) : 0;
+      k1 = ok1 ? qsa_load_sharded_page_key_p4(score_row, lp1, gp1, tail_page, causal_cblocks) : 0u;
+      b1 = ok1 ? qsa_coarse_bin_512(k1) : 0u;
+      qsa_hist_add_fast_u32(g_qsa_loc4_hist[tok], b1, ok1, lane);
+    }
+  } else {
+    for (int32_t base = p_beg; base < p_end; base += 512) {
+      const int32_t lp = base + tid;
+      const bool ok = (lp < p_end);
+      const int32_t gp = ok ? qsa_sharded_local_to_global_page(lp, shard_rank, shard_count) : 0;
+      const uint32_t key = ok ? qsa_load_sharded_page_key_p4(score_row, lp, gp, tail_page, causal_cblocks) : 0u;
+      qsa_hist_add_fast_u32(g_qsa_loc4_hist[tok], ok ? qsa_coarse_bin_512(key) : 0u, ok, lane);
+    }
   }
   __threadfence();
   __syncthreads();
@@ -1109,8 +1134,18 @@ __global__ __launch_bounds__(512, 2) void qsa_scores_to_local_topk_4cta_kernel(
         }
       }
     };
-    emit_chk(k0, gp0, b0, ok0);
-    if constexpr (TwoChunks) emit_chk(k1, gp1, b1, ok1);
+    if (one_chunk || two_chunks) {
+      emit_chk(k0, gp0, b0, ok0);
+      if (two_chunks) emit_chk(k1, gp1, b1, ok1);
+    } else {
+      for (int32_t base = p_beg; base < p_end; base += 512) {
+        const int32_t lp = base + tid;
+        const bool ok = (lp < p_end);
+        const int32_t gp = ok ? qsa_sharded_local_to_global_page(lp, shard_rank, shard_count) : 0;
+        const uint32_t key = ok ? qsa_load_sharded_page_key_p4(score_row, lp, gp, tail_page, causal_cblocks) : 0u;
+        emit_chk(key, gp, ok ? qsa_coarse_bin_512(key) : 0u, ok);
+      }
+    }
   }
 
   __threadfence();
@@ -1180,60 +1215,11 @@ __global__ __launch_bounds__(512, 2) void qsa_merge_sharded_topk_544_bitonic_ker
     if (k >= K) { k -= K; r = 3u; }
     return __ldg(gathered_pairs + (static_cast<int64_t>(r) * num_tokens + tok) * topk_num_pages + k);
   };
-  uint64_t v = ld_c(static_cast<uint32_t>(tid));
-  uint64_t vex = (warp == 8 && total > 512u) ? ld_c(static_cast<uint32_t>(512 + lane)) : 0ULL;
-  const bool d0 = ((warp & 1) == 0);
-#pragma unroll 1
-  for (int sz = 2; sz <= 32; sz <<= 1) {
-    v = qsa_warp_bitonic_merge_compact(v, ((lane & sz) == 0) ? d0 : !d0, lane, sz >> 1);
-  }
-  s_a[tid] = v;
-  if (warp == 8 && total > 512u) {
-#pragma unroll 1
-    for (int sz = 2; sz <= 32; sz <<= 1) {
-      vex = qsa_warp_bitonic_merge_compact(vex, ((lane & sz) == 0), lane, sz >> 1);
-    }
-    s_ex[lane] = vex;
-  }
-  __syncthreads();
-#pragma unroll 1
-  for (int kbit = 64; kbit <= 256; kbit <<= 1) {
-#pragma unroll 1
-    for (int j = kbit >> 1; j >= 32; j >>= 1) {
-      if (tid < 256) {
-        const int i = ((tid & ~(j - 1)) << 1) | (tid & (j - 1)), ixj = i | j;
-        const uint64_t a = s_a[i], b = s_a[ixj];
-        if (((i & kbit) == 0) ? (b > a) : (a > b)) { s_a[i] = b; s_a[ixj] = a; }
-      }
-      __syncthreads();
-    }
-    s_a[tid] = qsa_warp_bitonic_merge_compact(s_a[tid], ((tid & kbit) == 0), lane, 16);
-    __syncthreads();
-  }
-  if (tid < 256) {
-    const uint64_t h0 = s_a[tid], h1 = s_a[256 + tid];
-    s_a[tid] = (h0 >= h1) ? h0 : h1;
-    asm volatile("bar.sync 1, 256;" ::: "memory");
-#pragma unroll 1
-    for (int j = 128; j >= 32; j >>= 1) {
-      if (tid < 128) {
-        const int i = ((tid & ~(j - 1)) << 1) | (tid & (j - 1)), ixj = i | j;
-        const uint64_t a = s_a[i], b = s_a[ixj];
-        if (b > a) { s_a[i] = b; s_a[ixj] = a; }
-      }
-      asm volatile("bar.sync 1, 256;" ::: "memory");
-    }
-    uint64_t win = qsa_warp_bitonic_merge_compact(s_a[tid], true, lane, 16);
-    if (total > 512u && tid < topk_num_pages) {
-      const uint32_t r = static_cast<uint32_t>(topk_num_pages - 1 - tid);
-      if (r < (total - 512u)) {
-        const uint64_t ev = s_ex[r];
-        if (ev > win) win = ev;
-      }
-    }
-    if (tid < topk_num_pages)
-      out_row[tid] = (win == 0ULL) ? -1 : static_cast<int32_t>(~static_cast<uint32_t>(win));
-  }
+  const uint64_t v = ld_c(static_cast<uint32_t>(tid));
+  const uint64_t vex = (warp == 8 && total > 512u) ? ld_c(static_cast<uint32_t>(512 + lane)) : 0ULL;
+  const uint64_t win = qsa_bitonic_top256_of_544(s_a, s_ex, v, vex, total, topk_num_pages, tid, warp, lane);
+  if (tid < topk_num_pages)
+    out_row[tid] = (win == 0ULL) ? -1 : static_cast<int32_t>(~static_cast<uint32_t>(win));
 }
 
 __global__ __launch_bounds__(256, 4) void qsa_merge_sharded_topk_pages_kernel(
@@ -1361,62 +1347,45 @@ static OnecatStatus launch_qsa_topk_pages_impl(
     qsa_ensure_carveout_once(dev_id, s_done_main, qsa_scores_to_topk_pages_kernel);
   }
   qsa_scores_to_topk_pages_kernel<<<static_cast<unsigned int>(desc->num_tokens), 256, smem_bytes, cu_stream>>>(
-      desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-      desc->out_topk_pages, desc->num_seqs, desc->num_tokens, desc->max_pages,
-      desc->page_size_idx, desc->block_size, desc->topk_num_pages,
-      min_sparse_kv_len, smem_keys_cap);
+      desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens, desc->out_topk_pages,
+      desc->num_seqs, desc->num_tokens, desc->max_pages, desc->page_size_idx, desc->block_size,
+      desc->topk_num_pages, min_sparse_kv_len, smem_keys_cap);
   return onecat::detail::check_cuda(cudaGetLastError(), tag);
 }
 
-OnecatStatus onecat_attn_qsa_scores_to_topk_pages(
-    const OnecatQsaTopkPagesDesc* desc, OnecatStream stream) {
+OnecatStatus onecat_attn_qsa_scores_to_topk_pages(const OnecatQsaTopkPagesDesc* desc, OnecatStream stream) {
   return launch_qsa_topk_pages_impl(desc, 0, "onecat_attn_qsa_scores_to_topk_pages", stream);
 }
-
-OnecatStatus onecat_qsa_scores_to_topk_pages_gated(
-    const OnecatQsaTopkPagesDesc* desc, OnecatStream stream) {
-  return launch_qsa_topk_pages_impl(desc, (desc != nullptr) ? desc->min_sparse_kv_len : 0,
-                                    "onecat_qsa_scores_to_topk_pages_gated", stream);
+OnecatStatus onecat_qsa_scores_to_topk_pages_gated(const OnecatQsaTopkPagesDesc* desc, OnecatStream stream) {
+  return launch_qsa_topk_pages_impl(desc, (desc != nullptr) ? desc->min_sparse_kv_len : 0, "onecat_qsa_scores_to_topk_pages_gated", stream);
 }
 
 OnecatStatus onecat_qsa_topk_pages_local_sharded(
     const OnecatQsaTopkPagesDesc* desc, void* out_local_pairs,
     int32_t shard_rank, int32_t shard_count, OnecatStream stream) {
-  if (desc == nullptr || desc->num_seqs < 0 || desc->num_tokens < 0 ||
-      desc->max_pages <= 0 || desc->page_size_idx != 4 || desc->block_size <= 0 ||
-      desc->topk_num_pages <= 0 || desc->topk_num_pages > 512 ||
-      shard_count <= 0 || shard_rank < 0 || shard_rank >= shard_count) {
+  if (!desc || desc->num_seqs < 0 || desc->num_tokens < 0 || desc->max_pages <= 0 ||
+      desc->page_size_idx != 4 || desc->block_size <= 0 || desc->topk_num_pages <= 0 ||
+      desc->topk_num_pages > 512 || shard_count <= 0 || shard_rank < 0 || shard_rank >= shard_count) {
     onecat::detail::set_last_error("onecat_qsa_topk_pages_local_sharded: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_seqs == 0 || desc->num_tokens == 0) return ONECAT_OK;
-  if (desc->scores == nullptr || desc->token_to_seq == nullptr ||
-      desc->query_positions == nullptr || desc->seq_lens == nullptr || out_local_pairs == nullptr) {
+  if (!desc->scores || !desc->token_to_seq || !desc->query_positions || !desc->seq_lens || !out_local_pairs) {
     onecat::detail::set_last_error("onecat_qsa_topk_pages_local_sharded: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
   const int dev_id = onecat::detail::unwrap_stream_device(stream);
   onecat::detail::ScopedDevice dev_guard(dev_id);
-  if (dev_guard.err != cudaSuccess)
-    return onecat::detail::check_cuda(dev_guard.err, "onecat_qsa_topk_pages_local_sharded");
+  if (dev_guard.err != cudaSuccess) return onecat::detail::check_cuda(dev_guard.err, "onecat_qsa_topk_pages_local_sharded");
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t local_col_tiles = ((desc->max_pages * 4 + 31) / 32 + shard_count - 1) / shard_count;
   const int32_t local_total_cols = local_col_tiles * 32, local_max_pages = local_col_tiles * 8;
-  if (desc->num_tokens <= kQsaLoc4MaxTok && local_max_pages <= 4096) {
+  if (desc->num_tokens <= kQsaLoc4MaxTok) {
     const dim3 grid(4u, static_cast<unsigned int>(desc->num_tokens), 1u);
-    if (local_max_pages <= 2048) {
-      qsa_scores_to_local_topk_4cta_kernel<false><<<grid, 512, 0, cu_stream>>>(
-          desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-          static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
-          desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
-          desc->min_sparse_kv_len, shard_rank, shard_count);
-    } else {
-      qsa_scores_to_local_topk_4cta_kernel<true><<<grid, 512, 0, cu_stream>>>(
-          desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-          static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
-          desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
-          desc->min_sparse_kv_len, shard_rank, shard_count);
-    }
+    auto* dst = static_cast<uint64_t*>(out_local_pairs);
+    qsa_scores_to_local_topk_4cta_kernel<<<grid, 512, 0, cu_stream>>>(
+        desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens, dst, desc->num_seqs, desc->num_tokens,
+        desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages, desc->min_sparse_kv_len, shard_rank, shard_count);
     return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_local_sharded");
   }
   constexpr int32_t kLocalSmemMaxPages = 8192;
@@ -1426,19 +1395,14 @@ OnecatStatus onecat_qsa_topk_pages_local_sharded(
     static std::atomic<uint32_t> s_done_local{0u};
     const uint32_t bit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
     if (bit == 0u || (s_done_local.load(std::memory_order_acquire) & bit) == 0u) {
-      const cudaError_t e1 = cudaFuncSetAttribute(
-          qsa_scores_to_local_topk_pairs_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      const cudaError_t e2 = cudaFuncSetAttribute(
-          qsa_scores_to_local_topk_pairs_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(kLocalSmemMaxPages * sizeof(uint32_t)));
-      if (bit != 0u && e1 == cudaSuccess && e2 == cudaSuccess)
-        s_done_local.fetch_or(bit, std::memory_order_release);
+      const cudaError_t e1 = cudaFuncSetAttribute(qsa_scores_to_local_topk_pairs_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      const cudaError_t e2 = cudaFuncSetAttribute(qsa_scores_to_local_topk_pairs_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kLocalSmemMaxPages * sizeof(uint32_t)));
+      if (bit != 0u && e1 == cudaSuccess && e2 == cudaSuccess) s_done_local.fetch_or(bit, std::memory_order_release);
     }
   }
   qsa_scores_to_local_topk_pairs_kernel<<<static_cast<unsigned int>(desc->num_tokens), 512, smem_bytes, cu_stream>>>(
-      desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-      static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
-      desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
+      desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens, static_cast<uint64_t*>(out_local_pairs),
+      desc->num_seqs, desc->num_tokens, desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
       desc->min_sparse_kv_len, shard_rank, shard_count, smem_keys_cap);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_local_sharded");
 }
@@ -1446,37 +1410,31 @@ OnecatStatus onecat_qsa_topk_pages_local_sharded(
 OnecatStatus onecat_qsa_topk_pages_merge_sharded(
     const OnecatQsaTopkPagesDesc* desc, const void* gathered_pairs,
     int32_t shard_count, OnecatStream stream) {
-  if (desc == nullptr || desc->num_seqs < 0 || desc->num_tokens < 0 ||
-      desc->max_pages <= 0 || desc->block_size <= 0 || desc->topk_num_pages <= 0 ||
-      shard_count <= 0 || shard_count * desc->topk_num_pages > 1024) {
+  if (!desc || desc->num_seqs < 0 || desc->num_tokens < 0 || desc->max_pages <= 0 ||
+      desc->block_size <= 0 || desc->topk_num_pages <= 0 || shard_count <= 0 || shard_count * desc->topk_num_pages > 1024) {
     onecat::detail::set_last_error("onecat_qsa_topk_pages_merge_sharded: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_seqs == 0 || desc->num_tokens == 0) return ONECAT_OK;
-  if (gathered_pairs == nullptr || desc->token_to_seq == nullptr ||
-      desc->query_positions == nullptr || desc->seq_lens == nullptr || desc->out_topk_pages == nullptr) {
+  if (!gathered_pairs || !desc->token_to_seq || !desc->query_positions || !desc->seq_lens || !desc->out_topk_pages) {
     onecat::detail::set_last_error("onecat_qsa_topk_pages_merge_sharded: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
   const int dev_id = onecat::detail::unwrap_stream_device(stream);
   onecat::detail::ScopedDevice dev_guard(dev_id);
-  if (dev_guard.err != cudaSuccess)
-    return onecat::detail::check_cuda(dev_guard.err, "onecat_qsa_topk_pages_merge_sharded");
+  if (dev_guard.err != cudaSuccess) return onecat::detail::check_cuda(dev_guard.err, "onecat_qsa_topk_pages_merge_sharded");
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->topk_num_pages <= 256 && shard_count <= 4 &&
-      shard_count * desc->topk_num_pages <= 544) {
+  if (desc->topk_num_pages <= 256 && shard_count <= 4 && shard_count * desc->topk_num_pages <= 544) {
     qsa_merge_sharded_topk_544_bitonic_kernel<<<static_cast<unsigned int>(desc->num_tokens), 512, 0, cu_stream>>>(
-        static_cast<const uint64_t*>(gathered_pairs), desc->token_to_seq,
-        desc->query_positions, desc->seq_lens, desc->out_topk_pages,
-        desc->num_seqs, desc->num_tokens, desc->max_pages, desc->block_size,
-        desc->topk_num_pages, desc->min_sparse_kv_len, shard_count);
+        static_cast<const uint64_t*>(gathered_pairs), desc->token_to_seq, desc->query_positions, desc->seq_lens,
+        desc->out_topk_pages, desc->num_seqs, desc->num_tokens, desc->max_pages, desc->block_size, desc->topk_num_pages,
+        desc->min_sparse_kv_len, shard_count);
     return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_merge_sharded");
   }
   qsa_merge_sharded_topk_pages_kernel<<<static_cast<unsigned int>(desc->num_tokens), 256, 0, cu_stream>>>(
-      static_cast<const uint64_t*>(gathered_pairs), desc->token_to_seq,
-      desc->query_positions, desc->seq_lens, desc->out_topk_pages,
-      desc->num_seqs, desc->num_tokens, desc->max_pages, desc->block_size,
-      desc->topk_num_pages, desc->min_sparse_kv_len, shard_count);
+      static_cast<const uint64_t*>(gathered_pairs), desc->token_to_seq, desc->query_positions, desc->seq_lens,
+      desc->out_topk_pages, desc->num_seqs, desc->num_tokens, desc->max_pages, desc->block_size, desc->topk_num_pages,
+      desc->min_sparse_kv_len, shard_count);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_merge_sharded");
 }
 

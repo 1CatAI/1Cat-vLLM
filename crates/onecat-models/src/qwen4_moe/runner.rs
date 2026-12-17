@@ -566,6 +566,20 @@ impl ModelRunner for Qwen4MoeRank {
             || self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
     }
 
+    #[inline]
+    fn verify_gathered_topk(&self) -> Option<(*const f32, *const i32, i32, i32)> {
+        self.verify_gathered_topk_impl()
+    }
+
+    fn try_launch_async_mtp_sync(
+        &mut self,
+        sess: &Session,
+        graph_cache: &GraphCache,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        self.try_launch_async_dflash2_sync_impl(sess, graph_cache, stream)
+    }
+
     fn set_spec_gpu_timing(&mut self, enabled: bool) {
         self.spec_timer.set_enabled(enabled);
     }

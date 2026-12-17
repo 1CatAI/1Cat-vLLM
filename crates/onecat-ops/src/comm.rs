@@ -271,6 +271,99 @@ pub fn pair_exchange(
     Ok(())
 }
 
+/// Descriptor for 1-hop fused LL NVLink pair exchange + exact FP32 DCP=2 LSE combine.
+#[derive(Clone, Copy, Debug)]
+pub struct PairDcpLseCombineArgs {
+    pub send_o: DevicePtr,
+    pub send_lse: DevicePtr,
+    pub self_o: DevicePtr,
+    pub self_lse: DevicePtr,
+    pub q_gate: DevicePtr,
+    pub output: DeviceMutPtr,
+    pub total_rows: i32,
+    pub head_dim: i32,
+    pub peer_rank: i32,
+}
+
+/// 1-hop fused LL NVLink pair exchange + exact FP32 DCP=2 LSE combine + optional `q_gate`.
+/// Returns `Ok(false)` when device P2P is unavailable or geometry exceeds LL capacity.
+#[inline]
+pub fn try_pair_dcp_lse_combine_fp16(
+    comm: &Comm,
+    args: &PairDcpLseCombineArgs,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_comm_pair_dcp_lse_combine_fp16(
+            comm.raw(),
+            args.send_o.as_ptr(),
+            args.send_lse.as_typed_ptr::<f32>(),
+            args.self_o.as_ptr(),
+            args.self_lse.as_typed_ptr::<f32>(),
+            args.q_gate.as_ptr(),
+            args.output.as_mut_ptr(),
+            args.total_rows,
+            args.head_dim,
+            args.peer_rank,
+            stream,
+        )
+    };
+    if st == onecat_sys::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}
+
+/// Descriptor for 1-hop fused LL NVLink DCP=2 Split-K reduce + pair exchange + LSE combine.
+#[derive(Clone, Copy, Debug)]
+pub struct PairDcpSplitkCombineArgs {
+    pub split_o: DevicePtr,
+    pub split_lse: DevicePtr,
+    pub send_o: DevicePtr,
+    pub send_lse: DevicePtr,
+    pub self_o: DevicePtr,
+    pub self_lse: DevicePtr,
+    pub q_gate: DevicePtr,
+    pub output: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub local_q_heads: i32,
+    pub head_dim: i32,
+    pub num_splits: i32,
+    pub self_sub: i32,
+    pub peer_rank: i32,
+}
+
+/// 1-hop fused LL NVLink DCP=2 Split-K reduce + pair exchange + exact FP32 LSE combine + `q_gate`.
+#[inline]
+pub fn pair_dcp_splitk_reduce_combine_fp16(
+    comm: &Comm,
+    args: &PairDcpSplitkCombineArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_pair_dcp_splitk_reduce_combine_fp16(
+            comm.raw(),
+            args.split_o.as_ptr(),
+            args.split_lse.as_typed_ptr::<f32>(),
+            args.send_o.as_ptr(),
+            args.send_lse.as_typed_ptr::<f32>(),
+            args.self_o.as_ptr(),
+            args.self_lse.as_typed_ptr::<f32>(),
+            args.q_gate.as_ptr(),
+            args.output.as_mut_ptr(),
+            args.num_tokens,
+            args.local_q_heads,
+            args.head_dim,
+            args.num_splits,
+            args.self_sub,
+            args.peer_rank,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn send(
     comm: &Comm,

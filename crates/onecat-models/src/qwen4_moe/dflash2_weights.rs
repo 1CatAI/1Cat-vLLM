@@ -429,7 +429,18 @@ pub(super) fn init_dflash2_state(
         short_verify_l1_39_graphs: BucketedGraphRunner::new(sess, 0, graph_policy.clone())?,
         long_verify_l1_39_graphs: BucketedGraphRunner::new(sess, 0, graph_policy.clone())?,
         short_verify_l1_39_logit_graphs: BucketedGraphRunner::new(sess, 0, graph_policy.clone())?,
-        long_verify_l1_39_logit_graphs: BucketedGraphRunner::new(sess, 0, graph_policy)?,
+        long_verify_l1_39_logit_graphs: BucketedGraphRunner::new(sess, 0, graph_policy.clone())?,
+        short_verify_l1_39_topk_graphs: BucketedGraphRunner::new(sess, 0, graph_policy.clone())?,
+        long_verify_l1_39_topk_graphs: BucketedGraphRunner::new(sess, 0, graph_policy)?,
+        d_verify_topk_pair: sess.alloc_zeroed(2 * df_max_batch * k1 * 32 * 4, stream)?,
+        d_verify_topk_gather_pair: sess.alloc_zeroed(
+            if tp_size > 1 {
+                tp_size * 2 * df_max_batch * k1 * 32 * 4
+            } else {
+                4
+            },
+            stream,
+        )?,
         ver_meta_safe_ev: Event::new(sess, false)?,
         ver_meta_h2d_done_ev: Event::new(sess, false)?,
         df_meta_h2d_done_ev: Event::new(sess, false)?,
@@ -465,5 +476,9 @@ pub(super) fn init_dflash2_state(
         prev_round_synced_async: false,
         last_verify_eff_b: 0,
         last_verify_k: df_steps,
+        last_verify_topk_ready: false,
+        last_verify_topk_rows: 0,
+        last_verify_use_graph: false,
+        last_verify_sync_key: 0,
     })
 }

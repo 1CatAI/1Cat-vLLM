@@ -146,6 +146,10 @@ pub struct MtpRoundInput {
     /// When `true`, materialize exact `[num_seqs * (K + 1), local_vocab]` FP16 target verify
     /// logits into `runner.logits_ptr()` instead of running greedy-only quantized LM-head argmax.
     pub materialize_logits: bool,
+    /// When `> 0` (`1..=32`) and `materialize_logits == true`, every active sequence has bounded
+    /// `top_k <= verify_topk_k` with no logprobs, penalties, logit bias, or grammar masks, allowing
+    /// exact-FP16-certified Top-K verify graphs with zero output distribution shift.
+    pub verify_topk_k: i32,
     /// Optional per-sequence 1D M-RoPE position delta (`rope_pos = base_kv_len + delta + offset`)
     /// for multimodal speculative draft & verify rounds. Empty when all deltas are 0.
     pub rope_pos_deltas: Vec<i32>,
@@ -479,6 +483,25 @@ pub trait ModelRunner: Send {
     /// acceptance commit and can be piggybacked onto the next `WorkerCmd::MtpRound`.
     fn mtp_sync_launched_in_round(&self) -> bool {
         false
+    }
+
+    /// Optional pre-gathered exact-FP16-certified Top-K buffers produced by the immediately
+    /// preceding `execute_mtp_round` when `round.verify_topk_k > 0`:
+    /// `(gathered_vals, gathered_ids, graph_rows, top_k)`.
+    fn verify_gathered_topk(&self) -> Option<(*const f32, *const i32, i32, i32)> {
+        None
+    }
+
+    /// Optionally launches deferred post-verify MTP/DFlash2 sync asynchronously on `stream`
+    /// immediately after non-greedy sampling kernels are enqueued, overlapping sync with
+    /// Rank 0's `copy_stream` D2H readback. Returns `Ok(true)` when sync was launched.
+    fn try_launch_async_mtp_sync(
+        &mut self,
+        _sess: &Session,
+        _graph_cache: &GraphCache,
+        _stream: OnecatStream,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// Enables or disables optional zero-extra-sync CUDA Event stage timing for speculative rounds.

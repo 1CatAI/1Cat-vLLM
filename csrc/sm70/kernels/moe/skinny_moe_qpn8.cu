@@ -612,7 +612,7 @@ OnecatStatus onecat_moe_skinny_fp8_w13_silu(
   if (hidden_size == 2048 && (inter_size % 128) == 0 && inter_size >= 128 &&
       inter_size <= 512 && top_k == 8 && num_tokens <= 512) {
     if (num_tokens <= 8) {
-      skinny_moe_fp8_w13_silu_kernel<3, 0><<<grid, 256, 0, cu_stream>>>(
+      skinny_moe_fp8_w13_silu_kernel<4, 0><<<grid, 256, 0, cu_stream>>>(
           static_cast<const uint8_t*>(desc->w13_qcodes),
           static_cast<const half*>(desc->w13_scales_f16),
           static_cast<const half*>(desc->x),

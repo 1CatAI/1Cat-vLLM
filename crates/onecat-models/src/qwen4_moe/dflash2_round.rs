@@ -82,6 +82,10 @@ impl Qwen4MoeRank {
             df.last_verify_eff_b = eff_b;
             df.last_verify_k = k;
             df.sync_launched_in_round = false;
+            df.last_verify_topk_ready = false;
+            df.last_verify_topk_rows = 0;
+            df.last_verify_use_graph = use_graph;
+            df.last_verify_sync_key = sync_key;
             let s = df.meta_slot_elems;
             let mask_id = df.shared.mask_token_id;
             let block_size = block_size_i32 as usize;
@@ -312,8 +316,27 @@ impl Qwen4MoeRank {
             {
                 ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
             }
-            let df = self.dflash2_ref()?;
-            if round.materialize_logits {
+            let use_topk_fast = round.materialize_logits
+                && (1..=32).contains(&round.verify_topk_k)
+                && self
+                    .dflash2_ref()?
+                    .long_verify_l1_39_topk_graphs
+                    .has_bucket(sub_key);
+            if use_topk_fast {
+                let df = self.dflash2_ref()?;
+                if use_short_graph && df.short_verify_l1_39_topk_graphs.has_bucket(sub_key) {
+                    df.short_verify_l1_39_topk_graphs
+                        .launch_bucket(sub_key, stream)?;
+                } else {
+                    df.long_verify_l1_39_topk_graphs
+                        .launch_bucket(sub_key, stream)?;
+                }
+                let df_m = self.dflash2_mut()?;
+                df_m.last_verify_topk_ready = true;
+                df_m.last_verify_topk_rows = (eff_b * k1) as i32;
+                verify_lm_head_done = true;
+            } else if round.materialize_logits {
+                let df = self.dflash2_ref()?;
                 if use_short_graph && df.short_verify_l1_39_logit_graphs.has_bucket(sub_key) {
                     df.short_verify_l1_39_logit_graphs
                         .launch_bucket(sub_key, stream)?;
@@ -329,6 +352,7 @@ impl Qwen4MoeRank {
                     df.long_verify_l1_39_graphs.launch_bucket(sub_key, stream)?;
                 }
             } else {
+                let df = self.dflash2_ref()?;
                 if use_short_graph && df.short_verify_l1_39_graphs.has_bucket(sub_key) {
                     df.short_verify_l1_39_graphs
                         .launch_bucket(sub_key, stream)?;
@@ -544,6 +568,63 @@ impl Qwen4MoeRank {
             }
         };
         Ok((out_drafts, out_verify))
+    }
+
+    pub(super) fn verify_gathered_topk_impl(&self) -> Option<(*const f32, *const i32, i32, i32)> {
+        let df = self.dflash2.as_ref()?;
+        if !df.last_verify_topk_ready || df.last_verify_topk_rows <= 0 {
+            return None;
+        }
+        let vals_bytes = (df.last_verify_topk_rows as usize) * 32 * 4;
+        let buf = if self.lm_head.is_sharded() && self.lm_head.tp_size > 1 {
+            &df.d_verify_topk_gather_pair
+        } else {
+            &df.d_verify_topk_pair
+        };
+        let v_ptr = DevicePtr::from_buf(buf).as_typed_ptr::<f32>();
+        let i_ptr = DevicePtr::from_buf_offset(buf, vals_bytes).as_typed_ptr::<i32>();
+        Some((v_ptr, i_ptr, df.last_verify_topk_rows, 32))
+    }
+
+    pub(super) fn try_launch_async_dflash2_sync_impl(
+        &mut self,
+        sess: &Session,
+        graph_cache: &GraphCache,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Some(df) = self.dflash2.as_ref() else {
+            return Ok(false);
+        };
+        if df.sync_launched_in_round || df.last_verify_eff_b == 0 {
+            return Ok(false);
+        }
+        let use_graph = df.last_verify_use_graph;
+        let sync_key = df.last_verify_sync_key;
+        let eff_b = df.last_verify_eff_b;
+        let k1 = df.last_verify_k + 1;
+        if use_graph && graph_cache.has(sync_key) {
+            graph_cache.launch(sync_key, stream)?;
+        } else {
+            let pos_ptr = if self.has_rope_pos_delta {
+                df.ver_slot_ptr(12)
+            } else {
+                df.ver_slot_ptr(1)
+            };
+            let slot_ptr = df.sync_slots();
+            self.populate_dflash2_context_kv(
+                sess,
+                (eff_b * k1) as i32,
+                k1 as i32,
+                pos_ptr,
+                slot_ptr,
+                stream,
+            )?;
+        }
+        if let Some(df_m) = self.dflash2.as_mut() {
+            df_m.sync_launched_in_round = true;
+            df_m.prev_round_synced_async = true;
+        }
+        Ok(true)
     }
 }
 

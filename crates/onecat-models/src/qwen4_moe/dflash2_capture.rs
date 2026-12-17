@@ -2,9 +2,13 @@
 // 1Cat-vLLM 2.0.0 — DFlash2 CUDA Graph capture setup for Draft & Split-Verify buckets (safe Rust).
 
 use anyhow::{Result, bail};
+use onecat_ops::comm as ops_comm;
+use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatLmHeadQpnDesc, OnecatStream, Session,
+};
 
 use crate::spec_graph_key;
 
@@ -39,6 +43,87 @@ impl Qwen4MoeRank {
             ws_bytes,
             stream,
         )
+    }
+
+    /// Runs exact-FP16-certified QPN4 (global top-128/rank = 512 globally) or QPN8 Top-32 LM head
+    /// + single fused INT32 TP AllGather of `(vals, ids)` inside captured split-verify graphs.
+    pub(super) fn run_verify_topk_lm_head(
+        &self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        const VERIFY_TOPK: i32 = 32;
+        if num_rows <= 0 {
+            return Ok(());
+        }
+        let df = self.dflash2_ref()?;
+        let fp16_ptr = self
+            .lm_head
+            .weight
+            .as_fp16_ptr()
+            .ok_or_else(|| anyhow::anyhow!("verify topk requires fp16 lm_head"))?;
+        let send_count = (num_rows as usize) * (VERIFY_TOPK as usize);
+        let vals_bytes = send_count * 4;
+        let out_vals = DeviceMutPtr::from_buf(&df.d_verify_topk_pair).as_typed_mut_ptr::<f32>();
+        let out_ids = DeviceMutPtr::from_buf_offset(&df.d_verify_topk_pair, vals_bytes)
+            .as_typed_mut_ptr::<i32>();
+        if let Some(pw4) = self.lm_head.qpn4_draft()
+            && matches!(self.lm_head.hidden_size, 2048 | 2560)
+            && self.lm_head.vocab_local >= 10_240
+        {
+            ops_lm_head::lm_head_int4_qpn4_topk_sm70(
+                &OnecatLmHeadQpnDesc {
+                    input: self.scratch.d_hidden.as_ptr(),
+                    codes: pw4.codes.as_ptr(),
+                    scales_f16: pw4.scales_f16.as_ptr(),
+                    fp16_weight: fp16_ptr.as_ptr(),
+                    out_vals,
+                    out_ids,
+                    m: num_rows,
+                    n: self.lm_head.vocab_local,
+                    k: self.lm_head.hidden_size,
+                    vocab_offset: self.lm_head.vocab_offset,
+                    ..Default::default()
+                },
+                VERIFY_TOPK,
+                stream,
+            )?;
+        } else {
+            let pw8 = self
+                .lm_head
+                .qpn8_target()
+                .ok_or_else(|| anyhow::anyhow!("verify topk requires qpn8_target"))?;
+            ops_lm_head::lm_head_int8_qpn8_topk_sm70(
+                &OnecatLmHeadQpnDesc {
+                    input: self.scratch.d_hidden.as_ptr(),
+                    codes: pw8.codes.as_ptr(),
+                    scales_f16: pw8.scales_f16.as_ptr(),
+                    fp16_weight: fp16_ptr.as_ptr(),
+                    out_vals,
+                    out_ids,
+                    m: num_rows,
+                    n: self.lm_head.vocab_local,
+                    k: self.lm_head.hidden_size,
+                    vocab_offset: self.lm_head.vocab_offset,
+                    ..Default::default()
+                },
+                VERIFY_TOPK,
+                stream,
+            )?;
+        }
+        if self.lm_head.is_sharded() && self.lm_head.tp_size > 1 {
+            let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 verify topk requires Comm"))?;
+            ops_comm::all_gather(
+                c,
+                DevicePtr::from_buf(&df.d_verify_topk_pair),
+                DeviceMutPtr::from_buf(&df.d_verify_topk_gather_pair),
+                2 * send_count,
+                OnecatDtype::ONECAT_DTYPE_INT32,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_mtp_draft_capture_impl(
@@ -241,12 +326,13 @@ impl Qwen4MoeRank {
         //   - `short/long_verify_l1_39_logit_graphs`: PLE + L1..39 + captured FP16 logits LM head (T>0)
         // Capturing LM head directly inside verify_l1_39_graphs eliminates the inter-graph host gap!
         let capture_greedy_lm = self.lm_head.can_capture_argmax(comm);
+        let capture_topk_lm = self.lm_head.can_capture_qpn8_topk(comm) && num_tokens <= 64;
         if need_split_capture {
             let num_layers = self.shared.layers.len();
             let verify_out_ptr = DeviceMutPtr::from_buf(&self.dflash2_ref()?.d_verify_out_ids);
             let ws_ptr = DeviceMutPtr::from_buf(&self.scratch.d_workspace);
             let ws_bytes = self.scratch.d_workspace.len();
-            // Warm up both LM head paths once before entering CUDA Graph capture.
+            // Warm up all LM head paths once before entering CUDA Graph capture.
             if capture_greedy_lm {
                 self.run_verify_greedy_lm_head_chunked(
                     sess,
@@ -255,6 +341,9 @@ impl Qwen4MoeRank {
                     verify_out_ptr,
                     stream,
                 )?;
+            }
+            if capture_topk_lm {
+                self.run_verify_topk_lm_head(comm, num_tokens, stream)?;
             }
             self.lm_head.project_logits_only(
                 sess,
@@ -379,6 +468,35 @@ impl Qwen4MoeRank {
                 self.dflash2_mut()?
                     .short_verify_l1_39_logit_graphs
                     .record_captured_bucket(sub_key);
+
+                if capture_topk_lm {
+                    self.dflash2_ref()?
+                        .short_verify_l1_39_topk_graphs
+                        .begin_capture(stream)?;
+                    self.forward_target_layers_range(
+                        sess,
+                        comm,
+                        1,
+                        num_layers,
+                        false,
+                        true,
+                        num_seqs,
+                        num_tokens,
+                        k1 as i32,
+                        self.shared.qsa_indexer_budget,
+                        max_bt,
+                        out_slots_ptr,
+                        true,
+                        stream,
+                    )?;
+                    self.run_verify_topk_lm_head(comm, num_tokens, stream)?;
+                    self.dflash2_ref()?
+                        .short_verify_l1_39_topk_graphs
+                        .end_capture_bucket(sub_key, stream)?;
+                    self.dflash2_mut()?
+                        .short_verify_l1_39_topk_graphs
+                        .record_captured_bucket(sub_key);
+                }
             }
 
             // 3. Long-context Layer 1..39 graphs (sparse QSA enabled): greedy + T>0 logits
@@ -452,6 +570,35 @@ impl Qwen4MoeRank {
             self.dflash2_mut()?
                 .long_verify_l1_39_logit_graphs
                 .record_captured_bucket(sub_key);
+
+            if capture_topk_lm {
+                self.dflash2_ref()?
+                    .long_verify_l1_39_topk_graphs
+                    .begin_capture(stream)?;
+                self.forward_target_layers_range(
+                    sess,
+                    comm,
+                    1,
+                    num_layers,
+                    false,
+                    true,
+                    num_seqs,
+                    num_tokens,
+                    k1 as i32,
+                    self.shared.graph_max_kv_len,
+                    max_bt,
+                    out_slots_ptr,
+                    true,
+                    stream,
+                )?;
+                self.run_verify_topk_lm_head(comm, num_tokens, stream)?;
+                self.dflash2_ref()?
+                    .long_verify_l1_39_topk_graphs
+                    .end_capture_bucket(sub_key, stream)?;
+                self.dflash2_mut()?
+                    .long_verify_l1_39_topk_graphs
+                    .record_captured_bucket(sub_key);
+            }
         } else if need_short_capture {
             let verify_out_ptr = DeviceMutPtr::from_buf(&self.dflash2_ref()?.d_verify_out_ids);
             if capture_greedy_lm {

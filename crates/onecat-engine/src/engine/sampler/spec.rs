@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::spec::{self as ops_spec, OnecatTpMergeSampleDesc};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSampleDesc, OnecatStream,
@@ -39,6 +40,185 @@ pub(super) fn full_vocab_chunks(
 pub(in crate::engine) type SpecRejectionOutput =
     (Vec<i32>, Vec<i32>, Option<Vec<Option<TokenLogprobInfo>>>);
 
+struct SpecSampleSlabPtrs {
+    temps: *const f32,
+    top_ps: *const f32,
+    top_ks: *const i32,
+    min_ps: *const f32,
+    seeds: *const u64,
+}
+
+fn upload_spec_sample_slab(
+    sb: &mut SamplerBuffers,
+    sampling: &[SamplingParams],
+    seq_seeds: &[u64],
+    vk: usize,
+    total_rows: usize,
+    stream: OnecatStream,
+) -> Result<SpecSampleSlabPtrs> {
+    let stride = total_rows.max(1).next_multiple_of(16);
+    let h_slab = sb
+        .h_spec_sample_slab
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing rank 0 h_spec_sample_slab"))?;
+    let d_slab = sb
+        .d_spec_sample_slab
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_sample_slab"))?;
+    let total_u32 = 6 * stride;
+    if total_u32 > h_slab.len() || total_u32 * 4 > d_slab.len() {
+        bail!("spec sample slab overflow: need {total_u32} u32s");
+    }
+    let mut row = 0usize;
+    for (p, &seed) in sampling.iter().zip(seq_seeds) {
+        let mut offset = seed ^ p.seed;
+        for _ in 0..vk {
+            let s = p.seed ^ offset;
+            offset = offset.wrapping_add(SEED_STEP_MIX);
+            h_slab[row] = p.temperature.to_bits();
+            h_slab[stride + row] = p.top_p.to_bits();
+            h_slab[2 * stride + row] = p.top_k as u32;
+            h_slab[3 * stride + row] = p.min_p.to_bits();
+            h_slab[4 * stride + 2 * row] = s as u32;
+            h_slab[4 * stride + 2 * row + 1] = (s >> 32) as u32;
+            row += 1;
+        }
+    }
+    while row < total_rows {
+        h_slab[row] = 0.0f32.to_bits();
+        h_slab[stride + row] = 1.0f32.to_bits();
+        h_slab[2 * stride + row] = 1u32;
+        h_slab[3 * stride + row] = 0.0f32.to_bits();
+        h_slab[4 * stride + 2 * row] = 0u32;
+        h_slab[4 * stride + 2 * row + 1] = 0u32;
+        row += 1;
+    }
+    d_slab.copy_from_host_slice(&h_slab[..total_u32], stream)?;
+    Ok(SpecSampleSlabPtrs {
+        temps: DevicePtr::from_buf(d_slab).as_typed_ptr::<f32>(),
+        top_ps: DevicePtr::from_buf_offset(d_slab, stride * 4).as_typed_ptr::<f32>(),
+        top_ks: DevicePtr::from_buf_offset(d_slab, 2 * stride * 4).as_typed_ptr::<i32>(),
+        min_ps: DevicePtr::from_buf_offset(d_slab, 3 * stride * 4).as_typed_ptr::<f32>(),
+        seeds: DevicePtr::from_buf_offset(d_slab, 4 * stride * 4).as_typed_ptr::<u64>(),
+    })
+}
+
+/// Zero-bubble non-greedy speculative verification over pre-gathered exact-FP16-certified
+/// Top-K candidates (`1 <= top_k <= 32`, no logprobs/penalties/bias/masks):
+///   1. Rank 0 uploads all sampling params in ONE 64B-aligned pinned H2D slab and launches
+///      `tp_merge_topk_and_sample` on `stream`.
+///   2. All ranks immediately enqueue `launch_sync` (`MTP_SYNC_GRAPH`) on `stream`.
+///   3. Rank 0 reads `actual_rows` sampled tokens on `copy_stream` (overlapped with sync);
+///      ranks 1..N return immediately with zero host `stream_sync` (identical to greedy).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine) fn execute_pre_gathered_spec_rejection<F>(
+    sess: &Session,
+    rank: usize,
+    world_size: usize,
+    sharded: bool,
+    gathered_vals: *const f32,
+    gathered_ids: *const i32,
+    graph_rows: i32,
+    top_k: i32,
+    sb: &mut SamplerBuffers,
+    draft_tokens: &[i32],
+    sampling: &[SamplingParams],
+    num_seqs: i32,
+    verify_k: i32,
+    seq_seeds: &[u64],
+    stream: OnecatStream,
+    mut launch_sync: F,
+) -> Result<SpecRejectionOutput>
+where
+    F: FnMut(OnecatStream) -> Result<bool>,
+{
+    let n_seqs = num_seqs as usize;
+    let vk = verify_k.max(1) as usize;
+    validate_seeds(sampling, seq_seeds, n_seqs)?;
+    let actual_rows = n_seqs * vk;
+    let total_rows = (graph_rows as usize).max(actual_rows);
+    if actual_rows == 0 {
+        return Ok((Vec::new(), Vec::new(), None));
+    }
+    if total_rows > sb.max_rows || n_seqs > sb.max_batch {
+        bail!(
+            "pre-gathered spec rejection rows {total_rows} exceed capacity {}",
+            sb.max_rows
+        );
+    }
+
+    if rank == 0 {
+        let copy_stream = sess.copy_stream();
+        // Overlap the 384B pinned H2D on `copy_stream` with the in-flight `verify_l1_39` graph on
+        // `stream` so there is ZERO Compute -> CopyEngine -> Compute stall before sampling!
+        let slab = upload_spec_sample_slab(sb, sampling, seq_seeds, vk, total_rows, copy_stream)?;
+        let h2d_ev = sb
+            .spec_d2h_done_ev
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 spec_d2h_done_ev"))?;
+        h2d_ev.record(copy_stream)?;
+        ops_mem::stream_wait_event(stream, h2d_ev)?;
+        let out_tokens = sb
+            .d_spec_scratch_tokens
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_scratch_tokens"))?;
+        let merge = OnecatTpMergeSampleDesc {
+            gathered_vals,
+            gathered_ids,
+            temperatures: slab.temps,
+            top_ps: slab.top_ps,
+            top_ks: slab.top_ks,
+            min_ps: slab.min_ps,
+            seeds: slab.seeds,
+            out_token_ids: out_tokens.as_mut_ptr() as *mut i32,
+            tp_size: if sharded { world_size as i32 } else { 1 },
+            num_rows: total_rows as i32,
+            k: top_k,
+            ..OnecatTpMergeSampleDesc::default()
+        };
+        ops_spec::tp_merge_topk_and_sample(&merge, stream)?;
+        sb.spec_sample_done_ev
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 spec_sample_done_ev"))?
+            .record(stream)?;
+    }
+
+    // Overlap MTP_SYNC_GRAPH on `stream` with Rank 0's `copy_stream` D2H + host match!
+    let _ = launch_sync(stream)?;
+
+    if rank == 0 {
+        let copy_stream = sess.copy_stream();
+        let done_ev = sb
+            .spec_sample_done_ev
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 spec_sample_done_ev"))?;
+        let d2h_ev = sb
+            .spec_d2h_done_ev
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 spec_d2h_done_ev"))?;
+        let out_tokens = sb
+            .d_spec_scratch_tokens
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_scratch_tokens"))?;
+        let h_out = sb
+            .h_spec_out_tokens
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing rank 0 h_spec_out_tokens"))?;
+        ops_mem::stream_wait_event(copy_stream, done_ev)?;
+        out_tokens.copy_to_host_slice(&mut h_out[..actual_rows], copy_stream)?;
+        d2h_ev.record(copy_stream)?;
+        d2h_ev.sync()?;
+        let (counts, accepted_tokens) =
+            match_spec_samples(draft_tokens, &h_out[..actual_rows], n_seqs, vk);
+        Ok((counts, accepted_tokens, None))
+    } else if !sharded || world_size <= 1 {
+        stream_sync(stream)?;
+        Ok((Vec::new(), Vec::new(), None))
+    } else {
+        Ok((Vec::new(), Vec::new(), None))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn execute_sparse_spec_rejection(
     sess: &Session,
@@ -47,7 +227,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection(
     comm: Option<&Comm>,
     logits_ptr: *const c_void,
     sharded: bool,
-    sb: &SamplerBuffers,
+    sb: &mut SamplerBuffers,
     draft_tokens: &[i32],
     sampling: &[SamplingParams],
     penalty_csr: Option<&PenaltyHistoryCsr>,
@@ -86,7 +266,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     comm: Option<&Comm>,
     logits_ptr: *const c_void,
     sharded: bool,
-    sb: &SamplerBuffers,
+    sb: &mut SamplerBuffers,
     draft_tokens: &[i32],
     sampling: &[SamplingParams],
     penalty_csr: Option<&PenaltyHistoryCsr>,
@@ -179,34 +359,30 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         None
     };
 
+    let slab_ptrs = if rank == 0 {
+        Some(upload_spec_sample_slab(
+            sb, sampling, seq_seeds, vk, total_rows, stream,
+        )?)
+    } else {
+        None
+    };
     let r0_bufs = if rank == 0 {
-        let b0 = resolve_rank0_spec_bufs(sb)?;
-        let row_temps = expand_row_temperatures(sampling, vk);
-        let row_top_ps = expand_row_f32(sampling, vk, |p| p.top_p);
-        let row_top_ks = expand_row_i32(sampling, vk, |p| p.top_k);
-        let row_min_ps = expand_row_f32(sampling, vk, |p| p.min_p);
-        let row_seeds = expand_spec_row_seeds(sampling, seq_seeds, vk);
-        b0.row_temps.copy_from_host_slice(&row_temps, stream)?;
-        b0.top_ps.copy_from_host_slice(&row_top_ps, stream)?;
-        b0.top_ks.copy_from_host_slice(&row_top_ks, stream)?;
-        b0.min_ps.copy_from_host_slice(&row_min_ps, stream)?;
-        b0.seeds.copy_from_host_slice(&row_seeds, stream)?;
-        Some(b0)
+        Some(resolve_rank0_spec_bufs(sb)?)
     } else {
         None
     };
 
     let dt = OnecatDtype::ONECAT_DTYPE_FP16;
-    if let (Some(gathered_ptr), Some(b0)) = (packed, &r0_bufs) {
+    if let (Some(gathered_ptr), Some(b0), Some(sp)) = (packed, &r0_bufs, &slab_ptrs) {
         // The standard sparse sampler also returns the requested logprobs.
         // Avoid a second merge and an independent draw for the same row.
         let merge = OnecatTpMergeSampleDesc {
             gathered_packed: gathered_ptr,
-            temperatures: b0.row_temps.as_ptr() as *const f32,
-            top_ps: b0.top_ps.as_ptr() as *const f32,
-            top_ks: b0.top_ks.as_ptr() as *const i32,
-            min_ps: b0.min_ps.as_ptr() as *const f32,
-            seeds: b0.seeds.as_ptr() as *const u64,
+            temperatures: sp.temps,
+            top_ps: sp.top_ps,
+            top_ks: sp.top_ks,
+            min_ps: sp.min_ps,
+            seeds: sp.seeds,
             out_token_ids: b0.out_tokens.as_mut_ptr() as *mut i32,
             out_token_logprobs: if want_logprobs {
                 b0.out_lp.as_mut_ptr() as *mut f32
@@ -248,7 +424,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
                 .as_ptr()
         };
 
-        if let Some(ref b0) = r0_bufs {
+        if let (Some(b0), Some(sp)) = (&r0_bufs, &slab_ptrs) {
             let off4 = row_start * 4;
             let off8 = row_start * 8;
             let off_tlp = row_start * max_top_lp * 4;
@@ -256,16 +432,26 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
                 logits: chunk_logits_ptr,
                 out_token_ids: DeviceMutPtr::from_buf_offset(b0.out_tokens, off4)
                     .as_typed_mut_ptr::<i32>(),
-                temperatures: DevicePtr::from_buf_offset(b0.row_temps, off4).as_typed_ptr::<f32>(),
-                top_ps: DevicePtr::from_buf_offset(b0.top_ps, off4).as_typed_ptr::<f32>(),
-                top_ks: DevicePtr::from_buf_offset(b0.top_ks, off4).as_typed_ptr::<i32>(),
+                temperatures: DevicePtr::from_typed(sp.temps)
+                    .byte_add(off4)
+                    .as_typed_ptr::<f32>(),
+                top_ps: DevicePtr::from_typed(sp.top_ps)
+                    .byte_add(off4)
+                    .as_typed_ptr::<f32>(),
+                top_ks: DevicePtr::from_typed(sp.top_ks)
+                    .byte_add(off4)
+                    .as_typed_ptr::<i32>(),
                 seed: 0,
                 step_offset: 0,
                 batch_size: chunk_rows as i32,
                 vocab_size,
                 logits_fp32: false,
-                min_ps: DevicePtr::from_buf_offset(b0.min_ps, off4).as_typed_ptr::<f32>(),
-                seeds: DevicePtr::from_buf_offset(b0.seeds, off8).as_typed_ptr::<u64>(),
+                min_ps: DevicePtr::from_typed(sp.min_ps)
+                    .byte_add(off4)
+                    .as_typed_ptr::<f32>(),
+                seeds: DevicePtr::from_typed(sp.seeds)
+                    .byte_add(off8)
+                    .as_typed_ptr::<u64>(),
                 out_token_logprobs: if want_logprobs {
                     DeviceMutPtr::from_buf_offset(b0.out_lp, off4).as_typed_mut_ptr::<f32>()
                 } else {
@@ -329,11 +515,6 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
 }
 
 struct Rank0SpecBufs<'a> {
-    row_temps: &'a DeviceBuffer,
-    top_ps: &'a DeviceBuffer,
-    top_ks: &'a DeviceBuffer,
-    min_ps: &'a DeviceBuffer,
-    seeds: &'a DeviceBuffer,
     out_tokens: &'a DeviceBuffer,
     out_lp: &'a DeviceBuffer,
     out_tlp_v: &'a DeviceBuffer,
@@ -342,26 +523,6 @@ struct Rank0SpecBufs<'a> {
 
 fn resolve_rank0_spec_bufs(sb: &SamplerBuffers) -> Result<Rank0SpecBufs<'_>> {
     Ok(Rank0SpecBufs {
-        row_temps: sb
-            .d_spec_row_temps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_spec_row_temps"))?,
-        top_ps: sb
-            .d_top_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ps"))?,
-        top_ks: sb
-            .d_top_ks
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ks"))?,
-        min_ps: sb
-            .d_min_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_min_ps"))?,
-        seeds: sb
-            .d_seeds
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_seeds"))?,
         out_tokens: sb
             .d_spec_scratch_tokens
             .as_ref()
@@ -382,6 +543,7 @@ fn resolve_rank0_spec_bufs(sb: &SamplerBuffers) -> Result<Rank0SpecBufs<'_>> {
 }
 
 /// Expands per-sequence float sampling parameter `[num_seqs]` into `[num_seqs * verify_k]`.
+#[cfg(test)]
 pub(super) fn expand_row_f32(
     sampling: &[SamplingParams],
     verify_k: usize,
@@ -398,6 +560,7 @@ pub(super) fn expand_row_f32(
 }
 
 /// Expands per-sequence integer sampling parameter `[num_seqs]` into `[num_seqs * verify_k]`.
+#[cfg(test)]
 pub(super) fn expand_row_i32(
     sampling: &[SamplingParams],
     verify_k: usize,
@@ -415,6 +578,7 @@ pub(super) fn expand_row_i32(
 
 /// Derives independent per-verify-position deterministic PRNG seeds `[num_seqs * verify_k]` for
 /// the GPU samplers (batch-position invariant; `j == 0` preserves exact `seq_seeds[s]`).
+#[cfg(test)]
 pub(super) fn expand_spec_row_seeds(
     sampling: &[SamplingParams],
     seq_seeds: &[u64],
@@ -468,6 +632,7 @@ pub(super) fn match_spec_samples(
 
 /// Expands per-sequence temperatures `[num_seqs]` into per-verify-row `[num_seqs * verify_k]`
 /// layout expected by `onecat_tp_merge_topk_and_sample`.
+#[cfg(test)]
 pub(super) fn expand_row_temperatures(sampling: &[SamplingParams], verify_k: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(sampling.len().saturating_mul(verify_k));
     for p in sampling {

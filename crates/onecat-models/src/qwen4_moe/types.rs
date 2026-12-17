@@ -456,6 +456,10 @@ pub(super) struct DFlash2State {
     pub(super) long_verify_l1_39_graphs: BucketedGraphRunner,
     pub(super) short_verify_l1_39_logit_graphs: BucketedGraphRunner,
     pub(super) long_verify_l1_39_logit_graphs: BucketedGraphRunner,
+    pub(super) short_verify_l1_39_topk_graphs: BucketedGraphRunner,
+    pub(super) long_verify_l1_39_topk_graphs: BucketedGraphRunner,
+    pub(super) d_verify_topk_pair: DeviceBuffer,
+    pub(super) d_verify_topk_gather_pair: DeviceBuffer,
     pub(super) ver_meta_safe_ev: Event,
     pub(super) ver_meta_h2d_done_ev: Event,
     pub(super) df_meta_h2d_done_ev: Event,
@@ -492,6 +496,10 @@ pub(super) struct DFlash2State {
     pub(super) prev_round_synced_async: bool,
     pub(super) last_verify_eff_b: usize,
     pub(super) last_verify_k: usize,
+    pub(super) last_verify_topk_ready: bool,
+    pub(super) last_verify_topk_rows: i32,
+    pub(super) last_verify_use_graph: bool,
+    pub(super) last_verify_sync_key: u64,
 }
 
 impl DFlash2State {

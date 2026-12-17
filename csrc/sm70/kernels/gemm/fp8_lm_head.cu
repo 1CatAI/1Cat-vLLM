@@ -16,14 +16,15 @@ using onecat::sm70::fp8_detail::int8x8_to_u32x4_fast;
 // ============================================================================
 
 constexpr int kQpn8LmGridX = 320;
-__device__ float g_qpn8_lm_part_val[kQpn8LmGridX][64];
-__device__ int32_t g_qpn8_lm_part_id[kQpn8LmGridX][64];
-__device__ float g_qpn8_lm_part_val2[kQpn8LmGridX][64];
-__device__ int32_t g_qpn8_lm_part_id2[kQpn8LmGridX][64];
-__device__ float g_qpn4_lm_part_val3[kQpn8LmGridX][64];
-__device__ int32_t g_qpn4_lm_part_id3[kQpn8LmGridX][64];
-__device__ float g_qpn4_lm_part_val4[kQpn8LmGridX][64];
-__device__ int32_t g_qpn4_lm_part_id4[kQpn8LmGridX][64];
+constexpr int kQpnLmMaxM = 256;
+__device__ float g_qpn8_lm_part_val[kQpn8LmGridX][kQpnLmMaxM];
+__device__ int32_t g_qpn8_lm_part_id[kQpn8LmGridX][kQpnLmMaxM];
+__device__ float g_qpn8_lm_part_val2[kQpn8LmGridX][kQpnLmMaxM];
+__device__ int32_t g_qpn8_lm_part_id2[kQpn8LmGridX][kQpnLmMaxM];
+__device__ float g_qpn4_lm_part_val3[kQpn8LmGridX][kQpnLmMaxM];
+__device__ int32_t g_qpn4_lm_part_id3[kQpn8LmGridX][kQpnLmMaxM];
+__device__ float g_qpn4_lm_part_val4[kQpn8LmGridX][kQpnLmMaxM];
+__device__ int32_t g_qpn4_lm_part_id4[kQpn8LmGridX][kQpnLmMaxM];
 
 __device__ __forceinline__ void lm_insert_top4(
     float val, int32_t id, float& b1, int32_t& i1, float& b2, int32_t& i2,
@@ -67,8 +68,8 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
   __shared__ float s_best_v2[RowGroups * 8];
   __shared__ int32_t s_best_i2[RowGroups * 8];
 
-  const int bid = static_cast<int>(blockIdx.x);
-  const int row_tile_base = static_cast<int>(blockIdx.y) * (RowGroups * 8);
+  const int bid = (RowGroups == 4) ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
+  const int row_tile_base = ((RowGroups == 4) ? static_cast<int>(blockIdx.x) : static_cast<int>(blockIdx.y)) * (RowGroups * 8);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -663,8 +664,8 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
   __shared__ float s_best_v4[kSmRows];
   __shared__ int32_t s_best_i4[kSmRows];
 
-  const int bid = static_cast<int>(blockIdx.x);
-  const int row_tile_base = static_cast<int>(blockIdx.y) * (RowGroups * 8);
+  const int bid = (RowGroups == 4) ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
+  const int row_tile_base = ((RowGroups == 4) ? static_cast<int>(blockIdx.x) : static_cast<int>(blockIdx.y)) * (RowGroups * 8);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1188,6 +1189,7 @@ __global__ __launch_bounds__(256, 4) void lm_head_int4_qpn4_certify_stage2_kerne
 }
 
 #include "fp8_lm_head_generic.cuh"
+#include "qpn4_lm_head_fast_certify.cuh"
 
 #undef FP16_MMA_8N8K4
 
@@ -1231,8 +1233,9 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
   const auto* wh = static_cast<const half*>(desc->fp16_weight);
   const int32_t voff = hot_mode ? 0 : desc->vocab_offset;
 
-  for (int32_t m_off = 0; m_off < total_m; m_off += 64) {
-    const int32_t m = (total_m - m_off > 64) ? 64 : (total_m - m_off);
+  const int32_t m_chunk = (k == 2048 || k == 2560) ? kQpnLmMaxM : 64;
+  for (int32_t m_off = 0; m_off < total_m; m_off += m_chunk) {
+    const int32_t m = (total_m - m_off > m_chunk) ? m_chunk : (total_m - m_off);
     const auto* ah =
         static_cast<const half*>(desc->input) + static_cast<size_t>(m_off) * k;
     float* ov = desc->out_vals + static_cast<size_t>(m_off) * top_k;
@@ -1251,7 +1254,7 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
           lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2048>
-              <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
+              <<<dim3(gy, kQpn8LmGridX, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
                                                                    n, m, voff);
         }
       } else {
@@ -1283,7 +1286,7 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
           lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2560>
-              <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
+              <<<dim3(gy, kQpn8LmGridX, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
                                                                    n, m, voff);
         }
       } else {
@@ -1340,15 +1343,8 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
     if (certify_mode) {
       if (k == 2048) {
         if constexpr (kInt4) {
-          if (topk_mode) {
-            lm_head_int4_qpn4_certify_stage2_kernel<2048, true>
-                <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
-                    ah, wh, ov, oi, m, n, voff, top_k);
-          } else {
-            lm_head_int4_qpn4_certify_stage2_kernel<2048, false>
-                <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
-                    ah, wh, ov, oi, m, n, voff, 1);
-          }
+          launch_qpn4_fast_certify_stage2<2048>(
+              ah, wh, ov, oi, m, n, voff, topk_mode, top_k, cu_stream);
         } else {
           lm_head_int8_qpn8_certify_stage2_kernel<<<static_cast<unsigned int>(m),
                                                     256u, 0, cu_stream>>>(
@@ -1356,15 +1352,8 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
         }
       } else if (k == 2560) {
         if constexpr (kInt4) {
-          if (topk_mode) {
-            lm_head_int4_qpn4_certify_stage2_kernel<2560, true>
-                <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
-                    ah, wh, ov, oi, m, n, voff, top_k);
-          } else {
-            lm_head_int4_qpn4_certify_stage2_kernel<2560, false>
-                <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
-                    ah, wh, ov, oi, m, n, voff, 1);
-          }
+          launch_qpn4_fast_certify_stage2<2560>(
+              ah, wh, ov, oi, m, n, voff, topk_mode, top_k, cu_stream);
         } else {
           lm_head_certify_generic_stage2_kernel<false>
               <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(

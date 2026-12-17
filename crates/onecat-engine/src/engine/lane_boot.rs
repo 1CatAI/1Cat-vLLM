@@ -722,6 +722,7 @@ mod tests {
                 out_state_slots: vec![0; (num_seqs * (mtp_steps + 1)) as usize],
                 mtp_seq_slots: vec![0; num_seqs as usize],
                 materialize_logits: false,
+                verify_topk_k: 0,
                 rope_pos_deltas: Vec::new(),
             },
             seq_ids: vec![1; num_seqs as usize],

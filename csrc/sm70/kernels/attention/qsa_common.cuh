@@ -129,6 +129,97 @@ static __device__ __forceinline__ uint2 qd_ldcg_u2(const uint2* p) {
   return r;
 }
 
+static __device__ __forceinline__ uint64_t qsa_shfl_xor_u64(uint64_t v, int mask) {
+  const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(v), mask);
+  const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(v >> 32), mask);
+  return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+static __device__ __forceinline__ uint64_t qsa_warp_bitonic_merge_compact(
+    uint64_t v, bool desc, int32_t lane, int start_j) {
+#pragma unroll
+  for (int j = start_j; j >= 1; j >>= 1) {
+    const uint64_t o = qsa_shfl_xor_u64(v, j);
+    const bool take_max = ((lane & j) == 0) ? desc : !desc;
+    v = take_max ? ((v >= o) ? v : o) : ((v <= o) ? v : o);
+  }
+  return v;
+}
+
+static __device__ __forceinline__ uint64_t qsa_bitonic_top256_of_544(
+    uint64_t* __restrict__ s_a, uint64_t* __restrict__ s_ex, uint64_t v,
+    uint64_t vex, uint32_t total, int32_t topk_num_pages, int32_t tid,
+    int32_t warp, int32_t lane) {
+  const bool d0 = ((warp & 1) == 0);
+#pragma unroll
+  for (int sz = 2; sz <= 32; sz <<= 1) {
+    v = qsa_warp_bitonic_merge_compact(v, ((lane & sz) == 0) ? d0 : !d0, lane, sz >> 1);
+  }
+  s_a[tid] = v;
+  if (warp == 8 && total > 512u) {
+#pragma unroll
+    for (int sz = 2; sz <= 32; sz <<= 1) {
+      vex = qsa_warp_bitonic_merge_compact(vex, ((lane & sz) == 0), lane, sz >> 1);
+    }
+    s_ex[lane] = vex;
+  }
+  __syncthreads();
+  auto step_smem = [&](int j, bool want_desc) {
+    const uint64_t a = s_a[tid], b = s_a[tid ^ j];
+    const bool take_max = (((tid & j) == 0) == want_desc);
+    const uint64_t r = take_max ? ((a >= b) ? a : b) : ((a <= b) ? a : b);
+    __syncthreads();
+    s_a[tid] = r;
+    __syncthreads();
+  };
+  auto step32_and_warp = [&](bool want_desc) {
+    const uint64_t a = s_a[tid], b = s_a[tid ^ 32];
+    const bool take_max = (((tid & 32) == 0) == want_desc);
+    const uint64_t r = take_max ? ((a >= b) ? a : b) : ((a <= b) ? a : b);
+    const uint64_t mv = qsa_warp_bitonic_merge_compact(r, want_desc, lane, 16);
+    __syncthreads();
+    s_a[tid] = mv;
+    __syncthreads();
+  };
+  // kbit = 64 (1 fused step)
+  step32_and_warp((tid & 64) == 0);
+  // kbit = 128 (j=64 + fused j=32+warp)
+  step_smem(64, (tid & 128) == 0);
+  step32_and_warp((tid & 128) == 0);
+  // kbit = 256 (j=128, j=64, fused j=32+warp)
+  step_smem(128, (tid & 256) == 0);
+  step_smem(64, (tid & 256) == 0);
+  step32_and_warp((tid & 256) == 0);
+
+  if (tid < 256) {
+    const uint64_t h0 = s_a[tid], h1 = s_a[256 + tid];
+    s_a[tid] = (h0 >= h1) ? h0 : h1;
+    asm volatile("bar.sync 1, 256;" ::: "memory");
+    auto step256 = [&](int j) {
+      const uint64_t a = s_a[tid], b = s_a[tid ^ j];
+      const uint64_t r = ((tid & j) == 0) ? ((a >= b) ? a : b) : ((a <= b) ? a : b);
+      asm volatile("bar.sync 1, 256;" ::: "memory");
+      s_a[tid] = r;
+      asm volatile("bar.sync 1, 256;" ::: "memory");
+    };
+    step256(128);
+    step256(64);
+    const uint64_t a32 = s_a[tid], b32 = s_a[tid ^ 32];
+    const uint64_t r32 = ((tid & 32) == 0) ? ((a32 >= b32) ? a32 : b32)
+                                           : ((a32 <= b32) ? a32 : b32);
+    uint64_t win = qsa_warp_bitonic_merge_compact(r32, true, lane, 16);
+    if (total > 512u && tid < topk_num_pages) {
+      const uint32_t r = static_cast<uint32_t>(topk_num_pages - 1 - tid);
+      if (r < (total - 512u)) {
+        const uint64_t ev = s_ex[r];
+        if (ev > win) win = ev;
+      }
+    }
+    return win;
+  }
+  return 0ULL;
+}
+
 namespace onecat::qsa_detail {
 
 OnecatStatus launch_qsa_sparse_prefill_union_d256(

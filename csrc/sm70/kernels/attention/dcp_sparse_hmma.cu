@@ -81,10 +81,14 @@ __global__ __launch_bounds__(512, 2) void dcp_sparse_union_pages_u8_kernel(
   const bool prezero_bs =
       (seq_active_pages > topk_num_pages) && (seq_active_pages <= kDirectMaxPages);
   if (prezero_bs) {
-    const int32_t n_u4 = (seq_active_pages + 15) >> 4;
     uint4* const bs4 = reinterpret_cast<uint4*>(sm.dir.s_bs);
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-    for (int32_t i = tid; i < n_u4; i += kThreads) bs4[i] = z4;
+    if (seq_active_pages <= 8192) {
+      bs4[tid] = z4;  // 8 KiB per-token bitplane s_tok_bits[256][8]
+    } else {
+      const int32_t n_u4 = (seq_active_pages + 15) >> 4;
+      for (int32_t i = tid; i < n_u4; i += kThreads) bs4[i] = z4;
+    }
   }
   if (query_positions != nullptr) {
     if (warp == 0) {
@@ -166,22 +170,35 @@ __global__ __launch_bounds__(512, 2) void dcp_sparse_union_pages_u8_kernel(
       topk_pages + static_cast<int64_t>(q_start + tok_tile_base) * topk_num_pages;
   const int32_t n_chunks = (topk_num_pages + 31) >> 5;
 
-  // Fast single-pass zero-scan direct SMEM bytemap (<= 32768 pages = 512K ctx):
-  // filters block_table with 4-way MLP up front, uses atomicOr old-byte == 0 to
-  // emit unique owned (lp, pb) once, then gathers final u_mask in 1 pass.
+  // Fast single-pass direct SMEM bitplane/bytemap (<= 32768 pages = 512K ctx):
+  //   - <= 8192 pages (<= 128K ctx): per-token bank-conflict-free bitplane
+  //     s_tok_bits[256][8] (8 KiB -> zero cross-token atomicOr contention,
+  //     1-pass 2-barrier ascending scan for <=64K ctx, 100% bit-exact order).
+  //   - 8193..32768 pages (256K-512K ctx): compact s_used_lp + bitonic sort.
   if (tile_active_pages <= kDirectMaxPages) {
+    constexpr int32_t kFastScanMaxPages = 8192;
+    const bool fast_bitmap_scan = (tile_active_pages <= kFastScanMaxPages);
+    auto* const s_tok_bits =
+        reinterpret_cast<uint32_t (*)[8]>(sm.dir.s_bs);
     if (!prezero_bs) {
-      const int32_t n_words = (tile_active_pages + 3) >> 2;
-      const int32_t n_u4 = (n_words + 3) >> 2;
       uint4* const bs4 = reinterpret_cast<uint4*>(sm.dir.s_bs);
       const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-      for (int32_t i = tid; i < n_u4; i += kThreads) {
-        bs4[i] = z4;
+      if (fast_bitmap_scan) {
+        bs4[tid] = z4;
+      } else {
+        const int32_t n_u4 = (tile_active_pages + 15) >> 4;
+        for (int32_t i = tid; i < n_u4; i += kThreads) bs4[i] = z4;
       }
       __syncthreads();
     }
 
-    auto emit_owned = [&](int32_t lp, int32_t pb, uint32_t r_bit) {
+    auto emit_owned = [&](int32_t lp, int32_t pb, int32_t r, uint32_t r_bit) {
+      if (fast_bitmap_scan) {
+        if (pb >= 0) {
+          atomicOr(&s_tok_bits[lp >> 5][r], 1u << static_cast<uint32_t>(lp & 31));
+        }
+        return;
+      }
       bool is_new = false;
       if (pb >= 0) {
         const uint32_t sh = static_cast<uint32_t>(lp & 3) << 3;
@@ -226,10 +243,10 @@ __global__ __launch_bounds__(512, 2) void dcp_sparse_union_pages_u8_kernel(
       const int32_t pb1 = ok1 ? dcp_filter_block(vb1, dcp_mask, dcp_shift, dcp_rank, v_dummy, p_dummy) : -1;
       const int32_t pb2 = ok2 ? dcp_filter_block(vb2, dcp_mask, dcp_shift, dcp_rank, v_dummy, p_dummy) : -1;
       const int32_t pb3 = ok3 ? dcp_filter_block(vb3, dcp_mask, dcp_shift, dcp_rank, v_dummy, p_dummy) : -1;
-      emit_owned(lp0, pb0, r_bit);
-      emit_owned(lp1, pb1, r_bit);
-      emit_owned(lp2, pb2, r_bit);
-      emit_owned(lp3, pb3, r_bit);
+      emit_owned(lp0, pb0, r, r_bit);
+      emit_owned(lp1, pb1, r, r_bit);
+      emit_owned(lp2, pb2, r, r_bit);
+      emit_owned(lp3, pb3, r, r_bit);
     } else if (nt == 8 && topk_num_pages > 96 && topk_num_pages <= 160) {
       const int32_t r = warp >> 1;
       const int32_t sub = warp & 1;
@@ -259,9 +276,9 @@ __global__ __launch_bounds__(512, 2) void dcp_sparse_union_pages_u8_kernel(
       const int32_t pb0 = ok0 ? dcp_filter_block(vb0, dcp_mask, dcp_shift, dcp_rank, v_dummy, p_dummy) : -1;
       const int32_t pb1 = ok1 ? dcp_filter_block(vb1, dcp_mask, dcp_shift, dcp_rank, v_dummy, p_dummy) : -1;
       const int32_t pb2 = ok2 ? dcp_filter_block(vb2, dcp_mask, dcp_shift, dcp_rank, v_dummy, p_dummy) : -1;
-      emit_owned(lp0, pb0, r_bit);
-      emit_owned(lp1, pb1, r_bit);
-      if (do_c2) emit_owned(lp2, pb2, r_bit);
+      emit_owned(lp0, pb0, r, r_bit);
+      emit_owned(lp1, pb1, r, r_bit);
+      if (do_c2) emit_owned(lp2, pb2, r, r_bit);
     } else {
       const int32_t wpt = 16 / nt;
       if (warp < nt * wpt) {
@@ -283,11 +300,82 @@ __global__ __launch_bounds__(512, 2) void dcp_sparse_union_pages_u8_kernel(
                                     dcp_rank, v_dummy, p_dummy);
             }
           }
-          emit_owned(lp, pb, r_bit);
+          emit_owned(lp, pb, r, r_bit);
         }
       }
     }
     __syncthreads();
+
+    if (fast_bitmap_scan) {
+      const int32_t n_bwords = (tile_active_pages + 31) >> 5;
+      const int32_t max_emit = min(u_stride, kMaxUnique);
+      int32_t run_base = 0;
+      for (int32_t w_base = 0; w_base < n_bwords && run_base < max_emit;
+           w_base += 128) {
+        const int32_t w_idx = w_base + (tid >> 2);
+        const uint32_t byte_sh = static_cast<uint32_t>(tid & 3) << 3;
+        uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+        uint32_t m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
+        if (w_idx < n_bwords) {
+          const uint4 lo = *reinterpret_cast<const uint4*>(&s_tok_bits[w_idx][0]);
+          const uint4 hi = *reinterpret_cast<const uint4*>(&s_tok_bits[w_idx][4]);
+          m0 = (lo.x >> byte_sh) & 0xffu;
+          m1 = (lo.y >> byte_sh) & 0xffu;
+          m2 = (lo.z >> byte_sh) & 0xffu;
+          m3 = (lo.w >> byte_sh) & 0xffu;
+          m4 = (hi.x >> byte_sh) & 0xffu;
+          m5 = (hi.y >> byte_sh) & 0xffu;
+          m6 = (hi.z >> byte_sh) & 0xffu;
+          m7 = (hi.w >> byte_sh) & 0xffu;
+        }
+        uint32_t any = m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7;
+        const int32_t c = __popc(any);
+        int32_t w_inc = c;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+          const int32_t pv = __shfl_up_sync(0xffffffffu, w_inc, off);
+          if (lane >= off) w_inc += pv;
+        }
+        if (lane == 31) s_warp_cnt[warp] = w_inc;
+        __syncthreads();
+        int32_t warp_base = 0;
+        int32_t chunk_tot = 0;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) {
+          const int32_t wc = s_warp_cnt[w];
+          if (w < warp) warp_base += wc;
+          chunk_tot += wc;
+        }
+        if (any != 0u) {
+          int32_t pos = run_base + warp_base + w_inc - c;
+          const int32_t lp0 = (w_idx << 5) | static_cast<int32_t>(byte_sh);
+          while (any != 0u) {
+            const int32_t bit = __ffs(static_cast<int>(any)) - 1;
+            any &= (any - 1u);
+            if (pos < max_emit) {
+              const int32_t lp = lp0 + bit;
+              const uint32_t msk =
+                  ((m0 >> bit) & 1u) | (((m1 >> bit) & 1u) << 1) |
+                  (((m2 >> bit) & 1u) << 2) | (((m3 >> bit) & 1u) << 3) |
+                  (((m4 >> bit) & 1u) << 4) | (((m5 >> bit) & 1u) << 5) |
+                  (((m6 >> bit) & 1u) << 6) | (((m7 >> bit) & 1u) << 7);
+              tile_u_pages[pos] = lp;
+              tile_u_pblks[pos] = dcp_filter_block(
+                  __ldg(bt_row + lp), dcp_mask, dcp_shift, dcp_rank, v_dummy,
+                  p_dummy);
+              tile_u_mask[pos] = static_cast<uint8_t>(msk);
+            }
+            ++pos;
+          }
+        }
+        run_base += chunk_tot;
+        if (w_base + 128 < n_bwords && run_base < max_emit) {
+          __syncthreads();
+        }
+      }
+      if (tid == 0) u_cnt[tile_id] = min(run_base, max_emit);
+      return;
+    }
 
     const int32_t cnt = min(s_u_cnt, min(u_stride, kMaxUnique));
     // Sort unique logical pages ascending in SMEM so online-softmax reduction
@@ -585,7 +673,7 @@ __global__ __launch_bounds__(512, 1) void dcp_sparse_hmma_d256_prefill_bn64_kern
   DcpKvPrefillBuf<kCodec> kv_buf;
   if constexpr (kSplitK) {
     if (u_beg < u_end) {
-      kv_buf.load(k_cache, sm.s_slot_head[0], sm.s_valid[0], wid, lane);
+      kv_buf.template load<true>(k_cache, sm.s_slot_head[0], sm.s_valid[0], wid, lane);
     }
   }
 
@@ -653,7 +741,7 @@ __global__ __launch_bounds__(512, 1) void dcp_sparse_hmma_d256_prefill_bn64_kern
       const int32_t next_slot = cur_slot ^ 1;
       const int32_t next_u = u + 4;
 
-      kv_buf.load(v_cache, sm.s_slot_head[cur_slot], sm.s_valid[cur_slot], wid,
+      kv_buf.template load<kSplitK>(v_cache, sm.s_slot_head[cur_slot], sm.s_valid[cur_slot], wid,
                   lane);
 
       const uint32_t p_vis_bits =
@@ -861,7 +949,7 @@ __global__ __launch_bounds__(512, 1) void dcp_sparse_hmma_d256_prefill_bn64_kern
       __syncthreads();  // Barrier #2: V_cur, sm.s_p, sm.s_alpha ready
 
       if (next_u < u_end) {
-        kv_buf.load(k_cache, sm.s_slot_head[next_slot], sm.s_valid[next_slot],
+        kv_buf.template load<kSplitK>(k_cache, sm.s_slot_head[next_slot], sm.s_valid[next_slot],
                     wid, lane);
       }
 
@@ -1160,7 +1248,7 @@ inline void dcp_sparse_ensure_smem(int dev_id) {
       static_cast<int>(sizeof(DcpSparsePrefillD256Bm64Bn64Smem));
   const cudaError_t eu0 = cudaFuncSetAttribute(
       dcp_sparse_union_pages_u8_kernel,
-      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      cudaFuncAttributePreferredSharedMemoryCarveout, 50);
   const cudaError_t e0a = cudaFuncSetAttribute(
       dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, false>,
       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -1181,7 +1269,13 @@ inline void dcp_sparse_ensure_smem(int dev_id) {
 
 template <OnecatKvCodec kCodec>
 OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
-                                          int dev_id, cudaStream_t cu_stream) {
+                                          int dev_id, cudaStream_t cu_stream,
+                                          const void** out_split_o,
+                                          const float** out_split_lse,
+                                          int32_t* out_num_splits) {
+  if (out_split_o != nullptr) *out_split_o = nullptr;
+  if (out_split_lse != nullptr) *out_split_lse = nullptr;
+  if (out_num_splits != nullptr) *out_num_splits = 0;
   const int32_t dcp_mask = d->dcp_size - 1;
   const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
   const int32_t q_per_kv_local = d->local_q_heads / d->num_kv_heads;
@@ -1242,7 +1336,6 @@ OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
     int32_t num_splits = 1;
     if (want_splitk) {
       constexpr int32_t kMaxSplits = 80;
-      static_assert(kMaxSplits <= 128);
       const int32_t target = min(kMaxSplits, ceil_div(80, max(1, base_ctas)));
       const int32_t by_pages =
           min(kMaxSplits,
@@ -1292,6 +1385,16 @@ OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
     st = check_kernel_launch("onecat_attn_dcp_paged_lse(sparse_hmma_bn64_splitk)");
     if (st != ONECAT_OK) return st;
 
+    if (out_split_o != nullptr && out_split_lse != nullptr &&
+        out_num_splits != nullptr && d->dcp_size == 2 &&
+        static_cast<int64_t>(d->num_tokens) * d->local_q_heads <= 384 &&
+        num_splits <= 80) {
+      *out_split_o = split_o;
+      *out_split_lse = split_lse;
+      *out_num_splits = num_splits;
+      return ONECAT_OK;
+    }
+
     const dim3 rgrid(static_cast<uint32_t>(total_rows));
     dcp_sparse_splitk_reduce_f16_d256_kernel<<<rgrid, 256, 0, cu_stream>>>(
         split_o, split_lse, out_u8, lse_u8, out_stride, lse_stride,
@@ -1305,16 +1408,23 @@ OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
 }  // namespace
 
 OnecatStatus launch_dcp_sparse_hmma_d256(const OnecatDcpPagedLseDesc* d,
-                                         int dev_id, cudaStream_t cu_stream) {
+                                         int dev_id, cudaStream_t cu_stream,
+                                         const void** out_split_o,
+                                         const float** out_split_lse,
+                                         int32_t* out_num_splits) {
   switch (d->kv_codec) {
     case ONECAT_KV_FP16:
-      return launch_dcp_sparse_hmma_typed<ONECAT_KV_FP16>(d, dev_id, cu_stream);
+      return launch_dcp_sparse_hmma_typed<ONECAT_KV_FP16>(
+          d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
     case ONECAT_KV_FP8_E4M3:
-      return launch_dcp_sparse_hmma_typed<ONECAT_KV_FP8_E4M3>(d, dev_id, cu_stream);
+      return launch_dcp_sparse_hmma_typed<ONECAT_KV_FP8_E4M3>(
+          d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
-      return launch_dcp_sparse_hmma_typed<ONECAT_KV_INT8_PER_TOKEN_HEAD>(d, dev_id, cu_stream);
+      return launch_dcp_sparse_hmma_typed<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+          d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
     case ONECAT_KV_TQ4_NC:
-      return launch_dcp_sparse_hmma_typed<ONECAT_KV_TQ4_NC>(d, dev_id, cu_stream);
+      return launch_dcp_sparse_hmma_typed<ONECAT_KV_TQ4_NC>(
+          d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
     default:
       return ONECAT_ERR_UNSUPPORTED;
   }

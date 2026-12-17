@@ -32,6 +32,7 @@ using onecat::sm70::hc_detail::hcx_ldcg2;
 using onecat::sm70::hc_detail::hcx_ldcsv;
 using onecat::sm70::hc_detail::hcx_lora_off_u4;
 using onecat::sm70::hc_detail::hcx_mma;
+using onecat::sm70::hc_detail::hcx_pf_l2;
 using onecat::sm70::hc_detail::hcx_sigm;
 using onecat::sm70::hc_detail::hcx_st_cg4;
 using onecat::sm70::hc_detail::hcx_st_cg_f4;
@@ -225,21 +226,32 @@ __global__ __launch_bounds__(256, 2) void hcx_h2048_m8_1hop_w8_kernel(
         a.p0 + static_cast<size_t>((r8 < M) ? r8 : (M - 1)) * 1024;
     const int g_base = warp * 8;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 pc_cur = __ldcs(code_ptr + static_cast<size_t>(g_base) * 32);
+    uint4 a01_cur = __ldg(reinterpret_cast<const uint4*>(ox_row + g_base * 16));
+    uint4 a23_cur = __ldg(reinterpret_cast<const uint4*>(ox_row + g_base * 16 + 8));
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
-      const uint4 pc = __ldcs(code_ptr + static_cast<size_t>(g_base + s) * 32);
-      const uint4 a01 =
-          __ldg(reinterpret_cast<const uint4*>(ox_row + (g_base + s) * 16));
-      const uint4 a23 = __ldg(
-          reinterpret_cast<const uint4*>(ox_row + (g_base + s) * 16 + 8));
+      uint4 pc_nxt = make_uint4(0u, 0u, 0u, 0u);
+      uint4 a01_nxt = make_uint4(0u, 0u, 0u, 0u);
+      uint4 a23_nxt = make_uint4(0u, 0u, 0u, 0u);
+      if (s < 7) {
+        pc_nxt = __ldcs(code_ptr + static_cast<size_t>(g_base + s + 1) * 32);
+        a01_nxt = __ldg(
+            reinterpret_cast<const uint4*>(ox_row + (g_base + s + 1) * 16));
+        a23_nxt = __ldg(
+            reinterpret_cast<const uint4*>(ox_row + (g_base + s + 1) * 16 + 8));
+      }
       half2 bw[8];
-      hcx_int8x8_to_half2x4(make_uint2(pc.x, pc.y), bw + 0);
-      hcx_int8x8_to_half2x4(make_uint2(pc.z, pc.w), bw + 4);
+      hcx_int8x8_to_half2x4(make_uint2(pc_cur.x, pc_cur.y), bw + 0);
+      hcx_int8x8_to_half2x4(make_uint2(pc_cur.z, pc_cur.w), bw + 4);
       const uint32_t* const B = reinterpret_cast<const uint32_t*>(bw);
-      hcx_mma(acc, a01.x, a01.y, B[0], B[1]);
-      hcx_mma(acc, a01.z, a01.w, B[2], B[3]);
-      hcx_mma(acc, a23.x, a23.y, B[4], B[5]);
-      hcx_mma(acc, a23.z, a23.w, B[6], B[7]);
+      hcx_mma(acc, a01_cur.x, a01_cur.y, B[0], B[1]);
+      hcx_mma(acc, a01_cur.z, a01_cur.w, B[2], B[3]);
+      hcx_mma(acc, a23_cur.x, a23_cur.y, B[4], B[5]);
+      hcx_mma(acc, a23_cur.z, a23_cur.w, B[6], B[7]);
+      pc_cur = pc_nxt;
+      a01_cur = a01_nxt;
+      a23_cur = a23_nxt;
     }
     h2048_store_mma_f2(&sh.s0.o_part[warp][0][0], RED_LD, rw_ev, rw_od, c_lo,
                        acc);
@@ -461,6 +473,12 @@ __global__ __launch_bounds__(256, 2) void hcx_h2048_m8_1hop_w8_kernel(
     hcx_st_cg_u2(reinterpret_cast<uint2*>(a.dpart) + 32768 + t * NC_T + i,
                  *reinterpret_cast<const uint2*>(&sh.st3.dp_inj[t][0]));
   }
+  {
+    const char* const wu_pf = reinterpret_cast<const char*>(
+        a.wu_fp16 + static_cast<size_t>(i * 8 + warp) * 128);
+    hcx_pf_l2(wu_pf + lane * 32);
+    hcx_pf_l2(wu_pf + (32 + lane) * 32);
+  }
   hcx_grid_bar_epoch(a.bar + 2, base + NC_T);
 
   // ---- Stage 4: Deterministic 64-CTA 1-load dpart reduction + LoRA push ----
@@ -596,7 +614,7 @@ __global__ __launch_bounds__(256, 2) void hcx_h2048_m8_1hop_w8_kernel(
     const int r_ld = (warp + i) & 7;
     const int c_ld = (lane + (i << 3)) & 31;
     const uint4 lv = (r_ld < M)
-                         ? hcx_poll_u4<true>(lora_rk + hcx_lora_off_u4(r_ld, c_ld))
+                         ? hcx_poll_u4<false>(lora_rk + hcx_lora_off_u4(r_ld, c_ld))
                          : make_uint4(0u, 0u, 0u, 0u);
     *reinterpret_cast<uint4*>(&sh.st5.ls[r_ld][c_ld * 8]) = lv;
   }

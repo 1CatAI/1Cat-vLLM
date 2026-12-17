@@ -32,6 +32,7 @@ impl Qwen4ExecView<'_> {
         attn_in_ptr: DevicePtr,
         attn_out_dst: DeviceMutPtr,
         ptrs: &TargetStepPtrs,
+        kv_slot_mapping: DevicePtr,
         num_seqs: i32,
         num_tokens: i32,
         max_q_len: i32,
@@ -237,11 +238,6 @@ impl Qwen4ExecView<'_> {
         let kv = &sh.kv_arena.layers[li];
         let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
-        let kv_slot_mapping = if let Some(dcp) = self.dcp {
-            dcp.map_slots(ptrs.slot_mapping, num_tokens, &sh.kv_arena, stream)?
-        } else {
-            ptrs.slot_mapping
-        };
 
         // QSA Indexer + QK-norm + RoPE/M-RoPE + KV-cache write.
         // Quantized KV codecs (FP8_E4M3 / INT8_PER_TOKEN_HEAD for 1M context) carry per-token-head

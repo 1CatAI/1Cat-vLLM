@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — L1 Fused NVLink P2P AllReduce + Residual + RMSNorm Kernels (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
+#include "comm/p2p_dcp_splitk_combine.cuh"
 
 #include <cuda.h>
 #include <dlfcn.h>
@@ -910,10 +911,197 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
       gemma_style, num_tokens, hidden_size, stream);
 }
 
+__device__ __forceinline__ uint32_t dcp_pair_combine_u32(
+    uint32_t a, uint32_t b, float w0, float w1, bool has_gate, uint32_t gb) {
+  const float2 fa = __half22float2(*reinterpret_cast<const half2*>(&a));
+  const float2 fb = __half22float2(*reinterpret_cast<const half2*>(&b));
+  float x0 = fmaf(w0, fa.x, w1 * fb.x);
+  float x1 = fmaf(w0, fa.y, w1 * fb.y);
+  if (has_gate) {
+    const float2 fg = __half22float2(*reinterpret_cast<const half2*>(&gb));
+    x0 = __half2float(__float2half_rn(x0)) * (1.0f / (1.0f + expf(-fg.x)));
+    x1 = __half2float(__float2half_rn(x1)) * (1.0f / (1.0f + expf(-fg.y)));
+  }
+  const half2 out = __floats2half2_rn(x0, x1);
+  return *reinterpret_cast<const uint32_t*>(&out);
+}
+
+// 1-hop fused LL NVLink DCP=2 pair exchange + exact FP32 LSE combine + q_gate.
+// Shares `pair_buf[0/1] + kPairLlOff` & `pair_flags[0][self][64..72]` with
+// `p2p_pair_exchange_kernel` in strict per-block lockstep (zero cross-block
+// deps, 9 CTAs x 256t, lmem == 0B).
+template <bool kHasGate>
+__global__ __launch_bounds__(256, 2) void p2p_pair_dcp_lse_combine_fp16_kernel(
+    const P2PDevTable* __restrict__ tbl, const __half* __restrict__ send_o,
+    const float* __restrict__ send_lse, const __half* __restrict__ self_o,
+    const float* __restrict__ self_lse, const __half* __restrict__ q_gate,
+    __half* __restrict__ output, int32_t total_rows, int32_t head_dim, int self,
+    int peer) {
+  constexpr size_t kBlkStrideU4 = 3328u;  // 9 * 3328 == 13 * 2304
+  const int blk = static_cast<int>(blockIdx.x);
+  const int tid_blk = static_cast<int>(threadIdx.x);
+  const int warp = tid_blk >> 5;
+  const int lane = tid_blk & 31;
+  uint32_t* const gen_ptr = &tbl->pair_flags[0][self][64 + blk];
+  uint32_t cur_gen = ld_global_cv_u32(gen_ptr);
+  cur_gen = (cur_gen == 0xFFFFFFFFu) ? 2u : (cur_gen + 1u);
+
+  if (cur_gen == 1u) {
+    const size_t gtid = static_cast<size_t>(blk) * 256u + tid_blk;
+    p2p_zero_ll(tbl->pair_buf[0][self], tbl->pair_buf[1][self], kPairLlOff,
+                kPairLlBytes, gtid, static_cast<size_t>(kPairLlBlocks) * 256u);
+    const uint32_t bgen = ld_global_cv_u32(tbl->pair_gen) + 1u;
+    const uint32_t bslot = bgen & 1u;
+    __threadfence_system();
+    __syncthreads();
+    if (tid_blk == 0) {
+      st_release_sys_u32(&tbl->pair_flags[bslot][peer][blk], bgen);
+      const uint32_t* my_flag = &tbl->pair_flags[bslot][self][blk];
+      while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - bgen) < 0) {}
+    }
+    __syncthreads();
+    p2p_commit_counter(tbl->pair_gen, tbl->pair_done_counter, bgen);
+    cur_gen = 2u;
+  }
+
+  const uint32_t slot = cur_gen & 1u;
+  uint4* const peer_ll = reinterpret_cast<uint4*>(
+      static_cast<uint8_t*>(tbl->pair_buf[slot][peer]) + kPairLlOff);
+  const uint4* const my_ll = reinterpret_cast<const uint4*>(
+      static_cast<const uint8_t*>(tbl->pair_buf[slot][self]) + kPairLlOff);
+
+  if (blk * 8 >= total_rows) {
+    if (tid_blk == 0) {
+      const size_t sidx = 13u * 2304u + static_cast<size_t>(blk) * 256u;
+      st_volatile_v4_u32(peer_ll + sidx, make_uint4(0u, cur_gen, 0u, cur_gen));
+      (void)p2p_ll_poll(my_ll + sidx, cur_gen);
+    }
+  } else {
+    const int vec_d = head_dim >> 3;
+    const size_t row_u4 = static_cast<size_t>(head_dim >> 2) + 1u;
+    const size_t blk_base = static_cast<size_t>(blk) * kBlkStrideU4;
+    int loc_r = warp;
+    for (int r = blk * 8 + warp; r < total_rows;
+         r += kPairLlBlocks * 8, loc_r += 8) {
+      const size_t base_u4 = blk_base + static_cast<size_t>(loc_r) * row_u4;
+      const int64_t row_off = static_cast<int64_t>(r) * vec_d;
+      // 1. Push LSE first so peer's LSE arrives first, then push O payload.
+      if (lane == 0) {
+        const uint32_t lb = __float_as_uint(__ldg(send_lse + r));
+        st_volatile_v4_u32(peer_ll + base_u4 + (head_dim >> 2),
+                           make_uint4(lb, cur_gen, 0u, cur_gen));
+      }
+      const uint4* const ps = reinterpret_cast<const uint4*>(send_o) + row_off;
+      for (int i = lane; i < vec_d; i += 32) {
+        const uint4 sv = __ldg(ps + i);
+        st_volatile_v4_u32(peer_ll + base_u4 + i * 2 + 0,
+                           make_uint4(sv.x, cur_gen, sv.y, cur_gen));
+        st_volatile_v4_u32(peer_ll + base_u4 + i * 2 + 1,
+                           make_uint4(sv.z, cur_gen, sv.w, cur_gen));
+      }
+
+      // 2. Overlap local self_lse, self_o, and exact q_gate sigmoid expf()
+      //    completely behind the NVLink flight!
+      const float l0 = __ldg(self_lse + r);
+      const uint4* const p0 = reinterpret_cast<const uint4*>(self_o) + row_off;
+      const uint4* const pg =
+          kHasGate ? (reinterpret_cast<const uint4*>(q_gate) + row_off)
+                   : nullptr;
+      uint4* const pd = reinterpret_cast<uint4*>(output) + row_off;
+
+      if (vec_d == 32) {
+        const uint4 v0 = __ldg(p0 + lane);
+        float sg[8];
+        if constexpr (kHasGate) {
+          const uint4 vg = __ldg(pg + lane);
+          const float2 g0 = __half22float2(*reinterpret_cast<const half2*>(&vg.x));
+          const float2 g1 = __half22float2(*reinterpret_cast<const half2*>(&vg.y));
+          const float2 g2 = __half22float2(*reinterpret_cast<const half2*>(&vg.z));
+          const float2 g3 = __half22float2(*reinterpret_cast<const half2*>(&vg.w));
+          sg[0] = 1.0f / (1.0f + expf(-g0.x));
+          sg[1] = 1.0f / (1.0f + expf(-g0.y));
+          sg[2] = 1.0f / (1.0f + expf(-g1.x));
+          sg[3] = 1.0f / (1.0f + expf(-g1.y));
+          sg[4] = 1.0f / (1.0f + expf(-g2.x));
+          sg[5] = 1.0f / (1.0f + expf(-g2.y));
+          sg[6] = 1.0f / (1.0f + expf(-g3.x));
+          sg[7] = 1.0f / (1.0f + expf(-g3.y));
+        }
+        float l1 = 0.0f;
+        if (lane == 0) {
+          l1 = __uint_as_float(
+              p2p_ll_poll(my_ll + base_u4 + (head_dim >> 2), cur_gen).x);
+        }
+        l1 = __shfl_sync(0xffffffffu, l1, 0);
+        const float m = fmaxf(l0, l1);
+        float w0 = 0.0f, w1 = 0.0f;
+        if (isfinite(m)) {
+          const float e0 = isfinite(l0) ? expf(l0 - m) : 0.0f;
+          const float e1 = isfinite(l1) ? expf(l1 - m) : 0.0f;
+          const float inv = 1.0f / (e0 + e1);
+          w0 = e0 * inv;
+          w1 = e1 * inv;
+        }
+        const uint2 d0 = p2p_ll_poll(my_ll + base_u4 + lane * 2 + 0, cur_gen);
+        const uint2 d1 = p2p_ll_poll(my_ll + base_u4 + lane * 2 + 1, cur_gen);
+        auto comb_u32 = [&](uint32_t a, uint32_t b, int gidx) -> uint32_t {
+          const float2 fa = __half22float2(*reinterpret_cast<const half2*>(&a));
+          const float2 fb = __half22float2(*reinterpret_cast<const half2*>(&b));
+          float x0 = fmaf(w0, fa.x, w1 * fb.x);
+          float x1 = fmaf(w0, fa.y, w1 * fb.y);
+          if constexpr (kHasGate) {
+            x0 = __half2float(__float2half_rn(x0)) * sg[gidx + 0];
+            x1 = __half2float(__float2half_rn(x1)) * sg[gidx + 1];
+          }
+          const half2 out = __floats2half2_rn(x0, x1);
+          return *reinterpret_cast<const uint32_t*>(&out);
+        };
+        pd[lane] = make_uint4(comb_u32(v0.x, d0.x, 0), comb_u32(v0.y, d0.y, 2),
+                              comb_u32(v0.z, d1.x, 4), comb_u32(v0.w, d1.y, 6));
+      } else {
+        float l1 = 0.0f;
+        if (lane == 0) {
+          l1 = __uint_as_float(
+              p2p_ll_poll(my_ll + base_u4 + (head_dim >> 2), cur_gen).x);
+        }
+        l1 = __shfl_sync(0xffffffffu, l1, 0);
+        const float m = fmaxf(l0, l1);
+        float w0 = 0.0f, w1 = 0.0f;
+        if (isfinite(m)) {
+          const float e0 = isfinite(l0) ? expf(l0 - m) : 0.0f;
+          const float e1 = isfinite(l1) ? expf(l1 - m) : 0.0f;
+          const float inv = 1.0f / (e0 + e1);
+          w0 = e0 * inv;
+          w1 = e1 * inv;
+        }
+        for (int i = lane; i < vec_d; i += 32) {
+          const uint4 v0 = __ldg(p0 + i);
+          const uint2 d0 = p2p_ll_poll(my_ll + base_u4 + i * 2 + 0, cur_gen);
+          const uint2 d1 = p2p_ll_poll(my_ll + base_u4 + i * 2 + 1, cur_gen);
+          const uint4 vg = kHasGate ? __ldg(pg + i) : make_uint4(0u, 0u, 0u, 0u);
+          pd[i] = make_uint4(
+              dcp_pair_combine_u32(v0.x, d0.x, w0, w1, kHasGate, vg.x),
+              dcp_pair_combine_u32(v0.y, d0.y, w0, w1, kHasGate, vg.y),
+              dcp_pair_combine_u32(v0.z, d1.x, w0, w1, kHasGate, vg.z),
+              dcp_pair_combine_u32(v0.w, d1.y, w0, w1, kHasGate, vg.w));
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (tid_blk == 0) *gen_ptr = cur_gen;
+}
+
 void preload_comm_fused_norm_module(int world_size) {
   cudaFuncAttributes attr{};
   (void)cudaFuncGetAttributes(&attr, rms_norm_residual_fp16_kernel<true>);
   (void)cudaFuncGetAttributes(&attr, rms_norm_residual_fp16_kernel<false>);
+  (void)cudaFuncGetAttributes(&attr, p2p_pair_dcp_lse_combine_fp16_kernel<true>);
+  (void)cudaFuncGetAttributes(&attr, p2p_pair_dcp_lse_combine_fp16_kernel<false>);
+  (void)cudaFuncGetAttributes(
+      &attr, p2p_pair_dcp_splitk_reduce_combine_fp16_kernel<true>);
+  (void)cudaFuncGetAttributes(
+      &attr, p2p_pair_dcp_splitk_reduce_combine_fp16_kernel<false>);
   if (world_size == 2) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<2, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<2, false>);
@@ -1053,6 +1241,120 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
             static_cast<__half*>(residual_inout),
             static_cast<const __half*>(norm_weight), eps, gemma_style,
             num_tokens, hidden_size, self);
+  }
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_pair_dcp_lse_combine_fp16(
+    OnecatComm comm, const void* send_o, const float* send_lse,
+    const void* self_o, const float* self_lse, const void* q_gate,
+    void* output, int32_t total_rows, int32_t head_dim, int32_t peer_rank,
+    OnecatStream stream) {
+  if (!comm || !send_o || !send_lse || !self_o || !self_lse || !output) {
+    onecat::detail::set_last_error(
+        "onecat_comm_pair_dcp_lse_combine_fp16: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (total_rows <= 0) return ONECAT_OK;
+  if (head_dim <= 0 || (head_dim & 7) != 0 || head_dim > 512 ||
+      peer_rank < 0 || peer_rank >= comm->world_size ||
+      peer_rank == comm->rank) {
+    onecat::detail::set_last_error(
+        "onecat_comm_pair_dcp_lse_combine_fp16: invalid geometry or peer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const size_t row_u4 = static_cast<size_t>(head_dim >> 2) + 1u;
+  const int32_t max_rows_per_blk = static_cast<int32_t>(3328u / row_u4);
+  const int32_t max_total_rows =
+      onecat::comm::kPairLlBlocks * ((max_rows_per_blk / 8) * 8);
+  const uintptr_t ptr_bits =
+      reinterpret_cast<uintptr_t>(send_o) |
+      reinterpret_cast<uintptr_t>(self_o) |
+      reinterpret_cast<uintptr_t>(output) |
+      reinterpret_cast<uintptr_t>(q_gate);
+  if (total_rows > max_total_rows || (ptr_bits & 15u) != 0u) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const onecat::comm::P2PDevTable* tbl = comm->p2p_group->dev_tables[comm->rank];
+  if (q_gate != nullptr) {
+    onecat::comm::p2p_pair_dcp_lse_combine_fp16_kernel<true>
+        <<<onecat::comm::kPairLlBlocks, 256, 0, cu_stream>>>(
+            tbl, static_cast<const __half*>(send_o), send_lse,
+            static_cast<const __half*>(self_o), self_lse,
+            static_cast<const __half*>(q_gate), static_cast<__half*>(output),
+            total_rows, head_dim, comm->rank, peer_rank);
+  } else {
+    onecat::comm::p2p_pair_dcp_lse_combine_fp16_kernel<false>
+        <<<onecat::comm::kPairLlBlocks, 256, 0, cu_stream>>>(
+            tbl, static_cast<const __half*>(send_o), send_lse,
+            static_cast<const __half*>(self_o), self_lse, nullptr,
+            static_cast<__half*>(output), total_rows, head_dim, comm->rank,
+            peer_rank);
+  }
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_pair_dcp_splitk_reduce_combine_fp16(
+    OnecatComm comm, const void* split_o, const float* split_lse,
+    const void* send_o, const float* send_lse, const void* self_o,
+    const float* self_lse, const void* q_gate, void* output, int32_t num_tokens,
+    int32_t local_q_heads, int32_t head_dim, int32_t num_splits,
+    int32_t self_sub, int32_t peer_rank, OnecatStream stream) {
+  if (!comm || !split_o || !split_lse || !send_o || !send_lse || !self_o ||
+      !self_lse || !output) {
+    onecat::detail::set_last_error(
+        "onecat_comm_pair_dcp_splitk_reduce_combine_fp16: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_tokens <= 0 || local_q_heads <= 0) return ONECAT_OK;
+  const int32_t total_rows = num_tokens * local_q_heads;
+  if (head_dim != 256 || num_splits <= 1 || num_splits > 80 ||
+      total_rows > 384 || (self_sub != 0 && self_sub != 1) ||
+      peer_rank < 0 || peer_rank >= comm->world_size ||
+      peer_rank == comm->rank) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const uintptr_t ptr_bits =
+      reinterpret_cast<uintptr_t>(split_o) |
+      reinterpret_cast<uintptr_t>(send_o) |
+      reinterpret_cast<uintptr_t>(self_o) |
+      reinterpret_cast<uintptr_t>(output) |
+      reinterpret_cast<uintptr_t>(q_gate);
+  if ((ptr_bits & 15u) != 0u) return ONECAT_ERR_UNSUPPORTED;
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const onecat::comm::P2PDevTable* tbl = comm->p2p_group->dev_tables[comm->rank];
+  if (q_gate != nullptr) {
+    onecat::comm::p2p_pair_dcp_splitk_reduce_combine_fp16_kernel<true>
+        <<<onecat::comm::kPairLlBlocks, 512, 0, cu_stream>>>(
+            tbl, static_cast<const __half*>(split_o), split_lse,
+            static_cast<const __half*>(send_o), send_lse,
+            static_cast<const __half*>(self_o), self_lse,
+            static_cast<const __half*>(q_gate), static_cast<__half*>(output),
+            num_tokens, local_q_heads, num_splits, comm->rank, self_sub,
+            peer_rank);
+  } else {
+    onecat::comm::p2p_pair_dcp_splitk_reduce_combine_fp16_kernel<false>
+        <<<onecat::comm::kPairLlBlocks, 512, 0, cu_stream>>>(
+            tbl, static_cast<const __half*>(split_o), split_lse,
+            static_cast<const __half*>(send_o), send_lse,
+            static_cast<const __half*>(self_o), self_lse, nullptr,
+            static_cast<__half*>(output), num_tokens, local_q_heads, num_splits,
+            comm->rank, self_sub, peer_rank);
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;

@@ -354,6 +354,38 @@ pub fn attn_dcp_paged_lse(
     Ok(())
 }
 
+/// Runs sharded DCP attention and defers Split-K reduction when `num_splits > 1` so the caller
+/// can fuse Split-K reduce + NVLink pair exchange + LSE combine into a single LL kernel.
+#[inline]
+pub fn attn_dcp_paged_lse_defer_splitk(
+    sess: &Session,
+    desc: &OnecatDcpPagedLseDesc,
+    stream: OnecatStream,
+) -> Result<Option<(crate::DevicePtr, crate::DevicePtr, i32)>> {
+    let mut split_o: *const std::ffi::c_void = std::ptr::null();
+    let mut split_lse: *const f32 = std::ptr::null();
+    let mut num_splits: i32 = 0;
+    check(unsafe {
+        ffi::onecat_attn_dcp_paged_lse_defer_splitk(
+            sess.raw(),
+            desc,
+            &mut split_o,
+            &mut split_lse,
+            &mut num_splits,
+            stream,
+        )
+    })?;
+    if num_splits > 1 && !split_o.is_null() && !split_lse.is_null() {
+        Ok(Some((
+            crate::DevicePtr::from_raw(split_o),
+            crate::DevicePtr::from_typed(split_lse),
+            num_splits,
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
 #[inline]
 pub fn attn_dcp_lse_combine(desc: &OnecatDcpLseCombineDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_lse_combine(desc, stream) })?;

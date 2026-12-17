@@ -850,6 +850,20 @@ __global__ __launch_bounds__(256, 2) void local_topk_f32_kernel(
 // Shared SMEM Helpers for TP Merge + Filtered Distribution
 // ============================================================================
 
+__device__ __forceinline__ void warp_bitonic_merge32_f32(
+    float& v, int32_t& id, bool want_desc, int32_t lane, int32_t start_j) {
+#pragma unroll
+  for (int32_t j = start_j; j > 0; j >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, v, j);
+    const int32_t oi = __shfl_xor_sync(0xffffffffu, id, j);
+    const bool upper = ((lane & j) != 0);
+    const bool pick_better = (upper != want_desc);
+    const bool swap = pick_better ? cand_is_better<float>(ov, oi, v, id)
+                                  : cand_is_better<float>(v, id, ov, oi);
+    if (swap) { v = ov; id = oi; }
+  }
+}
+
 __device__ __forceinline__ void tp_merge_row_topk_smem(
     const uint32_t* gathered_packed, const float* gathered_vals,
     const int32_t* gathered_ids, const float* gathered_lse,
@@ -858,46 +872,64 @@ __device__ __forceinline__ void tp_merge_row_topk_smem(
     float* s_lse_out, float* s_probe_out, bool* s_has_lse_out) {
   constexpr int kThreads = 128;
   const int32_t pack_stride = 2 * k + 2;
+  const bool pair_packed =
+      (gathered_packed == nullptr) && (tp_size > 1) &&
+      (gathered_ids ==
+       reinterpret_cast<const int32_t*>(gathered_vals +
+                                        static_cast<int64_t>(total_rows) * k));
+  const int64_t rank_stride =
+      static_cast<int64_t>(total_rows) * k * (pair_packed ? 2 : 1);
 
-  if (tid < k) {
+  auto load_rs = [&](int32_t r, int32_t slot, float& vo, int32_t& io) {
+    if (slot >= k) { vo = -INFINITY; io = -1; return; }
     if (gathered_packed != nullptr) {
-      const uint32_t* prow =
-          gathered_packed + static_cast<int64_t>(row) * pack_stride;
-      s_val[tid] = __uint_as_float(__ldg(prow + tid));
-      s_id[tid] = static_cast<int32_t>(__ldg(prow + k + tid));
+      const uint32_t* prow = gathered_packed + (static_cast<int64_t>(r) * total_rows + row) * pack_stride;
+      vo = __uint_as_float(__ldg(prow + slot));
+      io = static_cast<int32_t>(__ldg(prow + k + slot));
     } else {
-      const int64_t base = static_cast<int64_t>(row) * k;
-      s_val[tid] = __ldg(gathered_vals + base + tid);
-      s_id[tid] = __ldg(gathered_ids + base + tid);
+      const int64_t base = static_cast<int64_t>(r) * rank_stride + static_cast<int64_t>(row) * k + slot;
+      vo = __ldg(gathered_vals + base);
+      io = __ldg(gathered_ids + base);
+    }
+  };
+  if (tp_size * k <= 128) {
+    const int32_t total_items = tp_size * k;
+    float v = -INFINITY;
+    int32_t id = -1;
+    if (tid < total_items) {
+      const int32_t r = tid / k;
+      load_rs(r, tid - r * k, v, id);
+    }
+    const int32_t warp = tid >> 5, lane = tid & 31;
+    const bool w_desc = ((warp & 1) == 0);
+#pragma unroll
+    for (int32_t sz = 2; sz <= 32; sz <<= 1) {
+      warp_bitonic_merge32_f32(v, id, ((lane & sz) == 0) ? w_desc : !w_desc, lane, sz >> 1);
+    }
+    s_val[tid] = v; s_id[tid] = id;
+    __syncthreads();
+    for (int32_t kb = 64; kb <= 128; kb <<= 1) {
+      if (total_items <= (kb >> 1)) break;
+      const bool want_desc = (kb == 128) || ((tid & kb) == 0);
+      for (int32_t j = kb >> 1; j >= 32; j >>= 1) {
+        const int32_t ixj = tid ^ j;
+        const float ov = s_val[ixj]; const int32_t oi = s_id[ixj];
+        const bool pick_better = (((tid & j) != 0) != want_desc);
+        if (pick_better ? cand_is_better<float>(ov, oi, v, id) : cand_is_better<float>(v, id, ov, oi)) {
+          v = ov; id = oi;
+        }
+        if (j > 32) { __syncthreads(); s_val[tid] = v; s_id[tid] = id; __syncthreads(); }
+      }
+      warp_bitonic_merge32_f32(v, id, want_desc, lane, 16);
+      __syncthreads(); s_val[tid] = v; s_id[tid] = id; __syncthreads();
     }
   } else {
-    s_val[tid] = -INFINITY;
-    s_id[tid] = -1;
-  }
-  __syncthreads();
-
-  if (tp_size == 1) {
-    bitonic_sort_desc<float>(s_val, s_id, 64u, tid, kThreads);
-  } else {
+    float v0 = -INFINITY; int32_t i0 = -1;
+    load_rs(0, tid, v0, i0);
+    s_val[tid] = v0; s_id[tid] = i0;
+    __syncthreads();
     for (int32_t r = 1; r < tp_size; ++r) {
-      if (tid >= 64) {
-        const int32_t slot = tid - 64;
-        if (slot < k) {
-          const int64_t r_row = static_cast<int64_t>(r) * total_rows + row;
-          if (gathered_packed != nullptr) {
-            const uint32_t* prow = gathered_packed + r_row * pack_stride;
-            s_val[tid] = __uint_as_float(__ldg(prow + slot));
-            s_id[tid] = static_cast<int32_t>(__ldg(prow + k + slot));
-          } else {
-            const int64_t base = r_row * k;
-            s_val[tid] = __ldg(gathered_vals + base + slot);
-            s_id[tid] = __ldg(gathered_ids + base + slot);
-          }
-        } else {
-          s_val[tid] = -INFINITY;
-          s_id[tid] = -1;
-        }
-      }
+      if (tid >= 64) { load_rs(r, tid - 64, v0, i0); s_val[tid] = v0; s_id[tid] = i0; }
       __syncthreads();
       bitonic_sort_desc<float>(s_val, s_id, 128u, tid, kThreads);
     }
@@ -957,7 +989,8 @@ __device__ __forceinline__ void tp_merge_row_topk_smem(
 __device__ __forceinline__ void compute_filtered_probs_t0(
     const float* s_val, const int32_t* s_id, float* s_prob, int32_t k,
     float temp, float top_p, int32_t top_k_req, float min_p, float global_lse,
-    bool has_lse, float& out_lse_eff, int32_t& out_n_valid, int32_t& out_kept) {
+    bool has_lse, float& out_lse_eff, int32_t& out_n_valid, int32_t& out_kept,
+    const float* pre_exp = nullptr, bool need_lse = true) {
   int32_t n_valid = 0;
   for (int32_t i = 0; i < k; ++i) {
     s_prob[i] = 0.0f;
@@ -980,11 +1013,13 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
 
   if (has_lse && isfinite(global_lse)) {
     out_lse_eff = global_lse;
-  } else {
+  } else if (need_lse) {
     float sum_all = 0.0f;
     for (int32_t i = 0; i < n_valid; ++i)
       sum_all += expf((s_val[i] - max_v) * inv_t);
     out_lse_eff = max_v * inv_t + logf(fmaxf(sum_all, 1e-38f));
+  } else {
+    out_lse_eff = -INFINITY;
   }
 
   if (temp <= 0.0f || eff_k == 1) {
@@ -996,7 +1031,8 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
   const int32_t n_cand = (eff_k < n_valid) ? eff_k : n_valid;
   float sum_w = 0.0f;
   for (int32_t i = 0; i < n_cand; ++i) {
-    float w = expf((s_val[i] - max_v) * inv_t);
+    float w = (pre_exp != nullptr) ? pre_exp[i]
+                                   : expf((s_val[i] - max_v) * inv_t);
     if (min_p > 0.0f && i > 0 && w < min_p) w = 0.0f;
     s_prob[i] = w;
     sum_w += w;
@@ -1062,6 +1098,7 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
   __shared__ float s_val[128];
   __shared__ int32_t s_id[128];
   __shared__ float s_prob[64];
+  __shared__ float s_exp[64];
   __shared__ int32_t s_by_id[kMaxTopK];
   __shared__ float s_lse, s_probe;
   __shared__ bool s_has_lse;
@@ -1086,9 +1123,15 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
   const int32_t limit = (top_k > 0 && top_k < a.k) ? top_k : a.k;
   // Filtering and top logprobs use descending score order. For the draw,
   // traverse the CDF in token ID order just like the full-vocabulary kernel.
-  // Otherwise adding an unrestricted neighbor changes a seeded bounded row.
+  // Compute exact `expf((s_val[i] - max_v) * inv_t)` in parallel across `tid < limit`
+  // so thread 0 never serializes 32+ IEEE `expf` evaluations!
   if (temp > 0.0f && limit > 1) {
     if (tid < limit) {
+      const float max_v = s_val[0];
+      const float inv_t = 1.0f / temp;
+      s_exp[tid] = (s_id[tid] >= 0 && isfinite(s_val[tid]))
+                       ? expf((s_val[tid] - max_v) * inv_t)
+                       : 0.0f;
       const int32_t id = s_id[tid];
       int32_t rank = 0;
       for (int32_t i = 0; i < limit; ++i) {
@@ -1102,11 +1145,17 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
   if (tid == 0) {
     const float top_p = (a.top_ps != nullptr) ? __ldg(a.top_ps + row) : 1.0f;
     const float min_p = (a.min_ps != nullptr) ? __ldg(a.min_ps + row) : 0.0f;
+    const bool need_lse =
+        (a.out_global_lse != nullptr) ||
+        (a.out_token_logprobs != nullptr) ||
+        (a.top_logprobs_n > 0 && a.out_top_logprob_vals != nullptr);
+    const float* pre_exp = (temp > 0.0f && limit > 1) ? s_exp : nullptr;
 
     float lse_eff = -INFINITY;
     int32_t n_valid = 0, kept = 0;
     compute_filtered_probs_t0(s_val, s_id, s_prob, a.k, temp, top_p, top_k,
-                              min_p, s_lse, s_has_lse, lse_eff, n_valid, kept);
+                              min_p, s_lse, s_has_lse, lse_eff, n_valid, kept,
+                              pre_exp, need_lse);
     if (a.out_global_lse != nullptr) a.out_global_lse[row] = lse_eff;
 
     const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;

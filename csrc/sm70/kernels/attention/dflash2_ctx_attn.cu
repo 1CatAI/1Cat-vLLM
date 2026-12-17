@@ -285,7 +285,7 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
       for (int32_t i = 0; i < 8; ++i) {
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (base != nullptr && kb + i * 2 + ld_r0 < k_tile_end) {
-          v = __ldg(reinterpret_cast<const uint4*>(base + (i * 2) * s_tok));
+          v = __ldcs(reinterpret_cast<const uint4*>(base + (i * 2) * s_tok));
         }
         *reinterpret_cast<uint4*>(&smem.loop.kvs[warp][i * 2 + ld_r0][ld_c8]) =
             v;
@@ -303,7 +303,7 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
           if (blk >= 0 && blk < a.bt_cols) {
             const int32_t p = __ldg(bt + blk);
             if (p >= 0) {
-              v = __ldg(reinterpret_cast<const uint4*>(
+              v = __ldcs(reinterpret_cast<const uint4*>(
                   cache_h + static_cast<int64_t>(p) * s_blk + off * s_tok +
                   ld_c8));
             }

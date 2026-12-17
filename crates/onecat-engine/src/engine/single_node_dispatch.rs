@@ -401,6 +401,7 @@ pub(super) fn dispatch_work(
                 out_state_slots: scheduled_mtp.round.out_state_slots.clone(),
                 mtp_seq_slots: std::mem::take(&mut scheduled_mtp.round.mtp_seq_slots),
                 materialize_logits: scheduled_mtp.round.materialize_logits,
+                verify_topk_k: scheduled_mtp.round.verify_topk_k,
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
             };
             let dispatch = Arc::new(MtpRoundDispatch {
@@ -475,8 +476,12 @@ impl RoundWakePacer {
         }
         if self.samples == 0 || dur_us < self.ema_us * 0.5 || dur_us > self.ema_us * 1.5 {
             self.ema_us = dur_us;
+        } else if dur_us < self.ema_us {
+            // Fast lower-envelope tracking so faster rounds never miss the spin window and trigger
+            // dual-socket futex + C-state wakeup skew across TP ranks.
+            self.ema_us = self.ema_us * 0.20 + dur_us * 0.80;
         } else {
-            self.ema_us = self.ema_us * 0.70 + dur_us * 0.30;
+            self.ema_us = self.ema_us * 0.90 + dur_us * 0.10;
         }
         self.samples = self.samples.saturating_add(1);
     }
@@ -492,8 +497,8 @@ impl RoundWakePacer {
             Err(std_mpsc::TryRecvError::Disconnected) => return Err(std_mpsc::RecvError),
             Err(std_mpsc::TryRecvError::Empty) => {}
         }
-        if self.samples >= 2 && (PACE_MIN_US..=PACE_MAX_US).contains(&self.ema_us) {
-            let lead_us = (self.ema_us * 0.06).clamp(350.0, 600.0) as u64;
+        if self.samples >= 1 && (PACE_MIN_US..=PACE_MAX_US).contains(&self.ema_us) {
+            let lead_us = (self.ema_us * 0.25).clamp(1_200.0, 2_000.0) as u64;
             let target_us = self.ema_us as u64;
             let sleep_us = target_us.saturating_sub(elapsed_us.saturating_add(lead_us));
             if sleep_us >= 150 {
@@ -505,7 +510,7 @@ impl RoundWakePacer {
                     Err(std_mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
-            return spin_then_recv(rx, lead_us + 250);
+            return spin_then_recv(rx, lead_us + 2_000);
         }
         if immediate_spin {
             return spin_then_recv(rx, WORKER_IMMEDIATE_SPIN_US);

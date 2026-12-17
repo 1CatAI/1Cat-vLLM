@@ -257,24 +257,6 @@ __device__ __forceinline__ void dcp_pv_accumulate_d256(
   }
 }
 
-// 256-thread 2-CTA/SM (16 warps/SM) BM=64 BN=16 SMEM for sparse Split-K decode (<= 48 KiB).
-struct __align__(16) DcpHmmaD256Bn16Smem {
-  __half s_q[64][256];         // 32,768 B (swizzle_c4)
-  __half s_kv[16][256];        //  8,192 B (swizzle_c4, 1 page = 16 KV tokens)
-  __half s_p[64][20];          //  2,560 B (stride 20 = 0 bank conflicts for LDS.64)
-  int64_t s_slot_head[2][16];  //    256 B (double-buffered for L2 prefetch)
-  int32_t s_kv_pos[2][16];     //    128 B
-  float s_ks[2][16];           //    128 B
-  float s_vs[2][16];           //    128 B
-  int32_t s_q_hi[64];          //    256 B
-  uint8_t s_row_tok_bit[64];   //     64 B
-  uint8_t s_valid[2][16];      //     32 B
-  uint8_t s_blk_msk[2];        //      2 B
-};  // Total <= 44.6 KiB (<= 48 KiB -> 2 CTAs/SM at 96 KiB SMEM carveout on SM70)
-
-static_assert(sizeof(DcpHmmaD256Bn16Smem) <= 49152u,
-              "DcpHmmaD256Bn16Smem must fit in 48 KiB for 2 CTAs/SM on SM70");
-
 // 512-thread (16 warps/SM) Split-D 2x128 BM=64 BN=64 (4 pages/tile) SMEM for
 // sparse union prefill (<= 96 KiB dynamic SMEM on SM70).
 struct __align__(16) DcpSparsePrefillD256Bm64Bn64Smem {
@@ -317,6 +299,7 @@ template <OnecatKvCodec kCodec>
 struct DcpKvPrefillBuf {
   uint4 r0, r1;
 
+  template <bool kStream = false>
   __device__ __forceinline__ void load(const void* __restrict__ cache,
                                        const int64_t* __restrict__ s_slot_head,
                                        const uint8_t* __restrict__ s_valid,
@@ -325,14 +308,13 @@ struct DcpKvPrefillBuf {
     const int32_t row0 = (wid << 1) | (lane >> 4), row1 = row0 + 32;
     const int32_t col = (lane & 15) << 4;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-    r0 = s_valid[row0]
-             ? __ldg(reinterpret_cast<const uint4*>(
-                   base + (s_slot_head[row0] << 8) + col))
-             : z4;
-    r1 = s_valid[row1]
-             ? __ldg(reinterpret_cast<const uint4*>(
-                   base + (s_slot_head[row1] << 8) + col))
-             : z4;
+    auto ld = [&](int32_t r) -> uint4 {
+      if (!s_valid[r]) return z4;
+      const uint4* p = reinterpret_cast<const uint4*>(base + (s_slot_head[r] << 8) + col);
+      return kStream ? __ldcs(p) : __ldg(p);
+    };
+    r0 = ld(row0);
+    r1 = ld(row1);
   }
 
   static __device__ __forceinline__ uint2 unpack_word(uint32_t w) {
@@ -378,6 +360,7 @@ template <>
 struct DcpKvPrefillBuf<ONECAT_KV_FP16> {
   uint4 r0, r1, r2, r3;
 
+  template <bool kStream = false>
   __device__ __forceinline__ void load(const void* __restrict__ cache,
                                        const int64_t* __restrict__ s_slot_head,
                                        const uint8_t* __restrict__ s_valid,
@@ -386,9 +369,9 @@ struct DcpKvPrefillBuf<ONECAT_KV_FP16> {
     const int32_t col = lane << 3;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
     auto ld = [&](int32_t r) -> uint4 {
-      return s_valid[r] ? __ldg(reinterpret_cast<const uint4*>(
-                              base + (s_slot_head[r] << 8) + col))
-                        : z4;
+      if (!s_valid[r]) return z4;
+      const uint4* p = reinterpret_cast<const uint4*>(base + (s_slot_head[r] << 8) + col);
+      return kStream ? __ldcs(p) : __ldg(p);
     };
     r0 = ld(wid + 0);
     r1 = ld(wid + 16);
@@ -424,6 +407,7 @@ template <>
 struct DcpKvPrefillBuf<ONECAT_KV_TQ4_NC> {
   uint2 r0, r1;
 
+  template <bool kStream = false>
   __device__ __forceinline__ void load(const void* __restrict__ cache,
                                        const int64_t* __restrict__ s_slot_head,
                                        const uint8_t* __restrict__ s_valid,
@@ -432,14 +416,13 @@ struct DcpKvPrefillBuf<ONECAT_KV_TQ4_NC> {
     const int32_t row0 = (wid << 1) | (lane >> 4), row1 = row0 + 32;
     const int32_t col = (lane & 15) << 3;
     const uint2 z2 = make_uint2(0u, 0u);
-    r0 = s_valid[row0]
-             ? __ldg(reinterpret_cast<const uint2*>(
-                   base + (s_slot_head[row0] << 7) + col))
-             : z2;
-    r1 = s_valid[row1]
-             ? __ldg(reinterpret_cast<const uint2*>(
-                   base + (s_slot_head[row1] << 7) + col))
-             : z2;
+    auto ld = [&](int32_t r) -> uint2 {
+      if (!s_valid[r]) return z2;
+      const uint2* p = reinterpret_cast<const uint2*>(base + (s_slot_head[r] << 7) + col);
+      return kStream ? __ldcs(p) : __ldg(p);
+    };
+    r0 = ld(row0);
+    r1 = ld(row1);
   }
 
   static __device__ __forceinline__ void unpack_store_row(
@@ -890,6 +873,8 @@ __global__ __launch_bounds__(256, 4) void dcp_splitk_reduce_kernel(
 }
 
 OnecatStatus launch_dcp_sparse_hmma_d256(
-    const OnecatDcpPagedLseDesc* d, int dev_id, cudaStream_t cu_stream);
+    const OnecatDcpPagedLseDesc* d, int dev_id, cudaStream_t cu_stream,
+    const void** out_split_o = nullptr, const float** out_split_lse = nullptr,
+    int32_t* out_num_splits = nullptr);
 
 }  // namespace onecat::dcp_detail

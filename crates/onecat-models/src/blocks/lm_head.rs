@@ -228,6 +228,17 @@ impl UnifiedLmHead {
         self.vocab_owned() && (self.tp_size == 1 || comm.is_none_or(|c| c.has_device_comm()))
     }
 
+    #[inline]
+    pub fn can_capture_qpn8_topk(&self, comm: Option<&Comm>) -> bool {
+        self.can_capture_argmax(comm)
+            && self.qpn8_target.is_some()
+            && self.weight.as_fp16_ptr().is_some()
+            && self.vocab_local >= 32
+            && (self.vocab_local % 32) == 0
+            && self.hidden_size >= 128
+            && (self.hidden_size % 128) == 0
+    }
+
     /// Returns the already-initialized TP4 NVLink P2P-LL handle, if probed and available.
     #[inline]
     pub fn p2p_ll_handle(&self) -> Option<&P2pLlHandle> {

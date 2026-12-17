@@ -132,6 +132,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
             out_state_slots: vec![1; 5],
             mtp_seq_slots: vec![0],
             materialize_logits: false,
+            verify_topk_k: 0,
             rope_pos_deltas: Vec::new(),
         },
         bucket: Some(1),

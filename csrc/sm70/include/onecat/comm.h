@@ -113,6 +113,25 @@ OnecatStatus onecat_comm_pair_exchange(OnecatComm comm, const void* send_buf,
                                        size_t nbytes, int32_t peer_rank,
                                        OnecatStream stream);
 
+// 1-hop fused LL NVLink pair exchange of `(O_fp16, LSE_fp32)` + exact FP32
+// 2-shard LSE combine + optional `q_gate` sigmoid epilogue (SM70 DCP=2).
+// Returns `ONECAT_ERR_UNSUPPORTED` when device P2P is unavailable or geometry
+// exceeds the LL mailbox capacity so callers fall back cleanly.
+OnecatStatus onecat_comm_pair_dcp_lse_combine_fp16(
+    OnecatComm comm, const void* send_o, const float* send_lse,
+    const void* self_o, const float* self_lse, const void* q_gate,
+    void* output, int32_t total_rows, int32_t head_dim, int32_t peer_rank,
+    OnecatStream stream);
+
+// 1-hop fused LL NVLink DCP=2 Split-K reduce + pair exchange + exact FP32 LSE
+// combine + optional `q_gate` sigmoid epilogue (`head_dim == 256`, `<= 80` splits).
+OnecatStatus onecat_comm_pair_dcp_splitk_reduce_combine_fp16(
+    OnecatComm comm, const void* split_o, const float* split_lse,
+    const void* send_o, const float* send_lse, const void* self_o,
+    const float* self_lse, const void* q_gate, void* output, int32_t num_tokens,
+    int32_t local_q_heads, int32_t head_dim, int32_t num_splits,
+    int32_t self_sub, int32_t peer_rank, OnecatStream stream);
+
 // Point-to-point Send/Recv (for multi-node PP4xTP4 over 56G FDR IB).
 OnecatStatus onecat_comm_send(OnecatComm comm, const void* buf, size_t nbytes,
                               int32_t peer_rank, OnecatStream stream);

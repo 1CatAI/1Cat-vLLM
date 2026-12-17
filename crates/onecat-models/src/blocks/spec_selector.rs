@@ -233,7 +233,7 @@ impl SpecCandidateSelector {
         {
             let mut row_off = 0usize;
             while row_off < total_rows {
-                let chunk = (total_rows - row_off).min(64);
+                let chunk = (total_rows - row_off).min(256);
                 ops_lm_head::lm_head_int4_qpn4_topk_sm70(
                     &OnecatLmHeadQpnDesc {
                         input: mask_hidden.byte_add(row_off * h_bytes).as_ptr(),

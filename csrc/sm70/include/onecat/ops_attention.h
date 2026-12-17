@@ -729,6 +729,11 @@ OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
                                        const OnecatDcpPagedLseDesc* desc,
                                        OnecatStream stream);
 
+OnecatStatus onecat_attn_dcp_paged_lse_defer_splitk(
+    OnecatSession sess, const OnecatDcpPagedLseDesc* desc,
+    const void** out_split_o, const float** out_split_lse,
+    int32_t* out_num_splits, OnecatStream stream);
+
 typedef struct OnecatDcpLseCombineDesc {
   const void* out_partials;       // Shard 0 FP16 [num_tokens, num_q_heads, head_dim]
   const float* lse_partials;      // Shard 0 FP32 [num_tokens, num_q_heads]

@@ -879,7 +879,13 @@ inline void dcp_ensure_hmma_smem(int dev_id) {
 
 template <int kHeadDim, OnecatKvCodec kCodec>
 OnecatStatus dispatch_dcp_paged_lse(const OnecatDcpPagedLseDesc* d, int dev_id,
-                                    cudaStream_t cu_stream) {
+                                    cudaStream_t cu_stream,
+                                    const void** out_split_o,
+                                    const float** out_split_lse,
+                                    int32_t* out_num_splits) {
+  if (out_split_o != nullptr) *out_split_o = nullptr;
+  if (out_split_lse != nullptr) *out_split_lse = nullptr;
+  if (out_num_splits != nullptr) *out_num_splits = 0;
   const int32_t dcp_mask = d->dcp_size - 1;
   const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
   const int64_t rows_per_sub =
@@ -909,7 +915,8 @@ OnecatStatus dispatch_dcp_paged_lse(const OnecatDcpPagedLseDesc* d, int dev_id,
         (d->max_q_len >= 1) && (d->topk_num_pages <= 256);
     if (sparse_hmma_ok) {
       const OnecatStatus sp_st =
-          onecat::dcp_detail::launch_dcp_sparse_hmma_d256(d, dev_id, cu_stream);
+          onecat::dcp_detail::launch_dcp_sparse_hmma_d256(
+              d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
       if (sp_st != ONECAT_ERR_UNSUPPORTED) {
         return sp_st;
       }
@@ -1068,18 +1075,24 @@ OnecatStatus dispatch_dcp_paged_lse(const OnecatDcpPagedLseDesc* d, int dev_id,
 
 template <int kHeadDim>
 OnecatStatus dispatch_dcp_codec(const OnecatDcpPagedLseDesc* d, int dev_id,
-                                cudaStream_t cu_stream) {
+                                cudaStream_t cu_stream,
+                                const void** out_split_o,
+                                const float** out_split_lse,
+                                int32_t* out_num_splits) {
   switch (d->kv_codec) {
     case ONECAT_KV_FP16:
-      return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_FP16>(d, dev_id, cu_stream);
+      return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_FP16>(
+          d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
     case ONECAT_KV_FP8_E4M3:
-      return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_FP8_E4M3>(d, dev_id, cu_stream);
+      return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_FP8_E4M3>(
+          d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          d, dev_id, cu_stream);
+          d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
     case ONECAT_KV_TQ4_NC:
       if constexpr (kHeadDim == 256) {
-        return dispatch_dcp_paged_lse<256, ONECAT_KV_TQ4_NC>(d, dev_id, cu_stream);
+        return dispatch_dcp_paged_lse<256, ONECAT_KV_TQ4_NC>(
+            d, dev_id, cu_stream, out_split_o, out_split_lse, out_num_splits);
       }
       onecat::detail::set_last_error(
           "onecat_attn_dcp_paged_lse: ONECAT_KV_TQ4_NC requires head_dim==256");
@@ -1095,9 +1108,13 @@ OnecatStatus dispatch_dcp_codec(const OnecatDcpPagedLseDesc* d, int dev_id,
 
 extern "C" {
 
-OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
-                                       const OnecatDcpPagedLseDesc* desc,
-                                       OnecatStream stream) {
+OnecatStatus onecat_attn_dcp_paged_lse_defer_splitk(
+    OnecatSession sess, const OnecatDcpPagedLseDesc* desc,
+    const void** out_split_o, const float** out_split_lse,
+    int32_t* out_num_splits, OnecatStream stream) {
+  if (out_split_o != nullptr) *out_split_o = nullptr;
+  if (out_split_lse != nullptr) *out_split_lse = nullptr;
+  if (out_num_splits != nullptr) *out_num_splits = 0;
   if (desc == nullptr || desc->q == nullptr || desc->k_cache == nullptr ||
       desc->v_cache == nullptr || desc->block_table == nullptr ||
       desc->seq_lens == nullptr || desc->query_start_loc == nullptr ||
@@ -1127,16 +1144,26 @@ OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   switch (desc->head_dim) {
     case 64:
-      return dispatch_dcp_codec<64>(desc, target_dev, cu_stream);
+      return dispatch_dcp_codec<64>(desc, target_dev, cu_stream, out_split_o,
+                                    out_split_lse, out_num_splits);
     case 128:
-      return dispatch_dcp_codec<128>(desc, target_dev, cu_stream);
+      return dispatch_dcp_codec<128>(desc, target_dev, cu_stream, out_split_o,
+                                     out_split_lse, out_num_splits);
     case 256:
-      return dispatch_dcp_codec<256>(desc, target_dev, cu_stream);
+      return dispatch_dcp_codec<256>(desc, target_dev, cu_stream, out_split_o,
+                                     out_split_lse, out_num_splits);
     default:
       onecat::detail::set_last_error(
           "onecat_attn_dcp_paged_lse: supported head_dim values are 64, 128, 256");
       return ONECAT_ERR_UNSUPPORTED;
   }
+}
+
+OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
+                                       const OnecatDcpPagedLseDesc* desc,
+                                       OnecatStream stream) {
+  return onecat_attn_dcp_paged_lse_defer_splitk(sess, desc, nullptr, nullptr,
+                                                nullptr, stream);
 }
 
 }  // extern "C"

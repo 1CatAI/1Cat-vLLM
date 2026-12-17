@@ -91,9 +91,7 @@ impl ContinuousScheduler {
                 .ensure_slots_into(seq_id, base_len, k1, &mut verify_slot_mapping)
                 .is_err()
             {
-                for s in out_state_slots {
-                    self.free_gdn_slots.push_back(s);
-                }
+                self.free_gdn_slots.extend(out_state_slots);
                 return None;
             }
             if !self.kv_pool.last_evicted_hashes().is_empty() {
@@ -101,9 +99,7 @@ impl ContinuousScheduler {
             }
             for _ in 0..k1 {
                 let Some(slot) = self.free_gdn_slots.pop_front() else {
-                    for s in out_state_slots {
-                        self.free_gdn_slots.push_back(s);
-                    }
+                    self.free_gdn_slots.extend(out_state_slots);
                     return None;
                 };
                 out_state_slots.push(slot);
@@ -226,6 +222,18 @@ impl ContinuousScheduler {
                 .collect();
             (samp, sds)
         };
+        let verify_topk_k = i32::from(
+            !all_pure_greedy
+                && penalty_csr.is_none()
+                && token_masks.is_empty()
+                && !sampling.is_empty()
+                && sampling.iter().all(|p| {
+                    (p.is_greedy() || (1..=32).contains(&p.top_k))
+                        && !p.logprobs
+                        && p.top_logprobs == 0
+                        && p.logit_bias.is_empty()
+                }),
+        ) * 32;
         Some(ScheduledMtpRound {
             round: MtpRoundInput {
                 num_seqs: num_seqs as i32,
@@ -240,6 +248,7 @@ impl ContinuousScheduler {
                 out_state_slots,
                 mtp_seq_slots,
                 materialize_logits: !all_pure_greedy,
+                verify_topk_k,
                 rope_pos_deltas,
             },
             seq_ids,

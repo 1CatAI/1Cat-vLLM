@@ -107,7 +107,14 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled) else {
             return false;
         };
-        if !self.has_active_lane_jobs() || !self.running.iter().any(|s| !s.is_prefilling()) {
+        if !self.has_active_lane_jobs() {
+            return false;
+        }
+        // Hold cold multi-chunk pure-text prompts in `waiting` while the Prefill Lane is active
+        // AND either active decoders need a stall-free Main Path OR Main Path is completely empty
+        // (keeping staggered pure-prefill bursts at Full 80-SM lane speed without 48P/32D splits).
+        let has_decoders = self.running.iter().any(|s| !s.is_prefilling());
+        if !has_decoders && !self.running.is_empty() {
             return false;
         }
         let prompt_len = req.prompt_tokens.len();

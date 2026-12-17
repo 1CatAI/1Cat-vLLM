@@ -218,44 +218,112 @@ impl DcpAttentionState {
         let out_base = DeviceMutPtr::from_buf(&self.d_o_lse_send);
         let lse_base = DeviceMutPtr::from_buf_offset(&self.d_o_lse_send, o_slice_bytes);
 
-        ops_attn::attn_dcp_paged_lse(
-            sess,
-            &OnecatDcpPagedLseDesc {
-                q: q_group.as_ptr(),
-                k_cache: kv.k_cache.as_ptr(),
-                v_cache: kv.v_cache.as_ptr(),
-                k_scales: ks.as_typed_ptr::<f32>(),
-                v_scales: vs.as_typed_ptr::<f32>(),
-                block_table: args.block_table.as_typed_ptr::<i32>(),
-                topk_pages: args.topk_pages.as_typed_ptr::<i32>(),
-                seq_lens: args.seq_lens.as_typed_ptr::<i32>(),
-                query_start_loc: args.query_start_loc.as_typed_ptr::<i32>(),
-                query_positions: args.query_positions.as_typed_ptr::<i32>(),
-                out_local: out_base.as_mut_ptr(),
-                lse_local: lse_base.as_typed_mut_ptr::<f32>(),
-                workspace: args.workspace.as_mut_ptr(),
-                workspace_bytes: args.workspace_bytes,
-                peer_stride_bytes: slot_bytes as i64,
-                num_seqs: args.num_seqs,
-                num_tokens: args.num_tokens,
-                max_q_len: args.max_q_len,
-                max_kv_len: args.max_kv_len,
-                max_blocks_per_seq: args.max_blocks_per_seq,
-                topk_num_pages: args.topk_num_pages,
-                dcp_size: self.dcp_size as i32,
-                dcp_rank: self.dcp_rank as i32,
-                virtual_dummy_block: args.kv_arena.dummy_block,
-                phys_dummy_block: args.kv_arena.phys_dummy_block,
-                local_q_heads: self.local_q_heads,
-                num_kv_heads: args.kv_arena.local_kv_heads,
-                head_dim: self.head_dim,
-                block_size: args.kv_arena.block_size,
-                softmax_scale: args.softmax_scale,
-                kv_codec: args.kv_arena.kv_codec,
-                is_causal: args.is_causal,
-            },
-            stream,
-        )?;
+        let desc = OnecatDcpPagedLseDesc {
+            q: q_group.as_ptr(),
+            k_cache: kv.k_cache.as_ptr(),
+            v_cache: kv.v_cache.as_ptr(),
+            k_scales: ks.as_typed_ptr::<f32>(),
+            v_scales: vs.as_typed_ptr::<f32>(),
+            block_table: args.block_table.as_typed_ptr::<i32>(),
+            topk_pages: args.topk_pages.as_typed_ptr::<i32>(),
+            seq_lens: args.seq_lens.as_typed_ptr::<i32>(),
+            query_start_loc: args.query_start_loc.as_typed_ptr::<i32>(),
+            query_positions: args.query_positions.as_typed_ptr::<i32>(),
+            out_local: out_base.as_mut_ptr(),
+            lse_local: lse_base.as_typed_mut_ptr::<f32>(),
+            workspace: args.workspace.as_mut_ptr(),
+            workspace_bytes: args.workspace_bytes,
+            peer_stride_bytes: slot_bytes as i64,
+            num_seqs: args.num_seqs,
+            num_tokens: args.num_tokens,
+            max_q_len: args.max_q_len,
+            max_kv_len: args.max_kv_len,
+            max_blocks_per_seq: args.max_blocks_per_seq,
+            topk_num_pages: args.topk_num_pages,
+            dcp_size: self.dcp_size as i32,
+            dcp_rank: self.dcp_rank as i32,
+            virtual_dummy_block: args.kv_arena.dummy_block,
+            phys_dummy_block: args.kv_arena.phys_dummy_block,
+            local_q_heads: self.local_q_heads,
+            num_kv_heads: args.kv_arena.local_kv_heads,
+            head_dim: self.head_dim,
+            block_size: args.kv_arena.block_size,
+            softmax_scale: args.softmax_scale,
+            kv_codec: args.kv_arena.kv_codec,
+            is_causal: args.is_causal,
+        };
+        let total_rows = args.num_tokens * self.local_q_heads;
+        let can_fused_splitk = self.dcp_size == 2
+            && self.head_dim == 256
+            && total_rows <= 384
+            && ((args.output.as_mut_ptr() as usize) & 15) == 0
+            && ((args.q_gate.as_ptr() as usize) & 15) == 0
+            && ops_comm::DirectPushMailbox::query(comm_ref).is_some();
+        let deferred_splitk = if can_fused_splitk {
+            ops_attn::attn_dcp_paged_lse_defer_splitk(sess, &desc, stream)?
+        } else {
+            ops_attn::attn_dcp_paged_lse(sess, &desc, stream)?;
+            None
+        };
+
+        if self.dcp_size == 2 {
+            let peer_sub = 1 - self.dcp_rank;
+            let peer_rank = (self.group_base_rank + peer_sub) as i32;
+            let loc_off = self.dcp_rank * slot_bytes;
+            let peer_off = peer_sub * slot_bytes;
+            if let Some((split_o, split_lse, num_splits)) = deferred_splitk {
+                ops_comm::pair_dcp_splitk_reduce_combine_fp16(
+                    comm_ref,
+                    &ops_comm::PairDcpSplitkCombineArgs {
+                        split_o,
+                        split_lse,
+                        send_o: DevicePtr::from_buf_offset(&self.d_o_lse_send, peer_off),
+                        send_lse: DevicePtr::from_buf_offset(
+                            &self.d_o_lse_send,
+                            peer_off + o_slice_bytes,
+                        ),
+                        self_o: DevicePtr::from_buf_offset(&self.d_o_lse_send, loc_off),
+                        self_lse: DevicePtr::from_buf_offset(
+                            &self.d_o_lse_send,
+                            loc_off + o_slice_bytes,
+                        ),
+                        q_gate: args.q_gate,
+                        output: args.output,
+                        num_tokens: args.num_tokens,
+                        local_q_heads: self.local_q_heads,
+                        head_dim: self.head_dim,
+                        num_splits,
+                        self_sub: self.dcp_rank as i32,
+                        peer_rank,
+                    },
+                    stream,
+                )?;
+                return Ok(());
+            }
+            if ops_comm::try_pair_dcp_lse_combine_fp16(
+                comm_ref,
+                &ops_comm::PairDcpLseCombineArgs {
+                    send_o: DevicePtr::from_buf_offset(&self.d_o_lse_send, peer_off),
+                    send_lse: DevicePtr::from_buf_offset(
+                        &self.d_o_lse_send,
+                        peer_off + o_slice_bytes,
+                    ),
+                    self_o: DevicePtr::from_buf_offset(&self.d_o_lse_send, loc_off),
+                    self_lse: DevicePtr::from_buf_offset(
+                        &self.d_o_lse_send,
+                        loc_off + o_slice_bytes,
+                    ),
+                    q_gate: args.q_gate,
+                    output: args.output,
+                    total_rows,
+                    head_dim: self.head_dim,
+                    peer_rank,
+                },
+                stream,
+            )? {
+                return Ok(());
+            }
+        }
 
         let (o0, l0, peer_o, peer_l, stride) = if self.dcp_size == 2 {
             let peer_sub = 1 - self.dcp_rank;

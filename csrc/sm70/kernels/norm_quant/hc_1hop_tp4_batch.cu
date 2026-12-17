@@ -126,7 +126,10 @@ __global__ __launch_bounds__(256, 2) void hcx_h2048_m_batch_1hop_w8_kernel(
   };
 
   // ---- Stage 0 & 1a: Optional K=1024 QPN8 out_proj + bulk AR push ----
+  // Reuse each out_proj weight load across RG_BLK row groups (M16: 1 load,
+  // M32: 1 load, M64: 2 loads) while keeping 2 CTAs/SM & 0B lmem on Volta.
   if constexpr (QPN8_MODE == 1) {
+    constexpr int RG_BLK = (M_TILE <= 16) ? 2 : 4;
     sh.s0.oscale_f[warp][lane] = __half2float(
         __ldg(a.oproj_scales + static_cast<size_t>(warp) * HD_T + col));
     const uint4* const code_ptr =
@@ -134,12 +137,17 @@ __global__ __launch_bounds__(256, 2) void hcx_h2048_m_batch_1hop_w8_kernel(
     const int g_base = warp * 8;
     __syncthreads();
 #pragma unroll 1
-    for (int rg = 0; rg < num_rg; ++rg) {
-      const int r_glob = rg * 8 + r8;
-      const half* const ox_row =
-          (r_glob < M) ? (a.p0 + static_cast<size_t>(r_glob) * 1024) : nullptr;
-      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int rg_base = 0; rg_base < num_rg; rg_base += RG_BLK) {
+      float acc[RG_BLK][8];
 #pragma unroll
+      for (int b = 0; b < RG_BLK; ++b) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[b][k] = 0.0f;
+      }
+      const int row0 = rg_base * 8 + r8;
+      const int rem_rows = M - row0;
+      const half* const ox_base = a.p0 + static_cast<size_t>(row0) * 1024 + g_base * 16;
+#pragma unroll 2
       for (int step = 0; step < 8; ++step) {
         const uint4 pc =
             __ldcs(code_ptr + static_cast<size_t>(g_base + step) * 32);
@@ -147,47 +155,56 @@ __global__ __launch_bounds__(256, 2) void hcx_h2048_m_batch_1hop_w8_kernel(
         hcx_int8x8_to_half2x4(make_uint2(pc.x, pc.y), bw + 0);
         hcx_int8x8_to_half2x4(make_uint2(pc.z, pc.w), bw + 4);
         const uint32_t* const B = reinterpret_cast<const uint32_t*>(bw);
-        uint4 a01 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 a23 = make_uint4(0u, 0u, 0u, 0u);
-        if (ox_row) {
-          a01 = __ldg(
-              reinterpret_cast<const uint4*>(ox_row + (g_base + step) * 16));
-          a23 = __ldg(reinterpret_cast<const uint4*>(ox_row +
-                                                     (g_base + step) * 16 + 8));
-        }
-        hcx_mma(acc, a01.x, a01.y, B[0], B[1]);
-        hcx_mma(acc, a01.z, a01.w, B[2], B[3]);
-        hcx_mma(acc, a23.x, a23.y, B[4], B[5]);
-        hcx_mma(acc, a23.z, a23.w, B[6], B[7]);
-      }
-      store_mma_f2(&sh.s0.o_part[warp][0][0], acc);
-      __syncthreads();
-      const int m_row = rg * 8 + warp;
-      uint16_t loc_bits = 0u;
-      if (m_row < M) {
-        float sum = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-          sum = fmaf(sh.s0.o_part[k][warp][lane], sh.s0.oscale_f[k][lane], sum);
+        for (int b = 0; b < RG_BLK; ++b) {
+          uint4 a01 = make_uint4(0u, 0u, 0u, 0u);
+          uint4 a23 = make_uint4(0u, 0u, 0u, 0u);
+          if (b * 8 < rem_rows) {
+            const half* const ox =
+                ox_base + static_cast<size_t>(b) * 8192 + step * 16;
+            a01 = __ldg(reinterpret_cast<const uint4*>(ox));
+            a23 = __ldg(reinterpret_cast<const uint4*>(ox + 8));
+          }
+          hcx_mma(acc[b], a01.x, a01.y, B[0], B[1]);
+          hcx_mma(acc[b], a01.z, a01.w, B[2], B[3]);
+          hcx_mma(acc[b], a23.x, a23.y, B[4], B[5]);
+          hcx_mma(acc[b], a23.z, a23.w, B[6], B[7]);
         }
-        const half loc_h =
-            __float2half_rn(fminf(fmaxf(sum, -65504.0f), 65504.0f));
-        s_xn[m_row][lane] = loc_h;
-        loc_bits = hcx_escape_sentinel_u16(__half_as_ushort(loc_h));
       }
-      sh.s0.s_ar_rg[warp][lane] = loc_bits;
-      __syncwarp();
-      if (m_row < M && lane < 4) {
-        const uint4 av =
-            reinterpret_cast<const uint4*>(&sh.s0.s_ar_rg[warp][0])[lane];
-        const size_t off = ar_poff +
-                           (static_cast<size_t>(rk) * NC_T + i) * 256u +
-                           static_cast<size_t>(m_row) * 4u + lane;
-        hcx_st_vol4(a.ar[p1] + off, av);
-        hcx_st_vol4(a.ar[p2] + off, av);
-        hcx_st_vol4(a.ar[p3] + off, av);
+#pragma unroll
+      for (int b = 0; b < RG_BLK; ++b) {
+        const int rg = rg_base + b;
+        if (rg >= num_rg) break;
+        store_mma_f2(&sh.s0.o_part[warp][0][0], acc[b]);
+        __syncthreads();
+        const int m_row = rg * 8 + warp;
+        uint16_t loc_bits = 0u;
+        if (m_row < M) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            sum =
+                fmaf(sh.s0.o_part[k][warp][lane], sh.s0.oscale_f[k][lane], sum);
+          }
+          const half loc_h =
+              __float2half_rn(fminf(fmaxf(sum, -65504.0f), 65504.0f));
+          s_xn[m_row][lane] = loc_h;
+          loc_bits = hcx_escape_sentinel_u16(__half_as_ushort(loc_h));
+        }
+        sh.s0.s_ar_rg[warp][lane] = loc_bits;
+        __syncwarp();
+        if (m_row < M && lane < 4) {
+          const uint4 av =
+              reinterpret_cast<const uint4*>(&sh.s0.s_ar_rg[warp][0])[lane];
+          const size_t off = ar_poff +
+                             (static_cast<size_t>(rk) * NC_T + i) * 256u +
+                             static_cast<size_t>(m_row) * 4u + lane;
+          hcx_st_vol4(a.ar[p1] + off, av);
+          hcx_st_vol4(a.ar[p2] + off, av);
+          hcx_st_vol4(a.ar[p3] + off, av);
+        }
+        __syncthreads();
       }
-      __syncthreads();
     }
   } else if constexpr (QPN8_MODE == 0) {
     for (int m_row = warp; m_row < M; m_row += 8) {

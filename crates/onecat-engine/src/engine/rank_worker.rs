@@ -24,7 +24,8 @@ use super::rank_worker_init::{
     query_used_vram, rank_worker_init,
 };
 use super::sampler::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
+    execute_pre_gathered_spec_rejection, execute_sparse_spec_rejection,
+    execute_sparse_spec_rejection_masked, sample_standard_step,
 };
 use super::types::{
     MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
@@ -446,44 +447,67 @@ fn execute_rank_mtp_round(
     }
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
     let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
-    let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
-        execute_sparse_spec_rejection(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    } else {
-        execute_sparse_spec_rejection_masked(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            &dispatch.token_masks,
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    };
+    let (counts, accepted_tokens, logprobs) =
+        if let Some((g_vals, g_ids, graph_rows, top_k)) = st.runner.verify_gathered_topk() {
+            execute_pre_gathered_spec_rejection(
+                &ctx.sess,
+                ctx.rank,
+                ctx.world_size,
+                sharded,
+                g_vals,
+                g_ids,
+                graph_rows,
+                top_k,
+                &mut st.sampler_bufs,
+                &drafts,
+                &dispatch.sampling,
+                n_seqs,
+                k1,
+                &dispatch.seeds,
+                stream,
+                |s| {
+                    st.runner
+                        .try_launch_async_mtp_sync(&ctx.sess, &st.graph_cache, s)
+                },
+            )?
+        } else if dispatch.token_masks.is_empty() {
+            execute_sparse_spec_rejection(
+                &ctx.sess,
+                ctx.rank,
+                ctx.world_size,
+                ctx.comm.as_ref(),
+                logits,
+                sharded,
+                &mut st.sampler_bufs,
+                &drafts,
+                &dispatch.sampling,
+                dispatch.penalty_csr.as_deref(),
+                n_seqs,
+                k1,
+                vocab_size,
+                &dispatch.seeds,
+                stream,
+            )?
+        } else {
+            execute_sparse_spec_rejection_masked(
+                &ctx.sess,
+                ctx.rank,
+                ctx.world_size,
+                ctx.comm.as_ref(),
+                logits,
+                sharded,
+                &mut st.sampler_bufs,
+                &drafts,
+                &dispatch.sampling,
+                dispatch.penalty_csr.as_deref(),
+                &dispatch.token_masks,
+                n_seqs,
+                k1,
+                vocab_size,
+                &dispatch.seeds,
+                stream,
+            )?
+        };
     let gpu_timing = super::telemetry::finish_rank_spec_timing(
         want_timing,
         st.runner.as_mut(),

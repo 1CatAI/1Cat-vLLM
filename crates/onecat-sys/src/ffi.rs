@@ -5826,6 +5826,37 @@ unsafe extern "C" {
         peer_rank: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_pair_dcp_lse_combine_fp16(
+        comm: OnecatComm,
+        send_o: *const c_void,
+        send_lse: *const f32,
+        self_o: *const c_void,
+        self_lse: *const f32,
+        q_gate: *const c_void,
+        output: *mut c_void,
+        total_rows: i32,
+        head_dim: i32,
+        peer_rank: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_pair_dcp_splitk_reduce_combine_fp16(
+        comm: OnecatComm,
+        split_o: *const c_void,
+        split_lse: *const f32,
+        send_o: *const c_void,
+        send_lse: *const f32,
+        self_o: *const c_void,
+        self_lse: *const f32,
+        q_gate: *const c_void,
+        output: *mut c_void,
+        num_tokens: i32,
+        local_q_heads: i32,
+        head_dim: i32,
+        num_splits: i32,
+        self_sub: i32,
+        peer_rank: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_send(
         comm: OnecatComm,
         buf: *const c_void,
@@ -6733,6 +6764,14 @@ unsafe extern "C" {
     pub fn onecat_attn_dcp_paged_lse(
         sess: OnecatSession,
         desc: *const OnecatDcpPagedLseDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_dcp_paged_lse_defer_splitk(
+        sess: OnecatSession,
+        desc: *const OnecatDcpPagedLseDesc,
+        out_split_o: *mut *const c_void,
+        out_split_lse: *mut *const f32,
+        out_num_splits: *mut i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_dcp_lse_combine(

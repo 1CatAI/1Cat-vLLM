@@ -112,6 +112,14 @@ impl Qwen4ExecView<'_> {
         let mut hc_mix_in_tap: Option<usize> = None;
 
         let df_uses_hyper_mean = sh.use_hc && sh.dflash2.as_ref().is_some_and(|df| !df.is_causal);
+        let mapped_kv_slots = if let Some(dcp) = self.dcp
+            && (layer_start..layer_end)
+                .any(|j| matches!(sh.layers[j].attn, Qwen4AttnBlock::FullOrQsa(_)))
+        {
+            dcp.map_slots(ptrs.slot_mapping, num_tokens, &sh.kv_arena, stream)?
+        } else {
+            ptrs.slot_mapping
+        };
         for i in layer_start..layer_end {
             if pacer.before_layer(i - layer_start)? {
                 if let Some(ple_scratch) = self.ple_scratch
@@ -302,6 +310,7 @@ impl Qwen4ExecView<'_> {
                     attn_in_ptr,
                     attn_out_dst,
                     ptrs,
+                    mapped_kv_slots,
                     num_seqs,
                     num_tokens,
                     max_q_len,
@@ -545,22 +554,23 @@ impl Qwen4ExecView<'_> {
     ) -> Result<()> {
         let sh = self.shared;
         let sc = self.scratch;
+        let dst = DeviceMutPtr::from_buf(if sh.use_hc {
+            &sc.d_hidden
+        } else {
+            &sc.d_residual
+        });
+        sh.vocab_embed.lookup_with_scratch(
+            comm,
+            token_ids_ptr,
+            dst,
+            self.d_embed_local_ids,
+            num_tokens,
+            stream,
+        )?;
+        if let Some(vision) = self.vision {
+            vision.scatter_if_pending(dst, num_tokens, stream)?;
+        }
         if sh.use_hc {
-            sh.vocab_embed.lookup_with_scratch(
-                comm,
-                token_ids_ptr,
-                DeviceMutPtr::from_buf(&sc.d_hidden),
-                self.d_embed_local_ids,
-                num_tokens,
-                stream,
-            )?;
-            if let Some(vision) = self.vision {
-                vision.scatter_if_pending(
-                    DeviceMutPtr::from_buf(&sc.d_hidden),
-                    num_tokens,
-                    stream,
-                )?;
-            }
             // Expand [T, H] -> [T, hc_count * H] (general `embed.repeat(1, hc_count)`)
             self.expand_single_to_hyper(
                 DevicePtr::from_buf(&sc.d_hidden),
@@ -571,21 +581,6 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         } else {
-            sh.vocab_embed.lookup_with_scratch(
-                comm,
-                token_ids_ptr,
-                DeviceMutPtr::from_buf(&sc.d_residual),
-                self.d_embed_local_ids,
-                num_tokens,
-                stream,
-            )?;
-            if let Some(vision) = self.vision {
-                vision.scatter_if_pending(
-                    DeviceMutPtr::from_buf(&sc.d_residual),
-                    num_tokens,
-                    stream,
-                )?;
-            }
             ops_hc::rms_norm_fp16(
                 &OnecatRmsNormDesc {
                     input: sc.d_residual.as_ptr(),
