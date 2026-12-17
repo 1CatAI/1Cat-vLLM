@@ -548,6 +548,7 @@ impl Qwen4MoeRank {
             &mut final_hc,
             use_hc,
             tp_size,
+            plan.nvlink_full_mesh,
             rank,
             hidden_size,
             hc_count,

@@ -164,8 +164,6 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
       }
     }
 
-    __threadfence_system();
-    __syncthreads();
     p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, WORLD_SIZE,
                                   gen);
 
@@ -251,8 +249,6 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
       }
     }
 
-    __threadfence_system();
-    __syncthreads();
     p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, WORLD_SIZE,
                                   gen);
 
@@ -402,8 +398,6 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
       }
     }
 
-    __threadfence_system();
-    __syncthreads();
     p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, WORLD_SIZE,
                                   gen);
 
@@ -512,8 +506,6 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
       }
     }
 
-    __threadfence_system();
-    __syncthreads();
     p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, WORLD_SIZE,
                                   gen);
 
@@ -860,8 +852,8 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
 
   // Fast path 1: Zero-barrier 1-stage sentinel-push fused AR+Residual+RMSNorm
   // for TP2/TP4 decode/MTP (M <= 64, total_elems <= 327,680, 16B aligned).
-  if (g.all_p2p && (W == 2 || W == 4) && can_vec16 && num_tokens <= 64 &&
-      total_elems <= kPushMaxElems) {
+  if (g.has_device_comm() && (W == 2 || W == 4) && can_vec16 &&
+      num_tokens <= 64 && total_elems <= kPushMaxElems) {
     detail::ScopedDevice sd(comm->device_id);
     ONECAT_CUDA_CHECK(sd.err);
 
@@ -880,7 +872,7 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
 
   // Fast path 2: Barrier-based fused P2P AR+Residual+RMSNorm (<= 16 CTAs so all
   // CTAs stay simultaneously resident even inside 16-SM Restricted Green Contexts).
-  if (g.all_p2p && num_tokens <= 16 &&
+  if (g.has_device_comm() && num_tokens <= 16 &&
       total_elems * sizeof(__half) <= kStageSlotBytes) {
     detail::ScopedDevice sd(comm->device_id);
     ONECAT_CUDA_CHECK(sd.err);
@@ -964,7 +956,7 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
     return ONECAT_OK;
   }
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->all_p2p) {
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   auto& g = *comm->p2p_group;

@@ -163,6 +163,7 @@ impl LmHeadTop1Policy {
 pub enum CommAccelPolicy {
     DirectPushArRmsNorm,
     P2pLl1Rtt,
+    PcieHostMappedLl,
     NcclRing,
     SingleGpu,
 }
@@ -172,6 +173,7 @@ impl CommAccelPolicy {
         match self {
             Self::DirectPushArRmsNorm => "direct_push_ar_rmsnorm",
             Self::P2pLl1Rtt => "p2p_ll_1rtt",
+            Self::PcieHostMappedLl => "pcie_host_mapped_ll",
             Self::NcclRing => "nccl_ring",
             Self::SingleGpu => "single_gpu",
         }
@@ -707,6 +709,15 @@ fn resolve_comm(
         return AccelDecision::fallback(CommAccelPolicy::SingleGpu, reason);
     }
     if !ctx.nvlink_full_mesh {
+        if ctx.is_sm70 {
+            return AccelDecision::active(
+                CommAccelPolicy::PcieHostMappedLl,
+                format!(
+                    "SM70 PCIe host-mapped zero-copy TP{} LL collectives (NVLink full-mesh absent; CUDA Graphs supported)",
+                    config.tp_size
+                ),
+            );
+        }
         return AccelDecision::fallback(
             CommAccelPolicy::NcclRing,
             format!(

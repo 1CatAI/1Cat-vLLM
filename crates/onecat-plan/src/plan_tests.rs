@@ -422,13 +422,11 @@ fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     bad_ecc[1].ecc_uncorrected = 1;
     assert!(SM70ExecutionPlan::resolve(&cfg, &bad_ecc, &model).is_err());
 
-    // 4. Missing NVLink mesh rejected under strict_plan=true, falls back to NCCL when false.
+    // 4. Missing NVLink mesh on SM70 succeeds under strict_plan=true via host-mapped PCIe LL comm.
     let no_nvl = vec![make_v100(0, 0, 1530, 0), make_v100(1, 0, 1530, 0)];
-    assert!(SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).is_err());
-    cfg.strict_plan = false;
-    let p_nccl = SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).unwrap();
-    assert!(!p_nccl.nvlink_full_mesh);
-    assert_eq!(p_nccl.kernels.comm, "nccl_allreduce_fallback");
+    let p_pcie = SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).unwrap();
+    assert!(!p_pcie.nvlink_full_mesh);
+    assert_eq!(p_pcie.kernels.comm, "pcie_host_mapped_ll_sm70");
 
     // 5. Invalid config parameters & VRAM exhaustion rejected.
     let hw4 = full_mesh_v100s(4);

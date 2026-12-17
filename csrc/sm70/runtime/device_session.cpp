@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -105,6 +106,14 @@ void unwrap_fp16_tiny_n_scratch(OnecatSession s, float** out_partial,
   }
 }
 
+bool is_nvlink_disabled_by_env() noexcept {
+  static const bool disabled = []() {
+    const char* v = std::getenv("ONECAT_DISABLE_NVLINK");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return disabled;
+}
+
 }  // namespace onecat::detail
 
 extern "C" {
@@ -175,17 +184,23 @@ OnecatStatus onecat_device_query(int32_t device_id,
   }
 
   uint32_t peers_mask = 0;
-  const int32_t max_peers = std::min<int32_t>(count, 32);
-  for (int32_t peer = 0; peer < max_peers; ++peer) {
-    if (peer == device_id) {
-      continue;
-    }
-    int can_access = 0;
-    cudaError_t perr = cudaDeviceCanAccessPeer(&can_access, device_id, peer);
-    if (perr == cudaSuccess && can_access != 0) {
-      peers_mask |= (1u << static_cast<uint32_t>(peer));
-    } else if (perr != cudaSuccess) {
-      (void)cudaGetLastError();
+  if (!onecat::detail::is_nvlink_disabled_by_env()) {
+    const int32_t max_peers = std::min<int32_t>(count, 32);
+    for (int32_t peer = 0; peer < max_peers; ++peer) {
+      if (peer == device_id) {
+        continue;
+      }
+      int can_access = 0;
+      int native_atomic = 0;
+      cudaError_t perr = cudaDeviceCanAccessPeer(&can_access, device_id, peer);
+      cudaError_t aerr = cudaDeviceGetP2PAttribute(
+          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, device_id, peer);
+      if (perr == cudaSuccess && aerr == cudaSuccess && can_access != 0 &&
+          native_atomic != 0) {
+        peers_mask |= (1u << static_cast<uint32_t>(peer));
+      } else if (perr != cudaSuccess || aerr != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
     }
   }
   out_info->nvlink_peers_mask = peers_mask;

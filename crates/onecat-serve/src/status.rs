@@ -428,13 +428,13 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 "kernel": plan.kernels.ssm,
             },
             "comm": {
-                "enabled": has_tp && plan.nvlink_full_mesh,
+                "enabled": has_tp,
                 "reason": if !has_tp {
                     "not_applicable"
                 } else if plan.nvlink_full_mesh {
                     "nvlink_p2p"
                 } else {
-                    "nccl_fallback"
+                    "pcie_host_mapped_ll"
                 },
                 "kernel": plan.kernels.comm,
             },

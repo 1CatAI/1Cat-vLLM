@@ -533,9 +533,11 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
     return ONECAT_OK;
   }
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->all_p2p) {
+      !comm->p2p_group ||
+      !(recv_only ? comm->p2p_group->all_p2p
+                  : comm->p2p_group->has_device_comm())) {
     onecat::detail::set_last_error(
-        "onecat_comm_1stage_push_rms_norm_fp16: requires local NVLink P2P");
+        "onecat_comm_1stage_push_rms_norm_fp16: requires local device comm");
     return ONECAT_ERR_UNSUPPORTED;
   }
   auto& g = *comm->p2p_group;
@@ -628,7 +630,9 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
     return ONECAT_OK;
   }
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->all_p2p) {
+      !comm->p2p_group ||
+      !(recv_only ? comm->p2p_group->all_p2p
+                  : comm->p2p_group->has_device_comm())) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   auto& g = *comm->p2p_group;
@@ -709,7 +713,7 @@ OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
     return ONECAT_OK;
   }
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->all_p2p) {
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   auto& g = *comm->p2p_group;
