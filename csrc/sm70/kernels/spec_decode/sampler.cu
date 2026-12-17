@@ -255,6 +255,9 @@ __device__ __forceinline__ void radix_select_topk_pivot(
     s_hist_u32[tid] = 0u;
     __syncthreads();
 
+    // Prevent nvcc -O2 from peeling/hoisting speculative load_logit() reads
+    // past vocab_size when unrolling the 4-pass radix shift loop.
+#pragma unroll 1
     for (int32_t i = tid; i < vocab_size; i += kThreads) {
       const uint32_t key =
           float_to_ordered_u32(load_logit<kFp32>(row_ptr, i));
@@ -654,6 +657,7 @@ __global__ __launch_bounds__(256, 2) void sample_tokens_kernel(
       s_hist.f32[tid] = 0.0f;
       __syncthreads();
 
+#pragma unroll 1
       for (int32_t i = tid; i < vocab_size; i += kThreads) {
         const float v = load_logit<kFp32>(row_ptr, i);
         if (!isnan(v)) {

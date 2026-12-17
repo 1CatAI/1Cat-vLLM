@@ -5699,6 +5699,74 @@ bool test_seeds_minp_and_full_vocab_logprobs(OnecatSession sess,
       }
     }
   }
+  // Part C: OOB-safety regression across exact-block and unaligned vocab sizes
+  // (V in {100, 256, 257, 513}, FP16 & FP32) covering top_k + top_p + min_p + top_logprobs.
+  {
+    const int32_t vocab_cases[] = {100, 256, 257, 513};
+    const int32_t B = 4, top_lp_n = 5;
+    std::mt19937 rng(1897);
+    std::uniform_real_distribution<float> ld(-2.5f, 2.5f);
+    for (int fp32_mode = 0; fp32_mode < 2; ++fp32_mode) {
+      for (int32_t V : vocab_cases) {
+        const std::vector<float> temps = {0.8f, 1.0f, 0.7f, 0.9f};
+        const std::vector<float> top_ps = {0.9f, 0.85f, 1.0f, 0.95f};
+        const std::vector<int32_t> top_ks = {
+            std::min<int32_t>(128, V - 1), std::min<int32_t>(64, V - 1),
+            std::min<int32_t>(V / 2, 128), 0};
+        const std::vector<float> min_ps = {0.05f, 0.0f, 0.1f, 0.02f};
+        const std::vector<uint64_t> seeds = {11ULL, 22ULL, 33ULL, 44ULL};
+
+        DevBuf<float> d_t(sess, B), d_p(sess, B), d_mp(sess, B);
+        DevBuf<int32_t> d_k(sess, B), d_out_tok(sess, B);
+        DevBuf<uint64_t> d_seeds(sess, B);
+        DevBuf<float> d_tok_lp(sess, B), d_tlp_v(sess, B * top_lp_n);
+        DevBuf<int32_t> d_tlp_i(sess, B * top_lp_n);
+        CHECK_TRUE(d_t.upload(temps, st) && d_p.upload(top_ps, st) &&
+                       d_mp.upload(min_ps, st) && d_k.upload(top_ks, st) &&
+                       d_seeds.upload(seeds, st),
+                   "ul sampler oob regression params");
+
+        OnecatSampleDesc sd{};
+        sd.out_token_ids = d_out_tok.ptr;
+        sd.temperatures = d_t.ptr;
+        sd.top_ps = d_p.ptr;
+        sd.top_ks = d_k.ptr;
+        sd.seed = 0ULL;
+        sd.step_offset = 19ULL;
+        sd.batch_size = B;
+        sd.vocab_size = V;
+        sd.logits_fp32 = (fp32_mode != 0);
+        sd.min_ps = d_mp.ptr;
+        sd.seeds = d_seeds.ptr;
+        sd.out_token_logprobs = d_tok_lp.ptr;
+        sd.out_top_logprob_vals = d_tlp_v.ptr;
+        sd.out_top_logprob_ids = d_tlp_i.ptr;
+        sd.top_logprobs_n = top_lp_n;
+
+        if (fp32_mode != 0) {
+          std::vector<float> h_f(static_cast<size_t>(B) * V);
+          for (auto& x : h_f) x = ld(rng);
+          DevBuf<float> d_logits(sess, h_f.size());
+          CHECK_TRUE(d_logits.upload(h_f, st), "ul fp32 oob logits");
+          sd.logits = d_logits.ptr;
+          CHECK_OK(onecat_sample_tokens(&sd, st));
+        } else {
+          std::vector<__half> h_h(static_cast<size_t>(B) * V);
+          for (auto& x : h_h) x = __float2half_rn(ld(rng));
+          DevBuf<__half> d_logits(sess, h_h.size());
+          CHECK_TRUE(d_logits.upload(h_h, st), "ul fp16 oob logits");
+          sd.logits = d_logits.ptr;
+          CHECK_OK(onecat_sample_tokens(&sd, st));
+        }
+        std::vector<int32_t> got_tok;
+        CHECK_TRUE(d_out_tok.download(got_tok, st), "dl sampler oob tokens");
+        for (int32_t b = 0; b < B; ++b) {
+          CHECK_TRUE(got_tok[b] >= 0 && got_tok[b] < V,
+                     "oob regression token id out of range");
+        }
+      }
+    }
+  }
   std::printf("       Per-sequence seeds invariance + top_k>64 min_p/logprobs PASSED!\n");
   return true;
 }
