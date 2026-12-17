@@ -220,6 +220,11 @@ impl ContinuousScheduler {
     pub(super) fn promote_lane_job_to_running(&mut self, job: LaneJob) {
         let penalty_counts = build_penalty_counts(&job.req, &job.preempted_generated_tokens);
         let all_tokens = job.req.prompt_tokens.clone();
+        let initial_uncached_tokens = job
+            .req
+            .prompt_tokens
+            .len()
+            .saturating_sub(job.computed_tokens);
         self.running.push(ActiveSequence {
             req: job.req,
             gdn_slot: job.gdn_slot,
@@ -232,6 +237,8 @@ impl ContinuousScheduler {
             checkpoint_targets: job.checkpoint_targets,
             periodic_checkpoints: job.periodic_checkpoints,
             prompt_processed: job.computed_tokens,
+            initial_uncached_tokens,
+            admitted_at: std::time::Instant::now(),
             kv_len: job.computed_tokens,
             mtp_ready: false,
             generated_tokens: job.preempted_generated_tokens,

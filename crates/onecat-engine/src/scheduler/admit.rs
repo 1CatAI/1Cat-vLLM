@@ -460,6 +460,8 @@ impl ContinuousScheduler {
                     req.tx.clone(),
                 )
             });
+            let initial_uncached_tokens =
+                req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             self.running.push(ActiveSequence {
                 req,
                 gdn_slot,
@@ -472,6 +474,8 @@ impl ContinuousScheduler {
                 checkpoint_targets: plan.checkpoint_targets,
                 periodic_checkpoints: plan.periodic_checkpoints,
                 prompt_processed: plan.cached_tokens,
+                initial_uncached_tokens,
+                admitted_at: entry.enqueued_at,
                 kv_len: plan.cached_tokens,
                 mtp_ready: false,
                 generated_tokens: entry.preempted_generated_tokens,

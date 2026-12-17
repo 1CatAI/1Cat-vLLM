@@ -81,7 +81,12 @@ impl ContinuousScheduler {
             self.policy.clear_pp_tail_hold();
         }
 
-        for idx in 0..self.running.len() {
+        let prefill_order = super::pp_phase::order_prefill_indices(
+            &self.running,
+            std::time::Instant::now(),
+            hold_tails || self.policy.pp_stages() <= 1,
+        );
+        for idx in prefill_order {
             if !self.running[idx].is_prefilling() || remaining_budget == 0 {
                 continue;
             }

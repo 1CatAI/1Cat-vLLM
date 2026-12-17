@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Choose members before reserving state. Every dispatched GPU step remains pure.
 
+use std::time::Instant;
+
+use super::pp_phase::PpPrefillCoalescer;
 use super::{ActiveSequence, ContinuousScheduler, GenerateRequest, ScheduledWork};
 
 #[derive(Default)]
@@ -10,8 +13,7 @@ pub(super) struct StepPolicy {
     decode_due: bool,
     ordinary_due: bool,
     pp_stages: usize,
-    pp_prefill_streak: usize,
-    pp_decode_burst: usize,
+    pp_coalescer: PpPrefillCoalescer,
     pp_tail_hold_steps: usize,
     pub(super) prefill_yields: u64,
 }
@@ -28,8 +30,7 @@ impl StepPolicy {
     pub(super) fn reset_turns(&mut self) {
         self.decode_due = false;
         self.ordinary_due = false;
-        self.pp_prefill_streak = 0;
-        self.pp_decode_burst = 0;
+        self.pp_coalescer.reset();
         self.pp_tail_hold_steps = 0;
     }
 
@@ -43,54 +44,39 @@ impl StepPolicy {
 
     pub(super) fn clear_prefill_turn(&mut self) {
         self.decode_due = false;
-        self.pp_decode_burst = 0;
+        self.pp_coalescer.clear_burst();
     }
 
-    pub(super) fn decode_due(&mut self) -> bool {
+    pub(super) fn decode_due(
+        &mut self,
+        running: &[ActiveSequence],
+        configured_chunk: usize,
+        now: Instant,
+    ) -> bool {
         if self.pp_stages > 1 {
-            if self.pp_decode_burst > 0 {
-                self.pp_decode_burst -= 1;
-                self.decode_due = self.pp_decode_burst > 0;
-                return true;
-            }
-            self.decode_due = false;
-            return false;
+            let coalesce =
+                self.pp_coalescer
+                    .should_coalesce_in_decode(running, configured_chunk, now);
+            self.decode_due = coalesce;
+            return coalesce;
         }
         std::mem::take(&mut self.decode_due)
     }
 
-    pub(super) fn after_prefill(&mut self, mixed: bool, produces_output: bool) {
+    pub(super) fn after_prefill(&mut self, mixed: bool, _produces_output: bool) {
         if self.pp_stages <= 1 {
             self.decode_due = mixed;
             return;
         }
-        // In multi-node PP, every prefill -> decode switch drains all pipeline stages (~3 chunks).
-        // Stream full `pp_stages` chunks (1 complete pipeline wave) between drains when mixed, and
-        // piggyback a `pp_stages`-round decode burst right after any output-producing chunk (which
-        // already drained the pipeline to emit Token 1) so short-output or active decoders advance
-        // cleanly without fragmenting remaining prompts into 512-tok MoE chunks.
-        if produces_output {
-            self.pp_prefill_streak = 0;
-            self.pp_decode_burst = self.pp_stages;
-            self.decode_due = true;
-        } else if mixed {
-            self.pp_prefill_streak += 1;
-            if self.pp_prefill_streak >= self.pp_stages * 2 {
-                self.pp_prefill_streak = 0;
-                self.pp_decode_burst = self.pp_stages;
-                self.decode_due = true;
-            } else {
-                self.decode_due = false;
-            }
-        } else {
-            self.pp_prefill_streak = 0;
-            self.pp_decode_burst = 0;
-            self.decode_due = false;
-        }
+        self.pp_coalescer.enter_prefill_burst();
+        self.decode_due = false;
     }
 
     pub(super) fn prefill_budget(&self, configured: usize, mixed: bool) -> usize {
-        if !mixed || self.pp_stages > 1 {
+        if self.pp_stages > 1 {
+            return self.pp_coalescer.prefill_budget(configured);
+        }
+        if !mixed {
             return configured;
         }
         // Limit stalls without collapsing onto inefficient 512-token chunks at 2^k boundaries.
@@ -119,7 +105,7 @@ impl ContinuousScheduler {
             if !s.is_prefilling() {
                 continue;
             }
-            if s.req.prompt_tokens.len() > budget {
+            if s.initial_uncached_tokens > budget {
                 long_cnt += 1;
             } else {
                 has_short = true;
@@ -419,30 +405,22 @@ mod tests {
     }
 
     #[test]
-    fn pp_mode_keeps_full_chunk_budget_and_waves_prefill_before_decode_burst() {
+    fn pp_mode_keeps_full_chunk_budget_and_runs_uninterrupted_prefill_burst() {
         let mut policy = StepPolicy::default();
         policy.set_pp_stages(4);
-        // Never collapses 4096-tok chunks to 512 in PP4 mixed phase.
-        assert_eq!(policy.prefill_budget(4096, true), 4096);
+        // PP4 always keeps full 4096-tok MoE prefill chunks (both solo and mixed).
         assert_eq!(policy.prefill_budget(4096, false), 4096);
+        assert_eq!(policy.prefill_budget(4096, true), 4096);
 
-        // Streams 8 intermediate chunks (2 full PP4 waves) before yielding a 4-round decode burst.
-        for _ in 0..7 {
-            policy.after_prefill(true, false);
-            assert!(!policy.decode_due());
-        }
+        // Once a Prefill burst is entered, it never interrupts to Decode mid-burst.
         policy.after_prefill(true, false);
-        for _ in 0..4 {
-            assert!(policy.decode_due());
-        }
-        assert!(!policy.decode_due());
+        assert!(!policy.decode_due(&[], 4096, Instant::now()));
+        policy.after_prefill(true, true);
+        assert!(!policy.decode_due(&[], 4096, Instant::now()));
 
-        // An output-producing chunk already drained the pipeline -> arms immediate 4-round burst.
-        policy.after_prefill(false, true);
-        for _ in 0..4 {
-            assert!(policy.decode_due());
-        }
-        assert!(!policy.decode_due());
+        // Clearing the burst (when all prefills complete) restores coalescing mode.
+        policy.clear_prefill_turn();
+        assert!(policy.decode_due(&[], 4096, Instant::now()));
     }
 
     #[test]
