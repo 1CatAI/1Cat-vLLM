@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -314,7 +315,7 @@ pub async fn responses_handler(
     State(state): State<ServeState>,
     headers: HeaderMap,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<ResponsesRequest>,
+    ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::Responses);
