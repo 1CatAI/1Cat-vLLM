@@ -39,12 +39,35 @@ pub(super) const DSV41_PREFIX_SNAPSHOT_VRAM_DEN: usize = 100;
 const DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT: usize = 35;
 
 /// Computes dedicated DeepSeek-V4.1 prefix-snapshot slot count from post-load free VRAM
-/// (after reserving active sequence slots and stage headroom).
+/// (after reserving active sequence slots and stage headroom) using the default 25% VRAM ratio.
+#[cfg(test)]
 pub(super) fn compute_dsv41_prefix_snapshot_slots(
     enable_prefix_cache: bool,
     avail_vram_bytes: usize,
     num_layers: usize,
     num_c2_states: usize,
+    env_override: Option<usize>,
+) -> usize {
+    let default_ratio =
+        DSV41_PREFIX_SNAPSHOT_VRAM_NUM as f32 / DSV41_PREFIX_SNAPSHOT_VRAM_DEN as f32;
+    compute_dsv41_prefix_snapshot_slots_with_ratio(
+        enable_prefix_cache,
+        avail_vram_bytes,
+        num_layers,
+        num_c2_states,
+        default_ratio,
+        env_override,
+    )
+}
+
+/// Computes dedicated DeepSeek-V4.1 prefix-snapshot slot count from post-load free VRAM
+/// using an explicit `--prefix-state-vram-ratio` (`[0.05, 0.35]`).
+pub(super) fn compute_dsv41_prefix_snapshot_slots_with_ratio(
+    enable_prefix_cache: bool,
+    avail_vram_bytes: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+    vram_ratio: f32,
     env_override: Option<usize>,
 ) -> usize {
     if !enable_prefix_cache || num_layers == 0 || avail_vram_bytes == 0 {
@@ -67,8 +90,12 @@ pub(super) fn compute_dsv41_prefix_snapshot_slots(
             .min(hard_max_slots)
             .min(DSV41_PREFIX_SNAPSHOT_SLOTS_MAX);
     }
-    let target_bytes = (avail_vram_bytes / DSV41_PREFIX_SNAPSHOT_VRAM_DEN)
-        .saturating_mul(DSV41_PREFIX_SNAPSHOT_VRAM_NUM);
+    let eff_ratio = if vram_ratio.is_finite() {
+        vram_ratio.clamp(0.05, (DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT as f32) / 100.0) as f64
+    } else {
+        DSV41_PREFIX_SNAPSHOT_VRAM_NUM as f64 / DSV41_PREFIX_SNAPSHOT_VRAM_DEN as f64
+    };
+    let target_bytes = ((avail_vram_bytes as f64) * eff_ratio) as usize;
     let proportional = target_bytes / per_slot_bytes;
     let safe_floor = DSV41_PREFIX_SNAPSHOT_SLOTS_MIN.min(hard_max_slots);
     proportional.clamp(
@@ -78,7 +105,7 @@ pub(super) fn compute_dsv41_prefix_snapshot_slots(
 }
 
 /// Resolves prefix snapshot slot count from post-load `free_vram_bytes`, active slot reserve,
-/// and optional `ONECAT_PREFIX_SNAPSHOT_SLOTS` override.
+/// configured `--prefix-state-vram-ratio`, and optional `ONECAT_PREFIX_SNAPSHOT_SLOTS` override.
 pub(super) fn resolve_dsv41_prefix_snapshot_slots(
     enable_prefix_cache: bool,
     free_vram_bytes: u64,
@@ -86,6 +113,7 @@ pub(super) fn resolve_dsv41_prefix_snapshot_slots(
     active_state_slots: usize,
     num_layers: usize,
     num_c2_states: usize,
+    vram_ratio: f32,
 ) -> usize {
     let active_bytes = active_state_slots
         .saturating_mul(num_layers * (DSV41_WIN_RING_LEN as usize) * 512 * 2)
@@ -95,11 +123,12 @@ pub(super) fn resolve_dsv41_prefix_snapshot_slots(
     let env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
-    compute_dsv41_prefix_snapshot_slots(
+    compute_dsv41_prefix_snapshot_slots_with_ratio(
         enable_prefix_cache,
         avail,
         num_layers,
         num_c2_states,
+        vram_ratio,
         env_override,
     )
 }
@@ -561,6 +590,16 @@ mod snapshot_slot_tests {
         assert_eq!(
             compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(9999)),
             1024
+        );
+
+        // Explicit --prefix-state-vram-ratio scales proportionally on 2 GiB VRAM.
+        let low_ratio =
+            compute_dsv41_prefix_snapshot_slots_with_ratio(true, 2 * GIB, 10, 3, 0.10, None);
+        let high_ratio =
+            compute_dsv41_prefix_snapshot_slots_with_ratio(true, 2 * GIB, 10, 3, 0.35, None);
+        assert!(
+            low_ratio < mid && mid < high_ratio,
+            "vram_ratio must scale snapshot slots monotonically (low={low_ratio}, mid={mid}, high={high_ratio})"
         );
     }
 }

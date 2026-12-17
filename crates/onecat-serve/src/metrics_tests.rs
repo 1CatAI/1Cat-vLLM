@@ -117,6 +117,14 @@ fn test_metrics_counters_and_prometheus_output() {
     assert!(body.contains("vllm:kv_cache_usage_perc{model_name=\"qwen4-moe\"} 0.100000"));
     assert!(body.contains("vllm:prefix_cache_hits_total{model_name=\"qwen4-moe\"} 96"));
     assert!(body.contains("vllm:prefix_cache_queries_total{model_name=\"qwen4-moe\"} 120"));
+    assert!(body.contains("onecat_scheduler_prefill_yields_total{model=\"qwen4-moe\"} 0"));
+    assert!(body.contains("onecat_scheduler_preemptions_total{model=\"qwen4-moe\"} 0"));
+    assert!(body.contains("onecat_scheduler_itl_ms{model=\"qwen4-moe\",quantile=\"0.99\"} 0.000"));
+    assert!(
+        body.contains(
+            "onecat_scheduler_queue_wait_ms{model=\"qwen4-moe\",quantile=\"0.95\"} 0.000"
+        )
+    );
 }
 
 #[test]

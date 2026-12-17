@@ -13,8 +13,12 @@ pub use engine::{
     SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
+pub use onecat_plan::SchedulerPolicyConfig;
 pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
     SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
 };
-pub use scheduler::{ContinuousScheduler, decode_token_with_raw_bytes};
+pub use scheduler::{
+    ContinuousScheduler, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
+    decode_token_with_raw_bytes,
+};

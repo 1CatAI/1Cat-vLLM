@@ -39,7 +39,7 @@ use crate::parsers::{
     OutputStreamParser, ParserFamily, ToolParamSchemaIndex,
     parse_complete_with_finish_stop_and_tools,
 };
-use crate::sampling_defaults::wrap_thinking_budget;
+use crate::sampling_defaults::{hash_session_key, wrap_thinking_budget};
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::vision_input;
 
@@ -347,6 +347,11 @@ pub async fn anthropic_messages_handler(
         guard.finish_err();
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     }
+    let anthropic_session = req
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("user_id"))
+        .and_then(Value::as_str);
     let sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
@@ -355,6 +360,7 @@ pub async fn anthropic_messages_handler(
             top_k: req.top_k,
             max_tokens,
             stop_strings: req.stop_sequences.unwrap_or_default(),
+            session_id: hash_session_key(anthropic_session),
             ..Default::default()
         },
     );

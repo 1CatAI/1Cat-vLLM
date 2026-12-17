@@ -147,6 +147,8 @@ pub struct AnthropicMessagesRequest {
     pub min_pixels: Option<usize>,
     #[serde(default)]
     pub max_pixels: Option<usize>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -193,6 +193,22 @@ pub(crate) struct SamplingInput<'a> {
     pub logprobs: Option<bool>,
     pub top_logprobs: Option<usize>,
     pub n: Option<usize>,
+    pub session_id: Option<u64>,
+}
+
+/// Deterministically hashes an optional caller session identifier (`user`, `session_id`, or
+/// Anthropic `metadata.user_id`) into a non-zero 64-bit FNV-1a session key.
+pub(crate) fn hash_session_key(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut h: u64 = 14695981039346656037;
+    for &b in trimmed.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    Some(h)
 }
 
 /// Generates a fresh 64-bit random seed for requests that omit `seed`.
@@ -238,6 +254,7 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         logprobs: want_logprobs,
         top_logprobs: inp.top_logprobs.unwrap_or(0).min(MAX_TOP_LOGPROBS),
         n: inp.n.unwrap_or(1).clamp(1, MAX_CHOICES_N),
+        session_id: inp.session_id,
     }
 }
 

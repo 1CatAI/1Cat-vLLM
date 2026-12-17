@@ -166,6 +166,8 @@ pub(super) fn commit_standard_step(
         );
     }
     if step_s > 0.0 {
+        let step_us = (step_s.max(0.0) * 1_000_000.0).round() as u64;
+        scheduler.observe_step_timing(scheduled.input.is_pure_decode, step_us);
         if commit_stats.prefill_tokens > 0 {
             metrics.last_prefill_tps = commit_stats.prefill_tokens as f64 / step_s;
             scheduler.observe_prefill(commit_stats.prefill_tokens, step_s);

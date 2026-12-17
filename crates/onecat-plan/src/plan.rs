@@ -12,6 +12,7 @@ use crate::accel::{
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
@@ -57,6 +58,8 @@ pub struct SM70ExecutionPlan {
     pub vram: VramBudget,
     pub accel: AccelerationProfile,
     pub prefill_lane: PrefillLanePlan,
+    #[serde(default)]
+    pub scheduler: SchedulerPolicyConfig,
 }
 
 impl SM70ExecutionPlan {
@@ -117,6 +120,24 @@ impl SM70ExecutionPlan {
         model_cfg: &ModelConfig,
         enable_dcp: bool,
     ) -> Result<Self> {
+        Self::resolve_with_scheduler_config(
+            config,
+            hw_infos,
+            model_cfg,
+            enable_dcp,
+            SchedulerPolicyConfig::default(),
+        )
+    }
+
+    /// Resolves an execution plan with explicit DCP override and SGLang-aligned scheduler/cache policy.
+    pub fn resolve_with_scheduler_config(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+    ) -> Result<Self> {
+        scheduler.validate()?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
         }
@@ -506,6 +527,7 @@ impl SM70ExecutionPlan {
             vram,
             accel,
             prefill_lane,
+            scheduler,
         })
     }
 }

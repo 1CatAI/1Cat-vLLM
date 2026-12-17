@@ -3,7 +3,47 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use onecat_plan::{
+    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
+    RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+};
+
+/// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct SchedulerCliArgs {
+    /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default) or `fcfs`.
+    #[arg(long, default_value = "lpm")]
+    pub(crate) schedule_policy: String,
+    /// Prefix state-checkpoint eviction policy: `state_cost` (FlashStates, default) or `lru`.
+    #[arg(long, default_value = "state_cost")]
+    pub(crate) radix_eviction_policy: String,
+    /// Multi-turn hybrid checkpoint retention level: `minimal`, `fork_endpoint` (default), or `chunked`.
+    #[arg(long, default_value = "fork_endpoint")]
+    pub(crate) hybrid_checkpoints_level: String,
+    /// Admission KV watermark conservativeness multiplier in [0.0, 4.0] (default: 1.0).
+    #[arg(long, default_value_t = DEFAULT_SCHEDULE_CONSERVATIVENESS)]
+    pub(crate) schedule_conservativeness: f32,
+    /// Share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots in [0.05, 0.35] (default: 0.25).
+    #[arg(long, default_value_t = DEFAULT_PREFIX_STATE_VRAM_RATIO)]
+    pub(crate) prefix_state_vram_ratio: f32,
+}
+
+impl SchedulerCliArgs {
+    pub(crate) fn into_policy_config(self) -> anyhow::Result<SchedulerPolicyConfig> {
+        let cfg = SchedulerPolicyConfig {
+            schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
+            radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
+            hybrid_checkpoints_level: HybridCheckpointLevelKind::parse_str(
+                &self.hybrid_checkpoints_level,
+            )?,
+            schedule_conservativeness: self.schedule_conservativeness,
+            prefix_state_vram_ratio: self.prefix_state_vram_ratio,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -109,6 +149,8 @@ pub(crate) enum Commands {
         /// Emit machine-readable JSON execution plan (for 1Cat Studio preflight).
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        scheduler: SchedulerCliArgs,
     },
 
     /// Generate the DeepSeek-V4.1 Engram sidecar set (engram_hash / engram_small safetensors
@@ -312,6 +354,8 @@ pub(crate) enum Commands {
         /// Optional low-overhead CUDA Event GPU breakdown timing for speculative draft vs target verify (off by default).
         #[arg(long)]
         spec_gpu_timing: bool,
+        #[command(flatten)]
+        scheduler: SchedulerCliArgs,
     },
 
     /// Launch OpenAI/Anthropic/Responses HTTP/SSE serving endpoint (/health, /ready, /v1/*, /metrics).
@@ -408,6 +452,8 @@ pub(crate) enum Commands {
         /// Preload one or more LoRA adapters at startup (`NAME=PATH`, repeatable).
         #[arg(long = "lora", value_name = "NAME=PATH")]
         lora: Vec<String>,
+        #[command(flatten)]
+        scheduler: SchedulerCliArgs,
     },
 
     /// Launch SGLang-style Prefix-Aware DP Load Balancer unifying multiple 1Cat-vLLM worker nodes.

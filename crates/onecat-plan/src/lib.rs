@@ -11,6 +11,7 @@ pub mod lane;
 pub mod model_config;
 pub mod plan;
 mod qwen4_budget;
+pub mod scheduler_config;
 mod vram_budget;
 
 pub use accel::{
@@ -27,5 +28,10 @@ pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
+};
+pub use scheduler_config::{
+    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
+    MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
+    RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

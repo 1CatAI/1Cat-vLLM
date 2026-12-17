@@ -26,7 +26,9 @@ use anyhow::{Context, Result, bail};
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
+use onecat_plan::{
+    EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
+};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -36,8 +38,7 @@ use crate::request::{
     CancellationToken, GenerateRequest, GenerationHandle, SamplingParams, TokenMaskProvider,
     VisionImageInput,
 };
-use crate::scheduler::ContinuousScheduler;
-use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
+use crate::scheduler::{ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS};
 
 use self::pp_loop::pp_coordinator_loop;
 use self::rank_worker::rank_worker_main;
@@ -96,9 +97,16 @@ pub struct OnecatEngine {
 }
 
 impl OnecatEngine {
-    /// Boots the single-process multi-thread TP1/TP2/TP4 engine:
-    /// probe -> plan -> sessions -> NVLink P2P comm -> parallel .1cw load -> CUDA graph capture.
+    /// Boots the single-process multi-thread TP1/TP2/TP4 engine with default scheduler policies.
     pub fn start(config: EngineConfig) -> Result<Self> {
+        Self::start_with_scheduler_config(config, SchedulerPolicyConfig::default())
+    }
+
+    /// Boots the engine with an explicit SGLang-aligned [`SchedulerPolicyConfig`].
+    pub fn start_with_scheduler_config(
+        config: EngineConfig,
+        scheduler_policy: SchedulerPolicyConfig,
+    ) -> Result<Self> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
 
@@ -108,7 +116,13 @@ impl OnecatEngine {
         }
         let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
-        let mut plan = SM70ExecutionPlan::resolve(&config, &hw_infos, &model_cfg)?;
+        let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
+            &config,
+            &hw_infos,
+            &model_cfg,
+            model_cfg.dcp_enabled,
+            scheduler_policy,
+        )?;
         if plan.prefill_lane.enabled {
             let all_supported = plan.devices.iter().all(|&dev| {
                 SmPartition::supported(dev)
@@ -120,17 +134,13 @@ impl OnecatEngine {
         plan.print_manifest();
         info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
 
-        let tok_path = {
-            let primary = config.model_path.join("tokenizer.json");
-            let packed = config.pack_dir.join("tokenizer.json");
-            if primary.is_file() {
-                primary
-            } else if packed.is_file() {
-                packed
-            } else {
-                primary
-            }
-        };
+        let tok_path = [
+            config.model_path.join("tokenizer.json"),
+            config.pack_dir.join("tokenizer.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| config.model_path.join("tokenizer.json"));
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");
         }
@@ -210,6 +220,7 @@ impl OnecatEngine {
                     .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots)
                     .with_sparse_checkpoint_policy(policy);
             }
+            scheduler = scheduler.with_scheduler_policy_config(&plan.scheduler);
 
             let coord_shared = Arc::clone(&shared);
             let coord_tok = Arc::clone(&tokenizer);
@@ -430,9 +441,8 @@ impl OnecatEngine {
             ..EngineStats::default()
         }));
 
-        // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1
-        // (KV + C2/Engram), and hybrid GDN/SConv models (Qwen3.5/3.8 Dense, Qwen4-MoE, Inkling-2)
-        // when dedicated recurrent prefix-snapshot slots are available.
+        // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
+        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
         let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
@@ -453,6 +463,7 @@ impl OnecatEngine {
             dcp_size: plan.dcp_size,
             eos_token_ids: eos_token_ids.clone(),
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
+            scheduler_policy: plan.scheduler,
         };
         let scheduler = sched_cfg
             .build(
@@ -553,7 +564,6 @@ impl OnecatEngine {
             .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {e}"))
     }
 
-    /// Decodes token IDs without stripping special tokens (matches OpenAI/vLLM `top_logprobs` labels).
     pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
         let ids: Vec<u32> = token_ids
             .iter()
@@ -565,8 +575,6 @@ impl OnecatEngine {
             .map_err(|e| anyhow::anyhow!("tokenizer raw decode failed: {e}"))
     }
 
-    /// Decodes one token ID into `(raw_label, raw_content_bytes)` for OpenAI Chat `logprobs`,
-    /// preserving split-UTF-8 byte fragments and returning `None` bytes for special tokens.
     pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
         if token_id < 0 {
             return (String::new(), None);
@@ -630,10 +638,6 @@ impl OnecatEngine {
         }
     }
 
-    /// Computes real GPU last-layer hidden-state L2-normalized embeddings for pre-tokenized
-    /// sequences, returning `(embedding, tokens)` per input with optional Matryoshka `dimensions`
-    /// truncation. Returns an `embeddings_unsupported:` error if the loaded model runner or
-    /// execution mode does not support native hidden-state embeddings.
     pub fn embed_token_sequences(
         &self,
         token_seqs: &[Vec<i32>],
@@ -641,7 +645,7 @@ impl OnecatEngine {
     ) -> Result<Vec<(Vec<f32>, usize)>> {
         if self.config.pp_size > 1 {
             bail!(
-                "embeddings_unsupported: pipeline-parallel mode (pp_size={}) does not support native GPU hidden-state embeddings",
+                "embeddings_unsupported: pp_size={} does not support native embeddings",
                 self.config.pp_size
             );
         }
@@ -669,8 +673,6 @@ impl OnecatEngine {
             .context("scheduler coordinator stopped while computing embeddings")?
     }
 
-    /// Tokenizes `inputs` and computes L2-normalized embeddings, returning `(embedding, prompt_tokens)`
-    /// per input with optional Matryoshka `dimensions` truncation.
     pub fn embed_texts(
         &self,
         inputs: &[String],
