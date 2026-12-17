@@ -326,6 +326,22 @@ impl SM70ExecutionPlan {
                 config.kv_codec.as_str()
             );
         }
+        // A fixed-layout family reports the codec it really stores instead of echoing the flag.
+        let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
+        // Rank init drops a requested L2 HiCache budget for a family without host offload, so
+        // surface that here and plan with the budget that can actually be used.
+        let (hicache_cpu_gb, hicache_note) = model_cfg
+            .family
+            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+        if let Some(note) = hicache_note {
+            warn!("{note}");
+        }
+        // VRAM sizing and the remaining diagnostics must see the effective flags, not the raw ones.
+        let effective = EngineConfig {
+            kv_codec,
+            hicache_cpu_gb,
+            ..config.clone()
+        };
         let attn_kernel = match model_cfg.family {
             ModelFamily::Qwen4Moe => match config.kv_codec {
                 KvCodecKind::Fp16 => "flash_v100_paged_sm70 + qsa_4warp_zerospill",
@@ -368,7 +384,7 @@ impl SM70ExecutionPlan {
             attention: attn_kernel.to_string(),
             moe: moe_kernel.to_string(),
             ssm: ssm_kernel.to_string(),
-            kv_codec: config.kv_codec.as_str().to_string(),
+            kv_codec: kv_codec.as_str().to_string(),
             comm: comm_kernel.to_string(),
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
@@ -398,7 +414,7 @@ impl SM70ExecutionPlan {
         let first = selected_hw[0];
         let spec_budget = (accel.spec.policy, mtp_steps);
         let budget = resolve_budget_and_concurrency(
-            config,
+            &effective,
             model_cfg,
             first,
             nvlink_full_mesh,
@@ -419,7 +435,7 @@ impl SM70ExecutionPlan {
                 vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
-        vram.validate_requested_max_context(config, model_cfg, dcp_size)?;
+        vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
 
         let graph_buckets = if config.enable_cudagraph {
             DEFAULT_GRAPH_BUCKETS
@@ -452,7 +468,7 @@ impl SM70ExecutionPlan {
             native_ctx,
             resolved_max_context,
             budget.prefix_gdn_slots_est,
-            config.kv_codec,
+            effective.kv_codec,
         ) {
             warn!("{msg}");
         }
@@ -471,14 +487,14 @@ impl SM70ExecutionPlan {
             sm_version: format!("SM{}{}", first.sm_major, first.sm_minor),
             min_observed_sm_clock_mhz: min_clock,
             nvlink_full_mesh,
-            kv_codec: config.kv_codec,
+            kv_codec,
             block_size: config.block_size,
             max_context: resolved_max_context,
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
             enable_prefix_cache: config.enable_prefix_cache,
-            hicache_cpu_gb: config.hicache_cpu_gb,
+            hicache_cpu_gb,
             spec_dynamic,
             mtp_steps,
             graph_buckets,
@@ -493,3 +509,7 @@ impl SM70ExecutionPlan {
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plan_flags_tests.rs"]
+mod flag_tests;
