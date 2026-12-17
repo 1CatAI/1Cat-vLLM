@@ -82,11 +82,11 @@ fn isolated_prompts_keep_their_budget_and_mixed_steps_respect_the_cap() {
     let mut policy = StepBudgetController::default();
     assert_eq!(policy.prefill_budget(1024, true), 512);
     policy.seconds_per_token = Some(0.00018);
-    assert_eq!(policy.prefill_budget(2048, true), 1024);
+    assert_eq!(policy.prefill_budget(2048, true), 2048);
     assert_eq!(policy.prefill_budget(300, true), 300);
-    // 256-aligned tiling avoids the 2x cliff at 2^k boundaries (0.200 / 0.00021 = 952 -> 768).
+    // 256-aligned tiling avoids the 2x cliff at 2^k boundaries (0.500 / 0.00021 = 2380 -> 2304).
     policy.seconds_per_token = Some(0.00021);
-    assert_eq!(policy.prefill_budget(4096, true), 768);
+    assert_eq!(policy.prefill_budget(4096, true), 2304);
     policy.seconds_per_token = Some(0.01);
     assert_eq!(policy.prefill_budget(1024, true), 512);
     assert_eq!(policy.prefill_budget(32, true), 32);
@@ -98,11 +98,11 @@ fn full_width_prefill_observation_replaces_small_warmup_seed() {
     let kv = PagedKvPool::new(512, 16, false);
     let mut sched = ContinuousScheduler::new(kv, 8, 4, 4096, 8192, false, 0, 0, vec![63]);
     sched.observe_prefill(512, 0.148);
-    assert_eq!(sched.policy.prefill_budget(4096, true), 512);
+    assert_eq!(sched.policy.prefill_budget(4096, true), 1536);
     sched.observe_prefill(4096, 0.718);
-    assert_eq!(sched.policy.prefill_budget(4096, true), 1024);
+    assert_eq!(sched.policy.prefill_budget(4096, true), 2816);
     sched.observe_prefill(256, 0.070);
-    assert!(sched.policy.prefill_budget(4096, true) >= 768);
+    assert!(sched.policy.prefill_budget(4096, true) >= 2304);
 }
 
 #[test]

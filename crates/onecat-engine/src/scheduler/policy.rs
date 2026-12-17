@@ -256,7 +256,7 @@ pub(super) struct PhaseBudgetConfig {
     /// Opportunistic zero-bubble yield threshold on `produces_output` (`PP>1`: 4 chunks / 1500ms).
     opportunistic_yield_chunks: usize,
     opportunistic_yield_time: Duration,
-    /// Single-node (`PP=1`) mixed-load target stall ceiling (200ms) and tile alignment (256 tok).
+    /// Single-node (`PP=1`) mixed-load target stall ceiling (500ms) and tile alignment (256 tok).
     pp1_stall_seconds: f64,
     pp1_tile_granularity: usize,
 }
@@ -284,7 +284,11 @@ impl PhaseBudgetConfig {
                 min_chunks_before_time_yield: 1,
                 opportunistic_yield_chunks: 1,
                 opportunistic_yield_time: Duration::ZERO,
-                pp1_stall_seconds: 0.200,
+                // 500 ms, not 200: on 4x V100 with Flash-Next under replayed agent traffic a 200 ms
+                // cap cut mixed chunks to about 1.5K tokens and doubled cold first-token times against
+                // vLLM's 8K mixed batches; 500 ms lets the default 4096-token chunk through while the
+                // gaps between stream chunks stayed at p99 43 ms.
+                pp1_stall_seconds: 0.500,
                 pp1_tile_granularity: 256,
             }
         }
@@ -663,7 +667,7 @@ impl StepBudgetController {
         if self.pp_stages > 1 || !mixed {
             return configured;
         }
-        // Single-node PP=1: bound mixed-load prefill stall to ~200ms without collapsing onto 512-tok cliffs.
+        // Single-node PP=1: bound mixed-load prefill stall to ~500ms without collapsing onto 512-tok cliffs.
         let predicted = self.seconds_per_token.map_or(512, |cost| {
             (self.budget_cfg.pp1_stall_seconds / cost) as usize
         });
