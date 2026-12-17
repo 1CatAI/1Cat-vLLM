@@ -521,14 +521,11 @@ pub(super) fn alloc_kv_and_gdn_caches(
         min_kv_tokens_for_ctx: plan.max_context,
     });
     // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
-    // with context when a rank owns an independent per-sequence draft window.
+    // with context when each sequence owns a disjoint draft sliding-window slice (including
+    // concurrent Same-GPU Mini-PD Prefill Lane jobs, which carry their own `mtp_slot`/`gdn_slot`).
     let df_ring = df_meta_early
         .and_then(|m| {
-            if plan.prefill_lane.enabled
-                || plan.pp_size != 1
-                || !has_qsa_indexer
-                || num_gdn_layers == 0
-            {
+            if plan.pp_size != 1 || !has_qsa_indexer || num_gdn_layers == 0 {
                 return None;
             }
             super::dflash2_ring::Layout::new(

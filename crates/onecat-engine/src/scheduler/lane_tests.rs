@@ -726,3 +726,48 @@ fn rsi0065_tight_kv_two_long_prompts_with_lane_serialize_cleanly_and_allow_short
     assert!(o2.iter().all(|o| o.token_id >= 0));
     assert_eq!(sched.kv_blocks_free(), 56);
 }
+
+#[test]
+fn lane_admission_prioritizes_warm_cached_followup_by_uncached_tokens() {
+    let kv = PagedKvPool::new(512, 16, true);
+    let mut plan = lane_plan();
+    plan.min_prompt_tokens = 128;
+    plan.max_concurrent_jobs = 1;
+    let mut sched =
+        ContinuousScheduler::new(kv, 8, 8, 256, 4096, true, 0, 0, vec![2]).with_prefill_lane(plan);
+    let tok = dummy_tokenizer();
+
+    // Seed RadixCache with a 512-token shared prefix via req 1.
+    let shared_prefix: Vec<i32> = (100..612).collect();
+    let (mut seed_req, _c0, _rx0) = make_req(1, shared_prefix.clone());
+    seed_req.sampling.max_tokens = 1;
+    sched.enqueue(seed_req);
+    while sched.has_work() || sched.has_active_lane_jobs() {
+        let _ = sched.try_admit_to_lane();
+        if let Some(task) = sched.next_lane_chunk(PrefillLaneTier::Full) {
+            sched.complete_lane_chunk(task.req_id, task.next_computed_tokens);
+        }
+        if let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+            let n = step.seqs.len();
+            sched.commit_step(&step, &vec![2; n], &tok);
+        }
+    }
+
+    // Queue cold req 2 (400 uncached tokens) BEFORE warm req 3 (672 total, 512 cached = 160 uncached).
+    let (cold_req, _c_cold, _rx_cold) = make_req(2, (5000..5400).collect());
+    let mut warm_prompt = shared_prefix;
+    warm_prompt.extend(7000..7160);
+    let (warm_req, _c_warm, _rx_warm) = make_req(3, warm_prompt);
+    sched.enqueue(cold_req);
+    sched.enqueue(warm_req);
+
+    // Aging-SRPT scores by uncached tokens (160 < 400), so warm follow-up req 3 admits first!
+    assert_eq!(sched.try_admit_to_lane(), 1);
+    let task = sched
+        .next_lane_chunk(PrefillLaneTier::Restricted)
+        .expect("lane chunk");
+    assert_eq!(
+        task.req_id, 3,
+        "warm cached follow-up (160 uncached) must outrank cold 400-tok prompt"
+    );
+}

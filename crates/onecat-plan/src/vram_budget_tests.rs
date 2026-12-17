@@ -497,7 +497,7 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
     buf.extend_from_slice(&manifest);
     buf.resize(data_off as usize, 0);
     buf.extend_from_slice(&meta_bytes);
-    fs::write(tmp.join("rank0.1cw"), buf).unwrap();
+    fs::write(tmp.join("rank0.1cw"), &buf).unwrap();
 
     let hw = v100_ecc_on_32gb(4);
     let mut model = flash_next_model_cfg();
@@ -566,35 +566,15 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     buf.extend_from_slice(&manifest);
     buf.resize(data_off as usize, 0);
     buf.extend_from_slice(&meta_bytes);
-    fs::write(tmp.join("rank0.1cw"), buf).unwrap();
+    fs::write(tmp.join("rank0.1cw"), &buf).unwrap();
 
     let mut model = flash_next_model_cfg();
     model.has_dflash2 = true;
 
-    // 1. NVLink + Mini-PD enabled -> DFlash2 stays full-context at INT8 under TQ4-NC:
-    //    main TQ4-NC (12L / DCP2 * 2 * (2048+64) = 25,344 B) + QSA idx (12,288 B) +
-    //    DFlash2 INT8 (5L * 2 * (4096+128) = 42,240 B) = 79,872 B = 78 KiB/block.
+    // 1. NVLink + Mini-PD enabled + C=8 -> BOTH Mini-PD v2 AND DFlash2 2048 sliding ring activate,
+    //    dropping per-block cost to main TQ4-NC + QSA idx = 37,632 B and expanding resident KV pool!
     let hw_nv = v100_ecc_on_32gb(4);
-    let cfg_nv = EngineConfig {
-        pack_dir: tmp.clone(),
-        tp_size: 4,
-        max_context: 262_144,
-        max_concurrency: 32,
-        kv_codec: KvCodecKind::Tq4Nc,
-        mtp_steps: 7,
-        ..EngineConfig::default()
-    };
-    let plan_nv = SM70ExecutionPlan::resolve(&cfg_nv, &hw_nv, &model).unwrap();
-    assert!(plan_nv.prefill_lane.enabled);
-    assert_eq!(plan_nv.vram.kv_block_bytes, 79_872);
-
-    // 2. PCIe (Mini-PD disabled) + C=8 -> DFlash2 2048 sliding ring activates, dropping per-block
-    //    cost to main TQ4-NC + QSA idx = 37,632 B and expanding resident KV pool past 100K blocks.
-    let mut hw_pcie = v100_ecc_on_32gb(4);
-    for d in &mut hw_pcie {
-        d.nvlink_peers_mask = 0;
-    }
-    let cfg_ring = EngineConfig {
+    let cfg_nv_ring = EngineConfig {
         pack_dir: tmp.clone(),
         tp_size: 4,
         max_context: 262_144,
@@ -603,9 +583,63 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan_ring = SM70ExecutionPlan::resolve(&cfg_ring, &hw_pcie, &model).unwrap();
-    assert!(!plan_ring.prefill_lane.enabled);
-    assert_eq!(plan_ring.vram.kv_block_bytes, 37_632);
-    assert!(plan_ring.vram.num_kv_blocks > 100_000);
+    let plan_nv_ring = SM70ExecutionPlan::resolve(&cfg_nv_ring, &hw_nv, &model).unwrap();
+    assert!(plan_nv_ring.prefill_lane.enabled);
+    assert_eq!(plan_nv_ring.vram.kv_block_bytes, 37_632);
+    assert!(
+        plan_nv_ring.vram.num_kv_blocks > 70_000,
+        "expected Flash-Next TQ4-NC + Mini-PD + DFlash2 ring > 70K blocks, got {}",
+        plan_nv_ring.vram.num_kv_blocks
+    );
+
+    // 2. Even at C=32 with Mini-PD enabled, DFlash2 2048 sliding ring stays active and drops
+    //    per-block cost from 79,872 B to 37,632 B.
+    let cfg_nv_c32 = EngineConfig {
+        pack_dir: tmp.clone(),
+        tp_size: 4,
+        max_context: 262_144,
+        max_concurrency: 32,
+        kv_codec: KvCodecKind::Tq4Nc,
+        mtp_steps: 7,
+        ..EngineConfig::default()
+    };
+    let plan_nv_c32 = SM70ExecutionPlan::resolve(&cfg_nv_c32, &hw_nv, &model).unwrap();
+    assert!(plan_nv_c32.prefill_lane.enabled);
+    assert_eq!(plan_nv_c32.vram.kv_block_bytes, 37_632);
+
+    // 3. Explicit NCCL backend (Mini-PD disabled) + C=8 -> DFlash2 2048 sliding ring activates
+    //    with even more KV blocks (> 100K) since lane scratch is not reserved.
+    let cfg_nccl = EngineConfig {
+        pack_dir: tmp.clone(),
+        tp_size: 4,
+        max_context: 262_144,
+        max_concurrency: 8,
+        kv_codec: KvCodecKind::Tq4Nc,
+        mtp_steps: 7,
+        ..EngineConfig::default()
+    };
+    let plan_nccl = SM70ExecutionPlan::resolve_with_comm(
+        &cfg_nccl,
+        &hw_nv,
+        &model,
+        true,
+        crate::CommBackendMode::Nccl,
+    )
+    .unwrap();
+    assert!(!plan_nccl.prefill_lane.enabled);
+    assert_eq!(plan_nccl.vram.kv_block_bytes, 37_632);
+    assert!(plan_nccl.vram.num_kv_blocks > 100_000);
+
+    // 4. Legacy DFlash2 pack without sliding window (`meta[10] == 0`) retains full-context INT8:
+    //    main TQ4-NC (25,344 B) + QSA idx (12,288 B) + DFlash2 INT8 (42,240 B) = 79,872 B.
+    let mut no_win_bytes = meta_bytes.clone();
+    no_win_bytes[40..44].copy_from_slice(&0i32.to_le_bytes());
+    let buf_len = buf.len();
+    buf[buf_len - 44..].copy_from_slice(&no_win_bytes);
+    fs::write(tmp.join("rank0.1cw"), buf).unwrap();
+    let plan_full = SM70ExecutionPlan::resolve(&cfg_nv_c32, &hw_nv, &model).unwrap();
+    assert!(plan_full.prefill_lane.enabled);
+    assert_eq!(plan_full.vram.kv_block_bytes, 79_872);
+    assert!(plan_nv_c32.vram.num_kv_blocks > plan_full.vram.num_kv_blocks);
     let _ = fs::remove_dir_all(&tmp);
 }

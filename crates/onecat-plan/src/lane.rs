@@ -422,15 +422,13 @@ impl PrefillLanePlan {
                         } else {
                             0
                         };
-                    if spacious_vram && plan.restricted_sms >= 32 {
+                    if plan.restricted_sms >= 32 {
                         plan.chunk_restricted = 2048.min(plan.chunk_full);
                         plan.chunk_decode_heavy = 1024.min(plan.chunk_restricted);
-                    } else if plan.restricted_sms < 32 {
+                    } else {
                         plan.chunk_restricted = plan.chunk_restricted.min(512);
                         plan.chunk_decode_heavy =
                             plan.chunk_decode_heavy.min(plan.chunk_restricted);
-                    } else {
-                        plan.chunk_decode_heavy = 512.min(plan.chunk_restricted);
                     }
                 }
             }

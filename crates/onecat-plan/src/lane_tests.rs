@@ -167,11 +167,13 @@ fn qwen4_h2048_tp4_unlocks_32p_48d_and_16p_64d_dual_profiles() {
         plan.estimated_vram_reserve_bytes / (1024 * 1024)
     );
 
-    // Tighter VRAM (< 12 GiB) stays at chunk_full = 2048 and chunk_restricted = 1024.
+    // Tighter VRAM (< 12 GiB) keeps chunk_full = 2048 and still unlocks chunk_restricted = 2048
+    // / chunk_decode_heavy = 1024 on 32+ lane SMs at zero extra VRAM (already sized for 2048).
     let tight = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 8 * GIB);
     assert!(tight.enabled);
     assert_eq!(tight.chunk_full, 2048);
-    assert_eq!(tight.chunk_restricted, 1024);
+    assert_eq!(tight.chunk_restricted, 2048);
+    assert_eq!(tight.chunk_decode_heavy, 1024);
     assert!(tight.estimated_vram_reserve_bytes < plan.estimated_vram_reserve_bytes);
     assert!(tight.estimated_vram_reserve_bytes > 400 * 1024 * 1024);
 

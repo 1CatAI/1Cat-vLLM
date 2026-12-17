@@ -311,6 +311,21 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
                 .zero_recurrent_slots_shared(&step.reset_state_slots, false, stream)?;
         }
 
+        // 2b. Restore or zero disjoint DFlash2 2048 sliding-ring slices on the lane stream.
+        if (!chunk.restore_gdn_copies.is_empty() || !step.reset_state_slots.is_empty())
+            && let Some(df) = self.shared.dflash2.as_deref()
+            && let Some(ring_meta) = df.ring_meta
+        {
+            ring_meta.sync_prefix(
+                df,
+                &self.shared.gdn_pool,
+                step,
+                &chunk.restore_gdn_copies,
+                true,
+                stream,
+            )?;
+        }
+
         let num_seqs = step.num_seqs as usize;
         let num_tokens = step.num_tokens as usize;
 
@@ -420,8 +435,23 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
         )?;
 
         // 6. Populate speculative context KV on the lane stream (DFlash2 OR standalone MTP).
-        if let (Some(df), Some(df_sc)) = (self.shared.dflash2.as_deref(), self.df_scratch.as_ref())
+        if let (Some(df), Some(df_sc)) = (self.shared.dflash2.as_deref(), self.df_scratch.as_mut())
         {
+            let df_slot_mapping = if let Some(ring_meta) = df.ring_meta {
+                let (Some(d_slots), Some(h_slots)) =
+                    (df_sc.d_ring_slots.as_ref(), df_sc.h_ring_slots.as_mut())
+                else {
+                    bail!("Qwen4PrefillLaneRunner missing private DFlash2 ring slot buffers");
+                };
+                let host = &mut h_slots[..num_tokens];
+                ring_meta
+                    .layout
+                    .prefill(step, &self.shared.gdn_pool, ring_meta.active, host)?;
+                d_slots.copy_from_host_slice(host, stream)?;
+                DevicePtr::from_buf(d_slots)
+            } else {
+                ptrs.slot_mapping
+            };
             let sc_ref = df_sc.as_ref();
             df.populate_context_kv_with_scratch(
                 sess,
@@ -432,7 +462,7 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
                 dims.num_tokens,
                 dims.max_q_len,
                 ptrs.rope_positions,
-                ptrs.slot_mapping,
+                df_slot_mapping,
                 stream,
             )?;
         } else if let (Some(mtp), Some(mtp_sc)) =
@@ -485,11 +515,23 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
             )?;
         }
 
-        // 7. Save post-forward recurrent prefix checkpoints (GDN + QSA raw-K + MTP QSA + PLE)
-        //    on the lane stream into newly allocated exclusive prefix slots.
+        // 7. Save post-forward recurrent prefix checkpoints (GDN + QSA raw-K + MTP QSA + PLE +
+        //    DFlash2 sliding ring) on the lane stream into newly allocated exclusive prefix slots.
         if !chunk.save_gdn_copies.is_empty() {
             self.shared
                 .save_recurrent_slots_shared(&chunk.save_gdn_copies, stream)?;
+            if let Some(df) = self.shared.dflash2.as_deref()
+                && let Some(ring_meta) = df.ring_meta
+            {
+                ring_meta.sync_prefix(
+                    df,
+                    &self.shared.gdn_pool,
+                    step,
+                    &chunk.save_gdn_copies,
+                    false,
+                    stream,
+                )?;
+            }
         }
 
         Ok(())

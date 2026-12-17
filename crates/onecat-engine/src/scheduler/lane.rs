@@ -292,15 +292,15 @@ impl ContinuousScheduler {
         }
     }
 
-    fn lane_prefix_fits(
+    fn lane_prefix_uncached_tokens(
         &self,
         req: &GenerateRequest,
         plan: &PrefillLanePlan,
         headroom: usize,
-    ) -> bool {
+    ) -> Option<usize> {
         let (bs, prompt_len) = (self.kv_pool.block_size().max(1), req.prompt_tokens.len());
         if prompt_len < 2 || !plan.should_offload(prompt_len) {
-            return false;
+            return None;
         }
         let (toks, imgs, tenant) = (&req.prompt_tokens, &req.vision_images, req.lora_hash());
         let (cached_blocks, newly_pinned) = if !self.allow_prefix_reuse {
@@ -308,7 +308,7 @@ impl ContinuousScheduler {
         } else if self.kv_pool.has_hicache() {
             let m = self.peek_resident_with_l2(toks, imgs, tenant);
             if m.l2_blocks > 0 {
-                return false;
+                return None;
             }
             let l1 = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
             (
@@ -321,18 +321,19 @@ impl ContinuousScheduler {
             (mb, self.kv_pool.count_unpinned_prefix_blocks(&res[..mb]))
         };
         let cached_toks = cached_blocks.saturating_mul(bs);
-        if prompt_len.saturating_sub(cached_toks) < plan.min_prompt_tokens
-            || cached_toks >= prompt_len - 1
-        {
-            return false;
+        let uncached = prompt_len.saturating_sub(cached_toks);
+        if uncached < plan.min_prompt_tokens || cached_toks >= prompt_len - 1 {
+            return None;
         }
         let new_blocks = prompt_len.div_ceil(bs).saturating_sub(cached_blocks);
         let free = self.effective_free_kv_blocks();
-        free >= newly_pinned
-            .saturating_add(new_blocks)
-            .saturating_add(headroom)
+        let fits = free
+            >= newly_pinned
+                .saturating_add(new_blocks)
+                .saturating_add(headroom)
             && (!self.kv_pool.has_hicache()
-                || new_blocks <= free.saturating_sub(self.kv_pool.radix_evictable_blocks()))
+                || new_blocks <= free.saturating_sub(self.kv_pool.radix_evictable_blocks()));
+        fits.then_some(uncached)
     }
 
     /// Scans `waiting` for eligible long pure-text prompts and admits them into `WaitingForLane`,
@@ -397,23 +398,25 @@ impl ContinuousScheduler {
                 .waiting
                 .iter()
                 .enumerate()
-                .map(|(i, w)| (i, w.req.prompt_tokens.len(), w.enqueued_at))
-                .collect();
-            let Some(idx) = super::lane_policy::select_waiting_lane_candidate(
-                candidates,
-                Instant::now(),
-                |i| {
-                    let w = &self.waiting[i];
+                .filter_map(|(i, w)| {
                     let r = &w.req;
-                    !self.is_waiting_on_prefix_leader(w)
+                    let ok = !self.is_waiting_on_prefix_leader(w)
                         && !r.cancel.is_cancelled()
                         && !r.tx.is_closed()
                         && r.sampling.max_tokens > 0
                         && r.vision_images.is_empty()
                         && r.mrope_positions.is_none()
-                        && r.lora_adapter.as_ref().is_none_or(|a| a.slot_id() < 0)
-                        && self.lane_prefix_fits(r, &plan, headroom_blocks)
-                },
+                        && r.lora_adapter.as_ref().is_none_or(|a| a.slot_id() < 0);
+                    let uncached = ok
+                        .then(|| self.lane_prefix_uncached_tokens(r, &plan, headroom_blocks))
+                        .flatten()?;
+                    Some((i, uncached, w.enqueued_at))
+                })
+                .collect();
+            let Some(idx) = super::lane_policy::select_waiting_lane_candidate(
+                candidates,
+                Instant::now(),
+                |_| true,
             ) else {
                 break;
             };
