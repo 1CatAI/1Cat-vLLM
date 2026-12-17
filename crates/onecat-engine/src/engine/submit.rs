@@ -143,7 +143,7 @@ impl OnecatEngine {
             handles.push(GenerationHandle::new(id, rx, cancel));
         }
         if !reqs.is_empty() {
-            let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+            self.enqueue_batch_or_pd(reqs);
         }
         handles
     }
@@ -249,7 +249,9 @@ impl OnecatEngine {
             cancel: cancel.clone(),
             tx,
         };
-        let _ = enqueue_if_accepting(&self.shared, req);
+        if let Some(local_req) = self.pd_orchestrator.try_dispatch_decode(req) {
+            let _ = enqueue_if_accepting(&self.shared, local_req);
+        }
         GenerationHandle::new(id, rx, cancel)
     }
 
@@ -298,7 +300,7 @@ impl OnecatEngine {
             &mut reqs,
             &mut handles,
         );
-        let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+        self.enqueue_batch_or_pd(reqs);
         handles
     }
 
@@ -353,8 +355,24 @@ impl OnecatEngine {
                 &mut handles,
             );
         }
-        let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+        self.enqueue_batch_or_pd(reqs);
         handles
+    }
+
+    fn enqueue_batch_or_pd(&self, reqs: Vec<GenerateRequest>) {
+        if !self.pd_orchestrator.is_decode_client_active() {
+            let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+            return;
+        }
+        let mut local_fallback = Vec::new();
+        for req in reqs {
+            if let Some(r) = self.pd_orchestrator.try_dispatch_decode(req) {
+                local_fallback.push(r);
+            }
+        }
+        if !local_fallback.is_empty() {
+            let _ = enqueue_batch_if_accepting(&self.shared, local_fallback);
+        }
     }
 }
 

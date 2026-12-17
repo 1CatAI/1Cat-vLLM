@@ -414,6 +414,8 @@ async fn main() -> Result<()> {
             max_queue_depth,
             request_timeout_s,
             lora,
+            pd_prefill,
+            pd_min_prompt,
             scheduler,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
@@ -553,12 +555,16 @@ async fn main() -> Result<()> {
                 default_greedy,
                 cors_allow_origin: cors_origin,
                 media_policy,
+                pd_prefill_peers: pd_prefill,
+                pd_min_prompt_tokens: pd_min_prompt,
                 ..onecat_serve::ServeOpsConfig::default()
             };
             onecat_serve::serve_with_ops(engine, &host, port, ops_cfg).await
         }
         Commands::Router {
             workers,
+            prefill,
+            decode,
             host,
             port,
             api_key,
@@ -570,6 +576,8 @@ async fn main() -> Result<()> {
         } => {
             let router_cfg = onecat_serve::RouterConfig {
                 workers,
+                prefill_workers: prefill,
+                decode_workers: decode,
                 host,
                 port,
                 api_key: api_key.filter(|s| !s.trim().is_empty()),

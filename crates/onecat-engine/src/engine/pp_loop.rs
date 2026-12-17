@@ -11,7 +11,11 @@ use tracing::error;
 use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
+use super::pd_api::{flush_newly_held_prefills, handle_pp_control_cmd};
+use super::types::take_control_cmd;
 use super::{SharedState, update_stats};
+
+const PD_HOLD_TTL: Duration = Duration::from_secs(120);
 
 pub(super) fn pp_coordinator_loop(
     mut scheduler: ContinuousScheduler,
@@ -32,11 +36,26 @@ pub(super) fn pp_coordinator_loop(
     let mut mtp_accepted_tokens = 0u64;
     let mut step_counter = 0u64;
     let mut spec_telemetry = super::telemetry::SpecTelemetryStats::default();
+    let mut last_pd_sweep = Instant::now();
 
     loop {
+        while let Some(cmd) = take_control_cmd(&shared) {
+            handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
+        }
+        if last_pd_sweep.elapsed() >= Duration::from_secs(1) {
+            last_pd_sweep = Instant::now();
+            if scheduler.pd_expire_stale_holds(PD_HOLD_TTL) > 0 {
+                for slot in scheduler.take_released_gdn_slots() {
+                    pp_coord.release_finished_slot(slot);
+                }
+            }
+        }
         {
             let mut inc = shared.incoming.lock();
-            if inc.is_empty() && !scheduler.has_work() {
+            if inc.is_empty()
+                && !scheduler.has_work()
+                && !shared.has_control.load(Ordering::Acquire)
+            {
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
@@ -49,6 +68,10 @@ pub(super) fn pp_coordinator_loop(
                 scheduler.enqueue(req);
             }
             shared.incoming_reqs.store(0, Ordering::Release);
+        }
+
+        while let Some(cmd) = take_control_cmd(&shared) {
+            handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
         }
 
         if shared.shutdown.load(Ordering::Acquire) {
@@ -193,15 +216,13 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
-        // On a prefill step that produces output with penalties active, seed Stage 3's
-        // per-slot penalty history from the scheduler's ground-truth `penalty_csr` whenever
-        // a sequence skipped cached prefix tokens (`start_pos > 0`) or restored preempted
-        // output counts (`cnt > 0`), so cached prompt tokens are never omitted under
-        // `repetition_penalty != 1.0`.
+        // Seed Stage 3's per-slot penalty history from the scheduler's ground-truth `penalty_csr`:
+        // - On prefill output steps: when cached prefix tokens were skipped (`start_pos > 0`) or
+        //   preempted output counts exist (`cnt > 0`).
+        // - On disaggregated PD Decode Round 1 (`meta.needs_penalty_seed`): seeds all prompt tokens
+        //   (`cnt == 0`) + first generated token (`cnt == 1`) onto Decode Stage 3!
         let mut penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)> = Vec::new();
-        if !scheduled.input.is_pure_decode
-            && let Some(ref csr) = scheduled.penalty_csr
-        {
+        if let Some(ref csr) = scheduled.penalty_csr {
             for (s, meta) in scheduled.seqs.iter().enumerate() {
                 if !meta.produces_output {
                     continue;
@@ -212,12 +233,6 @@ pub(super) fn pp_coordinator_loop(
                 }
                 let rep = meta.sampling.repetition_penalty;
                 let uses_rep = rep != 1.0 && rep > 0.0;
-                let beg = scheduled.input.query_start_loc.get(s).copied().unwrap_or(0) as usize;
-                let start_pos = scheduled.input.positions.get(beg).copied().unwrap_or(0);
-                let restored_slot = scheduled
-                    .restore_gdn_copies
-                    .iter()
-                    .any(|&(_, dst)| dst == slot);
                 let h_beg = csr.offsets.get(s).copied().unwrap_or(0).max(0) as usize;
                 let h_end = csr
                     .offsets
@@ -226,8 +241,19 @@ pub(super) fn pp_coordinator_loop(
                     .unwrap_or(h_beg as i32)
                     .max(h_beg as i32) as usize;
                 let h_end = h_end.min(csr.ids.len()).min(csr.counts.len());
-                let has_preempted = csr.counts[h_beg..h_end].iter().any(|&c| c > 0);
-                if (uses_rep && (start_pos > 0 || restored_slot)) || has_preempted {
+                let should_seed = if scheduled.input.is_pure_decode {
+                    meta.needs_penalty_seed
+                } else {
+                    let beg = scheduled.input.query_start_loc.get(s).copied().unwrap_or(0) as usize;
+                    let start_pos = scheduled.input.positions.get(beg).copied().unwrap_or(0);
+                    let restored_slot = scheduled
+                        .restore_gdn_copies
+                        .iter()
+                        .any(|&(_, dst)| dst == slot);
+                    let has_preempted = csr.counts[h_beg..h_end].iter().any(|&c| c > 0);
+                    (uses_rep && (start_pos > 0 || restored_slot)) || has_preempted
+                };
+                if should_seed {
                     let entries: Vec<(i32, i32)> = csr.ids[h_beg..h_end]
                         .iter()
                         .copied()
@@ -368,11 +394,13 @@ pub(super) fn pp_coordinator_loop(
             }
             cs
         };
+        flush_newly_held_prefills(&mut scheduler, &pp_coord);
         let mut released_slots = scheduler.take_released_gdn_slots();
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             if scheduler.active_generated_len(meta.seq_id).is_none()
                 && let Some(&slot) = scheduled.input.state_slots.get(i)
                 && slot >= 0
+                && !scheduler.is_pd_protected_slot(slot)
                 && !released_slots.contains(&slot)
             {
                 released_slots.push(slot);

@@ -330,6 +330,7 @@ impl PpCoordinator {
                         active_verify_k,
                         resets,
                         step.step_offset,
+                        false,
                     )?;
                     let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) = if mb_idx == 0
                     {
@@ -453,6 +454,7 @@ impl PpCoordinator {
                             active_verify_k,
                             Vec::new(),
                             step.step_offset.wrapping_add(1),
+                            true,
                         )?;
                         let next_frame = Arc::new(PpWireFrame {
                             step: next_step,

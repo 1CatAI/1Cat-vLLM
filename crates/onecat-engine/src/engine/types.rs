@@ -475,7 +475,7 @@ impl Drop for OverlapRankState {
 
 pub(super) type EmbedReplyTx = std_mpsc::Sender<Result<Vec<(Vec<f32>, usize)>>>;
 
-pub(super) enum ControlCmd {
+pub(crate) enum ControlCmd {
     Sleep {
         drain_timeout: Duration,
         reply_tx: std_mpsc::Sender<Result<SleepReport>>,
@@ -489,6 +489,7 @@ pub(super) enum ControlCmd {
         dimensions: Option<usize>,
         reply_tx: EmbedReplyTx,
     },
+    Pd(Box<crate::pd_wire::PdControlCmd>),
 }
 
 pub(super) struct RankInitReport {
@@ -514,43 +515,6 @@ pub(super) struct RankInitReport {
     pub(super) has_vision_tower: bool,
 }
 
-/// Intersects per-bucket captured speculative widths across all TP ranks (sorted ascending by
-/// bucket, descending by `k`). Returns empty when MTP is inactive or no rank captured graphs.
-pub(super) fn intersect_captured_spec_ks(
-    reports: &[RankInitReport],
-    active_mtp_steps: usize,
-) -> Vec<(usize, Vec<usize>)> {
-    if active_mtp_steps == 0 || reports.is_empty() {
-        return Vec::new();
-    }
-    let Some(first) = reports.first() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (bucket, ks0) in &first.captured_spec_ks {
-        let mut common: Vec<usize> = ks0
-            .iter()
-            .copied()
-            .filter(|&k| {
-                (1..=active_mtp_steps).contains(&k)
-                    && reports[1..].iter().all(|rep| {
-                        rep.captured_spec_ks
-                            .iter()
-                            .find(|(b, _)| b == bucket)
-                            .is_some_and(|(_, ks)| ks.contains(&k))
-                    })
-            })
-            .collect();
-        common.sort_unstable_by(|a, b| b.cmp(a));
-        common.dedup();
-        if !common.is_empty() {
-            out.push((*bucket, common));
-        }
-    }
-    out.sort_unstable_by_key(|(b, _)| *b);
-    out
-}
-
 pub(crate) struct SharedState {
     pub(super) incoming: Mutex<Vec<GenerateRequest>>,
     pub(super) has_incoming: AtomicBool,
@@ -566,12 +530,13 @@ pub(crate) struct SharedState {
     pub(super) control_cmd: Mutex<VecDeque<ControlCmd>>,
     pub(super) has_control: AtomicBool,
     pub(super) lifecycle_lock: Mutex<()>,
-    pub(super) next_req_id: AtomicU64,
+    pub(crate) next_req_id: AtomicU64,
+    pub(crate) pd_held_prefills: AtomicUsize,
+    pub(crate) pd_reserved_decodes: AtomicUsize,
     pub(super) stats: RwLock<EngineStats>,
     pub(super) spec_gpu_timing_enabled: AtomicBool,
     pub(super) spec_gpu_samples: Mutex<Vec<SpecGpuTimingSample>>,
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
-    /// Live RadixCache block-hash digest snapshot shared across runtime & serving layers.
     #[allow(dead_code)]
     pub radix_digest_hashes: Arc<RwLock<Vec<u64>>>,
 }
@@ -597,6 +562,8 @@ impl SharedState {
             has_control: AtomicBool::new(false),
             lifecycle_lock: Mutex::new(()),
             next_req_id: AtomicU64::new(1),
+            pd_held_prefills: AtomicUsize::new(0),
+            pd_reserved_decodes: AtomicUsize::new(0),
             stats: RwLock::new(stats),
             spec_gpu_timing_enabled: AtomicBool::new(false),
             spec_gpu_samples: Mutex::new(Vec::new()),
@@ -629,7 +596,7 @@ impl SharedState {
         st
     }
 
-    pub(super) fn push_control_cmd(&self, cmd: ControlCmd) -> Result<()> {
+    pub(crate) fn push_control_cmd(&self, cmd: ControlCmd) -> Result<()> {
         {
             let mut q = self.control_cmd.lock();
             if self.coordinator_exited.load(Ordering::Acquire) {
@@ -714,6 +681,7 @@ impl LoopMetrics {
     }
 }
 
+pub(super) use super::pd_api::intersect_captured_spec_ks;
 pub(super) use super::submit::{drain_incoming_fast, reject_incoming_fast};
 
 #[inline]
@@ -747,6 +715,12 @@ pub(super) fn update_stats(
     let main_toks = shared.gpu_step_tokens.load(Ordering::Acquire);
     let lane_toks = shared.lane_step_tokens.load(Ordering::Acquire);
     let gpu_toks = main_toks.saturating_add(lane_toks);
+    shared
+        .pd_held_prefills
+        .store(scheduler.pd_held_count(), Ordering::Release);
+    shared
+        .pd_reserved_decodes
+        .store(scheduler.pd_reserved_count(), Ordering::Release);
     let mut st = shared.stats.write();
     st.running_reqs = scheduler.running_count().saturating_add(lane_active);
     st.waiting_reqs = scheduler.waiting_count();

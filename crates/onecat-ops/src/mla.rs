@@ -3,11 +3,11 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatC2PoolNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc,
-    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatC2PoolNormDesc, OnecatKvBlockTransferDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
+    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
+    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
+    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -241,6 +241,15 @@ pub fn kv_block_copy_bytes(args: &KvBlockCopyBytesArgs, stream: OnecatStream) ->
             stream,
         )
     })?;
+    Ok(())
+}
+
+#[inline]
+pub fn kv_block_transfer_bytes(
+    desc: &OnecatKvBlockTransferDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_kv_block_transfer_bytes(desc, stream) })?;
     Ok(())
 }
 

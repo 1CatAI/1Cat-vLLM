@@ -205,6 +205,7 @@ pub(super) fn fail_control_cmd(cmd: ControlCmd, msg: &str) {
         ControlCmd::Embed { reply_tx, .. } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
+        ControlCmd::Pd(pd) => pd.fail(msg),
     }
 }
 
@@ -251,6 +252,7 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
                     reply_tx,
                 });
             }
+            ControlCmd::Pd(pd) => pd.fail("PD disaggregation requires PP > 1 mode"),
         }
     }
 }
@@ -633,6 +635,7 @@ pub(super) fn run_sleeping_iteration(
                     "engine is currently sleeping (GPU weights released)"
                 )));
             }
+            ControlCmd::Pd(pd) => pd.fail("engine is currently sleeping (GPU weights released)"),
         }
         return true;
     }

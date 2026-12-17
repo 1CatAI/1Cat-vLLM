@@ -9,6 +9,7 @@ mod commit;
 mod detokenizer;
 mod lane;
 mod loop_guard;
+mod pd_handoff;
 mod policy;
 pub(crate) mod prefix;
 mod spec_cost;
@@ -38,6 +39,10 @@ pub use self::adaptive_spec::AdaptiveSpecController;
 use self::detokenizer::SeqDetokState;
 pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
 pub use self::lane::LaneChunkTask;
+pub use self::pd_handoff::{
+    PdActivateDecodeSpec, PdDecodeReservation, PdDecodeReserveSpec, PdNewlyHeld, PdPrefillReady,
+    PdReserveOutcome,
+};
 pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
@@ -77,6 +82,12 @@ pub(super) struct ActiveSequence {
     pub(super) gdn_slot: i32,
     pub(super) mtp_slot: i32,
     pub(super) needs_gdn_reset: bool,
+    /// True for one Decode step after disaggregated PD handoff so `SharedEngramHost` seeds
+    /// `[prompt[pos-3], prompt[pos-2], prompt[pos-1]]` before Round-1 Engram lookup.
+    pub(super) needs_engram_seed: bool,
+    /// True for one Decode step after disaggregated PD handoff when penalties/logit_bias are
+    /// active so Stage 3 seeds `SlotPenaltyHistory` with prompt + first_token counts.
+    pub(super) needs_penalty_seed: bool,
     /// True when a model-free N-gram drafter must reset & seed `mtp_slot` from cached prompt
     /// history before its first uncached prefill chunk (`start > 0`).
     pub(super) needs_ngram_prefix_seed: bool,
@@ -105,6 +116,8 @@ pub(super) struct ActiveSequence {
     /// Incrementally maintained unique token counts (`0` = prompt-only, `>0` = generated count),
     /// populated ONLY when `req.sampling.has_penalties_or_bias()` is true (O(1) update per token).
     pub(super) penalty_counts: HashMap<i32, i32>,
+    /// Most recent sampled token's optional logprob metadata (used by PD Prefill handoff).
+    pub(super) last_logprob: Option<crate::request::TokenLogprobInfo>,
 }
 
 impl ActiveSequence {
@@ -126,6 +139,8 @@ pub struct ScheduledSeqMeta {
     pub jump_forward_tokens: Vec<i32>,
     /// Shared lock-free cancellation handle for cooperative inter-layer prefill abort.
     pub cancel: CancellationToken,
+    /// True on the very first Decode step after disaggregated PD import when penalties are active.
+    pub needs_penalty_seed: bool,
 }
 
 pub struct ScheduledStep {
@@ -230,6 +245,7 @@ pub struct ContinuousScheduler {
     pub(super) prefill_chunk: usize,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
+    pub(super) disable_local_prefill_prefix_reuse: bool,
     pub(super) allow_jump_forward: bool,
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
@@ -255,6 +271,10 @@ pub struct ContinuousScheduler {
     pub(super) last_queue_wait_ms: f64,
     pub(super) avg_queue_wait_ms: f64,
     pub(super) queue_wait_samples: u64,
+    pub(super) pd_pending_holds: HashMap<u64, pd_handoff::PendingPdPrefill>,
+    pub(super) pd_held_prefills: HashMap<u64, pd_handoff::HeldPrefillEntry>,
+    pub(super) pd_newly_held: Vec<PdNewlyHeld>,
+    pub(super) pd_reserved_decodes: HashMap<u64, pd_handoff::ReservedPdDecode>,
 }
 
 impl ContinuousScheduler {
@@ -295,6 +315,7 @@ impl ContinuousScheduler {
             prefill_chunk: prefill_chunk.max(1),
             max_context,
             allow_prefix_reuse,
+            disable_local_prefill_prefix_reuse: false,
             allow_jump_forward: true,
             mtp_steps,
             mtp_max_batch,
@@ -320,6 +341,10 @@ impl ContinuousScheduler {
             last_queue_wait_ms: 0.0,
             avg_queue_wait_ms: 0.0,
             queue_wait_samples: 0,
+            pd_pending_holds: HashMap::new(),
+            pd_held_prefills: HashMap::new(),
+            pd_newly_held: Vec::new(),
+            pd_reserved_decodes: HashMap::new(),
         }
     }
 
@@ -826,6 +851,7 @@ impl ContinuousScheduler {
                 || self.waiting[w_idx].req.tx.is_closed()
             {
                 if let Some(entry) = self.waiting.remove(w_idx) {
+                    self.fail_pending_pd_hold(entry.req.id, "request cancelled in queue");
                     self.detok_states.remove(&entry.req.id);
                     self.promote_prefix_leader_followers(entry.req.id);
                 }
@@ -846,6 +872,7 @@ impl ContinuousScheduler {
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
+                self.fail_pending_pd_hold(seq.req.id, "request cancelled while running");
                 self.detok_states.remove(&seq.req.id);
                 self.adaptive_spec.remove_seq(seq.req.id);
                 self.kv_pool.free_sequence(seq.req.id);
@@ -879,6 +906,7 @@ impl ContinuousScheduler {
         }
         self.free_finished_seqs(&running_ids);
         aborted += running_ids.len();
+        aborted += self.abort_all_pd_state();
         self.detok_states.clear();
         aborted
     }
@@ -930,6 +958,7 @@ impl ContinuousScheduler {
                 logprob_info: None,
                 matched_stop: None,
             });
+            self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
             self.promote_prefix_leader_followers(seq_id);
             rejected += 1;
             if !self.waiting.is_empty()
@@ -1038,6 +1067,7 @@ impl ContinuousScheduler {
                 Ok(res) => res,
                 Err(e) => {
                     warn!(seq_id, error = %e, "failed to register KV sequence");
+                    self.fail_pending_pd_hold(seq_id, "failed to register KV sequence");
                     self.detok_states.remove(&seq_id);
                     self.promote_prefix_leader_followers(seq_id);
                     continue;
@@ -1087,6 +1117,8 @@ impl ContinuousScheduler {
                 gdn_slot,
                 mtp_slot,
                 needs_gdn_reset: plan.needs_gdn_reset,
+                needs_engram_seed: false,
+                needs_penalty_seed: false,
                 needs_ngram_prefix_seed: self.uses_ngram_prefix_seed
                     && mtp_slot >= 0
                     && plan.cached_tokens > 0,
@@ -1104,6 +1136,7 @@ impl ContinuousScheduler {
                 generated_tokens: entry.preempted_generated_tokens,
                 all_tokens,
                 penalty_counts,
+                last_logprob: None,
             });
         }
 
@@ -1201,6 +1234,10 @@ impl ContinuousScheduler {
                         self.unpin_hybrid_hash(pin_hash);
                     }
                     self.kv_pool.free_sequence(seq.req.id);
+                    self.fail_pending_pd_hold(
+                        seq.req.id,
+                        "KV pool capacity exceeded during prefill",
+                    );
                     self.adaptive_spec.remove_seq(seq.req.id);
                     let (prompt_tokens, cached_tokens, text_delta) = self
                         .detok_states

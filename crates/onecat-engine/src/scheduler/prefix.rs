@@ -640,7 +640,7 @@ impl ContinuousScheduler {
                 uncached
             }
         };
-        if !self.allow_prefix_reuse {
+        if !self.allow_prefix_reuse || self.disable_local_prefill_prefix_reuse {
             let min_blocks = demand_tokens(req.prompt_tokens.len()).div_ceil(bs);
             return fits(free, min_blocks);
         }
@@ -765,7 +765,7 @@ impl ContinuousScheduler {
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 
-        if !self.allow_prefix_reuse {
+        if !self.allow_prefix_reuse || self.disable_local_prefill_prefix_reuse {
             let m = self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, 0)?;
             return Ok(AdmittedPrefixPlan {
                 cached_tokens: m.cached_tokens,

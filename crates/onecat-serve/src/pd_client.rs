@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.1 — Reqwest HTTP Transport Implementing `onecat_engine::PdPrefillTransport`.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use onecat_engine::{
+    PdBoxFuture, PdHandshakeRequest, PdHandshakeResponse, PdPrefillRequest, PdPrefillResponse,
+    PdPrefillTransport, PdReleaseRequest, PdSendRequest, PdSendResponse,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// HTTP client speaking `/v1/internal/pd/{handshake,prefill,send,release}` to Prefill clusters.
+pub struct HttpPdPrefillTransport {
+    client: reqwest::Client,
+    api_key: Option<String>,
+    prefill_timeout: Duration,
+}
+
+impl HttpPdPrefillTransport {
+    pub fn new(api_key: Option<String>, prefill_timeout: Duration) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_max_idle_per_host(64)
+            .build()
+            .context("failed building HTTP client for PD transport")?;
+        Ok(Self {
+            client,
+            api_key: api_key.filter(|s| !s.trim().is_empty()),
+            prefill_timeout: prefill_timeout.max(Duration::from_secs(30)),
+        })
+    }
+
+    async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        peer_url: &str,
+        path: &str,
+        timeout: Duration,
+        body: &Req,
+    ) -> Result<Resp> {
+        let url = format!("{}{}", peer_url.trim_end_matches('/'), path);
+        let mut rb = self.client.post(&url).timeout(timeout).json(body);
+        if let Some(ref key) = self.api_key {
+            rb = rb.bearer_auth(key);
+        }
+        let resp = rb
+            .send()
+            .await
+            .with_context(|| format!("PD HTTP request POST {url} failed"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            bail!("PD HTTP POST {url} returned {status}: {err_text}");
+        }
+        resp.json::<Resp>()
+            .await
+            .with_context(|| format!("PD HTTP POST {url} returned invalid JSON"))
+    }
+
+    async fn post_json_empty<Req: Serialize>(
+        &self,
+        peer_url: &str,
+        path: &str,
+        timeout: Duration,
+        body: &Req,
+    ) -> Result<()> {
+        let url = format!("{}{}", peer_url.trim_end_matches('/'), path);
+        let mut rb = self.client.post(&url).timeout(timeout).json(body);
+        if let Some(ref key) = self.api_key {
+            rb = rb.bearer_auth(key);
+        }
+        let resp = rb
+            .send()
+            .await
+            .with_context(|| format!("PD HTTP request POST {url} failed"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            bail!("PD HTTP POST {url} returned {status}: {err_text}");
+        }
+        Ok(())
+    }
+}
+
+impl PdPrefillTransport for HttpPdPrefillTransport {
+    fn handshake<'a>(
+        &'a self,
+        peer_url: &'a str,
+        req: PdHandshakeRequest,
+    ) -> PdBoxFuture<'a, PdHandshakeResponse> {
+        Box::pin(async move {
+            self.post_json(
+                peer_url,
+                "/v1/internal/pd/handshake",
+                Duration::from_secs(120),
+                &req,
+            )
+            .await
+        })
+    }
+
+    fn prefill<'a>(
+        &'a self,
+        peer_url: &'a str,
+        req: PdPrefillRequest,
+    ) -> PdBoxFuture<'a, PdPrefillResponse> {
+        Box::pin(async move {
+            self.post_json(
+                peer_url,
+                "/v1/internal/pd/prefill",
+                self.prefill_timeout,
+                &req,
+            )
+            .await
+        })
+    }
+
+    fn send<'a>(
+        &'a self,
+        peer_url: &'a str,
+        req: PdSendRequest,
+    ) -> PdBoxFuture<'a, PdSendResponse> {
+        Box::pin(async move {
+            self.post_json(
+                peer_url,
+                "/v1/internal/pd/send",
+                Duration::from_secs(120),
+                &req,
+            )
+            .await
+        })
+    }
+
+    fn release<'a>(&'a self, peer_url: &'a str, req: PdReleaseRequest) -> PdBoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.post_json_empty(
+                peer_url,
+                "/v1/internal/pd/release",
+                Duration::from_secs(15),
+                &req,
+            )
+            .await
+        })
+    }
+}

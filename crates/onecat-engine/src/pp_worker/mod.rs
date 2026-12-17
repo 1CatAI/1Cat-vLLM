@@ -10,6 +10,8 @@ mod block_table_sync;
 mod coordinator;
 mod dspark;
 mod ib_ring;
+pub(crate) mod pd_ctrl;
+mod pd_xfer;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
@@ -36,6 +38,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
+pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta};
 
@@ -122,6 +125,23 @@ pub fn run_pp_worker_with_scheduler_config(
     if ctag != TAG_CLUSTER_READY {
         bail!("expected TAG_CLUSTER_READY from master, got tag {ctag}");
     }
+
+    let pd_ctrl_handle = if plan.scheduler.pd_role.is_disaggregated() {
+        let xfer_pool = pool.pd_xfer_pool().ok_or_else(|| {
+            anyhow::anyhow!(
+                "PP stage {} missing PdStageXferPool in {:?} mode",
+                config.pp_stage,
+                plan.scheduler.pd_role
+            )
+        })?;
+        Some(pd_ctrl::spawn_stage_pd_ctrl_worker(
+            config.pp_stage,
+            master_str,
+            xfer_pool,
+        )?)
+    } else {
+        None
+    };
 
     let pp_stage = config.pp_stage;
     let is_last_stage = pp_stage + 1 == config.pp_size;
@@ -287,6 +307,9 @@ pub fn run_pp_worker_with_scheduler_config(
     }
     drop(pending_tx);
     let _ = reply_handle.join();
+    if let Some(h) = pd_ctrl_handle {
+        let _ = h.join();
+    }
     pool.shutdown();
     if let Some(e) = loop_err {
         return Err(e);
