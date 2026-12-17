@@ -17,13 +17,14 @@ use onecat_ops::{
     stream_sync,
 };
 
+use crate::engine::sampler::SEED_STEP_MIX;
 use crate::request::MAX_TOP_LOGPROBS;
 
 use super::stage_step_pack::{BiasCsr, PackedBitmaskBatch};
 use super::wire::{PpStepWire, SlotPenaltyHistory, pad_slice};
 
 pub(super) const SPARSE_K: usize = SPARSE_TOPK_MAX_K;
-const SPARSE_PACK_STRIDE: usize = sparse_topk_packed_u32_stride(SPARSE_K);
+pub(super) const SPARSE_PACK_STRIDE: usize = sparse_topk_packed_u32_stride(SPARSE_K);
 
 pub(super) const B_TEMP: usize = 0;
 pub(super) const B_TOPP: usize = 1;
@@ -102,6 +103,9 @@ pub(super) struct StageSparseState {
     pub(super) d_out_top_lp_vals: *mut c_void,
     pub(super) d_out_top_lp_ids: *mut c_void,
     pub(super) d_spec_row_temps: *mut c_void,
+    pub(super) d_spec_row_top_ps: *mut c_void,
+    pub(super) d_spec_row_top_ks: *mut c_void,
+    pub(super) d_spec_row_min_ps: *mut c_void,
     pub(super) d_spec_scratch_tokens: *mut c_void,
     // Pre-allocated pinned host staging buffers: avoids pageable cudaMemcpyAsync H2D/D2H stalls
     // holding libcuda's process-global UVA rwlock on NVIDIA R575+/R580 multi-GPU drivers.
@@ -117,6 +121,10 @@ pub(super) struct StageSparseState {
     h_freq: PinnedBuf<f32>,
     pub(super) h_seeds: PinnedBuf<u64>,
     pub(super) h_row_temps: PinnedBuf<f32>,
+    pub(super) h_row_top_p: PinnedBuf<f32>,
+    pub(super) h_row_top_k: PinnedBuf<i32>,
+    pub(super) h_row_min_p: PinnedBuf<f32>,
+    pub(super) h_gathered_packed: PinnedBuf<f32>,
     h_hist_offsets: PinnedBuf<i32>,
     h_hist_ids: PinnedBuf<i32>,
     h_hist_counts: PinnedBuf<i32>,
@@ -207,7 +215,7 @@ impl StageSparseState {
                 + align256(gather_b)
                 + align256(row_b * 2)
                 + 8 * align256(seq_b)
-                + 6 * align256(row_b)
+                + 9 * align256(row_b)
                 + 2 * align256(seq_off_b)
                 + 2 * align256(hist_b)
                 + 2 * align256(bias_b)
@@ -243,6 +251,9 @@ impl StageSparseState {
             let d_out_top_lp_vals = alloc(&pool, top_lp_b)?;
             let d_out_top_lp_ids = alloc(&pool, top_lp_b)?;
             let d_spec_row_temps = alloc(&pool, row_b)?;
+            let d_spec_row_top_ps = alloc(&pool, row_b)?;
+            let d_spec_row_top_ks = alloc(&pool, row_b)?;
+            let d_spec_row_min_ps = alloc(&pool, row_b)?;
             let d_spec_scratch_tokens = alloc(&pool, row_b)?;
             let h_counts = PinnedBuf::zeroed(max_seqs)?;
             let h_tokens = PinnedBuf::zeroed(max_rows)?;
@@ -256,6 +267,11 @@ impl StageSparseState {
             let h_freq = PinnedBuf::zeroed(max_seqs)?;
             let h_seeds = PinnedBuf::zeroed(max_rows)?;
             let h_row_temps = PinnedBuf::zeroed(max_rows)?;
+            let h_row_top_p = PinnedBuf::zeroed(max_rows)?;
+            let h_row_top_k = PinnedBuf::zeroed(max_rows)?;
+            let h_row_min_p = PinnedBuf::zeroed(max_rows)?;
+            let h_gathered_packed =
+                PinnedBuf::zeroed(world_size.max(1) * max_rows * SPARSE_PACK_STRIDE)?;
             let h_hist_offsets = PinnedBuf::zeroed(max_seqs + 1)?;
             let h_hist_ids = PinnedBuf::zeroed(hist_cap)?;
             let h_hist_counts = PinnedBuf::zeroed(hist_cap)?;
@@ -286,6 +302,9 @@ impl StageSparseState {
                 d_out_top_lp_vals,
                 d_out_top_lp_ids,
                 d_spec_row_temps,
+                d_spec_row_top_ps,
+                d_spec_row_top_ks,
+                d_spec_row_min_ps,
                 d_spec_scratch_tokens,
                 h_counts,
                 h_tokens,
@@ -299,6 +318,10 @@ impl StageSparseState {
                 h_freq,
                 h_seeds,
                 h_row_temps,
+                h_row_top_p,
+                h_row_top_k,
+                h_row_min_p,
+                h_gathered_packed,
                 h_hist_offsets,
                 h_hist_ids,
                 h_hist_counts,
@@ -524,6 +547,63 @@ impl StageSparseState {
             stream,
         )
     }
+
+    pub(super) fn upload_verify_row_params(
+        &mut self,
+        step: &PpStepWire,
+        b: usize,
+        vk: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if step.seeds.len() != b {
+            anyhow::bail!("PP verify sequence seed count mismatch");
+        }
+        let total = b * vk;
+        let mut row_temps = Vec::with_capacity(total);
+        let mut row_top_ps = Vec::with_capacity(total);
+        let mut row_top_ks = Vec::with_capacity(total);
+        let mut row_min_ps = Vec::with_capacity(total);
+        let mut row_seeds = Vec::with_capacity(total);
+        for s in 0..b {
+            let t = step.temperatures.get(s).copied().unwrap_or(0.0);
+            let p = step.top_ps.get(s).copied().unwrap_or(1.0);
+            let k = step.top_ks.get(s).copied().unwrap_or(-1);
+            let m = step.min_ps.get(s).copied().unwrap_or(0.0);
+            let base_seed = step.seeds[s];
+            for j in 0..vk {
+                row_temps.push(t);
+                row_top_ps.push(p);
+                row_top_ks.push(k);
+                row_min_ps.push(m);
+                row_seeds.push(base_seed.wrapping_add((j as u64).wrapping_mul(SEED_STEP_MIX)));
+            }
+        }
+        pinned_h2d(
+            self.d_spec_row_temps,
+            &mut self.h_row_temps,
+            &row_temps,
+            stream,
+        )?;
+        pinned_h2d(
+            self.d_spec_row_top_ps,
+            &mut self.h_row_top_p,
+            &row_top_ps,
+            stream,
+        )?;
+        pinned_h2d(
+            self.d_spec_row_top_ks,
+            &mut self.h_row_top_k,
+            &row_top_ks,
+            stream,
+        )?;
+        pinned_h2d(
+            self.d_spec_row_min_ps,
+            &mut self.h_row_min_p,
+            &row_min_ps,
+            stream,
+        )?;
+        pinned_h2d(self.d_seeds, &mut self.h_seeds, &row_seeds, stream)
+    }
 }
 
 pub(super) fn build_step_csr(
@@ -592,6 +672,36 @@ pub(super) fn record_prompt_tokens_tls(
         )?
         .hist
         .record_prompt(step);
+        Ok(())
+    })
+}
+
+pub(super) fn seed_penalty_slots_tls(
+    sess: &Session,
+    world_size: usize,
+    seeds: &[(i32, Vec<(i32, i32)>)],
+    tp_barrier: &Barrier,
+    stream: OnecatStream,
+) -> Result<()> {
+    if seeds.is_empty() {
+        return Ok(());
+    }
+    with_sparse_state(|guard| {
+        StageSparseState::ensure(
+            guard,
+            sess,
+            world_size,
+            64,
+            512,
+            262_144,
+            0,
+            0,
+            0,
+            Some(tp_barrier),
+            Some(stream),
+        )?
+        .hist
+        .seed_slots(seeds);
         Ok(())
     })
 }

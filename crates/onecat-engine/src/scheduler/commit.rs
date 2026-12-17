@@ -437,6 +437,18 @@ impl ContinuousScheduler {
             || seq.all_tokens.len() >= max_context
         {
             Some(FinishReason::Length)
+        } else if seq.req.token_mask.is_none()
+            && let Some((period, repeats)) =
+                super::loop_guard::check_verbatim_loop(&seq.generated_tokens)
+        {
+            warn!(
+                seq_id = seq.req.id,
+                generated = seq.generated_tokens.len(),
+                period,
+                repeats,
+                "degenerate verbatim repetition loop detected; stopping sequence cleanly"
+            );
+            Some(FinishReason::Length)
         } else {
             None
         };

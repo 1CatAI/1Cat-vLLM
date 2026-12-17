@@ -296,7 +296,12 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
       out_scores[static_cast<int64_t>(tok_i) * score_stride + col0 + j] = hv;
     }
     if constexpr (EmitBlkMax) {
-      float bm = ok ? __half2float(hv) : -INFINITY;
+      // Pin the newest (possibly partially filled) 8-token compressed block to +inf so
+      // downstream candidate-pruned layers (24/28/32/36) never drop the query's newest
+      // compressed context, matching official `select_candidate_blocks`.
+      const bool is_last_blk =
+          ok && (vis_i > 0) && ((gcol >> 3) == ((vis_i - 1) >> 3));
+      float bm = is_last_blk ? INFINITY : (ok ? __half2float(hv) : -INFINITY);
       bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 1));
       bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 2));
       bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 4));
@@ -304,7 +309,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
         const int32_t b_idx = (col0 >> 3) + (j >> 3);
         if (b_idx < (score_stride >> 3)) {
           out_blk_max[static_cast<int64_t>(tok_i) * (score_stride >> 3) + b_idx] =
-              isfinite(bm) ? __float2half_rn(bm) : neg_inf;
+              (isinf(bm) && (bm > 0.0f))
+                  ? __ushort_as_half(0x7C00u)
+                  : (isfinite(bm) ? __float2half_rn(bm) : neg_inf);
         }
       }
     }

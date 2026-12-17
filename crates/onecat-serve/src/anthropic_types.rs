@@ -138,6 +138,14 @@ pub struct AnthropicMessagesRequest {
     #[serde(default)]
     pub top_k: Option<i32>,
     #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default)]
     pub output_config: Option<AnthropicOutputConfig>,

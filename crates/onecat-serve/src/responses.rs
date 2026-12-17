@@ -89,6 +89,10 @@ pub struct ResponsesRequest {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
+    pub min_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub stop: Option<StopParam>,
     #[serde(default)]
@@ -313,6 +317,10 @@ pub async fn responses_handler(
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k,
+        min_p: req.min_p,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
         max_tokens: req.max_output_tokens,
         ..SamplingValidationInput::default()
     }) {
@@ -518,6 +526,10 @@ pub async fn responses_handler(
             temperature: req.temperature,
             top_p: req.top_p,
             top_k: req.top_k,
+            min_p: req.min_p,
+            repetition_penalty: req.repetition_penalty,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
             max_tokens,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
             seed: req.seed,

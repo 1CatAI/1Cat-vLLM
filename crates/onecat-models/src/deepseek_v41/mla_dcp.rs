@@ -95,7 +95,9 @@ impl DeepseekV41Rank {
             let est = if mc <= 16_384 {
                 mc
             } else {
-                ((mc / dcp) + (mc / 16) + 1024).min(mc)
+                // Allow up to `1/dcp + 25% + 2048` skew headroom (50% + 2048 at DCP=4) so
+                // RadixCache block fragmentation never truncates the newest compressed KV blocks.
+                ((mc / dcp) + (mc / 4) + 2048).min(mc)
             };
             est.next_multiple_of(64).min(self.idx_score_stride)
         };

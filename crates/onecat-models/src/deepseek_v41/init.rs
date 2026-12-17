@@ -178,7 +178,7 @@ impl DeepseekV41Rank {
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context as i32;
         let max_comp_cap = plan.max_context.max(32768);
-        let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 16) + 1024)
+        let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 4) + 2048)
             .min(max_comp_cap)
             .max((DSV41_CAND_TOPK_BLOCKS as usize) * 8)
             .next_multiple_of(64);

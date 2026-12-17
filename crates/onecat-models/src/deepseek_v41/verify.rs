@@ -12,12 +12,35 @@ use crate::{GraphCaptureDims, StepInput};
 
 use super::DeepseekV41Rank;
 use super::types::{
-    DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_WIN_RING_LEN,
+    DSPARK_RING_LEN, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
+    DSV41_WIN_RING_LEN,
 };
 
 impl DeepseekV41Rank {
+    fn clear_dspark_ctx_ring_slot(&self, slot: i32, stream: OnecatStream) -> Result<()> {
+        let Some(dspark) = &self.dspark else {
+            return Ok(());
+        };
+        if slot < 0 || slot >= self.dummy_state_slot {
+            return Ok(());
+        }
+        let ring_slot_bytes = (DSPARK_RING_LEN as usize) * 512 * 2;
+        let off = (slot as usize) * ring_slot_bytes;
+        for ring in &dspark.ctx_rings {
+            if off + ring_slot_bytes <= ring.len() {
+                ops_mem::memset_async(
+                    DeviceMutPtr::from_buf_offset(ring, off),
+                    0,
+                    ring_slot_bytes,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn reset_c2_slots(&self, slots: &[i32], stream: OnecatStream) -> Result<()> {
-        if slots.is_empty() || self.c2_partial_states.is_empty() {
+        if slots.is_empty() {
             return Ok(());
         }
         let slot_bytes = 2 * 512 * 4;
@@ -25,15 +48,18 @@ impl DeepseekV41Rank {
             if slot < 0 || slot >= self.dummy_state_slot {
                 continue;
             }
-            let off = (slot as usize) * slot_bytes;
-            for buf in &self.c2_partial_states {
-                ops_mem::memset_async(
-                    DeviceMutPtr::from_buf_offset(buf, off),
-                    0,
-                    slot_bytes,
-                    stream,
-                )?;
+            if !self.c2_partial_states.is_empty() {
+                let off = (slot as usize) * slot_bytes;
+                for buf in &self.c2_partial_states {
+                    ops_mem::memset_async(
+                        DeviceMutPtr::from_buf_offset(buf, off),
+                        0,
+                        slot_bytes,
+                        stream,
+                    )?;
+                }
             }
+            self.clear_dspark_ctx_ring_slot(slot, stream)?;
         }
         Ok(())
     }
@@ -80,6 +106,11 @@ impl DeepseekV41Rank {
                     c2_slot_bytes,
                     stream,
                 )?;
+            }
+            // Restoring a prefix snapshot into an active slot starts a new request trajectory;
+            // zero stale DSpark-5 draft context ring on Stage 3 so old sessions never leak in.
+            if dst < self.dummy_state_slot {
+                self.clear_dspark_ctx_ring_slot(dst, stream)?;
             }
         }
         Ok(())

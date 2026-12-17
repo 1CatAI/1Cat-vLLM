@@ -8,6 +8,7 @@ mod batch;
 mod commit;
 mod detokenizer;
 mod lane;
+mod loop_guard;
 mod policy;
 pub(crate) mod prefix;
 mod spec_cost;
@@ -559,7 +560,7 @@ impl ContinuousScheduler {
     }
 
     #[inline]
-    pub(super) fn take_released_gdn_slots(&mut self) -> Vec<i32> {
+    pub(crate) fn take_released_gdn_slots(&mut self) -> Vec<i32> {
         std::mem::take(&mut self.pending_released_gdn_slots)
     }
 

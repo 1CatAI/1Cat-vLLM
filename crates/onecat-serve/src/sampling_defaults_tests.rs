@@ -319,3 +319,48 @@ fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
         Some(&[1u32 << 9][..])
     );
 }
+
+#[test]
+fn deepseek_v41_family_fallback_and_extended_defaults() {
+    let missing = std::path::Path::new("/nonexistent/1cat-dsv41-model-dir");
+    let dsv41 =
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "deepseek_v41", false);
+    assert_eq!(dsv41.temperature, Some(1.0));
+    assert_eq!(dsv41.top_p, Some(1.0));
+
+    // `--default-greedy` always suppresses family fallbacks.
+    let forced_greedy =
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "deepseek_v41", true);
+    assert_eq!(forced_greedy, DefaultSamplingConfig::default());
+
+    // Unrelated families without generation_config.json remain untouched.
+    assert_eq!(
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "qwen3", false),
+        DefaultSamplingConfig::default()
+    );
+
+    // `from_json` parses `min_p` and `frequency_penalty`, and `apply_input` respects explicit T=0.
+    let cfg = DefaultSamplingConfig::from_json(&json!({
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "frequency_penalty": 0.25
+    }));
+    let sampled = build_sampling_params_with_defaults(&cfg, SamplingInput::default());
+    assert_eq!(sampled.temperature, 1.0);
+    assert_eq!(sampled.top_p, 0.95);
+    assert_eq!(sampled.min_p, 0.05);
+    assert_eq!(sampled.frequency_penalty, 0.25);
+
+    let greedy = build_sampling_params_with_defaults(
+        &cfg,
+        SamplingInput {
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(greedy.temperature, 0.0);
+    assert_eq!(greedy.top_p, 1.0);
+    assert_eq!(greedy.min_p, 0.0);
+    assert_eq!(greedy.frequency_penalty, 0.0);
+}

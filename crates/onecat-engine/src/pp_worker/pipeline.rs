@@ -165,6 +165,7 @@ impl PpCoordinator {
             top_logprobs,
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
+            penalty_history_seeds: Vec::new(),
             all_greedy: sub_all_greedy,
             seeds: indices.iter().map(|&i| base.seeds[i]).collect(),
             step_offset: base.step_offset,
@@ -343,7 +344,6 @@ impl PpCoordinator {
                     step.input.state_slots[i] == seq.slot
                         && step.input.positions[i] == seq.pos
                         && step.input.token_ids[i] == seq.tok
-                        && step.top_ks.get(i).copied().unwrap_or(-1) <= 64
                         && step.token_mask_bitmasks.get(i).is_none_or(Option::is_none)
                         && !step.want_logprobs.get(i).copied().unwrap_or(false)
                         && step.top_logprobs.get(i).copied().unwrap_or(0) == 0
@@ -419,7 +419,7 @@ impl PpCoordinator {
 
         let mut token_ids = Vec::with_capacity(total_toks);
         let mut positions = Vec::with_capacity(total_toks);
-        let mut block_table = vec![0i32; vb * verify_stride];
+        let mut block_table = vec![-1i32; vb * verify_stride];
         let mut seq_lens = Vec::with_capacity(vb);
         let mut query_start_loc = Vec::with_capacity(vb + 1);
         let mut state_slots = Vec::with_capacity(vb);
@@ -576,6 +576,7 @@ impl PpCoordinator {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
+            penalty_history_seeds: Vec::new(),
             all_greedy: verify_all_greedy,
             seeds: specs.iter().map(|s| base.seeds[s.0]).collect(),
             step_offset,
