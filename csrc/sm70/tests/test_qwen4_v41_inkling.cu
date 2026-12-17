@@ -3788,6 +3788,81 @@ bool test_spec_greedy_pack_draft_meta(OnecatSession sess, OnecatStream stream) {
   return mismatches == 0;
 }
 
+bool test_kv_block_transfer_bytes(OnecatSession sess, OnecatStream stream) {
+  const int32_t test_sizes[] = {4096, 137};
+  for (int32_t bpb : test_sizes) {
+    constexpr int32_t kTotalBlocks = 16;
+    constexpr int32_t kSelBlocks = 6;
+    const int32_t src_ids[kSelBlocks] = {11, 2, -1, 15, 0, 7};
+    const int32_t dst_ids[kSelBlocks] = {5, 13, -1, 1, 9, 4};
+
+    std::vector<uint8_t> h_src(static_cast<size_t>(kTotalBlocks) * bpb);
+    for (size_t i = 0; i < h_src.size(); ++i) {
+      h_src[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    }
+    std::vector<uint8_t> h_dst(static_cast<size_t>(kTotalBlocks) * bpb, 0xA5u);
+
+    void *d_src = nullptr, *d_dst = nullptr, *d_lin = nullptr;
+    void *d_src_ids = nullptr, *d_dst_ids = nullptr;
+    CHECK_OK(onecat_vram_alloc(sess, h_src.size(), &d_src));
+    CHECK_OK(onecat_vram_alloc(sess, h_dst.size(), &d_dst));
+    CHECK_OK(onecat_vram_alloc(sess, static_cast<size_t>(kSelBlocks) * bpb, &d_lin));
+    CHECK_OK(onecat_vram_alloc(sess, sizeof(src_ids), &d_src_ids));
+    CHECK_OK(onecat_vram_alloc(sess, sizeof(dst_ids), &d_dst_ids));
+
+    CHECK_OK(onecat_memcpy_h2d_async(d_src, h_src.data(), h_src.size(), stream));
+    CHECK_OK(onecat_memcpy_h2d_async(d_dst, h_dst.data(), h_dst.size(), stream));
+    CHECK_OK(onecat_memcpy_h2d_async(d_src_ids, src_ids, sizeof(src_ids), stream));
+    CHECK_OK(onecat_memcpy_h2d_async(d_dst_ids, dst_ids, sizeof(dst_ids), stream));
+
+    OnecatKvBlockTransferDesc gather{};
+    gather.cache_bytes = d_src;
+    gather.linear_bytes = d_lin;
+    gather.phys_blocks = static_cast<const int32_t*>(d_src_ids);
+    gather.num_blocks = kSelBlocks;
+    gather.bytes_per_block = bpb;
+    gather.is_scatter = 0;
+    CHECK_OK(onecat_kv_block_transfer_bytes(&gather, stream));
+
+    OnecatKvBlockTransferDesc scatter{};
+    scatter.cache_bytes = d_dst;
+    scatter.linear_bytes = d_lin;
+    scatter.phys_blocks = static_cast<const int32_t*>(d_dst_ids);
+    scatter.num_blocks = kSelBlocks;
+    scatter.bytes_per_block = bpb;
+    scatter.is_scatter = 1;
+    CHECK_OK(onecat_kv_block_transfer_bytes(&scatter, stream));
+
+    std::vector<uint8_t> h_out(h_dst.size(), 0u);
+    CHECK_OK(onecat_memcpy_d2h_async(h_out.data(), d_dst, h_out.size(), stream));
+    CHECK_OK(onecat_stream_sync(stream));
+
+    int mismatches = 0;
+    for (int32_t bi = 0; bi < kTotalBlocks; ++bi) {
+      int matched_sel = -1;
+      for (int32_t s = 0; s < kSelBlocks; ++s) {
+        if (dst_ids[s] == bi) matched_sel = s;
+      }
+      for (int32_t o = 0; o < bpb; ++o) {
+        const uint8_t got = h_out[static_cast<size_t>(bi) * bpb + o];
+        const uint8_t exp =
+            (matched_sel >= 0 && src_ids[matched_sel] >= 0)
+                ? h_src[static_cast<size_t>(src_ids[matched_sel]) * bpb + o]
+                : 0xA5u;
+        if (got != exp) ++mismatches;
+      }
+    }
+    onecat_vram_free(sess, d_src);
+    onecat_vram_free(sess, d_dst);
+    onecat_vram_free(sess, d_lin);
+    onecat_vram_free(sess, d_src_ids);
+    onecat_vram_free(sess, d_dst_ids);
+    CHECK_COND(mismatches == 0, "kv_block_transfer_bytes gather/scatter bit-exact parity");
+    if (mismatches != 0) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -3825,6 +3900,7 @@ int main() {
   test_inkling2_fp8_swa_ring_vs_full(sess, stream);
   test_hc_h2560_and_generic(sess, stream);
   test_spec_greedy_pack_draft_meta(sess, stream);
+  test_kv_block_transfer_bytes(sess, stream);
 
   onecat_session_sync(sess);
   onecat_session_destroy(sess);

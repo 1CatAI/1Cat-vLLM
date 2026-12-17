@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
@@ -27,6 +27,9 @@ pub(crate) struct SchedulerCliArgs {
     /// Share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots in [0.05, 0.55] (default: 0.50).
     #[arg(long, default_value_t = DEFAULT_PREFIX_STATE_VRAM_RATIO)]
     pub(crate) prefix_state_vram_ratio: f32,
+    /// Disaggregated Prefill/Decode cluster role: `colocated` (default), `prefill`, or `decode`.
+    #[arg(long, default_value = "colocated")]
+    pub(crate) pd_role: String,
 }
 
 impl SchedulerCliArgs {
@@ -39,6 +42,7 @@ impl SchedulerCliArgs {
             )?,
             schedule_conservativeness: self.schedule_conservativeness,
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
+            pd_role: PdRole::parse_str(&self.pd_role)?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -452,15 +456,27 @@ pub(crate) enum Commands {
         /// Preload one or more LoRA adapters at startup (`NAME=PATH`, repeatable).
         #[arg(long = "lora", value_name = "NAME=PATH")]
         lora: Vec<String>,
+        /// Comma-separated Prefill cluster URLs for `--pd-role decode` (e.g. http://127.0.0.1:18000).
+        #[arg(long, value_delimiter = ',')]
+        pd_prefill: Vec<String>,
+        /// Minimum prompt tokens to offload to remote Prefill in `--pd-role decode` mode (default: 0 = all).
+        #[arg(long, default_value_t = 0)]
+        pd_min_prompt: usize,
         #[command(flatten)]
         scheduler: SchedulerCliArgs,
     },
 
-    /// Launch SGLang-style Prefix-Aware DP Load Balancer unifying multiple 1Cat-vLLM worker nodes.
+    /// Launch SGLang-style Prefix-Aware DP or Disaggregated PD Load Balancer (`--workers` or `--prefill` + `--decode`).
     Router {
-        /// Comma-separated list of worker base URLs (e.g. http://10.10.3.11:18000,http://10.10.3.12:18000).
-        #[arg(long, value_delimiter = ',', required = true)]
+        /// Comma-separated list of colocated DP worker base URLs (e.g. http://10.10.3.11:18000,http://10.10.3.12:18000).
+        #[arg(long, value_delimiter = ',', required_unless_present_any = ["prefill", "decode"])]
         workers: Vec<String>,
+        /// Comma-separated list of Prefill cluster base URLs for disaggregated PD routing.
+        #[arg(long, value_delimiter = ',')]
+        prefill: Vec<String>,
+        /// Comma-separated list of Decode cluster base URLs for disaggregated PD routing.
+        #[arg(long, value_delimiter = ',')]
+        decode: Vec<String>,
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
         #[arg(long, default_value_t = 18000)]

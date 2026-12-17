@@ -140,7 +140,8 @@ pub(super) fn stage_rank_init(
     };
     let t_graph = Instant::now();
     let mut captured_buckets = Vec::new();
-    if plan.enable_cudagraph && !plan.graph_buckets.is_empty() {
+    let is_pd_prefill = plan.scheduler.pd_role == onecat_plan::PdRole::Prefill;
+    if plan.enable_cudagraph && !is_pd_prefill && !plan.graph_buckets.is_empty() {
         for &bucket in &plan.graph_buckets {
             let dims = runner.prepare_graph_capture(sess, bucket, stream)?;
             runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
@@ -202,7 +203,7 @@ pub(super) fn stage_rank_init(
     // adaptive shapes (`C=1,2,4,8,16`, micro-batch sizes `1,2,4,8`) in lockstep across all stages.
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
-    if plan.enable_cudagraph && enable_dspark_cfg {
+    if plan.enable_cudagraph && !is_pd_prefill && enable_dspark_cfg {
         graph_abort.store(false, Ordering::Release);
         tp_barrier.wait();
         for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
@@ -283,6 +284,12 @@ pub(super) fn stage_rank_init(
         None
     };
 
+    let pd_kv_view = plan
+        .scheduler
+        .pd_role
+        .is_disaggregated()
+        .then(|| runner.pd_stage_kv_view());
+
     let report = StageRankInit {
         rank,
         timings,
@@ -297,6 +304,7 @@ pub(super) fn stage_rank_init(
         num_prefix_slots: runner.num_gdn_prefix_slots(),
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
+        pd_kv_view,
     };
     Ok((runner, graph_cache, sampler_bufs, report))
 }

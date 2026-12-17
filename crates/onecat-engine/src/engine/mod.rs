@@ -5,6 +5,7 @@
 mod lane_boot;
 mod lane_worker;
 mod lora;
+mod pd_api;
 mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
@@ -15,7 +16,7 @@ mod single_node;
 mod single_node_control;
 mod single_node_dispatch;
 pub mod telemetry;
-mod types;
+pub(crate) mod types;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
@@ -23,24 +24,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
 use onecat_plan::{
-    EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
+    EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
 };
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
-use crate::pp_worker::{PpClusterGeometry, PpCoordinator};
+use crate::pd_disagg::PdOrchestrator;
 use crate::request::{
     CancellationToken, GenerateRequest, GenerationHandle, SamplingParams, TokenMaskProvider,
     VisionImageInput,
 };
-use crate::scheduler::{ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS};
+use crate::scheduler::ContinuousScheduler;
 
-use self::pp_loop::pp_coordinator_loop;
+use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{
@@ -50,7 +50,7 @@ pub use self::telemetry::{
 use self::telemetry::{build_single_node_startup, print_ready_and_kv_banner};
 use self::types::{
     ControlCmd, RankInitReport, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
-    intersect_captured_spec_ks, update_stats,
+    update_stats,
 };
 pub use self::types::{EngineStats, SleepReport, SleepState, WakeReport};
 
@@ -90,6 +90,7 @@ pub struct OnecatEngine {
     tokenizer: Arc<Tokenizer>,
     eos_token_ids: Vec<i32>,
     shared: Arc<SharedState>,
+    pd_orchestrator: Arc<PdOrchestrator>,
     coordinator: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
     worker_txs: Vec<std_mpsc::Sender<WorkerCmd>>,
@@ -158,102 +159,7 @@ impl OnecatEngine {
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
         if config.pp_size > 1 {
-            let (
-                pp_coord,
-                mut startup,
-                PpClusterGeometry {
-                    usable_kv_blocks,
-                    usable_gdn_slots,
-                    num_prefix_slots,
-                    captured_buckets,
-                    graph_max_kv_len,
-                    has_vision_tower,
-                },
-            ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
-            plan.reconcile_context(&config, usable_kv_blocks)?;
-            startup.kv_resident = ResidentKvSummary::from_post_load(
-                &plan,
-                usable_kv_blocks,
-                0,
-                vec![usable_kv_blocks],
-                usable_gdn_slots,
-                num_prefix_slots,
-            );
-            print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
-
-            let shared = Arc::new(SharedState::new(EngineStats {
-                ready_secs: startup.total_ready_s,
-                kv_blocks_free: usable_kv_blocks,
-                kv_blocks_total: usable_kv_blocks,
-                mtp_steps: startup.mtp_steps,
-                ..EngineStats::default()
-            }));
-
-            // Enable bit-exact RadixAttention prefix caching with dedicated Window-Ring + C2
-            // prefix tail snapshot slots (`[usable_gdn_slots + 1 .. + num_prefix_slots)`).
-            let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_prefix_slots);
-            let allow_prefix_reuse = plan.enable_prefix_cache
-                && (model_cfg.num_gdn_layers() == 0
-                    || (has_recurrent_prefix_state && num_prefix_slots > 0));
-            plan.enable_prefix_cache = allow_prefix_reuse;
-            let kv_pool = PagedKvPool::new(usable_kv_blocks, plan.block_size, allow_prefix_reuse)
-                .with_dcp_size(plan.dcp_size);
-            let mut scheduler = ContinuousScheduler::new(
-                kv_pool,
-                usable_gdn_slots,
-                plan.max_concurrency,
-                plan.prefill_chunk,
-                plan.max_context,
-                allow_prefix_reuse,
-                0,
-                0,
-                eos_token_ids.clone(),
-            )
-            .with_vocab_size(model_cfg.vocab_size)
-            .with_model_family(model_cfg.family)
-            .with_pp_stages(plan.pp_size)
-            .with_spec_dynamic(plan.spec_dynamic);
-            if allow_prefix_reuse && has_recurrent_prefix_state && num_prefix_slots > 0 {
-                let policy = SparseCheckpointPolicy::sparse_default()
-                    .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
-                scheduler = scheduler
-                    .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots)
-                    .with_sparse_checkpoint_policy(policy);
-            }
-            scheduler = scheduler.with_scheduler_policy_config(&plan.scheduler);
-
-            let coord_shared = Arc::clone(&shared);
-            let coord_tok = Arc::clone(&tokenizer);
-            let pp_mtp_steps = startup.mtp_steps;
-            let coordinator = thread::Builder::new()
-                .name("onecat-pp-scheduler".to_string())
-                .spawn(move || {
-                    pp_coordinator_loop(
-                        scheduler,
-                        coord_shared,
-                        coord_tok,
-                        pp_coord,
-                        captured_buckets,
-                        graph_max_kv_len,
-                        pp_mtp_steps,
-                    );
-                })
-                .context("failed to spawn PP scheduler coordinator thread")?;
-
-            return Ok(Self {
-                loras: Default::default(),
-                config,
-                model_cfg,
-                plan,
-                startup,
-                tokenizer,
-                eos_token_ids,
-                shared,
-                coordinator: Some(coordinator),
-                workers: Vec::new(),
-                worker_txs: Vec::new(),
-                has_vision_tower,
-            });
+            return pd_api::start_pp_engine(config, model_cfg, plan, tokenizer, eos_token_ids);
         }
 
         let devices = plan.devices.clone();
@@ -503,6 +409,22 @@ impl OnecatEngine {
             })
             .context("failed to spawn scheduler coordinator thread")?;
 
+        let pd_orchestrator = PdOrchestrator::new(
+            PdRole::Colocated,
+            config.effective_served_name(),
+            1,
+            world_size,
+            plan.dcp_size,
+            plan.block_size,
+            plan.max_context,
+            usable_kv_blocks,
+            model_cfg.vocab_size,
+            eos_token_ids.clone(),
+            Arc::clone(&tokenizer),
+            Arc::clone(&shared),
+            None,
+        );
+
         Ok(Self {
             loras: Default::default(),
             config,
@@ -512,6 +434,7 @@ impl OnecatEngine {
             tokenizer,
             eos_token_ids,
             shared,
+            pd_orchestrator,
             coordinator: Some(coordinator),
             workers: std::mem::take(&mut starting.handles),
             worker_txs: std::mem::take(&mut starting.txs),
@@ -782,6 +705,8 @@ impl OnecatEngine {
         if self.shared.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
+        self.pd_orchestrator.shutdown_transport();
         self.shared.wake.notify_all();
         if let Some(coord) = self.coordinator.take() {
             let _ = coord.join();

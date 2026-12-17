@@ -394,3 +394,85 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
     };
     assert!(scheduler.into_policy_config().is_err());
 }
+
+#[test]
+fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
+    let prefill_cli =
+        Cli::try_parse_from(["onecat", "serve", "--model", "/m", "--pd-role", "prefill"]).unwrap();
+    let Commands::Serve {
+        scheduler,
+        pd_prefill,
+        pd_min_prompt,
+        ..
+    } = prefill_cli.command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        scheduler.into_policy_config().unwrap().pd_role,
+        onecat_plan::PdRole::Prefill
+    );
+    assert!(pd_prefill.is_empty());
+    assert_eq!(pd_min_prompt, 0);
+
+    let decode_cli = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/m",
+        "--pd-role",
+        "decode",
+        "--pd-prefill",
+        "http://127.0.0.1:18001,http://127.0.0.1:18002",
+        "--pd-min-prompt",
+        "64",
+    ])
+    .unwrap();
+    let Commands::Serve {
+        scheduler,
+        pd_prefill,
+        pd_min_prompt,
+        ..
+    } = decode_cli.command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        scheduler.into_policy_config().unwrap().pd_role,
+        onecat_plan::PdRole::Decode
+    );
+    assert_eq!(
+        pd_prefill,
+        vec![
+            "http://127.0.0.1:18001".to_string(),
+            "http://127.0.0.1:18002".to_string()
+        ]
+    );
+    assert_eq!(pd_min_prompt, 64);
+
+    let pd_router = Cli::try_parse_from([
+        "onecat",
+        "router",
+        "--prefill",
+        "http://127.0.0.1:18001",
+        "--decode",
+        "http://127.0.0.1:18002",
+        "--port",
+        "18000",
+    ])
+    .unwrap();
+    let Commands::Router {
+        workers,
+        prefill,
+        decode,
+        port,
+        ..
+    } = pd_router.command
+    else {
+        unreachable!()
+    };
+    assert!(workers.is_empty());
+    assert_eq!(prefill, vec!["http://127.0.0.1:18001".to_string()]);
+    assert_eq!(decode, vec!["http://127.0.0.1:18002".to_string()]);
+    assert_eq!(port, 18000);
+}

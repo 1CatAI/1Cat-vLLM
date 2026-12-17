@@ -26,6 +26,7 @@ mod mla;
 mod mla_dcp;
 mod mla_proj;
 mod moe;
+mod pd_kv;
 mod pp_io;
 mod types;
 mod verify;
@@ -43,6 +44,7 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
+pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
     PipelineStageConfig,

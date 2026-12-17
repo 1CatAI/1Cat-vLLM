@@ -5330,6 +5330,30 @@ impl Default for OnecatMlaDcpCombineDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatKvBlockTransferDesc {
+    pub cache_bytes: *mut c_void,
+    pub linear_bytes: *mut c_void,
+    pub phys_blocks: *const i32,
+    pub num_blocks: i32,
+    pub bytes_per_block: i32,
+    pub is_scatter: i32,
+}
+
+impl Default for OnecatKvBlockTransferDesc {
+    fn default() -> Self {
+        Self {
+            cache_bytes: std::ptr::null_mut(),
+            linear_bytes: std::ptr::null_mut(),
+            phys_blocks: std::ptr::null(),
+            num_blocks: 0,
+            bytes_per_block: 0,
+            is_scatter: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeNvfp4SoftcapDesc {
     pub hidden_states: *const c_void,
     pub w13_codes: *const c_void,
@@ -6712,6 +6736,10 @@ unsafe extern "C" {
         dcp_rank: i32,
         virtual_dummy_block: i32,
         phys_dummy_block: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kv_block_transfer_bytes(
+        desc: *const OnecatKvBlockTransferDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_score_int8_dcp(

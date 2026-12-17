@@ -237,6 +237,8 @@ impl ContinuousScheduler {
             gdn_slot: job.gdn_slot,
             mtp_slot: job.mtp_slot,
             needs_gdn_reset: job.needs_gdn_reset,
+            needs_engram_seed: false,
+            needs_penalty_seed: false,
             needs_ngram_prefix_seed: self.uses_ngram_prefix_seed
                 && job.mtp_slot >= 0
                 && job.computed_tokens > 0,
@@ -254,6 +256,7 @@ impl ContinuousScheduler {
             generated_tokens: job.preempted_generated_tokens,
             all_tokens,
             penalty_counts,
+            last_logprob: None,
         });
     }
 

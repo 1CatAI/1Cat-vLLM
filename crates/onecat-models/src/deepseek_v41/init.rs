@@ -169,11 +169,12 @@ impl DeepseekV41Rank {
         let dummy_state_slot = max_batch as i32;
         let active_state_slots = max_batch + 1;
         let prefix_slot_start = dummy_state_slot + 1;
-        let max_engram_host_slots = if plan.enable_prefix_cache {
-            active_state_slots + DSV41_PREFIX_SNAPSHOT_SLOTS_MAX
-        } else {
-            active_state_slots
-        };
+        let max_engram_host_slots =
+            if plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode {
+                active_state_slots + DSV41_PREFIX_SNAPSHOT_SLOTS_MAX
+            } else {
+                active_state_slots
+            };
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context as i32;
@@ -543,7 +544,7 @@ impl DeepseekV41Rank {
         };
         let pre_ring_info = device_query(sess.device_id())?;
         let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
-            plan.enable_prefix_cache,
+            plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
             pre_ring_info.free_vram_bytes,
             headroom_bytes,
             active_state_slots,

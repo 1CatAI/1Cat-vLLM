@@ -340,6 +340,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "inflight": state.ops.inflight(),
         },
         "scheduler": build_scheduler_status(&st, &plan.scheduler),
+        "pd": state.engine.pd_status(),
         "prefix_cache": {
             "enabled": plan.enable_prefix_cache,
             "hit_tokens": st.prefix_cache_hit_tokens,

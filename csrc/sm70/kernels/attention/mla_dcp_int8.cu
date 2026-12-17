@@ -186,6 +186,34 @@ __global__ __launch_bounds__(256, 4) void kv_block_copy_bytes_kernel(
   for (int32_t i = (n_u4 << 4) + tid; i < bytes_per_block; i += 256) dst[i] = src[i];
 }
 
+__global__ __launch_bounds__(256) void kv_block_transfer_bytes_kernel(
+    uint8_t* __restrict__ cache_bytes, uint8_t* __restrict__ linear_bytes,
+    const int32_t* __restrict__ phys_blocks, int32_t num_blocks,
+    int32_t bytes_per_block, int32_t is_scatter) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x);
+  if (idx >= num_blocks) return;
+  const int32_t pb = __ldg(phys_blocks + idx);
+  if (pb < 0) return;
+  uint8_t* paged = cache_bytes + static_cast<int64_t>(pb) * bytes_per_block;
+  uint8_t* linear = linear_bytes + static_cast<int64_t>(idx) * bytes_per_block;
+  const uint8_t* src = is_scatter ? linear : paged;
+  uint8_t* dst = is_scatter ? paged : linear;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const bool aligned16 = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u);
+  int32_t tail_start = 0;
+  if (aligned16) {
+    const int32_t n_u4 = bytes_per_block >> 4;
+    for (int32_t i = tid; i < n_u4; i += 256) {
+      reinterpret_cast<uint4*>(dst)[i] = __ldg(reinterpret_cast<const uint4*>(src) + i);
+    }
+    tail_start = n_u4 << 4;
+  }
+  for (int32_t i = tail_start + tid; i < bytes_per_block; i += 256) {
+    dst[i] = src[i];
+  }
+}
+
 // ============================================================================
 // 3. Volta HMMA884 DCP-Sharded INT8 MLA Attention (H=16/group, D=512, KC=32)
 //    - Window keys (<=128 FP16) evenly partitioned in 16-key chunks across DCP
@@ -1003,6 +1031,29 @@ OnecatStatus onecat_kv_block_copy_bytes(void* cache_bytes, const int32_t* src_vb
       bytes_per_block, ds - 1, mla_dcp_pow2_shift(ds), dcp_rank,
       virtual_dummy_block, phys_dummy_block);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_kv_block_copy_bytes");
+}
+
+OnecatStatus onecat_kv_block_transfer_bytes(const OnecatKvBlockTransferDesc* desc,
+                                            OnecatStream stream) {
+  if (!desc) {
+    onecat::detail::set_last_error("onecat_kv_block_transfer_bytes: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_blocks <= 0 || desc->bytes_per_block <= 0) return ONECAT_OK;
+  if (!desc->cache_bytes || !desc->linear_bytes || !desc->phys_blocks) {
+    onecat::detail::set_last_error("onecat_kv_block_transfer_bytes: null buffer pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_kv_block_transfer_bytes");
+  }
+  kv_block_transfer_bytes_kernel<<<static_cast<unsigned int>(desc->num_blocks), 256, 0,
+                                   onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<uint8_t*>(desc->cache_bytes), static_cast<uint8_t*>(desc->linear_bytes),
+      desc->phys_blocks, desc->num_blocks, desc->bytes_per_block,
+      desc->is_scatter != 0 ? 1 : 0);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_kv_block_transfer_bytes");
 }
 
 OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,

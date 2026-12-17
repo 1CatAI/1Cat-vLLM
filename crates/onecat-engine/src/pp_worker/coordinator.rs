@@ -17,6 +17,7 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
+use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
@@ -51,6 +52,7 @@ pub(crate) struct PpClusterGeometry {
     pub(crate) captured_buckets: Vec<usize>,
     pub(crate) graph_max_kv_len: i32,
     pub(crate) has_vision_tower: bool,
+    pub(crate) pd_transport: Option<Arc<PdClusterTransport>>,
 }
 
 pub(crate) struct PpCoordinator {
@@ -104,6 +106,13 @@ impl PpCoordinator {
         let bind_addr = format!("0.0.0.0:{bind_port}");
         let listener = TcpListener::bind(&bind_addr)
             .with_context(|| format!("Stage 0 failed to bind PP master TCP socket {bind_addr}"))?;
+        let pd_listener = if plan.scheduler.pd_role.is_disaggregated() {
+            Some(PdClusterTransport::bind_listener(
+                config.pp_master.as_deref(),
+            )?)
+        } else {
+            None
+        };
         info!(
             bind_addr = %bind_addr,
             pp_size,
@@ -276,6 +285,26 @@ impl PpCoordinator {
             let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
         }
 
+        let pd_transport = if let Some(pd_lis) = pd_listener {
+            let stage0_xfer = stage0_pool.pd_xfer_pool().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Stage 0 missing PdStageXferPool in {:?} mode",
+                    plan.scheduler.pd_role
+                )
+            })?;
+            Some(PdClusterTransport::accept_stages(
+                pd_lis,
+                stage0_xfer,
+                pp_size,
+                config.tp_size,
+                dcp_size,
+                plan.block_size.max(1),
+                dspark_enabled,
+            )?)
+        } else {
+            None
+        };
+
         let boot_s = all_reports.iter().map(|r| r.boot_s).fold(0.0_f64, f64::max);
         let pread_h2d_s = all_reports
             .iter()
@@ -368,6 +397,7 @@ impl PpCoordinator {
                 captured_buckets,
                 graph_max_kv_len,
                 has_vision_tower: stage0_has_vision_tower,
+                pd_transport,
             },
         ))
     }
@@ -375,6 +405,35 @@ impl PpCoordinator {
     #[inline]
     pub(crate) fn vocab_size(&self) -> usize {
         self.vocab_size
+    }
+
+    /// Reads the pending DSpark-5 initial draft tokens generated for `slot` at the end of prefill
+    /// (used by disaggregated Prefill clusters to ship initial drafts alongside the first token).
+    pub(crate) fn slot_pending_drafts(&self, slot: i32) -> Option<[i32; DSPARK_BLOCK_SIZE]> {
+        if slot < 0 || (slot as usize) >= self.spec_slots.len() {
+            return None;
+        }
+        self.spec_slots[slot as usize]
+            .pending_drafts
+            .map(|(_, _, d)| d)
+    }
+
+    /// Injects DSpark-5 initial drafts received from a remote Prefill cluster into Decode `slot`
+    /// so Decode immediately enters Step-1 6-token CUDA-Graph verify with zero warmup step.
+    pub(crate) fn inject_pd_initial_drafts(
+        &mut self,
+        slot: i32,
+        pos: i32,
+        first_token: i32,
+        drafts: [i32; DSPARK_BLOCK_SIZE],
+    ) {
+        if !self.dspark_enabled || slot < 0 || (slot as usize) >= self.spec_slots.len() {
+            return;
+        }
+        self.bt_tx_sync.release_slot(slot);
+        let st = &mut self.spec_slots[slot as usize];
+        st.clear();
+        st.pending_drafts = Some((pos, first_token, drafts));
     }
 
     pub(super) fn record_radix_step(&mut self, step: &PpStepWire) {

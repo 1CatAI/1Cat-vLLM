@@ -4,6 +4,9 @@
 pub mod engine;
 #[cfg(test)]
 mod gguf_tokenizer_tests;
+mod pd_decode;
+pub mod pd_disagg;
+pub mod pd_wire;
 pub mod pp_worker;
 pub mod request;
 pub mod scheduler;
@@ -13,7 +16,13 @@ pub use engine::{
     SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
-pub use onecat_plan::SchedulerPolicyConfig;
+pub use onecat_plan::{PdRole, SchedulerPolicyConfig};
+pub use pd_disagg::PdOrchestrator;
+pub use pd_wire::{
+    PdBoxFuture, PdHandshakeRequest, PdHandshakeResponse, PdPrefillRequest, PdPrefillResponse,
+    PdPrefillTransport, PdReleaseRequest, PdSendRequest, PdSendResponse, PdStatusSnapshot,
+    with_preferred_prefill_peer,
+};
 pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
     SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,

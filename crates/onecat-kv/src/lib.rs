@@ -4,6 +4,7 @@
 pub mod block_pool;
 pub mod hicache;
 mod hicache_pool;
+mod pd_reserve;
 mod prefix_policy;
 pub mod prefix_state;
 pub mod ssm_pool;
@@ -17,6 +18,7 @@ pub use hicache::{
     DEFAULT_HICACHE_MAX_BYTES, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics,
     HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,
 };
+pub use pd_reserve::RemoteReserveResult;
 pub use prefix_state::{
     CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics, HybridCheckpointLevel,
     HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixCacheStats, RadixEvictionPolicy,

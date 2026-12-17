@@ -55,6 +55,13 @@ impl PpCoordinator {
         let mut token_mask_bitmasks = Vec::new();
         let mut want_logprobs = Vec::new();
         let mut top_logprobs = Vec::new();
+        let has_engram_seeds = !base.input.engram_prefix_seeds.is_empty();
+        let mut engram_prefix_seeds = if has_engram_seeds {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
+        let mut penalty_history_seeds = Vec::new();
         let pure_greedy = base.is_pure_greedy();
         let mut max_kv_len = 0i32;
 
@@ -68,7 +75,24 @@ impl PpCoordinator {
             }
             query_start_loc.push(k as i32);
             logit_token_indices.push(k as i32);
-            state_slots.push(base.input.state_slots[orig]);
+            let slot = base.input.state_slots[orig];
+            state_slots.push(slot);
+            if has_engram_seeds {
+                engram_prefix_seeds.push(
+                    base.input
+                        .engram_prefix_seeds
+                        .get(orig)
+                        .copied()
+                        .unwrap_or([-1; 3]),
+                );
+            }
+            if let Some(seed_entry) = base
+                .penalty_history_seeds
+                .iter()
+                .find(|(seeded_slot, _)| *seeded_slot == slot)
+            {
+                penalty_history_seeds.push(seed_entry.clone());
+            }
             if has_rope_deltas {
                 rope_pos_deltas.push(base.input.rope_pos_deltas.get(orig).copied().unwrap_or(0));
             }
@@ -146,7 +170,7 @@ impl PpCoordinator {
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),
-                engram_prefix_seeds: Vec::new(),
+                engram_prefix_seeds,
                 vision_inputs: Vec::new(),
                 mrope_positions: None,
                 rope_pos_deltas,
@@ -165,7 +189,7 @@ impl PpCoordinator {
             top_logprobs,
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
-            penalty_history_seeds: Vec::new(),
+            penalty_history_seeds,
             all_greedy: sub_all_greedy,
             seeds: indices.iter().map(|&i| base.seeds[i]).collect(),
             step_offset: base.step_offset,
@@ -405,6 +429,7 @@ impl PpCoordinator {
         verify_k: usize,
         reset_state_slots: Vec<i32>,
         step_offset: u64,
+        is_prelaunch: bool,
     ) -> Result<PpStepWire> {
         let vb = specs.len();
         let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
@@ -432,6 +457,13 @@ impl PpCoordinator {
         let mut frequency_penalties = Vec::new();
         let has_bias = base.has_logit_bias();
         let mut logit_bias = Vec::new();
+        let has_engram_seeds = !is_prelaunch && !base.input.engram_prefix_seeds.is_empty();
+        let mut engram_prefix_seeds = if has_engram_seeds {
+            Vec::with_capacity(vb)
+        } else {
+            Vec::new()
+        };
+        let mut penalty_history_seeds = Vec::new();
         let mut max_kv_len = 0i32;
 
         for (s_idx, (orig_i, slot, pos, tok, known_blocks)) in specs.iter().enumerate() {
@@ -458,6 +490,23 @@ impl PpCoordinator {
             }
             query_start_loc.push((s_idx * vk) as i32);
             state_slots.push(slot);
+            if has_engram_seeds {
+                engram_prefix_seeds.push(
+                    base.input
+                        .engram_prefix_seeds
+                        .get(orig_i)
+                        .copied()
+                        .unwrap_or([-1; 3]),
+                );
+            }
+            if !is_prelaunch
+                && let Some(seed_entry) = base
+                    .penalty_history_seeds
+                    .iter()
+                    .find(|(seeded_slot, _)| *seeded_slot == slot)
+            {
+                penalty_history_seeds.push(seed_entry.clone());
+            }
             if !pure_greedy {
                 temperatures.push(base.temperatures.get(orig_i).copied().unwrap_or(0.0));
                 top_ps.push(base.top_ps.get(orig_i).copied().unwrap_or(1.0));
@@ -557,7 +606,7 @@ impl PpCoordinator {
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),
-                engram_prefix_seeds: Vec::new(),
+                engram_prefix_seeds,
                 vision_inputs: Vec::new(),
                 mrope_positions: None,
                 rope_pos_deltas: Vec::new(),
@@ -576,7 +625,7 @@ impl PpCoordinator {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
-            penalty_history_seeds: Vec::new(),
+            penalty_history_seeds,
             all_greedy: verify_all_greedy,
             seeds: specs.iter().map(|s| base.seeds[s.0]).collect(),
             step_offset,

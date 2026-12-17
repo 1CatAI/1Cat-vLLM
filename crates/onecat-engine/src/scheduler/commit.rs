@@ -404,11 +404,16 @@ impl ContinuousScheduler {
         for &fid in finished_ids {
             if let Some(pos) = self.running.iter().position(|s| s.req.id == fid) {
                 let seq = self.running.remove(pos);
+                let Some(seq) = self.try_hold_finished_prefill(seq) else {
+                    continue;
+                };
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
                 self.release_gdn_slot(seq.gdn_slot);
                 self.release_mtp_slot(seq.mtp_slot);
+            } else {
+                self.fail_pending_pd_hold(fid, "sequence finished without active state");
             }
             self.adaptive_spec.remove_seq(fid);
             self.kv_pool.free_sequence(fid);
@@ -428,6 +433,9 @@ impl ContinuousScheduler {
             || seq.req.sampling.stop_token_ids.contains(&next_tok);
         seq.generated_tokens.push(next_tok);
         seq.all_tokens.push(next_tok);
+        if logprob_info.is_some() {
+            seq.last_logprob = logprob_info.clone();
+        }
         if next_tok >= 0 && seq.req.sampling.has_penalties_or_bias() {
             *seq.penalty_counts.entry(next_tok).or_insert(0) += 1;
         }

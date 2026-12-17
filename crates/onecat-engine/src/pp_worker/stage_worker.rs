@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS};
+use onecat_models::deepseek_v41::{
+    DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS, PdStageKvView,
+};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -20,6 +22,7 @@ use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
 use super::ib_ring::{PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_pp_link_comms};
+use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::stage_step::execute_pp_rank_step;
 use super::stage_worker_init::{locate_dspark_dir, stage_rank_init};
@@ -50,6 +53,7 @@ pub(super) struct StageRankInit {
     pub(super) num_prefix_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
+    pub(super) pd_kv_view: Option<PdStageKvView>,
 }
 
 pub(super) struct PinnedI32Buf {
@@ -200,6 +204,7 @@ pub(super) struct LocalPpStagePool {
     collector: Option<StageReplyCollector>,
     ib_recv_worker: Option<PpIbRecvWorker>,
     ib_recv_shared: Option<Arc<PpIbRecvShared>>,
+    pd_xfer_pool: Option<Arc<PdStageXferPool>>,
     recv_bytes_per_tok: usize,
     recv_async_slot_bytes: usize,
     next_step_seq: u64,
@@ -439,11 +444,29 @@ impl LocalPpStagePool {
         let has_dspark = reports.iter().all(|r| r.has_dspark);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
+        let pd_xfer_pool = if plan.scheduler.pd_role.is_disaggregated() {
+            let mut kv_views = Vec::with_capacity(world_size);
+            for r in &mut reports {
+                let view = r.pd_kv_view.take().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "PP stage {} rank {} missing PdStageKvView",
+                        config.pp_stage,
+                        r.rank
+                    )
+                })?;
+                kv_views.push(view);
+            }
+            Some(PdStageXferPool::spawn(config.pp_stage, &devices, kv_views)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             txs,
             collector: Some(StageReplyCollector { done_rxs }),
             ib_recv_worker,
             ib_recv_shared,
+            pd_xfer_pool,
             recv_bytes_per_tok,
             recv_async_slot_bytes,
             next_step_seq: 0,
@@ -477,6 +500,10 @@ impl LocalPpStagePool {
 
     pub(super) fn ib_recv_shared(&self) -> Option<Arc<PpIbRecvShared>> {
         self.ib_recv_shared.clone()
+    }
+
+    pub(super) fn pd_xfer_pool(&self) -> Option<Arc<PdStageXferPool>> {
+        self.pd_xfer_pool.clone()
     }
 
     pub(super) fn abort_ib_recv(&self, msg: &str) {
@@ -531,8 +558,11 @@ impl LocalPpStagePool {
     }
 
     pub(super) fn shutdown(&mut self) {
-        // Strict drop order: stop & join IB receiver thread FIRST while Rank 0's `d_pp_recv_ring`
-        // and `d_pp_recv` VRAM buffers are still alive, then stop all TP rank worker threads!
+        // Strict drop order: stop & join PD xfer threads + IB receiver thread FIRST while
+        // Rank 0..TP-1 VRAM buffers are still alive, then stop all TP rank worker threads!
+        if let Some(pd_pool) = self.pd_xfer_pool.take() {
+            pd_pool.shutdown();
+        }
         if let Some(mut recv_w) = self.ib_recv_worker.take() {
             recv_w.shutdown();
         }

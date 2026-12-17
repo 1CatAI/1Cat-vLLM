@@ -82,6 +82,20 @@ OnecatStatus onecat_kv_block_copy_bytes(void* cache_bytes,
                                         int32_t phys_dummy_block,
                                         OnecatStream stream);
 
+// Generic paged KV block gather (is_scatter == 0: paged -> contiguous) or
+// scatter (is_scatter == 1: contiguous -> paged) for cross-node PD KV transfer.
+typedef struct OnecatKvBlockTransferDesc {
+  void* cache_bytes;         // [phys_blocks, bytes_per_block] paged cache buffer
+  void* linear_bytes;        // [num_blocks, bytes_per_block] contiguous staging buffer
+  const int32_t* phys_blocks;  // [num_blocks] local physical block IDs (< 0 skipped)
+  int32_t num_blocks;
+  int32_t bytes_per_block;
+  int32_t is_scatter;        // 0: paged -> linear; 1: linear -> paged
+} OnecatKvBlockTransferDesc;
+
+OnecatStatus onecat_kv_block_transfer_bytes(
+    const OnecatKvBlockTransferDesc* desc, OnecatStream stream);
+
 // ---- DCP-Sharded INT8 HMMA884 MLA Indexer + Two-Stage Candidate Pruning ----
 
 typedef struct OnecatMlaIndexInt8Desc {

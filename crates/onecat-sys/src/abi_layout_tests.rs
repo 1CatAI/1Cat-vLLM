@@ -10135,6 +10135,41 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("out_token_offset"),
         offset_of!(ffi::OnecatMlaDcpCombineDesc, out_token_offset),
     ),
+    (
+        "OnecatKvBlockTransferDesc",
+        None,
+        size_of::<ffi::OnecatKvBlockTransferDesc>(),
+    ),
+    (
+        "OnecatKvBlockTransferDesc",
+        Some("cache_bytes"),
+        offset_of!(ffi::OnecatKvBlockTransferDesc, cache_bytes),
+    ),
+    (
+        "OnecatKvBlockTransferDesc",
+        Some("linear_bytes"),
+        offset_of!(ffi::OnecatKvBlockTransferDesc, linear_bytes),
+    ),
+    (
+        "OnecatKvBlockTransferDesc",
+        Some("phys_blocks"),
+        offset_of!(ffi::OnecatKvBlockTransferDesc, phys_blocks),
+    ),
+    (
+        "OnecatKvBlockTransferDesc",
+        Some("num_blocks"),
+        offset_of!(ffi::OnecatKvBlockTransferDesc, num_blocks),
+    ),
+    (
+        "OnecatKvBlockTransferDesc",
+        Some("bytes_per_block"),
+        offset_of!(ffi::OnecatKvBlockTransferDesc, bytes_per_block),
+    ),
+    (
+        "OnecatKvBlockTransferDesc",
+        Some("is_scatter"),
+        offset_of!(ffi::OnecatKvBlockTransferDesc, is_scatter),
+    ),
 ];
 
 #[test]

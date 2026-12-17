@@ -112,6 +112,45 @@ pub const MAX_PREFIX_STATE_VRAM_RATIO: f32 = 0.55;
 pub const DEFAULT_SCHEDULE_CONSERVATIVENESS: f32 = 1.0;
 pub const MAX_SCHEDULE_CONSERVATIVENESS: f32 = 4.0;
 
+/// Disaggregated Prefill-Decode cluster execution role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdRole {
+    /// Standard colocated serving (runs both prefill and decode locally).
+    #[default]
+    Colocated,
+    /// Dedicated Prefill cluster (computes prompts, produces first token + drafts, exports KV over IB).
+    Prefill,
+    /// Dedicated Decode cluster (imports delta KV over IB, runs pure uninterrupted Decode/SpecDecode).
+    Decode,
+}
+
+impl PdRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Colocated => "colocated",
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "colocated" | "both" | "default" | "none" => Ok(Self::Colocated),
+            "prefill" | "p" => Ok(Self::Prefill),
+            "decode" | "d" => Ok(Self::Decode),
+            other => {
+                bail!("invalid --pd-role '{other}' (expected 'colocated', 'prefill', or 'decode')")
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_disaggregated(self) -> bool {
+        !matches!(self, Self::Colocated)
+    }
+}
+
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerPolicyConfig {
@@ -125,6 +164,8 @@ pub struct SchedulerPolicyConfig {
     pub schedule_conservativeness: f32,
     #[serde(default = "default_prefix_state_vram_ratio")]
     pub prefix_state_vram_ratio: f32,
+    #[serde(default)]
+    pub pd_role: PdRole,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -143,6 +184,7 @@ impl Default for SchedulerPolicyConfig {
             hybrid_checkpoints_level: HybridCheckpointLevelKind::ForkEndpoint,
             schedule_conservativeness: DEFAULT_SCHEDULE_CONSERVATIVENESS,
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
+            pd_role: PdRole::Colocated,
         }
     }
 }
@@ -224,6 +266,15 @@ mod tests {
             HybridCheckpointLevelKind::Chunked
         );
         assert!(HybridCheckpointLevelKind::parse_str("invalid").is_err());
+
+        assert_eq!(cfg.pd_role, PdRole::Colocated);
+        assert!(!PdRole::Colocated.is_disaggregated());
+        assert!(PdRole::Prefill.is_disaggregated());
+        assert!(PdRole::Decode.is_disaggregated());
+        assert_eq!(PdRole::parse_str("prefill").unwrap(), PdRole::Prefill);
+        assert_eq!(PdRole::parse_str("decode").unwrap(), PdRole::Decode);
+        assert_eq!(PdRole::parse_str("colocated").unwrap(), PdRole::Colocated);
+        assert!(PdRole::parse_str("unknown").is_err());
     }
 
     #[test]

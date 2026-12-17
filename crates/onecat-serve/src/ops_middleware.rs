@@ -58,6 +58,10 @@ pub struct ServeOpsConfig {
     pub cors_allow_origin: Option<String>,
     /// SSRF & `file://` allowlist policy for multimodal media inputs.
     pub media_policy: MediaSecurityPolicy,
+    /// Disaggregated PD Prefill peer base URLs used when serving with `--pd-role decode`.
+    pub pd_prefill_peers: Vec<String>,
+    /// Minimum prompt length (in tokens) to offload to remote Prefill in Decode mode (`0` = all).
+    pub pd_min_prompt_tokens: usize,
 }
 
 impl Default for ServeOpsConfig {
@@ -73,6 +77,8 @@ impl Default for ServeOpsConfig {
             default_greedy: false,
             cors_allow_origin: Some("*".to_string()),
             media_policy: MediaSecurityPolicy::default(),
+            pd_prefill_peers: Vec::new(),
+            pd_min_prompt_tokens: 0,
         }
     }
 }
@@ -595,7 +601,15 @@ async fn ops_guard_middleware(
 
     // 2. Graceful drain, sleep gate & atomic queue backpressure (skips exempt paths)
     // Authenticated Studio probes must observe the queue without occupying a slot.
-    let status_probe = matches!(path.as_str(), "/v1/1cat/status" | "/v1/sm70/acceleration");
+    let status_probe = matches!(
+        path.as_str(),
+        "/v1/1cat/status"
+            | "/v1/sm70/acceleration"
+            | "/v1/internal/pd/handshake"
+            | "/v1/internal/pd/send"
+            | "/v1/internal/pd/release"
+            | "/v1/internal/pd/status"
+    );
     let inflight_guard = if exempt {
         None
     } else if ops.is_draining() {
