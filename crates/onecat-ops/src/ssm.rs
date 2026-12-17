@@ -101,12 +101,48 @@ pub fn sconv_residual_forward(
 }
 
 #[inline]
+pub fn sconv_residual_verify(
+    sess: &Session,
+    desc: &OnecatSconvResidualDesc,
+    out_state_slots: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_sconv_residual_verify(
+            sess.raw(),
+            desc,
+            out_state_slots.as_typed_ptr::<i32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn sconv_dynamic_forward(
     sess: &Session,
     desc: &OnecatSconvDynamicDesc,
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_sconv_dynamic_forward(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn sconv_dynamic_verify(
+    sess: &Session,
+    desc: &OnecatSconvDynamicDesc,
+    out_state_slots: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_sconv_dynamic_verify(
+            sess.raw(),
+            desc,
+            out_state_slots.as_typed_ptr::<i32>(),
+            stream,
+        )
+    })?;
     Ok(())
 }
 

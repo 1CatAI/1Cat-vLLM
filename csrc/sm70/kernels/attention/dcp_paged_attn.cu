@@ -74,12 +74,26 @@ __device__ __forceinline__ void load_kv_block_smem(
       const int32_t d16 = idx - t * kVec16;
       const int64_t slot_h =
           (static_cast<int64_t>(phys_blk) * block_size + t) * num_kv_heads + kvh;
-      const int64_t base = slot_h * kHeadDim + d16 * 16;
-      const uint4 rk = __ldg(reinterpret_cast<const uint4*>(kc_u8 + base));
-      const uint4 rv = __ldg(reinterpret_cast<const uint4*>(vc_u8 + base));
       __half* dk = s_k + t * kHeadDim + d16 * 16;
       __half* dv = s_v + t * kHeadDim + d16 * 16;
-      if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+      if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+        const int64_t base4 = slot_h * (kHeadDim / 2) + d16 * 8;
+        const uint2 rk4 = __ldg(reinterpret_cast<const uint2*>(kc_u8 + base4));
+        const uint2 rv4 = __ldg(reinterpret_cast<const uint2*>(vc_u8 + base4));
+        uint2 lo, hi;
+        onecat::tq4::decode8_h8_unit_half2(rk4.x, lo, hi);
+        *reinterpret_cast<uint4*>(dk) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        onecat::tq4::decode8_h8_unit_half2(rk4.y, lo, hi);
+        *reinterpret_cast<uint4*>(dk + 8) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        onecat::tq4::decode8_h8_unit_half2(rv4.x, lo, hi);
+        *reinterpret_cast<uint4*>(dv) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        onecat::tq4::decode8_h8_unit_half2(rv4.y, lo, hi);
+        *reinterpret_cast<uint4*>(dv + 8) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+      } else {
+        const int64_t base = slot_h * kHeadDim + d16 * 16;
+        const uint4 rk = __ldg(reinterpret_cast<const uint4*>(kc_u8 + base));
+        const uint4 rv = __ldg(reinterpret_cast<const uint4*>(vc_u8 + base));
+        if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
         *reinterpret_cast<uint4*>(dk) = make_uint4(
             int8x2_to_half2_exact(rk.x, 0x4140u),
             int8x2_to_half2_exact(rk.x, 0x4342u),
@@ -121,6 +135,7 @@ __device__ __forceinline__ void load_kv_block_smem(
             e4m3x2_to_half2_div256(rv.z, 0x4342u),
             e4m3x2_to_half2_div256(rv.w, 0x4140u),
             e4m3x2_to_half2_div256(rv.w, 0x4342u));
+        }
       }
     }
   }
@@ -309,6 +324,9 @@ __global__ __launch_bounds__(256, 1) void dcp_hmma_d256_kernel(
           } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
             ks = __ldg(k_scales + sh) * (256.0f * scale_log2);
             vs = __ldg(v_scales + sh) * 256.0f;
+          } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+            ks = __ldg(k_scales + sh) * scale_log2;
+            vs = __ldg(v_scales + sh);
           }
         }
       }
@@ -1059,6 +1077,13 @@ OnecatStatus dispatch_dcp_codec(const OnecatDcpPagedLseDesc* d, int dev_id,
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_INT8_PER_TOKEN_HEAD>(
           d, dev_id, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      if constexpr (kHeadDim == 256) {
+        return dispatch_dcp_paged_lse<256, ONECAT_KV_TQ4_NC>(d, dev_id, cu_stream);
+      }
+      onecat::detail::set_last_error(
+          "onecat_attn_dcp_paged_lse: ONECAT_KV_TQ4_NC requires head_dim==256");
+      return ONECAT_ERR_UNSUPPORTED;
     default:
       onecat::detail::set_last_error(
           "onecat_attn_dcp_paged_lse: unsupported kv_codec");

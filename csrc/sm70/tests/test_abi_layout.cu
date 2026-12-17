@@ -17,7 +17,7 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20301u, "expected v2.3.0 ABI");
+  static_assert(ONECAT_ABI_VERSION == 20302u, "expected v2.3.0 ABI 20302");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {

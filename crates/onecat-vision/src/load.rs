@@ -153,6 +153,7 @@ fn linspace_f32(max_val: usize, count: usize) -> Vec<f32> {
 /// Returns `true` when `arena` contains a Vision Transformer tower (`visual.*` or `model.visual.*`).
 pub fn has_vision_weights(arena: &WeightArena) -> bool {
     detect_vision_prefix(arena).is_some()
+        || crate::inkling2_vit::detect_inkling2_vision_prefix(arena).is_some()
 }
 
 fn detect_vision_prefix(arena: &WeightArena) -> Option<&'static str> {
@@ -474,14 +475,27 @@ impl VisionModelMetadata {
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
             meta.arch = VisionArch::from_config_json(&root);
             let vc = root.get("vision_config");
-            if let Some(p) = vc.and_then(|v| v.get("patch_size")).and_then(Value::as_u64)
+            let is_inkling2 = crate::arch::VisionArch::from_config_json(&root)
+                == crate::arch::VisionArch::Inkling2;
+            if is_inkling2 {
+                meta.patch_size = crate::inkling2_vit::INKLING2_PATCH_SIZE;
+                meta.merge_size = crate::inkling2_vit::INKLING2_MERGE_SIZE;
+                meta.temporal_patch_size = 1;
+                meta.vision_start_token_id = crate::inkling2_vit::INKLING2_CONTENT_IMAGE_TOKEN_ID;
+                meta.vision_end_token_id = crate::inkling2_vit::INKLING2_CONTENT_TEXT_TOKEN_ID;
+                meta.image_token_id = crate::inkling2_vit::INKLING2_IMAGE_TOKEN_ID;
+            }
+            if let Some(p) = vc
+                .and_then(|v| v.get("patch_size").or_else(|| v.get("native_patch_size")))
+                .and_then(Value::as_u64)
                 && p > 0
             {
                 meta.patch_size = p as usize;
             }
-            if let Some(t) = vc
-                .and_then(|v| v.get("temporal_patch_size"))
-                .and_then(Value::as_u64)
+            if !is_inkling2
+                && let Some(t) = vc
+                    .and_then(|v| v.get("temporal_patch_size"))
+                    .and_then(Value::as_u64)
                 && t > 0
             {
                 meta.temporal_patch_size = t as usize;
@@ -490,6 +504,7 @@ impl VisionModelMetadata {
                 .and_then(|v| {
                     v.get("spatial_merge_size")
                         .or_else(|| v.get("downsample_ratio"))
+                        .or_else(|| v.get("adapter_merge_size"))
                 })
                 .and_then(Value::as_u64)
                 && m > 0

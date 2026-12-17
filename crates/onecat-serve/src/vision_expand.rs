@@ -92,6 +92,16 @@ pub(super) fn expand_single_media_item(
     let first = frames
         .first()
         .context("video media item contains zero frames")?;
+    if !is_video && eff.image_token_id == onecat_vision::INKLING2_IMAGE_TOKEN_ID {
+        let tile = onecat_vision::INKLING2_TILE_SIZE;
+        let max_toks = (eff.max_pixels / (tile * tile)).max(1);
+        let (prepped, gthw, n_tok) = onecat_vision::prepare_inkling2_image(first, max_toks)?;
+        let chash = salt_content_hash(base_hash, prepped.width, prepped.height, gthw);
+        let toff = push_vision_span(prompt_tokens, eff, n_tok);
+        let mut v = VisionImageInput::new(prepped, chash, toff, n_tok);
+        v.grid_thw = Some(gthw);
+        return Ok((v, toff, gthw));
+    }
     if !is_video && eff.arch == VisionArch::DeepSeekVl {
         let dg = plan_deepseek_v41_grid(
             first.width,

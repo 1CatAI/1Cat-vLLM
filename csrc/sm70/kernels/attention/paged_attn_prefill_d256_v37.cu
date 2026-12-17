@@ -145,6 +145,7 @@ static __device__ __forceinline__ MmaTile8x32 v37_load_tile(
 // Stage 0 (Optional): Multi-KV-Head / Unaligned / 128-Row-Padded Q Extraction
 // ============================================================================
 
+template <bool kRotateH8 = false>
 __global__ __launch_bounds__(256, 4) void sm70_v37_extract_q_head_kernel(
     const __half* __restrict__ q_all, __half* __restrict__ q_out, int32_t q_len,
     int32_t gqa_ratio, int32_t kv_head, int32_t num_q_heads,
@@ -164,8 +165,27 @@ __global__ __launch_bounds__(256, 4) void sm70_v37_extract_q_head_kernel(
   const int32_t qh = kv_head * gqa_ratio + (row - tok * gqa_ratio);
   const int64_t src_off =
       (static_cast<int64_t>(tok) * num_q_heads + qh) * 256 + (lane << 3);
-  *reinterpret_cast<uint4*>(q_out + dst_off) =
-      v37_load_half8_u4(q_all + src_off);
+  uint4 raw = v37_load_half8_u4(q_all + src_off);
+  if constexpr (kRotateH8) {
+    const half2 h01 = *reinterpret_cast<const half2*>(&raw.x);
+    const half2 h23 = *reinterpret_cast<const half2*>(&raw.y);
+    const half2 h45 = *reinterpret_cast<const half2*>(&raw.z);
+    const half2 h67 = *reinterpret_cast<const half2*>(&raw.w);
+    float v0 = __low2float(h01), v1 = __high2float(h01);
+    float v2 = __low2float(h23), v3 = __high2float(h23);
+    float v4 = __low2float(h45), v5 = __high2float(h45);
+    float v6 = __low2float(h67), v7 = __high2float(h67);
+    onecat::tq4::h8_reg_norm(v0, v1, v2, v3, v4, v5, v6, v7);
+    const half2 r01 = __floats2half2_rn(v0, v1);
+    const half2 r23 = __floats2half2_rn(v2, v3);
+    const half2 r45 = __floats2half2_rn(v4, v5);
+    const half2 r67 = __floats2half2_rn(v6, v7);
+    raw = make_uint4(*reinterpret_cast<const uint32_t*>(&r01),
+                     *reinterpret_cast<const uint32_t*>(&r23),
+                     *reinterpret_cast<const uint32_t*>(&r45),
+                     *reinterpret_cast<const uint32_t*>(&r67));
+  }
+  *reinterpret_cast<uint4*>(q_out + dst_off) = raw;
 }
 
 // ============================================================================
@@ -321,7 +341,9 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
       sm.kv_sh[tid] = sh;
       if constexpr (kCodec != ONECAT_KV_FP16) {
         constexpr float kScMul =
-            (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ? 64.0f : 256.0f;
+            (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD)
+                ? 64.0f
+                : ((kCodec == ONECAT_KV_TQ4_NC) ? 1.0f : 256.0f);
         sm.extra.sc.k_sc[tid] =
             valid ? (__ldcg(k_scales + sh) * kScMul * scale_log2) : 0.0f;
         sm.extra.sc.v_sc[tid] = valid ? (__ldcg(v_scales + sh) * kScMul) : 0.0f;
@@ -371,21 +393,41 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
   const __half* gq_base =
       q + (static_cast<int64_t>(m_base_init + r_ld0) << 8) + (c8_ld << 3);
 
+  constexpr bool kTq4 = (kCodec == ONECAT_KV_TQ4_NC);
+  constexpr int kRowShift = kTq4 ? 7 : 8;
+  constexpr int kColShift = kTq4 ? 2 : 3;
+  constexpr int kStepInc = kTq4 ? 16 : 32;
+
   using KVStorageT =
       typename std::conditional<kFp16, __half, uint8_t>::type;
-  using KVLoadT =
-      typename std::conditional<kFp16, uint4, uint2>::type;
+  using KVLoadT = typename std::conditional<
+      kFp16, uint4,
+      typename std::conditional<kTq4, uint32_t, uint2>::type>::type;
 
   auto ld_kv_raw = [](const KVStorageT* p) -> KVLoadT {
     if constexpr (kFp16) {
       return __ldcg(reinterpret_cast<const uint4*>(p));
+    } else if constexpr (kTq4) {
+      return __ldcg(reinterpret_cast<const uint32_t*>(p));
     } else {
       return __ldcg(reinterpret_cast<const uint2*>(p));
     }
   };
-  auto to_kv_u4 = [](KVLoadT raw) -> uint4 {
+  const uint32_t tq4_lut =
+      kTq4 ? static_cast<uint32_t>(onecat::tq4::kCentroidsH16[lane & 15]) : 0u;
+  auto to_kv_u4 = [tq4_lut](KVLoadT raw) -> uint4 {
     if constexpr (kFp16) {
       return raw;
+    } else if constexpr (kTq4) {
+      auto pair_u32 = [tq4_lut](uint32_t lo_nib, uint32_t hi_nib) -> uint32_t {
+        uint32_t lo = __shfl_sync(0xffffffffu, tq4_lut, lo_nib & 15u);
+        uint32_t hi = __shfl_sync(0xffffffffu, tq4_lut, hi_nib & 15u);
+        return lo | (hi << 16);
+      };
+      return make_uint4(pair_u32(raw >> 0, raw >> 4),
+                        pair_u32(raw >> 8, raw >> 12),
+                        pair_u32(raw >> 16, raw >> 20),
+                        pair_u32(raw >> 24, raw >> 28));
     } else {
       return v37_unpack_kv_div<kCodec>(raw);
     }
@@ -397,12 +439,14 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
   for (int32_t kv_t = t_beg; kv_t < t_end; ++kv_t) {
     // ---- PHASE 1: QK^T (128x128x256, Branchless Direct Paged K via __ldcg) ----
     const __half* gq = gq_base;
-    const KVStorageT* gk0 = static_cast<const KVStorageT*>(k_cache) +
-                            (static_cast<int64_t>(sm.kv_sh[r_ld0]) << 8) +
-                            (c8_ld << 3);
-    const KVStorageT* gk1 = static_cast<const KVStorageT*>(k_cache) +
-                            (static_cast<int64_t>(sm.kv_sh[r_ld0 + 64]) << 8) +
-                            (c8_ld << 3);
+    const KVStorageT* gk0 =
+        static_cast<const KVStorageT*>(k_cache) +
+        (static_cast<int64_t>(sm.kv_sh[r_ld0]) << kRowShift) +
+        (c8_ld << kColShift);
+    const KVStorageT* gk1 =
+        static_cast<const KVStorageT*>(k_cache) +
+        (static_cast<int64_t>(sm.kv_sh[r_ld0 + 64]) << kRowShift) +
+        (c8_ld << kColShift);
 
     *reinterpret_cast<uint4*>(&sm.u.qk.q[0][0][0] + s_wr_off) =
         __ldg(reinterpret_cast<const uint4*>(gq));
@@ -430,8 +474,8 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
       uint4 pq0, pq1;
       KVLoadT pk0, pk1;
       if (k_step < 7) {
-        gk0 += 32;
-        gk1 += 32;
+        gk0 += kStepInc;
+        gk1 += kStepInc;
         pk0 = ld_kv_raw(gk0);
         pk1 = ld_kv_raw(gk1);
         if constexpr (!kFp16) {
@@ -498,7 +542,7 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
     const int32_t sv_wr_off = (wid << 8) | ((lane ^ ((wid & 2) << 1)) << 3);
     const bool swap_v = (wid & 1) != 0;
     const KVStorageT* v_base =
-        static_cast<const KVStorageT*>(v_cache) + (lane << 3);
+        static_cast<const KVStorageT*>(v_cache) + (lane << kColShift);
 
     auto to_v_u4 = [&](KVLoadT raw) -> uint4 {
       uint4 u = to_kv_u4(raw);
@@ -508,9 +552,9 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
 
     // Issue V[0] global load now so it overlaps with k_sc/mask/do_max.
     KVLoadT pv0_r =
-        ld_kv_raw(v_base + (static_cast<int64_t>(sm.kv_sh[wid]) << 8));
-    KVLoadT pv1_r =
-        ld_kv_raw(v_base + (static_cast<int64_t>(sm.kv_sh[wid + 8]) << 8));
+        ld_kv_raw(v_base + (static_cast<int64_t>(sm.kv_sh[wid]) << kRowShift));
+    KVLoadT pv1_r = ld_kv_raw(
+        v_base + (static_cast<int64_t>(sm.kv_sh[wid + 8]) << kRowShift));
 
     // For INT8/FP8, apply per-KV-column (k_scale * kScMul * scale_log2) in FP32.
     if constexpr (!kFp16) {
@@ -776,8 +820,8 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
       const int32_t cur = kb & 1;
       const int32_t nxt = cur ^ 1;
       if (kb < 7) {
-        pv0_r = ld_kv_raw(v_base + (static_cast<int64_t>(nsh0) << 8));
-        pv1_r = ld_kv_raw(v_base + (static_cast<int64_t>(nsh1) << 8));
+        pv0_r = ld_kv_raw(v_base + (static_cast<int64_t>(nsh0) << kRowShift));
+        pv1_r = ld_kv_raw(v_base + (static_cast<int64_t>(nsh1) << kRowShift));
         if (kb < 6) {
           nsh0 = sm.kv_sh[((kb + 2) << 4) + wid];
           nsh1 = sm.kv_sh[((kb + 2) << 4) + wid + 8];
@@ -975,6 +1019,7 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
 // Stage 2: Split-KV Online Combine & FP16 Output Epilogue (0B SMEM)
 // ============================================================================
 
+template <bool kUnrotateH8 = false>
 __global__ __launch_bounds__(256, 4) void sm70_v37_splitk_combine_kernel(
     const float* __restrict__ o_partial, const float* __restrict__ m_partial,
     const float* __restrict__ l_partial, __half* __restrict__ output,
@@ -1021,6 +1066,10 @@ __global__ __launch_bounds__(256, 4) void sm70_v37_splitk_combine_kernel(
   }
 
   const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  if constexpr (kUnrotateH8) {
+    onecat::tq4::h8_reg_norm(acc0.x, acc0.y, acc0.z, acc0.w, acc1.x, acc1.y,
+                             acc1.z, acc1.w);
+  }
   int64_t dst_row = static_cast<int64_t>(row);
   if (num_kv_heads > 1) {
     const int32_t tok = row / gqa_ratio;
@@ -1097,6 +1146,7 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
   const int32_t m_rows_padded = (m_rows + 127) & ~127;
   const bool need_extract_q =
       (desc->num_kv_heads > 1) || ((m_rows & 127) != 0) ||
+      (kCodec == ONECAT_KV_TQ4_NC) ||
       ((reinterpret_cast<uintptr_t>(desc->q) & 15u) != 0u);
   const size_t q_h_bytes =
       need_extract_q
@@ -1175,9 +1225,10 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
   for (int32_t kv_head = 0; kv_head < desc->num_kv_heads; ++kv_head) {
     const __half* q_ptr = static_cast<const __half*>(desc->q);
     if (need_extract_q) {
-      sm70_v37_extract_q_head_kernel<<<extract_grid, 256, 0, cu_stream>>>(
-          static_cast<const __half*>(desc->q), q_h_buf, q_len, gqa_ratio,
-          kv_head, desc->num_q_heads, m_rows_padded);
+      sm70_v37_extract_q_head_kernel<kCodec == ONECAT_KV_TQ4_NC>
+          <<<extract_grid, 256, 0, cu_stream>>>(
+              static_cast<const __half*>(desc->q), q_h_buf, q_len, gqa_ratio,
+              kv_head, desc->num_q_heads, m_rows_padded);
       q_ptr = q_h_buf;
     }
 
@@ -1191,10 +1242,11 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
             desc->max_blocks_per_seq, block_size_shift, split_k, scale_log2,
             desc->is_causal);
 
-    sm70_v37_splitk_combine_kernel<<<comb_grid, 256, 0, cu_stream>>>(
-        o_partial, m_partial, l_partial, static_cast<__half*>(desc->output),
-        m_rows, split_k, gqa_ratio, kv_head, desc->num_q_heads,
-        desc->num_kv_heads);
+    sm70_v37_splitk_combine_kernel<kCodec == ONECAT_KV_TQ4_NC>
+        <<<comb_grid, 256, 0, cu_stream>>>(
+            o_partial, m_partial, l_partial, static_cast<__half*>(desc->output),
+            m_rows, split_k, gqa_ratio, kv_head, desc->num_q_heads,
+            desc->num_kv_heads);
   }
 
   st = onecat::detail::check_cuda(cudaGetLastError(),
@@ -1220,6 +1272,9 @@ OnecatStatus try_launch_v37_prefill_d256(const OnecatPagedAttnDesc* desc,
           desc, cu_stream, ran_v37);
     case ONECAT_KV_FP8_E4M3:
       return try_launch_v37_prefill_d256_impl<ONECAT_KV_FP8_E4M3>(
+          desc, cu_stream, ran_v37);
+    case ONECAT_KV_TQ4_NC:
+      return try_launch_v37_prefill_d256_impl<ONECAT_KV_TQ4_NC>(
           desc, cu_stream, ran_v37);
     default:
       ran_v37 = false;

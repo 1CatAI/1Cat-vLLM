@@ -173,6 +173,9 @@ __global__ __launch_bounds__(
           } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
             ks = __ldg(k_scales + sh) * 256.0f;
             vs = __ldg(v_scales + sh) * 256.0f;
+          } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+            ks = __ldg(k_scales + sh);
+            vs = __ldg(v_scales + sh);
           }
         }
       }
@@ -447,6 +450,14 @@ OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
     case ONECAT_KV_FP8_E4M3:
       return launch_paged_prefill_codec<ONECAT_KV_FP8_E4M3>(desc, cur_dev,
                                                             cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      if (desc->head_dim != 256) {
+        onecat::detail::set_last_error(
+            "onecat_paged_attention(prefill): ONECAT_KV_TQ4_NC requires head_dim==256");
+        return ONECAT_ERR_UNSUPPORTED;
+      }
+      return launch_paged_prefill_impl<256, ONECAT_KV_TQ4_NC>(desc, cur_dev,
+                                                              cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");

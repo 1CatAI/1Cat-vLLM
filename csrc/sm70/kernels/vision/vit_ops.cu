@@ -1086,3 +1086,47 @@ extern "C" OnecatStatus onecat_vision_scatter_embed_fp16(
   }
   return check_kernel_launch("vision_scatter_embed_fp16_kernel");
 }
+
+namespace {
+__global__ __launch_bounds__(256, 4) void vision_layerscale_add_fp16_kernel(
+    half* __restrict__ res, const half* __restrict__ x,
+    const half* __restrict__ gamma, int32_t num_tokens, int32_t hidden_size) {
+  const int64_t total = static_cast<int64_t>(num_tokens) * hidden_size;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int32_t col = static_cast<int32_t>(idx % hidden_size);
+    const float r = __half2float(res[idx]);
+    const float v = __half2float(__ldg(x + idx));
+    const float g = __half2float(__ldg(gamma + col));
+    res[idx] = __float2half_rn(fmaf(g, v, r));
+  }
+}
+}  // namespace
+
+extern "C" OnecatStatus onecat_vision_layerscale_add_fp16(
+    void* residual_inout, const void* x, const void* gamma, int32_t num_tokens,
+    int32_t hidden_size, OnecatStream stream) {
+  if (num_tokens < 0 || hidden_size < 0) {
+    onecat::detail::set_last_error("vision_layerscale_add: negative dims");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_tokens == 0 || hidden_size == 0) return ONECAT_OK;
+  if (residual_inout == nullptr || x == nullptr || gamma == nullptr) {
+    onecat::detail::set_last_error("vision_layerscale_add: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "vision_layerscale_add");
+  }
+  const cudaStream_t cu = onecat::detail::unwrap_stream(stream);
+  const int64_t total = static_cast<int64_t>(num_tokens) * hidden_size;
+  const int64_t grid_n = (total + 255LL) / 256LL;
+  const uint32_t blocks = (grid_n > 65535LL) ? 65535u : static_cast<uint32_t>(grid_n);
+  vision_layerscale_add_fp16_kernel<<<blocks, 256, 0, cu>>>(
+      static_cast<half*>(residual_inout), static_cast<const half*>(x),
+      static_cast<const half*>(gamma), num_tokens, hidden_size);
+  return check_kernel_launch("vision_layerscale_add_fp16_kernel");
+}

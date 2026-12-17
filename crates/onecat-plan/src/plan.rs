@@ -318,11 +318,14 @@ impl SM70ExecutionPlan {
         if model_cfg.family == ModelFamily::Qwen4Moe
             && !matches!(
                 config.kv_codec,
-                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+                KvCodecKind::Fp16
+                    | KvCodecKind::Fp8E4m3
+                    | KvCodecKind::Int8PerTokenHead
+                    | KvCodecKind::Tq4Nc
             )
         {
             bail!(
-                "Qwen4Moe supports kv_codec fp16, fp8_e4m3, or int8_per_token_head (got {})",
+                "Qwen4Moe supports kv_codec fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
                 config.kv_codec.as_str()
             );
         }
@@ -348,6 +351,7 @@ impl SM70ExecutionPlan {
                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + qsa_sparse_fp8_e4m3",
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + qsa_sparse_int8",
                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
+                KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + qsa_sparse_tq4_nc_qo",
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",

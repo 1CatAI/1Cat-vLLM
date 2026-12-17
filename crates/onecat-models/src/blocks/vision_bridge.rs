@@ -15,6 +15,10 @@ use onecat_weights::WeightArena;
 
 use crate::VisionStepInput;
 
+#[path = "vision_bridge_inkling2.rs"]
+mod inkling2_bridge;
+use inkling2_bridge::Inkling2BridgeState;
+
 /// Default maximum cached media entries in `VisionEmbedCache`.
 pub const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 64;
 
@@ -321,13 +325,14 @@ fn upload_resolved_embeds(
 pub struct VisionBridge {
     tower: Option<VisionTower>,
     workspace: Option<VisionWorkspace>,
+    inkling2: Option<Inkling2BridgeState>,
     embed_cache: VisionEmbedCache,
     expected_text_hidden: i32,
     pending_vision_tokens: i32,
 }
 
 impl VisionBridge {
-    /// Auto-loads `VisionTower` weights from `arena` when present (zero overhead for text-only models).
+    /// Auto-loads `VisionTower` or `Inkling2VisionTower` weights from `arena` when present.
     pub fn from_arena(
         sess: &Session,
         arena: &WeightArena,
@@ -340,9 +345,15 @@ impl VisionBridge {
         } else {
             None
         };
+        let inkling2 = if tower.is_none() {
+            Inkling2BridgeState::try_from_arena(arena, stream)?
+        } else {
+            None
+        };
         Ok(Self {
             tower,
             workspace,
+            inkling2,
             embed_cache: VisionEmbedCache::default(),
             expected_text_hidden,
             pending_vision_tokens: 0,
@@ -370,7 +381,7 @@ impl VisionBridge {
 
     #[inline]
     pub fn has_vision(&self) -> bool {
-        self.tower.is_some()
+        self.tower.is_some() || self.inkling2.is_some()
     }
 
     #[inline]
@@ -428,6 +439,11 @@ impl VisionBridge {
         self.pending_vision_tokens = 0;
         if is_pure_decode || vision_inputs.is_empty() {
             return Ok(0);
+        }
+        if let Some(ref mut ink) = self.inkling2 {
+            let n = ink.prepare_prefill(sess, vision_inputs, self.expected_text_hidden, stream)?;
+            self.pending_vision_tokens = n;
+            return Ok(n);
         }
         let (Some(vt), Some(ws)) = (self.tower.as_ref(), self.workspace.as_mut()) else {
             bail!(
@@ -705,18 +721,27 @@ impl VisionBridge {
         num_text_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.pending_vision_tokens > 0
-            && let Some(ref ws) = self.workspace
-        {
-            ops_vision::scatter_embed_fp16(
-                ws.vision_embeds_ptr(),
-                ws.vision_positions_ptr(),
-                text_embeds_inout,
-                self.pending_vision_tokens,
-                num_text_tokens,
-                self.expected_text_hidden,
-                stream,
-            )?;
+        if self.pending_vision_tokens > 0 {
+            if let Some(ref ink) = self.inkling2 {
+                return ink.scatter(
+                    self.pending_vision_tokens,
+                    text_embeds_inout,
+                    num_text_tokens,
+                    self.expected_text_hidden,
+                    stream,
+                );
+            }
+            if let Some(ref ws) = self.workspace {
+                ops_vision::scatter_embed_fp16(
+                    ws.vision_embeds_ptr(),
+                    ws.vision_positions_ptr(),
+                    text_embeds_inout,
+                    self.pending_vision_tokens,
+                    num_text_tokens,
+                    self.expected_text_hidden,
+                    stream,
+                )?;
+            }
         }
         Ok(())
     }
@@ -741,56 +766,5 @@ impl VisionBridge {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk(content_hash: u64, grid_thw: [i32; 3]) -> VisionCacheKey {
-        VisionCacheKey {
-            content_hash,
-            grid_thw,
-        }
-    }
-
-    #[test]
-    fn vision_embed_cache_lru_hits_misses_and_eviction() {
-        let mut cache = VisionEmbedCache::new(2, 32);
-        let (k1, k2, k3) = (
-            mk(0x1111, [1, 2, 2]),
-            mk(0x2222, [1, 2, 2]),
-            mk(0x3333, [2, 2, 2]),
-        );
-        assert!(cache.get(k1).is_none());
-        assert_eq!((cache.cache_hits(), cache.cache_misses()), (0, 1));
-
-        assert!(cache.insert(k1, 2, 4, vec![1u16; 8]));
-        assert!(cache.insert(k2, 2, 4, vec![2u16; 8]));
-        assert_eq!((cache.len(), cache.used_bytes()), (2, 32));
-
-        // Touch k1 so k2 becomes LRU (even when system prompt changes, k1 hits!).
-        assert_eq!(cache.get(k1), Some([1u16; 8].as_slice()));
-        assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
-
-        // Inserting k3 evicts k2 (LRU), preserving k1.
-        assert!(cache.insert(k3, 2, 4, vec![3u16; 8]));
-        assert_eq!((cache.len(), cache.used_bytes()), (2, 32));
-        assert!(cache.peek(k1).is_some() && cache.peek(k2).is_none());
-        assert_eq!(cache.peek(k3), Some([3u16; 8].as_slice()));
-
-        // Oversized entry (> max_bytes) is rejected; distinct grid_thw misses.
-        assert!(!cache.insert(mk(0x4444, [4, 4, 4]), 4, 8, vec![9u16; 32]));
-        assert_eq!(cache.len(), 2);
-        assert!(cache.get(mk(0x1111, [1, 4, 4])).is_none());
-        assert_eq!(cache.cache_misses(), 2);
-    }
-
-    #[test]
-    fn vision_embed_cache_byte_budget_evicts_multiple_small_entries() {
-        let mut cache = VisionEmbedCache::new(8, 24);
-        let (k1, k2, k3) = (mk(1, [1, 1, 2]), mk(2, [1, 1, 2]), mk(3, [1, 2, 2]));
-        assert!(cache.insert(k1, 2, 2, vec![10u16; 4]));
-        assert!(cache.insert(k2, 2, 2, vec![20u16; 4]));
-        assert!(cache.insert(k3, 2, 5, vec![30u16; 10]));
-        assert_eq!((cache.len(), cache.used_bytes()), (1, 20));
-        assert!(cache.peek(k1).is_none() && cache.peek(k2).is_none() && cache.peek(k3).is_some());
-    }
-}
+#[path = "vision_bridge_tests.rs"]
+mod tests;

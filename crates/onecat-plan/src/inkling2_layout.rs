@@ -46,7 +46,7 @@ impl Inkling2CacheLayout {
         let bpe_x2 = match codec {
             KvCodecKind::Fp16 => 4,
             KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3 => 2,
-            KvCodecKind::Nvfp4Planar => 1,
+            KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => 1,
         };
         let has_scales = !matches!(codec, KvCodecKind::Fp16);
         let data = (block_size * local_kv_heads * head_dim * bpe_x2) / 2;

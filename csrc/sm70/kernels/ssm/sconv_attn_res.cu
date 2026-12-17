@@ -36,6 +36,7 @@ __global__ __launch_bounds__(kSconvThreads, 2) void sconv_res_k4_decode_kernel(
     const half* __restrict__ input, const half* __restrict__ weight,
     const half* __restrict__ residual, const half* __restrict__ addend,
     half* __restrict__ conv_state, const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ out_state_slots,
     const int32_t* __restrict__ query_start_loc, half* __restrict__ output,
     int32_t num_seqs, int32_t channels, float output_scale) {
   const int32_t seq = static_cast<int32_t>(blockIdx.x);
@@ -83,9 +84,19 @@ __global__ __launch_bounds__(kSconvThreads, 2) void sconv_res_k4_decode_kernel(
     s0 = s1;
     s1 = s2;
     s2 = x;
+    if (out_state_slots != nullptr) {
+      const int32_t oslot = out_state_slots[t];
+      if (oslot >= 0) {
+        half* ost =
+            conv_state + (static_cast<int64_t>(oslot) * channels + c) * 3LL;
+        ost[0] = __float2half_rn(s0);
+        ost[1] = __float2half_rn(s1);
+        ost[2] = __float2half_rn(s2);
+      }
+    }
   }
 
-  if (st != nullptr) {
+  if (out_state_slots == nullptr && st != nullptr) {
     st[0] = __float2half_rn(s0);
     st[1] = __float2half_rn(s1);
     st[2] = __float2half_rn(s2);
@@ -261,6 +272,7 @@ __global__ __launch_bounds__(kSconvThreads, 2) void sconv_dyn_k4_decode_kernel(
     const half* __restrict__ input, const half* __restrict__ static_weight,
     const half* __restrict__ dyn_weight, half* __restrict__ conv_state,
     const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ out_state_slots,
     const int32_t* __restrict__ query_start_loc, half* __restrict__ output,
     int32_t num_seqs, int32_t num_heads, int32_t head_dim, float output_scale) {
   const int32_t channels = num_heads * head_dim;
@@ -307,9 +319,19 @@ __global__ __launch_bounds__(kSconvThreads, 2) void sconv_dyn_k4_decode_kernel(
     s0 = s1;
     s1 = s2;
     s2 = x;
+    if (out_state_slots != nullptr) {
+      const int32_t oslot = out_state_slots[t];
+      if (oslot >= 0) {
+        half* ost =
+            conv_state + (static_cast<int64_t>(oslot) * channels + c) * 3LL;
+        ost[0] = __float2half_rn(s0);
+        ost[1] = __float2half_rn(s1);
+        ost[2] = __float2half_rn(s2);
+      }
+    }
   }
 
-  if (st != nullptr) {
+  if (out_state_slots == nullptr && st != nullptr) {
     st[0] = __float2half_rn(s0);
     st[1] = __float2half_rn(s1);
     st[2] = __float2half_rn(s2);
@@ -745,8 +767,8 @@ OnecatStatus onecat_sconv_residual_forward(
     }
     const dim3 grid(static_cast<uint32_t>(desc->num_seqs), c_blocks);
     sconv_res_k4_decode_kernel<<<grid, kSconvThreads, 0, cu_stream>>>(
-        in_h, w_h, res_h, add_h, st_h, desc->state_slots, desc->query_start_loc,
-        out_h, desc->num_seqs, desc->channels, scale);
+        in_h, w_h, res_h, add_h, st_h, desc->state_slots, nullptr,
+        desc->query_start_loc, out_h, desc->num_seqs, desc->channels, scale);
     return check_kernel_launch("sconv_res_k4_decode_kernel");
   }
 
@@ -755,6 +777,54 @@ OnecatStatus onecat_sconv_residual_forward(
       in_h, w_h, res_h, add_h, st_h, desc->state_slots, desc->query_start_loc,
       out_h, desc->num_seqs, desc->channels, desc->kernel_size, scale);
   return check_kernel_launch("sconv_res_general_kernel");
+}
+
+OnecatStatus onecat_sconv_residual_verify(
+    OnecatSession sess, const OnecatSconvResidualDesc* desc,
+    const int32_t* out_state_slots, OnecatStream stream) {
+  if (desc == nullptr || out_state_slots == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_residual_verify: null desc or out_state_slots");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_seqs == 0 || desc->num_tokens == 0) {
+    return ONECAT_OK;
+  }
+  if (desc->kernel_size != 4 || desc->num_seqs < 0 || desc->num_tokens < 0 ||
+      desc->channels <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_residual_verify: requires kernel_size==4 and valid dims");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->input == nullptr || desc->weight == nullptr ||
+      desc->conv_state == nullptr || desc->state_slots == nullptr ||
+      desc->query_start_loc == nullptr || desc->output == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_residual_verify: null required buffer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_sconv_residual_verify");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const float scale =
+      (desc->output_scale > 0.0f)
+          ? desc->output_scale
+          : (1.0f / std::sqrt(static_cast<float>(desc->kernel_size + 1)));
+  const uint32_t c_blocks =
+      static_cast<uint32_t>(ceil_div(desc->channels, kSconvThreads));
+  const dim3 grid(static_cast<uint32_t>(desc->num_seqs), c_blocks);
+  sconv_res_k4_decode_kernel<<<grid, kSconvThreads, 0, cu_stream>>>(
+      static_cast<const half*>(desc->input),
+      static_cast<const half*>(desc->weight),
+      static_cast<const half*>(desc->residual),
+      static_cast<const half*>(desc->addend),
+      static_cast<half*>(desc->conv_state), desc->state_slots, out_state_slots,
+      desc->query_start_loc, static_cast<half*>(desc->output), desc->num_seqs,
+      desc->channels, scale);
+  return check_kernel_launch("sconv_res_k4_verify_kernel");
 }
 
 OnecatStatus onecat_sconv_dynamic_forward(OnecatSession sess,
@@ -823,8 +893,9 @@ OnecatStatus onecat_sconv_dynamic_forward(OnecatSession sess,
     }
     const dim3 grid(static_cast<uint32_t>(desc->num_seqs), c_blocks);
     sconv_dyn_k4_decode_kernel<<<grid, kSconvThreads, 0, cu_stream>>>(
-        in_h, sw_h, dw_h, st_h, desc->state_slots, desc->query_start_loc, out_h,
-        desc->num_seqs, desc->num_heads, desc->head_dim, scale);
+        in_h, sw_h, dw_h, st_h, desc->state_slots, nullptr,
+        desc->query_start_loc, out_h, desc->num_seqs, desc->num_heads,
+        desc->head_dim, scale);
     return check_kernel_launch("sconv_dyn_k4_decode_kernel");
   }
 
@@ -834,6 +905,56 @@ OnecatStatus onecat_sconv_dynamic_forward(OnecatSession sess,
       desc->num_seqs, desc->num_heads, desc->head_dim, desc->kernel_size,
       scale);
   return check_kernel_launch("sconv_dyn_general_kernel");
+}
+
+OnecatStatus onecat_sconv_dynamic_verify(OnecatSession sess,
+                                         const OnecatSconvDynamicDesc* desc,
+                                         const int32_t* out_state_slots,
+                                         OnecatStream stream) {
+  if (desc == nullptr || out_state_slots == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_dynamic_verify: null desc or out_state_slots");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_seqs == 0 || desc->num_tokens == 0) {
+    return ONECAT_OK;
+  }
+  if (desc->kernel_size != 4 || desc->num_seqs < 0 || desc->num_tokens < 0 ||
+      desc->num_heads <= 0 || desc->head_dim <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_dynamic_verify: requires kernel_size==4 and valid dims");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->input == nullptr || desc->static_weight == nullptr ||
+      desc->dyn_weight == nullptr || desc->conv_state == nullptr ||
+      desc->state_slots == nullptr || desc->query_start_loc == nullptr ||
+      desc->output == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_dynamic_verify: null required buffer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_sconv_dynamic_verify");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const int32_t channels = desc->num_heads * desc->head_dim;
+  const float scale =
+      (desc->output_scale > 0.0f)
+          ? desc->output_scale
+          : (1.0f / std::sqrt(static_cast<float>(2 * desc->kernel_size + 1)));
+  const uint32_t c_blocks =
+      static_cast<uint32_t>(ceil_div(channels, kSconvThreads));
+  const dim3 grid(static_cast<uint32_t>(desc->num_seqs), c_blocks);
+  sconv_dyn_k4_decode_kernel<<<grid, kSconvThreads, 0, cu_stream>>>(
+      static_cast<const half*>(desc->input),
+      static_cast<const half*>(desc->static_weight),
+      static_cast<const half*>(desc->dyn_weight),
+      static_cast<half*>(desc->conv_state), desc->state_slots, out_state_slots,
+      desc->query_start_loc, static_cast<half*>(desc->output), desc->num_seqs,
+      desc->num_heads, desc->head_dim, scale);
+  return check_kernel_launch("sconv_dyn_k4_verify_kernel");
 }
 
 OnecatStatus onecat_attn_res_stack_mix(const OnecatAttnResStackDesc* desc,
