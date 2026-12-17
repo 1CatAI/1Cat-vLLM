@@ -60,9 +60,16 @@ impl PpCoordinator {
                     self.spec_slots[slot as usize].clear();
                 }
             }
-            for &slot in &step.input.state_slots {
+            for (s, &slot) in step.input.state_slots.iter().enumerate() {
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-                    self.spec_slots[slot as usize].clear();
+                    let known = self.known_blocks_for_seq(&step, s);
+                    let st = &mut self.spec_slots[slot as usize];
+                    st.drain_ready_copies(
+                        known,
+                        &mut self.pending_kv_copy_src,
+                        &mut self.pending_kv_copy_dst,
+                    );
+                    st.clear();
                 }
             }
             let is_output_step = !step.input.logit_token_indices.is_empty();
@@ -186,11 +193,11 @@ impl PpCoordinator {
 
         let mut resets_consumed = false;
 
-        // 3. Synchronized DSpark5 speculative verify path (BOTH greedy AND non-greedy
-        //    `temperature > 0` / penalties via GPU sparse Top-K rejection sampling on Stage 3,
-        //    `C=1..64`) with zero-bubble continuous PP4 pipelining (`C=4..64`) and batch-adaptive
-        //    verify widths. Sequences requesting grammar masks, logprobs, or `top_k > 64` are
-        //    isolated per-sequence into `plain_indices` so the rest of the batch stays speculative.
+        // 3. Synchronized DSpark5 speculative verify path (BOTH greedy AND exact full-vocab /
+        //    sparse Top-K stochastic rejection sampling on Stage 3, `C=1..64`) with zero-bubble
+        //    continuous PP4 pipelining (`C=4..64`) and batch-adaptive verify widths. Sequences
+        //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
+        //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
             let active_verify_k = resolve_dspark_verify_k(b, self.spec_dynamic);
             let active_draft_k = active_verify_k.saturating_sub(1);
@@ -205,7 +212,6 @@ impl PpCoordinator {
                 let seq_has_mask = step.token_mask_bitmasks.get(i).is_some_and(Option::is_some);
                 let seq_wants_lp = step.want_logprobs.get(i).copied().unwrap_or(false)
                     || step.top_logprobs.get(i).copied().unwrap_or(0) > 0;
-                let seq_topk_ok = step.top_ks.get(i).copied().unwrap_or(-1) <= 64;
                 let slot = step.input.state_slots[i];
                 let pos = step.input.positions[i];
                 let tok = step.input.token_ids[i];
@@ -213,7 +219,6 @@ impl PpCoordinator {
                 // Consume any already-computed result from a previously drained in-flight micro-batch.
                 if !seq_has_mask
                     && !seq_wants_lp
-                    && seq_topk_ok
                     && slot >= 0
                     && (slot as usize) < self.spec_slots.len()
                 {
@@ -239,7 +244,6 @@ impl PpCoordinator {
                 let known_blocks = self.known_blocks_for_seq(&step, i);
                 let can_verify = !seq_has_mask
                     && !seq_wants_lp
-                    && seq_topk_ok
                     && slot >= 0
                     && (slot as usize) < self.spec_slots.len()
                     && pos + (active_draft_k as i32) < self.graph_max_kv_len

@@ -222,6 +222,10 @@ pub async fn anthropic_messages_handler(
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k,
+        min_p: req.min_p,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
         max_tokens: req.max_tokens,
         ..SamplingValidationInput::default()
     }) {
@@ -358,6 +362,10 @@ pub async fn anthropic_messages_handler(
             temperature: req.temperature,
             top_p: req.top_p,
             top_k: req.top_k,
+            min_p: req.min_p,
+            repetition_penalty: req.repetition_penalty,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
             max_tokens,
             stop_strings: req.stop_sequences.unwrap_or_default(),
             session_id: hash_session_key(anthropic_session),

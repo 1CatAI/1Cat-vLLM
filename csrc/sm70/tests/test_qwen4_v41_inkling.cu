@@ -3316,13 +3316,23 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream,
 
   // Compare Mode A & Mode B top-K vs CPU FP32 reference!
   onecat_session_sync(sess);
-  std::vector<int32_t> h_gtk(kQ * kTopk), h_ptk(kQ * kTopk);
+  std::vector<int32_t> h_gtk(kQ * kTopk), h_ptk(kQ * kTopk), h_cand(kQ * kCandBlocks);
   cudaMemcpy(h_gtk.data(), d_global_topk, h_gtk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
   cudaMemcpy(h_ptk.data(), d_pruned_topk, h_ptk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+  cudaMemcpy(h_cand.data(), d_global_cand, h_cand.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
   int32_t exact_matches = 0;
   int32_t pruned_matches = 0;
   for (int q = 0; q < kQ; ++q) {
     const int32_t vis = h_q_pos[q] + 1;
+    const int32_t last_blk = (vis - 1) >> 3;
+    bool has_last_blk = false;
+    for (int c = 0; c < kCandBlocks; ++c) {
+      if (h_cand[q * kCandBlocks + c] == last_blk) {
+        has_last_blk = true;
+        break;
+      }
+    }
+    CHECK_COND(has_last_blk, "Layer-20 candidate blocks must pin newest block (vis-1)>>3");
     std::vector<std::pair<float, int32_t>> cpu_sc(vis);
     for (int col = 0; col < vis; ++col) {
       float tot = 0.0f;

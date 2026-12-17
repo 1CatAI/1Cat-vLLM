@@ -13,27 +13,38 @@ use super::{SPARSE_TOPK_K, SPARSE_TOPK_PACK_STRIDE, SamplerBuffers};
 use crate::request::SamplingParams;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Shortlist {
+pub(crate) enum Shortlist {
     Bounded,
     CheckNucleus,
     Full,
 }
 
-fn shortlist(p: &SamplingParams) -> Shortlist {
-    if p.is_greedy() || (1..=SPARSE_TOPK_K as i32).contains(&p.top_k) {
+#[inline]
+pub(crate) fn shortlist_for(temperature: f32, top_p: f32, top_k: i32, min_p: f32) -> Shortlist {
+    if temperature <= 0.0 || (1..=SPARSE_TOPK_K as i32).contains(&top_k) {
         Shortlist::Bounded
-    } else if p.top_k <= 0 && p.min_p == 0.0 && p.top_p > 0.0 && p.top_p < 1.0 {
+    } else if top_k <= 0 && min_p == 0.0 && top_p > 0.0 && top_p < 1.0 {
         Shortlist::CheckNucleus
     } else {
         Shortlist::Full
     }
 }
 
+fn shortlist(p: &SamplingParams) -> Shortlist {
+    shortlist_for(p.temperature, p.top_p, p.top_k, p.min_p)
+}
+
 /// Each shard contributes its sorted scores, IDs, temperature-scaled full LSE
 /// and probe. Only count scores strictly above every shard's first omitted
 /// score. This fits in K even across ties. If the lower bound misses top-p,
 /// or is too close to call with FP32 LSEs, use the full-vocabulary sampler.
-fn covers_nucleus(packed: &[f32], rows: usize, row: usize, p: &SamplingParams) -> bool {
+pub(crate) fn covers_nucleus_for(
+    packed: &[f32],
+    rows: usize,
+    row: usize,
+    temperature: f32,
+    top_p: f32,
+) -> bool {
     let stride = SPARSE_TOPK_PACK_STRIDE;
     let Some(rank_stride) = rows.checked_mul(stride) else {
         return false;
@@ -59,7 +70,7 @@ fn covers_nucleus(packed: &[f32], rows: usize, row: usize, p: &SamplingParams) -
     }
     let mut total = 0.0;
     let mut covered = 0.0;
-    let inv_t = p.temperature.recip();
+    let inv_t = temperature.recip();
     for shard in shards {
         let scores = &shard[row * stride..];
         total += (scores[2 * SPARSE_TOPK_K] - max_lse).exp();
@@ -71,7 +82,11 @@ fn covers_nucleus(packed: &[f32], rows: usize, row: usize, p: &SamplingParams) -
         }
     }
     let margin = 2e-4 + 8.0 * f32::EPSILON * max_lse.abs();
-    covered.is_finite() && covered > total * (p.top_p + margin)
+    covered.is_finite() && covered > total * (top_p + margin)
+}
+
+fn covers_nucleus(packed: &[f32], rows: usize, row: usize, p: &SamplingParams) -> bool {
+    covers_nucleus_for(packed, rows, row, p.temperature, p.top_p)
 }
 
 pub(super) struct GatheredShortlist {

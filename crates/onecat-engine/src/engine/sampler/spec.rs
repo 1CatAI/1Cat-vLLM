@@ -24,7 +24,7 @@ use super::{
 
 const FULL_VOCAB_SPEC_MAX_CHUNK_ROWS: usize = 32;
 
-pub(super) fn full_vocab_chunks(
+pub(crate) fn full_vocab_chunks(
     runs: &[Range<usize>],
     capacity: usize,
 ) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -435,7 +435,7 @@ pub(super) fn expand_spec_row_seeds(
 
 /// Exact deterministic-draft speculative acceptance over target-distribution draws
 /// `[num_seqs * verify_k]` from either GPU sampler.
-pub(super) fn match_spec_samples(
+pub(crate) fn match_spec_samples(
     draft_tokens: &[i32],
     sampled_tokens: &[i32],
     num_seqs: usize,

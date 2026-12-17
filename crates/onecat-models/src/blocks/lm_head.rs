@@ -651,23 +651,42 @@ impl UnifiedLmHead {
         Ok(())
     }
 
-    /// Gathers exact `[num_rows, vocab_size]` FP16 logits across TP ranks for non-greedy sampling.
-    pub fn gather_full_logits(
+    /// Maximum rows fitting in pre-allocated `d_full_logits` for one sharded AllGather chunk.
+    #[inline]
+    pub fn max_full_logit_rows(&self) -> usize {
+        if self.sharded && self.tp_size > 1 {
+            let row_bytes = (self.vocab_size.max(1) as usize) * 2;
+            self.d_full_logits.len() / row_bytes
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Gathers exact `[num_rows, vocab_size]` FP16 logits starting at `row_start` across TP ranks
+    /// into pre-allocated `d_full_logits` (zero hot-path `cuMemAlloc`).
+    pub fn gather_full_logits_range(
         &self,
         comm: Option<&Comm>,
-        num_rows: i32,
+        row_start: usize,
+        num_rows: usize,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
-        if !self.is_active() || num_rows <= 0 {
+        if !self.is_active() || num_rows == 0 {
             return Ok(self.logits_ptr());
         }
+        let full_v = self.vocab_size as usize;
         if self.sharded && self.tp_size > 1 {
-            let comm_ref = require_comm(comm, "gather_full_logits")?;
+            let cap = self.max_full_logit_rows();
+            if num_rows > cap {
+                bail!(
+                    "gather_full_logits_range: requested {num_rows} rows exceeds d_full_logits capacity {cap}"
+                );
+            }
+            let comm_ref = require_comm(comm, "gather_full_logits_range")?;
             let local_v = self.vocab_local as usize;
-            let full_v = self.vocab_size as usize;
-            for row in 0..(num_rows as usize) {
-                let src = DevicePtr::from_buf_offset(&self.d_logits, row * local_v * 2);
-                let dst = DeviceMutPtr::from_buf_offset(&self.d_full_logits, row * full_v * 2);
+            for r in 0..num_rows {
+                let src = DevicePtr::from_buf_offset(&self.d_logits, (row_start + r) * local_v * 2);
+                let dst = DeviceMutPtr::from_buf_offset(&self.d_full_logits, r * full_v * 2);
                 ops_comm::all_gather(
                     comm_ref,
                     src,
@@ -679,8 +698,28 @@ impl UnifiedLmHead {
             }
             Ok(self.d_full_logits.as_ptr())
         } else {
-            Ok(self.logits_ptr())
+            let ptr = self.logits_ptr();
+            if ptr.is_null() {
+                Ok(ptr)
+            } else {
+                Ok(DevicePtr::from_raw(ptr)
+                    .byte_add(row_start * full_v * 2)
+                    .as_ptr())
+            }
         }
+    }
+
+    /// Gathers exact `[num_rows, vocab_size]` FP16 logits across TP ranks for non-greedy sampling.
+    pub fn gather_full_logits(
+        &self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        if num_rows <= 0 {
+            return Ok(self.logits_ptr());
+        }
+        self.gather_full_logits_range(comm, 0, num_rows as usize, stream)
     }
 }
 

@@ -59,11 +59,11 @@ use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, 
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
-    run_standard_sample, run_verify6_sparse_rejection,
+    run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
 };
 use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageRankReply, StageSamplerBufs};
 use super::wire::{
-    PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
+    PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
     STEP_MODE_VERIFY6_DSPARK, StageStepReply, pack_verify_accepts,
 };
 
@@ -101,10 +101,25 @@ pub(super) fn execute_pp_rank_step(
     }
 
     // 0. Apply any piggybacked Distributed RadixCache deltas (zero extra RTT) & post-verify commits!
-    if rank == 0 && !frame.prefix_deltas.is_empty() {
-        async_state
-            .radix_replica
-            .apply_deltas(&frame.prefix_deltas)?;
+    if !frame.prefix_deltas.is_empty() {
+        if rank == 0 {
+            async_state
+                .radix_replica
+                .apply_deltas(&frame.prefix_deltas)?;
+        }
+        if runner.is_last_stage() {
+            let released: Vec<i32> = frame
+                .prefix_deltas
+                .iter()
+                .filter_map(|d| match *d {
+                    PrefixControlDelta::ReleaseSlot { slot } => Some(slot),
+                    _ => None,
+                })
+                .collect();
+            if !released.is_empty() {
+                reset_sparse_slots_tls(&released);
+            }
+        }
     }
     if !frame.commit_slots.is_empty() {
         runner.commit_verify_accept(
@@ -376,6 +391,23 @@ pub(super) fn execute_pp_rank_step(
     }
     if !step.input.reset_state_slots.is_empty() {
         reset_sparse_slots_tls(&step.input.reset_state_slots);
+    }
+    if !step.restore_state_copies.is_empty() {
+        let restored_dst: Vec<i32> = step
+            .restore_state_copies
+            .iter()
+            .map(|&(_, dst)| dst)
+            .collect();
+        reset_sparse_slots_tls(&restored_dst);
+    }
+    if !step.penalty_history_seeds.is_empty() {
+        seed_penalty_slots_tls(
+            sess,
+            world_size,
+            &step.penalty_history_seeds,
+            tp_barrier,
+            stream,
+        )?;
     }
 
     let b = step.input.num_seqs as usize;

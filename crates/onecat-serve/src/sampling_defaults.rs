@@ -258,24 +258,13 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
     }
 }
 
-/// Builds engine `SamplingParams` applying `generation_config.json` defaults for omitted fields
-/// while keeping explicit `temperature=0` pure greedy.
+/// Builds engine `SamplingParams` applying `generation_config.json` (or model-family fallback)
+/// defaults for omitted fields while keeping explicit `temperature=0` pure greedy.
 pub(crate) fn build_sampling_params_with_defaults(
     defaults: &DefaultSamplingConfig,
     mut inp: SamplingInput<'_>,
 ) -> SamplingParams {
-    let (t, p, k, rp, pp) = defaults.apply(
-        inp.temperature,
-        inp.top_p,
-        inp.top_k,
-        inp.repetition_penalty,
-        inp.presence_penalty,
-    );
-    inp.temperature = t;
-    inp.top_p = p;
-    inp.top_k = k;
-    inp.repetition_penalty = rp;
-    inp.presence_penalty = pp;
+    defaults.apply_input(&mut inp);
     build_sampling_params(inp)
 }
 
@@ -288,36 +277,58 @@ pub type AppliedSamplingDefaults = (
     Option<f32>,
 );
 
-/// Model-provided default sampling parameters loaded once from `generation_config.json`.
+/// Model-provided default sampling parameters loaded once from `generation_config.json`
+/// (with official model-family fallbacks when a checkpoint omits `generation_config.json`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DefaultSamplingConfig {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
+    pub min_p: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
 }
 
 impl DefaultSamplingConfig {
-    /// Loads default sampling values from `model_dir/generation_config.json` (falling back to
-    /// `pack_dir/generation_config.json`). Returns empty defaults when `default_greedy` is set,
-    /// the file does not exist, or `do_sample` is explicitly `false`.
+    /// Loads `generation_config.json` from `model_dir` or `pack_dir` (empty when `default_greedy`).
     pub fn from_model_dirs(model_dir: &Path, pack_dir: &Path, default_greedy: bool) -> Self {
+        Self::from_model_dirs_for_family(model_dir, pack_dir, "", default_greedy)
+    }
+
+    /// Loads `generation_config.json` when present, falling back to official model-family defaults.
+    pub fn from_model_dirs_for_family(
+        model_dir: &Path,
+        pack_dir: &Path,
+        arch_hint: &str,
+        default_greedy: bool,
+    ) -> Self {
         if default_greedy {
             return Self::default();
         }
-        let candidates = [
-            model_dir.join("generation_config.json"),
-            pack_dir.join("generation_config.json"),
-        ];
-        for path in candidates {
-            if let Ok(raw) = fs::read_to_string(&path)
+        for dir in [model_dir, pack_dir] {
+            if let Ok(raw) = fs::read_to_string(dir.join("generation_config.json"))
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
                 return Self::from_json(&val);
             }
         }
-        Self::default()
+        Self::family_fallback(arch_hint)
+    }
+
+    /// Official defaults when a checkpoint omits `generation_config.json` (DeepSeek-V4.1: T=1.0, top_p=1.0).
+    pub fn family_fallback(arch_hint: &str) -> Self {
+        let low = arch_hint.to_ascii_lowercase();
+        if low.contains("deepseek_v4") || low.contains("deepseek-v4") || low.contains("deepseekv4")
+        {
+            Self {
+                temperature: Some(1.0),
+                top_p: Some(1.0),
+                ..Self::default()
+            }
+        } else {
+            Self::default()
+        }
     }
 
     pub fn from_json(val: &Value) -> Self {
@@ -334,25 +345,39 @@ impl DefaultSamplingConfig {
         if temperature.is_none() {
             return Self::default();
         }
-        let top_p = f32_field("top_p").filter(|&p| p > 0.0 && p <= 1.0);
         let top_k = val
             .get("top_k")
             .and_then(Value::as_i64)
             .and_then(|v| i32::try_from(v).ok())
             .filter(|&k| k > 0);
-        let repetition_penalty = f32_field("repetition_penalty").filter(|&r| r > 0.0 && r != 1.0);
-        let presence_penalty = f32_field("presence_penalty").filter(|&p| p != 0.0);
         Self {
             temperature,
-            top_p,
+            top_p: f32_field("top_p").filter(|&p| p > 0.0 && p <= 1.0),
             top_k,
-            repetition_penalty,
-            presence_penalty,
+            min_p: f32_field("min_p").filter(|&m| m > 0.0 && m <= 1.0),
+            repetition_penalty: f32_field("repetition_penalty").filter(|&r| r > 0.0 && r != 1.0),
+            presence_penalty: f32_field("presence_penalty").filter(|&p| p != 0.0),
+            frequency_penalty: f32_field("frequency_penalty").filter(|&f| f != 0.0),
         }
     }
 
-    /// Resolves effective `(temperature, top_p, top_k, repetition_penalty, presence_penalty)`
-    /// honoring explicit per-request overrides while keeping explicit `temperature=0` pure greedy.
+    /// Applies defaults to a full `SamplingInput` while keeping explicit `temperature=0` greedy.
+    pub(crate) fn apply_input(&self, inp: &mut SamplingInput<'_>) {
+        let eff_temp = inp.temperature.or(self.temperature);
+        let explicit_greedy = inp.temperature.is_some_and(|t| t <= 0.0);
+        inp.temperature = eff_temp;
+        if explicit_greedy || eff_temp.is_none_or(|t| t <= 0.0) {
+            return;
+        }
+        inp.top_p = inp.top_p.or(self.top_p);
+        inp.top_k = inp.top_k.or(self.top_k);
+        inp.min_p = inp.min_p.or(self.min_p);
+        inp.repetition_penalty = inp.repetition_penalty.or(self.repetition_penalty);
+        inp.presence_penalty = inp.presence_penalty.or(self.presence_penalty);
+        inp.frequency_penalty = inp.frequency_penalty.or(self.frequency_penalty);
+    }
+
+    /// Resolves effective `(temperature, top_p, top_k, repetition_penalty, presence_penalty)`.
     pub fn apply(
         &self,
         temperature: Option<f32>,
@@ -361,17 +386,21 @@ impl DefaultSamplingConfig {
         repetition_penalty: Option<f32>,
         presence_penalty: Option<f32>,
     ) -> AppliedSamplingDefaults {
-        let eff_temp = temperature.or(self.temperature);
-        let is_explicit_greedy = temperature.is_some_and(|t| t <= 0.0);
-        if is_explicit_greedy || eff_temp.is_none_or(|t| t <= 0.0) {
-            return (eff_temp, top_p, top_k, repetition_penalty, presence_penalty);
-        }
+        let mut inp = SamplingInput {
+            temperature,
+            top_p,
+            top_k,
+            repetition_penalty,
+            presence_penalty,
+            ..Default::default()
+        };
+        self.apply_input(&mut inp);
         (
-            eff_temp,
-            top_p.or(self.top_p),
-            top_k.or(self.top_k),
-            repetition_penalty.or(self.repetition_penalty),
-            presence_penalty.or(self.presence_penalty),
+            inp.temperature,
+            inp.top_p,
+            inp.top_k,
+            inp.repetition_penalty,
+            inp.presence_penalty,
         )
     }
 }

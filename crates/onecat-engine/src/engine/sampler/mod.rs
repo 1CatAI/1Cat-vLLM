@@ -22,6 +22,7 @@ use crate::scheduler::PenaltyHistoryCsr;
 mod shortlist;
 mod spec;
 use self::shortlist::try_gather_shortlist;
+pub(crate) use self::shortlist::{Shortlist, covers_nucleus_for, shortlist_for};
 #[cfg(test)]
 mod tests;
 
@@ -29,13 +30,14 @@ mod tests;
 pub(in crate::engine) use self::spec::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
 };
+pub(crate) use self::spec::{full_vocab_chunks, match_spec_samples};
 
 pub(in crate::engine) const SPARSE_TOPK_K: usize = SPARSE_TOPK_MAX_K;
 pub(in crate::engine) const SPARSE_TOPK_PACK_STRIDE: usize =
     sparse_topk_packed_u32_stride(SPARSE_TOPK_K);
 const INIT_HIST_CAP: usize = 16_384;
 const INIT_BIAS_CAP: usize = 1_024;
-const SEED_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(crate) const SEED_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Derives a batch-position-independent deterministic PRNG seed for one sequence from its
 /// `SamplingParams::seed` and its own generation step (`generated_tokens.len() as u64`).

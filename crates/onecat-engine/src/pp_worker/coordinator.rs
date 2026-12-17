@@ -384,13 +384,32 @@ impl PpCoordinator {
         }
     }
 
-    /// Queues a `ReleaseSeq` delta for a finished PP sequence slot so `StageRadixReplica`
-    /// across Stages `0..P-1` promptly evicts finished sequence metadata (zero unbounded growth).
+    /// Queues `ReleaseSeq` + `ReleaseSlot` deltas for a finished/cancelled/preempted PP slot,
+    /// draining any in-flight micro-batch referencing `slot` and clearing its speculative state
+    /// so `StageRadixReplica` and Stage-3 `SlotPenaltyHistory` stay strictly isolated.
     pub fn release_finished_slot(&mut self, slot: i32) {
         let _ = self.drain_in_flight_prefill();
+        if self
+            .in_flight
+            .iter()
+            .any(|mb| mb.seqs.iter().any(|s| s.slot == slot))
+        {
+            let _ = self.drain_in_flight();
+        }
+        if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+            self.spec_slots[slot as usize].clear();
+        }
         self.bt_tx_sync.release_slot(slot);
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
             self.pending_prefix_deltas.push(delta);
+        }
+        if slot >= 0
+            && !self
+                .pending_prefix_deltas
+                .contains(&PrefixControlDelta::ReleaseSlot { slot })
+        {
+            self.pending_prefix_deltas
+                .push(PrefixControlDelta::ReleaseSlot { slot });
         }
     }
 

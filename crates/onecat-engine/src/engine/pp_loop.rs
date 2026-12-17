@@ -56,8 +56,14 @@ pub(super) fn pp_coordinator_loop(
         }
 
         let Some(work) = scheduler.schedule_next() else {
+            for slot in scheduler.take_released_gdn_slots() {
+                pp_coord.release_finished_slot(slot);
+            }
             if scheduler.running_count() == 0 && scheduler.waiting_count() > 0 {
                 let _ = scheduler.reject_unadmittable_waiting();
+                for slot in scheduler.take_released_gdn_slots() {
+                    pp_coord.release_finished_slot(slot);
+                }
             }
             update_stats(
                 &shared,
@@ -79,6 +85,12 @@ pub(super) fn pp_coordinator_loop(
             error!("MTP round scheduled unexpectedly on PP coordinator");
             break;
         };
+        // Release any slots freed by client cancellations or preemptions before dispatching the step
+        // so in-flight verify micro-batches, staging blocks, radix state, and Stage-3 penalty
+        // histories are flushed before a newly admitted sequence reuses the same slot.
+        for slot in scheduled.released_gdn_slots.drain(..) {
+            pp_coord.release_finished_slot(slot);
+        }
 
         let graph_bucket =
             if scheduled.input.is_pure_decode && scheduled.input.max_kv_len <= graph_max_kv_len {
@@ -181,8 +193,56 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
+        // On a prefill step that produces output with penalties active, seed Stage 3's
+        // per-slot penalty history from the scheduler's ground-truth `penalty_csr` whenever
+        // a sequence skipped cached prefix tokens (`start_pos > 0`) or restored preempted
+        // output counts (`cnt > 0`), so cached prompt tokens are never omitted under
+        // `repetition_penalty != 1.0`.
+        let mut penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)> = Vec::new();
+        if !scheduled.input.is_pure_decode
+            && let Some(ref csr) = scheduled.penalty_csr
+        {
+            for (s, meta) in scheduled.seqs.iter().enumerate() {
+                if !meta.produces_output {
+                    continue;
+                }
+                let slot = scheduled.input.state_slots.get(s).copied().unwrap_or(-1);
+                if slot < 0 {
+                    continue;
+                }
+                let rep = meta.sampling.repetition_penalty;
+                let uses_rep = rep != 1.0 && rep > 0.0;
+                let beg = scheduled.input.query_start_loc.get(s).copied().unwrap_or(0) as usize;
+                let start_pos = scheduled.input.positions.get(beg).copied().unwrap_or(0);
+                let restored_slot = scheduled
+                    .restore_gdn_copies
+                    .iter()
+                    .any(|&(_, dst)| dst == slot);
+                let h_beg = csr.offsets.get(s).copied().unwrap_or(0).max(0) as usize;
+                let h_end = csr
+                    .offsets
+                    .get(s + 1)
+                    .copied()
+                    .unwrap_or(h_beg as i32)
+                    .max(h_beg as i32) as usize;
+                let h_end = h_end.min(csr.ids.len()).min(csr.counts.len());
+                let has_preempted = csr.counts[h_beg..h_end].iter().any(|&c| c > 0);
+                if (uses_rep && (start_pos > 0 || restored_slot)) || has_preempted {
+                    let entries: Vec<(i32, i32)> = csr.ids[h_beg..h_end]
+                        .iter()
+                        .copied()
+                        .zip(csr.counts[h_beg..h_end].iter().copied())
+                        .filter(|&(_, cnt)| uses_rep || cnt > 0)
+                        .collect();
+                    if !entries.is_empty() {
+                        penalty_history_seeds.push((slot, entries));
+                    }
+                }
+            }
+        }
+
         // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
-        // individual masked / logprobs / top_k>64 sequences per-seq without stalling other seqs.
+        // individual masked / logprobs sequences per-seq without stalling other seqs.
         let allow_dspark = true;
         let step_offset = step_counter;
         step_counter = step_counter.wrapping_add(1);
@@ -233,6 +293,7 @@ pub(super) fn pp_coordinator_loop(
             top_logprobs,
             restore_state_copies: scheduled.restore_gdn_copies.clone(),
             save_state_copies: scheduled.save_gdn_copies.clone(),
+            penalty_history_seeds,
             all_greedy,
             seeds,
             step_offset,
@@ -307,13 +368,18 @@ pub(super) fn pp_coordinator_loop(
             }
             cs
         };
+        let mut released_slots = scheduler.take_released_gdn_slots();
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             if scheduler.active_generated_len(meta.seq_id).is_none()
                 && let Some(&slot) = scheduled.input.state_slots.get(i)
                 && slot >= 0
+                && !released_slots.contains(&slot)
             {
-                pp_coord.release_finished_slot(slot);
+                released_slots.push(slot);
             }
+        }
+        for slot in released_slots {
+            pp_coord.release_finished_slot(slot);
         }
         total_prompt_tokens += commit_stats.prefill_tokens as u64;
         total_completion_tokens += commit_stats.decode_tokens as u64;

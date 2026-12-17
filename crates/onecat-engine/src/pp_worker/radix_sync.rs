@@ -458,6 +458,7 @@ impl StageRadixReplica {
                 PrefixControlDelta::ReleaseSeq { seq_id } => {
                     self.release_seq(*seq_id);
                 }
+                PrefixControlDelta::ReleaseSlot { .. } => {}
             }
             self.applied_deltas = self.applied_deltas.wrapping_add(1);
         }

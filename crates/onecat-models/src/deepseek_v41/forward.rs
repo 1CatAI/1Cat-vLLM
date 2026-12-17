@@ -442,6 +442,22 @@ impl DeepseekV41Rank {
             stream,
         )?))
     }
+
+    #[inline]
+    pub fn lm_head_max_full_logit_rows(&self) -> usize {
+        self.lm_head.max_full_logit_rows()
+    }
+
+    pub fn gather_full_logits_range(
+        &self,
+        comm: Option<&Comm>,
+        row_start: usize,
+        num_rows: usize,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        self.lm_head
+            .gather_full_logits_range(comm, row_start, num_rows, stream)
+    }
 }
 
 impl ModelRunner for DeepseekV41Rank {

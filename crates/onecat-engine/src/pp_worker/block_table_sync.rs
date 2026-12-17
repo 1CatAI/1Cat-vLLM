@@ -176,7 +176,7 @@ impl SlotBlockTableSync {
         if deltas.len() != b {
             bail!("block_table delta count {} != num_seqs {b}", deltas.len());
         }
-        let mut reconstructed = vec![0i32; b * stride];
+        let mut reconstructed = vec![-1i32; b * stride];
         for (s, delta) in deltas.iter().enumerate() {
             let total_len = delta.total_len as usize;
             let diff_start = delta.diff_start as usize;
@@ -213,7 +213,7 @@ mod tests {
     fn mk_step(slots: &[i32], seq_lens: &[i32], rows: &[Vec<i32>], resets: &[i32]) -> StepInput {
         let b = slots.len();
         let stride = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        let mut bt = vec![0i32; b * stride];
+        let mut bt = vec![-1i32; b * stride];
         for (s, row) in rows.iter().enumerate() {
             bt[s * stride..s * stride + row.len()].copy_from_slice(row);
         }

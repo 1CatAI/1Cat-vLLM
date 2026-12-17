@@ -136,9 +136,10 @@ impl ServeState {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        let default_sampling = DefaultSamplingConfig::from_model_dirs(
+        let default_sampling = DefaultSamplingConfig::from_model_dirs_for_family(
             &cfg.model_path,
             &cfg.pack_dir,
+            arch_hint,
             ops_cfg.default_greedy,
         );
         let vocab_pieces = Arc::new(engine.vocab_pieces());
@@ -164,6 +165,7 @@ impl ServeState {
             parser = parser_family.as_str(),
             hf_chat_template = chat_renderer.has_hf_template(),
             default_temperature = ?default_sampling.temperature,
+            default_top_p = ?default_sampling.top_p,
             auth_enabled = ops.config.api_key.is_some(),
             max_body_bytes = ops.config.max_body_bytes,
             max_queue_depth = ops.config.max_queue_depth,
