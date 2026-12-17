@@ -78,10 +78,15 @@ pub(super) struct ActiveSequence {
     pub(super) needs_ngram_prefix_seed: bool,
     /// `(src_prefix_gdn_slot, pinned_block_hash)` to restore via D2D before first prefill chunk.
     pub(super) pending_gdn_restore: Option<(i32, u64)>,
+    /// Parent checkpoint block hash restored at admission (persists past first prefill chunk so
+    /// committing the new terminal Endpoint can demote obsolete linear-parent turns).
+    pub(super) restored_prefix_hash: Option<u64>,
     /// Sorted token offsets (shared-prefix RadixTree splits + replay + periodic) for sparse GDN save.
     pub(super) checkpoint_targets: Vec<usize>,
     /// Subset of `checkpoint_targets` that are interior periodic checkpoints (`CheckpointTier::Periodic`).
     pub(super) periodic_checkpoints: Vec<usize>,
+    /// Subset of `checkpoint_targets` that are shared-prefix fork boundaries (`is_fork = true`).
+    pub(super) split_checkpoints: Vec<usize>,
     pub(super) prompt_processed: usize,
     pub(super) initial_uncached_tokens: usize,
     pub(super) admitted_at: Instant,
@@ -610,6 +615,7 @@ impl ContinuousScheduler {
             {
                 if let Some(work) = self.next_decode() {
                     self.policy.prefill_yields += 1;
+                    self.policy.after_decode_yield();
                     return Some(work);
                 }
                 self.policy.clear_prefill_turn();
@@ -619,7 +625,9 @@ impl ContinuousScheduler {
             let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
-                self.policy.after_prefill(mixed, produces_output);
+                let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
+                self.policy
+                    .after_prefill(mixed, produces_output, active_decoders, Instant::now());
                 return Some(ScheduledWork::Standard(step));
             }
             // KV pressure blocked all pending prefill chunks: preempt blocked prefilling sequences

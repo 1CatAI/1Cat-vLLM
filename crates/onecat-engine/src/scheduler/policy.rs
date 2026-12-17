@@ -63,13 +63,26 @@ impl StepPolicy {
         std::mem::take(&mut self.decode_due)
     }
 
-    pub(super) fn after_prefill(&mut self, mixed: bool, _produces_output: bool) {
+    pub(super) fn after_prefill(
+        &mut self,
+        mixed: bool,
+        produces_output: bool,
+        active_decoders: usize,
+        now: Instant,
+    ) {
         if self.pp_stages <= 1 {
             self.decode_due = mixed;
             return;
         }
-        self.pp_coalescer.enter_prefill_burst();
+        self.pp_coalescer
+            .note_prefill_step(mixed, produces_output, active_decoders, now);
         self.decode_due = false;
+    }
+
+    pub(super) fn after_decode_yield(&mut self) {
+        if self.pp_stages > 1 {
+            self.pp_coalescer.note_decode_yield_step(Instant::now());
+        }
     }
 
     pub(super) fn prefill_budget(&self, configured: usize, mixed: bool) -> usize {
@@ -412,15 +425,16 @@ mod tests {
         assert_eq!(policy.prefill_budget(4096, false), 4096);
         assert_eq!(policy.prefill_budget(4096, true), 4096);
 
-        // Once a Prefill burst is entered, it never interrupts to Decode mid-burst.
-        policy.after_prefill(true, false);
-        assert!(!policy.decode_due(&[], 4096, Instant::now()));
-        policy.after_prefill(true, true);
-        assert!(!policy.decode_due(&[], 4096, Instant::now()));
+        // Short bursts (< 8 chunks) remain uninterrupted in Prefill even with active decoders.
+        let now = Instant::now();
+        policy.after_prefill(true, false, 1, now);
+        assert!(!policy.decode_due(&[], 4096, now));
+        policy.after_prefill(true, true, 1, now);
+        assert!(!policy.decode_due(&[], 4096, now));
 
         // Clearing the burst (when all prefills complete) restores coalescing mode.
         policy.clear_prefill_turn();
-        assert!(policy.decode_due(&[], 4096, Instant::now()));
+        assert!(policy.decode_due(&[], 4096, now));
     }
 
     #[test]

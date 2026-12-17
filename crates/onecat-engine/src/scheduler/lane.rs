@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use onecat_kv::{CheckpointTier, HybridStateKind};
+use onecat_kv::CheckpointTier;
 use onecat_models::{PrefillLaneChunkInput, StepInput};
 use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 use tracing::warn;
@@ -25,10 +25,12 @@ pub(super) struct LaneJob {
     pub(super) mtp_slot: i32,
     pub(super) needs_gdn_reset: bool,
     pub(super) pending_gdn_restore: Option<(i32, u64)>,
+    pub(super) restored_prefix_hash: Option<u64>,
     pub(super) in_flight_pin_hash: Option<u64>,
     pub(super) in_flight_gdn_save: Option<(usize, i32, u64, CheckpointTier)>,
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
+    pub(super) split_checkpoints: Vec<usize>,
     pub(super) computed_tokens: usize,
     pub(super) target_lane_tokens: usize,
     pub(super) preempted_generated_tokens: Vec<i32>,
@@ -212,6 +214,10 @@ impl ContinuousScheduler {
                         peer.checkpoint_targets.push(aligned);
                         peer.checkpoint_targets.sort_unstable();
                     }
+                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
+                        peer.split_checkpoints.push(aligned);
+                        peer.split_checkpoints.sort_unstable();
+                    }
                 }
             }
         }
@@ -234,8 +240,10 @@ impl ContinuousScheduler {
                 && job.mtp_slot >= 0
                 && job.computed_tokens > 0,
             pending_gdn_restore: job.pending_gdn_restore,
+            restored_prefix_hash: job.restored_prefix_hash,
             checkpoint_targets: job.checkpoint_targets,
             periodic_checkpoints: job.periodic_checkpoints,
+            split_checkpoints: job.split_checkpoints,
             prompt_processed: job.computed_tokens,
             initial_uncached_tokens,
             admitted_at: std::time::Instant::now(),
@@ -472,16 +480,19 @@ impl ContinuousScheduler {
                 } else {
                     prompt_len - 1
                 };
+            let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
                 gdn_slot,
                 mtp_slot,
                 needs_gdn_reset: pfx.needs_gdn_reset,
                 pending_gdn_restore: pfx.pending_gdn_restore,
+                restored_prefix_hash,
                 in_flight_pin_hash: None,
                 in_flight_gdn_save: None,
                 checkpoint_targets: pfx.checkpoint_targets,
                 periodic_checkpoints: pfx.periodic_checkpoints,
+                split_checkpoints: pfx.split_checkpoints,
                 computed_tokens: pfx.cached_tokens,
                 target_lane_tokens,
                 preempted_generated_tokens: entry.preempted_generated_tokens,
@@ -721,19 +732,23 @@ impl ContinuousScheduler {
                 token_count,
                 &self.lane.jobs[pos].req.vision_images,
             );
-            let resident = self.kv_pool.contains_prefix_hash(boundary_hash);
-            if let Some(ref mut hc) = self.hybrid_cache {
-                if resident && !hc.contains(boundary_hash) {
-                    hc.insert_checkpoint_with_tier(
-                        boundary_hash,
-                        token_count,
-                        HybridStateKind::GdnSlot(dst_prefix_slot),
-                        tier,
-                    );
-                } else {
-                    hc.recycle_gdn_slot(dst_prefix_slot);
-                }
-            }
+            let (splits, targets, parent_hash) = {
+                let job = &self.lane.jobs[pos];
+                (
+                    job.split_checkpoints.clone(),
+                    job.checkpoint_targets.clone(),
+                    job.restored_prefix_hash,
+                )
+            };
+            self.commit_lane_gdn_checkpoint(
+                boundary_hash,
+                token_count,
+                dst_prefix_slot,
+                tier,
+                &splits,
+                &targets,
+                parent_hash,
+            );
         }
 
         let reached_target =

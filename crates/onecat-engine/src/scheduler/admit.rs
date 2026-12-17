@@ -462,6 +462,7 @@ impl ContinuousScheduler {
             });
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
+            let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
             self.running.push(ActiveSequence {
                 req,
                 gdn_slot,
@@ -471,8 +472,10 @@ impl ContinuousScheduler {
                     && mtp_slot >= 0
                     && plan.cached_tokens > 0,
                 pending_gdn_restore: plan.pending_gdn_restore,
+                restored_prefix_hash,
                 checkpoint_targets: plan.checkpoint_targets,
                 periodic_checkpoints: plan.periodic_checkpoints,
+                split_checkpoints: plan.split_checkpoints,
                 prompt_processed: plan.cached_tokens,
                 initial_uncached_tokens,
                 admitted_at: entry.enqueued_at,
