@@ -10,134 +10,17 @@
 //   - DSpark target feature tap capture at layer visit indices (e.g. `[5, 23, 41, 48]`).
 
 use anyhow::Result;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
-use onecat_ops::ssm as ops_ssm;
-use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatLoopControllerDesc, OnecatRmsNormDesc,
-    OnecatStream, Session,
-};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatRmsNormDesc, OnecatStream, Session};
 
 use crate::blocks::{DenseGqaBuffers, DenseGqaDims, forward_dense_gqa_attn};
 
 use super::Inkling2Rank;
 use super::sconv::VerifySconvCtx;
-use super::types::{LayerMixer, LoopControllerWeights};
+use super::types::LayerMixer;
 
 impl Inkling2Rank {
-    /// Runs low-rank `tanh` loop message controller blending for streams
-    /// `stream_start..stream_start + num_streams`, writing normalized FP16 `[num_streams, T, H]`
-    /// into `out_fp16` (exact `v1.6.1:loop.py::Inkling2LoopDecoderLayer::blend`).
-    #[allow(clippy::too_many_arguments)]
-    fn run_loop_controller_blend(
-        &self,
-        sess: &Session,
-        ctrl: &LoopControllerWeights,
-        gate_rank: i32,
-        stream_start: usize,
-        num_streams: usize,
-        dest_fp32: DevicePtr,
-        num_dest_streams: i32,
-        msg_fp32: DevicePtr,
-        norm_weight: DevicePtr,
-        num_norm_streams: i32,
-        out_fp16: DeviceMutPtr,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let h = self.hidden_size;
-        let h_usize = h as usize;
-        let r = gate_rank as usize;
-        let tok_f32_bytes = (num_tokens as usize) * h_usize * 4;
-        let tok_f16_bytes = (num_tokens as usize) * h_usize * 2;
-        let norm_row_bytes = h_usize * 2;
-        let down_stream_bytes = r * (2 * h_usize) * 2;
-        let gf_stream_bytes = (2 * h_usize) * r * 2;
-
-        for s in 0..num_streams {
-            let si = stream_start + s;
-            let ds = if num_dest_streams == 1 { 0 } else { s };
-            let ns = if num_norm_streams == 1 { 0 } else { s };
-            let d_s = dest_fp32.byte_add(ds * tok_f32_bytes);
-            let m_s = msg_fp32.byte_add(s * tok_f32_bytes);
-            let n_s = norm_weight.byte_add(ns * norm_row_bytes);
-            let o_s = out_fp16.byte_add(s * tok_f16_bytes);
-
-            ops_ssm::loop_controller_pair_norm(
-                &OnecatLoopControllerDesc {
-                    dest_fp32: d_s.as_typed_ptr::<f32>(),
-                    msg_fp32: m_s.as_typed_ptr::<f32>(),
-                    output_fp16: self.d_ctrl_pair.as_mut_ptr(),
-                    num_streams: 1,
-                    num_dest_streams: 1,
-                    num_norm_streams: 1,
-                    num_tokens,
-                    hidden_size: h,
-                    eps: 1e-6,
-                    norm_eps: self.rms_eps,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            ops_linear::gemm_fp16(
-                sess,
-                &OnecatGemmFp16Desc {
-                    a: self.d_ctrl_pair.as_ptr(),
-                    b: ctrl.down_weight.byte_add(si * down_stream_bytes).as_ptr(),
-                    bias: std::ptr::null(),
-                    c: self.d_ctrl_mid.as_mut_ptr(),
-                    m: num_tokens,
-                    n: gate_rank,
-                    k: 2 * h,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    out_fp32: false,
-                    accumulate_fp32: true,
-                },
-                stream,
-            )?;
-            ops_linear::gemm_fp16(
-                sess,
-                &OnecatGemmFp16Desc {
-                    a: self.d_ctrl_mid.as_ptr(),
-                    b: ctrl
-                        .gain_forget_weight
-                        .byte_add(si * gf_stream_bytes)
-                        .as_ptr(),
-                    bias: std::ptr::null(),
-                    c: self.d_ctrl_gf.as_mut_ptr(),
-                    m: num_tokens,
-                    n: 2 * h,
-                    k: gate_rank,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    out_fp32: true,
-                    accumulate_fp32: true,
-                },
-                stream,
-            )?;
-            ops_ssm::loop_controller_blend_norm(
-                &OnecatLoopControllerDesc {
-                    dest_fp32: d_s.as_typed_ptr::<f32>(),
-                    msg_fp32: m_s.as_typed_ptr::<f32>(),
-                    gain_forget_fp32: self.d_ctrl_gf.as_ptr() as *const f32,
-                    norm_weight: n_s.as_ptr(),
-                    output_fp16: o_s.as_mut_ptr(),
-                    num_streams: 1,
-                    num_dest_streams: 1,
-                    num_norm_streams: 1,
-                    num_tokens,
-                    hidden_size: h,
-                    eps: 1e-6,
-                    norm_eps: self.rms_eps,
-                },
-                stream,
-            )?;
-        }
-        Ok(())
-    }
-
     /// Inkling-2-Mini block Attention-Residual + Loop Transformer backbone
     /// (exact `v1.6.1:loop.py` & `v1.6.1:model.py` parity for both looped and non-looped packs).
     #[allow(clippy::too_many_arguments)]
@@ -202,6 +85,7 @@ impl Inkling2Rank {
         let mut bank_len = 0usize;
         let mut prelude_dests_ready = false;
         let mut prelude_dests_count = 1i32;
+        let mut pass_messages_batched = false;
 
         for (visit, &(i, pass_idx)) in visits.iter().enumerate() {
             if pacer.before_layer(visit)? {
@@ -213,6 +97,7 @@ impl Inkling2Rank {
             {
                 if !looped {
                     prelude_blocks = num_blocks;
+                    pass_messages_batched = false;
                     ops_mem::memcpy_d2d_async(
                         DeviceMutPtr::from_buf(&stack.d_prelude_partial),
                         stack.block_ptr(num_blocks),
@@ -264,6 +149,35 @@ impl Inkling2Rank {
                     )?;
                     has_prev_inputs = true;
                     prev_input_count = prelude_dests_count;
+
+                    // Sub-step 1A: batch all_messages once per loop pass over the immutable bank
+                    // when submitted token count fits in the pre-allocated d_pass_messages_f32 cap.
+                    let num_core = lc.core_end.saturating_sub(lc.core_start);
+                    if super::attn_res::should_batch_pass_messages(
+                        stack.pass_messages_max_tokens,
+                        num_tokens,
+                        num_core,
+                        bank_len,
+                    ) {
+                        let num_bank_stack = bank_len.saturating_sub(1);
+                        stack.mix_raw(
+                            stack.bank_ptr(0),
+                            num_bank_stack,
+                            stack.bank_ptr(num_bank_stack),
+                            DevicePtr::null(),
+                            lc.message_queries,
+                            (num_core * 4) as i32,
+                            DevicePtr::null(),
+                            DeviceMutPtr::from_buf(&stack.d_pass_messages_f32),
+                            num_tokens,
+                            self.rms_eps,
+                            true,
+                            stream,
+                        )?;
+                        pass_messages_batched = true;
+                    } else {
+                        pass_messages_batched = false;
+                    }
                 }
             }
 
@@ -283,22 +197,35 @@ impl Inkling2Rank {
             // 1. Prepare normalized FP16 attention inputs `(x_q, x_k, x_v)`.
             let (x_q, x_k, x_v) = if looped && let Some(ref lc) = self.loop_cfg {
                 let core_idx = i - lc.core_start;
-                let msg_q = lc.message_queries.byte_add(core_idx * 4 * h_usize * 4);
-                let num_bank_stack = bank_len.saturating_sub(1);
-                stack.mix_raw(
-                    stack.bank_ptr(0),
-                    num_bank_stack,
-                    stack.bank_ptr(num_bank_stack),
-                    DevicePtr::null(),
-                    msg_q,
-                    4,
-                    DevicePtr::null(),
-                    DeviceMutPtr::from_buf(&stack.d_messages_f32),
-                    num_tokens,
-                    self.rms_eps,
-                    true,
-                    stream,
-                )?;
+                let msg_base = if pass_messages_batched {
+                    DevicePtr::from_buf_offset(
+                        &stack.d_pass_messages_f32,
+                        super::attn_res::pass_message_offset_bytes(
+                            core_idx,
+                            0,
+                            num_tokens as usize,
+                            h_usize,
+                        ),
+                    )
+                } else {
+                    let msg_q = lc.message_queries.byte_add(core_idx * 4 * h_usize * 4);
+                    let num_bank_stack = bank_len.saturating_sub(1);
+                    stack.mix_raw(
+                        stack.bank_ptr(0),
+                        num_bank_stack,
+                        stack.bank_ptr(num_bank_stack),
+                        DevicePtr::null(),
+                        msg_q,
+                        4,
+                        DevicePtr::null(),
+                        DeviceMutPtr::from_buf(&stack.d_messages_f32),
+                        num_tokens,
+                        self.rms_eps,
+                        true,
+                        stream,
+                    )?;
+                    DevicePtr::from_buf(&stack.d_messages_f32)
+                };
                 let (norm_ptr, norm_cnt) = match &layer.mixer {
                     LayerMixer::RelAttn(rel) => rel.stacked_norm_ptr(),
                     _ => (layer.input_layernorm, 1),
@@ -311,7 +238,7 @@ impl Inkling2Rank {
                     3,
                     DevicePtr::from_buf(&stack.d_inputs_f32),
                     prev_input_count,
-                    DevicePtr::from_buf(&stack.d_messages_f32),
+                    msg_base,
                     norm_ptr,
                     norm_cnt,
                     DeviceMutPtr::from_buf(&stack.d_inputs_fp16),
@@ -511,15 +438,29 @@ impl Inkling2Rank {
                     norm_vals,
                     stream,
                 )?;
+                let core_idx = i - lc.core_start;
+                let mlp_msg_ptr = if pass_messages_batched {
+                    DevicePtr::from_buf_offset(
+                        &stack.d_pass_messages_f32,
+                        super::attn_res::pass_message_offset_bytes(
+                            core_idx,
+                            3,
+                            num_tokens as usize,
+                            h_usize,
+                        ),
+                    )
+                } else {
+                    DevicePtr::from_buf_offset(&stack.d_messages_f32, 3 * row_f32_bytes)
+                };
                 self.run_loop_controller_blend(
                     sess,
-                    &lc.controllers[i - lc.core_start],
+                    &lc.controllers[core_idx],
                     lc.gate_rank,
                     3,
                     1,
                     DevicePtr::from_buf(&stack.d_mlp_in_f32),
                     1,
-                    DevicePtr::from_buf_offset(&stack.d_messages_f32, 3 * row_f32_bytes),
+                    mlp_msg_ptr,
                     layer.post_attention_layernorm,
                     1,
                     DeviceMutPtr::from_buf(&self.d_hidden),
