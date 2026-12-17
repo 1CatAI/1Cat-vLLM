@@ -12,6 +12,7 @@ pub(crate) mod hybrid_checkpoint;
 mod lane;
 mod lane_demote;
 mod policy;
+mod pp_phase;
 mod prefix;
 mod spec_cost;
 mod vision_prefix;
@@ -82,6 +83,8 @@ pub(super) struct ActiveSequence {
     /// Subset of `checkpoint_targets` that are interior periodic checkpoints (`CheckpointTier::Periodic`).
     pub(super) periodic_checkpoints: Vec<usize>,
     pub(super) prompt_processed: usize,
+    pub(super) initial_uncached_tokens: usize,
+    pub(super) admitted_at: Instant,
     /// True logical KV length committed for this sequence (may be <= kv_pool.seq_len after MTP lookahead).
     pub(super) kv_len: usize,
     /// True iff MTP KV cache is strictly synchronized at `kv_len` and `(m_{kv_len-1}, draft_0)` is valid.
@@ -599,7 +602,12 @@ impl ContinuousScheduler {
         let any_prefilling = self.running.iter().any(|s| s.is_prefilling());
         if any_prefilling {
             let mixed = self.running.iter().any(|s| !s.is_prefilling());
-            if mixed && self.decoders_fit() && self.policy.decode_due() {
+            if mixed
+                && self.decoders_fit()
+                && self
+                    .policy
+                    .decode_due(&self.running, self.prefill_chunk, Instant::now())
+            {
                 if let Some(work) = self.next_decode() {
                     self.policy.prefill_yields += 1;
                     return Some(work);
