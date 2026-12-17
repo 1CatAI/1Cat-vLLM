@@ -28,6 +28,7 @@ use crate::scheduler::{
 
 impl PdOrchestrator {
     /// Pre-warms IB RDMA NCCL peer connections to all configured Prefill peers in the background.
+    /// Retries cleanly when Decode finishes booting before Prefill starts listening.
     pub async fn warm_connect_all_peers(self: &Arc<Self>) {
         let peers = self
             .client
@@ -36,17 +37,32 @@ impl PdOrchestrator {
             .map(|c| c.peers.clone())
             .unwrap_or_default();
         for url in peers {
-            match self.ensure_peer_connected(&url, false).await {
-                Ok(pid) => info!(
-                    peer_url = %url,
-                    peer_id = pid,
-                    "PD Decode <-> Prefill IB RDMA connected"
-                ),
-                Err(e) => warn!(
-                    peer_url = %url,
-                    error = %e,
-                    "PD warm handshake deferred (will retry lazily)"
-                ),
+            for attempt in 1..=60usize {
+                if self.shared.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                match self.ensure_peer_connected(&url, false).await {
+                    Ok(pid) => {
+                        info!(
+                            peer_url = %url,
+                            peer_id = pid,
+                            attempt,
+                            "PD Decode <-> Prefill IB RDMA connected"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        if attempt == 1 || attempt % 6 == 0 {
+                            warn!(
+                                peer_url = %url,
+                                attempt,
+                                error = %e,
+                                "PD warm handshake waiting for Prefill peer (will retry)"
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
             }
         }
     }
@@ -108,6 +124,13 @@ impl PdOrchestrator {
         if !force_reconnect && peer.connected_prefill_instance_id.read().is_some() {
             return Ok(peer.peer_id);
         }
+        // Pre-flight check BEFORE entering blocking `ncclCommInitRank` so a down/booting Prefill
+        // peer fails fast in milliseconds instead of deadlocking `connect_lock` / `peer_ctrl`.
+        client_cfg
+            .transport
+            .probe_ready(peer_url)
+            .await
+            .with_context(|| format!("PD Prefill peer {peer_url} not ready for IB handshake"))?;
         if force_reconnect {
             let _ = tr.disconnect_peer(peer.peer_id);
             *peer.connected_prefill_instance_id.write() = None;

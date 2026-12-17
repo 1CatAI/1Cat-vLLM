@@ -380,6 +380,12 @@ pub type PdBoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a
 /// Transport-agnostic client interface implemented by `onecat-serve`'s `HttpPdPrefillTransport`
 /// (and mockable in pure-Rust unit tests without pulling `reqwest` into `onecat-engine`).
 pub trait PdPrefillTransport: Send + Sync {
+    /// Pre-flight liveness check before entering blocking NCCL `connect_peer` on Decode.
+    /// Prevents deadlocking `connect_lock` / `peer_ctrl` when Decode boots before Prefill.
+    fn probe_ready<'a>(&'a self, _peer_url: &'a str) -> PdBoxFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn handshake<'a>(
         &'a self,
         peer_url: &'a str,

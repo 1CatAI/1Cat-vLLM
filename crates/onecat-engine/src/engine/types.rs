@@ -522,7 +522,7 @@ pub(crate) struct SharedState {
     pub(super) gpu_step_tokens: AtomicUsize,
     pub(super) lane_step_tokens: AtomicUsize,
     pub(super) wake: Condvar,
-    pub(super) shutdown: AtomicBool,
+    pub(crate) shutdown: AtomicBool,
     pub(super) coordinator_exited: AtomicBool,
     pub(super) sleeping: AtomicBool,
     pub(super) sleep_state: RwLock<SleepState>,
