@@ -230,6 +230,9 @@ mod tests {
             total_vram_bytes: 32 * 1024 * 1024 * 1024,
             free_vram_bytes: 31 * 1024 * 1024 * 1024,
             nvlink_peers_mask: 0,
+            p2p_peers_mask: 0,
+            peer_atomic_mask: 0,
+            can_map_host_memory: true,
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
         }];

@@ -130,6 +130,9 @@ fn qwen4_h2048_tp4_unlocks_32p_48d_and_16p_64d_dual_profiles() {
         total_vram_bytes: 32 * GIB,
         free_vram_bytes: 20 * GIB,
         nvlink_peers_mask: 0b1110,
+        p2p_peers_mask: 0b1110,
+        peer_atomic_mask: 0b1110,
+        can_map_host_memory: true,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".into(),
     };
@@ -194,6 +197,9 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
         total_vram_bytes: 32 * GIB,
         free_vram_bytes: 28 * GIB,
         nvlink_peers_mask: 0b1110,
+        p2p_peers_mask: 0b1110,
+        peer_atomic_mask: 0b1110,
+        can_map_host_memory: true,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".into(),
     };
@@ -300,6 +306,9 @@ fn flash_next_48l_32gb_unlocks_32p_48d_and_16p_64d_dual_profiles() {
         total_vram_bytes: 32 * GIB,
         free_vram_bytes: 31 * GIB,
         nvlink_peers_mask: 0b1110,
+        p2p_peers_mask: 0b1110,
+        peer_atomic_mask: 0b1110,
+        can_map_host_memory: true,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".into(),
     };
@@ -328,4 +337,55 @@ fn flash_next_48l_32gb_unlocks_32p_48d_and_16p_64d_dual_profiles() {
     assert_eq!(plan.decode_heavy_sms, 16);
     assert!(plan.has_decode_heavy_profile());
     assert!(plan.summary_line().contains("32P/48D <-> 16P/64D"));
+}
+
+#[test]
+fn non_nvlink_pcie_and_host_mapped_unlock_mini_pd_with_staging_savings() {
+    let cfg = EngineConfig {
+        tp_size: 4,
+        max_concurrency: 16,
+        ..EngineConfig::default()
+    };
+    let gpu = DeviceInfo {
+        device_id: 0,
+        sm_major: 7,
+        sm_minor: 0,
+        sm_count: 80,
+        sm_clock_mhz: 1530,
+        mem_clock_mhz: 877,
+        total_vram_bytes: 32 * GIB,
+        free_vram_bytes: 28 * GIB,
+        nvlink_peers_mask: 0,
+        p2p_peers_mask: 0,
+        peer_atomic_mask: 0,
+        can_map_host_memory: true,
+        ecc_uncorrected: 0,
+        name: "Tesla V100-PCIE-32GB".into(),
+    };
+    let qwen4_cfg = ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "model_type": "qwen4_moe",
+        "vocab_size": 248320,
+        "hidden_size": 2048,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "num_experts": 256,
+        "num_experts_per_tok": 8
+    }))
+    .expect("qwen4 config");
+
+    let pcie_p2p =
+        PrefillLanePlan::resolve_for_plan_with_comm(&cfg, &gpu, &qwen4_cfg, true, true, 12 * GIB);
+    let host_mapped =
+        PrefillLanePlan::resolve_for_plan_with_comm(&cfg, &gpu, &qwen4_cfg, true, false, 12 * GIB);
+    assert!(pcie_p2p.enabled);
+    assert!(host_mapped.enabled);
+    assert_eq!(
+        pcie_p2p.estimated_vram_reserve_bytes - host_mapped.estimated_vram_reserve_bytes,
+        LANE_COMM_STAGING_BYTES
+    );
 }

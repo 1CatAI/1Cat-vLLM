@@ -12,6 +12,41 @@ extern "C" {
 
 #define ONECAT_NCCL_ID_BYTES 128u
 
+// Detected intra-node multi-GPU interconnect tier (L0/L1 Comm HAL).
+typedef enum OnecatInterconnectTier {
+  ONECAT_INTERCONNECT_SINGLE_GPU = 0,
+  ONECAT_INTERCONNECT_NVLINK_FULL_MESH = 1,
+  ONECAT_INTERCONNECT_PCIE_SWITCH_P2P = 2,
+  ONECAT_INTERCONNECT_PCIE_HOST_MAPPED = 3,
+  ONECAT_INTERCONNECT_NCCL_ONLY = 4
+} OnecatInterconnectTier;
+
+// Selectable intra-node communicator transport backend (`--comm-backend`).
+typedef enum OnecatCommMode {
+  ONECAT_COMM_MODE_AUTO = 0,
+  ONECAT_COMM_MODE_NVLINK_P2P = 1,
+  ONECAT_COMM_MODE_PCIE_P2P = 2,
+  ONECAT_COMM_MODE_HOST_MAPPED = 3,
+  ONECAT_COMM_MODE_NCCL = 4
+} OnecatCommMode;
+
+// Bitmask flags reported in `OnecatCommCaps.flags`.
+#define ONECAT_COMM_CAP_P2P_LL         (1u << 0)
+#define ONECAT_COMM_CAP_DIRECT_PUSH    (1u << 1)
+#define ONECAT_COMM_CAP_PEER_ATOMIC    (1u << 2)
+#define ONECAT_COMM_CAP_GRAPH_SAFE     (1u << 3)
+#define ONECAT_COMM_CAP_PAIRWISE_LARGE (1u << 4)
+#define ONECAT_COMM_CAP_HOST_MAPPED    (1u << 5)
+
+typedef struct OnecatCommCaps {
+  int32_t tier;         // OnecatInterconnectTier
+  int32_t active_mode;  // OnecatCommMode
+  uint32_t flags;       // ONECAT_COMM_CAP_* bitmask
+  int32_t world_size;
+  int32_t rank;
+  int32_t device_id;
+} OnecatCommCaps;
+
 // Generates a 128-byte NCCL unique ID on rank 0 for out-of-band broadcast.
 OnecatStatus onecat_comm_get_nccl_unique_id(
     uint8_t out_id[ONECAT_NCCL_ID_BYTES]);
@@ -27,12 +62,21 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
                                 const char* ipc_shm_prefix,
                                 OnecatComm* out_comm);
 
-// Multi-GPU single-process NVLink P2P communicator (zero IPC latency, ideal for
-// 1-node 4xV100 Rust multi-thread TP4 with 100+ GB/s P2P broadcast &
-// AllReduce!).
+// Multi-GPU single-process communicator via Unified Comm HAL (auto-selects
+// NVLink P2P, PCIe Switch Pairwise P2P, Zero-Copy Host-Mapped PCIe LL, or
+// single-process dlopen NCCL according to topology and `requested_mode`).
+OnecatStatus onecat_comm_create_local(const OnecatSession* sessions,
+                                      int32_t world_size,
+                                      OnecatCommMode requested_mode,
+                                      OnecatComm* out_comms);
+
+// Legacy alias for `onecat_comm_create_local(..., ONECAT_COMM_MODE_AUTO, ...)`.
 OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
                                           int32_t world_size,
                                           OnecatComm* out_comms);
+
+// Queries the active interconnect tier, transport mode, and capability flags.
+OnecatStatus onecat_comm_get_caps(OnecatComm comm, OnecatCommCaps* out_caps);
 
 void onecat_comm_destroy(OnecatComm comm);
 int32_t onecat_comm_rank(OnecatComm comm);

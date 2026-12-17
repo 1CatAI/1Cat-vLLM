@@ -7,6 +7,7 @@ pub mod capabilities;
 mod capacity;
 pub mod config;
 pub mod inkling2_layout;
+pub mod interconnect;
 pub mod lane;
 pub mod model_config;
 pub mod plan;
@@ -23,6 +24,7 @@ pub use backend::{
 pub use capabilities::ModelCapabilities;
 pub use config::{EngineConfig, KvCodecKind};
 pub use inkling2_layout::Inkling2CacheLayout;
+pub use interconnect::{CommBackendMode, InterconnectProfile, InterconnectTier};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{

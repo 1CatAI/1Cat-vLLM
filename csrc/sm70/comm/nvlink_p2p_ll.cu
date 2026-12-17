@@ -678,7 +678,8 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
   *out_handle = nullptr;
   auto* impl = reinterpret_cast<OnecatCommImpl*>(comm);
   if (impl->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !impl->has_nvlink_p2p || impl->world_size != kTp4 ||
+      (impl->cap_flags & ONECAT_COMM_CAP_P2P_LL) == 0u ||
+      impl->world_size != kTp4 ||
       impl->rank < 0 || impl->rank >= kTp4 || impl->p2p_group == nullptr) {
     return ONECAT_ERR_UNSUPPORTED;
   }

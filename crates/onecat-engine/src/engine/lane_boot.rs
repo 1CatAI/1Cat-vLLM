@@ -122,12 +122,24 @@ pub(super) fn try_boot_prefill_lane(
         }
     };
     let lane_comms: Vec<Option<Comm>> = if devices.len() > 1 {
-        match Comm::create_local_p2p(&lane_sessions) {
-            Ok(cs) => cs.into_iter().map(Some).collect(),
+        let lane_ffi = plan.interconnect.lane_comm_ffi();
+        match Comm::create_local(&lane_sessions, lane_ffi) {
+            Ok(cs) => {
+                info!(
+                    lane_comm_mode = plan.interconnect.lane_mode.as_str(),
+                    interconnect = plan.interconnect.tier.as_str(),
+                    "Prefill Lane communicator initialized"
+                );
+                cs.into_iter().map(Some).collect()
+            }
             Err(e) => {
-                warn!(error = %e, "Prefill Lane P2P comm init failed; disabling");
+                warn!(
+                    error = %e,
+                    lane_comm_mode = plan.interconnect.lane_mode.as_str(),
+                    "Prefill Lane comm init failed; disabling"
+                );
                 plan.prefill_lane
-                    .disable(format!("lane P2P comm init failed: {e}"));
+                    .disable(format!("lane comm init failed: {e}"));
                 return None;
             }
         }

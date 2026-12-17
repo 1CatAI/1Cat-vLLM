@@ -8,17 +8,20 @@ use std::ffi::{CStr, CString, c_void};
 use std::ptr;
 
 pub use ffi::{
-    ONECAT_ABI_VERSION, ONECAT_NCCL_ID_BYTES, OnecatAbiLayoutEntry, OnecatAttnResStackDesc,
-    OnecatBackendCaps, OnecatBackendInfo, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,
-    OnecatCommRmsNormDesc, OnecatConcat5WayDesc, OnecatDcpLseCombineDesc, OnecatDcpPagedLseDesc,
-    OnecatDcpSlotMapDesc, OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc,
-    OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDtype,
-    OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGemmBf16Desc,
-    OnecatGemmFp8Desc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
-    OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
-    OnecatGemmWna16Desc, OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
-    OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
-    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
+    ONECAT_ABI_VERSION, ONECAT_COMM_CAP_DIRECT_PUSH, ONECAT_COMM_CAP_GRAPH_SAFE,
+    ONECAT_COMM_CAP_HOST_MAPPED, ONECAT_COMM_CAP_P2P_LL, ONECAT_COMM_CAP_PAIRWISE_LARGE,
+    ONECAT_COMM_CAP_PEER_ATOMIC, ONECAT_NCCL_ID_BYTES, OnecatAbiLayoutEntry,
+    OnecatAttnResStackDesc, OnecatBackendCaps, OnecatBackendInfo, OnecatBoundedLmHeadDesc,
+    OnecatC2PoolNormDesc, OnecatCommCaps, OnecatCommMode, OnecatCommRmsNormDesc,
+    OnecatConcat5WayDesc, OnecatDcpLseCombineDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
+    OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc, OnecatDequantNvfp4Desc,
+    OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc,
+    OnecatGdnVerify3In1Desc, OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
+    OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
+    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc,
+    OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc,
+    OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc, OnecatInterconnectTier,
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc,
     OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMlaAttnDesc,
     OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
@@ -114,6 +117,9 @@ pub struct DeviceInfo {
     pub total_vram_bytes: u64,
     pub free_vram_bytes: u64,
     pub nvlink_peers_mask: u32,
+    pub p2p_peers_mask: u32,
+    pub peer_atomic_mask: u32,
+    pub can_map_host_memory: bool,
     pub ecc_uncorrected: u64,
     pub name: String,
 }
@@ -133,6 +139,9 @@ impl From<OnecatDeviceInfo> for DeviceInfo {
             total_vram_bytes: raw.total_vram_bytes,
             free_vram_bytes: raw.free_vram_bytes,
             nvlink_peers_mask: raw.nvlink_peers_mask,
+            p2p_peers_mask: raw.p2p_peers_mask,
+            peer_atomic_mask: raw.peer_atomic_mask,
+            can_map_host_memory: raw.can_map_host_memory != 0,
             ecc_uncorrected: raw.ecc_uncorrected,
             name,
         }
@@ -865,20 +874,25 @@ pub struct Comm {
 unsafe impl Send for Comm {}
 
 impl Comm {
-    pub fn create_local_p2p(sessions: &[Session]) -> Result<Vec<Self>> {
+    pub fn create_local(sessions: &[Session], mode: OnecatCommMode) -> Result<Vec<Self>> {
         if sessions.is_empty() {
             return Err(OnecatError::InvalidArg("sessions must not be empty".into()));
         }
         let raw_sessions: Vec<ffi::OnecatSession> = sessions.iter().map(|s| s.raw()).collect();
         let mut raw_comms = vec![ptr::null_mut(); sessions.len()];
         check(unsafe {
-            ffi::onecat_comm_create_local_p2p(
+            ffi::onecat_comm_create_local(
                 raw_sessions.as_ptr(),
                 raw_sessions.len() as i32,
+                mode,
                 raw_comms.as_mut_ptr(),
             )
         })?;
         Ok(raw_comms.into_iter().map(|raw| Self { raw }).collect())
+    }
+
+    pub fn create_local_p2p(sessions: &[Session]) -> Result<Vec<Self>> {
+        Self::create_local(sessions, OnecatCommMode::ONECAT_COMM_MODE_AUTO)
     }
 
     pub fn new(
@@ -931,6 +945,25 @@ impl Comm {
     #[inline]
     pub fn has_nvlink_p2p(&self) -> bool {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
+    }
+
+    #[inline]
+    pub fn caps(&self) -> Result<OnecatCommCaps> {
+        let mut out = OnecatCommCaps::default();
+        check(unsafe { ffi::onecat_comm_get_caps(self.raw, &mut out) })?;
+        Ok(out)
+    }
+
+    #[inline]
+    pub fn has_p2p_ll(&self) -> bool {
+        self.caps()
+            .is_ok_and(|c| (c.flags & ONECAT_COMM_CAP_P2P_LL) != 0)
+    }
+
+    #[inline]
+    pub fn has_device_comm(&self) -> bool {
+        self.caps()
+            .is_ok_and(|c| (c.flags & (ONECAT_COMM_CAP_P2P_LL | ONECAT_COMM_CAP_HOST_MAPPED)) != 0)
     }
 
     /// # Safety

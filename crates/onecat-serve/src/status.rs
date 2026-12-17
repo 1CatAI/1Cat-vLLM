@@ -275,6 +275,14 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
         "gpu_name": plan.gpu_name,
         "sm_version": plan.sm_version,
         "nvlink_full_mesh": plan.nvlink_full_mesh,
+        "interconnect": {
+            "tier": plan.interconnect.tier.as_str(),
+            "comm_backend": plan.interconnect.effective_mode.as_str(),
+            "lane_comm_backend": plan.interconnect.lane_mode.as_str(),
+            "all_nvlink": plan.interconnect.all_nvlink,
+            "all_p2p": plan.interconnect.all_p2p,
+            "all_host_mapped": plan.interconnect.all_host_mapped,
+        },
         "inference": {
             "prefill_tps": st.last_prefill_tps,
             "prefill_yields": st.prefill_yields,

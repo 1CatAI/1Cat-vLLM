@@ -7382,6 +7382,21 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatDeviceInfo",
+        Some("p2p_peers_mask"),
+        offset_of!(ffi::OnecatDeviceInfo, p2p_peers_mask),
+    ),
+    (
+        "OnecatDeviceInfo",
+        Some("peer_atomic_mask"),
+        offset_of!(ffi::OnecatDeviceInfo, peer_atomic_mask),
+    ),
+    (
+        "OnecatDeviceInfo",
+        Some("can_map_host_memory"),
+        offset_of!(ffi::OnecatDeviceInfo, can_map_host_memory),
+    ),
+    (
+        "OnecatDeviceInfo",
         Some("ecc_uncorrected"),
         offset_of!(ffi::OnecatDeviceInfo, ecc_uncorrected),
     ),
@@ -7389,6 +7404,37 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatDeviceInfo",
         Some("name"),
         offset_of!(ffi::OnecatDeviceInfo, name),
+    ),
+    ("OnecatCommCaps", None, size_of::<ffi::OnecatCommCaps>()),
+    (
+        "OnecatCommCaps",
+        Some("tier"),
+        offset_of!(ffi::OnecatCommCaps, tier),
+    ),
+    (
+        "OnecatCommCaps",
+        Some("active_mode"),
+        offset_of!(ffi::OnecatCommCaps, active_mode),
+    ),
+    (
+        "OnecatCommCaps",
+        Some("flags"),
+        offset_of!(ffi::OnecatCommCaps, flags),
+    ),
+    (
+        "OnecatCommCaps",
+        Some("world_size"),
+        offset_of!(ffi::OnecatCommCaps, world_size),
+    ),
+    (
+        "OnecatCommCaps",
+        Some("rank"),
+        offset_of!(ffi::OnecatCommCaps, rank),
+    ),
+    (
+        "OnecatCommCaps",
+        Some("device_id"),
+        offset_of!(ffi::OnecatCommCaps, device_id),
     ),
     (
         "OnecatVramPoolStats",

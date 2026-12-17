@@ -19,7 +19,7 @@ use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::probe_all_devices;
-use onecat_plan::{EngineConfig, KvCodecKind};
+use onecat_plan::{CommBackendMode, EngineConfig, KvCodecKind};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -35,7 +35,9 @@ use crate::cli_args::{
 };
 use crate::doctor::run_doctor;
 use crate::engram_cmd::run_engram;
-use crate::preflight::{PreflightInput, preflight_model_and_overlays, resolve_preflight_plan};
+use crate::preflight::{
+    PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_comm,
+};
 use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
@@ -51,7 +53,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(
         &cli.command,
-        Commands::Serve { pp: 1, .. } | Commands::Bench { pp: 1, .. }
+        Commands::Serve { pp: 1, comm_backend, .. } | Commands::Bench { pp: 1, comm_backend, .. }
+            if !comm_backend.trim().eq_ignore_ascii_case("nccl")
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
@@ -176,6 +179,7 @@ async fn main() -> Result<()> {
             max_concurrency,
             prefill_chunk,
             kv_codec,
+            comm_backend,
             gpu_memory_util,
             min_sm_clock,
             mtp_steps,
@@ -184,6 +188,7 @@ async fn main() -> Result<()> {
             no_strict,
             json,
         } => {
+            let parsed_comm = CommBackendMode::parse_str(&comm_backend)?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -217,7 +222,7 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             let hw = probe_all_devices()?;
-            let plan = resolve_preflight_plan(&pre, cfg, mtp_steps, &hw)?;
+            let plan = resolve_preflight_plan_with_comm(&pre, cfg, mtp_steps, &hw, parsed_comm)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -244,6 +249,7 @@ async fn main() -> Result<()> {
             max_context,
             prefill_chunk,
             kv_codec,
+            comm_backend,
             gpu_memory_util,
             prompt,
             mtp_steps,
@@ -261,6 +267,7 @@ async fn main() -> Result<()> {
             prefix_mode,
             spec_gpu_timing,
         } => {
+            let parsed_comm = CommBackendMode::parse_str(&comm_backend)?;
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -302,7 +309,7 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
+                resolve_preflight_plan_with_comm(&pre, pre_cfg, mtp_steps, &hw, parsed_comm)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -338,7 +345,7 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_comm(cfg, parsed_comm);
             }
             let bench_sampling = onecat_engine::SamplingParams {
                 temperature,
@@ -361,6 +368,7 @@ async fn main() -> Result<()> {
                     bench_sampling,
                     prefix_mode,
                     spec_gpu_timing,
+                    comm_mode: parsed_comm,
                 },
             )
             .await
@@ -384,6 +392,7 @@ async fn main() -> Result<()> {
             max_concurrency,
             prefill_chunk,
             kv_codec,
+            comm_backend,
             gpu_memory_util,
             min_sm_clock,
             default_greedy,
@@ -404,6 +413,7 @@ async fn main() -> Result<()> {
             request_timeout_s,
             lora,
         } => {
+            let parsed_comm = CommBackendMode::parse_str(&comm_backend)?;
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
@@ -447,7 +457,7 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
+                resolve_preflight_plan_with_comm(&pre, pre_cfg, mtp_steps, &hw, parsed_comm)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -487,7 +497,7 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_comm(cfg, parsed_comm);
             }
             let resolved_otel_endpoint =
                 otel_endpoint.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -504,7 +514,7 @@ async fn main() -> Result<()> {
                 allowed_local_media_path,
                 allow_private_media_urls,
             );
-            let engine = Arc::new(OnecatEngine::start(cfg)?);
+            let engine = Arc::new(OnecatEngine::start_with_comm(cfg, parsed_comm)?);
             for (lora_name, lora_path) in &startup_loras {
                 let info = engine.load_lora_adapter(lora_name, lora_path)?;
                 tracing::info!(

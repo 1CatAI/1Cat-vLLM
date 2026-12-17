@@ -52,6 +52,14 @@ use self::wire::{
 
 /// Entrypoint for non-zero PP stage worker nodes (`--pp > 1 --pp-stage <1..PP-1> --pp-master <ip:port>`).
 pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
+    run_pp_worker_with_comm(config, onecat_plan::CommBackendMode::Auto)
+}
+
+/// Entrypoint for non-zero PP stage worker nodes with an explicit intra-node comm backend mode.
+pub fn run_pp_worker_with_comm(
+    config: EngineConfig,
+    comm_mode: onecat_plan::CommBackendMode,
+) -> Result<()> {
     let t_total = Instant::now();
     let t_boot = Instant::now();
 
@@ -70,7 +78,13 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     let abi = verify_abi_version()?;
     let hw_infos = probe_all_devices()?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
-    let plan = SM70ExecutionPlan::resolve(&config, &hw_infos, &model_cfg)?;
+    let plan = SM70ExecutionPlan::resolve_with_comm(
+        &config,
+        &hw_infos,
+        &model_cfg,
+        model_cfg.dcp_enabled,
+        comm_mode,
+    )?;
     plan.print_manifest();
     info!(
         abi_version = abi,

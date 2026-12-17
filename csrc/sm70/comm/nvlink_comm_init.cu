@@ -665,9 +665,13 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
 
-  // On-device push-write broadcast (NVLink P2P or host-mapped zero-copy PCIe;
-  // zero CPU barriers, safe for CUDA Graphs across all sizes!).
+  // On-device push-write broadcast (NVLink P2P, PCIe Pairwise Binary-Tree, or
+  // host-mapped zero-copy PCIe; zero CPU barriers, safe for CUDA Graphs).
   if (g.has_device_comm()) {
+    if (g.pcie_p2p && W == 4 && nbytes > 262144u && (nbytes & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(buf) & 15u) == 0u) {
+      return pcie_pairwise_broadcast(comm, buf, nbytes, root_rank, stream);
+    }
     const int blocks = (nbytes <= 4096u) ? 1 : choose_ar_blocks(nbytes, 16);
     const int threads =
         (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
@@ -1031,10 +1035,18 @@ extern "C" {
 OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
                                           int32_t world_size,
                                           OnecatComm* out_comms) {
+  return onecat_comm_create_local(sessions, world_size, ONECAT_COMM_MODE_AUTO,
+                                  out_comms);
+}
+
+OnecatStatus onecat_comm_create_local(const OnecatSession* sessions,
+                                      int32_t world_size,
+                                      OnecatCommMode requested_mode,
+                                      OnecatComm* out_comms) {
   if (!sessions || !out_comms || world_size <= 0 ||
       world_size > onecat::comm::kMaxP2PRanks) {
     onecat::detail::set_last_error(
-        "onecat_comm_create_local_p2p: invalid arg (world_size=%d, max=%d)",
+        "onecat_comm_create_local: invalid arg (world_size=%d, max=%d)",
         world_size, onecat::comm::kMaxP2PRanks);
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1043,7 +1055,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     out_comms[r] = nullptr;
     if (!sessions[r]) {
       onecat::detail::set_last_error(
-          "onecat_comm_create_local_p2p: sessions[%d] is NULL", r);
+          "onecat_comm_create_local: sessions[%d] is NULL", r);
       return ONECAT_ERR_INVALID_ARG;
     }
   }
@@ -1051,7 +1063,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   if (world_size == 1) {
     std::unique_ptr<OnecatCommImpl> impl(new (std::nothrow) OnecatCommImpl());
     if (!impl) {
-      onecat::detail::set_last_error("onecat_comm_create_local_p2p: host OOM");
+      onecat::detail::set_last_error("onecat_comm_create_local: host OOM");
       return ONECAT_ERR_OOM;
     }
     impl->backend = onecat::comm::CommBackend::SINGLE_GPU;
@@ -1059,6 +1071,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     impl->world_size = 1;
     impl->device_id = onecat::detail::unwrap_device(sessions[0]);
     impl->has_nvlink_p2p = false;
+    impl->interconnect_tier = ONECAT_INTERCONNECT_SINGLE_GPU;
+    impl->active_mode = ONECAT_COMM_MODE_AUTO;
+    impl->cap_flags = ONECAT_COMM_CAP_GRAPH_SAFE;
     out_comms[0] = impl.release();
     return ONECAT_OK;
   }
@@ -1069,17 +1084,149 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     dev_ids[r] = onecat::detail::unwrap_device(sessions[r]);
     if (dev_ids[r] < 0) {
       onecat::detail::set_last_error(
-          "onecat_comm_create_local_p2p: invalid device_id on rank %d", r);
+          "onecat_comm_create_local: invalid device_id on rank %d", r);
       return ONECAT_ERR_INVALID_ARG;
     }
     for (int32_t prev = 0; prev < r; ++prev) {
       if (dev_ids[prev] == dev_ids[r]) {
         onecat::detail::set_last_error(
-            "onecat_comm_create_local_p2p: duplicate device_id %d for ranks "
-            "%d and %d",
+            "onecat_comm_create_local: duplicate device_id %d for ranks %d and %d",
             dev_ids[r], prev, r);
         return ONECAT_ERR_INVALID_ARG;
       }
+    }
+  }
+
+  // Unified L0/L1 interconnect probe: distinguish NVLink Full-Mesh, PCIe Switch
+  // P2P (direct P2P without native peer atomics), Host-Mapped Zero-Copy PCIe,
+  // and NCCL-only topologies.
+  bool all_can_access = true;
+  bool all_native_atomic = true;
+  bool all_can_map = true;
+  for (int32_t i = 0; i < world_size; ++i) {
+    int can_map = 0;
+    if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory,
+                               dev_ids[i]) != cudaSuccess ||
+        can_map == 0) {
+      (void)cudaGetLastError();
+      all_can_map = false;
+    }
+    for (int32_t j = 0; j < world_size; ++j) {
+      if (i == j) continue;
+      int can_access = 0, native_atomic = 0;
+      cudaError_t perr =
+          cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]);
+      cudaError_t aerr = cudaDeviceGetP2PAttribute(
+          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, dev_ids[i],
+          dev_ids[j]);
+      if (perr != cudaSuccess || can_access == 0) {
+        if (perr != cudaSuccess) (void)cudaGetLastError();
+        all_can_access = false;
+      }
+      if (aerr != cudaSuccess || native_atomic == 0) {
+        if (aerr != cudaSuccess) (void)cudaGetLastError();
+        all_native_atomic = false;
+      }
+    }
+  }
+  const bool nvlink_env_disabled = onecat::detail::is_nvlink_disabled_by_env();
+  const OnecatInterconnectTier detected_tier =
+      (!nvlink_env_disabled && all_can_access && all_native_atomic)
+          ? ONECAT_INTERCONNECT_NVLINK_FULL_MESH
+          : ((!nvlink_env_disabled && all_can_access)
+                 ? ONECAT_INTERCONNECT_PCIE_SWITCH_P2P
+                 : (all_can_map ? ONECAT_INTERCONNECT_PCIE_HOST_MAPPED
+                                : ONECAT_INTERCONNECT_NCCL_ONLY));
+
+  if (requested_mode == ONECAT_COMM_MODE_NCCL) {
+    return onecat::comm::nccl_create_local_group(sessions, world_size,
+                                                 detected_tier, out_comms);
+  }
+
+  auto try_enable_and_verify_p2p = [&]() -> bool {
+    if (!all_can_access) return false;
+    for (int32_t i = 0; i < world_size; ++i) {
+      onecat::detail::ScopedDevice sd(dev_ids[i]);
+      if (sd.err != cudaSuccess) return false;
+      for (int32_t j = 0; j < world_size; ++j) {
+        if (i == j) continue;
+        cudaError_t perr = cudaDeviceEnablePeerAccess(dev_ids[j], 0);
+        if (perr == cudaErrorPeerAccessAlreadyEnabled) {
+          (void)cudaGetLastError();
+        } else if (perr != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
+      }
+    }
+    return onecat::comm::verify_full_mesh_p2p_silicon(dev_ids, world_size);
+  };
+
+  bool all_p2p = false;
+  bool pcie_p2p = false;
+  bool host_mapped = false;
+  OnecatCommMode active_mode = ONECAT_COMM_MODE_HOST_MAPPED;
+  OnecatInterconnectTier active_tier = detected_tier;
+
+  if (requested_mode == ONECAT_COMM_MODE_NVLINK_P2P) {
+    if (nvlink_env_disabled || !all_can_access || !all_native_atomic ||
+        !try_enable_and_verify_p2p()) {
+      onecat::detail::set_last_error(
+          "onecat_comm_create_local: NVLINK_P2P requested but full-mesh NVLink "
+          "P2P silicon verification failed across TP=%d",
+          world_size);
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    all_p2p = true;
+    active_mode = ONECAT_COMM_MODE_NVLINK_P2P;
+    active_tier = ONECAT_INTERCONNECT_NVLINK_FULL_MESH;
+  } else if (requested_mode == ONECAT_COMM_MODE_PCIE_P2P) {
+    if (!try_enable_and_verify_p2p()) {
+      onecat::detail::set_last_error(
+          "onecat_comm_create_local: PCIE_P2P requested but full-mesh P2P "
+          "access/silicon verification failed across TP=%d",
+          world_size);
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    all_p2p = true;
+    pcie_p2p = true;
+    active_mode = ONECAT_COMM_MODE_PCIE_P2P;
+    active_tier = ONECAT_INTERCONNECT_PCIE_SWITCH_P2P;
+  } else if (requested_mode == ONECAT_COMM_MODE_HOST_MAPPED) {
+    if (!all_can_map) {
+      onecat::detail::set_last_error(
+          "onecat_comm_create_local: HOST_MAPPED requested but GPU lacks "
+          "cudaDevAttrCanMapHostMemory");
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    host_mapped = true;
+    active_mode = ONECAT_COMM_MODE_HOST_MAPPED;
+    active_tier = ONECAT_INTERCONNECT_PCIE_HOST_MAPPED;
+  } else {
+    // ONECAT_COMM_MODE_AUTO: select highest-performing verified tier.
+    if (!nvlink_env_disabled && all_can_access && all_native_atomic &&
+        try_enable_and_verify_p2p()) {
+      all_p2p = true;
+      active_mode = ONECAT_COMM_MODE_NVLINK_P2P;
+      active_tier = ONECAT_INTERCONNECT_NVLINK_FULL_MESH;
+    } else if (!nvlink_env_disabled && all_can_access &&
+               try_enable_and_verify_p2p()) {
+      all_p2p = true;
+      pcie_p2p = true;
+      active_mode = ONECAT_COMM_MODE_PCIE_P2P;
+      active_tier = ONECAT_INTERCONNECT_PCIE_SWITCH_P2P;
+    } else if (all_can_map) {
+      host_mapped = true;
+      active_mode = ONECAT_COMM_MODE_HOST_MAPPED;
+      active_tier = ONECAT_INTERCONNECT_PCIE_HOST_MAPPED;
+    } else {
+      if (onecat::comm::nccl_create_local_group(sessions, world_size,
+                                                ONECAT_INTERCONNECT_NCCL_ONLY,
+                                                out_comms) == ONECAT_OK) {
+        return ONECAT_OK;
+      }
+      active_mode = ONECAT_COMM_MODE_HOST_MAPPED;
+      active_tier = ONECAT_INTERCONNECT_NCCL_ONLY;
     }
   }
 
@@ -1088,85 +1235,26 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   for (int32_t r = 0; r < world_size; ++r) {
     group->device_ids[r] = dev_ids[r];
   }
-
-  // Probe full-mesh native-atomic NVLink P2P access for every (i, j) pair,
-  // followed by a <1 ms live silicon P2P write/readback verification.
-  // Any PCIe-only, partial-NVLink, ACS-blocked, or ONECAT_DISABLE_NVLINK=1
-  // topology downgrades cleanly to host-mapped zero-copy PCIe LL comm.
-  bool all_p2p = !onecat::detail::is_nvlink_disabled_by_env();
-  for (int32_t i = 0; i < world_size && all_p2p; ++i) {
-    for (int32_t j = 0; j < world_size; ++j) {
-      if (i == j) {
-        continue;
-      }
-      int can_access = 0;
-      int native_atomic = 0;
-      cudaError_t perr =
-          cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]);
-      cudaError_t aerr = cudaDeviceGetP2PAttribute(
-          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, dev_ids[i],
-          dev_ids[j]);
-      if (perr != cudaSuccess || aerr != cudaSuccess) {
-        (void)cudaGetLastError();
-        all_p2p = false;
-        break;
-      }
-      if (can_access == 0 || native_atomic == 0) {
-        all_p2p = false;
-        break;
-      }
-    }
-  }
-  if (all_p2p) {
-    for (int32_t i = 0; i < world_size && all_p2p; ++i) {
-      onecat::detail::ScopedDevice sd(dev_ids[i]);
-      ONECAT_CUDA_CHECK(sd.err);
-      for (int32_t j = 0; j < world_size; ++j) {
-        if (i == j) {
-          continue;
-        }
-        cudaError_t perr = cudaDeviceEnablePeerAccess(dev_ids[j], 0);
-        if (perr == cudaErrorPeerAccessAlreadyEnabled) {
-          (void)cudaGetLastError();
-        } else if (perr != cudaSuccess) {
-          (void)cudaGetLastError();
-          all_p2p = false;
-          break;
-        }
-      }
-    }
-  }
-  if (all_p2p && !onecat::comm::verify_full_mesh_p2p_silicon(dev_ids, world_size)) {
-    all_p2p = false;
-  }
-
-  bool host_mapped = false;
-  if (!all_p2p) {
-    bool all_can_map = true;
-    for (int32_t r = 0; r < world_size; ++r) {
-      int can_map = 0;
-      if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory,
-                                 dev_ids[r]) != cudaSuccess ||
-          can_map == 0) {
-        (void)cudaGetLastError();
-        all_can_map = false;
-        break;
-      }
-    }
-    host_mapped = all_can_map;
-    if (host_mapped) {
-      std::fprintf(
-          stderr,
-          "[1cat-comm] TP=%d using SM70 host-mapped zero-copy PCIe LL comm "
-          "(CUDA Graphs supported; NVLink full-mesh %s)\n",
-          world_size,
-          onecat::detail::is_nvlink_disabled_by_env()
-              ? "disabled via ONECAT_DISABLE_NVLINK"
-              : "not detected");
-    }
-  }
   group->all_p2p = all_p2p;
+  group->pcie_p2p = pcie_p2p;
   group->host_mapped = host_mapped;
+  if (pcie_p2p) {
+    std::fprintf(
+        stderr,
+        "[1cat-comm] TP=%d using SM70 PCIe Switch Pairwise P2P comm "
+        "(LL <=256KiB + Butterfly >256KiB; CUDA Graphs supported)\n",
+        world_size);
+  } else if (host_mapped) {
+    std::fprintf(
+        stderr,
+        "[1cat-comm] TP=%d using SM70 host-mapped zero-copy PCIe LL comm "
+        "(CUDA Graphs supported; %s)\n",
+        world_size,
+        requested_mode == ONECAT_COMM_MODE_HOST_MAPPED
+            ? "explicit HOST_MAPPED mode"
+            : (nvlink_env_disabled ? "NVLink disabled via ONECAT_DISABLE_NVLINK"
+                                   : "direct P2P not available"));
+  }
 
   // Allocate per-rank staging buffers, sentinel-push buffers, device barrier
   // flags (kMaxBarrierBlocks * kMaxP2PRanks per slot for parallel push-flag
@@ -1347,8 +1435,22 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_allreduce_module(world_size);
       onecat::comm::preload_comm_fused_norm_module(world_size);
       onecat::comm::preload_comm_direct_push_module(world_size);
+      if (group->pcie_p2p && world_size == 4) {
+        onecat::comm::preload_comm_pcie_pairwise_module();
+      }
       (void)cudaGetLastError();
     }
+  }
+
+  uint32_t caps = 0u;
+  if (all_p2p && !pcie_p2p) {
+    caps = ONECAT_COMM_CAP_P2P_LL | ONECAT_COMM_CAP_DIRECT_PUSH |
+           ONECAT_COMM_CAP_PEER_ATOMIC | ONECAT_COMM_CAP_GRAPH_SAFE;
+  } else if (pcie_p2p) {
+    caps = ONECAT_COMM_CAP_P2P_LL | ONECAT_COMM_CAP_DIRECT_PUSH |
+           ONECAT_COMM_CAP_GRAPH_SAFE | ONECAT_COMM_CAP_PAIRWISE_LARGE;
+  } else if (host_mapped) {
+    caps = ONECAT_COMM_CAP_GRAPH_SAFE | ONECAT_COMM_CAP_HOST_MAPPED;
   }
 
   std::vector<std::unique_ptr<OnecatCommImpl>> handles;
@@ -1356,14 +1458,17 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   for (int32_t r = 0; r < world_size; ++r) {
     std::unique_ptr<OnecatCommImpl> impl(new (std::nothrow) OnecatCommImpl());
     if (!impl) {
-      onecat::detail::set_last_error("onecat_comm_create_local_p2p: host OOM");
+      onecat::detail::set_last_error("onecat_comm_create_local: host OOM");
       return ONECAT_ERR_OOM;
     }
     impl->backend = onecat::comm::CommBackend::LOCAL_P2P;
     impl->rank = r;
     impl->world_size = world_size;
     impl->device_id = dev_ids[r];
-    impl->has_nvlink_p2p = all_p2p;
+    impl->has_nvlink_p2p = (all_p2p && !pcie_p2p);
+    impl->interconnect_tier = active_tier;
+    impl->active_mode = active_mode;
+    impl->cap_flags = caps;
     impl->p2p_group = group;
     handles.push_back(std::move(impl));
   }

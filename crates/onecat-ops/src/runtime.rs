@@ -7,10 +7,13 @@
 
 pub use onecat_sys::{
     AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, ONECAT_ABI_VERSION,
-    OnecatBackendCaps, OnecatBackendInfo, OnecatError, OnecatSmPartitionInfo, OnecatVramPoolStats,
-    PinnedRing, Session, SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version,
-    device_count, device_query, last_error_message, probe_all_devices, stream_sync,
-    stream_wait_event, verify_abi_version,
+    ONECAT_COMM_CAP_DIRECT_PUSH, ONECAT_COMM_CAP_GRAPH_SAFE, ONECAT_COMM_CAP_HOST_MAPPED,
+    ONECAT_COMM_CAP_P2P_LL, ONECAT_COMM_CAP_PAIRWISE_LARGE, ONECAT_COMM_CAP_PEER_ATOMIC,
+    OnecatBackendCaps, OnecatBackendInfo, OnecatCommCaps, OnecatCommMode, OnecatError,
+    OnecatInterconnectTier, OnecatSmPartitionInfo, OnecatVramPoolStats, PinnedRing, Session,
+    SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version, device_count,
+    device_query, last_error_message, probe_all_devices, stream_sync, stream_wait_event,
+    verify_abi_version,
 };
 
 /// Query the loaded native backend library's architecture range and capability bitmask.

@@ -96,7 +96,33 @@ impl PrefillLanePlan {
         sm_minor: i32,
         free_vram_bytes: u64,
         tp_size: usize,
-        all_p2p: bool,
+        lane_comm_ok: bool,
+        max_concurrency: usize,
+        driver_supports_green_ctx: bool,
+    ) -> Self {
+        Self::resolve_with_comm(
+            total_sms,
+            sm_major,
+            sm_minor,
+            free_vram_bytes,
+            tp_size,
+            lane_comm_ok,
+            lane_comm_ok,
+            max_concurrency,
+            driver_supports_green_ctx,
+        )
+    }
+
+    /// Resolve a deterministic Same-GPU Mini-PD plan with explicit lane staging placement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_comm(
+        total_sms: i32,
+        sm_major: i32,
+        sm_minor: i32,
+        free_vram_bytes: u64,
+        tp_size: usize,
+        lane_comm_ok: bool,
+        lane_uses_gpu_staging: bool,
         max_concurrency: usize,
         driver_supports_green_ctx: bool,
     ) -> Self {
@@ -124,7 +150,7 @@ impl PrefillLanePlan {
             0
         };
 
-        let comm_bytes = if tp_size > 1 {
+        let comm_bytes = if tp_size > 1 && lane_uses_gpu_staging {
             LANE_COMM_STAGING_BYTES
         } else {
             0
@@ -147,9 +173,9 @@ impl PrefillLanePlan {
             Some(format!(
                 "insufficient SMs ({full_sms}) for sub-GPU partitioning (min {min_sm})"
             ))
-        } else if tp_size > 1 && !all_p2p {
+        } else if tp_size > 1 && !lane_comm_ok {
             Some(format!(
-                "TP={tp_size} Prefill Lane requires full-mesh NVLink P2P topology"
+                "TP={tp_size} Prefill Lane requires local SM70 device comm (NVLink P2P, PCIe P2P, or Host-Mapped; external NCCL is primary-context bound)"
             ))
         } else if free_vram_bytes < min_required_free {
             Some(format!(
@@ -238,13 +264,33 @@ impl PrefillLanePlan {
         nvlink_full_mesh: bool,
         post_weights_free_vram_bytes: u64,
     ) -> Self {
-        let mut plan = Self::resolve(
+        Self::resolve_for_plan_with_comm(
+            config,
+            first_gpu,
+            model_cfg,
+            nvlink_full_mesh,
+            nvlink_full_mesh,
+            post_weights_free_vram_bytes,
+        )
+    }
+
+    /// Resolves a `PrefillLanePlan` using explicit interconnect comm & staging flags.
+    pub fn resolve_for_plan_with_comm(
+        config: &EngineConfig,
+        first_gpu: &DeviceInfo,
+        model_cfg: &ModelConfig,
+        lane_comm_ok: bool,
+        lane_uses_gpu_staging: bool,
+        post_weights_free_vram_bytes: u64,
+    ) -> Self {
+        let mut plan = Self::resolve_with_comm(
             first_gpu.sm_count,
             first_gpu.sm_major,
             first_gpu.sm_minor,
             post_weights_free_vram_bytes,
             config.tp_size,
-            nvlink_full_mesh,
+            lane_comm_ok,
+            lane_uses_gpu_staging,
             config.max_concurrency,
             true,
         );
@@ -312,7 +358,11 @@ impl PrefillLanePlan {
                 )
                 .saturating_mul(2);
             let lane_scratch = LANE_ACTIVATION_SCRATCH_BYTES.max(lane_ws.saturating_add(lane_acts));
-            let comm_bytes = if tp > 1 { LANE_COMM_STAGING_BYTES } else { 0 };
+            let comm_bytes = if tp > 1 && lane_uses_gpu_staging {
+                LANE_COMM_STAGING_BYTES
+            } else {
+                0
+            };
             plan.estimated_vram_reserve_bytes = lane_scratch
                 .saturating_add(comm_bytes)
                 .saturating_add(LANE_CUBLAS_HANDLE_BYTES);
@@ -325,8 +375,12 @@ impl PrefillLanePlan {
             }
         } else if plan.enabled && model_cfg.family == ModelFamily::Qwen4Moe {
             let tp = config.tp_size.max(1);
-            plan.estimated_vram_reserve_bytes =
-                estimate_qwen4_lane_reserve_bytes(config, model_cfg, plan.chunk_full);
+            plan.estimated_vram_reserve_bytes = estimate_qwen4_lane_reserve_bytes(
+                config,
+                model_cfg,
+                plan.chunk_full,
+                lane_uses_gpu_staging,
+            );
             let min_required = (plan.estimated_vram_reserve_bytes as u64)
                 .saturating_add(MIN_KV_HEADROOM_BYTES as u64);
             if post_weights_free_vram_bytes < min_required {
@@ -440,6 +494,7 @@ fn estimate_qwen4_lane_reserve_bytes(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     max_chunk_tokens: usize,
+    lane_uses_gpu_staging: bool,
 ) -> usize {
     let tp = config.tp_size.max(1);
     let max_t = max_chunk_tokens.max(1).next_multiple_of(4);
@@ -527,7 +582,11 @@ fn estimate_qwen4_lane_reserve_bytes(
         .saturating_add(hc_peer_bytes)
         .saturating_add(16 * 1024 * 1024);
     let lane_scratch = LANE_ACTIVATION_SCRATCH_BYTES.max(lane_ws.saturating_add(lane_acts));
-    let comm_bytes = if tp > 1 { LANE_COMM_STAGING_BYTES } else { 0 };
+    let comm_bytes = if tp > 1 && lane_uses_gpu_staging {
+        LANE_COMM_STAGING_BYTES
+    } else {
+        0
+    };
     lane_scratch
         .saturating_add(comm_bytes)
         .saturating_add(LANE_CUBLAS_HANDLE_BYTES)

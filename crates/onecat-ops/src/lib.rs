@@ -28,10 +28,13 @@ pub use norm_hc::HcPeerPool;
 
 pub use runtime::{
     AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, ONECAT_ABI_VERSION,
-    OnecatBackendCaps, OnecatBackendInfo, OnecatError, OnecatSmPartitionInfo, OnecatVramPoolStats,
-    PinnedRing, Session, SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version,
-    device_count, device_query, last_error_message, probe_all_devices, query_backend_info,
-    stream_sync, stream_wait_event, verify_abi_version,
+    ONECAT_COMM_CAP_DIRECT_PUSH, ONECAT_COMM_CAP_GRAPH_SAFE, ONECAT_COMM_CAP_HOST_MAPPED,
+    ONECAT_COMM_CAP_P2P_LL, ONECAT_COMM_CAP_PAIRWISE_LARGE, ONECAT_COMM_CAP_PEER_ATOMIC,
+    OnecatBackendCaps, OnecatBackendInfo, OnecatCommCaps, OnecatCommMode, OnecatError,
+    OnecatInterconnectTier, OnecatSmPartitionInfo, OnecatVramPoolStats, PinnedRing, Session,
+    SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version, device_count,
+    device_query, last_error_message, probe_all_devices, query_backend_info, stream_sync,
+    stream_wait_event, verify_abi_version,
 };
 
 /// Configures `CUDA_MODULE_LOADING=EAGER` once before the first CUDA driver/runtime call when

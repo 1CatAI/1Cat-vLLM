@@ -209,6 +209,93 @@ void nccl_destroy_handle(void* nccl_comm_ptr, int32_t device_id,
   }
 }
 
+OnecatStatus nccl_create_local_group(const OnecatSession* sessions,
+                                     int32_t world_size,
+                                     OnecatInterconnectTier detected_tier,
+                                     OnecatComm* out_comms) {
+  OnecatStatus st = ensure_nccl_loaded();
+  if (st != ONECAT_OK) {
+    return st;
+  }
+  ncclUniqueId uid{};
+  st = check_nccl(g_nccl.getUniqueId(&uid), "ncclGetUniqueId");
+  if (st != ONECAT_OK) {
+    return st;
+  }
+  int32_t dev_ids[kMaxP2PRanks] = {};
+  ncclComm_t raw_comms[kMaxP2PRanks] = {};
+  for (int32_t r = 0; r < world_size; ++r) {
+    dev_ids[r] = onecat::detail::unwrap_device(sessions[r]);
+    out_comms[r] = nullptr;
+  }
+
+  st = check_nccl(g_nccl.groupStart(), "ncclGroupStart(local)");
+  if (st != ONECAT_OK) {
+    return st;
+  }
+  OnecatStatus init_err = ONECAT_OK;
+  for (int32_t r = 0; r < world_size; ++r) {
+    onecat::detail::ScopedDevice sd(dev_ids[r]);
+    if (sd.err != cudaSuccess) {
+      init_err = onecat::detail::check_cuda(sd.err, __FILE__, __LINE__);
+      break;
+    }
+    ncclResult_t nres = g_nccl.commInitRank(&raw_comms[r], world_size, uid, r);
+    if (nres != ncclSuccess && nres != ncclInProgress) {
+      init_err = check_nccl(nres, "ncclCommInitRank(local)");
+      break;
+    }
+  }
+  OnecatStatus end_st = check_nccl(g_nccl.groupEnd(), "ncclGroupEnd(local)");
+  if (init_err != ONECAT_OK || end_st != ONECAT_OK) {
+    for (int32_t r = 0; r < world_size; ++r) {
+      if (raw_comms[r]) {
+        nccl_destroy_handle(raw_comms[r], dev_ids[r], nullptr);
+      }
+    }
+    return (init_err != ONECAT_OK) ? init_err : end_st;
+  }
+
+  std::unique_ptr<OnecatCommImpl> handles[kMaxP2PRanks];
+  for (int32_t r = 0; r < world_size; ++r) {
+    onecat::detail::ScopedDevice sd(dev_ids[r]);
+    void* barrier_buf = nullptr;
+    if (sd.err != cudaSuccess ||
+        cudaMalloc(&barrier_buf, sizeof(int32_t)) != cudaSuccess ||
+        cudaMemset(barrier_buf, 0, sizeof(int32_t)) != cudaSuccess) {
+      cudaError_t cerr = (sd.err != cudaSuccess) ? sd.err : cudaGetLastError();
+      if (barrier_buf) (void)cudaFree(barrier_buf);
+      for (int32_t j = r; j < world_size; ++j) {
+        nccl_destroy_handle(raw_comms[j], dev_ids[j], nullptr);
+      }
+      return onecat::detail::check_cuda(cerr, __FILE__, __LINE__);
+    }
+    handles[r].reset(new (std::nothrow) OnecatCommImpl());
+    if (!handles[r]) {
+      (void)cudaFree(barrier_buf);
+      for (int32_t j = r; j < world_size; ++j) {
+        nccl_destroy_handle(raw_comms[j], dev_ids[j], nullptr);
+      }
+      onecat::detail::set_last_error("nccl_create_local_group: host OOM");
+      return ONECAT_ERR_OOM;
+    }
+    handles[r]->backend = CommBackend::NCCL;
+    handles[r]->rank = r;
+    handles[r]->world_size = world_size;
+    handles[r]->device_id = dev_ids[r];
+    handles[r]->has_nvlink_p2p = false;
+    handles[r]->interconnect_tier = detected_tier;
+    handles[r]->active_mode = ONECAT_COMM_MODE_NCCL;
+    handles[r]->cap_flags = ONECAT_COMM_CAP_GRAPH_SAFE;
+    handles[r]->nccl_comm = raw_comms[r];
+    handles[r]->nccl_barrier_buf = barrier_buf;
+  }
+  for (int32_t r = 0; r < world_size; ++r) {
+    out_comms[r] = handles[r].release();
+  }
+  return ONECAT_OK;
+}
+
 }  // namespace onecat::comm
 
 extern "C" {
@@ -314,6 +401,10 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
   impl->nccl_comm = nccl_handle;
   impl->nccl_barrier_buf = barrier_buf;
   impl->has_nvlink_p2p = has_p2p;
+  impl->interconnect_tier = has_p2p ? ONECAT_INTERCONNECT_NVLINK_FULL_MESH
+                                    : ONECAT_INTERCONNECT_NCCL_ONLY;
+  impl->active_mode = ONECAT_COMM_MODE_NCCL;
+  impl->cap_flags = ONECAT_COMM_CAP_GRAPH_SAFE;
   *out_comm = impl.release();
   return ONECAT_OK;
 }
@@ -328,6 +419,20 @@ int32_t onecat_comm_world_size(OnecatComm comm) {
 
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm) {
   return comm ? comm->has_nvlink_p2p : false;
+}
+
+OnecatStatus onecat_comm_get_caps(OnecatComm comm, OnecatCommCaps* out_caps) {
+  if (!comm || !out_caps) {
+    onecat::detail::set_last_error("onecat_comm_get_caps: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  out_caps->tier = static_cast<int32_t>(comm->interconnect_tier);
+  out_caps->active_mode = static_cast<int32_t>(comm->active_mode);
+  out_caps->flags = comm->cap_flags;
+  out_caps->world_size = comm->world_size;
+  out_caps->rank = comm->rank;
+  out_caps->device_id = comm->device_id;
+  return ONECAT_OK;
 }
 
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,

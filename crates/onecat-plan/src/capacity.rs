@@ -274,11 +274,11 @@ impl SM70ExecutionPlan {
         format!(
             "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
              [1] Model      : {} ({}, quant={})\n\
-             [2] Hardware   : {}x {} ({}, min_sm_clk={} MHz, nvlink_mesh={})\n\
+             [2] Hardware   : {}x {} ({}, min_sm_clk={} MHz, interconnect={}, nvlink_mesh={})\n\
              [3] Parallel   : TP={} PP={}{dcp_str} devices={:?}\n\
              [4] GEMM       : {}\n\
              [5] Attention  : {} | SSM: {}\n\
-             [6] MoE        : {} | Comm: {}\n\
+             [6] MoE        : {} | Comm: {} (lane={})\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
              [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={}\n\
@@ -292,6 +292,7 @@ impl SM70ExecutionPlan {
             self.gpu_name,
             self.sm_version,
             self.min_observed_sm_clock_mhz,
+            self.interconnect.tier,
             self.nvlink_full_mesh,
             self.tp_size,
             self.pp_size,
@@ -301,6 +302,7 @@ impl SM70ExecutionPlan {
             k.ssm,
             k.moe,
             k.comm,
+            self.interconnect.lane_mode,
             k.kv_codec,
             self.block_size,
             v.num_kv_blocks,
@@ -357,6 +359,9 @@ mod tests {
                 total_vram_bytes: 32 * GIB,
                 free_vram_bytes: 31 * GIB,
                 nvlink_peers_mask: all_bits & !(1u32 << id),
+                p2p_peers_mask: all_bits & !(1u32 << id),
+                peer_atomic_mask: all_bits & !(1u32 << id),
+                can_map_host_memory: true,
                 ecc_uncorrected: 0,
                 name: "Tesla V100-SXM2-32GB".to_string(),
             })

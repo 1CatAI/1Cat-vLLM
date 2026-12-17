@@ -9,6 +9,7 @@ use tracing::info;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
 use crate::capacity::VramBudget;
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::interconnect::InterconnectProfile;
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::qwen4_budget::evaluate_qwen4_single;
@@ -94,7 +95,7 @@ pub(crate) fn resolve_budget_and_concurrency(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     first_gpu: &DeviceInfo,
-    nvlink_full_mesh: bool,
+    interconnect: &InterconnectProfile,
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     total_vram_bytes: u64,
@@ -112,7 +113,7 @@ pub(crate) fn resolve_budget_and_concurrency(
             config,
             model_cfg,
             first_gpu,
-            nvlink_full_mesh,
+            interconnect,
             spec_budget,
             dcp_size,
             total_vram_bytes,
@@ -136,7 +137,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         config,
         model_cfg,
         first_gpu,
-        nvlink_full_mesh,
+        interconnect,
         spec_budget,
         dcp_size,
         total_vram_bytes,
@@ -172,7 +173,7 @@ pub(crate) fn resolve_budget_and_concurrency(
                 config,
                 model_cfg,
                 first_gpu,
-                nvlink_full_mesh,
+                interconnect,
                 spec_budget,
                 dcp_size,
                 total_vram_bytes,
@@ -241,7 +242,7 @@ fn evaluate_for_concurrency(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     first_gpu: &DeviceInfo,
-    nvlink_full_mesh: bool,
+    interconnect: &InterconnectProfile,
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     total_vram_bytes: u64,
@@ -261,7 +262,7 @@ fn evaluate_for_concurrency(
         &cfg,
         model_cfg,
         first_gpu,
-        nvlink_full_mesh,
+        interconnect,
         spec_budget,
         dcp_size,
         resolved_chunk,
@@ -275,7 +276,7 @@ fn evaluate_for_concurrency(
             &cfg,
             model_cfg,
             first_gpu,
-            nvlink_full_mesh,
+            interconnect,
             spec_budget,
             dcp_size,
             next_chunk,
@@ -298,7 +299,7 @@ fn evaluate_single(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     first_gpu: &DeviceInfo,
-    nvlink_full_mesh: bool,
+    interconnect: &InterconnectProfile,
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     prefill_chunk: usize,
@@ -311,7 +312,7 @@ fn evaluate_single(
             config,
             model_cfg,
             first_gpu,
-            nvlink_full_mesh,
+            interconnect,
             spec_budget,
             dcp_size,
             prefill_chunk,
@@ -332,11 +333,12 @@ fn evaluate_single(
     );
     let mut lane_cfg = config.clone();
     lane_cfg.prefill_chunk = prefill_chunk;
-    let prefill_lane = PrefillLanePlan::resolve_for_plan(
+    let prefill_lane = PrefillLanePlan::resolve_for_plan_with_comm(
         &lane_cfg,
         first_gpu,
         model_cfg,
-        nvlink_full_mesh,
+        interconnect.lane_comm_supported(config.tp_size),
+        interconnect.lane_uses_gpu_staging(config.tp_size),
         vram.kv_cache_bytes,
     );
     // For Qwen35Dense hybrid models, `Qwen35DenseRank` deducts `prefill_lane` and dynamic prefix

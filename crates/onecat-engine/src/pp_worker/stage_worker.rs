@@ -246,7 +246,7 @@ impl LocalPpStagePool {
             sessions.push(Session::new(dev_id)?);
         }
         let mut tp_comms: Vec<Option<Comm>> = if world_size > 1 {
-            Comm::create_local_p2p(&sessions)?
+            Comm::create_local(&sessions, plan.interconnect.main_comm_ffi())?
                 .into_iter()
                 .map(Some)
                 .collect()

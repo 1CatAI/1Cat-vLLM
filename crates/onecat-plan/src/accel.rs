@@ -11,6 +11,7 @@ use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::config::EngineConfig;
+use crate::interconnect::{CommBackendMode, InterconnectProfile};
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 
 #[path = "accel_spec.rs"]
@@ -163,6 +164,7 @@ impl LmHeadTop1Policy {
 pub enum CommAccelPolicy {
     DirectPushArRmsNorm,
     P2pLl1Rtt,
+    PcieSwitchP2p,
     PcieHostMappedLl,
     NcclRing,
     SingleGpu,
@@ -173,6 +175,7 @@ impl CommAccelPolicy {
         match self {
             Self::DirectPushArRmsNorm => "direct_push_ar_rmsnorm",
             Self::P2pLl1Rtt => "p2p_ll_1rtt",
+            Self::PcieSwitchP2p => "pcie_switch_p2p",
             Self::PcieHostMappedLl => "pcie_host_mapped_ll",
             Self::NcclRing => "nccl_ring",
             Self::SingleGpu => "single_gpu",
@@ -281,7 +284,8 @@ pub struct AccelerationRegistry;
 
 struct AccelContext {
     is_sm70: bool,
-    nvlink_full_mesh: bool,
+    effective_comm: CommBackendMode,
+    has_p2p_ll: bool,
     is_tp4_nvlink: bool,
     is_tp2_or_4_nvlink: bool,
     is_llama_qwen: bool,
@@ -296,34 +300,29 @@ impl AccelerationRegistry {
         hw_infos: &[DeviceInfo],
         model_cfg: &ModelConfig,
     ) -> AccelerationProfile {
-        let selected_ids = config.resolved_devices();
-        let selected_hw: Vec<&DeviceInfo> = selected_ids
+        let ids = config.resolved_devices();
+        let hw: Vec<&DeviceInfo> = ids
             .iter()
-            .filter_map(|&dev_id| hw_infos.iter().find(|h| h.device_id == dev_id))
+            .filter_map(|&id| hw_infos.iter().find(|h| h.device_id == id))
             .collect();
+        let ic = InterconnectProfile::resolve(&hw, &ids, CommBackendMode::Auto).unwrap_or_default();
+        Self::resolve_with_interconnect(config, hw_infos, model_cfg, &ic)
+    }
 
-        let is_sm70 = !selected_hw.is_empty()
-            && selected_hw
-                .iter()
-                .all(|h| h.sm_major == 7 && h.sm_minor == 0);
-
-        let nvlink_full_mesh = if config.tp_size <= 1 {
-            true
-        } else if selected_hw.len() < config.tp_size {
-            false
-        } else {
-            selected_hw.iter().all(|info| {
-                selected_ids.iter().all(|&peer_id| {
-                    if peer_id == info.device_id {
-                        true
-                    } else {
-                        let bit = 1u32.checked_shl(peer_id as u32).unwrap_or(0);
-                        (info.nvlink_peers_mask & bit) != 0
-                    }
-                })
-            })
-        };
-
+    /// Resolves every acceleration axis using an explicit `InterconnectProfile`.
+    pub fn resolve_with_interconnect(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        interconnect: &InterconnectProfile,
+    ) -> AccelerationProfile {
+        let ids = config.resolved_devices();
+        let hw: Vec<&DeviceInfo> = ids
+            .iter()
+            .filter_map(|&id| hw_infos.iter().find(|h| h.device_id == id))
+            .collect();
+        let is_sm70 = !hw.is_empty() && hw.iter().all(|h| h.sm_major == 7 && h.sm_minor == 0);
+        let nvl = config.tp_size <= 1 || interconnect.is_nvlink_active();
         let vocab_sharded = config.tp_size > 1
             && !model_cfg.tie_word_embeddings
             && model_cfg.vocab_size > 0
@@ -331,11 +330,10 @@ impl AccelerationRegistry {
         let vocab_owned = vocab_sharded || (config.tp_size == 1 && model_cfg.vocab_size > 0);
         let ctx = AccelContext {
             is_sm70,
-            nvlink_full_mesh,
-            is_tp4_nvlink: is_sm70 && config.tp_size == 4 && nvlink_full_mesh,
-            is_tp2_or_4_nvlink: is_sm70
-                && (config.tp_size == 2 || config.tp_size == 4)
-                && nvlink_full_mesh,
+            effective_comm: interconnect.effective_mode,
+            has_p2p_ll: interconnect.has_p2p_ll(),
+            is_tp4_nvlink: is_sm70 && config.tp_size == 4 && nvl,
+            is_tp2_or_4_nvlink: is_sm70 && (config.tp_size == 2 || config.tp_size == 4) && nvl,
             is_llama_qwen: model_cfg.family == ModelFamily::Qwen35Dense
                 && model_cfg.num_gdn_layers() == 0,
             vocab_sharded,
@@ -666,12 +664,17 @@ fn resolve_lm_head_top1(
             LmHeadTop1Policy::P2pLl1HopTop1x,
             "1-hop NVLink P2P-LL TP4 top1x argmax (~2.5 us, lowest-ID tie-break)",
         )
-    } else if ctx.is_tp2_or_4_nvlink && ctx.vocab_sharded {
+    } else if ctx.is_sm70
+        && (config.tp_size == 2 || config.tp_size == 4)
+        && ctx.has_p2p_ll
+        && ctx.vocab_sharded
+    {
         AccelDecision::active(
             LmHeadTop1Policy::P2pLl1HopTop1x,
             format!(
-                "NVLink P2P top1x argmax across TP{} vocab-sharded ranks",
-                config.tp_size
+                "P2P-LL top1x argmax across TP{} vocab-sharded ranks ({})",
+                config.tp_size,
+                ctx.effective_comm.as_str()
             ),
         )
     } else if ctx.vocab_sharded || config.tp_size == 1 {
@@ -708,23 +711,35 @@ fn resolve_comm(
         };
         return AccelDecision::fallback(CommAccelPolicy::SingleGpu, reason);
     }
-    if !ctx.nvlink_full_mesh {
-        if ctx.is_sm70 {
+    match ctx.effective_comm {
+        CommBackendMode::PcieP2p if ctx.is_sm70 => {
             return AccelDecision::active(
-                CommAccelPolicy::PcieHostMappedLl,
+                CommAccelPolicy::PcieSwitchP2p,
                 format!(
-                    "SM70 PCIe host-mapped zero-copy TP{} LL collectives (NVLink full-mesh absent; CUDA Graphs supported)",
+                    "SM70 PCIe Switch P2P TP{} Pairwise Butterfly (>256 KiB) + 1-RTT LL",
                     config.tp_size
                 ),
             );
         }
-        return AccelDecision::fallback(
-            CommAccelPolicy::NcclRing,
-            format!(
-                "NVLink full-mesh absent across TP{}; falling back to NCCL Ring AllReduce",
-                config.tp_size
-            ),
-        );
+        CommBackendMode::HostMapped if ctx.is_sm70 => {
+            return AccelDecision::active(
+                CommAccelPolicy::PcieHostMappedLl,
+                format!(
+                    "SM70 PCIe host-mapped zero-copy TP{} LL collectives (no NVLink; CUDA Graphs supported)",
+                    config.tp_size
+                ),
+            );
+        }
+        CommBackendMode::Nccl | CommBackendMode::PcieP2p | CommBackendMode::HostMapped => {
+            return AccelDecision::fallback(
+                CommAccelPolicy::NcclRing,
+                format!(
+                    "NCCL Ring collectives across TP{} (mode={})",
+                    config.tp_size, ctx.effective_comm
+                ),
+            );
+        }
+        CommBackendMode::Auto | CommBackendMode::NvlinkP2p => {}
     }
     if ctx.is_tp2_or_4_nvlink
         && model_cfg.family == ModelFamily::Qwen35Dense

@@ -22,6 +22,9 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
             total_vram_bytes: 32 * GIB,
             free_vram_bytes: 31 * GIB,
             nvlink_peers_mask: all_bits & !(1u32 << id),
+            p2p_peers_mask: all_bits & !(1u32 << id),
+            peer_atomic_mask: all_bits & !(1u32 << id),
+            can_map_host_memory: true,
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
         })
