@@ -673,6 +673,10 @@ impl ModelRunner for Qwen4MoeRank {
         )))
     }
 
+    fn has_vision_tower(&self) -> bool {
+        self.vision.has_vision()
+    }
+
     fn warmup_comm(
         &mut self,
         sess: &Session,

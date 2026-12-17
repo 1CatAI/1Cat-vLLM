@@ -1133,7 +1133,7 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   }
 
   auto& g = *comm->p2p_group;
-  if (!g.all_p2p) {
+  if (!g.has_device_comm()) {
     return p2p_all_reduce_non_p2p_fallback(comm, send_buf, recv_buf, count,
                                            dtype, stream);
   }
@@ -1153,9 +1153,10 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
       count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
 
   // 1-RTT zero-barrier sentinel-push LL AllReduce for small/medium TP2/TP4
-  // tensors (<= 1,920 KiB, 16B aligned): cuts NVLink latency in half on all
-  // decode/verify FP16 & FP32 AllReduces with zero __threadfence_system().
-  if ((W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
+  // tensors (<= 1,920 KiB, 16B aligned): tuned for full-mesh NVLink (80 CTAs).
+  // Host-mapped PCIe skips the fixed 80-CTA spin grid to avoid PCIe Root
+  // Complex contention and uses compact 1-shot / RS+AG instead (3x-9x faster).
+  if (g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
       (total_bytes >> 4) <= kLlArMaxPayloadU4) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const uint4* in_v = static_cast<const uint4*>(send_buf);
@@ -1275,13 +1276,13 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       (((reinterpret_cast<uintptr_t>(send_buf) |
          reinterpret_cast<uintptr_t>(recv_buf)) &
         15u) == 0u);
-  if (g.all_p2p &&
+  if (g.has_device_comm() &&
       (slice_bytes <= kStageSlotBytes ||
        ((slice_bytes & 15u) == 0u && ptrs_a16))) {
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
-    if ((W == 2 || W == 4) &&
+    if (g.all_p2p && (W == 2 || W == 4) &&
         (dtype == ONECAT_DTYPE_FP16 || dtype == ONECAT_DTYPE_FP32) &&
         ptrs_a16 && (slice_bytes & 15u) == 0u &&
         (slice_bytes >> 4) <= kLlArMaxPayloadU4) {

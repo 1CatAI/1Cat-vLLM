@@ -198,10 +198,7 @@ impl UnifiedLmHead {
     ) -> Result<()> {
         if self.tp_size > 1 {
             let comm_ref = require_comm(comm, "packed greedy argmax")?;
-            if (self.tp_size == 2 || self.tp_size == 4)
-                && num_rows <= 512
-                && comm_ref.has_nvlink_p2p()
-            {
+            if (self.tp_size == 2 || self.tp_size == 4) && num_rows <= 512 {
                 match ops_comm::top1x_argmax(
                     comm_ref,
                     DevicePtr::from_buf(&self.d_local_argmax_packed),

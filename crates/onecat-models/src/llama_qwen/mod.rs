@@ -476,6 +476,11 @@ impl ModelRunner for LlamaQwenRank {
     }
 
     #[inline]
+    fn has_vision_tower(&self) -> bool {
+        self.vision_bridge.is_some()
+    }
+
+    #[inline]
     fn lm_head_is_sharded(&self) -> bool {
         self.lm_head.is_sharded()
     }

@@ -3,9 +3,101 @@
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
 
+#include <cstdio>
+
 namespace onecat::comm {
 
 namespace {
+
+__global__ void p2p_silicon_probe_write_kernel(uint4* dst, uint4 val) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    st_volatile_v4_u32(dst, val);
+    __threadfence_system();
+  }
+}
+
+bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
+  uint4* probe_bufs[kMaxP2PRanks] = {};
+  const size_t nbytes = static_cast<size_t>(world_size) * sizeof(uint4);
+  auto cleanup = [&]() {
+    for (int32_t r = 0; r < world_size; ++r) {
+      if (probe_bufs[r]) {
+        detail::ScopedDevice sd(dev_ids[r]);
+        (void)cudaFree(probe_bufs[r]);
+        probe_bufs[r] = nullptr;
+      }
+    }
+  };
+  for (int32_t r = 0; r < world_size; ++r) {
+    detail::ScopedDevice sd(dev_ids[r]);
+    if (sd.err != cudaSuccess || cudaMalloc(&probe_bufs[r], nbytes) != cudaSuccess ||
+        cudaMemset(probe_bufs[r], 0, nbytes) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+      (void)cudaGetLastError();
+      cleanup();
+      return false;
+    }
+  }
+  for (int32_t i = 0; i < world_size; ++i) {
+    detail::ScopedDevice sd(dev_ids[i]);
+    if (sd.err != cudaSuccess) {
+      (void)cudaGetLastError();
+      cleanup();
+      return false;
+    }
+    for (int32_t j = 0; j < world_size; ++j) {
+      if (i == j) continue;
+      const uint4 magic = make_uint4(
+          0x1CA70000u | (static_cast<uint32_t>(i) << 8) |
+              static_cast<uint32_t>(j),
+          0xA5A55A5Au, ~static_cast<uint32_t>(i), ~static_cast<uint32_t>(j));
+      p2p_silicon_probe_write_kernel<<<1, 1>>>(probe_bufs[j] + i, magic);
+      if (cudaGetLastError() != cudaSuccess) {
+        (void)cudaGetLastError();
+        cleanup();
+        return false;
+      }
+    }
+  }
+  for (int32_t r = 0; r < world_size; ++r) {
+    detail::ScopedDevice sd(dev_ids[r]);
+    if (sd.err != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+      (void)cudaGetLastError();
+      cleanup();
+      return false;
+    }
+  }
+  bool ok = true;
+  uint4 host_slots[kMaxP2PRanks] = {};
+  for (int32_t j = 0; j < world_size && ok; ++j) {
+    detail::ScopedDevice sd(dev_ids[j]);
+    if (sd.err != cudaSuccess ||
+        cudaMemcpy(host_slots, probe_bufs[j], nbytes,
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+      (void)cudaGetLastError();
+      ok = false;
+      break;
+    }
+    for (int32_t i = 0; i < world_size; ++i) {
+      if (i == j) continue;
+      const uint32_t exp_x = 0x1CA70000u | (static_cast<uint32_t>(i) << 8) |
+                             static_cast<uint32_t>(j);
+      if (host_slots[i].x != exp_x || host_slots[i].y != 0xA5A55A5Au ||
+          host_slots[i].z != ~static_cast<uint32_t>(i) ||
+          host_slots[i].w != ~static_cast<uint32_t>(j)) {
+        std::fprintf(
+            stderr,
+            "[1cat-comm] NVLink P2P silicon probe failed on GPU%d->GPU%d; "
+            "falling back to host-mapped zero-copy PCIe LL comm\n",
+            dev_ids[i], dev_ids[j]);
+        ok = false;
+        break;
+      }
+    }
+  }
+  cleanup();
+  return ok;
+}
 
 // ---- Kernel 1: Host-Free On-Device NVLink P2P Barrier ----
 
@@ -34,29 +126,55 @@ __global__ __launch_bounds__(256, 4) void p2p_broadcast_push_kernel(const P2PDev
   const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
+  const bool a16 = (nbytes >= 16u) && ((nbytes & 15u) == 0u) &&
+                   ((reinterpret_cast<uintptr_t>(buf) & 15u) == 0u);
+
   for (size_t off = 0; off < nbytes; off += kStageSlotBytes) {
     const size_t chunk = (nbytes - off > kStageSlotBytes) ? kStageSlotBytes
                                                           : (nbytes - off);
-    const size_t n16 = chunk >> 4;
     const uint32_t slot = cur_gen & 1u;
-    if (self == root_rank) {
-      const uint4* src_v = reinterpret_cast<const uint4*>(buf + off);
-      for (size_t i = tid; i < n16; i += stride) {
-        const uint4 v = src_v[i];
-        for (int step = 1; step < W; ++step) {
-          const int p = (self + step < W) ? (self + step) : (self + step - W);
-          st_cg_v4_u32(reinterpret_cast<uint4*>(tbl->stage_in[slot][p]) + i, v);
+    if (a16) {
+      const size_t n16 = chunk >> 4;
+      if (self == root_rank) {
+        const uint4* src_v = reinterpret_cast<const uint4*>(buf + off);
+        for (size_t i = tid; i < n16; i += stride) {
+          const uint4 v = src_v[i];
+          for (int step = 1; step < W; ++step) {
+            const int p = (self + step < W) ? (self + step) : (self + step - W);
+            st_cg_v4_u32(reinterpret_cast<uint4*>(tbl->stage_in[slot][p]) + i, v);
+          }
         }
       }
-    }
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
-                                  cur_gen);
-    if (self != root_rank) {
-      const uint4* my_box =
-          reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
-      uint4* dst_v = reinterpret_cast<uint4*>(buf + off);
-      for (size_t i = tid; i < n16; i += stride) {
-        dst_v[i] = ld_global_cv_v4_u32(&my_box[i]);
+      p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+                                    cur_gen);
+      if (self != root_rank) {
+        const uint4* my_box =
+            reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+        uint4* dst_v = reinterpret_cast<uint4*>(buf + off);
+        for (size_t i = tid; i < n16; i += stride) {
+          dst_v[i] = ld_global_cv_v4_u32(&my_box[i]);
+        }
+      }
+    } else {
+      if (self == root_rank) {
+        const uint8_t* src_b = buf + off;
+        for (size_t i = tid; i < chunk; i += stride) {
+          const uint8_t v = src_b[i];
+          for (int step = 1; step < W; ++step) {
+            const int p = (self + step < W) ? (self + step) : (self + step - W);
+            static_cast<uint8_t*>(tbl->stage_in[slot][p])[i] = v;
+          }
+        }
+      }
+      p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+                                    cur_gen);
+      if (self != root_rank) {
+        const uint8_t* my_box =
+            static_cast<const uint8_t*>(tbl->stage_in[slot][self]);
+        uint8_t* dst_b = buf + off;
+        for (size_t i = tid; i < chunk; i += stride) {
+          dst_b[i] = ld_global_cv_u8(&my_box[i]);
+        }
       }
     }
     ++cur_gen;
@@ -313,6 +431,7 @@ void dispatch_alltoall_chunked(int world_size, int blocks, int threads,
 // ---- Kernel 5c: 1-RTT Zero-Fence LL + 32-CTA Pipelined 1-Hop NVLink P2P Pair Exchange ----
 __device__ __forceinline__ void p2p_pair_barrier(
     const P2PDevTable* __restrict__ tbl, uint32_t slot, int self, int peer, uint32_t gen) {
+  __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
     st_release_sys_u32(&tbl->pair_flags[slot][peer][blockIdx.x], gen);
@@ -506,7 +625,7 @@ OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
-  if (g.all_p2p) {
+  if (g.has_device_comm()) {
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf), *sdst = static_cast<uint8_t*>(self_dst);
     if (nbytes <= kPairLlMaxPayload && (nbytes & 7u) == 0u) {
@@ -546,10 +665,9 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
 
-  // On-device push-write P2P broadcast (zero CPU barriers, full Volta NVLink
-  // write bandwidth, safe for CUDA Graphs!).
-  if (g.all_p2p && nbytes >= 16u && (nbytes & 15u) == 0u &&
-      ((reinterpret_cast<uintptr_t>(buf) & 15u) == 0u)) {
+  // On-device push-write broadcast (NVLink P2P or host-mapped zero-copy PCIe;
+  // zero CPU barriers, safe for CUDA Graphs across all sizes!).
+  if (g.has_device_comm()) {
     const int blocks = (nbytes <= 4096u) ? 1 : choose_ar_blocks(nbytes, 16);
     const int threads =
         (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
@@ -683,7 +801,7 @@ OnecatStatus p2p_recv(OnecatComm comm, void* buf, size_t nbytes,
 
 OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream) {
   auto& g = *comm->p2p_group;
-  if (!g.all_p2p) {
+  if (!g.has_device_comm()) {
     (void)g.fallback_barrier.arrive_and_wait(g.world_size);
     return ONECAT_OK;
   }
@@ -736,7 +854,7 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
 
-  if (g.all_p2p) {
+  if (g.has_device_comm()) {
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
@@ -971,35 +1089,107 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     group->device_ids[r] = dev_ids[r];
   }
 
-  // Enable Full-Mesh NVLink P2P access for every (i, j) pair.
-  bool all_p2p = true;
-  for (int32_t i = 0; i < world_size; ++i) {
-    onecat::detail::ScopedDevice sd(dev_ids[i]);
-    ONECAT_CUDA_CHECK(sd.err);
+  // Probe full-mesh native-atomic NVLink P2P access for every (i, j) pair,
+  // followed by a <1 ms live silicon P2P write/readback verification.
+  // Any PCIe-only, partial-NVLink, ACS-blocked, or ONECAT_DISABLE_NVLINK=1
+  // topology downgrades cleanly to host-mapped zero-copy PCIe LL comm.
+  bool all_p2p = !onecat::detail::is_nvlink_disabled_by_env();
+  for (int32_t i = 0; i < world_size && all_p2p; ++i) {
     for (int32_t j = 0; j < world_size; ++j) {
       if (i == j) {
         continue;
       }
       int can_access = 0;
-      ONECAT_CUDA_CHECK(
-          cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]));
-      if (can_access != 0) {
+      int native_atomic = 0;
+      cudaError_t perr =
+          cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]);
+      cudaError_t aerr = cudaDeviceGetP2PAttribute(
+          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, dev_ids[i],
+          dev_ids[j]);
+      if (perr != cudaSuccess || aerr != cudaSuccess) {
+        (void)cudaGetLastError();
+        all_p2p = false;
+        break;
+      }
+      if (can_access == 0 || native_atomic == 0) {
+        all_p2p = false;
+        break;
+      }
+    }
+  }
+  if (all_p2p) {
+    for (int32_t i = 0; i < world_size && all_p2p; ++i) {
+      onecat::detail::ScopedDevice sd(dev_ids[i]);
+      ONECAT_CUDA_CHECK(sd.err);
+      for (int32_t j = 0; j < world_size; ++j) {
+        if (i == j) {
+          continue;
+        }
         cudaError_t perr = cudaDeviceEnablePeerAccess(dev_ids[j], 0);
         if (perr == cudaErrorPeerAccessAlreadyEnabled) {
           (void)cudaGetLastError();
         } else if (perr != cudaSuccess) {
-          return onecat::detail::check_cuda(perr, __FILE__, __LINE__);
+          (void)cudaGetLastError();
+          all_p2p = false;
+          break;
         }
-      } else {
-        all_p2p = false;
       }
     }
   }
+  if (all_p2p && !onecat::comm::verify_full_mesh_p2p_silicon(dev_ids, world_size)) {
+    all_p2p = false;
+  }
+
+  bool host_mapped = false;
+  if (!all_p2p) {
+    bool all_can_map = true;
+    for (int32_t r = 0; r < world_size; ++r) {
+      int can_map = 0;
+      if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory,
+                                 dev_ids[r]) != cudaSuccess ||
+          can_map == 0) {
+        (void)cudaGetLastError();
+        all_can_map = false;
+        break;
+      }
+    }
+    host_mapped = all_can_map;
+    if (host_mapped) {
+      std::fprintf(
+          stderr,
+          "[1cat-comm] TP=%d using SM70 host-mapped zero-copy PCIe LL comm "
+          "(CUDA Graphs supported; NVLink full-mesh %s)\n",
+          world_size,
+          onecat::detail::is_nvlink_disabled_by_env()
+              ? "disabled via ONECAT_DISABLE_NVLINK"
+              : "not detected");
+    }
+  }
   group->all_p2p = all_p2p;
+  group->host_mapped = host_mapped;
 
   // Allocate per-rank staging buffers, sentinel-push buffers, device barrier
   // flags (kMaxBarrierBlocks * kMaxP2PRanks per slot for parallel push-flag
-  // barriers), and events.
+  // barriers), and events. Shared peer-visible buffers live in GPU VRAM under
+  // full-mesh NVLink P2P or pinned portable zero-copy host RAM under PCIe.
+  auto alloc_shared = [&](auto** out_ptr, size_t bytes, int init_byte,
+                          bool do_init) -> OnecatStatus {
+    void* raw = nullptr;
+    if (host_mapped) {
+      ONECAT_CUDA_CHECK(cudaHostAlloc(
+          &raw, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+      if (do_init) {
+        std::memset(raw, init_byte, bytes);
+      }
+    } else {
+      ONECAT_CUDA_CHECK(cudaMalloc(&raw, bytes));
+      if (do_init) {
+        ONECAT_CUDA_CHECK(cudaMemset(raw, init_byte, bytes));
+      }
+    }
+    *out_ptr = static_cast<std::remove_pointer_t<decltype(out_ptr)>>(raw);
+    return ONECAT_OK;
+  };
   const size_t flag_bytes =
       static_cast<size_t>(onecat::comm::kMaxBarrierBlocks) *
       static_cast<size_t>(onecat::comm::kMaxP2PRanks) * sizeof(uint32_t);
@@ -1012,35 +1202,32 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     ONECAT_CUDA_CHECK(sd.err);
 
     for (int s = 0; s < 2; ++s) {
-      ONECAT_CUDA_CHECK(
-          cudaMalloc(&group->stage_in[s][r], onecat::comm::kStageSlotBytes));
-      ONECAT_CUDA_CHECK(
-          cudaMalloc(&group->stage_out[s][r], onecat::comm::kStageSlotBytes));
-      ONECAT_CUDA_CHECK(
-          cudaMalloc(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes));
-      ONECAT_CUDA_CHECK(
-          cudaMemset(group->pair_buf[s][r], 0, onecat::comm::kPairSlotBytes));
+      OnecatStatus st = alloc_shared(&group->stage_in[s][r],
+                                     onecat::comm::kStageSlotBytes, 0, false);
+      if (st != ONECAT_OK) return st;
+      st = alloc_shared(&group->stage_out[s][r], onecat::comm::kStageSlotBytes,
+                        0, false);
+      if (st != ONECAT_OK) return st;
+      st = alloc_shared(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes, 0,
+                        true);
+      if (st != ONECAT_OK) return st;
       if (world_size == 2 || world_size == 4) {
-        ONECAT_CUDA_CHECK(cudaMalloc(&group->push_buf[s][r], push_slot_bytes));
         // Pre-fill sentinel 0x7F7F across every 16-bit half slot.
-        ONECAT_CUDA_CHECK(
-            cudaMemset(group->push_buf[s][r], 0x7F, push_slot_bytes));
-        ONECAT_CUDA_CHECK(
-            cudaMalloc(&group->ll_ar_buf[s][r], ll_ar_slot_bytes));
+        st = alloc_shared(&group->push_buf[s][r], push_slot_bytes, 0x7F, true);
+        if (st != ONECAT_OK) return st;
         // Pre-fill all-ones sentinel (NaN in both FP16 0xFFFF and FP32 0xFFFFFFFF).
-        ONECAT_CUDA_CHECK(
-            cudaMemset(group->ll_ar_buf[s][r], 0xFF, ll_ar_slot_bytes));
+        st = alloc_shared(&group->ll_ar_buf[s][r], ll_ar_slot_bytes, 0xFF, true);
+        if (st != ONECAT_OK) return st;
       }
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->ready_flags[s][r], flag_bytes));
-      ONECAT_CUDA_CHECK(cudaMemset(group->ready_flags[s][r], 0, flag_bytes));
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->gather_flags[s][r], flag_bytes));
-      ONECAT_CUDA_CHECK(cudaMemset(group->gather_flags[s][r], 0, flag_bytes));
+      st = alloc_shared(&group->ready_flags[s][r], flag_bytes, 0, true);
+      if (st != ONECAT_OK) return st;
+      st = alloc_shared(&group->gather_flags[s][r], flag_bytes, 0, true);
+      if (st != ONECAT_OK) return st;
       const size_t pair_flag_bytes =
           static_cast<size_t>(onecat::comm::kMaxBarrierBlocks) *
           sizeof(uint32_t);
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->pair_flags[s][r], pair_flag_bytes));
-      ONECAT_CUDA_CHECK(
-          cudaMemset(group->pair_flags[s][r], 0, pair_flag_bytes));
+      st = alloc_shared(&group->pair_flags[s][r], pair_flag_bytes, 0, true);
+      if (st != ONECAT_OK) return st;
 
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&group->bcast_ready_ev[s][r],
                                                  cudaEventDisableTiming));
@@ -1079,8 +1266,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
           cudaMemset(group->ll_ar_counter[r], 0, ll_ar_cnt_bytes));
       const size_t top1x_bytes =
           4u * static_cast<size_t>(onecat::comm::kTop1xMaxRows) * sizeof(uint4);
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_buf[r], top1x_bytes));
-      ONECAT_CUDA_CHECK(cudaMemset(group->top1x_buf[r], 0, top1x_bytes));
+      OnecatStatus st = alloc_shared(&group->top1x_buf[r], top1x_bytes, 0, true);
+      if (st != ONECAT_OK) return st;
       ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_seq[r], sizeof(uint32_t)));
       ONECAT_CUDA_CHECK(cudaMemset(group->top1x_seq[r], 0, sizeof(uint32_t)));
     }
@@ -1096,25 +1283,47 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   }
 
   // Publish full-mesh peer pointer table to each rank's device memory.
+  // In host_mapped mode, resolve each pinned portable buffer's device pointer
+  // on rank `r`'s context via cudaHostGetDevicePointer.
   for (int32_t r = 0; r < world_size; ++r) {
     onecat::detail::ScopedDevice sd(dev_ids[r]);
     ONECAT_CUDA_CHECK(sd.err);
 
+    auto map_ptr = [&](auto* src, auto*& dst) -> OnecatStatus {
+      if (!src || !host_mapped) {
+        dst = src;
+        return ONECAT_OK;
+      }
+      void* dev_p = nullptr;
+      ONECAT_CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, src, 0));
+      dst = static_cast<std::remove_reference_t<decltype(dst)>>(dev_p);
+      return ONECAT_OK;
+    };
+
     onecat::comm::P2PDevTable host_tbl{};
     for (int s = 0; s < 2; ++s) {
       for (int32_t p = 0; p < world_size; ++p) {
-        host_tbl.stage_in[s][p] = group->stage_in[s][p];
-        host_tbl.stage_out[s][p] = group->stage_out[s][p];
-        host_tbl.push_buf[s][p] = group->push_buf[s][p];
-        host_tbl.pair_buf[s][p] = group->pair_buf[s][p];
-        host_tbl.ll_ar_buf[s][p] = group->ll_ar_buf[s][p];
-        host_tbl.ready_flags[s][p] = group->ready_flags[s][p];
-        host_tbl.gather_flags[s][p] = group->gather_flags[s][p];
-        host_tbl.pair_flags[s][p] = group->pair_flags[s][p];
+        OnecatStatus st = map_ptr(group->stage_in[s][p], host_tbl.stage_in[s][p]);
+        if (st != ONECAT_OK) return st;
+        st = map_ptr(group->stage_out[s][p], host_tbl.stage_out[s][p]);
+        if (st != ONECAT_OK) return st;
+        st = map_ptr(group->push_buf[s][p], host_tbl.push_buf[s][p]);
+        if (st != ONECAT_OK) return st;
+        st = map_ptr(group->pair_buf[s][p], host_tbl.pair_buf[s][p]);
+        if (st != ONECAT_OK) return st;
+        st = map_ptr(group->ll_ar_buf[s][p], host_tbl.ll_ar_buf[s][p]);
+        if (st != ONECAT_OK) return st;
+        st = map_ptr(group->ready_flags[s][p], host_tbl.ready_flags[s][p]);
+        if (st != ONECAT_OK) return st;
+        st = map_ptr(group->gather_flags[s][p], host_tbl.gather_flags[s][p]);
+        if (st != ONECAT_OK) return st;
+        st = map_ptr(group->pair_flags[s][p], host_tbl.pair_flags[s][p]);
+        if (st != ONECAT_OK) return st;
       }
     }
     for (int32_t p = 0; p < world_size; ++p) {
-      host_tbl.top1x_buf[p] = group->top1x_buf[p];
+      OnecatStatus st = map_ptr(group->top1x_buf[p], host_tbl.top1x_buf[p]);
+      if (st != ONECAT_OK) return st;
     }
     host_tbl.local_gen = group->local_gen[r];
     host_tbl.done_counter = group->done_counter[r];
@@ -1131,8 +1340,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
                                  sizeof(host_tbl), cudaMemcpyHostToDevice));
 
     // Preload all split P2P comm CUDA modules on each rank device upfront so
-    // CUDA 12 lazy loading never deadlocks under concurrent multi-rank P2P launches.
-    if (all_p2p) {
+    // CUDA 12 lazy loading never deadlocks under concurrent multi-rank launches
+    // (applies to BOTH NVLink P2P and host-mapped zero-copy PCIe LL comm!).
+    if (group->has_device_comm()) {
       onecat::comm::preload_comm_init_module(world_size);
       onecat::comm::preload_comm_allreduce_module(world_size);
       onecat::comm::preload_comm_fused_norm_module(world_size);

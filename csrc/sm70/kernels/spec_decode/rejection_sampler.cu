@@ -1009,7 +1009,10 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
     float cum = 0.0f;
     for (int32_t i = 0; i < n_cand; ++i) {
       if (s_prob[i] <= 0.0f) continue;
-      const bool keep = (i == 0) || (cum < top_p);
+      // The dense radix selector keeps every top-k candidate tied at the
+      // nucleus pivot. Cutting through an FP16 tie changes the distribution.
+      const bool keep = (i == 0) || (cum < top_p) ||
+                        (s_val[i] == s_val[i - 1] && s_prob[i - 1] > 0.0f);
       cum += use_full_basis ? expf(s_val[i] * inv_t - global_lse)
                             : (s_prob[i] * inv_sum_w);
       if (!keep) s_prob[i] = 0.0f;
@@ -1059,6 +1062,7 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
   __shared__ float s_val[128];
   __shared__ int32_t s_id[128];
   __shared__ float s_prob[64];
+  __shared__ int32_t s_by_id[kMaxTopK];
   __shared__ float s_lse, s_probe;
   __shared__ bool s_has_lse;
 
@@ -1076,11 +1080,27 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
       a.out_merged_ids[static_cast<int64_t>(row) * a.k + tid] = s_id[tid];
   }
 
+  const float temp =
+      (a.temperatures != nullptr) ? __ldg(a.temperatures + row) : 0.0f;
+  const int32_t top_k = (a.top_ks != nullptr) ? __ldg(a.top_ks + row) : 0;
+  const int32_t limit = (top_k > 0 && top_k < a.k) ? top_k : a.k;
+  // Filtering and top logprobs use descending score order. For the draw,
+  // traverse the CDF in token ID order just like the full-vocabulary kernel.
+  // Otherwise adding an unrestricted neighbor changes a seeded bounded row.
+  if (temp > 0.0f && limit > 1) {
+    if (tid < limit) {
+      const int32_t id = s_id[tid];
+      int32_t rank = 0;
+      for (int32_t i = 0; i < limit; ++i) {
+        rank += s_id[i] < id || (s_id[i] == id && i < tid);
+      }
+      s_by_id[rank] = tid;
+    }
+    __syncthreads();
+  }
+
   if (tid == 0) {
-    const float temp =
-        (a.temperatures != nullptr) ? __ldg(a.temperatures + row) : 0.0f;
     const float top_p = (a.top_ps != nullptr) ? __ldg(a.top_ps + row) : 1.0f;
-    const int32_t top_k = (a.top_ks != nullptr) ? __ldg(a.top_ks + row) : 0;
     const float min_p = (a.min_ps != nullptr) ? __ldg(a.min_ps + row) : 0.0f;
 
     float lse_eff = -INFINITY;
@@ -1117,7 +1137,14 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
       const uint32_t rng_idx =
           (a.seeds != nullptr) ? 0u : static_cast<uint32_t>(row);
       const float2 u = philox4x32_10_pair(row_seed, a.step_offset, rng_idx);
-      chosen_idx = sample_categorical_t0(s_prob, kept, u.x);
+      float cdf = 0.0f;
+      for (int32_t i = 0; i < limit; ++i) {
+        const int32_t idx = s_by_id[i];
+        if (idx >= kept || s_prob[idx] <= 0.0f) continue;
+        chosen_idx = idx;
+        cdf += s_prob[idx];
+        if (cdf >= u.x) break;
+      }
     }
     a.out_token_ids[row] = s_id[chosen_idx];
     if (a.out_token_logprobs != nullptr) {

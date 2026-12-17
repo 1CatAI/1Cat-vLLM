@@ -718,3 +718,28 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
         212
     );
 }
+
+#[test]
+fn validate_media_support_rejects_image_and_video_when_no_vision_tower_loaded() {
+    let mk_img = |u: &str| ImagePart {
+        url: Some(u.to_string()),
+        media_type: None,
+        decoded_bytes: None,
+        raw_bytes: None,
+        base64_data: None,
+    };
+    let img = MediaPart::Image {
+        part: mk_img("https://example.com/a.png"),
+        bounds: VisionPixelBounds::default(),
+    };
+    let vid = MediaPart::Video {
+        frames: vec![mk_img("https://example.com/f0.png")],
+        bounds: VisionPixelBounds::default(),
+    };
+    assert!(validate_media_support(&[], false, "text-only-model").is_ok());
+    assert!(validate_media_support(std::slice::from_ref(&img), true, "vlm-model").is_ok());
+    let err_img = validate_media_support(&[img], false, "text-only-model").unwrap_err();
+    assert!(err_img.to_string().contains("vision_unsupported"));
+    let err_vid = validate_media_support(&[vid], false, "text-only-model").unwrap_err();
+    assert!(err_vid.to_string().contains("vision_unsupported"));
+}

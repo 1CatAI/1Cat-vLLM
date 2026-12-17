@@ -640,6 +640,10 @@ impl ModelRunner for DeepseekV41Rank {
         Some(&self.accel)
     }
 
+    fn has_vision_tower(&self) -> bool {
+        self.dsv41_vision.is_some() || self.step_io.vision_bridge.is_some()
+    }
+
     fn warmup_comm(
         &mut self,
         sess: &Session,

@@ -44,6 +44,7 @@ pub(super) struct StageRankInit {
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
     pub(super) has_dspark: bool,
+    pub(super) has_vision_tower: bool,
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
@@ -204,6 +205,7 @@ pub(super) struct LocalPpStagePool {
     next_step_seq: u64,
     next_async_recv_gen: u64,
     threads: Vec<JoinHandle<()>>,
+    pub(super) has_vision_tower: bool,
     pub(super) report: StageReadyReport,
 }
 
@@ -435,6 +437,7 @@ impl LocalPpStagePool {
         let captured_verify_buckets = reports[0].captured_verify_buckets.clone();
         let captured_verify_shapes = reports[0].captured_verify_shapes.clone();
         let has_dspark = reports.iter().all(|r| r.has_dspark);
+        let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
         Ok(Self {
             txs,
@@ -446,6 +449,7 @@ impl LocalPpStagePool {
             next_step_seq: 0,
             next_async_recv_gen: 0,
             threads,
+            has_vision_tower,
             report: StageReadyReport {
                 usable_kv_blocks,
                 usable_gdn_slots,

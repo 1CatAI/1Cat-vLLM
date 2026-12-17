@@ -340,6 +340,11 @@ pub trait ModelRunner: Send {
         false
     }
 
+    /// Whether this runner actually loaded an executable vision tower / multimodal embedder.
+    fn has_vision_tower(&self) -> bool {
+        false
+    }
+
     /// Number of speculative MTP draft tokens per round (0 when disabled).
     fn mtp_steps(&self) -> usize {
         0

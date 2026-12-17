@@ -64,6 +64,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         kv_host_bytes_per_block: 0,
         gdn_host_bytes_per_slot: 0,
         supports_embeddings: true,
+        has_vision_tower: false,
     }
 }
 

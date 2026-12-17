@@ -751,6 +751,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
         gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),
         supports_embeddings: runner.supports_embeddings(),
+        has_vision_tower: runner.has_vision_tower(),
     };
     let state = ActiveRankState {
         graph_cache,

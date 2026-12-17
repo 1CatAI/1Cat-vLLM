@@ -656,6 +656,24 @@ pub async fn prepare_multimodal_prompt_async(
     prepare_media_prompt_async(state, &media_parts, rendered_text, request_bounds).await
 }
 
+/// Rejects image/video media parts upfront when the running model did not load a vision tower
+/// (avoids unnecessary fetches/decodes and prevents invalid multimodal inputs from reaching PP/TP workers).
+pub fn validate_media_support(
+    media_parts: &[MediaPart],
+    has_vision_tower: bool,
+    served_name: &str,
+) -> Result<()> {
+    let has_visual_media = media_parts
+        .iter()
+        .any(|p| matches!(p, MediaPart::Image { .. } | MediaPart::Video { .. }));
+    if has_visual_media && !has_vision_tower {
+        bail!(
+            "vision_unsupported: model '{served_name}' does not have a loaded vision tower; image/video inputs are not supported"
+        );
+    }
+    Ok(())
+}
+
 /// Non-blocking async preparation for mixed `MediaPart` lists (static images + multi-frame videos)
 /// with bounded fetch concurrency, `MAX_REQUEST_DECODED_BYTES` OOM protection, and zero hardcoded
 /// cap on image/frame count.
@@ -665,6 +683,11 @@ pub async fn prepare_media_prompt_async(
     rendered_text: &str,
     request_bounds: VisionPixelBounds,
 ) -> Result<PreparedMultimodalPrompt> {
+    validate_media_support(
+        media_parts,
+        state.engine.has_vision_tower(),
+        &state.served_name,
+    )?;
     let policy = &state.ops.config.media_policy;
     let decoded_media = decode_media_parts_with_budget(
         media_parts,

@@ -394,6 +394,10 @@ impl ModelRunner for Qwen35DenseRank {
         self.forward_mtp_sync_prepared_impl(sess, comm, bucket_size, stream)
     }
 
+    fn has_vision_tower(&self) -> bool {
+        self.vision.has_vision()
+    }
+
     fn mtp_prefill_sync(
         &mut self,
         sess: &Session,
