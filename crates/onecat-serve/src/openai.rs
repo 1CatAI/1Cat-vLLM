@@ -36,7 +36,7 @@ use crate::parsers::{
     OutputStreamParser, ToolParamSchemaIndex, parse_complete_with_finish_stop_and_tools,
 };
 pub(crate) use crate::sampling_defaults::{
-    SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
+    SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults, hash_session_key,
     resolve_openai_thinking_controls, validate_completion_compat, validate_sampling_input,
     wrap_thinking_budget,
 };
@@ -171,6 +171,7 @@ pub async fn chat_completions_handler(
             logprobs: req.logprobs,
             top_logprobs: req.top_logprobs,
             n: req.n,
+            session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
     let seeds = derive_choice_seeds(req.seed, sampling.n);
@@ -508,6 +509,7 @@ pub async fn completions_handler(
             logprobs: req_logprobs,
             top_logprobs: req_top_logprobs,
             n: req.n,
+            session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
     let n_per_prompt = sampling.n.max(1);

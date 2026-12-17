@@ -47,6 +47,7 @@ fn test_sched_cfg(tp_size: usize, plan: PrefillLanePlan) -> SchedulerRebuildConf
         dcp_size: 1,
         eos_token_ids: vec![63],
         prefill_lane: Some(plan),
+        scheduler_policy: Default::default(),
     }
 }
 

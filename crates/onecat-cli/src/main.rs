@@ -35,7 +35,9 @@ use crate::cli_args::{
 };
 use crate::doctor::run_doctor;
 use crate::engram_cmd::run_engram;
-use crate::preflight::{PreflightInput, preflight_model_and_overlays, resolve_preflight_plan};
+use crate::preflight::{
+    PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
+};
 use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
@@ -183,7 +185,9 @@ async fn main() -> Result<()> {
             no_spec_dynamic,
             no_strict,
             json,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -217,7 +221,8 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             let hw = probe_all_devices()?;
-            let plan = resolve_preflight_plan(&pre, cfg, mtp_steps, &hw)?;
+            let plan =
+                resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -260,7 +265,9 @@ async fn main() -> Result<()> {
             seed,
             prefix_mode,
             spec_gpu_timing,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -302,7 +309,7 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
+                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -338,7 +345,10 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
+                    cfg,
+                    sched_policy,
+                );
             }
             let bench_sampling = onecat_engine::SamplingParams {
                 temperature,
@@ -361,6 +371,7 @@ async fn main() -> Result<()> {
                     bench_sampling,
                     prefix_mode,
                     spec_gpu_timing,
+                    scheduler_policy: sched_policy,
                 },
             )
             .await
@@ -403,7 +414,9 @@ async fn main() -> Result<()> {
             max_queue_depth,
             request_timeout_s,
             lora,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
@@ -447,7 +460,7 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
+                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -487,7 +500,10 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
+                    cfg,
+                    sched_policy,
+                );
             }
             let resolved_otel_endpoint =
                 otel_endpoint.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -504,7 +520,10 @@ async fn main() -> Result<()> {
                 allowed_local_media_path,
                 allow_private_media_urls,
             );
-            let engine = Arc::new(OnecatEngine::start(cfg)?);
+            let engine = Arc::new(OnecatEngine::start_with_scheduler_config(
+                cfg,
+                sched_policy,
+            )?);
             for (lora_name, lora_path) in &startup_loras {
                 let info = engine.load_lora_adapter(lora_name, lora_path)?;
                 tracing::info!(

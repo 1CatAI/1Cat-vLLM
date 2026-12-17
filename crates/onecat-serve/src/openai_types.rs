@@ -156,6 +156,10 @@ pub struct ChatCompletionRequest {
     pub min_pixels: Option<usize>,
     pub max_pixels: Option<usize>,
     pub return_token_ids: Option<bool>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -248,6 +252,10 @@ pub struct CompletionRequest {
     pub suffix: Option<String>,
     pub best_of: Option<usize>,
     pub return_token_ids: Option<bool>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -6,7 +6,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use onecat_engine::{EngineStats, PleWarmupSnapshot, StartupBreakdown, ple_warmup_status};
+use onecat_engine::{
+    EngineStats, PleWarmupSnapshot, SchedulerPolicyConfig, StartupBreakdown, ple_warmup_status,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tracing::warn;
@@ -232,6 +234,31 @@ pub(crate) fn build_speculative_status(
     })
 }
 
+/// Builds the `/v1/1cat/status` `scheduler` payload exposing SGLang-aligned policy, phase,
+/// time split, preemption count, and rolling queue-wait / ITL latency percentiles.
+pub(crate) fn build_scheduler_status(st: &EngineStats, cfg: &SchedulerPolicyConfig) -> Value {
+    let sc = &st.scheduler;
+    json!({
+        "policy": sc.policy,
+        "phase": sc.phase,
+        "conservativeness": sc.conservativeness,
+        "radix_eviction_policy": cfg.radix_eviction_policy.as_str(),
+        "hybrid_checkpoints_level": cfg.hybrid_checkpoints_level.as_str(),
+        "prefix_state_vram_ratio": cfg.prefix_state_vram_ratio,
+        "prefill_time_share_pct": sc.prefill_time_share_pct,
+        "decode_time_share_pct": sc.decode_time_share_pct,
+        "prefill_yields": sc.prefill_yields,
+        "preemptions_total": sc.preemptions_total,
+        "queue_wait_p50_ms": sc.queue_wait_p50_ms,
+        "queue_wait_p95_ms": sc.queue_wait_p95_ms,
+        "itl_p50_ms": sc.itl_p50_ms,
+        "itl_p95_ms": sc.itl_p95_ms,
+        "itl_p99_ms": sc.itl_p99_ms,
+        "itl_max_ms": sc.itl_max_ms,
+        "itl_samples": sc.itl_samples,
+    })
+}
+
 /// `GET /v1/1cat/status` — Live 1Cat-vLLM V2 status adhering to `1cat-status/v1` for 1Cat Studio 0.8+.
 pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Value> {
     let st = state.engine.stats();
@@ -312,6 +339,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "waiting": st.waiting_reqs,
             "inflight": state.ops.inflight(),
         },
+        "scheduler": build_scheduler_status(&st, &plan.scheduler),
         "prefix_cache": {
             "enabled": plan.enable_prefix_cache,
             "hit_tokens": st.prefix_cache_hit_tokens,

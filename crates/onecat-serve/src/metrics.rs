@@ -748,6 +748,7 @@ pub fn render_prometheus_with_serve(
             stats.prefix_cache_total_prompt_tokens,
         );
     }
+    super::metrics_spec::append_scheduler_telemetry(&mut out, &escaped, &stats.scheduler);
 
     out
 }

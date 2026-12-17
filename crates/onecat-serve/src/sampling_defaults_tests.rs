@@ -254,6 +254,7 @@ fn omitted_seed_varies_across_requests_while_explicit_seed_stays_deterministic()
         logprobs: None,
         top_logprobs: None,
         n: Some(1),
+        session_id: None,
     };
 
     let fixed_a = build_sampling_params(make_input(Some(12345)));

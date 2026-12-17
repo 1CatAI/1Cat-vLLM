@@ -549,6 +549,7 @@ impl DeepseekV41Rank {
             active_state_slots,
             layers.len(),
             num_c2_states,
+            plan.scheduler.prefix_state_vram_ratio,
         );
         let total_state_slots = active_state_slots + num_prefix_slots;
         let mut c2_partial_states = Vec::with_capacity(num_c2_states);

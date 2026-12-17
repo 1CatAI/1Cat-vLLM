@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use onecat_engine::SpecTelemetryStats;
+use onecat_engine::{SchedulerMetricsSnapshot, SpecTelemetryStats};
 
 /// Appends the speculative-decode metric family to the Prometheus exposition: draft token
 /// flow, acceptance ratio, mean wall time per verification round, the fixed-width round
@@ -86,5 +86,50 @@ pub(super) fn append_spec_telemetry(out: &mut String, escaped: &str, sp: &SpecTe
         sp.regular_decode_steps,
         sp.regular_decode_tokens,
         regular_avg_step_s,
+    );
+}
+
+/// Appends SGLang-aligned scheduler phase, preemption, queue-wait & Decode ITL Prometheus metrics.
+pub(super) fn append_scheduler_telemetry(
+    out: &mut String,
+    escaped: &str,
+    sc: &SchedulerMetricsSnapshot,
+) {
+    let pf_ratio = sc.prefill_time_share_pct / 100.0;
+    let dec_ratio = sc.decode_time_share_pct / 100.0;
+    let _ = write!(
+        out,
+        "# HELP onecat_scheduler_prefill_yields_total Cumulative prefill-to-decode yields protecting active decoder ITL.\n\
+         # TYPE onecat_scheduler_prefill_yields_total counter\n\
+         onecat_scheduler_prefill_yields_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_scheduler_preemptions_total Cumulative KV OOM sequence preemptions back to waiting queue.\n\
+         # TYPE onecat_scheduler_preemptions_total counter\n\
+         onecat_scheduler_preemptions_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_scheduler_prefill_time_share_ratio Fraction of GPU step time spent in Pure-Prefill [0..1].\n\
+         # TYPE onecat_scheduler_prefill_time_share_ratio gauge\n\
+         onecat_scheduler_prefill_time_share_ratio{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_scheduler_decode_time_share_ratio Fraction of GPU step time spent in Pure-Decode [0..1].\n\
+         # TYPE onecat_scheduler_decode_time_share_ratio gauge\n\
+         onecat_scheduler_decode_time_share_ratio{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_scheduler_queue_wait_ms Rolling scheduler admission queue-wait latency quantiles in milliseconds.\n\
+         # TYPE onecat_scheduler_queue_wait_ms gauge\n\
+         onecat_scheduler_queue_wait_ms{{model=\"{escaped}\",quantile=\"0.5\"}} {:.3}\n\
+         onecat_scheduler_queue_wait_ms{{model=\"{escaped}\",quantile=\"0.95\"}} {:.3}\n\
+         # HELP onecat_scheduler_itl_ms Rolling per-sequence inter-token decode latency quantiles in milliseconds.\n\
+         # TYPE onecat_scheduler_itl_ms gauge\n\
+         onecat_scheduler_itl_ms{{model=\"{escaped}\",quantile=\"0.5\"}} {:.3}\n\
+         onecat_scheduler_itl_ms{{model=\"{escaped}\",quantile=\"0.95\"}} {:.3}\n\
+         onecat_scheduler_itl_ms{{model=\"{escaped}\",quantile=\"0.99\"}} {:.3}\n\
+         onecat_scheduler_itl_ms{{model=\"{escaped}\",quantile=\"max\"}} {:.3}\n",
+        sc.prefill_yields,
+        sc.preemptions_total,
+        pf_ratio,
+        dec_ratio,
+        sc.queue_wait_p50_ms,
+        sc.queue_wait_p95_ms,
+        sc.itl_p50_ms,
+        sc.itl_p95_ms,
+        sc.itl_p99_ms,
+        sc.itl_max_ms,
     );
 }

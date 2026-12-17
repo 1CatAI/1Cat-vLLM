@@ -19,14 +19,16 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
     Session, SmPartition, Stream, comm as ops_comm, mem as ops_mem, stream_sync,
 };
-use onecat_plan::{ModelFamily, PrefillLanePlan};
+use onecat_plan::{ModelFamily, PrefillLanePlan, SchedulerPolicyConfig};
 use onecat_weights::LoadTimings;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
-use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
-use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr};
+use crate::scheduler::{
+    ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, PenaltyHistoryCsr,
+    SchedulerMetricsSnapshot,
+};
 
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
@@ -92,15 +94,14 @@ pub struct EngineStats {
     pub prefill_lane_tokens_prefilled: u64,
     /// Tokens in the currently executing Prefill Lane GPU chunk (`0` when lane is idle).
     pub prefill_lane_step_tokens: usize,
-    /// `true` while rank workers (Main Path or Prefill Lane) are executing a GPU forward step.
     pub gpu_step_in_flight: bool,
-    /// Total tokens in the currently active GPU forward step(s) across Main Path + Prefill Lane.
     pub gpu_step_tokens: usize,
     /// Per-tier monotonic speculative & regular-decode accounting counters (RSI-0049).
     pub spec: SpecTelemetryStats,
+    /// SGLang-aligned scheduler phase, policy, preemption, queue-wait & ITL telemetry snapshot.
+    pub scheduler: SchedulerMetricsSnapshot,
 }
 
-/// Computes per-rank pinned host HiCache byte budget from total node GiB and TP world size.
 #[inline]
 pub(super) fn hicache_per_rank_bytes(hicache_cpu_gb: f32, tp_size: usize) -> usize {
     if !hicache_cpu_gb.is_finite() || hicache_cpu_gb <= 0.0 {
@@ -109,7 +110,6 @@ pub(super) fn hicache_per_rank_bytes(hicache_cpu_gb: f32, tp_size: usize) -> usi
     ((hicache_cpu_gb as f64) * (1024.0 * 1024.0 * 1024.0) / (tp_size.max(1) as f64)) as usize
 }
 
-/// Effective per-block byte accounting shared by `L2HostHiCache` & `RankHiCacheHost`.
 #[inline]
 pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> usize {
     if kv_bpb == 0 {
@@ -137,6 +137,7 @@ pub(super) struct SchedulerRebuildConfig {
     pub(super) dcp_size: usize,
     pub(super) eos_token_ids: Vec<i32>,
     pub(super) prefill_lane: Option<PrefillLanePlan>,
+    pub(super) scheduler_policy: SchedulerPolicyConfig,
 }
 
 impl SchedulerRebuildConfig {
@@ -178,6 +179,7 @@ impl SchedulerRebuildConfig {
                 .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
                 .with_sparse_checkpoint_policy(policy);
         }
+        scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
         let per_rank_bytes = hicache_per_rank_bytes(self.hicache_cpu_gb, self.tp_size);
         let eff_bpb =
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
@@ -574,7 +576,6 @@ pub(crate) struct SharedState {
     pub radix_digest_hashes: Arc<RwLock<Vec<u64>>>,
 }
 
-/// Alias for `SharedState` exposed for cross-track live radix digest inspection.
 #[allow(dead_code)]
 pub(crate) type EngineShared = SharedState;
 
@@ -688,7 +689,7 @@ impl LoopMetrics {
             scheduler.prefix_cache_hits(),
             scheduler.prefix_cache_lookups(),
         );
-        let refresh_digest = digest_key != self.last_digest_key;
+        let refresh = digest_key != self.last_digest_key;
         update_stats(
             shared,
             scheduler,
@@ -700,9 +701,9 @@ impl LoopMetrics {
             self.total_mtp_rounds,
             self.total_mtp_accepted,
             &self.spec,
-            refresh_digest,
+            refresh,
         );
-        if refresh_digest {
+        if refresh {
             self.last_digest_key = digest_key;
         }
         self.last_published_running = scheduler
@@ -791,6 +792,7 @@ pub(super) fn update_stats(
     st.prefill_lane_step_tokens = lane_toks;
     st.gpu_step_tokens = gpu_toks;
     st.gpu_step_in_flight = gpu_toks > 0;
+    st.scheduler = scheduler.scheduler_telemetry();
     drop(st);
     if refresh_digest {
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(64);

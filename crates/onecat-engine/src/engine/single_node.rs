@@ -614,6 +614,7 @@ pub(super) fn coordinator_loop(
                 }
                 let round_s = cur.started_at.elapsed().as_secs_f64();
                 let round_us = (round_s.max(0.0) * 1_000_000.0).round() as u64;
+                scheduler.observe_step_timing(true, round_us);
                 metrics.total_completion_tokens += commit_stats.decode_tokens as u64;
                 metrics.total_mtp_rounds += commit_stats.mtp_rounds as u64;
                 metrics.total_mtp_accepted += commit_stats.mtp_accepted_tokens as u64;

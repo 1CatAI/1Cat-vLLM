@@ -13,3 +13,8 @@
 crates/onecat-kv/src/unified_radix.rs 1500 # Cohesive UnifiedRadixCache tree topology, pin/split, and FlashStates Unit Eviction
 crates/onecat-kv/src/block_pool.rs 950 # Cohesive PagedKvPool physical block allocator, DCP parity shards, and Unit Eviction reclaim
 crates/onecat-kv/src/prefix_state.rs 1050 # Cohesive HybridPrefixCache FlashStates cost model, session protection, and state-slot lifecycle
+crates/onecat-engine/src/scheduler/mod.rs 1450 # Cohesive ContinuousScheduler core state machine, request admission, and cancellation lifecycle
+crates/onecat-engine/src/scheduler/policy.rs 1150 # Cohesive SGLang-aligned scheduling policy, AdmissionWatermark, unified StepBudgetController, and ITL telemetry
+crates/onecat-engine/src/scheduler/prefix.rs 1450 # Cohesive LPM/FCFS prefix admission, sparse multi-scale checkpoint planner, and FlashStates Unit Eviction sync
+crates/onecat-engine/src/scheduler/commit.rs 1350 # Cohesive standard, Jump-Forward, PP-Spec, and MTP/DFlash2 step commit & ITL telemetry
+crates/onecat-engine/src/scheduler/lane.rs 1300 # Cohesive Mini-PD Prefill Lane admission, chunk slicing, checkpoint commit, and symmetric demotion

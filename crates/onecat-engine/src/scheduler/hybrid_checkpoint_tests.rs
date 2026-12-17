@@ -7,9 +7,7 @@ use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
-use super::hybrid_checkpoint::{
-    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, plan_multiscale_boundaries,
-};
+use super::prefix::{DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, plan_multiscale_boundaries};
 use super::{ContinuousScheduler, ScheduledWork};
 use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 

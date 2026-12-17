@@ -45,6 +45,7 @@ use crate::parsers::{
     collect_parsed_events,
 };
 use crate::responses_stream::stream_responses_sse;
+use crate::sampling_defaults::hash_session_key;
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
 use crate::vision_input;
@@ -520,6 +521,7 @@ pub async fn responses_handler(
             max_tokens,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
             seed: req.seed,
+            session_id: hash_session_key(req.user.as_deref()),
             ..Default::default()
         },
     );
