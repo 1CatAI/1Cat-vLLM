@@ -269,3 +269,52 @@ fn omitted_seed_varies_across_requests_while_explicit_seed_stays_deterministic()
         "omitted seed must not collapse to a constant default across requests"
     );
 }
+
+#[test]
+fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
+    use crate::anthropic_types::AnthropicThinkingConfig;
+    use crate::openai_types::ChatCompletionRequest;
+
+    for field in [
+        "thinking_token_budget",
+        "thinking_budget",
+        "max_thinking_tokens",
+    ] {
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"{field}":64}}"#);
+        let req: ChatCompletionRequest = serde_json::from_str(&body).unwrap();
+        assert_eq!(req.thinking_token_budget, Some(64), "field={field}");
+        assert_eq!(
+            resolve_openai_thinking_controls(req.enable_thinking, req.thinking_token_budget, None),
+            (None, Some(64))
+        );
+    }
+
+    // Zero budget without explicit enable_thinking disables thinking cleanly.
+    assert_eq!(
+        resolve_openai_thinking_controls(None, Some(0), None),
+        (Some(false), None)
+    );
+    // Explicit enable_thinking=false suppresses any budget.
+    assert_eq!(
+        resolve_openai_thinking_controls(Some(false), Some(128), None),
+        (Some(false), None)
+    );
+    // Anthropic-style `thinking` object also works on OpenAI chat completions.
+    let th = AnthropicThinkingConfig {
+        kind: "enabled".to_string(),
+        budget_tokens: Some(48),
+    };
+    assert_eq!(
+        resolve_openai_thinking_controls(None, None, Some(&th)),
+        (Some(true), Some(48))
+    );
+    // `wrap_thinking_budget` forces close tag at the budget boundary.
+    let wrapped = wrap_thinking_budget(None, Some(2), Some((9, "</think>")), None, true)
+        .expect("budget mask must wrap when close token exists");
+    assert!(wrapped.allowed_token_bitmask("step0", 16).is_none());
+    assert!(wrapped.allowed_token_bitmask("step1", 16).is_none());
+    assert_eq!(
+        wrapped.allowed_token_bitmask("step2", 16).as_deref(),
+        Some(&[1u32 << 9][..])
+    );
+}
