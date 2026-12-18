@@ -476,6 +476,10 @@ impl ContinuousScheduler {
         } else {
             ((prompt_len as i32) + spec.req.mrope_position_delta).max(0)
         };
+        // PD-imported sequences have no local waiting history; stamp a fresh arrival cycle so
+        // `(priority, arrival_cycle)` ordering stays well-defined if they are preempted later.
+        let arrival_cycle = self.enqueue_seq;
+        self.enqueue_seq += 1;
         let mut seq = ActiveSequence {
             req: spec.req,
             gdn_slot: state_slot,
@@ -492,6 +496,7 @@ impl ContinuousScheduler {
             prompt_processed: prompt_len,
             initial_uncached_tokens: prompt_len.saturating_sub(reserved.cached_tokens),
             admitted_at: now,
+            arrival_cycle,
             last_token_at: Some(now),
             kv_len: prompt_len,
             mtp_ready: false,
@@ -636,6 +641,7 @@ mod tests {
                 },
                 token_mask: None,
                 prefix_leader_id: None,
+                priority: 0,
                 cancel: CancellationToken::new(),
                 tx,
             },

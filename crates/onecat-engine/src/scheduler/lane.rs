@@ -22,6 +22,9 @@ use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
 /// a logical GDN slot, and an optional MTP slot until `[0 .. target_lane_tokens)` finish on lane.
 pub(super) struct LaneJob {
     pub(super) req: GenerateRequest,
+    /// First-enqueue arrival cycle carried through waiting -> lane transitions; the
+    /// `--schedule-policy priority` tie-break key is `(priority, arrival_cycle)`.
+    pub(super) arrival_cycle: u64,
     pub(super) gdn_slot: i32,
     pub(super) mtp_slot: i32,
     pub(super) needs_gdn_reset: bool,
@@ -100,6 +103,7 @@ impl ContinuousScheduler {
         self.waiting.push_front(WaitingRequest {
             req: job.req,
             enqueued_at_cycle: cycle,
+            arrival_cycle: job.arrival_cycle,
             enqueued_at: Instant::now(),
             wait_steps: self.lpm_max_wait_steps,
             bypassed_by_long: false,
@@ -250,6 +254,7 @@ impl ContinuousScheduler {
             prompt_processed: job.computed_tokens,
             initial_uncached_tokens,
             admitted_at: Instant::now(),
+            arrival_cycle: job.arrival_cycle,
             last_token_at: None,
             kv_len: job.computed_tokens,
             mtp_ready: false,
@@ -363,6 +368,40 @@ impl ContinuousScheduler {
                 || new_blocks <= free.saturating_sub(self.kv_pool.radix_evictable_blocks()))
     }
 
+    /// Under `--schedule-policy priority`, returns the waiting index of the highest-precedence
+    /// lane candidate — the smallest `(priority, arrival_cycle)` among long pure-text prompts
+    /// not blocked on a prefix leader — when it fits the lane KV budget. `None` means either no
+    /// candidate exists or the top candidate cannot be admitted, in which case lower-precedence
+    /// candidates must not jump ahead of it (head-of-line blocking, mirroring
+    /// `select_next_waiting_idx`). Entries the lane never serves (short / vision / LoRA /
+    /// prefix-leader-blocked) are skipped without blocking, so a top-precedence long prompt
+    /// waiting on the lane always gets its own admission attempt.
+    /// Candidacy is decided by length only: a top-precedence long prompt that is mostly cached
+    /// (or has an L2 hit) never fits the lane, so the lane idles until the main path admits it.
+    fn next_priority_lane_candidate_idx(
+        &self,
+        plan: &PrefillLanePlan,
+        headroom_blocks: usize,
+    ) -> Option<usize> {
+        let mut best: Option<(usize, (i32, u64))> = None;
+        for (idx, w) in self.waiting.iter().enumerate() {
+            let is_candidate = !self.is_waiting_on_prefix_leader(w)
+                && Self::is_pure_text_lane_candidate(&w.req)
+                && plan.should_offload(w.req.prompt_tokens.len());
+            if !is_candidate {
+                continue;
+            }
+            let key = (w.req.priority, w.arrival_cycle);
+            if best.is_none_or(|(_, best_key)| key < best_key) {
+                best = Some((idx, key));
+            }
+        }
+        let (idx, _) = best?;
+        let w = &self.waiting[idx];
+        self.lane_prefix_fits(&w.req, plan, headroom_blocks)
+            .then_some(idx)
+    }
+
     /// Scans `waiting` for eligible long pure-text prompts and admits them into `WaitingForLane`.
     pub fn try_admit_to_lane(&mut self) -> usize {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
@@ -382,6 +421,7 @@ impl ContinuousScheduler {
         }
         self.sync_hybrid_evictions();
         let (bs, prefill_chunk) = (self.kv_pool.block_size().max(1), self.prefill_chunk);
+        let priority_mode = self.policy.schedule_policy() == super::SchedulePolicy::Priority;
         let (mut admitted, mut idx) = (0usize, 0usize);
 
         while idx < self.waiting.len() && self.lane.jobs.len() < plan.max_concurrent_jobs {
@@ -401,17 +441,31 @@ impl ContinuousScheduler {
                 break;
             }
             let headroom_blocks = short_blocks.unwrap_or(self.running.len());
-            let w = &self.waiting[idx];
-            let req = &w.req;
-            let eligible = !self.is_waiting_on_prefix_leader(w)
-                && Self::is_pure_text_lane_candidate(req)
-                && self.lane_prefix_fits(req, &plan, headroom_blocks);
+            let cand_idx = if priority_mode {
+                match self.next_priority_lane_candidate_idx(&plan, headroom_blocks) {
+                    Some(ci) => ci,
+                    None => break,
+                }
+            } else {
+                idx
+            };
+            let eligible = if priority_mode {
+                true
+            } else {
+                let w = &self.waiting[cand_idx];
+                let ok = !self.is_waiting_on_prefix_leader(w)
+                    && Self::is_pure_text_lane_candidate(&w.req)
+                    && self.lane_prefix_fits(&w.req, &plan, headroom_blocks);
+                if !ok {
+                    idx += 1;
+                }
+                ok
+            };
             if !eligible {
-                idx += 1;
                 continue;
             }
 
-            let Some(entry) = self.waiting.remove(idx) else {
+            let Some(entry) = self.waiting.remove(cand_idx) else {
                 break;
             };
             let seq_id = entry.req.id;
@@ -425,7 +479,10 @@ impl ContinuousScheduler {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(seq_id, error = %e, "Prefill Lane failed to register KV prefix");
-                    self.waiting.insert(idx, entry);
+                    self.waiting.insert(cand_idx, entry);
+                    if priority_mode {
+                        break;
+                    }
                     idx += 1;
                     continue;
                 }
@@ -437,13 +494,16 @@ impl ContinuousScheduler {
                     .is_err()
             {
                 self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
-                self.waiting.insert(idx, entry);
+                self.waiting.insert(cand_idx, entry);
+                if priority_mode {
+                    break;
+                }
                 idx += 1;
                 continue;
             }
             let Some(gdn_slot) = self.free_gdn_slots.pop_front() else {
                 self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
-                self.waiting.insert(idx, entry);
+                self.waiting.insert(cand_idx, entry);
                 break;
             };
             let mtp_slot = if self.mtp_steps > 0 && !Self::supports_spec_request(&entry.req) {
@@ -464,6 +524,7 @@ impl ContinuousScheduler {
             let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
+                arrival_cycle: entry.arrival_cycle,
                 gdn_slot,
                 mtp_slot,
                 needs_gdn_reset: pfx.needs_gdn_reset,
@@ -946,6 +1007,7 @@ impl ContinuousScheduler {
                         self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
                     self.lane.jobs.push(LaneJob {
                         req: seq.req,
+                        arrival_cycle: seq.arrival_cycle,
                         gdn_slot: seq.gdn_slot,
                         mtp_slot: seq.mtp_slot,
                         needs_gdn_reset: seq.needs_gdn_reset,

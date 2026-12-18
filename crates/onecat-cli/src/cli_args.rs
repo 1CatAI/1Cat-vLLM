@@ -12,7 +12,8 @@ use onecat_plan::{
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct SchedulerCliArgs {
-    /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default) or `fcfs`.
+    /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default), `fcfs`, or
+    /// `priority` (per-request `priority` field on /v1/{chat/completions,completions}; lower first).
     #[arg(long, default_value = "lpm")]
     pub(crate) schedule_policy: String,
     /// Prefix state-checkpoint eviction policy: `state_cost` (FlashStates, default) or `lru`.

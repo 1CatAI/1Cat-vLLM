@@ -13,7 +13,7 @@ use onecat_plan::SchedulePolicyKind;
 
 use super::{ActiveSequence, ContinuousScheduler, GenerateRequest, ScheduledWork};
 
-/// Waiting-queue request ordering policy (`--schedule-policy lpm|fcfs`).
+/// Waiting-queue request ordering policy (`--schedule-policy lpm|fcfs|priority`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SchedulePolicy {
     /// SGLang Longest Prefix Match (L1 > L2 warm > cold, shorter uncached tie-break, anti-starvation).
@@ -21,6 +21,8 @@ pub enum SchedulePolicy {
     Lpm,
     /// Strict First-Come First-Served ordering (skips RadixTree LPM reordering).
     Fcfs,
+    /// Per-request integer `priority` ordering (lower value = higher precedence).
+    Priority,
 }
 
 impl SchedulePolicy {
@@ -29,6 +31,7 @@ impl SchedulePolicy {
         match self {
             Self::Lpm => "lpm",
             Self::Fcfs => "fcfs",
+            Self::Priority => "priority",
         }
     }
 }
@@ -38,6 +41,7 @@ impl From<SchedulePolicyKind> for SchedulePolicy {
         match kind {
             SchedulePolicyKind::Lpm => Self::Lpm,
             SchedulePolicyKind::Fcfs => Self::Fcfs,
+            SchedulePolicyKind::Priority => Self::Priority,
         }
     }
 }
@@ -719,6 +723,28 @@ pub(super) fn order_prefill_indices(
         let age_b = now.saturating_duration_since(sb.admitted_at).as_secs_f64();
         aging_srpt_score(rem_a, age_a)
             .total_cmp(&aging_srpt_score(rem_b, age_b))
+            .then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
+/// Returns indices of prefilling sequences ordered by `(priority, arrival_cycle)` for
+/// `--schedule-policy priority`: smaller `priority` values prefill first, ties keep first-enqueue
+/// arrival order (`arrival_cycle`, then running-vec position), and Aging-SRPT reordering is
+/// skipped.
+pub(super) fn order_prefill_indices_by_priority(running: &[ActiveSequence]) -> Vec<usize> {
+    let mut indices: Vec<usize> = running
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| s.is_prefilling().then_some(idx))
+        .collect();
+    indices.sort_by(|&a, &b| {
+        let sa = &running[a];
+        let sb = &running[b];
+        sa.req
+            .priority
+            .cmp(&sb.req.priority)
+            .then_with(|| sa.arrival_cycle.cmp(&sb.arrival_cycle))
             .then_with(|| a.cmp(&b))
     });
     indices

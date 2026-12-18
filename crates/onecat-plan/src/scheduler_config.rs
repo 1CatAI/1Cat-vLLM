@@ -16,6 +16,9 @@ pub enum SchedulePolicyKind {
     Lpm,
     /// Strict First-Come First-Served queue ordering (skips RadixTree LPM reordering).
     Fcfs,
+    /// Per-request integer `priority` ordering (lower value = higher precedence, arrival-order
+    /// tie-break); ignored by `lpm` / `fcfs`.
+    Priority,
 }
 
 impl SchedulePolicyKind {
@@ -23,6 +26,7 @@ impl SchedulePolicyKind {
         match self {
             Self::Lpm => "lpm",
             Self::Fcfs => "fcfs",
+            Self::Priority => "priority",
         }
     }
 
@@ -30,7 +34,10 @@ impl SchedulePolicyKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "lpm" | "longest_prefix_match" => Ok(Self::Lpm),
             "fcfs" | "fifo" => Ok(Self::Fcfs),
-            other => bail!("invalid --schedule-policy '{other}' (expected 'lpm' or 'fcfs')"),
+            "priority" => Ok(Self::Priority),
+            other => {
+                bail!("invalid --schedule-policy '{other}' (expected 'lpm', 'fcfs', or 'priority')")
+            }
         }
     }
 }
@@ -241,6 +248,11 @@ mod tests {
             SchedulePolicyKind::parse_str("fcfs").unwrap(),
             SchedulePolicyKind::Fcfs
         );
+        assert_eq!(
+            SchedulePolicyKind::parse_str("priority").unwrap(),
+            SchedulePolicyKind::Priority
+        );
+        assert_eq!(SchedulePolicyKind::Priority.as_str(), "priority");
         assert!(SchedulePolicyKind::parse_str("random").is_err());
 
         assert_eq!(

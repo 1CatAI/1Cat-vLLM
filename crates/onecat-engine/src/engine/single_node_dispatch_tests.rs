@@ -68,6 +68,7 @@ fn push_greedy_req(
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx,
     });

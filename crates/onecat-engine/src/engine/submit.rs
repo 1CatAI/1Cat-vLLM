@@ -136,6 +136,7 @@ impl OnecatEngine {
                     sampling,
                     token_mask: None,
                     prefix_leader_id: None,
+                    priority: 0,
                     cancel: cancel.clone(),
                     tx,
                 });
@@ -246,6 +247,7 @@ impl OnecatEngine {
             sampling,
             token_mask,
             prefix_leader_id: None,
+            priority: 0,
             cancel: cancel.clone(),
             tx,
         };
@@ -259,7 +261,10 @@ impl OnecatEngine {
     /// LoRA inputs under one incoming-queue lock and one coordinator wakeup. Choice `0` acts as
     /// the co-prefill leader (`prefix_leader_id: None`), while choices `1..n` carry
     /// `prefix_leader_id: Some(leader_id)` so cold `n > 1` prompts prefill the shared prefix once
-    /// and branch read-only into independent tails and sampling seeds.
+    /// and branch read-only into independent tails and sampling seeds. `priority` is the
+    /// scheduler precedence (lower = higher priority; only honored under `--schedule-policy
+    /// priority`).
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_choices_with_lora(
         &self,
         prompt_tokens: Vec<i32>,
@@ -267,6 +272,7 @@ impl OnecatEngine {
         mrope_positions: Option<Vec<[i32; 3]>>,
         mrope_position_delta: i32,
         lora_adapter: Option<LoraAdapter>,
+        priority: i32,
         choices: Vec<PromptChoiceSpec>,
     ) -> Vec<GenerationHandle> {
         let total = choices.len();
@@ -296,6 +302,7 @@ impl OnecatEngine {
             mrope_positions,
             mrope_position_delta,
             lora_adapter,
+            priority,
             choices,
             &mut reqs,
             &mut handles,
@@ -307,11 +314,14 @@ impl OnecatEngine {
     /// Atomically submits multiple text prompts (each with `n >= 1` sibling choices) under ONE
     /// `shared.incoming` lock and ONE coordinator wakeup (`RSI-0080`), matching `submit_batch`
     /// atomicity for multi-prompt `/v1/completions` HTTP requests so the coordinator cannot wake
-    /// mid-loop and split one client batch across staggered prefill/decode steps.
+    /// mid-loop and split one client batch across staggered prefill/decode steps. `priority` is
+    /// the scheduler precedence for every prompt in the batch (lower = higher priority; only
+    /// honored under `--schedule-policy priority`).
     pub fn submit_prompt_batch_with_lora(
         &self,
         prompts: Vec<(Vec<i32>, Vec<PromptChoiceSpec>)>,
         lora_adapter: Option<LoraAdapter>,
+        priority: i32,
     ) -> Vec<GenerationHandle> {
         let total: usize = prompts.iter().map(|(_, choices)| choices.len()).sum();
         let mut handles = Vec::with_capacity(total);
@@ -350,6 +360,7 @@ impl OnecatEngine {
                 None,
                 0,
                 prompt_lora,
+                priority,
                 choices,
                 &mut reqs,
                 &mut handles,
@@ -384,6 +395,7 @@ fn build_prompt_choice_reqs_into(
     mrope_positions: Option<Vec<[i32; 3]>>,
     mrope_position_delta: i32,
     lora_adapter: Option<LoraAdapter>,
+    priority: i32,
     choices: Vec<PromptChoiceSpec>,
     reqs: &mut Vec<GenerateRequest>,
     handles: &mut Vec<GenerationHandle>,
@@ -428,6 +440,7 @@ fn build_prompt_choice_reqs_into(
             sampling,
             token_mask,
             prefix_leader_id,
+            priority,
             cancel: cancel.clone(),
             tx,
         });
@@ -519,6 +532,7 @@ mod tests {
                 sampling: SamplingParams::default(),
                 token_mask: None,
                 prefix_leader_id: leader,
+                priority: 0,
                 cancel: CancellationToken::new(),
                 tx,
             },
@@ -573,6 +587,7 @@ mod tests {
                 None,
                 0,
                 None,
+                0,
                 choices,
                 &mut reqs,
                 &mut handles,

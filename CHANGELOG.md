@@ -6,6 +6,12 @@ All notable changes to **1CatRT** (Pure-Rust 2024 + AOT SM70 CUDA 12.8, formerly
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Priority Scheduling**: `--schedule-policy priority` waiting-queue ordering and the per-request `priority` field (lower value = higher precedence, arrival-order tie-break; `lpm`/`fcfs` behavior unchanged).
+
 ## [2.0.0] — 2026-12-18 · 1CatRT Native SM70 Release (C ABI `20302`)
 
 First official release of the pure-Rust 2024 + ahead-of-time SM70 CUDA 12.8 engine (`onecat` + `lib1cat_sm70.so`, 335 C ABI symbols, 130 checked struct layouts, zero Python/PyTorch runtime).

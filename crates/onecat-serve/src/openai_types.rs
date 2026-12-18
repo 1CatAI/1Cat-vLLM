@@ -160,6 +160,7 @@ pub struct ChatCompletionRequest {
     pub user: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    pub priority: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -256,6 +257,7 @@ pub struct CompletionRequest {
     pub user: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    pub priority: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

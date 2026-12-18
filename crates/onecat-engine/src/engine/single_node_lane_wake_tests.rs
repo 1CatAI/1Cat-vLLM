@@ -275,6 +275,7 @@ fn coordinator_lane_only_two_stream_completes_without_poll_bubble() {
                 },
                 token_mask: None,
                 prefix_leader_id: None,
+                priority: 0,
                 cancel: CancellationToken::new(),
                 tx,
             });
@@ -507,6 +508,7 @@ fn rsi0084_inflight_prefill_not_demoted_or_aborted_in_phase_b() {
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         };

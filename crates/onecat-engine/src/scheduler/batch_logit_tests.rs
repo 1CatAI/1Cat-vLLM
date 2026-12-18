@@ -22,6 +22,7 @@ fn make_req(id: u64, len: usize) -> (GenerateRequest, mpsc::UnboundedReceiver<To
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx,
     };

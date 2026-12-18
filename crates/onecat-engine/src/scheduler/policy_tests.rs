@@ -9,7 +9,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::request::{CancellationToken, GenerateRequest, SamplingParams};
+use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
 fn test_tokenizer() -> Tokenizer {
     let entries: Vec<String> = (0..64u32).map(|i| format!("\"t{i}\":{i}")).collect();
@@ -33,6 +33,7 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
             sampling: SamplingParams::default(),
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         },
@@ -50,6 +51,7 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
         prompt_processed: processed,
         initial_uncached_tokens: prompt_len.saturating_sub(processed),
         admitted_at,
+        arrival_cycle: 0,
         last_token_at: None,
         kv_len: processed,
         mtp_ready: false,
@@ -75,9 +77,41 @@ fn make_req(id: u64, prompt: Vec<i32>, max_tokens: usize) -> GenerateRequest {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx,
     }
+}
+
+/// Builds a request carrying an explicit scheduler `priority`; the caller must keep the
+/// returned receiver alive so `admit_waiting()` does not treat the closed channel as cancelled.
+fn make_priority_req(
+    id: u64,
+    priority: i32,
+    prompt: Vec<i32>,
+    max_tokens: usize,
+) -> (GenerateRequest, mpsc::UnboundedReceiver<TokenOutput>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (
+        GenerateRequest {
+            lora_adapter: None,
+            id,
+            prompt_tokens: prompt,
+            vision_images: Vec::new(),
+            mrope_positions: None,
+            mrope_position_delta: 0,
+            sampling: SamplingParams {
+                max_tokens,
+                ..SamplingParams::default()
+            },
+            token_mask: None,
+            prefix_leader_id: None,
+            priority,
+            cancel: CancellationToken::new(),
+            tx,
+        },
+        rx,
+    )
 }
 
 #[test]
@@ -245,6 +279,7 @@ fn pp_prefill_tail_reserve_packs_eight_concurrent_16k_tails_together() {
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         });
@@ -303,6 +338,7 @@ fn pp_prefill_tail_reserve_never_starves_high_concurrency_or_staggered_arrivals(
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         });
@@ -347,6 +383,7 @@ fn pp_prefill_tail_reserve_never_starves_high_concurrency_or_staggered_arrivals(
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         });
@@ -396,6 +433,7 @@ fn supports_spec_request_accepts_top_k_gt_64_without_batch_split() {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx,
     };
@@ -429,6 +467,7 @@ fn schedule_policy_fcfs_preserves_arrival_order_while_lpm_prioritizes_prefix_hit
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx: tx0,
         });
@@ -452,6 +491,7 @@ fn schedule_policy_fcfs_preserves_arrival_order_while_lpm_prioritizes_prefix_hit
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx: tx2,
         });
@@ -468,6 +508,7 @@ fn schedule_policy_fcfs_preserves_arrival_order_while_lpm_prioritizes_prefix_hit
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx: tx3,
         });
@@ -509,6 +550,7 @@ fn admission_watermark_reserves_kv_headroom_for_active_decoders() {
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx: tx1,
         });
@@ -533,6 +575,7 @@ fn admission_watermark_reserves_kv_headroom_for_active_decoders() {
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx: tx2,
         });
@@ -566,6 +609,7 @@ fn scheduler_telemetry_tracks_phase_shares_itl_and_preemptions() {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx,
     });
@@ -588,4 +632,166 @@ fn scheduler_telemetry_tracks_phase_shares_itl_and_preemptions() {
     assert_eq!(snap.itl_samples, 3);
     assert!(snap.itl_p50_ms >= 0.0 && snap.itl_max_ms >= snap.itl_p50_ms);
     let _ = make_req(99, vec![1; 4], 1);
+}
+
+#[test]
+fn schedule_policy_priority_admits_smaller_priority_value_first() {
+    let kv = PagedKvPool::new(256, 16, false);
+    let mut sched = ContinuousScheduler::new(kv, 8, 1, 1024, 2048, false, 0, 0, vec![63])
+        .with_schedule_policy(SchedulePolicy::Priority);
+    // Enqueue low-precedence (priority=5) first, then high-precedence (priority=1).
+    let (req1, _rx1) = make_priority_req(1, 5, vec![7; 8], 4);
+    sched.enqueue(req1);
+    let (req2, _rx2) = make_priority_req(2, 1, vec![7; 8], 4);
+    sched.enqueue(req2);
+    let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+        panic!("expected scheduled step");
+    };
+    assert_eq!(step.seqs.len(), 1);
+    assert_eq!(
+        step.seqs[0].seq_id, 2,
+        "priority=1 must be admitted before the earlier-enqueued priority=5 request"
+    );
+}
+
+#[test]
+fn schedule_policy_priority_keeps_first_come_first_served_within_equal_priority() {
+    let kv = PagedKvPool::new(256, 16, false);
+    let mut sched = ContinuousScheduler::new(kv, 8, 1, 1024, 2048, false, 0, 0, vec![63])
+        .with_schedule_policy(SchedulePolicy::Priority);
+    // Equal priority degrades to arrival order (enqueued_at_cycle tie-break).
+    let (req1, _rx1) = make_priority_req(1, 3, vec![7; 8], 4);
+    sched.enqueue(req1);
+    let (req2, _rx2) = make_priority_req(2, 3, vec![7; 8], 4);
+    sched.enqueue(req2);
+    let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+        panic!("expected scheduled step");
+    };
+    assert_eq!(step.seqs.len(), 1);
+    assert_eq!(
+        step.seqs[0].seq_id, 1,
+        "equal priority must preserve arrival order (seq 1 enqueued first)"
+    );
+}
+
+#[test]
+fn order_prefill_indices_by_priority_sorts_by_priority_then_arrival() {
+    let t0 = Instant::now();
+    // Seq 30 arrived first overall (arrival_cycle 0) but carries priority=5; seq 20/40
+    // (priority=1) arrived later with higher arrival cycles.
+    let mut s10 = make_seq(10, 32, 0, t0 + Duration::from_secs(2));
+    s10.req.priority = 5;
+    s10.arrival_cycle = 2;
+    let mut s20 = make_seq(20, 32, 0, t0 + Duration::from_secs(1));
+    s20.req.priority = 1;
+    s20.arrival_cycle = 1;
+    let mut s30 = make_seq(30, 32, 0, t0);
+    s30.req.priority = 5;
+    s30.arrival_cycle = 0;
+    let mut s40 = make_seq(40, 32, 0, t0 + Duration::from_secs(3));
+    s40.req.priority = 1;
+    s40.arrival_cycle = 3;
+    // Seq 50 already finished prefilling and must be excluded from the ordering.
+    let running = vec![s10, s20, s30, s40, make_seq(50, 32, 32, t0)];
+    assert_eq!(
+        order_prefill_indices_by_priority(&running),
+        vec![1, 3, 2, 0],
+        "smaller priority values prefill first; equal priority keeps arrival order (seq 20 before 40, seq 30 before 10)"
+    );
+}
+
+#[test]
+fn schedule_policy_lpm_ignores_request_priority_field() {
+    let kv = PagedKvPool::new(256, 16, false);
+    // Default LPM policy: the per-request `priority` field must have zero effect.
+    let mut sched = ContinuousScheduler::new(kv, 8, 1, 1024, 2048, false, 0, 0, vec![63])
+        .with_schedule_policy(SchedulePolicy::Lpm);
+    let (req1, _rx1) = make_priority_req(1, 5, vec![7; 8], 4);
+    sched.enqueue(req1);
+    let (req2, _rx2) = make_priority_req(2, 1, vec![7; 8], 4);
+    sched.enqueue(req2);
+    let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+        panic!("expected scheduled step");
+    };
+    assert_eq!(step.seqs.len(), 1);
+    assert_eq!(
+        step.seqs[0].seq_id, 1,
+        "lpm must admit by FIFO despite the lower priority number on seq 2"
+    );
+}
+
+#[test]
+fn schedule_policy_priority_preempts_largest_priority_value_victim() {
+    let tok = test_tokenizer();
+    // 3 blocks * 4 tokens = 12 slots. Seq 1 (priority=7) prefills and starts decoding;
+    // seq 2 (priority=0) is admitted later so it is the most recently added sequence.
+    // Both decode steps each need 1 extra block, but only 1 is free -> KV pressure forces
+    // a preemption. The priority victim is the largest priority value (seq 1), NOT the
+    // newest sequence (seq 2), and seq 1 must keep priority=7 when requeued.
+    let kv = PagedKvPool::new(3, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 4, 2, 32, 64, false, 0, 0, vec![127])
+        .with_schedule_policy(SchedulePolicy::Priority);
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    sched.enqueue(GenerateRequest {
+        lora_adapter: None,
+        id: 1,
+        prompt_tokens: vec![1, 2, 3, 4],
+        vision_images: Vec::new(),
+        mrope_positions: None,
+        mrope_position_delta: 0,
+        sampling: SamplingParams {
+            max_tokens: 8,
+            ..SamplingParams::default()
+        },
+        token_mask: None,
+        prefix_leader_id: None,
+        priority: 7,
+        cancel: CancellationToken::new(),
+        tx: tx1,
+    });
+    let Some(ScheduledWork::Standard(step1)) = sched.schedule_next() else {
+        panic!("expected seq 1 prefill");
+    };
+    assert_eq!(step1.seqs[0].seq_id, 1);
+    sched.commit_step(&step1, &[10], &tok);
+    assert_eq!(sched.running_count(), 1);
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    sched.enqueue(GenerateRequest {
+        lora_adapter: None,
+        id: 2,
+        prompt_tokens: vec![5, 6, 7, 8],
+        vision_images: Vec::new(),
+        mrope_positions: None,
+        mrope_position_delta: 0,
+        sampling: SamplingParams {
+            max_tokens: 8,
+            ..SamplingParams::default()
+        },
+        token_mask: None,
+        prefix_leader_id: None,
+        priority: 0,
+        cancel: CancellationToken::new(),
+        tx: tx2,
+    });
+    let Some(ScheduledWork::Standard(step2)) = sched.schedule_next() else {
+        panic!("expected seq 2 prefill");
+    };
+    assert_eq!(step2.seqs[0].seq_id, 2);
+    sched.commit_step(&step2, &[20], &tok);
+
+    let Some(ScheduledWork::Standard(decode)) = sched.schedule_next() else {
+        panic!("expected decode step after preemption");
+    };
+    assert_eq!(decode.seqs.len(), 1);
+    assert_eq!(
+        decode.seqs[0].seq_id, 2,
+        "KV-pressure preemption must sacrifice the largest priority value (seq 1), not the newest sequence"
+    );
+    assert_eq!(sched.waiting_count(), 1);
+    assert_eq!(sched.waiting[0].req.id, 1);
+    assert_eq!(
+        sched.waiting[0].req.priority, 7,
+        "preempted sequence must retain its original priority when requeued"
+    );
 }

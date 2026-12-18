@@ -322,6 +322,8 @@ impl PdOrchestrator {
             sampling: req.sampling.to_prefill_params(),
             token_mask,
             prefix_leader_id: None,
+            // PD wire protocol does not carry per-request scheduling priority yet.
+            priority: 0,
             cancel: cancel.clone(),
             tx,
         };

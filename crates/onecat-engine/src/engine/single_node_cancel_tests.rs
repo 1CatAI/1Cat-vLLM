@@ -71,6 +71,7 @@ fn push_cancelable_req(
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: cancel.clone(),
             tx,
         });
@@ -105,6 +106,7 @@ fn commit_aborted_step_reclaims_uncommitted_kv_and_preserves_prior_chunks() {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: cancel_a.clone(),
         tx: tx_a,
     });
@@ -135,6 +137,7 @@ fn commit_aborted_step_reclaims_uncommitted_kv_and_preserves_prior_chunks() {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: cancel_b.clone(),
         tx: tx_b,
     });
@@ -174,6 +177,7 @@ fn commit_aborted_step_reclaims_uncommitted_kv_and_preserves_prior_chunks() {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx: tx_c,
     });
@@ -644,6 +648,7 @@ fn rsi_0028_hybrid_gdn_adoption_requires_planned_checkpoint() {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx: tx1,
     });
@@ -664,6 +669,7 @@ fn rsi_0028_hybrid_gdn_adoption_requires_planned_checkpoint() {
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx: tx2,
     };

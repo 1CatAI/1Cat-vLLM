@@ -59,13 +59,17 @@ impl ContinuousScheduler {
             self.policy.clear_pp_tail_hold();
         }
 
-        let prefill_order = super::policy::order_prefill_indices(
-            &self.running,
-            std::time::Instant::now(),
-            hold_tails
-                || self.policy.pp_stages() <= 1
-                || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
-        );
+        let prefill_order = if self.policy.schedule_policy() == super::SchedulePolicy::Priority {
+            super::policy::order_prefill_indices_by_priority(&self.running)
+        } else {
+            super::policy::order_prefill_indices(
+                &self.running,
+                std::time::Instant::now(),
+                hold_tails
+                    || self.policy.pp_stages() <= 1
+                    || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
+            )
+        };
         for idx in prefill_order {
             if !self.running[idx].is_prefilling() || remaining_budget == 0 {
                 continue;
@@ -553,6 +557,7 @@ impl ContinuousScheduler {
         self.waiting.push_front(WaitingRequest {
             req,
             enqueued_at_cycle: cycle,
+            arrival_cycle: victim.arrival_cycle,
             enqueued_at: Instant::now(),
             wait_steps: self.lpm_max_wait_steps,
             bypassed_by_long: false,
@@ -602,7 +607,8 @@ impl ContinuousScheduler {
     }
 
     pub(super) fn make_decode_space(&mut self) -> Option<()> {
-        // Ensure aggregate KV block demand fits; preempt newest running sequence under OOM pressure.
+        // Ensure aggregate KV block demand fits; preempt the least-precedent running sequence
+        // (newest under `--schedule-policy priority`) under OOM pressure.
         while self.running.len() > 1 {
             let total_extra_blocks: usize = self
                 .running
@@ -612,8 +618,8 @@ impl ContinuousScheduler {
             if total_extra_blocks <= self.kv_pool.free_blocks() {
                 break;
             }
-            let last_idx = self.running.len() - 1;
-            self.preempt_running_at(last_idx);
+            let victim_idx = self.pick_preemption_victim_idx();
+            self.preempt_running_at(victim_idx);
         }
         if self.running.len() == 1 {
             let need =

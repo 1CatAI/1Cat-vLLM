@@ -53,6 +53,7 @@ fn make_sibling_req(
             },
             token_mask: None,
             prefix_leader_id,
+            priority: 0,
             cancel: cancel.clone(),
             tx,
         },
@@ -452,6 +453,7 @@ fn run_budget_prompt(
         },
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: CancellationToken::new(),
         tx,
     });

@@ -342,6 +342,9 @@ pub struct GenerateRequest {
     /// Followers wait until the leader commits `[0..replay_end)` into RadixCache (and
     /// HybridPrefixCache) instead of duplicating cold prefill, then share read-only prefix blocks.
     pub prefix_leader_id: Option<u64>,
+    /// Scheduling priority (lower value = higher precedence). Only honored by the scheduler
+    /// when `--schedule-policy priority` is active; ignored under `lpm` / `fcfs` (default 0).
+    pub priority: i32,
     pub cancel: CancellationToken,
     pub tx: mpsc::UnboundedSender<TokenOutput>,
 }
