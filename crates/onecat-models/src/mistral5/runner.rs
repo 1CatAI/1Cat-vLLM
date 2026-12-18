@@ -55,7 +55,10 @@ impl ModelRunner for Mistral5Rank {
         self.d_gdn_state_slots
             .copy_from_host_slice(&self.h_gdn_state_slots[..num_seqs], stream)?;
         if let Some(ref mut mtp) = self.mtp {
-            mtp.sync_launched_in_round = false;
+            mtp.invalidate_after_flat_bt_write(
+                input.block_table.len(),
+                self.step_io.max_blocks_per_seq_cap,
+            );
         }
         Ok(())
     }
@@ -142,7 +145,7 @@ impl ModelRunner for Mistral5Rank {
         self.d_gdn_state_slots
             .copy_from_host_slice(&self.h_gdn_state_slots[..bucket_size], stream)?;
         if let Some(ref mut mtp) = self.mtp {
-            mtp.sync_launched_in_round = false;
+            mtp.invalidate_after_strided_bt_write(0, bucket_size, 1);
         }
         Ok(dims)
     }
@@ -169,6 +172,23 @@ impl ModelRunner for Mistral5Rank {
             .map_logical_slots_to_phys(&input.state_slots[..actual_b])?;
         self.h_gdn_state_slots[..actual_b].copy_from_slice(&phys_slots);
         self.h_gdn_state_slots[actual_b..bucket_size].fill(self.shared.gdn_pool.phys_dummy_slot);
+        let dst_stride = self.step_io.max_blocks_per_seq_cap;
+        let active_cols = (input.max_blocks_per_seq.max(0) as usize).min(dst_stride);
+        if bucket_size == 1
+            && actual_b == 1
+            && let Some(prev) = self
+                .mtp
+                .as_ref()
+                .and_then(|m| m.bt_dirty_cols.first().copied())
+            && prev > active_cols
+        {
+            ops_mem::memset_async(
+                DeviceMutPtr::from_buf_offset(&self.step_io.d_block_table, active_cols * 4),
+                0xFF,
+                (prev - active_cols) * 4,
+                stream,
+            )?;
+        }
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
@@ -181,7 +201,7 @@ impl ModelRunner for Mistral5Rank {
         self.d_gdn_state_slots
             .copy_from_host_slice(&self.h_gdn_state_slots[..bucket_size], stream)?;
         if let Some(ref mut mtp) = self.mtp {
-            mtp.sync_launched_in_round = false;
+            mtp.invalidate_after_strided_bt_write(actual_b, bucket_size, active_cols);
         }
         Ok(())
     }

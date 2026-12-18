@@ -6,12 +6,14 @@ use onecat_plan::{KvCodecKind, ModelConfig};
 use serde_json::json;
 
 use super::buffers::{
-    DsaKvLayoutArgs, compute_dsa_kv_block_layout, compute_idx_score_stride,
-    dcp_virtual_to_phys_block, dsa_kv_per_block_bytes, resolve_dsa_kv_codec,
+    DsaKvLayoutArgs, IDX_SCORE_BUF_BASE_ROWS, IDX_SCORE_CHUNK_ROWS, compute_dsa_kv_block_layout,
+    compute_idx_score_stride, dcp_virtual_to_phys_block, dsa_kv_per_block_bytes,
+    resolve_dsa_kv_codec,
 };
 use super::dsa::resolve_idx_active_stride_and_chunk;
-use super::m8_pack::pick_m8_geom;
-use super::types::build_mistral5_blocks;
+use super::m8_pack::{M8_PACKED_MAX_TOKENS, pick_m8_geom};
+use super::moe::{can_fuse_route_sum_ar, can_fuse_router_plan, moe_normed_scratch_bytes};
+use super::types::{build_mistral5_blocks, compute_bt_row_delta, trim_trailing_neg_one};
 use super::{qpn8_qpn4_bytes, validate_mistral5_config};
 
 const OFFICIAL_NEMOCHONK_PATTERN: &str =
@@ -256,8 +258,10 @@ fn dcp_ownership_and_idx_score_stride_invariants() {
     }
 
     // `idx_score_stride` is 64-aligned, full-width up to 256K, and `resolve_idx_active_stride_and_chunk`
-    // guarantees ZERO silent truncation (`active_stride >= max_comp_len`) under 100% DCP skew up to 1M.
-    const IDX_CHUNK_ROWS: usize = 64;
+    // guarantees ZERO silent truncation (`active_stride >= max_comp_len`) under 100% DCP skew up to 1M
+    // while expanding prefill chunks up to `IDX_SCORE_CHUNK_ROWS = 256` at <=128K context.
+    assert_eq!(IDX_SCORE_BUF_BASE_ROWS, 64);
+    assert_eq!(IDX_SCORE_CHUNK_ROWS, 256);
     for (max_kv, dcp_sz) in [
         (4096, 1),
         (4096, 4),
@@ -278,18 +282,33 @@ fn dcp_ownership_and_idx_score_stride_invariants() {
         } else {
             assert!(stride >= 262_144 && stride >= max_kv / dcp_sz);
         }
-        let buf_elems = IDX_CHUNK_ROWS * stride;
+        let (buf_elems, max_c) = (IDX_SCORE_BUF_BASE_ROWS * stride, IDX_SCORE_CHUNK_ROWS);
         for probe_len in [1usize, 65, 16_385, max_kv / 2, max_kv] {
             let (active, chunk) =
-                resolve_idx_active_stride_and_chunk(probe_len, 16, buf_elems, IDX_CHUNK_ROWS);
+                resolve_idx_active_stride_and_chunk(probe_len, 16, buf_elems, max_c);
             assert!(
                 active >= probe_len,
                 "truncation for max_kv={max_kv} dcp={dcp_sz} probe={probe_len}: active={active}"
             );
             assert_eq!(active % 8, 0, "mcta_vec_ok requires 8-aligned score_stride");
-            assert!((1..=IDX_CHUNK_ROWS).contains(&chunk));
+            assert!((1..=IDX_SCORE_CHUNK_ROWS).contains(&chunk));
             assert!(chunk * active <= buf_elems);
         }
+    }
+    // Verify 4x prefill chunk expansion (256 rows) at 32K..=128K on 1M DCP=4.
+    let buf_1m_dcp4 = IDX_SCORE_BUF_BASE_ROWS * compute_idx_score_stride(1_048_576, 4);
+    for (ctx, exp_chunk) in [
+        (32_768usize, 256usize),
+        (65_536, 256),
+        (131_072, 256),
+        (262_144, 128),
+        (524_288, 64),
+        (1_048_576, 32),
+    ] {
+        let (active, chunk) =
+            resolve_idx_active_stride_and_chunk(ctx, 16, buf_1m_dcp4, IDX_SCORE_CHUNK_ROWS);
+        assert_eq!(active, ctx);
+        assert_eq!(chunk, exp_chunk);
     }
 }
 
@@ -366,4 +385,96 @@ fn m8_packed_geom_covers_all_mistral5_tp4_trunk_and_lm_head_shapes() {
     assert_eq!(pick_m8_geom(3072, 384), Some((32, 8)));
     assert_eq!(pick_m8_geom(3072, 192), Some((32, 4)));
     assert_eq!(pick_m8_geom(0, 3072), None);
+}
+
+#[test]
+fn concurrent_m32_m8_and_moe_fusion_guards_and_scratch_sizing() {
+    assert_eq!(M8_PACKED_MAX_TOKENS, 32);
+
+    // Fused router + route plan covers M=1..=32 (C=1..=8 verify) for 512E top-10.
+    assert!(!can_fuse_router_plan(0, 512, 10));
+    for m in 1..=32 {
+        assert!(can_fuse_router_plan(m, 512, 10), "router M={m}");
+    }
+    assert!(can_fuse_router_plan(32, 512, 16));
+    assert!(!can_fuse_router_plan(33, 512, 10));
+    assert!(!can_fuse_router_plan(32, 513, 10));
+    assert!(!can_fuse_router_plan(32, 512, 17));
+
+    // `d_moe_normed` must always hold 32 * top_k * latent * 4 bytes even when max_step_tokens=512.
+    let b_512 = moe_normed_scratch_bytes(512, 10, 768);
+    assert_eq!(b_512, 32 * 10 * 768 * 4);
+    assert_eq!(moe_normed_scratch_bytes(1024, 10, 768), 1024 * 768 * 2);
+
+    // Fused route-sum + 1-stage NVLink AR covers M=1..=32 cleanly.
+    assert!(!can_fuse_route_sum_ar(false, 16, 10, 768, b_512));
+    assert!(!can_fuse_route_sum_ar(true, 0, 10, 768, b_512));
+    for m in 1..=32 {
+        assert!(
+            can_fuse_route_sum_ar(true, m, 10, 768, b_512),
+            "expected fused route_sum_ar at M={m}"
+        );
+    }
+    assert!(!can_fuse_route_sum_ar(true, 33, 10, 768, b_512 * 2));
+    assert!(!can_fuse_route_sum_ar(true, 32, 10, 768, b_512 - 1));
+}
+
+#[test]
+fn delta_block_table_upload_preserves_full_row_invariant() {
+    const DST_STRIDE: usize = 256;
+    struct SimRow {
+        gpu: Vec<i32>,
+        shadow: Vec<i32>,
+        valid: bool,
+        dirty: usize,
+    }
+    impl SimRow {
+        fn apply(&mut self, raw: &[i32]) -> (usize, usize) {
+            let trimmed = trim_trailing_neg_one(raw);
+            let prev = self.valid.then_some(self.shadow.as_slice());
+            let (s, e) = compute_bt_row_delta(prev, self.dirty, trimmed, DST_STRIDE);
+            for (off, dst) in self.gpu[s..e].iter_mut().enumerate() {
+                *dst = trimmed.get(s + off).copied().unwrap_or(-1);
+            }
+            self.shadow.clear();
+            self.shadow.extend_from_slice(trimmed);
+            self.valid = true;
+            self.dirty = trimmed.len();
+            let mut expected = vec![-1i32; DST_STRIDE];
+            expected[..trimmed.len()].copy_from_slice(trimmed);
+            assert_eq!(self.gpu, expected);
+            (s, e)
+        }
+    }
+
+    let mut sim = SimRow {
+        gpu: vec![-1i32; DST_STRIDE],
+        shadow: Vec::new(),
+        valid: false,
+        dirty: 0,
+    };
+
+    // 1. Initial upload of 66 active blocks (padded with -1s on host) -> uploads [0..66).
+    let mut r66: Vec<i32> = (10..76).collect();
+    r66.extend_from_slice(&[-1, -1, -1]);
+    assert_eq!(sim.apply(&r66), (0, 66));
+    // 2. Identical next round -> zero DMA!
+    assert_eq!(sim.apply(&r66), (0, 0));
+    // 3. Append 1 new block -> 4-byte delta DMA [66..67)!
+    let mut r67: Vec<i32> = (10..77).collect();
+    r67.push(-1);
+    assert_eq!(sim.apply(&r67), (66, 67));
+    // 4. Shrink sequence to 20 blocks -> clears [20..67) with -1 tail!
+    let r20: Vec<i32> = (10..30).collect();
+    assert_eq!(sim.apply(&r20), (20, 67));
+    // 5. Switch slot to dummy block -> clears [1..20) and writes col 0; repeat is 0-byte DMA.
+    assert_eq!(sim.apply(&[999]), (0, 20));
+    assert_eq!(sim.apply(&[999]), (0, 0));
+    // 6. Simulate flat prefill write dirtying [0..150) and invalidating shadow -> restores all -1s.
+    sim.gpu[..150].fill(42);
+    sim.valid = false;
+    sim.dirty = 150;
+    let r10: Vec<i32> = (0..10).collect();
+    assert_eq!(sim.apply(&r10), (0, 150));
+    assert_eq!(sim.dirty, 10);
 }

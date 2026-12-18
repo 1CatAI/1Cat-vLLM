@@ -17,7 +17,7 @@ use super::{
 use crate::{
     AccelerationRegistry, CommAccelPolicy, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig,
     GemmAccelPolicy, KvCodecKind, LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig,
-    ModelFamily, MoeAccelPolicy, QuantScheme, SM70ExecutionPlan, SpecAccelPolicy,
+    ModelFamily, MoeAccelPolicy, PrefillLanePlan, QuantScheme, SM70ExecutionPlan, SpecAccelPolicy,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -332,6 +332,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     );
     assert!(plan.prefill_lane.enabled);
     assert_eq!(plan.prefill_lane.chunk_full, 4096);
+    assert_eq!(plan.prefill_lane.chunk_restricted, 2048);
     assert_eq!(plan.prefill_lane.restricted_sms, 48);
     assert_eq!(plan.prefill_lane.decode_reserved_sms(), 32);
     assert_eq!(plan.vram.kv_block_bytes, 41_760);
@@ -478,6 +479,28 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
             < plan32_mtp3.vram.activation_workspace_bytes
     );
     assert!(plan16.vram.num_kv_blocks >= 16);
+
+    // 5. Mistral 5 Mini-PD v2 restricted chunk sizing: 2048 on 32 GiB GPUs (capped by
+    //    `chunk_full`), staying at 1024 on 16 GiB GPUs.
+    let lane32 = PrefillLanePlan::resolve_for_plan(&cfg_c64, &hw32[0], &mxfp4, true, 8 * GIB);
+    assert!(lane32.enabled);
+    assert_eq!(lane32.chunk_full, 4096);
+    assert_eq!(lane32.chunk_restricted, 2048);
+
+    let cfg_cap1024 = EngineConfig {
+        prefill_chunk: 1024,
+        ..cfg_c64.clone()
+    };
+    let lane32_cap =
+        PrefillLanePlan::resolve_for_plan(&cfg_cap1024, &hw32[0], &mxfp4, true, 8 * GIB);
+    assert!(lane32_cap.enabled);
+    assert_eq!(lane32_cap.chunk_full, 1024);
+    assert_eq!(lane32_cap.chunk_restricted, 1024);
+
+    let lane16 = PrefillLanePlan::resolve_for_plan(&cfg_c64, &hw16[0], &small16, true, 8 * GIB);
+    assert!(lane16.enabled);
+    assert_eq!(lane16.chunk_full, 2048);
+    assert_eq!(lane16.chunk_restricted, 1024);
 }
 
 #[test]

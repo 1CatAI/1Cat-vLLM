@@ -1293,7 +1293,7 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
   float* split_lse = nullptr;
   int32_t num_splits = 1;
   const bool split_eligible =
-      d->workspace != nullptr && d->workspace_bytes > 0 && d->num_tokens < 32 &&
+      d->workspace != nullptr && d->workspace_bytes > 0 && d->num_tokens <= 48 &&
       base_ctas < 64 && expected_owned >= 32 && (!use_q16 || d->top_k >= 256);
   if (split_eligible) {
     const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(d->workspace);
@@ -1309,8 +1309,11 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
                   std::min<size_t>(avail_bytes / bytes_per_split, 64u))
             : 1;
     const int32_t target =
-        use_q16 ? std::max(1, std::min(32, 80 / std::max(1, d->num_tokens)))
-                : std::min(64, ceil_div(80, std::max(1, base_ctas)));
+        use_q16
+            ? ((d->num_tokens <= 16)
+                   ? std::max(1, std::min(32, 80 / std::max(1, d->num_tokens)))
+                   : ((d->num_tokens <= 20) ? 3 : 2))
+            : std::min(64, ceil_div(80, std::max(1, base_ctas)));
     const int32_t by_tokens = std::max(1, expected_owned / 8);
     num_splits = std::max(
         1, std::min(std::min(target, by_tokens), std::min(by_ws, d->top_k)));

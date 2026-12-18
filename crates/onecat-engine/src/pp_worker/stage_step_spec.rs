@@ -66,9 +66,10 @@ fn uncovered_step_rows(
         }
         let temp = step.temperatures.get(s).copied().unwrap_or(0.0);
         let top_p = step.top_ps.get(s).copied().unwrap_or(1.0);
+        let min_p = step.min_ps.get(s).copied().unwrap_or(0.0);
         let start = s * rows_per_seq;
         for row in start..start + rows_per_seq {
-            if covers_nucleus_for(packed, rows, row, temp, top_p) {
+            if covers_nucleus_for(packed, rows, row, temp, top_p, min_p) {
                 continue;
             }
             if let Some(last) = runs.last_mut().filter(|r| r.end == row) {

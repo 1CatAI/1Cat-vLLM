@@ -97,7 +97,7 @@ pub(super) struct WideResLogits {
 pub(super) struct Mistral5GdpWeights {
     /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` FP16 projection.
     pub(super) wqkv_gate: DeviceBuffer,
-    /// Optional exact-FP16 M8-packed `wqkv_gate` for `1 <= M <= 8` decode/verify.
+    /// Optional exact-FP16 M8-packed `wqkv_gate` for `1 <= M <= 32` decode/verify.
     pub(super) wqkv_gate_m8: Option<PackedFp16M8>,
     /// Fused `[conv_dim_local, conv_kernel]` FP16 causal conv1d filter.
     pub(super) conv1d_weight: DeviceBuffer,
@@ -111,7 +111,7 @@ pub(super) struct Mistral5GdpWeights {
     pub(super) o_norm: DevicePtr,
     /// `[hidden_size, local_out_dim]` row-sharded output projection.
     pub(super) o_proj: LinearWeight,
-    /// Optional exact-FP16 M8-packed `o_proj` for `1 <= M <= 8` decode/verify.
+    /// Optional exact-FP16 M8-packed `o_proj` for `1 <= M <= 32` decode/verify.
     pub(super) o_proj_m8: Option<PackedFp16M8>,
 }
 
@@ -131,7 +131,7 @@ pub(super) struct Mistral5DsaIndexerWeights {
 pub(super) struct Mistral5DsaWeights {
     /// Fused `[local_q_heads * head_dim + 2 * head_dim, hidden_size]` FP16 `[wq; wk; wv]`.
     pub(super) wqkv: DeviceBuffer,
-    /// Optional 4-way exact-FP16 M8-packed `[wq, wkv, idx_wk, idx_wproj]` split projection (`M<=8`).
+    /// Optional 4-way exact-FP16 M8-packed `[wq, wkv, idx_wk, idx_wproj]` split projection (`M<=32`).
     pub(super) wqkv_idx_m8: Option<PackedDsaFusedM8>,
     /// `[hidden_size, local_q_heads * head_dim]` row-sharded output projection.
     pub(super) o_proj: LinearWeight,
@@ -169,7 +169,7 @@ pub(super) struct Mistral5LatentMoEWeights {
     pub(super) shortcut_norm: DevicePtr,
     /// `[num_experts, hidden_size]` FP16 replicated router gate weight.
     pub(super) gate_weight: DevicePtr,
-    /// Optional exact-FP16 M8-packed `gate_weight` (`out_fp32`) for `1 <= M <= 8`.
+    /// Optional exact-FP16 M8-packed `gate_weight` (`out_fp32`) for `1 <= M <= 32`.
     pub(super) gate_m8: Option<PackedFp16M8>,
     /// Optional `[num_experts]` FP32 load-balancing router biases (score space).
     pub(super) router_biases: DevicePtr,
@@ -182,13 +182,13 @@ pub(super) struct Mistral5LatentMoEWeights {
     pub(super) routed_norm: DevicePtr,
     /// `[hidden_size, latent_local]` row-sharded up-projection (fused with `shared_w2` AllReduce).
     pub(super) up_proj: LinearWeight,
-    /// Optional exact-FP16 M8-packed `up_proj` (`beta=1.0`, strided A) for `1 <= M <= 8`.
+    /// Optional exact-FP16 M8-packed `up_proj` (`beta=1.0`, strided A) for `1 <= M <= 32`.
     pub(super) up_proj_m8: Option<PackedFp16M8>,
     pub(super) shared_w1: LinearWeight,
     pub(super) shared_w1_m8: Option<PackedFp16M8>,
     pub(super) shared_w2: LinearWeight,
     pub(super) shared_w2_m8: Option<PackedFp16M8>,
-    /// Optional K-concatenated `[shared_w2, up_proj, zero_pad]` M8 weight for single-launch `1<=M<=8`.
+    /// Optional K-concatenated `[shared_w2, up_proj, zero_pad]` M8 weight for single-launch `1<=M<=32`.
     pub(super) shared_up_m8: Option<PackedFp16M8>,
     /// QPN-prepacked routed expert matrices (`scale_mode`: 0=MXFP4, 1=NVFP4).
     pub(super) w1_qcodes: DevicePtr,
@@ -422,7 +422,101 @@ pub(super) struct Mistral5MtpState {
     pub(super) h_sync_meta: PinnedBuf<i32>,
     pub(super) verify_lm_done_ev: Event,
     pub(super) verify_done_ev: Event,
+    /// Events & inflight guard for overlapping non-greedy draft D2H on `copy_stream` with Verify.
+    pub(super) draft_done_ev: Event,
+    pub(super) draft_d2h_done_ev: Event,
+    pub(super) draft_d2h_inflight: bool,
     pub(super) sync_launched_in_round: bool,
+    /// Per-row dirty-column high-water mark & host shadow for delta `d_block_table` uploads.
+    /// Invariant: `d_block_table[r * dst_stride + c] == -1` for all `c >= bt_dirty_cols[r]`.
+    pub(super) bt_dirty_cols: Vec<usize>,
+    pub(super) bt_shadow: Vec<Vec<i32>>,
+    pub(super) bt_shadow_valid: Vec<bool>,
+    /// Cached `(eff_b, k1)` currently resident in `step_io.d_token_to_seq`.
+    pub(super) last_t2s_key: Option<(usize, usize)>,
+}
+
+impl Mistral5MtpState {
+    /// Marks flat `upload_step` block-table writes and invalidates cached `d_token_to_seq`.
+    pub(super) fn invalidate_after_flat_bt_write(&mut self, written: usize, dst_stride: usize) {
+        self.sync_launched_in_round = false;
+        self.last_t2s_key = None;
+        self.bt_shadow_valid.fill(false);
+        if dst_stride == 0 {
+            return;
+        }
+        for (r, dirty) in self.bt_dirty_cols.iter_mut().enumerate() {
+            let start = r * dst_stride;
+            if written <= start {
+                break;
+            }
+            *dirty = (*dirty).max((written - start).min(dst_stride));
+        }
+    }
+
+    /// Marks strided `prepare_decode_graph_{capture,replay}` writes and invalidates `d_token_to_seq`.
+    pub(super) fn invalidate_after_strided_bt_write(
+        &mut self,
+        actual_b: usize,
+        bucket_size: usize,
+        active_cols: usize,
+    ) {
+        self.sync_launched_in_round = false;
+        self.last_t2s_key = None;
+        self.bt_shadow_valid.fill(false);
+        let n = bucket_size.min(self.bt_dirty_cols.len());
+        let act = actual_b.min(n);
+        self.bt_dirty_cols[..act].fill(active_cols);
+        self.bt_dirty_cols[act..n].fill(1);
+    }
+}
+
+impl Drop for Mistral5MtpState {
+    fn drop(&mut self) {
+        if self.draft_d2h_inflight {
+            let _ = self.draft_d2h_done_ev.sync();
+            self.draft_d2h_inflight = false;
+        }
+    }
+}
+
+/// Strips trailing `-1` sentinels from a host `block_table` row so active-prefix uploads ignore
+/// padding slots beyond the sequence's live pages.
+#[inline]
+pub(super) fn trim_trailing_neg_one(row: &[i32]) -> &[i32] {
+    let mut end = row.len();
+    while end > 0 && row[end - 1] == -1 {
+        end -= 1;
+    }
+    &row[..end]
+}
+
+/// Computes the minimal `[start, end)` column span to H2D-upload for one `block_table` row so
+/// `d_block_table[row, 0..dst_stride]` matches `new_row` padded with `-1` up to `dst_stride`.
+pub(super) fn compute_bt_row_delta(
+    prev_shadow: Option<&[i32]>,
+    prev_dirty: usize,
+    new_row: &[i32],
+    dst_stride: usize,
+) -> (usize, usize) {
+    let new_len = new_row.len().min(dst_stride);
+    let Some(shadow) = prev_shadow else {
+        return (0, new_len.max(prev_dirty).min(dst_stride));
+    };
+    let total = new_len.max(shadow.len()).max(prev_dirty).min(dst_stride);
+    let at = |s: &[i32], i: usize| s.get(i).copied().unwrap_or(-1);
+    let mut first = 0usize;
+    while first < total && at(new_row, first) == at(shadow, first) {
+        first += 1;
+    }
+    if first == total {
+        return (0, 0);
+    }
+    let mut last = total;
+    while last > first && at(new_row, last - 1) == at(shadow, last - 1) {
+        last -= 1;
+    }
+    (first, last)
 }
 
 /// Thread-safe read-only weights, KV arenas & GDP pool shared between `Mistral5Rank` (Main Path)

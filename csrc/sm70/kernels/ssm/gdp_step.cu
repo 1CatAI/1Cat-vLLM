@@ -4,6 +4,7 @@
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO Torch/Python, ZERO getenv.
 // Compile-time silicon invariants: max_lmem == 0B, regs <= 128, CUDA-Graph safe.
 
+#include "gdp_chunk_prefill.cuh"
 #include "gdn_common.cuh"
 
 #include <climits>
@@ -1385,15 +1386,27 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
       ((reinterpret_cast<uintptr_t>(qkv_scratch_ptr) & 3u) == 0u);
 
   if (desc->k_head_dim == 128 && ssm_aligned16 && scratch_aligned8) {
-    OnecatStatus st = launch_gdp_recurrence_vec<128>(
-        qkv_scratch_ptr, decay_ptr, beta_ptr, alog_ptr, desc->dt_bias, ssm_ptr,
-        desc->state_slots, desc->out_state_slots, desc->query_start_loc,
-        desc->o_f32_scratch, out_ptr, desc->num_seqs, desc->num_k_heads,
-        desc->num_v_heads, desc->v_head_dim, desc->householder_rank, conv_dim,
-        decay_stride, beta_stride, out_stride, qk_l2_eps,
-        desc->decay_lower_bound, clamp_decay, desc->dt_bias_fp32, cu_stream);
-    if (st != ONECAT_OK) {
-      return st;
+    bool ran_chunked = false;
+    if (desc->out_state_slots == nullptr && desc->householder_rank == 3 &&
+        desc->v_head_dim == 64 && desc->num_tokens >= 64) {
+      OnecatStatus st_wy = onecat::sm70::gdp_detail::try_launch_gdp_chunk_prefill(
+          sess, qkv_scratch_ptr, decay_ptr, beta_ptr, alog_ptr, desc->dt_bias,
+          ssm_ptr, desc->state_slots, desc->query_start_loc, desc->o_f32_scratch,
+          out_ptr, desc->num_seqs, desc->num_tokens, desc->num_k_heads,
+          desc->num_v_heads, conv_dim, decay_stride, beta_stride, out_stride,
+          qk_l2_eps, desc->decay_lower_bound, clamp_decay, desc->dt_bias_fp32,
+          target_dev, cu_stream, &ran_chunked);
+      if (st_wy != ONECAT_OK) return st_wy;
+    }
+    if (!ran_chunked) {
+      OnecatStatus st = launch_gdp_recurrence_vec<128>(
+          qkv_scratch_ptr, decay_ptr, beta_ptr, alog_ptr, desc->dt_bias, ssm_ptr,
+          desc->state_slots, desc->out_state_slots, desc->query_start_loc,
+          desc->o_f32_scratch, out_ptr, desc->num_seqs, desc->num_k_heads,
+          desc->num_v_heads, desc->v_head_dim, desc->householder_rank, conv_dim,
+          decay_stride, beta_stride, out_stride, qk_l2_eps,
+          desc->decay_lower_bound, clamp_decay, desc->dt_bias_fp32, cu_stream);
+      if (st != ONECAT_OK) return st;
     }
   } else if (desc->k_head_dim == 64 && ssm_aligned8 && scratch_aligned4) {
     OnecatStatus st = launch_gdp_recurrence_vec<64>(
@@ -1403,9 +1416,7 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
         desc->num_v_heads, desc->v_head_dim, desc->householder_rank, conv_dim,
         decay_stride, beta_stride, out_stride, qk_l2_eps,
         desc->decay_lower_bound, clamp_decay, desc->dt_bias_fp32, cu_stream);
-    if (st != ONECAT_OK) {
-      return st;
-    }
+    if (st != ONECAT_OK) return st;
   } else {
     const size_t smem_bytes =
         static_cast<size_t>(desc->k_head_dim) * sizeof(float);
@@ -1432,9 +1443,7 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
         desc->decay_lower_bound, clamp_decay, desc->dt_bias_fp32);
     OnecatStatus st = onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_gdp_forward(recurrence_general)");
-    if (st != ONECAT_OK) {
-      return st;
-    }
+    if (st != ONECAT_OK) return st;
   }
 
   // ---- Stage 3: Fused Gated RMSNorm ----

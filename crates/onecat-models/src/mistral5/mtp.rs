@@ -13,7 +13,7 @@ use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommRmsNormDesc, OnecatKvCodec,
-    OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatStream, Session,
+    OnecatMtpAdvanceDesc, OnecatMtpPrepRoundDesc, OnecatStream, Session,
 };
 
 use crate::blocks::StepDeviceStaging;
@@ -21,8 +21,10 @@ use crate::{GraphCaptureDims, StepInput};
 
 use super::dsa::DsaLayerArgs;
 use super::layers::rms_norm_fp16;
-use super::m8_pack::forward_m8_packed;
-use super::types::{Mistral5ExecView, Mistral5MtpState, Mistral5Rank};
+use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
+use super::types::{
+    Mistral5ExecView, Mistral5MtpState, Mistral5Rank, compute_bt_row_delta, trim_trailing_neg_one,
+};
 
 /// Tiny 256B-aligned MTP control buffers carved from `self.scratch.d_streams` (idle during
 /// single-stream MTP Draft and MTP Sync). `d_q_start[0..eff_b]` == `[0..eff_b)` == `token_to_seq`.
@@ -124,7 +126,7 @@ impl Mistral5ExecView<'_> {
         };
         let eh_m = DeviceMutPtr::from_buf(d_eh_cat);
         ops_tensor::concat_2way_fp16(e_ptr, h_ptr, eh_m, num_tokens, h, h, stream)?;
-        if (1..=8).contains(&num_tokens)
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = mtp_w.eh_proj_m8
         {
             forward_m8_packed(
@@ -208,6 +210,24 @@ impl Mistral5ExecView<'_> {
         mtp_sc: &MtpStepScratch<'_>,
         stream: OnecatStream,
     ) -> Result<()> {
+        let (num_seqs, num_tokens, ..) = a.dims;
+        if num_seqs <= 0 || num_tokens <= 0 {
+            return Ok(());
+        }
+        self.forward_mtp_prologue(sess, comm, a, mtp_sc.d_eh_cat, mtp_sc.d_x, stream)?;
+        self.forward_mtp_post_prologue(sess, comm, a, mtp_sc, stream)
+    }
+
+    /// Executes the post-prologue MTP body (residual + shortcut + DSA + LatentMoE + `mtp.norm`)
+    /// assuming `mtp_sc.d_x[0..num_tokens]` and `self.scratch.d_norm1[0..num_tokens]` are populated.
+    pub(super) fn forward_mtp_post_prologue(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        a: &MtpStepArgs,
+        mtp_sc: &MtpStepScratch<'_>,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let (num_seqs, num_tokens, max_q_len, max_kv_len, max_blocks_per_seq) = a.dims;
         if num_seqs <= 0 || num_tokens <= 0 {
             return Ok(());
@@ -241,9 +261,6 @@ impl Mistral5ExecView<'_> {
             DeviceMutPtr::from_buf(&sc.d_update),
         );
 
-        // 1. Prologue (`embed + norm_e/h + [e, h] concat + eh_proj -> d_x + attn_norm -> d_norm1`).
-        self.forward_mtp_prologue(sess, comm, a, mtp_sc.d_eh_cat, mtp_sc.d_x, stream)?;
-
         // 2. Single-stream residual: d_res = d_x (also pre-attention shortcut).
         let x_p = DevicePtr::from_buf(mtp_sc.d_x);
         ops_mem::memcpy_d2d_async(res_m, x_p, (num_tokens as usize) * (h as usize) * 2, stream)?;
@@ -256,8 +273,8 @@ impl Mistral5ExecView<'_> {
         let fuse_mtp_ar = self.allow_fused_1stage_ar
             && (sh.ctx.tp_size == 2 || sh.ctx.tp_size == 4)
             && comm.is_some_and(|c| c.has_nvlink_p2p())
-            && num_tokens <= 32
-            && (h & 7) == 0
+            && num_tokens <= 64
+            && (h & 15) == 0
             && h <= 6144;
         let mut mode_a_compacted = false;
         let dsa_args = DsaLayerArgs {
@@ -458,7 +475,7 @@ impl Mistral5Rank {
         )
     }
 
-    fn forward_mtp_step(
+    pub(super) fn forward_mtp_step(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
@@ -660,73 +677,8 @@ impl Mistral5Rank {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_mtp_sync_body(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        eff_b: usize,
-        k: usize,
-        max_kv_len: i32,
-        max_blocks_per_seq: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let (mtp, ctrl) = (self.mtp_ref()?, self.mtp_ctrl_ptrs(eff_b)?);
-        let (k1, total, h) = (k + 1, eff_b * (k + 1), self.shared.ctx.hidden_size);
-        // Reuse `step_io.d_token_ids` (sized >= eff_b*(k+1)) since Verify already consumed it.
-        ops_spec::mtp_prep_sync(
-            DevicePtr::from_buf(&mtp.d_sync_meta),
-            DeviceMutPtr::from_buf(&self.step_io.d_token_ids),
-            ctrl.d_accept,
-            total as i32,
-            eff_b as i32,
-            stream,
-        )?;
-        let dims = (
-            eff_b as i32,
-            total as i32,
-            k1 as i32,
-            max_kv_len,
-            max_blocks_per_seq,
-        );
-        let step_args = MtpStepArgs::from_step_io(
-            &self.step_io,
-            DevicePtr::from_buf(&mtp.d_verify_hidden),
-            DeviceMutPtr::from_buf(&mtp.d_x),
-            dims,
-        );
-        self.forward_mtp_step(sess, comm, &step_args, stream)?;
-        ops_tensor::gather_rows_fp16(
-            DevicePtr::from_buf(&mtp.d_x),
-            ctrl.d_accept.as_const(),
-            DeviceMutPtr::from_buf(&mtp.d_draft_h_out),
-            eff_b as i32,
-            k1 as i32,
-            h,
-            stream,
-        )?;
-        self.run_mtp_lm_head_argmax(
-            sess,
-            comm,
-            DevicePtr::from_buf(&mtp.d_draft_h_out),
-            eff_b as i32,
-            ctrl.d_next_tok,
-            stream,
-        )?;
-        let commit = OnecatMtpCommitSyncDesc {
-            sync_meta: DevicePtr::from_buf(&mtp.d_sync_meta).as_typed_ptr::<i32>(),
-            d_last_hidden: mtp.d_draft_h_out.as_ptr(),
-            mtp_d_draft_next_tok: ctrl.d_next_tok.as_const().as_typed_ptr::<i32>(),
-            mtp_d_seq_hidden: mtp.d_hidden_slots.as_mut_ptr(),
-            mtp_d_seq_draft0: DeviceMutPtr::from_buf(&mtp.d_draft0_tokens)
-                .as_typed_mut_ptr::<i32>(),
-            slots_offset: (total + eff_b) as i32,
-            actual_b: eff_b as i32,
-            hidden_size: h,
-        };
-        ops_spec::mtp_commit_sync(&commit, stream)
-    }
-
+    /// Delta active-prefix `block_table` upload (per-row minimal diff preserving `-1` tails)
+    /// and cached invariant `token_to_seq` upload (re-uploaded only when `(eff_b, k1)` changes).
     pub(super) fn upload_mtp_bt_and_t2s(
         &mut self,
         bt_src: Option<(&[i32], usize)>,
@@ -740,32 +692,65 @@ impl Mistral5Rank {
             self.step_io.max_blocks_per_seq_cap,
             self.shared.dsa_kv.virtual_dummy_block,
         );
+        let dummy_row = [dummy_kv];
+        let need_t2s = upload_t2s
+            && self
+                .mtp
+                .as_ref()
+                .is_none_or(|m| m.last_t2s_key != Some((eff_b, k1)));
         for b in 0..eff_b {
             let row = b * dst_stride;
-            if let Some((src, src_stride)) = bt_src
+            let new_row: &[i32] = if let Some((src, src_stride)) = bt_src
                 && b < actual_b
             {
                 let s0 = b * src_stride;
                 let avail = src.len().saturating_sub(s0).min(src_stride.min(dst_stride));
-                self.step_io.h_pad_block_table[row..row + avail]
-                    .copy_from_slice(&src[s0..s0 + avail]);
-                self.step_io.h_pad_block_table[row + avail..row + dst_stride].fill(-1);
+                trim_trailing_neg_one(&src[s0..s0 + avail])
             } else {
-                self.step_io.h_pad_block_table[row] = dummy_kv;
-                self.step_io.h_pad_block_table[row + 1..row + dst_stride].fill(-1);
+                &dummy_row
+            };
+            let (start, end) = if let Some(ref mtp) = self.mtp
+                && b < mtp.bt_dirty_cols.len()
+            {
+                let prev = mtp.bt_shadow_valid[b].then_some(mtp.bt_shadow[b].as_slice());
+                compute_bt_row_delta(prev, mtp.bt_dirty_cols[b], new_row, dst_stride)
+            } else {
+                (0, dst_stride)
+            };
+            if start < end {
+                let copy_end = end.min(new_row.len());
+                if start < copy_end {
+                    self.step_io.h_pad_block_table[row + start..row + copy_end]
+                        .copy_from_slice(&new_row[start..copy_end]);
+                }
+                if copy_end < end {
+                    self.step_io.h_pad_block_table[row + copy_end..row + end].fill(-1);
+                }
+                ops_mem::memcpy_h2d_slice_async(
+                    DeviceMutPtr::from_buf_offset(&self.step_io.d_block_table, (row + start) * 4),
+                    &self.step_io.h_pad_block_table[row + start..row + end],
+                    stream,
+                )?;
             }
-            if upload_t2s {
+            if let Some(ref mut mtp) = self.mtp
+                && b < mtp.bt_dirty_cols.len()
+            {
+                mtp.bt_shadow[b].clear();
+                mtp.bt_shadow[b].extend_from_slice(new_row);
+                mtp.bt_shadow_valid[b] = true;
+                mtp.bt_dirty_cols[b] = new_row.len();
+            }
+            if need_t2s {
                 self.step_io.h_pad_token_to_seq[b * k1..(b + 1) * k1].fill(b as i32);
             }
         }
-        self.step_io.d_block_table.copy_from_host_slice(
-            &self.step_io.h_pad_block_table[..eff_b * dst_stride],
-            stream,
-        )?;
-        if upload_t2s {
+        if need_t2s {
             self.step_io
                 .d_token_to_seq
                 .copy_from_host_slice(&self.step_io.h_pad_token_to_seq[..eff_b * k1], stream)?;
+            if let Some(ref mut mtp) = self.mtp {
+                mtp.last_t2s_key = Some((eff_b, k1));
+            }
         }
         Ok(())
     }

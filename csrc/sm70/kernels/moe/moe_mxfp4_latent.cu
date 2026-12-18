@@ -12,6 +12,7 @@
 // Zero cudaMalloc / host sync (100% CUDA-Graph safe). lmem == 0B, regs <= 128.
 
 #include "moe_fused_common.cuh"
+#include "moe_latent_router.cuh"
 
 #include <atomic>
 #include <type_traits>
@@ -25,10 +26,13 @@ using onecat::sm70::fp8_e4m3_to_half2_pow7_dup;
 using onecat::sm70::moe_detail::launch_moe_count_experts;
 using onecat::sm70::moe_detail::launch_moe_qpn_route_small_or_mid;
 using onecat::sm70::moe_detail::launch_moe_scatter_slots;
+using onecat::sm70::moe_detail::moe_latent_route_plan_small_kernel;
+using onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_kernel;
+using onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_mid_kernel;
 using onecat::sm70::moe_detail::qpn_dequant8_tm;
 using onecat::sm70::moe_detail::qpn_e8m0_to_half2;
 
-constexpr int kDecodeMaxTokens = 16;
+constexpr int kDecodeMaxTokens = 48;
 
 // Exact Clamped Squared-ReLU matching wide_res.cu::clamped_relu2_scalar
 // bit-for-bit: propagates NaN and rounds input & clamped value to FP16 before
@@ -79,216 +83,9 @@ __device__ __forceinline__ void mma_k8_qpn(float c[8], uint32_t qword,
 }
 
 // ============================================================================
-// 1. Route Planner Helpers (Fast 1-Warp Decode + Wide Prefill Fallback)
+// 1. Route Planner Helpers (Small/Mid Planners in moe_latent_router.cuh +
+//    Wide Prefill Compact Prefix & M-Tile Builders below)
 // ============================================================================
-
-// Shared 1-warp zero-barrier first-occurrence route planner for S <= 64:
-// uses SM70 hardware `__match_any_sync` and warp ballots/shuffles.
-template <bool SrcSmem>
-__device__ __forceinline__ void route_plan_small_warp(
-    const int32_t* ids_src, int32_t* __restrict__ perm,
-    int32_t* __restrict__ gids, int32_t* __restrict__ goff, int S, int E,
-    int ngroups_max, int lane) {
-  const uint32_t lt_mask = (1u << lane) - 1u;
-
-  int32_t e0 = -1;
-  if (lane < S) {
-    const int32_t e = SrcSmem ? ids_src[lane] : __ldg(ids_src + lane);
-    e0 = (e >= 0 && e < E) ? e : -1;
-  }
-  int32_t e1 = -1;
-  const int S2 = (S > 32) ? (S - 32) : 0;
-  if (lane < S2) {
-    const int32_t e = SrcSmem ? ids_src[32 + lane] : __ldg(ids_src + 32 + lane);
-    e1 = (e >= 0 && e < E) ? e : -1;
-  }
-
-  const uint32_t valid0 = __ballot_sync(0xFFFFFFFFu, e0 >= 0);
-  const uint32_t valid1 = __ballot_sync(0xFFFFFFFFu, e1 >= 0);
-  const uint32_t m00 = __match_any_sync(0xFFFFFFFFu, e0) & valid0;
-  const uint32_t m11 = __match_any_sync(0xFFFFFFFFu, e1) & valid1;
-
-  uint32_t m01 = 0u;
-  uint32_t m10 = 0u;
-#pragma unroll 1
-  for (int j = 0; j < S2; ++j) {
-    const int32_t ej = __shfl_sync(0xFFFFFFFFu, e1, j);
-    const bool hit = (ej >= 0) && (e0 == ej);
-    const uint32_t hit0 = __ballot_sync(0xFFFFFFFFu, hit);
-    if (hit) m01 |= (1u << j);
-    if (lane == j) m10 = hit0;
-  }
-
-  const int first0 = (e0 >= 0) ? (__ffs(m00) - 1) : 0;
-  const bool is_head0 = (e0 >= 0) && (first0 == lane);
-  const int cnt0 = is_head0 ? (__popc(m00) + __popc(m01)) : 0;
-  const int rank0 = __popc(m00 & lt_mask);
-
-  const int first1_in_0 = (m10 != 0u) ? (__ffs(m10) - 1) : 0;
-  const int first1_in_1 = (e1 >= 0) ? (__ffs(m11) - 1) : 0;
-  const bool is_head1 = (e1 >= 0) && (m10 == 0u) && (first1_in_1 == lane);
-  const int cnt1 = is_head1 ? __popc(m11) : 0;
-  const int rank1 = __popc(m10) + __popc(m11 & lt_mask);
-
-  int c0_inc = cnt0;
-  int c1_inc = cnt1;
-#pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const int n0 = __shfl_up_sync(0xFFFFFFFFu, c0_inc, off);
-    const int n1 = __shfl_up_sync(0xFFFFFFFFu, c1_inc, off);
-    if (lane >= off) {
-      c0_inc += n0;
-      c1_inc += n1;
-    }
-  }
-  const int c0_exc = c0_inc - cnt0;
-  const int c1_exc = c1_inc - cnt1;
-  const int tot0 = __shfl_sync(0xFFFFFFFFu, c0_inc, 31);
-  const int tot1 = __shfl_sync(0xFFFFFFFFu, c1_inc, 31);
-  const int tot_pos = tot0 + tot1;
-
-  const uint32_t heads0 = __ballot_sync(0xFFFFFFFFu, is_head0);
-  const uint32_t heads1 = __ballot_sync(0xFFFFFFFFu, is_head1);
-  const int ng0 = __popc(heads0);
-  const int tot_ng = ng0 + __popc(heads1);
-
-  const int base0 = __shfl_sync(0xFFFFFFFFu, c0_exc, first0);
-  const int b1_from_0 = __shfl_sync(0xFFFFFFFFu, c0_exc, first1_in_0);
-  const int b1_from_1 = __shfl_sync(0xFFFFFFFFu, c1_exc, first1_in_1);
-  const int base1 = (m10 != 0u) ? b1_from_0 : (tot0 + b1_from_1);
-
-  if (e0 >= 0) {
-    perm[base0 + rank0] = lane;
-    if (is_head0) {
-      const int g = __popc(heads0 & lt_mask);
-      gids[g] = e0;
-      goff[g] = base0;
-    }
-  }
-  if (e1 >= 0) {
-    perm[base1 + rank1] = 32 + lane;
-    if (is_head1) {
-      const int g = ng0 + __popc(heads1 & lt_mask);
-      gids[g] = e1;
-      goff[g] = base1;
-    }
-  }
-  for (int g = tot_ng + lane; g <= ngroups_max; g += 32) {
-    goff[g] = tot_pos;
-    if (g < ngroups_max) gids[g] = 0;
-  }
-}
-
-__global__ __launch_bounds__(32, 1) void moe_latent_route_plan_small_kernel(
-    const int32_t* __restrict__ expert_ids, int32_t* __restrict__ perm,
-    int32_t* __restrict__ gids, int32_t* __restrict__ goff, int S, int E,
-    int ngroups_max) {
-  route_plan_small_warp<false>(expert_ids, perm, gids, goff, S, E, ngroups_max,
-                               static_cast<int>(threadIdx.x));
-}
-
-// Fused 1-CTA 4-warp/token (128t/tok) 1-stage ping-pong Sigmoid+Bias Top-K +
-// Route Planner (M <= 6, S = M*top_k <= 64, E <= 512, top_k <= 16): only top_k
-// (10) total reduction passes (not 20), 4 elems/lane, 2-shuffle 4-warp merge,
-// followed by in-SMEM route_plan_small_warp<true>. lmem == 0B, bit-exact.
-__global__ __launch_bounds__(768, 1) void moe_latent_sigmoid_topk_plan_kernel(
-    const float* __restrict__ logits_fp32,
-    const float* __restrict__ router_biases, int32_t* __restrict__ out_ids,
-    float* __restrict__ out_weights, int32_t* __restrict__ perm,
-    int32_t* __restrict__ gids, int32_t* __restrict__ goff, int M, int E,
-    int top_k, int ngroups_max, float routed_scale) {
-  __shared__ uint64_t s_wmax[2][6][4];
-  __shared__ int32_t s_ids[64];
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int tok = warp >> 2;
-  const int tw = warp & 3;
-  const int local_tid = (tw << 5) | lane;
-
-  auto shfl_u64 = [](uint64_t v, int mask) -> uint64_t {
-    const uint32_t lo =
-        __shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(v), mask);
-    const uint32_t hi =
-        __shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(v >> 32), mask);
-    return (static_cast<uint64_t>(hi) << 32) | lo;
-  };
-
-  uint64_t p0 = 0ull, p1 = 0ull, p2 = 0ull, p3 = 0ull;
-  if (tok < M) {
-    const float* lrow = logits_fp32 + static_cast<size_t>(tok) * E;
-    const bool has_b = (router_biases != nullptr);
-    auto load_p = [&](int e) -> uint64_t {
-      if (e >= E) return 0ull;
-      const float lg = __ldg(lrow + e);
-      const float b = has_b ? __ldg(router_biases + e) : 0.0f;
-      float key = (1.0f / (1.0f + expf(-lg))) + b;
-      if (isnan(key)) key = INFINITY;
-      else if (key == 0.0f) key = 0.0f;
-      const uint32_t u = __float_as_uint(key);
-      const uint32_t ord = (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
-      return (static_cast<uint64_t>(ord) << 32) |
-             (0xFFFFFFFFu - static_cast<uint32_t>(e));
-    };
-    p0 = load_p(local_tid);
-    p1 = load_p(local_tid + 128);
-    p2 = load_p(local_tid + 256);
-    p3 = load_p(local_tid + 384);
-  }
-
-#pragma unroll 1
-  for (int step = 0; step < top_k; ++step) {
-    const int buf = step & 1;
-    uint64_t v = (p0 > p1) ? p0 : p1;
-    const uint64_t v23 = (p2 > p3) ? p2 : p3;
-    if (v23 > v) v = v23;
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      const uint64_t o = shfl_u64(v, mask);
-      if (o > v) v = o;
-    }
-    if (tok < M && lane == 0) s_wmax[buf][tok][tw] = v;
-    __syncthreads();
-    if (tok < M) {
-      uint64_t best = s_wmax[buf][tok][lane & 3];
-      const uint64_t b2 = shfl_u64(best, 2);
-      if (b2 > best) best = b2;
-      const uint64_t b1 = shfl_u64(best, 1);
-      if (b1 > best) best = b1;
-      if (p0 == best) p0 = 0ull;
-      else if (p1 == best) p1 = 0ull;
-      else if (p2 == best) p2 = 0ull;
-      else if (p3 == best) p3 = 0ull;
-      if (local_tid == 0) {
-        s_ids[tok * top_k + step] = static_cast<int32_t>(
-            0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
-      }
-    }
-  }
-  __syncthreads();
-
-  if (tok < M && tw == 0) {
-    const float* lrow = logits_fp32 + static_cast<size_t>(tok) * E;
-    const int32_t eid = (lane < top_k) ? s_ids[tok * top_k + lane] : 0;
-    const float sc =
-        (lane < top_k) ? (1.0f / (1.0f + expf(-__ldg(lrow + eid)))) : 0.0f;
-    float w_sum = sc;
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, mask);
-    }
-    if (lane < top_k) {
-      const size_t ooff = static_cast<size_t>(tok) * top_k + lane;
-      out_ids[ooff] = eid;
-      out_weights[ooff] = (w_sum > 0.0f) ? ((sc / w_sum) * routed_scale) : 0.0f;
-    }
-  }
-  if (warp == 0) {
-    route_plan_small_warp<true>(s_ids, perm, gids, goff, M * top_k, E,
-                                ngroups_max, lane);
-  }
-}
 
 __global__ __launch_bounds__(256, 4) void moe_latent_compact_prefix_kernel(
     const int32_t* __restrict__ expert_counts,
@@ -1153,6 +950,13 @@ OnecatStatus moe_latent_run_chunk(
           perm, gids, goff, M, E, top_k, ngroups_max, routed_scale);
       st = check_kernel_launch("moe_latent_sigmoid_topk_plan_kernel");
       if (st != ONECAT_OK) return st;
+    } else if (router_logits_fp32 != nullptr && M <= 32 && S <= 512 &&
+               E <= 512 && top_k <= 16) {
+      moe_latent_sigmoid_topk_plan_mid_kernel<<<1, 512, 0, cu_stream>>>(
+          router_logits_fp32, router_biases, out_expert_ids, out_expert_weights,
+          perm, gids, goff, M, E, top_k, ngroups_max, routed_scale);
+      st = check_kernel_launch("moe_latent_sigmoid_topk_plan_mid_kernel");
+      if (st != ONECAT_OK) return st;
     } else if (S <= 64) {
       moe_latent_route_plan_small_kernel<<<1, 32, 0, cu_stream>>>(
           expert_ids, perm, gids, goff, S, E, ngroups_max);
@@ -1223,11 +1027,15 @@ OnecatStatus moe_latent_run_chunk(
     }
     if (st != ONECAT_OK || defer_route_sum) return st;
 
+    const int32_t* sum_ids =
+        (router_logits_fp32 != nullptr) ? out_expert_ids : expert_ids;
+    const float* sum_weights =
+        (router_logits_fp32 != nullptr) ? out_expert_weights : expert_weights;
     const dim3 grid_sum(static_cast<unsigned>(H >> 5),
                         static_cast<unsigned>(M));
     moe_latent_route_sum_decode_kernel<OutFp32><<<grid_sum, 32, 0, cu_stream>>>(
-        static_cast<const float*>(down_buf), expert_ids, expert_weights, output,
-        M, E, top_k, H);
+        static_cast<const float*>(down_buf), sum_ids, sum_weights, output, M, E,
+        top_k, H);
     return check_kernel_launch("moe_latent_route_sum_decode_kernel");
   }
 
@@ -1384,13 +1192,20 @@ OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
 
     void* out_ptr = static_cast<uint8_t*>(desc->output) +
                     static_cast<size_t>(t0) * H * out_elem_bytes;
+    const int32_t* chunk_eids =
+        (desc->expert_ids != nullptr)
+            ? (desc->expert_ids + static_cast<size_t>(t0) * top_k)
+            : nullptr;
+    const float* chunk_ews =
+        (desc->expert_weights != nullptr)
+            ? (desc->expert_weights + static_cast<size_t>(t0) * top_k)
+            : nullptr;
     OnecatStatus st = moe_latent_run_chunk<IsNvfp4, OutFp32>(
         x_h + static_cast<size_t>(t0) * H, w1c, w1s, desc->w1_gscales, w2c, w2s,
-        desc->w2_gscales, desc->expert_ids + static_cast<size_t>(t0) * top_k,
-        desc->expert_weights + static_cast<size_t>(t0) * top_k, out_ptr, ws, cm,
-        E, top_k, H, I, desc->clamp_limit, desc->defer_route_sum,
-        desc->router_logits_fp32, desc->router_biases, desc->out_expert_ids,
-        desc->out_expert_weights, desc->routed_scale, cu_stream);
+        desc->w2_gscales, chunk_eids, chunk_ews, out_ptr, ws, cm, E, top_k, H,
+        I, desc->clamp_limit, desc->defer_route_sum, desc->router_logits_fp32,
+        desc->router_biases, desc->out_expert_ids, desc->out_expert_weights,
+        desc->routed_scale, cu_stream);
     if (st != ONECAT_OK) return st;
   }
   return ONECAT_OK;
@@ -1425,9 +1240,10 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
   }
   if (desc->hidden_states == nullptr || desc->w1_qcodes == nullptr ||
       desc->w1_qscales == nullptr || desc->w2_qcodes == nullptr ||
-      desc->w2_qscales == nullptr || desc->expert_ids == nullptr ||
-      desc->expert_weights == nullptr || desc->output == nullptr ||
-      desc->workspace == nullptr) {
+      desc->w2_qscales == nullptr ||
+      (desc->router_logits_fp32 == nullptr &&
+       (desc->expert_ids == nullptr || desc->expert_weights == nullptr)) ||
+      desc->output == nullptr || desc->workspace == nullptr) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: null pointer");
     return ONECAT_ERR_INVALID_ARG;
@@ -1442,12 +1258,12 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
                              desc->top_k))) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: defer_route_sum requires "
-        "single-chunk decode (num_tokens <= 16)");
+        "single-chunk decode (num_tokens <= 48)");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->router_logits_fp32 != nullptr &&
       (desc->out_expert_ids == nullptr || desc->out_expert_weights == nullptr ||
-       desc->num_tokens > 6 || desc->num_tokens * desc->top_k > 64 ||
+       desc->num_tokens > 32 || desc->num_tokens * desc->top_k > 512 ||
        desc->num_experts > 512 || desc->top_k > 16 ||
        latent_chunk_workspace_bytes(desc->num_tokens, desc->num_experts,
                                     desc->top_k, desc->hidden_size,

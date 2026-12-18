@@ -20,11 +20,54 @@ use crate::blocks::require_comm;
 
 use super::layers::{all_reduce_fp16, gemm_fp16, gemm_fp16_beta, rms_norm_fp16};
 use super::m8_pack::{
-    forward_m8_packed, forward_m8_packed_beta_strided, forward_m8_packed_dual_a,
-    forward_m8_packed_fp32, forward_m8_packed_relu2, forward_m8_packed_split_dual_a_relu2,
-    forward_m8_packed_split_fp32_mask,
+    M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_beta_strided,
+    forward_m8_packed_dual_a, forward_m8_packed_fp32, forward_m8_packed_relu2,
+    forward_m8_packed_split_dual_a_relu2, forward_m8_packed_split_fp32_mask,
 };
 use super::types::{Mistral5ExecView, Mistral5LatentMoEWeights};
+
+/// Bytes for `d_moe_normed`: holds either `[max_tokens, latent]` FP16 or up to `32` tokens of
+/// deferred FP32 routed-expert partials (`32 * top_k * latent * 4`) for 1-stage NVLink route-sum AR.
+#[inline]
+pub(super) fn moe_normed_scratch_bytes(max_tokens: usize, top_k: usize, latent: usize) -> usize {
+    let fp16_bytes = max_tokens.saturating_mul(latent).saturating_mul(2);
+    let route_sum_f32_bytes = 32usize
+        .saturating_mul(top_k)
+        .saturating_mul(latent)
+        .saturating_mul(4);
+    fp16_bytes.max(route_sum_f32_bytes)
+}
+
+/// Returns `true` when SM70 LatentMoE can fuse Sigmoid+Bias Top-K + route planning (`M <= 32`).
+#[inline]
+pub(super) fn can_fuse_router_plan(num_tokens: i32, num_experts: i32, top_k: i32) -> bool {
+    num_tokens > 0
+        && num_tokens <= 32
+        && num_tokens.saturating_mul(top_k) <= 512
+        && num_experts <= 512
+        && top_k > 0
+        && top_k <= 16
+}
+
+/// Returns `true` when LatentMoE W2 can defer FP32 partials into `d_moe_normed` for fused
+/// 1-stage NVLink route-sum + AllReduce + latent RMSNorm (`M <= 32`, `top_k <= 32`).
+#[inline]
+pub(super) fn can_fuse_route_sum_ar(
+    fuse_routed_ar: bool,
+    num_tokens: i32,
+    top_k: i32,
+    moe_latent_dim: i32,
+    d_moe_normed_len: usize,
+) -> bool {
+    if !fuse_routed_ar || num_tokens <= 0 || num_tokens > 32 || top_k <= 0 || top_k > 32 {
+        return false;
+    }
+    let down_f32_bytes = (num_tokens as usize)
+        .saturating_mul(top_k as usize)
+        .saturating_mul(moe_latent_dim.max(0) as usize)
+        .saturating_mul(4);
+    down_f32_bytes <= d_moe_normed_len
+}
 
 impl Mistral5ExecView<'_> {
     /// Executes one Shortcut LatentMoE layer (512E MXFP4/NVFP4 routed experts + Clamped-ReLU2
@@ -58,7 +101,7 @@ impl Mistral5ExecView<'_> {
         let rep_cache = moe.down_rep_cache.get();
 
         // 1 & 2. Replicated Sigmoid + score-space bias Top-K router + latent down-projection.
-        //    For 1 <= M <= 8 with `down_gate_m8`, fuse [down_proj_rep (FP16), gate (FP32)] into
+        //    For 1 <= M <= 32 with `down_gate_m8`, fuse [down_proj_rep (FP16), gate (FP32)] into
         //    ONE 80-CTA Tile=16 HMMA884 launch (zero quantization, 1x shortcut_in read).
         let mut r_desc = OnecatMoeSigmoidTopkDesc {
             router_biases: moe.router_biases.as_typed_ptr::<f32>(),
@@ -72,13 +115,10 @@ impl Mistral5ExecView<'_> {
             bias_on_logits: false,
             ..Default::default()
         };
-        let can_fuse_router_plan = num_tokens <= 6
-            && num_tokens.saturating_mul(sh.top_k) <= 64
-            && sh.num_experts <= 512
-            && sh.top_k <= 16;
+        let fuse_router_plan = can_fuse_router_plan(num_tokens, sh.num_experts, sh.top_k);
         let mut router_fused_in_moe = false;
         let mut shared_w1_done = false;
-        let latent_in = if (1..=8).contains(&num_tokens)
+        let latent_in = if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(dgs) = rep_cache.and_then(|c| c.down_gate_shared_m8.as_ref())
         {
             forward_m8_packed_split_dual_a_relu2(
@@ -98,14 +138,14 @@ impl Mistral5ExecView<'_> {
                 stream,
             )?;
             shared_w1_done = true;
-            if can_fuse_router_plan {
+            if fuse_router_plan {
                 router_fused_in_moe = true;
             } else {
                 r_desc.logits_fp32 = DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
                 ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
             }
             DevicePtr::from_buf(&sc.d_latent_full)
-        } else if (1..=8).contains(&num_tokens)
+        } else if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(dg) = rep_cache.and_then(|c| c.down_gate_m8.as_ref())
         {
             forward_m8_packed_split_fp32_mask(
@@ -120,7 +160,7 @@ impl Mistral5ExecView<'_> {
                 num_tokens,
                 stream,
             )?;
-            if can_fuse_router_plan {
+            if fuse_router_plan {
                 router_fused_in_moe = true;
             } else {
                 r_desc.logits_fp32 = DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
@@ -128,7 +168,7 @@ impl Mistral5ExecView<'_> {
             }
             DevicePtr::from_buf(&sc.d_latent_full)
         } else {
-            if (1..=8).contains(&num_tokens)
+            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
                 && let Some(ref m8) = moe.gate_m8
             {
                 forward_m8_packed_fp32(
@@ -138,7 +178,7 @@ impl Mistral5ExecView<'_> {
                     num_tokens,
                     stream,
                 )?;
-                if can_fuse_router_plan {
+                if fuse_router_plan {
                     router_fused_in_moe = true;
                 } else {
                     r_desc.logits_fp32 =
@@ -167,7 +207,7 @@ impl Mistral5ExecView<'_> {
                 ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
             }
 
-            if (1..=8).contains(&num_tokens)
+            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
                 && let Some(m8) = rep_cache.and_then(|c| c.rep_m8.as_ref())
             {
                 forward_m8_packed(
@@ -251,23 +291,22 @@ impl Mistral5ExecView<'_> {
         };
 
         // 3. Routed 512E MXFP4/NVFP4 latent MoE -> TP AllReduce -> latent RMSNorm.
-        //    When 1-stage NVLink AR is active on decode (M <= 16, top_k <= 32), W2 writes FP32
+        //    When 1-stage NVLink AR is active on decode (M <= 32, top_k <= 32), W2 writes FP32
         //    slots directly into unused `d_moe_normed` (`defer_route_sum = true`) and the fused
         //    NVLink push kernel executes deterministic FP32 route-sum + AR + RMSNorm in 1 launch!
         let fuse_routed_ar = self.allow_fused_1stage_ar
             && (tp == 2 || tp == 4)
             && comm.is_some_and(|c| c.has_nvlink_p2p())
-            && num_tokens <= 32
-            && (sh.moe_latent_dim & 7) == 0
+            && num_tokens <= 64
+            && (sh.moe_latent_dim & 15) == 0
             && sh.moe_latent_dim <= 6144;
-        let down_f32_bytes = num_tokens_u
-            .saturating_mul(sh.top_k as usize)
-            .saturating_mul(sh.moe_latent_dim as usize)
-            .saturating_mul(4);
-        let fuse_route_sum_ar = fuse_routed_ar
-            && num_tokens <= 16
-            && sh.top_k <= 32
-            && down_f32_bytes <= sc.d_moe_normed.len();
+        let fuse_route_sum_ar = can_fuse_route_sum_ar(
+            fuse_routed_ar,
+            num_tokens,
+            sh.top_k,
+            sh.moe_latent_dim,
+            sc.d_moe_normed.len(),
+        );
         let moe_desc = OnecatMoeMxfp4LatentDesc {
             hidden_states: latent_in.as_ptr(),
             w1_qcodes: moe.w1_qcodes.as_ptr(),
@@ -373,7 +412,7 @@ impl Mistral5ExecView<'_> {
             "Mistral5 shared_inter_local must be positive"
         );
         if !shared_w1_done {
-            if (1..=8).contains(&num_tokens)
+            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
                 && let Some(ref m8) = moe.shared_w1_m8
             {
                 forward_m8_packed_relu2(
@@ -403,7 +442,7 @@ impl Mistral5ExecView<'_> {
                 )?;
             }
         }
-        if (1..=8).contains(&num_tokens)
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = moe.shared_up_m8
         {
             let up_ptr = if tp == 1 {
@@ -427,7 +466,7 @@ impl Mistral5ExecView<'_> {
                 stream,
             )?;
         } else {
-            if (1..=8).contains(&num_tokens)
+            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
                 && let Some(ref m8) = moe.shared_w2_m8
             {
                 forward_m8_packed(
@@ -449,7 +488,7 @@ impl Mistral5ExecView<'_> {
                 )?;
             }
 
-            if (1..=8).contains(&num_tokens)
+            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
                 && let Some(ref m8) = moe.up_proj_m8
             {
                 let up_ptr = if tp == 1 {
