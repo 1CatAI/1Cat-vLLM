@@ -1,47 +1,43 @@
-```text
-  ▄██▄      ▄██▄
- █▀  ▀█▄▄▄▄█▀  ▀█     ▄▄    ▄▄▄▄▄           ▄▄    ▄▄▄▄▄▄  ▄▄▄▄▄▄▄
-█▀              ▀█  ▄███   ██▀▀▀██  ▄▄▄▄▄  ▄██▄▄▄ ██▀▀▀██ ▀▀███▀▀
-█   ▀▄           █    ██   ██      ▀▀▀▀▀██ ▀██▀▀▀ ██▄▄▄██   ███
-█    ▄▀          █    ██   ██      ▄█▀▀▀██  ██    ████▀▀    ███
-█   ▀    ▀▀▀▀▀   █  ▄▄██▄▄ ██▄▄▄██ ██▄▄▄██  ██▄▄▄ ██ ▀█▄    ███
-▀█▄            ▄█▀  ▀▀▀▀▀▀  ▀▀▀▀▀   ▀▀▀▀ ▀   ▀▀▀▀ ▀▀   ▀▀   ▀▀▀
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-```
+<pre align="center">
+ ▄    ▄    ▄   ▄▄       ▄  ▄▄▄  ▄▄▄▄▄
+█▀█▄▄█▀█  ▀█  █▀ ▀ ▄▄  ▄█▄ █  █   █&#32;&#32;
+█  &gt;_  █   █  █    ▄▄█  █  █▀█    █&#32;&#32;
+▀▄▄▄▄▄▄▀  ▄█▄ ▀▄▄▀ █▄█  ▀▄ █ ▀▄   █&#32;&#32;
+</pre>
 
-# 1CatRT
-
-**English** · [简体中文](README.zh-CN.md)
+<h1 align="center">1CatRT</h1>
 
 <p align="center"><strong>Make Volta Fast Again.</strong></p>
 
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+
 <p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-v2.0.0-2ea44f?style=flat-square" alt="1CatRT · v2.0.0"></a>
-  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-ff8c00?style=flat-square" alt="V100 benchmarks"></a>
-  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
-  <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
+  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-v2.0.0-1a7f37?style=flat-square" alt="1CatRT · v2.0.0"></a>
+  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-9a4b00?style=flat-square" alt="V100 benchmarks"></a>
+  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0969da?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/1CatAI/1CatRT/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1CatRT?style=flat-square&logo=github" alt="GitHub stars"></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-GitHub-24292f?style=flat-square&logo=github&logoColor=white" alt="GitHub releases"></a>
-  <a href="#join-the-community"><img src="https://img.shields.io/badge/WeChat-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
-  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Join the official Discord"></a>
+  <a href="#join-the-community"><img src="https://img.shields.io/badge/WeChat-YM__isi-087a51?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
+  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-Join%20Community-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Join the official Discord"></a>
 </p>
+
+<p align="center"><strong><a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0">Download v2.0.0</a> · <a href="https://1catai.com/results/2.0.0/">Benchmarks</a> · <a href="https://1catai.com/results/2.0.0/#sec-start">Launch commands</a> · <a href="https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html">Offline report</a></strong></p>
 
 **Run Qwen on four GPUs or serve DeepSeek from an 18U rack.**
 
 1CatRT 2.0.0 (formerly 1Cat-vLLM) is an open-source inference engine for NVIDIA Tesla V100 (SM70). Its Rust 2024 runtime calls **2,127 CUDA kernels** compiled ahead of time for Volta. Inference runs without Python, PyTorch, vLLM or Triton JIT.
 
-**[Download v2.0.0](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0)** · **[Performance report](https://1catai.com/results/2.0.0/)** · **[Generate a launch command](https://1catai.com/results/2.0.0/#sec-start)** · [Offline report](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html)
-
-| Deployment | V100 configuration | Measured result |
-| --- | --- | --- |
-| [Qwen4-35B-A3B](#qwen-on-four-gpus) | 4 × 32 GB | NVFP4 with DFlash2, **6.40 → 7.06 ms/round** as context grows from 8K to 512K |
-| [Qwen4-35B-A3B](#qwen-on-four-gpus) | 4 × 16 GB | The ring buffer cuts draft KV memory by **91.6%** and increases KV capacity by **37.3%** |
-| [DeepSeek-V4.1-Flash](#deepseek-rack) | 4 nodes, 16 × 32 GB | **1,347.9 output tok/s** across 32 streams with a 512K context limit |
+| Server and VRAM | Measured performance |
+| --- | --- |
+| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 32 GB | **6.40 → 7.06 ms/round** for one stream<br>Qwen4-35B-A3B NVFP4 with DFlash2 as context grows from 8K to 512K. |
+| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 16 GB | **37.3% more KV capacity**<br>The Qwen4 ring buffer cuts draft KV memory per GPU by 91.6%. |
+| [DeepSeek rack](#deepseek-rack)<br>16 × 32 GB | **1,347.9 output tok/s** across 32 streams<br>DeepSeek-V4.1-Flash on four nodes in an 18U rack with a 512K context limit. |
 
 [Quick start](#quick-start) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [GPU scaling](#gpu-scaling) · [Validation](#validation) · [Join the community](#join-the-community)
 
@@ -103,7 +99,7 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 </details>
 
 <details>
-<summary>Non-root install, thin package, Docker and source builds</summary>
+<summary><strong>Non-root install, thin package, Docker and source builds</strong></summary>
 
 For a user install, replace `sudo bash -s -- --version 2.0.0` with `bash -s -- --version 2.0.0 --user` and add `~/.local/bin` to `PATH`. Use `--thin` only with a CUDA 12 runtime already installed. Install the downloaded Ubuntu package with `sudo apt install ./1catrt_2.0.0_amd64.deb`.
 
@@ -166,7 +162,7 @@ These videos show earlier builds. See the [V2 benchmarks](#qwen-on-four-gpus) fo
 - **Separate prefill and decode clusters** let long documents enter one pool while another keeps generating. The [PD router](https://github.com/1CatAI/1CatRT/pull/1923) supports 1P1D and mPnD over 16 InfiniBand RDMA channels. Both sides recorded prefix hit rates above 95%. Skipping redundant state snapshots freed about 3 GiB per decode GPU.
 
 <details>
-<summary>Expand the architecture notes and source links for Rust, the C ABI and CUDA</summary>
+<summary><strong>Expand the architecture notes and source links for Rust, the C ABI and CUDA</strong></summary>
 
 **Rust 2024 · 10 crates · 6 model families · native SM70 backend**
 
@@ -223,31 +219,35 @@ The [scheduler](https://github.com/1CatAI/1CatRT/blob/v2.0.0/crates/onecat-engin
 
 ## Qwen on four GPUs
 
-**4 × V100 32 GB (TP4)** · With Qwen4-35B-A3B NVFP4 and DFlash2, increasing context from 8K to 512K added **0.66 ms per decode round**. In a separate [Rust code generation task](https://1catai.com/results/2.0.0/#sec-agents), the FP8 model generated 192 tokens in 289 ms end to end (**664 tok/s**).
+### 4 × V100 32 GB · TP4
 
-| Model and decoding | Context | Single stream, ms/round ↓ | Cold prefill, input tok/s ↑ |
-| --- | --- | ---: | ---: |
-| Qwen4-35B-A3B NVFP4 · DF7 | 8K → 512K | **6.40 → 7.06** | **18,812 → 15,608** |
-| Qwen4-35B-A3B FP8 · DF7 | 8K → 512K | 7.00 → 7.55 | 18,250 → 15,885 |
-| Qwen3.8-27B QUASAR NVFP4 · MTP4 | 1K → 256K | 9.37 → 14.70 | 2,870 → 2,672 |
-| Flash-Next NVFP4 · DF7 | 128K → 256K | 12.01 → 12.08 | 10,117 → 9,738 |
+With Qwen4-35B-A3B NVFP4 and DFlash2, increasing context from 8K to 512K added **0.66 ms per decode round**. In a separate [Rust code generation task](https://1catai.com/results/2.0.0/#sec-agents), the FP8 model generated 192 tokens in 289 ms end to end (**664 tok/s**).
 
-The [release report](https://1catai.com/results/2.0.0/#sec-v2v1) measures each row at the two context lengths shown. DF7 uses DFlash2 with seven draft tokens. MTP4 uses the model’s built-in predictor. A speculative round can emit multiple tokens, so its duration alone cannot predict output tok/s.
+| Model and context | Decode<br>ms/round ↓ | Cold prefill<br>input tok/s ↑ |
+| --- | ---: | ---: |
+| **Qwen4-35B-A3B NVFP4**<br>DF7 · 8K → 512K | **6.40 → 7.06** | **18,812 → 15,608** |
+| **Qwen4-35B-A3B FP8**<br>DF7 · 8K → 512K | 7.00 → 7.55 | 18,250 → 15,885 |
+| **Qwen3.8-27B QUASAR NVFP4**<br>MTP4 · 1K → 256K | 9.37 → 14.70 | 2,870 → 2,672 |
+| **Flash-Next NVFP4**<br>DF7 · 128K → 256K | 12.01 → 12.08 | 10,117 → 9,738 |
+
+The [release report](https://1catai.com/results/2.0.0/#sec-v2v1) shows single-stream decode time and cold input throughput at the two context lengths in each row. DF7 uses DFlash2 with seven draft tokens. MTP4 uses the model’s built-in predictor. A speculative round can emit multiple tokens, so its duration alone cannot predict output tok/s.
 
 **v1.6.1 to v2.0.0** · With MTP4, Qwen3.8-27B at 1K went from 12.42 to **9.37 ms/round** (−24.6%). With MTP5, Flash-Next at 256K went from 16.36 to **12.80 ms/round** (−21.8%).
 
 **Capacity and concurrency** · Qwen4 NVFP4 with INT8 KV holds **3.87M tokens** across requests. At 8K, 16 and 32 streams took 31.28 and 47.48 ms/round. The [TQ4-NC test](https://github.com/1CatAI/1CatRT/pull/1908) increased usable KV blocks over INT8 by **30.8%** on NVLink at 32 streams and **65.3%** on simulated PCIe at eight streams with the sliding ring.
 
-**4 × V100 16 GB (TP4)** · The [DFlash2 ring test](https://github.com/1CatAI/1CatRT/pull/1900) cut draft KV from **1,156.6 to 96.9 MiB per GPU** (−91.6%). Total capacity rose from 918,768 to 1,261,376 tokens, enough for **two 512K contexts**.
+### 4 × V100 16 GB · TP4
+
+The [DFlash2 ring test](https://github.com/1CatAI/1CatRT/pull/1900) cut draft KV from **1,156.6 to 96.9 MiB per GPU** (−91.6%). Total capacity rose from 918,768 to 1,261,376 tokens, enough for **two 512K contexts**.
 
 <details>
-<summary>Community tests on earlier V2 builds · 4 × 16 GB and 4 × 32 GB</summary>
+<summary><strong>Community tests on earlier V2 builds · 4 × 16 GB and 4 × 32 GB</strong></summary>
 
 ### 4 × 32 GB · Code generation and concurrent requests
 
-| Task | 1 stream | 4 streams total | 8 streams total |
+| Streams | 1 | 4 | 8 |
 | --- | ---: | ---: | ---: |
-| Code generation | **739** | **1,426** | **1,869** |
+| Code | **739** | **1,426** | **1,869** |
 | File rewrite | 882 | 1,694 | 2,300 |
 | Prose | 378 | 908 | 1,318 |
 | Long-input prose | 355 | 861 | 1,238 |
@@ -281,13 +281,13 @@ The [18U reference rack](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36
 
 | Workload | Test conditions | Result |
 | --- | --- | --- |
-| [Single-stream decode](https://github.com/1CatAI/1CatRT/pull/1875) | 128K configuration, fixed K=5 | **22.85 ms/round** |
-| [32 concurrent streams](https://github.com/1CatAI/1CatRT/pull/1875) | 512K configuration, dynamic DSpark-5 | **1,347.9 output tok/s** total, 48.99 ms/round |
+| [Single-stream decode](https://github.com/1CatAI/1CatRT/pull/1875) | 128K limit, fixed K=5 | **22.85 ms/round** |
+| [32 streams](https://github.com/1CatAI/1CatRT/pull/1875) | 512K limit, dynamic DSpark-5 | **1,347.9 output tok/s** total, 48.99 ms/round |
 | [Cold prefill](https://github.com/1CatAI/1CatRT/pull/1875) | 8 × 16K prompts, no cache hits | **13,194 input tok/s** total |
-| [Default sampling](https://github.com/1CatAI/1CatRT/pull/1921) | DSpark-5, `temperature=1.0`, `top_p=1.0` | **83.4 tok/s** for one stream, **558.5 tok/s** across eight |
-| [Resuming a conversation](https://github.com/1CatAI/1CatRT/pull/1915) | 148,720 of 148,743 tokens cached after 84 other requests | Time to first token fell from **19.24 s to 0.44 s** (43.7×) |
+| [Default decode](https://github.com/1CatAI/1CatRT/pull/1921) | DSpark-5, defaults | **83.4 tok/s** for one stream, **558.5 tok/s** across eight |
+| [Resume chat](https://github.com/1CatAI/1CatRT/pull/1915) | 148,720 of 148,743 tokens cached after 84 other requests | Time to first token fell from **19.24 s to 0.44 s** (43.7×) |
 
-The 512K figure is the configured context limit. Prompt lengths and sampling differ across tests. A [separate run after 100 requests](https://github.com/1CatAI/1CatRT/pull/1918) measured a 99.98% hit rate and 0.569 s to first token.
+The 512K figure is the configured context limit. The default decode test used `temperature=1.0` and `top_p=1.0`. Prompt lengths and sampling differ across tests. A [separate run after 100 requests](https://github.com/1CatAI/1CatRT/pull/1918) measured a 99.98% hit rate and 0.569 s to first token.
 
 **Long prompts can share the GPU with active streams.** The scheduler splits incoming prompts into chunks. In a [300K cold prefill test](https://github.com/1CatAI/1CatRT/pull/1915) with eight active streams, the longest gap between output tokens fell from 60.5 s to **4.05 s**. Monitor queueing and token intervals via `/v1/1cat/status` and `/metrics`.
 
@@ -307,7 +307,7 @@ For [multi-node deployment](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm
 **Two GPUs** · The release report lists **104.2 tok/s** for Inkling-2 with TP2. A [preliminary Qwen4-35B-A3B FP8 run](https://github.com/1CatAI/1CatRT/issues/1879#issuecomment-7773593557) reached about **262 tok/s** on two 32 GB PCIe V100s. It used modified communication code and a short prompt.
 
 <details>
-<summary>Historical Qwen4 comparison on one, two and four GPUs · 1Cat-vLLM v1.6.0</summary>
+<summary><strong>Historical Qwen4 comparison on one, two and four GPUs · 1Cat-vLLM v1.6.0</strong></summary>
 
 **Historical benchmark · 1Cat-vLLM v1.6.0**. This comparison used Qwen4-35B-A3B-NVFP4, MTP-4 and V100-SXM2 32 GB GPUs throughout.
 

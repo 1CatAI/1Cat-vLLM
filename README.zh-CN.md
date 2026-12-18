@@ -1,47 +1,43 @@
-```text
-  ▄██▄      ▄██▄
- █▀  ▀█▄▄▄▄█▀  ▀█     ▄▄    ▄▄▄▄▄           ▄▄    ▄▄▄▄▄▄  ▄▄▄▄▄▄▄
-█▀              ▀█  ▄███   ██▀▀▀██  ▄▄▄▄▄  ▄██▄▄▄ ██▀▀▀██ ▀▀███▀▀
-█   ▀▄           █    ██   ██      ▀▀▀▀▀██ ▀██▀▀▀ ██▄▄▄██   ███
-█    ▄▀          █    ██   ██      ▄█▀▀▀██  ██    ████▀▀    ███
-█   ▀    ▀▀▀▀▀   █  ▄▄██▄▄ ██▄▄▄██ ██▄▄▄██  ██▄▄▄ ██ ▀█▄    ███
-▀█▄            ▄█▀  ▀▀▀▀▀▀  ▀▀▀▀▀   ▀▀▀▀ ▀   ▀▀▀▀ ▀▀   ▀▀   ▀▀▀
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-```
+<pre align="center">
+ ▄    ▄    ▄   ▄▄       ▄  ▄▄▄  ▄▄▄▄▄
+█▀█▄▄█▀█  ▀█  █▀ ▀ ▄▄  ▄█▄ █  █   █&#32;&#32;
+█  &gt;_  █   █  █    ▄▄█  █  █▀█    █&#32;&#32;
+▀▄▄▄▄▄▄▀  ▄█▄ ▀▄▄▀ █▄█  ▀▄ █ ▀▄   █&#32;&#32;
+</pre>
 
-# 1CatRT
-
-[English](README.md) · **简体中文**
+<h1 align="center">1CatRT</h1>
 
 <p align="center"><strong>Make Volta Fast Again.</strong></p>
 
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+
 <p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-v2.0.0-2ea44f?style=flat-square" alt="1CatRT · v2.0.0"></a>
-  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-ff8c00?style=flat-square" alt="V100 性能实测"></a>
-  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
-  <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
+  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-v2.0.0-1a7f37?style=flat-square" alt="1CatRT · v2.0.0"></a>
+  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-9a4b00?style=flat-square" alt="V100 性能实测"></a>
+  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0969da?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/1CatAI/1CatRT/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1CatRT?style=flat-square&logo=github" alt="GitHub stars"></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-GitHub-24292f?style=flat-square&logo=github&logoColor=white" alt="发布版本"></a>
-  <a href="#加入社区"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
-  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-%E5%AE%98%E6%96%B9%E7%A4%BE%E5%8C%BA-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord 官方社区"></a>
+  <a href="#加入社区"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-087a51?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
+  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-%E5%AE%98%E6%96%B9%E7%A4%BE%E5%8C%BA-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Discord 官方社区"></a>
 </p>
+
+<p align="center"><strong><a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0">下载 v2.0.0</a> · <a href="https://1catai.com/results/2.0.0/">白皮书</a> · <a href="https://1catai.com/results/2.0.0/#sec-start">命令生成器</a> · <a href="https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html">离线报告</a></strong></p>
 
 **四卡跑千问，整柜部署 DeepSeek。**
 
-1CatRT 2.0.0（原 1Cat-vLLM）是面向 NVIDIA Tesla V100（SM70）的开源推理引擎。Rust 2024 负责调度和缓存，GPU 计算由 **2,127 个为 Volta 预编译的 CUDA 内核**完成。推理无需 Python、PyTorch、vLLM 或 Triton JIT。
+1CatRT 2.0.0（原 1Cat-vLLM）是面向 NVIDIA Tesla V100（SM70）的开源推理引擎。Rust 2024 负责调度和缓存，**2,127 个 CUDA 内核**为 Volta 预编译，负责 GPU 计算。推理无需 Python、PyTorch、vLLM 或 Triton JIT。
 
-**[下载 v2.0.0](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0)** · **[性能白皮书](https://1catai.com/results/2.0.0/)** · **[按模型、显存和卡数生成启动命令](https://1catai.com/results/2.0.0/#sec-start)** · [离线报告](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html)
-
-| 部署方案 | V100 配置 | 实测表现 |
-| --- | --- | --- |
-| [千问四卡机](#千问四卡机) | 4 × 32 GB | Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，解码从 **6.40 增至 7.06 毫秒/轮** |
-| [千问四卡机](#千问四卡机) | 4 × 16 GB | Qwen4 环形缓存让每卡草稿 KV 占用减少 **91.6%**，总 KV 容量增加 **37.3%** |
-| [18U DeepSeek 柜机](#deepseek-柜机) | 4 节点，16 × 32 GB | DeepSeek-V4.1-Flash 配置 512K 窗口，32 路并发合计输出 **1,347.9 tok/s** |
+| 部署与显存 | 实测结果 |
+| --- | --- |
+| [千问四卡机](#千问四卡机)<br>4 × 32 GB | **6.40 → 7.06 毫秒/轮**（单路）<br>Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K。 |
+| [千问四卡机](#千问四卡机)<br>4 × 16 GB | **总 KV 容量增加 37.3%**<br>Qwen4 使用环形缓存，每卡草稿 KV 占用减少 91.6%。 |
+| [DeepSeek 柜机](#deepseek-柜机)<br>16 × 32 GB | **1,347.9 tok/s**（32 路总输出）<br>18U 四节点运行 DeepSeek-V4.1-Flash，配置 512K 窗口。 |
 
 [快速开始](#快速开始) · [实机演示](#实机演示) · [引擎架构](#引擎架构) · [单卡与双卡](#单卡与双卡对照) · [质量验收](#质量验收) · [加入社区](#加入社区)
 
@@ -103,7 +99,7 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 </details>
 
 <details>
-<summary>免 root 安装、精简包、Docker 与源码构建</summary>
+<summary><strong>免 root 安装、精简包、Docker 与源码构建</strong></summary>
 
 安装到用户目录时，将上面的 `sudo bash -s -- --version 2.0.0` 换成 `bash -s -- --version 2.0.0 --user`，并将 `~/.local/bin` 加入 `PATH`。已安装 CUDA 12 运行库的主机可追加 `--thin` 使用精简包。下载 Ubuntu 安装包后可执行 `sudo apt install ./1catrt_2.0.0_amd64.deb`。
 
@@ -166,7 +162,7 @@ onecat doctor
 - **跨集群预填充与解码分离**（PD）让一组节点读长文，另一组节点持续生成。[PD 路由器](https://github.com/1CatAI/1CatRT/pull/1923)支持 1P1D 和多组预填充、解码节点（mPnD），通过 16 路 InfiniBand RDMA 只传缺失的缓存块。两侧前缀命中率均超过 95%。解码端省去重复的状态快照，每卡释放约 3 GiB 显存。
 
 <details>
-<summary>展开架构文字版与源码索引 · Rust 模块、C ABI 和 CUDA 算子</summary>
+<summary><strong>展开架构文字版与源码索引 · Rust 模块、C ABI 和 CUDA 算子</strong></summary>
 
 **Rust 2024 · 10 个 crate · 6 个模型家族 · SM70 原生后端**
 
@@ -223,14 +219,16 @@ SM70 算子在构建时编译。V100 通过软件解码等方式处理低精度�
 
 ## 千问四卡机
 
-**4 × V100 32 GB**，采用 TP4。Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码仅多 **0.66 毫秒**。在另一组 [Rust 代码生成测试](https://1catai.com/results/2.0.0/#sec-agents)中，FP8 版本生成 192 个 token 端到端耗时 289 毫秒，输出速度为 **664 tok/s**。
+### 4 × V100 32 GB · TP4
 
-| 模型与解码方式 | 上下文 | 单路解码，毫秒/轮 ↓ | 冷预填充，输入 tok/s ↑ |
-| --- | --- | ---: | ---: |
-| Qwen4-35B-A3B NVFP4 · DF7 | 8K → 512K | **6.40 → 7.06** | **18,812 → 15,608** |
-| Qwen4-35B-A3B FP8 · DF7 | 8K → 512K | 7.00 → 7.55 | 18,250 → 15,885 |
-| Qwen3.8-27B QUASAR NVFP4 · MTP4 | 1K → 256K | 9.37 → 14.70 | 2,870 → 2,672 |
-| Flash-Next NVFP4 · DF7 | 128K → 256K | 12.01 → 12.08 | 10,117 → 9,738 |
+Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码仅多 **0.66 毫秒**。在另一组 [Rust 代码生成测试](https://1catai.com/results/2.0.0/#sec-agents)中，FP8 版本生成 192 个 token 端到端耗时 289 毫秒，输出速度为 **664 tok/s**。
+
+| 模型与上下文 | 单路解码<br>毫秒/轮 ↓ | 冷预填充<br>输入 tok/s ↑ |
+| --- | ---: | ---: |
+| **Qwen4-35B-A3B NVFP4**<br>DF7 · 8K → 512K | **6.40 → 7.06** | **18,812 → 15,608** |
+| **Qwen4-35B-A3B FP8**<br>DF7 · 8K → 512K | 7.00 → 7.55 | 18,250 → 15,885 |
+| **Qwen3.8-27B QUASAR NVFP4**<br>MTP4 · 1K → 256K | 9.37 → 14.70 | 2,870 → 2,672 |
+| **Flash-Next NVFP4**<br>DF7 · 128K → 256K | 12.01 → 12.08 | 10,117 → 9,738 |
 
 [白皮书](https://1catai.com/results/2.0.0/#sec-v2v1)中的表格按上下文长度列出两组实测值。DF7 表示 DFlash2 的起草宽度为 7，MTP4 使用模型自带的预测器。投机解码每轮可能输出多个 token，不能直接用轮耗倒推出生成速度。
 
@@ -238,10 +236,12 @@ SM70 算子在构建时编译。V100 通过软件解码等方式处理低精度�
 
 **显存与并发** · Qwen4 NVFP4 使用 INT8 KV 时，可在多个请求间容纳 **387 万个 token**。8K 上下文下，16 路和 32 路解码分别为 31.28 和 47.48 毫秒/轮。[换用 TQ4-NC](https://github.com/1CatAI/1CatRT/pull/1908) 后，可用 KV 块数比 INT8 增加 **30.8%**（NVLink，32 路）和 **65.3%**（模拟 PCIe，8 路，启用草稿环形缓存）。
 
-**4 × V100 16 GB** 同样采用 TP4。[DFlash2 环形缓存实测](https://github.com/1CatAI/1CatRT/pull/1900)中，每卡草稿 KV 从 **1,156.6 MiB 降至 96.9 MiB**，节省 91.6%。总容量从 918,768 增至 1,261,376 个 token，可同时容纳 **两路 512K 上下文**。
+### 4 × V100 16 GB · TP4
+
+[DFlash2 环形缓存实测](https://github.com/1CatAI/1CatRT/pull/1900)中，每卡草稿 KV 从 **1,156.6 MiB 降至 96.9 MiB**，节省 91.6%。总容量从 918,768 增至 1,261,376 个 token，可同时容纳 **两路 512K 上下文**。
 
 <details>
-<summary>展开早期 V2 社区实测 · 四卡 16 GB 与四卡 32 GB</summary>
+<summary><strong>展开早期 V2 社区实测 · 四卡 16 GB 与四卡 32 GB</strong></summary>
 
 ### 4 × 32 GB · 代码生成与多人并发
 
@@ -307,7 +307,7 @@ SM70 算子在构建时编译。V100 通过软件解码等方式处理低精度�
 **双卡实测** · 发行报告中 Inkling-2 使用 TP2 达到 **104.2 tok/s**。另有一项[千问 4 双卡初测](https://github.com/1CatAI/1CatRT/issues/1879#issuecomment-7773593557)，两张 V100 PCIe 32 GB 运行 Qwen4-35B-A3B FP8，短提示后约 **262 tok/s**。该测试修改了卡间通信代码，未验证长上下文。
 
 <details>
-<summary>展开千问 4 单卡、双卡、四卡同条件对照 · 1Cat-vLLM v1.6.0 历史数据</summary>
+<summary><strong>展开千问 4 单卡、双卡、四卡同条件对照 · 1Cat-vLLM v1.6.0 历史数据</strong></summary>
 
 **历史基准 · 1Cat-vLLM v1.6.0**。同一款 Qwen4-35B-A3B-NVFP4、MTP-4 和 V100-SXM2 32 GB，比较不同卡数的表现。
 
