@@ -42,7 +42,7 @@ use crate::blocks::{
 use self::attn_res::AttnResStackState;
 use self::dspark_load::Inkling2DSparkState;
 use self::loop_blend_mode::{
-    LoopBlendMode, effective_loop_blend_mode, loop_blend_buffer_plan, resolve_loop_blend_mode,
+    LoopBlendMode, effective_loop_blend_mode, loop_blend_buffer_plan, resolve_loop_blend_mode_auto,
 };
 use self::swa_ring::SwaRingManager;
 use self::types::{AttnResBlend, Inkling2LayerWeights, LoopConfig, SConvStateStorage};
@@ -506,9 +506,20 @@ impl Inkling2Rank {
             .map_or(0, |lc| lc.gate_rank as usize);
         // Sub-step 1B (ref only): resolve the loop-blend mode before scratch allocation so
         // each mode allocates only its own buffer layout (a fallback never reads the other
-        // mode's buffers). `ref` reuses existing C ABI entry points, so this is ABI-neutral.
+        // mode's buffers). `1A+ref` is bitwise-identical to legacy and strictly faster, so
+        // `ref` is auto-enabled whenever the post-KV-arena VRAM headroom covers its extra
+        // scratch plus a safety margin; a failed device query fails closed to `legacy`.
+        // `ref` reuses existing C ABI entry points, so this is ABI-neutral.
+        let free_vram_bytes = onecat_ops::device_query(sess.device_id())
+            .ok()
+            .map(|info| info.free_vram_bytes);
         let requested_loop_mode = if has_loop {
-            resolve_loop_blend_mode()
+            resolve_loop_blend_mode_auto(
+                free_vram_bytes,
+                hidden_buf_bytes,
+                max_step_tokens,
+                gate_rank,
+            )
         } else {
             LoopBlendMode::Legacy
         };
@@ -662,6 +673,7 @@ impl Inkling2Rank {
             has_attn_res_stack = attn_res_stack.is_some(),
             loop_blend_mode_requested = ?requested_loop_mode,
             loop_blend_mode_resolved = ?loop_blend_mode,
+            loop_blend_free_vram_bytes = ?free_vram_bytes,
             loop_blend_scratch_bytes,
             pass_messages_max_tokens,
             pass_messages_scratch_bytes,

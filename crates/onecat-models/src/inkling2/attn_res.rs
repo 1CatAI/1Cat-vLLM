@@ -19,13 +19,15 @@ use super::types::AttnResStackWeights;
 
 /// Maximum submitted token count for the Sub-step 1A batched loop-message scratch
 /// buffer (`d_pass_messages_f32`). `0` disables batching (per-visit fallback).
+/// Batching is always enabled when the loop geometry allows it: `1A+ref` is
+/// bitwise-identical to the legacy path and strictly faster, with bounded scratch
+/// (`num_core_layers * 4 * 16 * H * 4` bytes), so there is no runtime knob.
 pub(super) fn pass_messages_cap(
-    enabled: bool,
     has_loop: bool,
     num_core_layers: usize,
     max_step_tokens: usize,
 ) -> i32 {
-    if has_loop && num_core_layers > 0 && enabled {
+    if has_loop && num_core_layers > 0 {
         16.min(max_step_tokens as i32)
     } else {
         0
@@ -117,15 +119,8 @@ impl AttnResStackState {
         let d_block_stack = sess.alloc_buffer(stack_bytes)?;
         let d_inputs_fp16 = sess.alloc_buffer(3 * block_stride_bytes)?;
         let d_attn_out_fp16 = sess.alloc_buffer(block_stride_bytes)?;
-        let batch_all_messages_enabled = std::env::var("ONECAT_INKLING2_BATCH_ALL_MESSAGES")
-            .map(|v| v != "0" && v != "false")
-            .unwrap_or(true);
-        let pass_messages_max_tokens = pass_messages_cap(
-            batch_all_messages_enabled,
-            has_loop,
-            num_core_layers,
-            max_step_tokens,
-        );
+        let pass_messages_max_tokens =
+            pass_messages_cap(has_loop, num_core_layers, max_step_tokens);
         let (
             d_prelude_partial,
             d_bank,
@@ -277,22 +272,18 @@ mod tests {
     #[test]
     fn pass_messages_cap_clamps_to_sixteen_and_respects_gates() {
         for max_tokens in [1usize, 5, 8, 16] {
-            assert_eq!(
-                pass_messages_cap(true, true, 24, max_tokens),
-                max_tokens as i32
-            );
+            assert_eq!(pass_messages_cap(true, 24, max_tokens), max_tokens as i32);
         }
         for max_tokens in [17usize, 64, 512] {
-            assert_eq!(pass_messages_cap(true, true, 24, max_tokens), 16);
+            assert_eq!(pass_messages_cap(true, 24, max_tokens), 16);
         }
-        assert_eq!(pass_messages_cap(false, true, 24, 16), 0);
-        assert_eq!(pass_messages_cap(true, false, 24, 16), 0);
-        assert_eq!(pass_messages_cap(true, true, 0, 16), 0);
+        assert_eq!(pass_messages_cap(false, 24, 16), 0);
+        assert_eq!(pass_messages_cap(true, 0, 16), 0);
     }
 
     #[test]
     fn pass_messages_predicate_batches_t_le_16_and_falls_back_at_17() {
-        let cap = pass_messages_cap(true, true, 24, 16);
+        let cap = pass_messages_cap(true, 24, 16);
         for t in [1i32, 5, 8, 16] {
             assert!(should_batch_pass_messages(cap, t, 24, 12), "T={t}");
         }
@@ -304,7 +295,7 @@ mod tests {
         assert!(!should_batch_pass_messages(cap, 8, 24, 0));
         assert!(!should_batch_pass_messages(cap, 0, 24, 12));
         // Graph bucket clamp populated from max_step_tokens (e.g. max=8 -> cap 8).
-        let cap8 = pass_messages_cap(true, true, 24, 8);
+        let cap8 = pass_messages_cap(true, 24, 8);
         assert!(should_batch_pass_messages(cap8, 8, 24, 12));
         assert!(!should_batch_pass_messages(cap8, 9, 24, 12));
     }

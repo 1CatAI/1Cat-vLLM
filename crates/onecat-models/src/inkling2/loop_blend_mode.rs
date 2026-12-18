@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Inkling-2 loop-controller blend mode selection (Sub-step 1B, ref only).
 //
-// Two execution modes, selected once at model construction via
-// `ONECAT_INKLING2_LOOP_BLEND_MODE`:
-//   - `legacy` (default): per-stream pair_norm/gemm/blend_norm reference path.
+// Two execution modes, selected once at model construction with zero configuration:
+//   - `legacy`: per-stream pair_norm/gemm/blend_norm reference path (fail-safe default).
 //   - `ref`: batched multi-stream reference pair_norm/blend_norm wrapped around
 //     the existing per-stream `gemm_fp16` down / gain-forget GEMMs.
 //
 // `ref` reuses only pre-existing C ABI entry points
 // (`onecat_loop_controller_pair_norm`, `onecat_gemm_fp16`,
-// `onecat_loop_controller_blend_norm`), so the patch is ABI-neutral. The
-// barrier-free tiled Option Y/X experiments live on the research branch only.
+// `onecat_loop_controller_blend_norm`), so the patch is ABI-neutral. It is
+// bitwise-identical to `legacy` and strictly faster, so it is auto-enabled
+// whenever the queried VRAM headroom covers its extra scratch plus a safety
+// margin; a failed headroom query fails closed to `legacy`. The barrier-free
+// tiled Option Y/X experiments live on the research branch only.
 
 /// Loop-controller blend execution mode (Sub-step 1B, ref only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,22 +56,54 @@ pub(super) fn loop_blend_buffer_plan(
     }
 }
 
-fn parse_loop_blend_mode(raw: &str) -> LoopBlendMode {
-    match raw.to_ascii_lowercase().as_str() {
-        "ref" | "reference" | "batched" => LoopBlendMode::Reference,
-        // Everything else (including "legacy", empty, and unknown values) is the
-        // fail-safe legacy reference path, so a bad value can never enable an
-        // unvalidated mode.
-        _ => LoopBlendMode::Legacy,
+/// Minimum free-VRAM headroom (bytes) that must remain *above* the batched
+/// reference blend's extra scratch before `ref` is auto-enabled. The margin
+/// covers CUDA Graph capture slack and allocator fragmentation on tight
+/// devices; `ref` never shrinks KV capacity (its scratch is served outside
+/// the KV arena), so the margin only guards the scratch allocation itself.
+const REFERENCE_HEADROOM_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Extra device-memory bytes the `Reference` blend plan needs over `Legacy`:
+/// pair buffer `6*hb` vs `2*hb`, gain/forget `12*hb` vs `4*hb`, and the
+/// mid scratch `3` streams vs `1` (`max_step_tokens * gate_rank * 2` bytes
+/// per stream).
+pub(super) fn reference_scratch_delta_bytes(
+    hidden_buf_bytes: usize,
+    max_step_tokens: usize,
+    gate_rank: usize,
+) -> usize {
+    hidden_buf_bytes
+        .saturating_mul(12)
+        .saturating_add(max_step_tokens.saturating_mul(gate_rank).saturating_mul(4))
+}
+
+/// Headroom gate: `ref` is auto-enabled only when the queried free VRAM
+/// covers the extra scratch plus the safety margin. `None` (device query
+/// failed) fails closed to `legacy`, mirroring the fail-safe mode philosophy:
+/// an unknown state can never enable the batched path.
+fn headroom_supports_reference(free_vram_bytes: Option<u64>, delta_bytes: usize) -> bool {
+    match free_vram_bytes {
+        Some(free) => free.saturating_sub(delta_bytes as u64) >= REFERENCE_HEADROOM_MARGIN_BYTES,
+        None => false,
     }
 }
 
-/// Read the requested mode from the environment. Only the *requested* mode is
-/// logged here; the effective/resolved mode (after geometry gating) is logged on
-/// every rank in `Inkling2Rank::new`.
-pub(super) fn resolve_loop_blend_mode() -> LoopBlendMode {
-    let raw = std::env::var("ONECAT_INKLING2_LOOP_BLEND_MODE").unwrap_or_default();
-    parse_loop_blend_mode(&raw)
+/// Zero-config blend-mode request: `Reference` when the VRAM headroom covers
+/// the extra scratch plus margin, else `Legacy`. The fail-closed geometry
+/// gate is re-applied in `effective_loop_blend_mode` before scratch
+/// allocation, so an unsupported geometry can never select `ref`.
+pub(super) fn resolve_loop_blend_mode_auto(
+    free_vram_bytes: Option<u64>,
+    hidden_buf_bytes: usize,
+    max_step_tokens: usize,
+    gate_rank: usize,
+) -> LoopBlendMode {
+    let delta = reference_scratch_delta_bytes(hidden_buf_bytes, max_step_tokens, gate_rank);
+    if headroom_supports_reference(free_vram_bytes, delta) {
+        LoopBlendMode::Reference
+    } else {
+        LoopBlendMode::Legacy
+    }
 }
 
 /// Fail-closed mode selection performed before scratch buffer allocation. The
@@ -107,17 +141,61 @@ mod loop_blend_mode_tests {
     use super::*;
 
     #[test]
-    fn loop_blend_mode_env_parsing_is_case_insensitive_and_fail_safe() {
-        assert_eq!(parse_loop_blend_mode(""), LoopBlendMode::Legacy);
-        assert_eq!(parse_loop_blend_mode("legacy"), LoopBlendMode::Legacy);
-        assert_eq!(parse_loop_blend_mode("unknown"), LoopBlendMode::Legacy);
-        assert_eq!(parse_loop_blend_mode("ref"), LoopBlendMode::Reference);
-        assert_eq!(parse_loop_blend_mode("REFERENCE"), LoopBlendMode::Reference);
-        assert_eq!(parse_loop_blend_mode("batched"), LoopBlendMode::Reference);
-        // Removed experimental modes must never silently enable a tiled path.
-        for raw in ["y", "tiled", "option_y", "x", "blend_norm"] {
-            assert_eq!(parse_loop_blend_mode(raw), LoopBlendMode::Legacy);
-        }
+    fn reference_scratch_delta_matches_plan_difference() {
+        let hb = 2304 * 16 * 2;
+        let max_step_tokens = 16usize;
+        let gate_rank = 64usize;
+        let legacy = loop_blend_buffer_plan(true, LoopBlendMode::Legacy, hb);
+        let reference = loop_blend_buffer_plan(true, LoopBlendMode::Reference, hb);
+        let mid_bytes = |streams: usize| max_step_tokens * gate_rank * streams * 2;
+        let legacy_total = legacy.pair_bytes + mid_bytes(legacy.mid_streams) + legacy.gf_bytes;
+        let reference_total =
+            reference.pair_bytes + mid_bytes(reference.mid_streams) + reference.gf_bytes;
+        assert_eq!(
+            reference_scratch_delta_bytes(hb, max_step_tokens, gate_rank),
+            reference_total - legacy_total
+        );
+    }
+
+    #[test]
+    fn headroom_gate_enables_reference_only_with_margin_and_fails_closed() {
+        let delta = reference_scratch_delta_bytes(2304 * 16 * 2, 16, 64);
+        let margin = REFERENCE_HEADROOM_MARGIN_BYTES;
+        // Comfortable headroom -> enabled.
+        assert!(headroom_supports_reference(
+            Some(delta as u64 + margin),
+            delta
+        ));
+        assert!(headroom_supports_reference(
+            Some(4 * 1024 * 1024 * 1024),
+            delta
+        ));
+        // Exactly at the margin boundary -> enabled; one byte short -> legacy.
+        assert!(!headroom_supports_reference(
+            Some(delta as u64 + margin - 1),
+            delta
+        ));
+        // No headroom at all -> legacy.
+        assert!(!headroom_supports_reference(Some(0), delta));
+        // Failed device query -> fail closed to legacy.
+        assert!(!headroom_supports_reference(None, delta));
+    }
+
+    #[test]
+    fn auto_mode_request_follows_headroom() {
+        let hb = 2304 * 16 * 2;
+        assert_eq!(
+            resolve_loop_blend_mode_auto(None, hb, 16, 64),
+            LoopBlendMode::Legacy
+        );
+        assert_eq!(
+            resolve_loop_blend_mode_auto(Some(64 * 1024 * 1024), hb, 16, 64),
+            LoopBlendMode::Legacy
+        );
+        assert_eq!(
+            resolve_loop_blend_mode_auto(Some(1024 * 1024 * 1024), hb, 16, 64),
+            LoopBlendMode::Reference
+        );
     }
 
     #[test]
