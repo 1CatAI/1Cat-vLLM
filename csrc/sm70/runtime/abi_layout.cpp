@@ -1146,6 +1146,23 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, top_k), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, hidden_size),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, intermediate_size), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, clamp_limit),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, scale_mode), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, out_fp32),
+    ONECAT_ABI_SIZE(OnecatDcpTokenSparseMqaDesc),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, q), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, k_cache),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, v_cache), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, k_scales),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, v_scales), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, block_table),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, topk_tokens), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, token_to_seq),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, seq_lens), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, query_positions),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, out_local), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, lse_local),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, workspace), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, workspace_bytes),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, peer_stride_bytes), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, num_seqs),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, num_tokens), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, max_q_len),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, top_k), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, topk_stride),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, max_blocks_per_seq), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, num_q_heads),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, num_kv_heads), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, head_dim),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, block_size), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, dcp_size),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, dcp_rank), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, virtual_dummy_block),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, phys_dummy_block), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, q_is_ag_layout),
+    ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, softmax_scale), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, kv_codec),
 };
 
 }  // namespace

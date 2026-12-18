@@ -10275,6 +10275,171 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("out_fp32"),
         offset_of!(ffi::OnecatMoeMxfp4LatentDesc, out_fp32),
     ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        None,
+        size_of::<ffi::OnecatDcpTokenSparseMqaDesc>(),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("q"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, q),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("k_cache"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, k_cache),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("v_cache"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, v_cache),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("k_scales"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, k_scales),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("v_scales"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, v_scales),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, block_table),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("topk_tokens"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, topk_tokens),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, token_to_seq),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("seq_lens"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, seq_lens),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("query_positions"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, query_positions),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("out_local"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, out_local),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("lse_local"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, lse_local),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, workspace),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, workspace_bytes),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("peer_stride_bytes"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, peer_stride_bytes),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, num_seqs),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, num_tokens),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("max_q_len"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, max_q_len),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, top_k),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("topk_stride"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, topk_stride),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("num_q_heads"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, num_q_heads),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("num_kv_heads"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, num_kv_heads),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("head_dim"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, head_dim),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, block_size),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("dcp_size"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, dcp_size),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("dcp_rank"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, dcp_rank),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("virtual_dummy_block"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, virtual_dummy_block),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("phys_dummy_block"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, phys_dummy_block),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("q_is_ag_layout"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, q_is_ag_layout),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("softmax_scale"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, softmax_scale),
+    ),
+    (
+        "OnecatDcpTokenSparseMqaDesc",
+        Some("kv_codec"),
+        offset_of!(ffi::OnecatDcpTokenSparseMqaDesc, kv_codec),
+    ),
 ];
 
 #[test]

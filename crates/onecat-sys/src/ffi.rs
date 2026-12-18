@@ -5383,6 +5383,82 @@ impl Default for OnecatMlaDcpCombineDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatDcpTokenSparseMqaDesc {
+    pub q: *const c_void,
+    pub k_cache: *const c_void,
+    pub v_cache: *const c_void,
+    pub k_scales: *const f32,
+    pub v_scales: *const f32,
+    pub block_table: *const i32,
+    pub topk_tokens: *const i32,
+    pub token_to_seq: *const i32,
+    pub seq_lens: *const i32,
+    pub query_positions: *const i32,
+    pub out_local: *mut c_void,
+    pub lse_local: *mut f32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub peer_stride_bytes: i64,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub max_q_len: i32,
+    pub top_k: i32,
+    pub topk_stride: i32,
+    pub max_blocks_per_seq: i32,
+    pub num_q_heads: i32,
+    pub num_kv_heads: i32,
+    pub head_dim: i32,
+    pub block_size: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub q_is_ag_layout: i32,
+    pub softmax_scale: f32,
+    pub kv_codec: OnecatKvCodec,
+}
+
+impl Default for OnecatDcpTokenSparseMqaDesc {
+    fn default() -> Self {
+        Self {
+            q: std::ptr::null(),
+            k_cache: std::ptr::null(),
+            v_cache: std::ptr::null(),
+            k_scales: std::ptr::null(),
+            v_scales: std::ptr::null(),
+            block_table: std::ptr::null(),
+            topk_tokens: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            seq_lens: std::ptr::null(),
+            query_positions: std::ptr::null(),
+            out_local: std::ptr::null_mut(),
+            lse_local: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            peer_stride_bytes: 0,
+            num_seqs: 0,
+            num_tokens: 0,
+            max_q_len: 0,
+            top_k: 0,
+            topk_stride: 0,
+            max_blocks_per_seq: 0,
+            num_q_heads: 0,
+            num_kv_heads: 1,
+            head_dim: 256,
+            block_size: 16,
+            dcp_size: 1,
+            dcp_rank: 0,
+            virtual_dummy_block: -1,
+            phys_dummy_block: -1,
+            q_is_ag_layout: 0,
+            softmax_scale: 0.0,
+            kv_codec: OnecatKvCodec::ONECAT_KV_FP16,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatKvBlockTransferDesc {
     pub cache_bytes: *mut c_void,
     pub linear_bytes: *mut c_void,
@@ -6821,6 +6897,10 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_dcp_combine_invrope(
         desc: *const OnecatMlaDcpCombineDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_dcp_token_sparse_mqa(
+        desc: *const OnecatDcpTokenSparseMqaDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
 

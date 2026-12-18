@@ -235,6 +235,47 @@ typedef struct OnecatMlaDcpCombineDesc {
 OnecatStatus onecat_attn_mla_dcp_combine_invrope(
     const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
 
+// ---- DCP-Sharded Token-Sparse MQA/GQA Paged Attention + Exact FP32 LSE ----
+
+typedef struct OnecatDcpTokenSparseMqaDesc {
+  const void* q;                   // [num_tokens, num_q_heads, head_dim] FP16
+                                   // or [dcp_size, num_tokens, num_q_heads, head_dim] if q_is_ag_layout != 0
+  const void* k_cache;             // [phys_blocks, block_size, num_kv_heads, head_dim] (FP16/FP8/INT8)
+  const void* v_cache;             // [phys_blocks, block_size, num_kv_heads, head_dim] (FP16/FP8/INT8)
+  const float* k_scales;           // Optional [phys_blocks, block_size, num_kv_heads] FP32 (FP8/INT8 KV)
+  const float* v_scales;           // Optional [phys_blocks, block_size, num_kv_heads] FP32 (FP8/INT8 KV)
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] virtual block IDs
+  const int32_t* topk_tokens;      // [num_tokens, topk_stride] selected logical token positions (-1 padded)
+  const int32_t* token_to_seq;     // Optional [num_tokens] (NULL -> tok / max_q_len if max_q_len > 0 else tok)
+  const int32_t* seq_lens;         // [num_seqs] total KV length per sequence
+  const int32_t* query_positions;  // Optional [num_tokens] causal max position per query (NULL -> seq_lens only)
+  void* out_local;                 // [num_tokens, num_q_heads, head_dim] FP16 (or [dcp_size] slots @ peer_stride_bytes)
+  float* lse_local;                // [num_tokens, num_q_heads] FP32 (optional if dcp_size == 1; -INF when 0 keys)
+  void* workspace;                 // Optional Split-K FP32 scratch
+  size_t workspace_bytes;
+  int64_t peer_stride_bytes;       // 0 = contiguous; >0 = byte stride per sub-rank slot when q_is_ag_layout != 0
+  int32_t num_seqs;
+  int32_t num_tokens;
+  int32_t max_q_len;               // Used when token_to_seq == NULL
+  int32_t top_k;                   // Selected logical token indices per query (e.g. 64..2048)
+  int32_t topk_stride;             // Row stride in topk_tokens (<= 0 defaults to top_k)
+  int32_t max_blocks_per_seq;
+  int32_t num_q_heads;             // Q heads per rank group (e.g. 4 on TP4, 16 on TP1)
+  int32_t num_kv_heads;            // KV heads (e.g. 1 for MQA-1; general GQA num_q_heads % num_kv_heads == 0)
+  int32_t head_dim;                // 256
+  int32_t block_size;              // Paged KV block size (typically 16)
+  int32_t dcp_size;                // Power of 2 (1, 2, 4, ...)
+  int32_t dcp_rank;                // [0, dcp_size)
+  int32_t virtual_dummy_block;     // Reserved CUDA-Graph virtual dummy block (<= 0 disables)
+  int32_t phys_dummy_block;        // Local physical dummy block mapped from virtual_dummy_block
+  int32_t q_is_ag_layout;          // 0: flat [M, Hq, D]; 1: AllGathered [dcp_size, M, Hq, D] + strided peer outputs
+  float softmax_scale;
+  OnecatKvCodec kv_codec;          // ONECAT_KV_FP16, ONECAT_KV_FP8_E4M3, or ONECAT_KV_INT8_PER_TOKEN_HEAD
+} OnecatDcpTokenSparseMqaDesc;
+
+OnecatStatus onecat_attn_dcp_token_sparse_mqa(
+    const OnecatDcpTokenSparseMqaDesc* desc, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

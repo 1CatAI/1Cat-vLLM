@@ -16,9 +16,11 @@ pub const NVFP4_E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-/// Standard HuggingFace metadata/tokenizer files copied alongside packed `.1cw` shards.
+/// Standard HuggingFace / Mistral metadata and tokenizer files copied alongside packed `.1cw` shards.
 pub const HF_AUX_FILES: &[&str] = &[
     "config.json",
+    "params.json",
+    "tekken.json",
     "generation_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -28,6 +30,8 @@ pub const HF_AUX_FILES: &[&str] = &[
     "chat_template.jinja",
     "added_tokens.json",
     "preprocessor_config.json",
+    "README.md",
+    "LICENSE.md",
 ];
 
 /// Exact OCP FP8 E4M3FN (`torch.float8_e4m3fn`) -> IEEE 754 binary32 conversion.

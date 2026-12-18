@@ -15,6 +15,7 @@ use onecat_sys::{Session, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use crate::mla::*;
+pub use onecat_sys::ffi::OnecatDcpTokenSparseMqaDesc;
 
 // ============================================================================
 // RoPE, QK-Norm+KV-Write, and Paged Attention
@@ -357,5 +358,14 @@ pub fn attn_dcp_paged_lse(
 #[inline]
 pub fn attn_dcp_lse_combine(desc: &OnecatDcpLseCombineDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_lse_combine(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_dcp_token_sparse_mqa(
+    desc: &OnecatDcpTokenSparseMqaDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_dcp_token_sparse_mqa(desc, stream) })?;
     Ok(())
 }
