@@ -262,7 +262,7 @@ fn rsi_0057_qwen4_c64_16gb_logical_gdn_slots_never_starve_spec_verify() {
 #[test]
 fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
     let mib = 1024 * 1024usize;
-    // Exact Node01 Flash-Next NVFP4 + DFlash2 rank0 geometry (31.73 GiB V100, 90% usable = 29,243 MiB).
+    // Exact Flash-Next NVFP4 + DFlash2 rank0 geometry (31.73 GiB V100, 90% usable = 29,243 MiB).
     let base = Qwen4KvBudgetArgs {
         usable_vram_bytes: 29_243 * mib,
         arena_bytes: 21_782 * mib,

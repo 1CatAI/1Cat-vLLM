@@ -16,7 +16,7 @@
 <p align="center"><strong>Make Volta Fast Again.</strong></p>
 
 <p align="center">
-  <a href="crates/Cargo.toml"><img src="https://img.shields.io/badge/source-v2.3.0-2ea44f?style=flat-square" alt="V2 source · 2.3.0"></a>
+  <a href="crates/Cargo.toml"><img src="https://img.shields.io/badge/version-v2.0.0-2ea44f?style=flat-square" alt="1CatRT · v2.0.0"></a>
   <a href="#千问四卡机"><img src="https://img.shields.io/badge/benchmarks-V100-ff8c00?style=flat-square" alt="V100 性能实测"></a>
   <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
   <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
@@ -217,9 +217,38 @@ SM70 算子在构建时编译。V100 通过软件解码等方式处理低精度�
 
 以下示例使用 Bash，在一台四卡机上启动千问。部署 DeepSeek 柜机请参阅[多机部署指南](https://github.com/1CatAI/1CatRT/blob/main/docs/sm70_deployment_guide.md?plain=1#L109-L138)，其中列出了 Engram 文件、DSpark-5 权重和各节点启动参数。
 
-### 1. 从源码构建
+### 1. 安装 1CatRT
 
-准备 Linux x86_64、兼容的 NVIDIA 驱动、CUDA Toolkit 12.8、CMake 3.20+、Ninja、支持 C++20 的 GCC 和 Rust 1.95.0。使用同一份源码构建 `onecat` 和 `lib1cat_sm70.so`，避免 ABI 不匹配。
+1CatRT 以原生 Linux x86_64 二进制（`onecat`）与预编译 SM70 算子库（`lib1cat_sm70.so`）形式发布。使用便携安装包时**无需 Python、无需 PyTorch、无需安装 CUDA Toolkit**，宿主机只需兼容 CUDA 12 的 NVIDIA 驱动即可运行。
+
+**一键安装预编译包（推荐，Linux x86_64 + V100）**
+
+```bash
+# 默认下载便携包（含 CUDA 12 运行库）；非 root 可加 `--user`，使用宿主机 CUDA 可加 `--thin`
+curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash
+onecat doctor
+```
+
+**Ubuntu / Debian `.deb` 安装包**（从 [GitHub Releases](https://github.com/1CatAI/1CatRT/releases) 下载）：
+
+```bash
+sudo apt install ./1catrt_2.0.0_amd64.deb
+onecat doctor
+```
+
+**Docker（零 Python 运行镜像）**
+
+```bash
+docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
+docker run --gpus all --ipc=host -p 18000:18000 \
+  -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
+  1catrt:2.0.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4
+```
+
+<details>
+<summary><strong>从源码构建</strong>（需 CUDA Toolkit 12.8、CMake 3.20+、Ninja、GCC C++20、Rust 1.95.0）</summary>
+
+使用同一份源码构建 `onecat` 和 `lib1cat_sm70.so`，避免 ABI 不匹配：
 
 ```bash
 git clone --depth 1 https://github.com/1CatAI/1CatRT.git
@@ -235,9 +264,11 @@ export PATH="$PWD/crates/target/release:$PATH"
 onecat doctor
 ```
 
+</details>
+
 ### 2. 启动千问
 
-下载 [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) 的完整权重，在同一终端修改模型路径。首次打包会在 `~/.cache/1cat/packs` 生成 `.1cw` 缓存，请预留 **源权重大小 + 2 GiB** 的磁盘空间。
+`--model` 需传入**本地权重路径**（Hugging Face Safetensors 目录、GGUF 文件或已打包 `.1cw` 目录），引擎不会自动从线上拉取仓库名。先下载 [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) 完整权重，再修改下方路径。首次打包会在 `~/.cache/1cat/packs` 生成 `.1cw` 缓存，请预留 **源权重大小 + 2 GiB** 的磁盘空间。
 
 **4 × 16 GB · 使用模型自带的 MTP**
 

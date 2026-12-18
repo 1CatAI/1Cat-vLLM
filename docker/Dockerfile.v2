@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# 1Cat-vLLM 2.3.0 — Lean Multi-Stage SM70 (Tesla V100) Production Image
+# 1CatRT 2.0.0 — Lean Multi-Stage SM70 (Tesla V100) Production Image
 # Zero PyTorch, Zero Python runtime, Zero Triton JIT: only `onecat` + `lib1cat_sm70.so`.
 
 # ---------------------------------------------------------------------------
@@ -39,6 +39,7 @@ RUN cmake -S csrc/sm70 -B /build/cpp -G Ninja \
 
 # 3. Compile pure-Rust 2024 `onecat` binary (zero libtorch/libpython) & run SM70 PTX/SASS audit (lmem == 0B)
 ENV ONECAT_SM70_LIB_DIR=/build/cpp \
+    ONECAT_RELEASE_BUILD=1 \
     CARGO_TARGET_DIR=/build/cargo-target
 RUN cargo build --manifest-path crates/Cargo.toml --release --locked \
     && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cargo-target/release \
@@ -49,9 +50,10 @@ RUN cargo build --manifest-path crates/Cargo.toml --release --locked \
 # ---------------------------------------------------------------------------
 FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04 AS runtime
 
-LABEL org.opencontainers.image.title="1Cat-vLLM V2 (SM70)" \
+LABEL org.opencontainers.image.title="1CatRT (SM70)" \
       org.opencontainers.image.description="Pure-Rust 2024 + AOT SM70 CUDA 12.8 LLM Inference Engine for NVIDIA Tesla V100" \
-      org.opencontainers.image.version="2.3.0" \
+      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.source="https://github.com/1CatAI/1CatRT" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ARG ONECAT_UID=1000

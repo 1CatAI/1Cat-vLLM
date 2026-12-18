@@ -689,9 +689,10 @@ mod parity_tests {
     #[test]
     #[ignore]
     fn inkling2_vit_full_tensor_parity_dump() -> Result<()> {
-        let pack_dir = std::path::Path::new(
-            "/mnt/shared/v100-llm-models/1cat-v2-packs/inkling2-mini-nvfp4-tp2",
-        );
+        let pack_root = std::env::var("ONECAT_TEST_PACK_DIR").map_err(|_| {
+            anyhow::anyhow!("set ONECAT_TEST_PACK_DIR to an Inkling-2 .1cw TP2 pack dir")
+        })?;
+        let pack_dir = std::path::Path::new(&pack_root);
         let sessions = vec![Session::new(0)?, Session::new(1)?];
         let comms = onecat_ops::Comm::create_local_p2p(&sessions)?;
         let opts = onecat_weights::LoadOptions::default();

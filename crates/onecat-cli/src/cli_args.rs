@@ -53,7 +53,7 @@ impl SchedulerCliArgs {
 #[command(
     name = "onecat",
     version,
-    about = "1Cat-vLLM — Pure Rust + CUDA C++ SM70 (Tesla V100) Inference Engine"
+    about = "1CatRT — Pure Rust + AOT CUDA SM70 (Tesla V100) Inference Engine"
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
