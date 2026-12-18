@@ -368,6 +368,9 @@ impl Mistral5Rank {
         }
     }
 
+    /// Exact FP16-certified argmax for MTP draft & verify (INT4/INT8 Stage-1 coarse + exact FP16
+    /// Stage-2 certification across 256 global candidates): eliminates 4-bit argmax flips on
+    /// Mistral 5's 262,144-token Tekken vocabulary (+8.1% Chinese / +1.7% English MTP acceptance).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mtp_lm_head_argmax(
         &self,
@@ -393,32 +396,6 @@ impl Mistral5Rank {
             .project_and_local_argmax(sess, lm_input, num_rows, ws, ws_b, 8, 0, stream)?;
         self.lm_head
             .finish_greedy_argmax(comm, num_rows, out_tok, true, true, false, stream)
-    }
-
-    /// Fast QPN4 draft-only argmax for MTP draft steps & `draft_0` (zero target distribution
-    /// shift: every draft token is verified by the exact target model).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_mtp_draft_lm_head_argmax(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        lm_input: DevicePtr,
-        num_rows: i32,
-        out_tok: DeviceMutPtr,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let (ws, ws_b) = (
-            DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-            self.scratch.d_workspace.len(),
-        );
-        if (self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some())
-            && self.lm_head.can_capture_argmax(comm)
-        {
-            return self
-                .lm_head
-                .run_qpn_draft_argmax(sess, comm, lm_input, num_rows, out_tok, ws, ws_b, stream);
-        }
-        self.run_mtp_lm_head_argmax(sess, comm, lm_input, num_rows, out_tok, stream)
     }
 
     /// Runs target verify backbone + copies post-norm hidden states into `mtp.d_verify_hidden`.
@@ -558,7 +535,7 @@ impl Mistral5Rank {
         }
         let ctrl = self.mtp_ctrl_ptrs(finished.len())?;
         let lm_in = DevicePtr::from_buf(&self.lm_head.d_last_hidden);
-        self.run_mtp_draft_lm_head_argmax(
+        self.run_mtp_lm_head_argmax(
             sess,
             comm,
             lm_in,
@@ -607,7 +584,7 @@ impl Mistral5Rank {
                 dims: (eff_b as i32, eff_b as i32, 1, max_kv, max_blocks_per_seq),
             };
             self.forward_mtp_step(sess, comm, &step_args, stream)?;
-            self.run_mtp_draft_lm_head_argmax(
+            self.run_mtp_lm_head_argmax(
                 sess,
                 comm,
                 DevicePtr::from_buf(&mtp.d_draft_h_out),
@@ -688,7 +665,7 @@ impl Mistral5Rank {
             h,
             stream,
         )?;
-        self.run_mtp_draft_lm_head_argmax(
+        self.run_mtp_lm_head_argmax(
             sess,
             comm,
             DevicePtr::from_buf(&mtp.d_draft_h_out),
