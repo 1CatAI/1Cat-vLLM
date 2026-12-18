@@ -609,10 +609,10 @@ pub(crate) fn finalize_responses_stream_turn(
     store_commit: Option<ResponseStoreCommit>,
     store: &ResponsesStore,
 ) -> (Vec<(&'static str, String)>, bool) {
-    if finish.is_capacity_error() {
-        let p = crate::openai::openai_prompt::KV_CAPACITY_ERR_TYPE;
-        let m = crate::openai::openai_prompt::KV_CAPACITY_ERR_MSG;
-        return (driver.finish_error(p, m), false);
+    if let Some((_, err_type, err_msg)) =
+        crate::openai::openai_prompt::finish_reason_error_spec(finish)
+    {
+        return (driver.finish_error(err_type, err_msg), false);
     }
     let (mut out, pending) = driver.finish_items(finish);
     if let Some(commit) = store_commit {

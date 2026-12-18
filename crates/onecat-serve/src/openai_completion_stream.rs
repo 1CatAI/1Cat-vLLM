@@ -13,7 +13,7 @@ use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine};
 use serde_json::json;
 
 use crate::metrics::ActiveRequestGuard;
-use crate::openai::openai_prompt::{KV_CAPACITY_ERR_MSG, KV_CAPACITY_ERR_TYPE};
+use crate::openai::openai_prompt::finish_reason_error_spec;
 use crate::openai_multi_stream::{
     CompletionOffsetTracker, format_completion_token_logprob_tracked,
 };
@@ -138,15 +138,14 @@ pub(crate) fn stream_completion_sse(
                     st.span
                         .record_tokens(st.prompt_tokens, st.completion_tokens);
 
-                    if tok
-                        .finish_reason
-                        .is_some_and(FinishReason::is_capacity_error)
+                    if let Some((_, err_type, err_msg)) =
+                        tok.finish_reason.and_then(finish_reason_error_spec)
                     {
                         st.guard
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
                         st.guard.mark_err();
-                        let err = json!({"error":{"type":KV_CAPACITY_ERR_TYPE,"message":KV_CAPACITY_ERR_MSG}}).to_string();
+                        let err = json!({"error":{"type":err_type,"message":err_msg}}).to_string();
                         st.pending.push_back(Event::default().data(err));
                         st.pending.push_back(Event::default().data("[DONE]"));
                         st.sent_done = true;

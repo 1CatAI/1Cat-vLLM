@@ -44,7 +44,7 @@ fn check_token(phase: &str, stream_idx: usize, tok: &TokenOutput) -> Result<()> 
     ensure!(
         tok.token_id >= 0
             && tok.finish_reason != Some(FinishReason::Cancelled)
-            && tok.finish_reason != Some(FinishReason::CapacityExceeded),
+            && !tok.finish_reason.is_some_and(FinishReason::is_error),
         "benchmark {phase} stream[{stream_idx}] interrupted after {} tokens (prompt={}, finish={:?}). Check KV capacity, context and concurrency",
         tok.completion_tokens,
         tok.prompt_tokens,
