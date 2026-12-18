@@ -33,7 +33,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 libc = "0.2"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 uuid = { version = "1", features = ["v4"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 minijinja = { version = "2", features = ["builtins", "json", "loop_controls"] }
 base64 = "0.22"
 fancy-regex = "0.14"
