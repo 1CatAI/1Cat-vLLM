@@ -113,7 +113,7 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t* out_owned_counts;       // Mode A: [num_seqs] count of owned logical blocks
   int32_t num_seqs;
   int32_t num_rows;
-  int32_t idx_heads;               // 8 or 32
+  int32_t idx_heads;               // 4, 8, or 32
   int32_t page_size_comp;          // block_size / ratio (8 or 16)
   int32_t max_blocks_per_seq;
   int32_t max_owned_blocks;
@@ -275,6 +275,75 @@ typedef struct OnecatDcpTokenSparseMqaDesc {
 
 OnecatStatus onecat_attn_dcp_token_sparse_mqa(
     const OnecatDcpTokenSparseMqaDesc* desc, OnecatStream stream);
+
+// ---- LayerNorm, DSA Indexer Prep & DCP MQA/GQA Paged KV Write ----
+
+typedef struct OnecatLayerNormDesc {
+  const void* input;   // [num_tokens, hidden_size] FP16
+  const void* weight;  // [hidden_size] FP16
+  const void* bias;    // Optional [hidden_size] FP16 (NULL = zero bias)
+  void* output;        // [num_tokens, hidden_size] FP16 (may alias input)
+  int32_t num_tokens;
+  int32_t hidden_size;
+  float eps;           // e.g. 1e-6f
+} OnecatLayerNormDesc;
+
+OnecatStatus onecat_layernorm_fp16(const OnecatLayerNormDesc* desc,
+                                   OnecatStream stream);
+
+typedef struct OnecatDsaIndexerPrepDesc {
+  const void* k_raw_fp16;          // [num_tokens, 128] FP16
+  const void* k_norm_weight_fp16;  // [128] FP16 (LayerNorm weight)
+  const void* k_norm_bias_fp16;    // Optional [128] FP16 (LayerNorm bias)
+  const void* weights_raw_fp16;    // Optional [num_tokens, idx_heads] FP16
+  void* k_cache_i8;                // [phys_blocks, page_size, 128] INT8 (matches mla_indexer_v4)
+  float* k_scales_fp32;            // [phys_blocks, page_size, 2] FP32 (per-64-group symmetric INT8 scale)
+  float* q_weights_out_fp32;       // Optional [num_tokens, idx_heads] FP32 (scaled by weights_scale)
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] virtual block IDs
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* positions;        // [num_tokens]
+  int32_t num_tokens;
+  int32_t idx_heads;               // e.g. 4, 8, or 32
+  int32_t max_blocks_per_seq;
+  int32_t block_size;              // Paged KV block size (e.g. 16 or 64)
+  int32_t dcp_size;                // Power of 2 (1, 2, 4, 8)
+  int32_t dcp_rank;                // [0, dcp_size)
+  int32_t virtual_dummy_block;     // Reserved CUDA-Graph virtual dummy block (<= 0 disables)
+  int32_t phys_dummy_block;        // Local physical dummy block mapped from virtual_dummy_block
+  float norm_eps;                  // e.g. 1e-6f
+  float weights_scale;             // e.g. (head_dim * idx_heads)^(-0.5)
+} OnecatDsaIndexerPrepDesc;
+
+OnecatStatus onecat_dsa_indexer_prep_int8(const OnecatDsaIndexerPrepDesc* desc,
+                                          OnecatStream stream);
+
+typedef struct OnecatDcpMqaKvWriteDesc {
+  const void* k_src_fp16;          // [num_tokens, num_kv_heads * head_dim] FP16 (strided via k_row_stride)
+  const void* v_src_fp16;          // [num_tokens, num_kv_heads * head_dim] FP16 (strided via v_row_stride)
+  void* k_cache;                   // [phys_blocks, block_size, num_kv_heads, head_dim] (FP16/FP8/INT8; matches dcp_token_sparse_mqa)
+  void* v_cache;                   // Same layout as k_cache (matches dcp_token_sparse_mqa)
+  float* k_scales;                 // FP8/INT8: [phys_blocks, block_size, num_kv_heads] FP32 (matches dcp_token_sparse_mqa); FP16: NULL
+  float* v_scales;                 // Same layout as k_scales
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] virtual block IDs
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* positions;        // [num_tokens]
+  int32_t num_tokens;
+  int32_t k_row_stride;            // Elements per token in k_src_fp16 (<= 0 => num_kv_heads * head_dim)
+  int32_t v_row_stride;            // Elements per token in v_src_fp16 (<= 0 => num_kv_heads * head_dim)
+  int32_t num_kv_heads;            // KV heads (e.g. 1 for MQA-1)
+  int32_t head_dim;                // Head dimension (e.g. 256)
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t dcp_size;
+  int32_t dcp_rank;
+  int32_t virtual_dummy_block;     // Reserved CUDA-Graph virtual dummy block (<= 0 disables)
+  int32_t phys_dummy_block;
+  int32_t kv_codec;                // OnecatKvCodec: ONECAT_KV_FP16, ONECAT_KV_FP8_E4M3, ONECAT_KV_INT8_PER_TOKEN_HEAD
+  float fp8_amax_floor;            // e.g. 0.0f or 1e-10f
+} OnecatDcpMqaKvWriteDesc;
+
+OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
+                                     OnecatStream stream);
 
 #ifdef __cplusplus
 }

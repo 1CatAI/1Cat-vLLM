@@ -88,12 +88,13 @@ pub fn from_mistral_params_value(root: &Value) -> Result<ModelConfig> {
         .get("hybrid_layer_pattern")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let moe_inter = u(moe, "expert_hidden_dim", 4096);
     let shared_inter = moe
         .and_then(|m| {
             opt_usize(m, "shared_expert_intermediate_size")
                 .or_else(|| opt_usize(m, "shared_expert_hidden_dim"))
         })
-        .unwrap_or_else(|| u(moe, "num_shared_experts", 0).saturating_mul(inter));
+        .unwrap_or_else(|| u(moe, "num_shared_experts", 0).saturating_mul(moe_inter));
     let norm_topk = moe
         .and_then(|m| m.get("renorm_strategy").and_then(Value::as_str))
         .is_none_or(|s| {

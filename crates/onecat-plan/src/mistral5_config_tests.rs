@@ -169,7 +169,7 @@ fn parses_official_nemochonk_params_json_and_layer_counts() {
     assert_eq!(cfg.num_experts, 512);
     assert_eq!(cfg.num_experts_per_tok, 10);
     assert_eq!(cfg.moe_intermediate_size, 4096);
-    assert_eq!(cfg.shared_expert_intermediate_size, 12_288);
+    assert_eq!(cfg.shared_expert_intermediate_size, 4_096);
     assert_eq!(cfg.moe_latent_dim, 768);
     assert!((cfg.moe_routed_scale - 3.16).abs() < 1e-4);
     assert!((cfg.moe_act_tanh_clamp - 16.0).abs() < 1e-4);
@@ -248,7 +248,7 @@ fn parses_normalized_config_json_and_preserves_nope_rotary_dim_zero() {
         "linear_num_key_heads": 24, "linear_num_value_heads": 24,
         "linear_key_head_dim": 128, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4,
         "gdp_householder_rank": 3, "num_experts": 512, "num_experts_per_tok": 10,
-        "moe_intermediate_size": 4096, "shared_expert_intermediate_size": 12288,
+        "moe_intermediate_size": 4096, "shared_expert_intermediate_size": 4096,
         "moe_latent_dim": 768, "moe_routed_scale": 3.16, "moe_act_tanh_clamp": 16.0,
         "shortcut_moe_pos1": true, "wide_residual_streams": 3, "wide_residual_max_forget": 0.1,
         "mtp_num_hidden_layers": 1, "mtp_depth": 3,

@@ -238,6 +238,60 @@ OnecatStatus onecat_loop_controller_pair_norm(
 OnecatStatus onecat_loop_controller_blend_norm(
     const OnecatLoopControllerDesc* desc, OnecatStream stream);
 
+// ---- Wave-4 SSM / Gated DeltaProduct (Rank-R Householder Linear Attn) ----
+// Exact layout (generalized; zero model/shape hardcoding):
+//   q_dim    = num_k_heads * k_head_dim
+//   k_dim    = num_k_heads * householder_rank * k_head_dim  (head-major [Hk, R, Dk])
+//   v_dim    = num_v_heads * householder_rank * v_head_dim  (head-major [Hv, R, Dv])
+//   conv_dim = q_dim + k_dim + v_dim
+//   out_dim  = num_v_heads * v_head_dim
+typedef struct OnecatGdpStepDesc {
+  const void* qkv_raw;          // [num_tokens, conv_dim] FP16 (stride qkv_row_stride)
+  const void* gate_z;           // [num_tokens, out_dim] FP16 (stride z_row_stride)
+  const void* decay_raw;        // [num_tokens, num_v_heads] FP16 (stride decay_row_stride)
+  const void* beta_raw;         // [num_tokens, num_v_heads * R] FP16 [Hv, R] (stride beta_row_stride)
+  const void* conv_weight;      // [conv_dim, conv_kernel] FP16 (oldest tap first)
+  const void* conv_bias;        // Optional [conv_dim] FP16 (NULL = 0)
+  const void* a_log;            // [num_v_heads] FP32
+  const void* dt_bias;          // Optional [num_v_heads] FP32 or FP16 (NULL = 0)
+  const void* o_norm_weight;    // [out_dim] FP16 if per_channel_norm_weight, else [v_head_dim] FP16
+  void* conv_state;             // [max_slots, conv_dim, conv_kernel - 1] FP16
+  void* ssm_state;              // [max_slots, num_v_heads, v_head_dim, k_head_dim] FP32 (VK layout)
+  const int32_t* state_slots;   // [num_seqs] input slot per sequence (< 0 = skip/padding)
+  const int32_t* out_state_slots;  // Optional [num_tokens] per-token snapshot slot (NULL = in-place)
+  const int32_t* query_start_loc;  // [num_seqs + 1] token boundaries per sequence
+  void* qkv_conv_scratch;       // [num_tokens, conv_dim] FP16 workspace for post-conv1d+SiLU [q,k,v]
+  float* o_f32_scratch;         // Optional [num_tokens, out_dim] FP32 pre-norm staging (NULL = stage in output)
+  void* output;                 // [num_tokens, out_dim] FP16 (stride out_row_stride)
+  int32_t num_seqs;
+  int32_t num_tokens;
+  int32_t num_k_heads;
+  int32_t num_v_heads;
+  int32_t k_head_dim;
+  int32_t v_head_dim;
+  int32_t householder_rank;     // R >= 1 (fast unrolled path for 1 <= R <= 4)
+  int32_t conv_kernel;          // Typically 4
+  int32_t qkv_row_stride;       // FP16 elements per row of qkv_raw (0 = conv_dim)
+  int32_t z_row_stride;         // FP16 elements per row of gate_z (0 = out_dim)
+  int32_t decay_row_stride;     // FP16 elements per row of decay_raw (0 = num_v_heads)
+  int32_t beta_row_stride;      // FP16 elements per row of beta_raw (0 = num_v_heads * R)
+  int32_t out_row_stride;       // FP16 elements per row of output (0 = out_dim)
+  float rms_eps;                // RMSNorm epsilon (<= 0 defaults to 1e-5f)
+  float qk_l2_eps;              // Q/K L2-norm epsilon (<= 0 defaults to 1e-6f)
+  float decay_lower_bound;      // Min log-decay clamp (finite && < 0 enables clamp; >= 0 disables)
+  bool dt_bias_fp32;            // true: dt_bias is FP32; false: FP16
+  bool norm_before_gate;        // false: RMSNorm(o * silu(z)) * w; true: RMSNorm(o) * w * silu(z)
+  bool per_channel_norm_weight; // true: o_norm_weight is [out_dim]; false: [v_head_dim]
+} OnecatGdpStepDesc;
+
+// Fused SM70 AOT Gated DeltaProduct step: CausalConv1D+SiLU + Rank-R
+// Householder DeltaRule recurrence (single decay before r=0, single readout
+// after r=R-1) + Gated RMSNorm. Supports prefill, decode, and speculative
+// verify snapshots via out_state_slots.
+OnecatStatus onecat_gdp_forward(OnecatSession sess,
+                                const OnecatGdpStepDesc* desc,
+                                OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

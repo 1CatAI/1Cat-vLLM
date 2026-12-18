@@ -1,0 +1,1045 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — Real-V100 FP64-Reference Precision & Microbenchmark Suite
+// for L2 Pure-SM70 Multi-Stream Wide Residual, Clamped-ReLU2 & Sigmoid-Bias
+// Top-K Router Kernels (`csrc/sm70/kernels/norm_quant/wide_res.cu`).
+//
+// Validates all 5 C ABI kernels against CPU FP64 references across production
+// shapes, in-place aliasing, tail/fallback shapes, NaN/tie-break edge cases,
+// and reports V100 microbenchmark latency (us) and effective HBM bandwidth.
+// STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
+
+#include "onecat/ops.h"
+#include "onecat/runtime.h"
+#include "onecat/types.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK_OK(expr)                                                 \
+  do {                                                                 \
+    OnecatStatus _st = (expr);                                         \
+    if (_st != ONECAT_OK) {                                            \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s -> status=%d err='%s'\n", \
+                   __FILE__, __LINE__, #expr, static_cast<int>(_st),   \
+                   onecat_last_error());                               \
+      ++g_failures;                                                    \
+      return false;                                                    \
+    }                                                                  \
+  } while (0)
+
+#define CHECK_ERR(expr, expected)                                             \
+  do {                                                                        \
+    OnecatStatus _st = (expr);                                                \
+    if (_st != (expected)) {                                                  \
+      std::fprintf(stderr,                                                    \
+                   "[FAIL] %s:%d: %s -> status=%d expected=%d err='%s'\n",    \
+                   __FILE__, __LINE__, #expr, static_cast<int>(_st),          \
+                   static_cast<int>(expected), onecat_last_error());          \
+      ++g_failures;                                                           \
+      return false;                                                           \
+    }                                                                         \
+  } while (0)
+
+#define CHECK_COND(cond, msg)                                                \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_failures;                                                          \
+      return false;                                                          \
+    }                                                                        \
+  } while (0)
+
+inline half f32_to_h(float x) { return __float2half_rn(x); }
+inline double h_to_f64(half h) { return static_cast<double>(__half2float(h)); }
+inline half raw_bits_to_h(uint16_t bits) {
+  half h;
+  std::memcpy(&h, &bits, sizeof(h));
+  return h;
+}
+
+template <typename T>
+struct DevBuf {
+  OnecatSession sess = nullptr;
+  T* ptr = nullptr;
+  size_t count = 0;
+
+  DevBuf(OnecatSession s, size_t n) : sess(s), count(n) {
+    if (n > 0) {
+      void* raw = nullptr;
+      if (onecat_vram_alloc(sess, n * sizeof(T), &raw) == ONECAT_OK) {
+        ptr = static_cast<T*>(raw);
+      }
+    }
+  }
+  ~DevBuf() {
+    if (ptr != nullptr) {
+      onecat_vram_free(sess, ptr);
+    }
+  }
+  DevBuf(const DevBuf&) = delete;
+  DevBuf& operator=(const DevBuf&) = delete;
+
+  bool upload(const std::vector<T>& host, OnecatStream st) {
+    if (host.empty()) return true;
+    return onecat_memcpy_h2d_async(ptr, host.data(), host.size() * sizeof(T),
+                                   st) == ONECAT_OK;
+  }
+
+  bool download(std::vector<T>& host, OnecatStream st) const {
+    if (count == 0) return true;
+    host.resize(count);
+    if (onecat_memcpy_d2h_async(host.data(), ptr, count * sizeof(T), st) !=
+        ONECAT_OK) {
+      return false;
+    }
+    return onecat_stream_sync(st) == ONECAT_OK;
+  }
+};
+
+struct ErrorMetrics {
+  double max_abs = 0.0;
+  double max_rel = 0.0;
+  double rms_err = 0.0;
+  double cosine = 1.0;
+  int nan_count = 0;
+};
+
+ErrorMetrics compare_f64(const std::vector<double>& ref,
+                         const std::vector<double>& got) {
+  ErrorMetrics em{};
+  double dot = 0.0;
+  double nr = 0.0;
+  double ng = 0.0;
+  double sq_err = 0.0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    if (!std::isfinite(got[i])) {
+      ++em.nan_count;
+      continue;
+    }
+    const double d = std::abs(ref[i] - got[i]);
+    if (d > em.max_abs) em.max_abs = d;
+    const double denom_r = std::max(std::abs(ref[i]), 1e-3);
+    const double rel = d / denom_r;
+    if (rel > em.max_rel) em.max_rel = rel;
+    sq_err += d * d;
+    dot += ref[i] * got[i];
+    nr += ref[i] * ref[i];
+    ng += got[i] * got[i];
+  }
+  em.rms_err = std::sqrt(sq_err / std::max<size_t>(ref.size(), 1u));
+  if (em.max_abs == 0.0 && em.nan_count == 0) {
+    em.cosine = 1.0;
+  } else {
+    const double denom = std::sqrt(nr) * std::sqrt(ng);
+    em.cosine = (denom > 1e-18) ? (dot / denom)
+                                : ((nr == 0.0 && ng == 0.0) ? 1.0 : 0.0);
+  }
+  return em;
+}
+
+std::vector<double> halves_to_f64(const std::vector<half>& v) {
+  std::vector<double> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) {
+    out[i] = h_to_f64(v[i]);
+  }
+  return out;
+}
+
+bool check_metrics(const char* name, const ErrorMetrics& em, double min_cos,
+                   double max_abs_tol) {
+  if (em.nan_count != 0 || em.cosine < min_cos || em.max_abs > max_abs_tol) {
+    std::fprintf(stderr,
+                 "[FAIL] %s: cos=%.7f (min %.7f) max_abs=%.4e (tol %.4e) "
+                 "max_rel=%.4e rms=%.4e nans=%d\n",
+                 name, em.cosine, min_cos, em.max_abs, max_abs_tol, em.max_rel,
+                 em.rms_err, em.nan_count);
+    ++g_failures;
+    return false;
+  }
+  return true;
+}
+
+std::vector<half> rand_fp16(size_t n, uint32_t seed, float lo, float hi) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(lo, hi);
+  std::vector<half> out(n);
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = f32_to_h(dist(rng));
+  }
+  return out;
+}
+
+std::vector<float> rand_fp32(size_t n, uint32_t seed, float lo, float hi) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(lo, hi);
+  std::vector<float> out(n);
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = dist(rng);
+  }
+  return out;
+}
+
+template <typename Fn>
+float bench_us(OnecatSession sess, OnecatStream st, int warmup, int iters,
+               Fn&& fn) {
+  for (int i = 0; i < warmup; ++i) {
+    fn();
+  }
+  onecat_stream_sync(st);
+  OnecatEvent ev0 = nullptr;
+  OnecatEvent ev1 = nullptr;
+  onecat_event_create(sess, true, &ev0);
+  onecat_event_create(sess, true, &ev1);
+  onecat_event_record(ev0, st);
+  for (int i = 0; i < iters; ++i) {
+    fn();
+  }
+  onecat_event_record(ev1, st);
+  onecat_event_sync(ev1);
+  float total_us = 0.0f;
+  onecat_event_elapsed_us(ev0, ev1, &total_us);
+  onecat_event_destroy(ev0);
+  onecat_event_destroy(ev1);
+  return total_us / static_cast<float>(iters);
+}
+
+// ============================================================================
+// 1. Wide Residual Init Tests + Microbenchmark
+// ============================================================================
+
+bool run_wide_res_init_case(OnecatSession sess, OnecatStream st,
+                            const char* label, int32_t num_tokens,
+                            int32_t num_streams, int32_t hidden_size,
+                            uint32_t seed, bool do_bench) {
+  const auto h_in =
+      rand_fp16(static_cast<size_t>(num_tokens) * hidden_size, seed, -2.0f, 2.0f);
+  std::vector<double> ref(static_cast<size_t>(num_tokens) * num_streams *
+                          hidden_size);
+  for (int32_t t = 0; t < num_tokens; ++t) {
+    for (int32_t s = 0; s < num_streams; ++s) {
+      for (int32_t c = 0; c < hidden_size; ++c) {
+        ref[(static_cast<size_t>(t) * num_streams + s) * hidden_size + c] =
+            h_to_f64(h_in[static_cast<size_t>(t) * hidden_size + c]);
+      }
+    }
+  }
+
+  DevBuf<half> d_in(sess, h_in.size());
+  DevBuf<half> d_out(sess, ref.size());
+  CHECK_COND(d_in.upload(h_in, st), "upload wide_res_init");
+  CHECK_OK(onecat_wide_res_init_fp16(d_in.ptr, d_out.ptr, num_tokens,
+                                     num_streams, hidden_size, st));
+  std::vector<half> h_got;
+  CHECK_COND(d_out.download(h_got, st), "download wide_res_init");
+
+  const ErrorMetrics em = compare_f64(ref, halves_to_f64(h_got));
+  if (!check_metrics(label, em, 1.0, 0.0)) return false;
+
+  if (do_bench) {
+    const float us = bench_us(sess, st, 20, 200, [&]() {
+      onecat_wide_res_init_fp16(d_in.ptr, d_out.ptr, num_tokens, num_streams,
+                                hidden_size, st);
+    });
+    const double bytes =
+        static_cast<double>(num_tokens) * hidden_size * (1 + num_streams) * 2.0;
+    std::printf(
+        "[PASS] %s [M=%d, S=%d, H=%d]: cos=%.7f max_abs=%.2e | %.2f us "
+        "(%.1f GB/s)\n",
+        label, num_tokens, num_streams, hidden_size, em.cosine, em.max_abs, us,
+        (bytes / 1e9) / (us * 1e-6));
+  } else {
+    std::printf("[PASS] %s [M=%d, S=%d, H=%d]: cos=%.7f max_abs=%.2e\n", label,
+                num_tokens, num_streams, hidden_size, em.cosine, em.max_abs);
+  }
+  return true;
+}
+
+bool test_wide_res_init(OnecatSession sess, OnecatStream st) {
+  bool ok = true;
+  ok &= run_wide_res_init_case(sess, st, "wide_res_init_vec8", 4, 3, 3072, 101,
+                               true);
+  ok &= run_wide_res_init_case(sess, st, "wide_res_init_tail", 3, 5, 133, 102,
+                               false);
+  CHECK_OK(onecat_wide_res_init_fp16(nullptr, nullptr, 0, 3, 3072, st));
+  return ok;
+}
+
+// ============================================================================
+// 2. Wide Residual Fused Write + Dual-Read RMSNorm Tests + Microbenchmark
+// ============================================================================
+
+struct WideResCase {
+  const char* label;
+  int32_t num_tokens;
+  int32_t num_streams;
+  int32_t hidden_size;
+  bool has_write;
+  bool has_extra;
+  bool in_place;
+  bool has_read1;
+  bool has_read2;
+  uint32_t seed;
+  bool do_bench;
+};
+
+bool run_wide_res_case(OnecatSession sess, OnecatStream st,
+                       const WideResCase& cfg) {
+  const size_t stream_elems = static_cast<size_t>(cfg.num_tokens) *
+                              cfg.num_streams * cfg.hidden_size;
+  const size_t tok_elems =
+      static_cast<size_t>(cfg.num_tokens) * cfg.hidden_size;
+
+  const auto h_streams = rand_fp16(stream_elems, cfg.seed + 1, -1.5f, 1.5f);
+  const auto h_upd = rand_fp16(tok_elems, cfg.seed + 2, -1.0f, 1.0f);
+  const auto h_extra = rand_fp16(tok_elems, cfg.seed + 3, -0.5f, 0.5f);
+  const auto h_wlogit = rand_fp32(cfg.num_streams, cfg.seed + 4, -2.0f, 2.0f);
+  const auto h_rlogit = rand_fp32(cfg.num_streams, cfg.seed + 5, -2.0f, 2.0f);
+  const auto h_rd1 = rand_fp32(cfg.num_streams, cfg.seed + 6, -2.0f, 2.0f);
+  const auto h_rd2 = rand_fp32(cfg.num_streams, cfg.seed + 7, -2.0f, 2.0f);
+  const auto h_nw1 = rand_fp16(cfg.hidden_size, cfg.seed + 8, 0.5f, 1.5f);
+  const auto h_nw2 = rand_fp16(cfg.hidden_size, cfg.seed + 9, 0.5f, 1.5f);
+
+  const float max_forget = 0.1f;
+  const float eps1 = 1e-5f;
+  const float eps2 = 2e-5f;
+
+  // CPU FP64 Reference (exact mathematical formula matching wide_residual.py).
+  std::vector<double> ref_streams(stream_elems);
+  std::vector<double> ref_out1(tok_elems, 0.0);
+  std::vector<double> ref_out2(tok_elems, 0.0);
+
+  std::vector<double> w_f64(cfg.num_streams, 0.0);
+  std::vector<double> r_f64(cfg.num_streams, 0.0);
+  std::vector<double> f1_f64(cfg.num_streams, 0.0);
+  std::vector<double> f2_f64(cfg.num_streams, 0.0);
+  for (int32_t s = 0; s < cfg.num_streams; ++s) {
+    w_f64[s] = 2.0 / (1.0 + std::exp(-static_cast<double>(h_wlogit[s])));
+    r_f64[s] = 1.0 - static_cast<double>(max_forget) /
+                         (1.0 + std::exp(static_cast<double>(h_rlogit[s])));
+    f1_f64[s] = h_to_f64(
+        f32_to_h(static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(h_rd1[s]))))));
+    f2_f64[s] = h_to_f64(
+        f32_to_h(static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(h_rd2[s]))))));
+  }
+
+  for (int32_t t = 0; t < cfg.num_tokens; ++t) {
+    std::vector<double> mix1(cfg.hidden_size, 0.0);
+    std::vector<double> mix2(cfg.hidden_size, 0.0);
+    for (int32_t c = 0; c < cfg.hidden_size; ++c) {
+      double u = 0.0;
+      if (cfg.has_write) {
+        u = h_to_f64(h_upd[static_cast<size_t>(t) * cfg.hidden_size + c]);
+        if (cfg.has_extra) {
+          u += h_to_f64(h_extra[static_cast<size_t>(t) * cfg.hidden_size + c]);
+        }
+      }
+      for (int32_t s = 0; s < cfg.num_streams; ++s) {
+        const size_t off =
+            (static_cast<size_t>(t) * cfg.num_streams + s) * cfg.hidden_size +
+            c;
+        double x = h_to_f64(h_streams[off]);
+        if (cfg.has_write) {
+          x = h_to_f64(f32_to_h(static_cast<float>(x * r_f64[s] + u * w_f64[s])));
+        }
+        ref_streams[off] = x;
+        if (cfg.has_read1) mix1[c] += f1_f64[s] * x;
+        if (cfg.has_read2) mix2[c] += f2_f64[s] * x;
+      }
+    }
+    if (cfg.has_read1) {
+      double ss = 0.0;
+      for (int32_t c = 0; c < cfg.hidden_size; ++c) {
+        mix1[c] = h_to_f64(f32_to_h(static_cast<float>(mix1[c])));
+        ss += mix1[c] * mix1[c];
+      }
+      const double inv =
+          1.0 / std::sqrt(ss / static_cast<double>(cfg.hidden_size) +
+                          static_cast<double>(eps1));
+      for (int32_t c = 0; c < cfg.hidden_size; ++c) {
+        ref_out1[static_cast<size_t>(t) * cfg.hidden_size + c] =
+            mix1[c] * inv * h_to_f64(h_nw1[c]);
+      }
+    }
+    if (cfg.has_read2) {
+      double ss = 0.0;
+      for (int32_t c = 0; c < cfg.hidden_size; ++c) {
+        mix2[c] = h_to_f64(f32_to_h(static_cast<float>(mix2[c])));
+        ss += mix2[c] * mix2[c];
+      }
+      const double inv =
+          1.0 / std::sqrt(ss / static_cast<double>(cfg.hidden_size) +
+                          static_cast<double>(eps2));
+      for (int32_t c = 0; c < cfg.hidden_size; ++c) {
+        ref_out2[static_cast<size_t>(t) * cfg.hidden_size + c] =
+            mix2[c] * inv * h_to_f64(h_nw2[c]);
+      }
+    }
+  }
+
+  DevBuf<half> d_streams_in(sess, stream_elems);
+  DevBuf<half> d_streams_out(sess, cfg.in_place ? 0 : stream_elems);
+  DevBuf<half> d_upd(sess, tok_elems);
+  DevBuf<half> d_extra(sess, tok_elems);
+  DevBuf<float> d_wlogit(sess, cfg.num_streams);
+  DevBuf<float> d_rlogit(sess, cfg.num_streams);
+  DevBuf<float> d_rd1(sess, cfg.num_streams);
+  DevBuf<float> d_rd2(sess, cfg.num_streams);
+  DevBuf<half> d_nw1(sess, cfg.hidden_size);
+  DevBuf<half> d_nw2(sess, cfg.hidden_size);
+  DevBuf<half> d_out1(sess, tok_elems);
+  DevBuf<half> d_out2(sess, tok_elems);
+
+  CHECK_COND(d_streams_in.upload(h_streams, st) && d_upd.upload(h_upd, st) &&
+                 d_extra.upload(h_extra, st) && d_wlogit.upload(h_wlogit, st) &&
+                 d_rlogit.upload(h_rlogit, st) && d_rd1.upload(h_rd1, st) &&
+                 d_rd2.upload(h_rd2, st) && d_nw1.upload(h_nw1, st) &&
+                 d_nw2.upload(h_nw2, st),
+             "upload wide_res");
+
+  OnecatWideResDesc desc{};
+  desc.streams_in = d_streams_in.ptr;
+  desc.streams_out =
+      cfg.has_write ? (cfg.in_place ? d_streams_in.ptr : d_streams_out.ptr)
+                    : nullptr;
+  desc.update = cfg.has_write ? d_upd.ptr : nullptr;
+  desc.extra_update = (cfg.has_write && cfg.has_extra) ? d_extra.ptr : nullptr;
+  desc.write_logit = cfg.has_write ? d_wlogit.ptr : nullptr;
+  desc.retention_logit = cfg.has_write ? d_rlogit.ptr : nullptr;
+  desc.read_logit1 = cfg.has_read1 ? d_rd1.ptr : nullptr;
+  desc.norm_weight1 = cfg.has_read1 ? d_nw1.ptr : nullptr;
+  desc.out1 = cfg.has_read1 ? d_out1.ptr : nullptr;
+  desc.read_logit2 = cfg.has_read2 ? d_rd2.ptr : nullptr;
+  desc.norm_weight2 = cfg.has_read2 ? d_nw2.ptr : nullptr;
+  desc.out2 = cfg.has_read2 ? d_out2.ptr : nullptr;
+  desc.num_tokens = cfg.num_tokens;
+  desc.num_streams = cfg.num_streams;
+  desc.hidden_size = cfg.hidden_size;
+  desc.max_forget = max_forget;
+  desc.eps1 = eps1;
+  desc.eps2 = eps2;
+
+  CHECK_OK(onecat_wide_res_write_read_rmsnorm_fp16(&desc, st));
+
+  ErrorMetrics em_s{};
+  ErrorMetrics em_1{};
+  ErrorMetrics em_2{};
+  if (cfg.has_write) {
+    std::vector<half> h_got_s;
+    const DevBuf<half>& out_buf = cfg.in_place ? d_streams_in : d_streams_out;
+    CHECK_COND(out_buf.download(h_got_s, st), "dl wide_res streams");
+    em_s = compare_f64(ref_streams, halves_to_f64(h_got_s));
+    if (!check_metrics(cfg.label, em_s, 0.99999, 5e-3)) return false;
+  }
+  if (cfg.has_read1) {
+    std::vector<half> h_got1;
+    CHECK_COND(d_out1.download(h_got1, st), "dl wide_res out1");
+    em_1 = compare_f64(ref_out1, halves_to_f64(h_got1));
+    if (!check_metrics(cfg.label, em_1, 0.99999, 8e-3)) return false;
+  }
+  if (cfg.has_read2) {
+    std::vector<half> h_got2;
+    CHECK_COND(d_out2.download(h_got2, st), "dl wide_res out2");
+    em_2 = compare_f64(ref_out2, halves_to_f64(h_got2));
+    if (!check_metrics(cfg.label, em_2, 0.99999, 8e-3)) return false;
+  }
+
+  if (cfg.do_bench) {
+    // Re-upload clean finite input before timing repeated in-place runs.
+    if (cfg.in_place) {
+      CHECK_COND(d_streams_in.upload(h_streams, st), "reupload wide_res");
+    }
+    const float us = bench_us(sess, st, 20, 200, [&]() {
+      onecat_wide_res_write_read_rmsnorm_fp16(&desc, st);
+    });
+    double bytes = static_cast<double>(stream_elems) * 2.0;
+    if (cfg.has_write) {
+      bytes += static_cast<double>(stream_elems) * 2.0 +
+               static_cast<double>(tok_elems) * 2.0;
+      if (cfg.has_extra) bytes += static_cast<double>(tok_elems) * 2.0;
+    }
+    if (cfg.has_read1) {
+      bytes += static_cast<double>(tok_elems + cfg.hidden_size) * 2.0;
+    }
+    if (cfg.has_read2) {
+      bytes += static_cast<double>(tok_elems + cfg.hidden_size) * 2.0;
+    }
+    std::printf(
+        "[PASS] %s [M=%d, S=%d, H=%d]: s_err=%.2e o1_err=%.2e o2_err=%.2e | "
+        "%.2f us (%.1f GB/s)\n",
+        cfg.label, cfg.num_tokens, cfg.num_streams, cfg.hidden_size,
+        em_s.max_abs, em_1.max_abs, em_2.max_abs, us,
+        (bytes / 1e9) / (us * 1e-6));
+  } else {
+    std::printf(
+        "[PASS] %s [M=%d, S=%d, H=%d]: s_err=%.2e o1_err=%.2e o2_err=%.2e\n",
+        cfg.label, cfg.num_tokens, cfg.num_streams, cfg.hidden_size,
+        em_s.max_abs, em_1.max_abs, em_2.max_abs);
+  }
+  return true;
+}
+
+bool test_wide_res_write_read_rmsnorm(OnecatSession sess, OnecatStream st) {
+  const WideResCase cases[] = {
+      {"wide_res_w_dual_oop_m4", 4, 3, 3072, true, false, false, true, true,
+       201, true},
+      {"wide_res_w_extra_dual_inplace_m4", 4, 3, 3072, true, true, true, true,
+       true, 202, true},
+      {"wide_res_w_dual_inplace_m1", 1, 3, 3072, true, false, true, true, true,
+       203, true},
+      {"wide_res_write_only", 4, 3, 3072, true, false, true, false, false, 204,
+       false},
+      {"wide_res_read1_only", 4, 3, 3072, false, false, false, true, false, 205,
+       false},
+      {"wide_res_read2_only_slot", 4, 3, 3072, false, false, false, false, true,
+       206, false},
+      {"wide_res_h2048_s4", 4, 4, 2048, true, true, true, true, true, 207,
+       false},
+      {"wide_res_h4096_s2", 4, 2, 4096, true, false, false, true, true, 208,
+       false},
+      {"wide_res_generic_h5120_inplace", 3, 3, 5120, true, true, true, true,
+       true, 209, false},
+      {"wide_res_generic_h137_s8", 3, 8, 137, true, false, false, true, true,
+       210, false},
+  };
+  bool ok = true;
+  for (const auto& c : cases) {
+    ok &= run_wide_res_case(sess, st, c);
+  }
+  return ok;
+}
+
+// ============================================================================
+// 3. Clamped Squared-ReLU Activation Tests + Microbenchmark
+// ============================================================================
+
+bool test_clamped_relu2(OnecatSession sess, OnecatStream st) {
+  auto run_case = [&](const char* label, int64_t numel, float clamp_scale,
+                      bool in_place, bool test_nan, uint32_t seed,
+                      bool do_bench) -> bool {
+    auto h_in =
+        rand_fp16(static_cast<size_t>(numel), seed, -15.0f, 25.0f);
+    if (test_nan && numel >= 16) {
+      h_in[0] = raw_bits_to_h(0x7E00u);  // canonical FP16 qNaN
+      h_in[7] = raw_bits_to_h(0x7E00u);
+      h_in[1] = f32_to_h(-0.0f);
+      h_in[2] = f32_to_h(0.0f);
+      h_in[3] = f32_to_h(-100.0f);
+      h_in[4] = f32_to_h(100.0f);
+    }
+
+    std::vector<double> ref_finite;
+    std::vector<size_t> finite_idx;
+    std::vector<size_t> nan_idx;
+    ref_finite.reserve(static_cast<size_t>(numel));
+    finite_idx.reserve(static_cast<size_t>(numel));
+    for (int64_t i = 0; i < numel; ++i) {
+      const double x = h_to_f64(h_in[static_cast<size_t>(i)]);
+      if (std::isnan(x)) {
+        nan_idx.push_back(static_cast<size_t>(i));
+      } else {
+        const double clamped =
+            (clamp_scale > 0.0f)
+                ? (static_cast<double>(clamp_scale) *
+                   std::tanh(x / static_cast<double>(clamp_scale)))
+                : x;
+        const double r = std::max(0.0, clamped);
+        ref_finite.push_back(r * r);
+        finite_idx.push_back(static_cast<size_t>(i));
+      }
+    }
+
+    DevBuf<half> d_in(sess, static_cast<size_t>(numel));
+    DevBuf<half> d_out(sess, in_place ? 0 : static_cast<size_t>(numel));
+    CHECK_COND(d_in.upload(h_in, st), "upload clamped_relu2");
+    void* out_ptr = in_place ? d_in.ptr : d_out.ptr;
+    CHECK_OK(onecat_clamped_relu2_fp16(d_in.ptr, out_ptr, numel, clamp_scale,
+                                       st));
+
+    std::vector<half> h_got;
+    CHECK_COND((in_place ? d_in : d_out).download(h_got, st),
+               "download clamped_relu2");
+
+    for (size_t idx : nan_idx) {
+      CHECK_COND(std::isnan(__half2float(h_got[idx])),
+                 "clamped_relu2 failed to propagate NaN");
+    }
+    std::vector<double> got_finite(finite_idx.size());
+    for (size_t k = 0; k < finite_idx.size(); ++k) {
+      got_finite[k] = h_to_f64(h_got[finite_idx[k]]);
+    }
+    const ErrorMetrics em = compare_f64(ref_finite, got_finite);
+    // Output magnitudes can reach clamp_scale^2 (~100), where 1 FP16 ULP is
+    // 0.0625; check relative error + cosine.
+    if (em.nan_count != 0 || em.cosine < 0.99999 || em.max_rel > 5e-3) {
+      std::fprintf(stderr,
+                   "[FAIL] %s: cos=%.7f max_abs=%.4e max_rel=%.4e nans=%d\n",
+                   label, em.cosine, em.max_abs, em.max_rel, em.nan_count);
+      ++g_failures;
+      return false;
+    }
+
+    if (do_bench) {
+      if (in_place) CHECK_COND(d_in.upload(h_in, st), "reupload clamped_relu2");
+      const float us = bench_us(sess, st, 20, 200, [&]() {
+        onecat_clamped_relu2_fp16(d_in.ptr, out_ptr, numel, clamp_scale, st);
+      });
+      const double bytes = static_cast<double>(numel) * sizeof(half) * 2.0;
+      std::printf(
+          "[PASS] %s [N=%lld, scale=%.1f]: cos=%.7f max_rel=%.2e | %.2f us "
+          "(%.1f GB/s)\n",
+          label, static_cast<long long>(numel), clamp_scale, em.cosine,
+          em.max_rel, us, (bytes / 1e9) / (us * 1e-6));
+    } else {
+      std::printf("[PASS] %s [N=%lld, scale=%.1f]: cos=%.7f max_rel=%.2e\n",
+                  label, static_cast<long long>(numel), clamp_scale, em.cosine,
+                  em.max_rel);
+    }
+    return true;
+  };
+
+  bool ok = true;
+  ok &= run_case("clamped_relu2_oop_64k", 4LL * 16384LL, 10.0f, false, true,
+                 301, true);
+  ok &= run_case("clamped_relu2_inplace_64k", 4LL * 16384LL, 10.0f, true, false,
+                 302, true);
+  ok &= run_case("clamped_relu2_tail_unclamped", 1003LL, 0.0f, false, true, 303,
+                 false);
+  ok &= run_case("clamped_relu2_small_unaligned_count", 5LL, 7.5f, true, false,
+                 304, false);
+  ok &= run_case("clamped_relu2_large_8m", 512LL * 16384LL, 10.0f, false, false,
+                 305, true);
+  CHECK_OK(onecat_clamped_relu2_fp16(nullptr, nullptr, 0, 10.0f, st));
+  return ok;
+}
+
+// ============================================================================
+// 4 & 5. Sigmoid-Bias Top-K Router & Fused FP16 Gate Router Tests + Benchmark
+// ============================================================================
+
+void cpu_sigmoid_bias_topk_f64(const std::vector<double>& logits,
+                               const std::vector<float>* biases,
+                               int32_t num_tokens, int32_t num_experts,
+                               int32_t top_k, float routed_scale,
+                               bool bias_on_logits,
+                               std::vector<int32_t>& ref_ids,
+                               std::vector<double>& ref_weights) {
+  ref_ids.resize(static_cast<size_t>(num_tokens) * top_k);
+  ref_weights.resize(static_cast<size_t>(num_tokens) * top_k);
+  std::vector<int32_t> order(num_experts);
+  std::vector<double> scores(num_experts);
+  std::vector<double> keys(num_experts);
+
+  for (int32_t t = 0; t < num_tokens; ++t) {
+    for (int32_t e = 0; e < num_experts; ++e) {
+      const double lg = logits[static_cast<size_t>(t) * num_experts + e];
+      const double sc = 1.0 / (1.0 + std::exp(-lg));
+      const double b = (biases != nullptr) ? static_cast<double>((*biases)[e])
+                                           : 0.0;
+      double k = bias_on_logits ? (lg + b) : (sc + b);
+      if (std::isnan(k)) k = std::numeric_limits<double>::infinity();
+      if (k == 0.0) k = 0.0;
+      scores[e] = sc;
+      keys[e] = k;
+      order[e] = e;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+      if (keys[a] != keys[b]) return keys[a] > keys[b];
+      return a < b;
+    });
+    double w_sum = 0.0;
+    for (int32_t j = 0; j < top_k; ++j) {
+      const int32_t eid = order[j];
+      ref_ids[static_cast<size_t>(t) * top_k + j] = eid;
+      w_sum += scores[eid];
+    }
+    for (int32_t j = 0; j < top_k; ++j) {
+      const int32_t eid = order[j];
+      ref_weights[static_cast<size_t>(t) * top_k + j] =
+          (w_sum > 0.0)
+              ? ((scores[eid] / w_sum) * static_cast<double>(routed_scale))
+              : 0.0;
+    }
+  }
+}
+
+bool verify_router_outputs(const char* label,
+                           const std::vector<int32_t>& ref_ids,
+                           const std::vector<double>& ref_w,
+                           const std::vector<int32_t>& got_ids,
+                           const std::vector<float>& got_w,
+                           double max_w_tol) {
+  if (ref_ids.size() != got_ids.size() || ref_w.size() != got_w.size()) {
+    std::fprintf(stderr, "[FAIL] %s: output size mismatch\n", label);
+    ++g_failures;
+    return false;
+  }
+  int id_mismatches = 0;
+  double max_abs_w = 0.0;
+  for (size_t i = 0; i < ref_ids.size(); ++i) {
+    if (ref_ids[i] != got_ids[i]) {
+      if (id_mismatches < 5) {
+        std::fprintf(stderr, "[FAIL] %s: idx=%zu id got=%d ref=%d\n", label, i,
+                     got_ids[i], ref_ids[i]);
+      }
+      ++id_mismatches;
+    }
+    const double dw = std::abs(ref_w[i] - static_cast<double>(got_w[i]));
+    if (!std::isfinite(got_w[i]) && !std::isnan(ref_w[i])) {
+      std::fprintf(stderr, "[FAIL] %s: unexpected non-finite weight at %zu\n",
+                   label, i);
+      ++g_failures;
+      return false;
+    }
+    if (std::isfinite(dw) && dw > max_abs_w) max_abs_w = dw;
+  }
+  if (id_mismatches > 0 || max_abs_w > max_w_tol) {
+    std::fprintf(stderr,
+                 "[FAIL] %s: id_mismatches=%d max_abs_w=%.4e (tol %.4e)\n",
+                 label, id_mismatches, max_abs_w, max_w_tol);
+    ++g_failures;
+    return false;
+  }
+  return true;
+}
+
+bool test_moe_sigmoid_bias_topk_fp32(OnecatSession sess, OnecatStream st) {
+  auto run_case = [&](const char* label, int32_t num_tokens,
+                      int32_t num_experts, int32_t top_k, float routed_scale,
+                      bool has_bias, bool bias_on_logits, bool inject_ties_nan,
+                      uint32_t seed, bool do_bench) -> bool {
+    auto h_logits = rand_fp32(static_cast<size_t>(num_tokens) * num_experts,
+                              seed, -4.0f, 4.0f);
+    auto h_bias = rand_fp32(num_experts, seed + 17, -0.3f, 0.3f);
+
+    if (inject_ties_nan && num_tokens >= 2 && num_experts >= 512) {
+      // Row 0: exact ties across distant experts + explicit NaNs.
+      for (int32_t e = 0; e < num_experts; ++e) h_logits[e] = -2.0f;
+      if (has_bias) {
+        for (int32_t e = 0; e < num_experts; ++e) h_bias[e] = 0.0f;
+      }
+      const int32_t tie_ids[] = {400, 12, 255, 3, 511, 77};
+      for (int32_t id : tie_ids) h_logits[id] = 1.25f;
+      h_logits[300] = std::numeric_limits<float>::quiet_NaN();
+      h_logits[5] = std::numeric_limits<float>::quiet_NaN();
+      // Row 1: -0.0f vs +0.0f tie-break.
+      const size_t r1 = static_cast<size_t>(num_experts);
+      for (int32_t e = 0; e < num_experts; ++e) h_logits[r1 + e] = -5.0f;
+      h_logits[r1 + 9] = -0.0f;
+      h_logits[r1 + 42] = +0.0f;
+      h_logits[r1 + 2] = +0.0f;
+    }
+
+    std::vector<double> logits_f64(h_logits.size());
+    for (size_t i = 0; i < h_logits.size(); ++i) {
+      logits_f64[i] = static_cast<double>(h_logits[i]);
+    }
+    std::vector<int32_t> ref_ids;
+    std::vector<double> ref_w;
+    cpu_sigmoid_bias_topk_f64(logits_f64, has_bias ? &h_bias : nullptr,
+                              num_tokens, num_experts, top_k, routed_scale,
+                              bias_on_logits, ref_ids, ref_w);
+
+    DevBuf<float> d_logits(sess, h_logits.size());
+    DevBuf<float> d_bias(sess, has_bias ? num_experts : 0);
+    DevBuf<int32_t> d_ids(sess, ref_ids.size());
+    DevBuf<float> d_w(sess, ref_w.size());
+    CHECK_COND(d_logits.upload(h_logits, st) &&
+                   (!has_bias || d_bias.upload(h_bias, st)),
+               "upload sigmoid_bias_topk");
+
+    OnecatMoeSigmoidTopkDesc desc{};
+    desc.logits_fp32 = d_logits.ptr;
+    desc.router_biases = has_bias ? d_bias.ptr : nullptr;
+    desc.out_topk_ids = d_ids.ptr;
+    desc.out_topk_weights = d_w.ptr;
+    desc.num_tokens = num_tokens;
+    desc.num_experts = num_experts;
+    desc.top_k = top_k;
+    desc.routed_scale = routed_scale;
+    desc.bias_on_logits = bias_on_logits;
+
+    CHECK_OK(onecat_moe_sigmoid_bias_topk_fp32(&desc, st));
+
+    std::vector<int32_t> got_ids;
+    std::vector<float> got_w;
+    CHECK_COND(d_ids.download(got_ids, st) && d_w.download(got_w, st),
+               "dl sigmoid_bias_topk");
+
+    if (inject_ties_nan) {
+      // For row 0 with NaNs, verify deterministic ID order: NaNs (5, 300) first,
+      // then tied experts (3, 12, 77, 255, 400, 511) in ascending ID order.
+      const int32_t expected_prefix[] = {5, 300, 3, 12, 77, 255, 400, 511};
+      for (int j = 0; j < 8; ++j) {
+        CHECK_COND(got_ids[j] == expected_prefix[j],
+                   "tie/NaN deterministic order mismatch");
+      }
+      // For row 1: experts {2, 9, 42} tied at 0.0 -> ascending order.
+      CHECK_COND(got_ids[top_k + 0] == 2 && got_ids[top_k + 1] == 9 &&
+                     got_ids[top_k + 2] == 42,
+                 "-0.0/+0.0 tie-break order mismatch");
+      std::printf("[PASS] %s [M=%d, E=%d, K=%d]: NaN & tie-break exact match\n",
+                  label, num_tokens, num_experts, top_k);
+      return true;
+    }
+
+    if (!verify_router_outputs(label, ref_ids, ref_w, got_ids, got_w, 1e-5)) {
+      return false;
+    }
+
+    if (do_bench) {
+      const float us = bench_us(sess, st, 20, 200, [&]() {
+        onecat_moe_sigmoid_bias_topk_fp32(&desc, st);
+      });
+      std::printf("[PASS] %s [M=%d, E=%d, K=%d]: exact IDs | %.2f us\n", label,
+                  num_tokens, num_experts, top_k, us);
+    } else {
+      std::printf("[PASS] %s [M=%d, E=%d, K=%d]: exact IDs\n", label,
+                  num_tokens, num_experts, top_k);
+    }
+    return true;
+  };
+
+  bool ok = true;
+  ok &= run_case("sigmoid_topk_score_m4_e512_k10", 4, 512, 10, 3.16f, true,
+                 false, false, 401, true);
+  ok &= run_case("sigmoid_topk_logit_m4_e512_k10", 4, 512, 10, 3.16f, true,
+                 true, false, 402, true);
+  ok &= run_case("sigmoid_topk_nobias_e512_k10", 4, 512, 10, 3.16f, false,
+                 false, false, 403, false);
+  ok &= run_case("sigmoid_topk_e128_k4", 8, 128, 4, 2.5f, true, false, false,
+                 404, false);
+  ok &= run_case("sigmoid_topk_e1024_k32", 4, 1024, 32, 1.0f, true, true, false,
+                 405, false);
+  ok &= run_case("sigmoid_topk_generic_e1536_k8", 4, 1536, 8, 3.16f, true,
+                 false, false, 406, false);
+  ok &= run_case("sigmoid_topk_ties_and_nan", 2, 512, 10, 3.16f, true, true,
+                 true, 407, false);
+  ok &= run_case("sigmoid_topk_prefill_m512_e512_k10", 512, 512, 10, 3.16f,
+                 true, false, false, 408, true);
+  return ok;
+}
+
+bool test_moe_gate_sigmoid_bias_topk_fp16(OnecatSession sess, OnecatStream st) {
+  auto run_case = [&](const char* label, int32_t num_tokens,
+                      int32_t hidden_size, int32_t num_experts, int32_t top_k,
+                      float routed_scale, bool bias_on_logits, uint32_t seed,
+                      bool do_bench) -> bool {
+    const float w_scale = 1.0f / std::sqrt(static_cast<float>(hidden_size));
+    const auto h_x = rand_fp16(static_cast<size_t>(num_tokens) * hidden_size,
+                               seed + 1, -1.0f, 1.0f);
+    const auto h_w = rand_fp16(static_cast<size_t>(num_experts) * hidden_size,
+                               seed + 2, -2.0f * w_scale, 2.0f * w_scale);
+    const auto h_bias = rand_fp32(num_experts, seed + 3, -0.25f, 0.25f);
+
+    // CPU FP64 reference gate GEMM + sigmoid-bias Top-K.
+    std::vector<double> ref_logits(static_cast<size_t>(num_tokens) *
+                                   num_experts);
+    for (int32_t t = 0; t < num_tokens; ++t) {
+      for (int32_t e = 0; e < num_experts; ++e) {
+        double acc = 0.0;
+        for (int32_t k = 0; k < hidden_size; ++k) {
+          acc += h_to_f64(h_x[static_cast<size_t>(t) * hidden_size + k]) *
+                 h_to_f64(h_w[static_cast<size_t>(e) * hidden_size + k]);
+        }
+        ref_logits[static_cast<size_t>(t) * num_experts + e] = acc;
+      }
+    }
+    std::vector<int32_t> ref_ids;
+    std::vector<double> ref_w;
+    cpu_sigmoid_bias_topk_f64(ref_logits, &h_bias, num_tokens, num_experts,
+                              top_k, routed_scale, bias_on_logits, ref_ids,
+                              ref_w);
+
+    DevBuf<half> d_x(sess, h_x.size());
+    DevBuf<half> d_w(sess, h_w.size());
+    DevBuf<float> d_bias(sess, h_bias.size());
+    DevBuf<float> d_scratch(sess,
+                            static_cast<size_t>(num_tokens) * num_experts);
+    DevBuf<int32_t> d_ids_a(sess, ref_ids.size());
+    DevBuf<float> d_wt_a(sess, ref_w.size());
+    DevBuf<int32_t> d_ids_b(sess, ref_ids.size());
+    DevBuf<float> d_wt_b(sess, ref_w.size());
+
+    CHECK_COND(d_x.upload(h_x, st) && d_w.upload(h_w, st) &&
+                   d_bias.upload(h_bias, st),
+               "upload gate_sigmoid_topk");
+
+    // Path A: High-occupancy 2D split-E GEMV with logits_scratch.
+    OnecatMoeSigmoidTopkDesc desc_a{};
+    desc_a.hidden_fp16 = d_x.ptr;
+    desc_a.gate_weight_fp16 = d_w.ptr;
+    desc_a.router_biases = d_bias.ptr;
+    desc_a.logits_scratch = d_scratch.ptr;
+    desc_a.out_topk_ids = d_ids_a.ptr;
+    desc_a.out_topk_weights = d_wt_a.ptr;
+    desc_a.num_tokens = num_tokens;
+    desc_a.hidden_size = hidden_size;
+    desc_a.num_experts = num_experts;
+    desc_a.top_k = top_k;
+    desc_a.routed_scale = routed_scale;
+    desc_a.bias_on_logits = bias_on_logits;
+    CHECK_OK(onecat_moe_gate_sigmoid_bias_topk_fp16(&desc_a, st));
+
+    // Path B: Zero-workspace single-CTA fallback (logits_scratch == nullptr).
+    OnecatMoeSigmoidTopkDesc desc_b = desc_a;
+    desc_b.logits_scratch = nullptr;
+    desc_b.out_topk_ids = d_ids_b.ptr;
+    desc_b.out_topk_weights = d_wt_b.ptr;
+    CHECK_OK(onecat_moe_gate_sigmoid_bias_topk_fp16(&desc_b, st));
+
+    std::vector<int32_t> got_ids_a;
+    std::vector<float> got_wt_a;
+    std::vector<int32_t> got_ids_b;
+    std::vector<float> got_wt_b;
+    CHECK_COND(d_ids_a.download(got_ids_a, st) &&
+                   d_wt_a.download(got_wt_a, st) &&
+                   d_ids_b.download(got_ids_b, st) &&
+                   d_wt_b.download(got_wt_b, st),
+               "dl gate_sigmoid_topk");
+
+    if (!verify_router_outputs(label, ref_ids, ref_w, got_ids_a, got_wt_a,
+                               2e-4)) {
+      return false;
+    }
+    if (!verify_router_outputs(label, ref_ids, ref_w, got_ids_b, got_wt_b,
+                               2e-4)) {
+      return false;
+    }
+    CHECK_COND(got_ids_a == got_ids_b,
+               "gate scratch path and zero-workspace path ID mismatch");
+
+    if (do_bench) {
+      const float us_a = bench_us(sess, st, 20, 200, [&]() {
+        onecat_moe_gate_sigmoid_bias_topk_fp16(&desc_a, st);
+      });
+      const float us_b = bench_us(sess, st, 20, 200, [&]() {
+        onecat_moe_gate_sigmoid_bias_topk_fp16(&desc_b, st);
+      });
+      const double w_bytes =
+          static_cast<double>(num_experts) * hidden_size * sizeof(half);
+      std::printf(
+          "[PASS] %s [M=%d, H=%d, E=%d, K=%d]: exact IDs (scratch+zero-ws) | "
+          "scratch=%.2f us (%.1f GB/s), zero-ws=%.2f us\n",
+          label, num_tokens, hidden_size, num_experts, top_k, us_a,
+          (w_bytes / 1e9) / (us_a * 1e-6), us_b);
+    } else {
+      std::printf(
+          "[PASS] %s [M=%d, H=%d, E=%d, K=%d]: exact IDs (scratch+zero-ws)\n",
+          label, num_tokens, hidden_size, num_experts, top_k);
+    }
+    return true;
+  };
+
+  bool ok = true;
+  ok &= run_case("gate_topk_score_m4_h3072_e512", 4, 3072, 512, 10, 3.16f,
+                 false, 501, true);
+  ok &= run_case("gate_topk_logit_m4_h3072_e512", 4, 3072, 512, 10, 3.16f, true,
+                 502, true);
+  ok &= run_case("gate_topk_score_m1_h3072_e512", 1, 3072, 512, 10, 3.16f,
+                 false, 503, true);
+  ok &= run_case("gate_topk_unaligned_m7_h133_e65", 7, 133, 65, 6, 2.0f, true,
+                 504, false);
+  ok &= run_case("gate_topk_generic_m2_h512_e1200", 2, 512, 1200, 8, 3.16f,
+                 false, 505, false);
+  return ok;
+}
+
+// ============================================================================
+// 6. Invalid-Argument Validation Tests
+// ============================================================================
+
+bool test_invalid_args(OnecatStream st) {
+  CHECK_ERR(onecat_wide_res_init_fp16(nullptr, nullptr, -1, 3, 64, st),
+            ONECAT_ERR_INVALID_ARG);
+  CHECK_ERR(onecat_wide_res_init_fp16(nullptr, nullptr, 1, 3, 64, st),
+            ONECAT_ERR_INVALID_ARG);
+  CHECK_ERR(onecat_wide_res_write_read_rmsnorm_fp16(nullptr, st),
+            ONECAT_ERR_INVALID_ARG);
+  {
+    OnecatWideResDesc bad{};
+    bad.num_tokens = 1;
+    bad.num_streams = 9;
+    bad.hidden_size = 64;
+    CHECK_ERR(onecat_wide_res_write_read_rmsnorm_fp16(&bad, st),
+              ONECAT_ERR_INVALID_ARG);
+  }
+  CHECK_ERR(onecat_clamped_relu2_fp16(nullptr, nullptr, -1, 10.0f, st),
+            ONECAT_ERR_INVALID_ARG);
+  CHECK_ERR(onecat_clamped_relu2_fp16(
+                nullptr, nullptr, 8, std::numeric_limits<float>::quiet_NaN(), st),
+            ONECAT_ERR_INVALID_ARG);
+  CHECK_ERR(onecat_moe_sigmoid_bias_topk_fp32(nullptr, st),
+            ONECAT_ERR_INVALID_ARG);
+  CHECK_ERR(onecat_moe_gate_sigmoid_bias_topk_fp16(nullptr, st),
+            ONECAT_ERR_INVALID_ARG);
+  {
+    OnecatMoeSigmoidTopkDesc bad{};
+    bad.num_tokens = 1;
+    bad.num_experts = 16;
+    bad.top_k = 33;
+    CHECK_ERR(onecat_moe_sigmoid_bias_topk_fp32(&bad, st),
+              ONECAT_ERR_INVALID_ARG);
+  }
+  std::printf("[PASS] invalid_args validation checks\n");
+  return true;
+}
+
+}  // namespace
+
+int main() {
+  int32_t dev_count = 0;
+  if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
+    std::fprintf(stderr, "No CUDA device available for test_wide_res_router.\n");
+    return 1;
+  }
+
+  OnecatDeviceInfo info{};
+  if (onecat_device_query(0, &info) == ONECAT_OK) {
+    std::printf(
+        "=== 1Cat v2 SM70 Wide Residual / Clamped-ReLU2 / Sigmoid Router "
+        "Suite on %s (SM %d.%d) ===\n",
+        info.name, info.sm_major, info.sm_minor);
+  }
+
+  OnecatSession sess = nullptr;
+  if (onecat_session_create(0, &sess) != ONECAT_OK) {
+    std::fprintf(stderr, "Failed to create OnecatSession: %s\n",
+                 onecat_last_error());
+    return 1;
+  }
+  OnecatStream st = onecat_session_compute_stream(sess);
+
+  bool ok = true;
+  ok &= test_invalid_args(st);
+  ok &= test_wide_res_init(sess, st);
+  ok &= test_wide_res_write_read_rmsnorm(sess, st);
+  ok &= test_clamped_relu2(sess, st);
+  ok &= test_moe_sigmoid_bias_topk_fp32(sess, st);
+  ok &= test_moe_gate_sigmoid_bias_topk_fp16(sess, st);
+
+  onecat_session_sync(sess);
+  onecat_session_destroy(sess);
+
+  if (!ok || g_failures > 0) {
+    std::fprintf(stderr, "test_wide_res_router FAILED with %d failure(s).\n",
+                 g_failures);
+    return 1;
+  }
+  std::printf("=== ALL 5 PURE-SM70 WIDE-RESIDUAL & ROUTER TESTS PASSED ===\n");
+  return 0;
+}

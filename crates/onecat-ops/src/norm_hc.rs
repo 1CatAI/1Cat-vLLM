@@ -7,8 +7,9 @@ use std::ptr;
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
-    OnecatHcPeerPool, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatNgramDilatedConvDesc,
-    OnecatNgramGateDesc, OnecatRmsNormDesc, OnecatStatus, OnecatStream,
+    OnecatHcPeerPool, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatMoeSigmoidTopkDesc,
+    OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatRmsNormDesc, OnecatStatus, OnecatStream,
+    OnecatWideResDesc,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -443,4 +444,73 @@ impl Drop for HcPeerPool {
             self.raw = ptr::null_mut();
         }
     }
+}
+
+#[inline]
+pub fn wide_res_init_fp16(
+    hidden_in: DevicePtr,
+    streams_out: DeviceMutPtr,
+    num_tokens: i32,
+    num_streams: i32,
+    hidden_size: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_wide_res_init_fp16(
+            hidden_in.as_ptr(),
+            streams_out.as_mut_ptr(),
+            num_tokens,
+            num_streams,
+            hidden_size,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn wide_res_write_read_rmsnorm_fp16(
+    desc: &OnecatWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_wide_res_write_read_rmsnorm_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn clamped_relu2_fp16(
+    input: DevicePtr,
+    output: DeviceMutPtr,
+    numel: i64,
+    clamp_scale: f32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_clamped_relu2_fp16(
+            input.as_ptr(),
+            output.as_mut_ptr(),
+            numel,
+            clamp_scale,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_sigmoid_bias_topk_fp32(
+    desc: &OnecatMoeSigmoidTopkDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_sigmoid_bias_topk_fp32(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_gate_sigmoid_bias_topk_fp16(
+    desc: &OnecatMoeSigmoidTopkDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_gate_sigmoid_bias_topk_fp16(desc, stream) })?;
+    Ok(())
 }

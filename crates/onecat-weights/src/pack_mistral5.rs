@@ -597,12 +597,13 @@ pub(crate) fn parse_from_params_json(root: &Value) -> Result<Mistral5Spec> {
     } else {
         opt_f(root, "partial_rotary_factor").unwrap_or(1.0)
     };
+    let moe_inter = u(moe, "expert_hidden_dim", 4096);
     let shared_inter = moe
         .and_then(|m| {
             opt_u(m, "shared_expert_intermediate_size")
                 .or_else(|| opt_u(m, "shared_expert_hidden_dim"))
         })
-        .unwrap_or_else(|| u(moe, "num_shared_experts", 0).saturating_mul(inter));
+        .unwrap_or_else(|| u(moe, "num_shared_experts", 0).saturating_mul(moe_inter));
     let norm_topk = moe
         .and_then(|m| m.get("renorm_strategy").and_then(Value::as_str))
         .is_none_or(|s| {

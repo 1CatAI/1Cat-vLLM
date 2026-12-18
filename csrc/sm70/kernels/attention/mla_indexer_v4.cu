@@ -161,7 +161,7 @@ __global__ __launch_bounds__(1024, 1) void mla_dcp_compact_blocks_kernel(
 }
 
 // ============================================================================
-// 2. Mode A: Volta HMMA884 INT8 Full Local DCP Indexer Scorer (H=32 or H=8)
+// 2. Mode A: Volta HMMA884 INT8 Full Local DCP Indexer Scorer (H=32, 8, or 4)
 //    Pre-resolved `s_row_idx[128]` + 4x uint4 16B loads + PRMT dequant.
 //    Supports q_is_ag_layout: 0=flat, 1=separate AG Q/W, 2=packed Q+W AG.
 // ============================================================================
@@ -182,13 +182,14 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
     int32_t score_stride, int32_t dcp_size, int32_t dcp_mask, int32_t dcp_shift,
     int32_t dcp_rank, int32_t virtual_dummy_block, int32_t phys_dummy_block,
     int32_t q_layout, int32_t t_tile) {
-  static_assert(kH == 32 || kH == 8, "kH must be 32 or 8");
+  static_assert(kH == 32 || kH == 8 || kH == 4, "kH must be 32, 8, or 4");
   constexpr int kD = 128, kKTile = 128, kLD = kD + 8;
-  constexpr int kHeadGroups = kH / 8;
+  constexpr int kHeadGroups = (kH + 7) / 8;
+  constexpr int kQsRows = (kH < 8) ? 8 : kH;
 
   __shared__ alignas(16) __half ks[kKTile][kLD];
   __shared__ union {
-    alignas(16) __half qs[2][kH][64];
+    alignas(16) __half qs[2][kQsRows][64];
     float wscores[2][kHeadGroups][kKTile];
   } s_u;
   __shared__ int32_t s_gcol[kKTile];
@@ -237,8 +238,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
       q_ld_base = static_cast<int64_t>(q_ld_h) * kD + q_ld_c;
     }
   }
+  const bool lane_has_w = (wm < kHeadGroups) && ((wm * 8 + row_a) < kH);
   int64_t w0_base = 0, w2_base = 0;
-  if (wm < kHeadGroups) {
+  if (lane_has_w) {
     if (is_ag) {
       const int h0 = wm * 8 + row_a, h2 = h0 + 2;
       const int rg0 = h0 / local_h, rg2 = h2 / local_h;
@@ -264,10 +266,16 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
     float s1 = fmaxf(c[1], 0.0f) * w0 + fmaxf(c[3], 0.0f) * w2;
     float s4 = fmaxf(c[4], 0.0f) * w0 + fmaxf(c[6], 0.0f) * w2;
     float s5 = fmaxf(c[5], 0.0f) * w0 + fmaxf(c[7], 0.0f) * w2;
-    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
-    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 16);
-    s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 1); s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 16);
-    s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 1); s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 16);
+    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1);
+    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1);
+    s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 1);
+    s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 1);
+    if constexpr (kH >= 8) {
+      s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+      s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 16);
+      s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 16);
+      s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 16);
+    }
     if ((lane & 17) == 0) {
       s_u.wscores[slot][wm][col_off + j0 + 0] = s0; s_u.wscores[slot][wm][col_off + j0 + 1] = s1;
       s_u.wscores[slot][wm][col_off + j0 + 4] = s4; s_u.wscores[slot][wm][col_off + j0 + 5] = s5;
@@ -275,8 +283,12 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
   };
   auto reduce_and_store_pair = [&](int slot, int32_t tok_i,
                                    const float c_lo[8], const float c_hi[8]) {
-    const float w0 = __ldg(q_weights_fp32 + w0_base + tok_i * w_tok_stride);
-    const float w2 = __ldg(q_weights_fp32 + w2_base + tok_i * w_tok_stride);
+    const float w0 =
+        lane_has_w ? __ldg(q_weights_fp32 + w0_base + tok_i * w_tok_stride)
+                   : 0.0f;
+    const float w2 =
+        lane_has_w ? __ldg(q_weights_fp32 + w2_base + tok_i * w_tok_stride)
+                   : 0.0f;
     reduce_half(slot, 0, w0, w2, c_lo);
     reduce_half(slot, 64, w0, w2, c_hi);
   };
@@ -452,6 +464,13 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
                 __ldg(reinterpret_cast<const uint4*>(ql0));
             *reinterpret_cast<uint4*>(&s_u.qs[1][q_ld_h][q_ld_swz]) =
                 __ldg(reinterpret_cast<const uint4*>(ql1));
+          } else if constexpr (kH < 8) {
+            if (q_ld_h < kQsRows) {
+              *reinterpret_cast<uint4*>(&s_u.qs[0][q_ld_h][q_ld_swz]) =
+                  make_uint4(0u, 0u, 0u, 0u);
+              *reinterpret_cast<uint4*>(&s_u.qs[1][q_ld_h][q_ld_swz]) =
+                  make_uint4(0u, 0u, 0u, 0u);
+            }
           }
           __syncthreads();
           uint4 qn0 = make_uint4(0u, 0u, 0u, 0u), qn1 = make_uint4(0u, 0u, 0u, 0u);
@@ -474,7 +493,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
             }
           }
           __syncthreads();
-          if (q_ld_h < kH) {
+          if (q_ld_h < kQsRows) {
             *reinterpret_cast<uint4*>(&s_u.qs[0][q_ld_h][q_ld_swz]) = qn0;
             *reinterpret_cast<uint4*>(&s_u.qs[1][q_ld_h][q_ld_swz]) = qn1;
           }
@@ -509,6 +528,13 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
                 __ldg(reinterpret_cast<const uint4*>(ql0));
             *reinterpret_cast<uint4*>(&s_u.qs[1][q_ld_h][q_ld_swz]) =
                 __ldg(reinterpret_cast<const uint4*>(ql0 + 64));
+          } else if constexpr (kH < 8) {
+            if (q_ld_h < kQsRows) {
+              *reinterpret_cast<uint4*>(&s_u.qs[0][q_ld_h][q_ld_swz]) =
+                  make_uint4(0u, 0u, 0u, 0u);
+              *reinterpret_cast<uint4*>(&s_u.qs[1][q_ld_h][q_ld_swz]) =
+                  make_uint4(0u, 0u, 0u, 0u);
+            }
           }
           __syncthreads();
           float c00[8] = {}, c01[8] = {};
@@ -562,8 +588,8 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
     int32_t ratio, int32_t score_stride, int32_t num_cand_blocks,
     int32_t dcp_size, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
     int32_t virtual_dummy_block, int32_t phys_dummy_block, int32_t q_layout) {
-  static_assert(kH == 32 || kH == 8, "kH must be 32 or 8");
-  constexpr int kD = 128, kKTile = 64, kLD = kD + 8, kHeadGroups = kH / 8;
+  static_assert(kH == 32 || kH == 8 || kH == 4, "kH must be 32, 8, or 4");
+  constexpr int kD = 128, kKTile = 64, kLD = kD + 8, kHeadGroups = (kH + 7) / 8;
 
   __shared__ alignas(16) __half ks[kKTile][kLD];
   __shared__ float s_wscores[kHeadGroups][kKTile];
@@ -635,13 +661,21 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
   const int64_t w_in_rank_off_f =
       is_packed_qw ? (static_cast<int64_t>(num_rows) * local_h * (kD / 2)) : 0;
 
+  const bool lane_has_q = (wm < kHeadGroups) && (q_row < kH);
+  const bool lane_has_w = (wm < kHeadGroups) && ((wm * 8 + row_a) < kH);
   const __half* q_ptr = nullptr;
   float w0_val = 0.0f, w2_val = 0.0f;
-  if (wm < kHeadGroups) {
+  if (lane_has_q) {
     if (is_ag) {
       const int rg = q_row / local_h, lh = q_row - rg * local_h;
       q_ptr = q_idx_fp16 + static_cast<int64_t>(rg) * q_rank_stride_h +
               (static_cast<int64_t>(tok) * local_h + lh) * kD;
+    } else {
+      q_ptr = q_idx_fp16 + (static_cast<int64_t>(tok) * kH + q_row) * kD;
+    }
+  }
+  if (lane_has_w) {
+    if (is_ag) {
       const int h0 = wm * 8 + row_a, h2 = h0 + 2;
       const int rg0 = h0 / local_h, rg2 = h2 / local_h;
       w0_val = __ldg(q_weights_fp32 +
@@ -653,7 +687,6 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
                      w_in_rank_off_f + static_cast<int64_t>(tok) * local_h +
                      (h2 - rg2 * local_h));
     } else {
-      q_ptr = q_idx_fp16 + (static_cast<int64_t>(tok) * kH + q_row) * kD;
       w0_val = __ldg(q_weights_fp32 + static_cast<int64_t>(tok) * kH +
                      wm * 8 + row_a);
       w2_val = __ldg(q_weights_fp32 + static_cast<int64_t>(tok) * kH +
@@ -666,7 +699,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
   if (wm < kHeadGroups) {
 #pragma unroll
     for (int qi = 0; qi < 16; ++qi) {
-      q_reg[qi] = __ldg(reinterpret_cast<const uint4*>(q_ptr) + qi);
+      q_reg[qi] = lane_has_q
+                      ? __ldg(reinterpret_cast<const uint4*>(q_ptr) + qi)
+                      : make_uint4(0u, 0u, 0u, 0u);
     }
   }
 
@@ -772,13 +807,15 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
         float s4 = fmaxf(c0[4], 0.0f) * w0_val + fmaxf(c0[6], 0.0f) * w2_val;
         float s5 = fmaxf(c0[5], 0.0f) * w0_val + fmaxf(c0[7], 0.0f) * w2_val;
         s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1);
-        s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
         s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1);
-        s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 16);
         s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 1);
-        s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 16);
         s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 1);
-        s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 16);
+        if constexpr (kH >= 8) {
+          s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+          s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 16);
+          s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 16);
+          s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 16);
+        }
         if ((lane & 17) == 0) {
           s_wscores[wm][j0 + 0] = s0;
           s_wscores[wm][j0 + 1] = s1;
@@ -846,14 +883,17 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   if (desc->num_rows <= 0 || desc->score_stride <= 0) return ONECAT_OK;
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
   const bool mode_b = (desc->cand_blocks != nullptr);
+  const bool reuse_owned = ((desc->q_is_ag_layout & 0x10) != 0);
+  const int32_t q_layout = desc->q_is_ag_layout & 0xF;
   if (!desc->q_idx_fp16 || !desc->k_idx_cache_i8 || !desc->k_idx_scales_fp32 ||
       !desc->q_weights_fp32 || !desc->block_table || !desc->token_to_seq ||
       !desc->positions || !desc->out_scores_fp16 ||
-      (desc->idx_heads != 8 && desc->idx_heads != 32) ||
+      (desc->idx_heads != 4 && desc->idx_heads != 8 && desc->idx_heads != 32) ||
       desc->page_size_comp <= 0 || desc->max_blocks_per_seq <= 0 ||
       (desc->ratio != 1 && desc->ratio != 2) ||
       (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
-      desc->dcp_rank >= dcp_size) {
+      desc->dcp_rank >= dcp_size ||
+      (q_layout != 0 && dcp_size > 1 && (desc->idx_heads % dcp_size) != 0)) {
     onecat::detail::set_last_error(
         "onecat_attn_mla_index_score_int8_dcp: invalid args");
     return ONECAT_ERR_INVALID_ARG;
@@ -883,8 +923,6 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t dcp_mask = dcp_size - 1;
   const int32_t dcp_shift = idx_dcp_pow2_shift(dcp_size);
-  const bool reuse_owned = ((desc->q_is_ag_layout & 0x10) != 0);
-  const int32_t q_layout = desc->q_is_ag_layout & 0xF;
 
   if (mode_b) {
     const int32_t max_x = std::max<int32_t>(1, (desc->num_cand_blocks + 7) / 8);
@@ -895,28 +933,24 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     const dim3 grid(
         static_cast<unsigned int>(std::min<int32_t>(max_x, target_x)),
         static_cast<unsigned int>(desc->num_rows));
+    auto launch_b = [&](auto fn) {
+      fn<<<grid, 256, 0, cu_stream>>>(
+          static_cast<const __half*>(desc->q_idx_fp16),
+          static_cast<const int8_t*>(desc->k_idx_cache_i8),
+          desc->k_idx_scales_fp32, desc->q_weights_fp32, desc->block_table,
+          desc->token_to_seq, desc->positions, desc->cand_blocks,
+          static_cast<__half*>(desc->out_scores_fp16), desc->num_rows,
+          desc->page_size_comp, desc->max_blocks_per_seq, desc->ratio,
+          desc->score_stride, desc->num_cand_blocks, dcp_size, dcp_mask,
+          dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
+          desc->phys_dummy_block, q_layout);
+    };
     if (desc->idx_heads == 32) {
-      mla_index_score_int8_mode_b_kernel<32><<<grid, 256, 0, cu_stream>>>(
-          static_cast<const __half*>(desc->q_idx_fp16),
-          static_cast<const int8_t*>(desc->k_idx_cache_i8),
-          desc->k_idx_scales_fp32, desc->q_weights_fp32, desc->block_table,
-          desc->token_to_seq, desc->positions, desc->cand_blocks,
-          static_cast<__half*>(desc->out_scores_fp16), desc->num_rows,
-          desc->page_size_comp, desc->max_blocks_per_seq, desc->ratio,
-          desc->score_stride, desc->num_cand_blocks, dcp_size, dcp_mask,
-          dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-          desc->phys_dummy_block, q_layout);
+      launch_b(mla_index_score_int8_mode_b_kernel<32>);
+    } else if (desc->idx_heads == 8) {
+      launch_b(mla_index_score_int8_mode_b_kernel<8>);
     } else {
-      mla_index_score_int8_mode_b_kernel<8><<<grid, 256, 0, cu_stream>>>(
-          static_cast<const __half*>(desc->q_idx_fp16),
-          static_cast<const int8_t*>(desc->k_idx_cache_i8),
-          desc->k_idx_scales_fp32, desc->q_weights_fp32, desc->block_table,
-          desc->token_to_seq, desc->positions, desc->cand_blocks,
-          static_cast<__half*>(desc->out_scores_fp16), desc->num_rows,
-          desc->page_size_comp, desc->max_blocks_per_seq, desc->ratio,
-          desc->score_stride, desc->num_cand_blocks, dcp_size, dcp_mask,
-          dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-          desc->phys_dummy_block, q_layout);
+      launch_b(mla_index_score_int8_mode_b_kernel<4>);
     }
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_b)");
@@ -955,6 +989,12 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<8, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<4, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<4, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
     if (dbit != 0u) {
       mode_a_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
     }
@@ -991,9 +1031,12 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   if (desc->idx_heads == 32) {
     if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<32, true>, bm_h);
     else launch_a(mla_index_score_int8_mode_a_kernel<32, false>, nullptr);
-  } else {
+  } else if (desc->idx_heads == 8) {
     if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<8, true>, bm_h);
     else launch_a(mla_index_score_int8_mode_a_kernel<8, false>, nullptr);
+  } else {
+    if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<4, true>, bm_h);
+    else launch_a(mla_index_score_int8_mode_a_kernel<4, false>, nullptr);
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_a)");
