@@ -10,6 +10,7 @@ pub mod pd_wire;
 pub mod pp_worker;
 pub mod request;
 pub mod scheduler;
+pub mod tokenizer;
 
 pub use engine::{
     EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary,
@@ -31,3 +32,4 @@ pub use scheduler::{
     ContinuousScheduler, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
     decode_token_with_raw_bytes,
 };
+pub use tokenizer::{OnecatTokenizer, TekkenTokenizer, TokenizerDecode};

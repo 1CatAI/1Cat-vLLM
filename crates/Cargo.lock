@@ -1284,6 +1284,8 @@ name = "onecat-engine"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "fancy-regex",
  "onecat-kv",
  "onecat-models",
  "onecat-ops",
@@ -1292,6 +1294,7 @@ dependencies = [
  "onecat-weights",
  "parking_lot",
  "serde",
+ "serde_json",
  "tokenizers",
  "tokio",
  "tracing",

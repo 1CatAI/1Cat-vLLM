@@ -68,7 +68,7 @@ impl VramBudget {
     }
 
     /// Computes both the conservative pre-load KV token estimate and the provable hard upper bound
-    /// on post-load usable KV tokens across all 5 supported model families:
+    /// on post-load usable KV tokens across all supported model families:
     /// - `Qwen35Dense` / `Inkling2`: rank init caps KV bytes by `self.kv_cache_bytes` via
     ///   `for_loaded_rank` and excludes 1 graph-padding block, so `self.kv_capacity_tokens` is exact.
     /// - `DeepseekV41`: sizes INT8+DCP compressed KV directly to post-load free VRAM up to the
@@ -100,7 +100,7 @@ impl VramBudget {
                     .saturating_mul(block_size);
                 conservative.min(arena_cap).max(phys_cap)
             }
-            ModelFamily::Qwen4Moe => {
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
                 let local_full_layers = model_cfg
                     .num_kv_layers()
                     .div_ceil(config.pp_size.max(1))

@@ -579,6 +579,65 @@ OnecatStatus onecat_spec_selector_lookup_sharded(
 OnecatStatus onecat_spec_selector_score_and_walk_greedy(
     const OnecatSpecSelectorDesc* desc, OnecatStream stream);
 
+// ---- Multi-Stream Wide Residual, Clamped-ReLU2 & Sigmoid-Bias Top-K Router ----
+OnecatStatus onecat_wide_res_init_fp16(const void* hidden_in, void* streams_out,
+                                       int32_t num_tokens, int32_t num_streams,
+                                       int32_t hidden_size,
+                                       OnecatStream stream);
+
+typedef struct OnecatWideResDesc {
+  const void* streams_in;       // [num_tokens, num_streams * hidden_size] FP16
+  void* streams_out;            // Optional [num_tokens, num_streams * hidden_size] FP16 (may alias streams_in)
+  const void* update;           // Optional [num_tokens, hidden_size] FP16 (NULL = read-only, no write)
+  const void* extra_update;     // Optional [num_tokens, hidden_size] FP16 (added to update before write)
+  const float* write_logit;     // Optional [num_streams] FP32 (required when update != NULL)
+  const float* retention_logit; // Optional [num_streams] FP32 (required when update != NULL)
+  const float* read_logit1;     // Optional [num_streams] FP32 (NULL = write-only, no read1)
+  const void* norm_weight1;     // Optional [hidden_size] FP16 (required when read_logit1 != NULL)
+  void* out1;                   // Optional [num_tokens, hidden_size] FP16 (required when read_logit1 != NULL)
+  const float* read_logit2;     // Optional [num_streams] FP32 (optional second read + RMSNorm)
+  const void* norm_weight2;     // Optional [hidden_size] FP16 (required when read_logit2 != NULL)
+  void* out2;                   // Optional [num_tokens, hidden_size] FP16 (required when read_logit2 != NULL)
+  int32_t num_tokens;
+  int32_t num_streams;          // Supported range: 1..8
+  int32_t hidden_size;
+  float max_forget;
+  float eps1;
+  float eps2;
+} OnecatWideResDesc;
+
+OnecatStatus onecat_wide_res_write_read_rmsnorm_fp16(
+    const OnecatWideResDesc* desc, OnecatStream stream);
+
+// Non-gated tanh-clamped squared ReLU:
+//   clamped = clamp_scale > 0 ? clamp_scale * tanh(x / clamp_scale) : x
+//   out = relu(fp16(clamped))^2  (propagates NaN; supports in-place output == input)
+OnecatStatus onecat_clamped_relu2_fp16(const void* input, void* output,
+                                       int64_t numel, float clamp_scale,
+                                       OnecatStream stream);
+
+typedef struct OnecatMoeSigmoidTopkDesc {
+  const void* hidden_fp16;       // gate_sigmoid_bias_topk_fp16 only: [num_tokens, hidden_size] FP16
+  const void* gate_weight_fp16;  // gate_sigmoid_bias_topk_fp16 only: [num_experts, hidden_size] FP16
+  const float* logits_fp32;      // sigmoid_bias_topk_fp32 only: [num_tokens, num_experts] FP32
+  const float* router_biases;    // Optional [num_experts] FP32 (NULL = no bias)
+  float* logits_scratch;         // Optional [num_tokens, num_experts] FP32 scratch for 2D split-E gate GEMV
+  int32_t* out_topk_ids;         // [num_tokens, top_k] int32
+  float* out_topk_weights;       // [num_tokens, top_k] FP32
+  int32_t num_tokens;
+  int32_t hidden_size;           // gate_sigmoid_bias_topk_fp16 only
+  int32_t num_experts;           // Fast path up to 1024; generic fallback for larger counts
+  int32_t top_k;                 // Supported range: 1..32
+  float routed_scale;
+  bool bias_on_logits;           // false = score space (sigmoid(logits) + bias); true = logit space (logits + bias)
+} OnecatMoeSigmoidTopkDesc;
+
+OnecatStatus onecat_moe_sigmoid_bias_topk_fp32(
+    const OnecatMoeSigmoidTopkDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_moe_gate_sigmoid_bias_topk_fp16(
+    const OnecatMoeSigmoidTopkDesc* desc, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

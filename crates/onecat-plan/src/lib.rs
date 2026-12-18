@@ -8,6 +8,7 @@ mod capacity;
 pub mod config;
 pub mod inkling2_layout;
 pub mod lane;
+pub mod mistral5_config;
 pub mod model_config;
 pub mod plan;
 mod qwen4_budget;

@@ -8,7 +8,6 @@ use std::thread;
 use anyhow::{Context, Result};
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
-use tokenizers::Tokenizer;
 
 use crate::pd_disagg::PdOrchestrator;
 use crate::pd_wire::{PdControlCmd, PdPrefillTransport, PdStatusSnapshot};
@@ -16,6 +15,7 @@ use crate::pp_worker::{PpClusterGeometry, PpCoordinator};
 use crate::scheduler::{
     ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, PdPrefillReady,
 };
+use crate::tokenizer::OnecatTokenizer;
 
 use super::OnecatEngine;
 use super::pp_loop::pp_coordinator_loop;
@@ -65,7 +65,7 @@ pub(super) fn start_pp_engine(
     config: EngineConfig,
     model_cfg: ModelConfig,
     mut plan: SM70ExecutionPlan,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<OnecatTokenizer>,
     eos_token_ids: Vec<i32>,
 ) -> Result<OnecatEngine> {
     let (
@@ -222,7 +222,7 @@ pub(super) fn handle_pp_control_cmd(
     cmd: ControlCmd,
     scheduler: &mut ContinuousScheduler,
     pp_coord: &mut PpCoordinator,
-    tokenizer: &Tokenizer,
+    tokenizer: &OnecatTokenizer,
 ) {
     match cmd {
         ControlCmd::Pd(pd) => match *pd {

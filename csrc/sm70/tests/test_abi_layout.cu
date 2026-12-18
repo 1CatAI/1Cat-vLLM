@@ -17,8 +17,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20302u,
-                "expected 1CatRT 2.0.0 ABI 20302");
+  static_assert(ONECAT_ABI_VERSION == 20303u,
+                "expected 1CatRT 2.0.0 ABI 20303");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -114,8 +114,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 130u) {
-    std::fprintf(stderr, "[FAIL] expected 130 guarded ABI structs, got %zu\n",
+  if (num_structs != 140u) {
+    std::fprintf(stderr, "[FAIL] expected 140 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -151,6 +151,16 @@ int main() {
       "OnecatMlaDcpInt8AttnDesc",
       "OnecatMlaDcpCombineDesc",
       "OnecatKvBlockTransferDesc",
+      "OnecatMoeMxfp4LatentDesc",
+      "OnecatDcpTokenSparseMqaDesc",
+      "OnecatGdpStepDesc",
+      "OnecatWideResDesc",
+      "OnecatMoeSigmoidTopkDesc",
+      "OnecatLayerNormDesc",
+      "OnecatDsaIndexerPrepDesc",
+      "OnecatDcpMqaKvWriteDesc",
+      "OnecatCommWideResDesc",
+      "OnecatCommMoeRouteSumRmsNormDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {
@@ -171,9 +181,20 @@ int main() {
                     offsetof(OnecatMoeSkinnyW2Desc, top_k),
                 "OnecatMoeSkinnyW2Desc::num_experts must follow top_k");
   static_assert(sizeof(OnecatCommRmsNormDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCommWideResDesc) == 112, "OnecatCommWideResDesc size");
+  static_assert(sizeof(OnecatCommMoeRouteSumRmsNormDesc) == 64,
+                "OnecatCommMoeRouteSumRmsNormDesc size");
   static_assert(sizeof(OnecatPagedAttnDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatGemmNvfp4Desc) > 0, "empty desc");
   static_assert(sizeof(OnecatMoeFusedDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeMxfp4LatentDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDcpTokenSparseMqaDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatGdpStepDesc) == 208, "OnecatGdpStepDesc size");
+  static_assert(sizeof(OnecatWideResDesc) == 120, "OnecatWideResDesc size");
+  static_assert(sizeof(OnecatMoeSigmoidTopkDesc) == 80, "OnecatMoeSigmoidTopkDesc size");
+  static_assert(sizeof(OnecatLayerNormDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDsaIndexerPrepDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDcpMqaKvWriteDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatRmsNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatSpecMarkovDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatGdnStepDesc) > 0, "empty desc");

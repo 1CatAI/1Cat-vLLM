@@ -254,6 +254,14 @@ typedef struct OnecatGemmFp16M8PackedDesc {
   int32_t tile;
   int32_t warps;
   float alpha;
+  float beta;              // 0.0 = overwrite C; != 0.0 = accumulate into FP16 C
+  float clamp_limit;       // >0: Clamped-ReLU^2; <0: ReLU^2; 0: linear
+  int32_t a_row_stride;    // Row stride of A in FP16 elems (0 = contiguous k)
+  int32_t out_fp32;        // Non-zero: write FP32 output (single linear c)
+  const void* a1;          // Optional 2nd input [M, k1] for K-concat weight (NULL = single A)
+  int32_t k0;              // Columns of `a` (mult of 16; 0 when a1 == NULL)
+  int32_t k1;              // Columns of `a1` (mult of 16; 0 when a1 == NULL)
+  int32_t a1_row_stride;   // Row stride of `a1` in FP16 elems (0 = contiguous k1)
 } OnecatGemmFp16M8PackedDesc;
 
 OnecatStatus onecat_gemm_fp16_m8_packed(const OnecatGemmFp16M8PackedDesc* desc,

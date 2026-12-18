@@ -9,6 +9,7 @@ use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
+const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
 
 /// Declarative execution capabilities and policy invariants for a [`ModelFamily`].
 ///
@@ -114,6 +115,19 @@ impl ModelFamily {
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
+            },
+            Self::Mistral5 => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: true,
+                uses_physical_kv_positions: false,
+                supports_decode_graph_with_rope_deltas: true,
+                supports_pipeline_parallel: false,
+                has_non_gdn_recurrent_prefix_state: false,
+                extra_eos_token_ids: MISTRAL5_EXTRA_EOS,
+                uses_deepseek_prompt_format: false,
+                bos_prefix: Some("<s>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
             },
@@ -345,12 +359,23 @@ mod tests {
         assert!(!g4.uses_physical_kv_positions);
         assert!(g4.supports_decode_graph_with_rope_deltas);
 
+        let m5 = ModelFamily::Mistral5.capabilities();
+        assert!(m5.supports_dynamic_k);
+        assert!(m5.supports_decode_lookahead);
+        assert!(!m5.uses_physical_kv_positions);
+        assert!(m5.supports_decode_graph_with_rope_deltas);
+        assert!(!m5.supports_pipeline_parallel);
+        assert_eq!(m5.extra_eos_token_ids, &[2]);
+        assert_eq!(m5.bos_prefix, Some("<s>"));
+        assert!(m5.supports_l2_hicache);
+
         // Only the fixed-layout MLA family cannot select its KV codec or offload KV to host L2.
         for family in [
             ModelFamily::Qwen35Dense,
             ModelFamily::Gemma4,
             ModelFamily::Qwen4Moe,
             ModelFamily::Inkling2,
+            ModelFamily::Mistral5,
         ] {
             assert_eq!(family.fixed_kv_codec(), None);
             assert!(family.supports_l2_hicache());
@@ -389,6 +414,7 @@ mod tests {
             ModelFamily::Qwen4Moe,
             ModelFamily::Inkling2,
             ModelFamily::Gemma4,
+            ModelFamily::Mistral5,
         ];
         let codecs = [
             KvCodecKind::Fp16,
@@ -426,6 +452,7 @@ mod tests {
             ModelFamily::Qwen4Moe,
             ModelFamily::Inkling2,
             ModelFamily::Gemma4,
+            ModelFamily::Mistral5,
         ] {
             assert_eq!(family.resolve_hicache_cpu_gb(2.5), (2.5, None));
         }
@@ -453,6 +480,13 @@ mod tests {
         assert!(matches!(
             ModelFamily::Gemma4.format_prompt("<bos>Hello world"),
             Cow::Borrowed("<bos>Hello world")
+        ));
+
+        let m5_raw = ModelFamily::Mistral5.format_prompt(raw);
+        assert_eq!(m5_raw.as_ref(), "<s>Hello world");
+        assert!(matches!(
+            ModelFamily::Mistral5.format_prompt("<s>Hello world"),
+            Cow::Borrowed("<s>Hello world")
         ));
     }
 }

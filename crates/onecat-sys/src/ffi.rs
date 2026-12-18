@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20302;
+pub const ONECAT_ABI_VERSION: u32 = 20303;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -99,6 +99,7 @@ pub enum OnecatMoeActivation {
     #[default]
     ONECAT_MOE_ACT_SWIGLU = 0,
     ONECAT_MOE_ACT_GEGLU = 1,
+    ONECAT_MOE_ACT_CLAMPED_RELU2 = 2,
 }
 
 #[repr(C)]
@@ -316,6 +317,84 @@ impl Default for OnecatCommRmsNormDesc {
             eps: 0.0,
             gemma_style: false,
             recv_only: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCommWideResDesc {
+    pub streams_in: *const c_void,
+    pub streams_out: *mut c_void,
+    pub update_partial: *const c_void,
+    pub write_logit: *const f32,
+    pub retention_logit: *const f32,
+    pub read_logit1: *const f32,
+    pub norm_weight1: *const c_void,
+    pub out1: *mut c_void,
+    pub read_logit2: *const f32,
+    pub norm_weight2: *const c_void,
+    pub out2: *mut c_void,
+    pub num_tokens: i32,
+    pub num_streams: i32,
+    pub hidden_size: i32,
+    pub max_forget: f32,
+    pub eps1: f32,
+    pub eps2: f32,
+}
+
+impl Default for OnecatCommWideResDesc {
+    fn default() -> Self {
+        Self {
+            streams_in: std::ptr::null(),
+            streams_out: std::ptr::null_mut(),
+            update_partial: std::ptr::null(),
+            write_logit: std::ptr::null(),
+            retention_logit: std::ptr::null(),
+            read_logit1: std::ptr::null(),
+            norm_weight1: std::ptr::null(),
+            out1: std::ptr::null_mut(),
+            read_logit2: std::ptr::null(),
+            norm_weight2: std::ptr::null(),
+            out2: std::ptr::null_mut(),
+            num_tokens: 0,
+            num_streams: 0,
+            hidden_size: 0,
+            max_forget: 0.0,
+            eps1: 0.0,
+            eps2: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCommMoeRouteSumRmsNormDesc {
+    pub down_f32: *const f32,
+    pub expert_ids: *const i32,
+    pub expert_weights: *const f32,
+    pub norm_weight: *const c_void,
+    pub output: *mut c_void,
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+}
+
+impl Default for OnecatCommMoeRouteSumRmsNormDesc {
+    fn default() -> Self {
+        Self {
+            down_f32: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            expert_weights: std::ptr::null(),
+            norm_weight: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            num_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+            hidden_size: 0,
+            eps: 0.0,
         }
     }
 }
@@ -733,6 +812,14 @@ pub struct OnecatGemmFp16M8PackedDesc {
     pub tile: i32,
     pub warps: i32,
     pub alpha: f32,
+    pub beta: f32,
+    pub clamp_limit: f32,
+    pub a_row_stride: i32,
+    pub out_fp32: i32,
+    pub a1: *const c_void,
+    pub k0: i32,
+    pub k1: i32,
+    pub a1_row_stride: i32,
 }
 
 impl Default for OnecatGemmFp16M8PackedDesc {
@@ -750,6 +837,14 @@ impl Default for OnecatGemmFp16M8PackedDesc {
             tile: 0,
             warps: 0,
             alpha: 0.0,
+            beta: 0.0,
+            clamp_limit: 0.0,
+            a_row_stride: 0,
+            out_fp32: 0,
+            a1: std::ptr::null(),
+            k0: 0,
+            k1: 0,
+            a1_row_stride: 0,
         }
     }
 }
@@ -3274,6 +3369,70 @@ impl Default for OnecatMoeMxfp4ForwardDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeMxfp4LatentDesc {
+    pub hidden_states: *const c_void,
+    pub w1_qcodes: *const c_void,
+    pub w1_qscales: *const c_void,
+    pub w1_gscales: *const f32,
+    pub w2_qcodes: *const c_void,
+    pub w2_qscales: *const c_void,
+    pub w2_gscales: *const f32,
+    pub expert_ids: *const i32,
+    pub expert_weights: *const f32,
+    pub output: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub clamp_limit: f32,
+    pub scale_mode: i32,
+    pub out_fp32: bool,
+    pub defer_route_sum: bool,
+    pub router_logits_fp32: *const f32,
+    pub router_biases: *const f32,
+    pub out_expert_ids: *mut i32,
+    pub out_expert_weights: *mut f32,
+    pub routed_scale: f32,
+}
+
+impl Default for OnecatMoeMxfp4LatentDesc {
+    fn default() -> Self {
+        Self {
+            hidden_states: std::ptr::null(),
+            w1_qcodes: std::ptr::null(),
+            w1_qscales: std::ptr::null(),
+            w1_gscales: std::ptr::null(),
+            w2_qcodes: std::ptr::null(),
+            w2_qscales: std::ptr::null(),
+            w2_gscales: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            expert_weights: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            clamp_limit: 0.0,
+            scale_mode: 0,
+            out_fp32: false,
+            defer_route_sum: false,
+            router_logits_fp32: std::ptr::null(),
+            router_biases: std::ptr::null(),
+            out_expert_ids: std::ptr::null_mut(),
+            out_expert_weights: std::ptr::null_mut(),
+            routed_scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeRouterSqrtSpDesc {
     pub logits_fp32: *const f32,
     pub x_fp16: *const c_void,
@@ -5330,6 +5489,386 @@ impl Default for OnecatMlaDcpCombineDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatDcpTokenSparseMqaDesc {
+    pub q: *const c_void,
+    pub k_cache: *const c_void,
+    pub v_cache: *const c_void,
+    pub k_scales: *const f32,
+    pub v_scales: *const f32,
+    pub block_table: *const i32,
+    pub topk_tokens: *const i32,
+    pub token_to_seq: *const i32,
+    pub seq_lens: *const i32,
+    pub query_positions: *const i32,
+    pub out_local: *mut c_void,
+    pub lse_local: *mut f32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub peer_stride_bytes: i64,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub max_q_len: i32,
+    pub top_k: i32,
+    pub topk_stride: i32,
+    pub max_blocks_per_seq: i32,
+    pub num_q_heads: i32,
+    pub num_kv_heads: i32,
+    pub head_dim: i32,
+    pub block_size: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub q_is_ag_layout: i32,
+    pub softmax_scale: f32,
+    pub kv_codec: OnecatKvCodec,
+}
+
+impl Default for OnecatDcpTokenSparseMqaDesc {
+    fn default() -> Self {
+        Self {
+            q: std::ptr::null(),
+            k_cache: std::ptr::null(),
+            v_cache: std::ptr::null(),
+            k_scales: std::ptr::null(),
+            v_scales: std::ptr::null(),
+            block_table: std::ptr::null(),
+            topk_tokens: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            seq_lens: std::ptr::null(),
+            query_positions: std::ptr::null(),
+            out_local: std::ptr::null_mut(),
+            lse_local: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            peer_stride_bytes: 0,
+            num_seqs: 0,
+            num_tokens: 0,
+            max_q_len: 0,
+            top_k: 0,
+            topk_stride: 0,
+            max_blocks_per_seq: 0,
+            num_q_heads: 0,
+            num_kv_heads: 1,
+            head_dim: 256,
+            block_size: 16,
+            dcp_size: 1,
+            dcp_rank: 0,
+            virtual_dummy_block: -1,
+            phys_dummy_block: -1,
+            q_is_ag_layout: 0,
+            softmax_scale: 0.0,
+            kv_codec: OnecatKvCodec::ONECAT_KV_FP16,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatGdpStepDesc {
+    pub qkv_raw: *const c_void,
+    pub gate_z: *const c_void,
+    pub decay_raw: *const c_void,
+    pub beta_raw: *const c_void,
+    pub conv_weight: *const c_void,
+    pub conv_bias: *const c_void,
+    pub a_log: *const c_void,
+    pub dt_bias: *const c_void,
+    pub o_norm_weight: *const c_void,
+    pub conv_state: *mut c_void,
+    pub ssm_state: *mut c_void,
+    pub state_slots: *const i32,
+    pub out_state_slots: *const i32,
+    pub query_start_loc: *const i32,
+    pub qkv_conv_scratch: *mut c_void,
+    pub o_f32_scratch: *mut f32,
+    pub output: *mut c_void,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub num_k_heads: i32,
+    pub num_v_heads: i32,
+    pub k_head_dim: i32,
+    pub v_head_dim: i32,
+    pub householder_rank: i32,
+    pub conv_kernel: i32,
+    pub qkv_row_stride: i32,
+    pub z_row_stride: i32,
+    pub decay_row_stride: i32,
+    pub beta_row_stride: i32,
+    pub out_row_stride: i32,
+    pub rms_eps: f32,
+    pub qk_l2_eps: f32,
+    pub decay_lower_bound: f32,
+    pub dt_bias_fp32: bool,
+    pub norm_before_gate: bool,
+    pub per_channel_norm_weight: bool,
+}
+
+impl Default for OnecatGdpStepDesc {
+    fn default() -> Self {
+        Self {
+            qkv_raw: std::ptr::null(),
+            gate_z: std::ptr::null(),
+            decay_raw: std::ptr::null(),
+            beta_raw: std::ptr::null(),
+            conv_weight: std::ptr::null(),
+            conv_bias: std::ptr::null(),
+            a_log: std::ptr::null(),
+            dt_bias: std::ptr::null(),
+            o_norm_weight: std::ptr::null(),
+            conv_state: std::ptr::null_mut(),
+            ssm_state: std::ptr::null_mut(),
+            state_slots: std::ptr::null(),
+            out_state_slots: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            qkv_conv_scratch: std::ptr::null_mut(),
+            o_f32_scratch: std::ptr::null_mut(),
+            output: std::ptr::null_mut(),
+            num_seqs: 0,
+            num_tokens: 0,
+            num_k_heads: 0,
+            num_v_heads: 0,
+            k_head_dim: 128,
+            v_head_dim: 64,
+            householder_rank: 3,
+            conv_kernel: 4,
+            qkv_row_stride: 0,
+            z_row_stride: 0,
+            decay_row_stride: 0,
+            beta_row_stride: 0,
+            out_row_stride: 0,
+            rms_eps: 1e-5,
+            qk_l2_eps: 1e-6,
+            decay_lower_bound: 0.0,
+            dt_bias_fp32: true,
+            norm_before_gate: false,
+            per_channel_norm_weight: true,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatWideResDesc {
+    pub streams_in: *const c_void,
+    pub streams_out: *mut c_void,
+    pub update: *const c_void,
+    pub extra_update: *const c_void,
+    pub write_logit: *const f32,
+    pub retention_logit: *const f32,
+    pub read_logit1: *const f32,
+    pub norm_weight1: *const c_void,
+    pub out1: *mut c_void,
+    pub read_logit2: *const f32,
+    pub norm_weight2: *const c_void,
+    pub out2: *mut c_void,
+    pub num_tokens: i32,
+    pub num_streams: i32,
+    pub hidden_size: i32,
+    pub max_forget: f32,
+    pub eps1: f32,
+    pub eps2: f32,
+}
+
+impl Default for OnecatWideResDesc {
+    fn default() -> Self {
+        Self {
+            streams_in: std::ptr::null(),
+            streams_out: std::ptr::null_mut(),
+            update: std::ptr::null(),
+            extra_update: std::ptr::null(),
+            write_logit: std::ptr::null(),
+            retention_logit: std::ptr::null(),
+            read_logit1: std::ptr::null(),
+            norm_weight1: std::ptr::null(),
+            out1: std::ptr::null_mut(),
+            read_logit2: std::ptr::null(),
+            norm_weight2: std::ptr::null(),
+            out2: std::ptr::null_mut(),
+            num_tokens: 0,
+            num_streams: 3,
+            hidden_size: 0,
+            max_forget: 0.1,
+            eps1: 1e-5,
+            eps2: 1e-5,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeSigmoidTopkDesc {
+    pub hidden_fp16: *const c_void,
+    pub gate_weight_fp16: *const c_void,
+    pub logits_fp32: *const f32,
+    pub router_biases: *const f32,
+    pub logits_scratch: *mut f32,
+    pub out_topk_ids: *mut i32,
+    pub out_topk_weights: *mut f32,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub routed_scale: f32,
+    pub bias_on_logits: bool,
+}
+
+impl Default for OnecatMoeSigmoidTopkDesc {
+    fn default() -> Self {
+        Self {
+            hidden_fp16: std::ptr::null(),
+            gate_weight_fp16: std::ptr::null(),
+            logits_fp32: std::ptr::null(),
+            router_biases: std::ptr::null(),
+            logits_scratch: std::ptr::null_mut(),
+            out_topk_ids: std::ptr::null_mut(),
+            out_topk_weights: std::ptr::null_mut(),
+            num_tokens: 0,
+            hidden_size: 0,
+            num_experts: 0,
+            top_k: 0,
+            routed_scale: 1.0,
+            bias_on_logits: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatLayerNormDesc {
+    pub input: *const c_void,
+    pub weight: *const c_void,
+    pub bias: *const c_void,
+    pub output: *mut c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+}
+
+impl Default for OnecatLayerNormDesc {
+    fn default() -> Self {
+        Self {
+            input: std::ptr::null(),
+            weight: std::ptr::null(),
+            bias: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            num_tokens: 0,
+            hidden_size: 0,
+            eps: 1e-6,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDsaIndexerPrepDesc {
+    pub k_raw_fp16: *const c_void,
+    pub k_norm_weight_fp16: *const c_void,
+    pub k_norm_bias_fp16: *const c_void,
+    pub weights_raw_fp16: *const c_void,
+    pub k_cache_i8: *mut c_void,
+    pub k_scales_fp32: *mut f32,
+    pub q_weights_out_fp32: *mut f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub num_tokens: i32,
+    pub idx_heads: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub norm_eps: f32,
+    pub weights_scale: f32,
+}
+
+impl Default for OnecatDsaIndexerPrepDesc {
+    fn default() -> Self {
+        Self {
+            k_raw_fp16: std::ptr::null(),
+            k_norm_weight_fp16: std::ptr::null(),
+            k_norm_bias_fp16: std::ptr::null(),
+            weights_raw_fp16: std::ptr::null(),
+            k_cache_i8: std::ptr::null_mut(),
+            k_scales_fp32: std::ptr::null_mut(),
+            q_weights_out_fp32: std::ptr::null_mut(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            num_tokens: 0,
+            idx_heads: 4,
+            max_blocks_per_seq: 0,
+            block_size: 16,
+            dcp_size: 1,
+            dcp_rank: 0,
+            virtual_dummy_block: -1,
+            phys_dummy_block: -1,
+            norm_eps: 1e-6,
+            weights_scale: 1.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDcpMqaKvWriteDesc {
+    pub k_src_fp16: *const c_void,
+    pub v_src_fp16: *const c_void,
+    pub k_cache: *mut c_void,
+    pub v_cache: *mut c_void,
+    pub k_scales: *mut f32,
+    pub v_scales: *mut f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub num_tokens: i32,
+    pub k_row_stride: i32,
+    pub v_row_stride: i32,
+    pub num_kv_heads: i32,
+    pub head_dim: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub kv_codec: i32,
+    pub fp8_amax_floor: f32,
+}
+
+impl Default for OnecatDcpMqaKvWriteDesc {
+    fn default() -> Self {
+        Self {
+            k_src_fp16: std::ptr::null(),
+            v_src_fp16: std::ptr::null(),
+            k_cache: std::ptr::null_mut(),
+            v_cache: std::ptr::null_mut(),
+            k_scales: std::ptr::null_mut(),
+            v_scales: std::ptr::null_mut(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            num_tokens: 0,
+            k_row_stride: 0,
+            v_row_stride: 0,
+            num_kv_heads: 1,
+            head_dim: 256,
+            max_blocks_per_seq: 0,
+            block_size: 16,
+            dcp_size: 1,
+            dcp_rank: 0,
+            virtual_dummy_block: -1,
+            phys_dummy_block: -1,
+            kv_codec: 0,
+            fp8_amax_floor: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatKvBlockTransferDesc {
     pub cache_bytes: *mut c_void,
     pub linear_bytes: *mut c_void,
@@ -5841,6 +6380,16 @@ unsafe extern "C" {
     pub fn onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommWideResDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommMoeRouteSumRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_top1x_argmax(
@@ -6770,6 +7319,54 @@ unsafe extern "C" {
         desc: *const OnecatMlaDcpCombineDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_dcp_token_sparse_mqa(
+        desc: *const OnecatDcpTokenSparseMqaDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_layernorm_fp16(
+        desc: *const OnecatLayerNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dsa_indexer_prep_int8(
+        desc: *const OnecatDsaIndexerPrepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dcp_mqa_kv_write(
+        desc: *const OnecatDcpMqaKvWriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gdp_forward(
+        sess: OnecatSession,
+        desc: *const OnecatGdpStepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_wide_res_init_fp16(
+        hidden_in: *const c_void,
+        streams_out: *mut c_void,
+        num_tokens: i32,
+        num_streams: i32,
+        hidden_size: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_wide_res_write_read_rmsnorm_fp16(
+        desc: *const OnecatWideResDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_clamped_relu2_fp16(
+        input: *const c_void,
+        output: *mut c_void,
+        numel: i64,
+        clamp_scale: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_sigmoid_bias_topk_fp32(
+        desc: *const OnecatMoeSigmoidTopkDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_gate_sigmoid_bias_topk_fp16(
+        desc: *const OnecatMoeSigmoidTopkDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 
     // --- ops_moe.h ---
     pub fn onecat_moe_router_topk(
@@ -6901,6 +7498,10 @@ unsafe extern "C" {
     pub fn onecat_moe_dense_softcap_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeDenseSoftcapDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_mxfp4_qpn_latent_forward(
+        desc: *const OnecatMoeMxfp4LatentDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
 

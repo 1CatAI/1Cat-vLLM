@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpRoundInput, MtpSyncInput};
-use tokenizers::Tokenizer;
 use tracing::warn;
 
 use crate::request::{
     FinishReason, GenerateRequest, TokenLogprobInfo, TokenMaskProvider, TokenOutput,
 };
+use crate::tokenizer::TokenizerDecode;
 
 use super::detokenizer::{DeferredToken, emit_deferred_token};
 use super::{
@@ -594,7 +594,11 @@ impl ContinuousScheduler {
     }
 
     /// Detokenizes and emits previously staged tokens to client SSE channels.
-    pub fn flush_emissions(&mut self, emissions: Vec<DeferredToken>, tokenizer: &Tokenizer) {
+    pub fn flush_emissions<T: TokenizerDecode + ?Sized>(
+        &mut self,
+        emissions: Vec<DeferredToken>,
+        tokenizer: &T,
+    ) {
         for item in emissions {
             let finished = match self.detok_states.get_mut(&item.seq_id) {
                 Some(detok) => emit_deferred_token(detok, &item, tokenizer),
@@ -607,22 +611,22 @@ impl ContinuousScheduler {
     }
 
     /// Commits sampled tokens synchronously and frees finished sequences.
-    pub fn commit_step(
+    pub fn commit_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         sampled_tokens: &[i32],
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         self.commit_step_with_logprobs(scheduled, sampled_tokens, None, tokenizer)
     }
 
     /// Synchronous standard commit with optional per-sequence GPU logprob metadata.
-    pub fn commit_step_with_logprobs(
+    pub fn commit_step_with_logprobs<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         sampled_tokens: &[i32],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         let (mut stats, deferred) =
             self.commit_step_fast_with_logprobs(scheduled, sampled_tokens, logprobs);
@@ -650,13 +654,13 @@ impl ContinuousScheduler {
 
     /// Commits synchronized multi-token speculative outputs (e.g. PP4 DSpark5 returning 1..=6
     /// accepted tokens per sequence in one batched round).
-    pub fn commit_pp_spec_step(
+    pub fn commit_pp_spec_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
         is_dspark_round: bool,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
         let mut finished_ids = Vec::new();
@@ -978,13 +982,13 @@ impl ContinuousScheduler {
     }
 
     /// Synchronous MTP round commit.
-    pub fn commit_mtp_round(
+    pub fn commit_mtp_round<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledMtpRound,
         drafts: &[i32],
         verify: &[i32],
         bucket_size: Option<usize>,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> (StepCommitStats, Option<MtpSyncInput>) {
         self.commit_mtp_round_with_counts(
             scheduled,
@@ -999,7 +1003,7 @@ impl ContinuousScheduler {
 
     /// Synchronous MTP/DFlash2 commit supporting GPU stochastic rejection counts + logprobs.
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_mtp_round_with_counts(
+    pub fn commit_mtp_round_with_counts<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledMtpRound,
         drafts: &[i32],
@@ -1007,7 +1011,7 @@ impl ContinuousScheduler {
         accepted_counts: Option<&[i32]>,
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
         bucket_size: Option<usize>,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> (StepCommitStats, Option<MtpSyncInput>) {
         if !scheduled.has_stop_strings {
             let (stats, sync_input, deferred) = self.commit_mtp_round_fast_with_counts(

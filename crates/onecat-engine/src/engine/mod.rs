@@ -29,7 +29,6 @@ use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_versi
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
 };
-use tokenizers::Tokenizer;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
@@ -39,6 +38,7 @@ use crate::request::{
     VisionImageInput,
 };
 use crate::scheduler::ContinuousScheduler;
+use crate::tokenizer::OnecatTokenizer;
 
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
@@ -87,7 +87,7 @@ pub struct OnecatEngine {
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
     startup: StartupBreakdown,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<OnecatTokenizer>,
     eos_token_ids: Vec<i32>,
     shared: Arc<SharedState>,
     pd_orchestrator: Arc<PdOrchestrator>,
@@ -135,20 +135,13 @@ impl OnecatEngine {
         plan.print_manifest();
         info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
 
-        let tok_path = [
-            config.model_path.join("tokenizer.json"),
-            config.pack_dir.join("tokenizer.json"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| config.model_path.join("tokenizer.json"));
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");
         }
-        let tokenizer = Arc::new(
-            Tokenizer::from_file(&tok_path)
-                .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?,
-        );
+        let tokenizer = Arc::new(OnecatTokenizer::from_model_dirs(
+            &config.model_path,
+            &config.pack_dir,
+        )?);
 
         let mut eos_token_ids = model_cfg.eos_token_ids.clone();
         for &id in model_cfg.family.extra_eos_token_ids() {
@@ -443,11 +436,8 @@ impl OnecatEngine {
     }
 
     pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
-        let enc = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
-        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+        let ids = self.tokenizer.encode_prompt(text)?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
     pub fn eos_token_ids(&self) -> &[i32] {
@@ -469,11 +459,8 @@ impl OnecatEngine {
 
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         let formatted = self.model_cfg.family.format_prompt(text);
-        let enc = self
-            .tokenizer
-            .encode(formatted.as_ref(), false)
-            .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
-        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+        let ids = self.tokenizer.encode_prompt(formatted.as_ref())?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
     pub fn decode(&self, token_ids: &[i32]) -> Result<String> {
@@ -482,9 +469,7 @@ impl OnecatEngine {
             .filter(|&&t| t >= 0)
             .map(|&t| t as u32)
             .collect();
-        self.tokenizer
-            .decode(&ids, true)
-            .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {e}"))
+        self.tokenizer.decode(&ids, true)
     }
 
     pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
@@ -493,9 +478,7 @@ impl OnecatEngine {
             .filter(|&&t| t >= 0)
             .map(|&t| t as u32)
             .collect();
-        self.tokenizer
-            .decode(&ids, false)
-            .map_err(|e| anyhow::anyhow!("tokenizer raw decode failed: {e}"))
+        self.tokenizer.decode(&ids, false)
     }
 
     pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {

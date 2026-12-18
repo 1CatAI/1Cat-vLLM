@@ -2,110 +2,230 @@
 // 1Cat-vLLM 2.0.0 — L2 SM70 Coalesced HMMA884, Multi-5 & Packed M8 FP16 GEMM.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "fp16_gemm_common.cuh"
 #include "fp8_gemm_common.cuh"
 
 namespace {
 
 using onecat::sm70::check_cublas;
 using onecat::sm70::check_kernel_launch;
+using onecat::sm70::fp16_detail::ensure_max_shared_carveout;
+using onecat::sm70::fp16_detail::hmma_k16_smem_step;
+using onecat::sm70::fp16_detail::hmma_k8_smem_step;
 using onecat::sm70::fp8_detail::PackConcatPod;
 using onecat::sm70::fp8_detail::SplitOutPod;
 
 // ============================================================================
-// 4. SM70 Coalesced BK=64 Double-Buffered HMMA884 FP16 GEMM (1 <= M <= 8)
-//    Zero extra VRAM (reads row-major weight [N, K] with 100% coalesced 128B
-//    bursts: 8 threads/row x uint4 -> 770+ GB/s on V100 HBM2), lmem == 0.
+// 4. SM70 Coalesced BK=128 Double-Buffered HMMA884 FP16 GEMM (1 <= M <= 8)
+//    Zero extra VRAM (reads row-major weight [N, K] with 100% coalesced 256B
+//    bursts: 16 threads/row x uint4, 8 warps/CTA = 32 warps/SM), lmem == 0.
 // ============================================================================
 
-// M <= 8, large N (e.g. lm_head N=62080): TileN=32, BK=64, 2-stage prefetch.
-// 8 threads/row * 16B = 128B coalesced HBM2 bursts -> 770 GB/s (330 us).
-__global__ __launch_bounds__(128, 4) void fp16_bk64_n32_m8_kernel(
+// M <= 8, wide N (lm_head N>=4096 or medium-wide N in (1024, 2048] with
+// deterministic Split-K): TileN=32, BK=128 (with exact K%128==64 tail),
+// 8 warps = 256 threads/CTA, 2-stage prefetch, XOR-swizzled 20.0 KiB SMEM
+// (zero bank conflicts on STS.128 & LDS.128, 4 CTAs/SM w/ MaxShared), lmem=0.
+template <bool kSplitK>
+__global__ __launch_bounds__(256, kSplitK ? 3 : 4) void fp16_bk128_n32_m8_kernel(
     const half* __restrict__ a, const half* __restrict__ b,
-    half* __restrict__ c, int m, int n, int k, float alpha) {
-  constexpr int kLd = 72;  // 64 + 8 skew = bank-free
-  __shared__ __align__(16) half sb[2][32][kLd];
-  __shared__ __align__(16) half sa[2][8][kLd];
-  __shared__ float sred[4][8][32];
+    half* __restrict__ c, float* __restrict__ splitk_partial,
+    unsigned int* __restrict__ splitk_done, int m, int n, int k, float alpha,
+    float beta) {
+  // 20,480 B (1280 uint4): [0..511] sb0, [512..1023] sb1, [1024..1151] sa0,
+  // [1152..1279] sa1. Epilogue aliases sred[8][8][32] at [0..511] and
+  // s_last_flag at [512] after __syncthreads().
+  __shared__ __align__(16) uint4 smem_u4[1280];
 
-  const int tid = threadIdx.x;
+  const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const int tile = static_cast<int>(blockIdx.x);
+  const int kz = kSplitK ? static_cast<int>(blockIdx.z) : 0;
+  const int split_k = kSplitK ? static_cast<int>(gridDim.z) : 1;
+
+  const int total_128 = k >> 7;
+  const int st_begin = kSplitK ? ((total_128 * kz) / split_k) : 0;
+  const int st_end = kSplitK ? ((total_128 * (kz + 1)) / split_k) : total_128;
+  const int n_steps = st_end - st_begin;
+  const bool do_tail64 = ((k & 64) != 0) && (!kSplitK || (kz == split_k - 1));
+
+  const int b_r0 = tid >> 4;
+  const int b_u4 = tid & 15;
+  const int b_c8 = b_u4 << 3;
+  const int b_swz = (b_r0 & 7) ^ ((b_r0 & 8) >> 1);
+  const int wr_b0 = (b_r0 << 4) | (b_u4 ^ b_swz);
+  const int wr_a = (b_r0 << 4) | (b_u4 ^ b_r0);
+
   const int quad = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int col = quad * 8 + r;
-  const int b_r0 = tid >> 3;
-  const int b_c8 = (tid & 7) * 8;
-  const int n_steps = k >> 6;  // K / 64
+  const int col = (quad << 3) | r;
+  const int col_swz = r ^ ((quad & 1) << 2);
+  const int kw_u4 = warp << 1;
+  const int rd_b0 = (col << 4) | (kw_u4 ^ col_swz);
+  const int rd_a0 = (r << 4) | (kw_u4 ^ r);
 
-  // Stage step 0
-  *reinterpret_cast<uint4*>(&sb[0][b_r0][b_c8]) = __ldcs(
-      reinterpret_cast<const uint4*>(
-          b + static_cast<size_t>(tile * 32 + b_r0) * k + b_c8));
-  *reinterpret_cast<uint4*>(&sb[0][b_r0 + 16][b_c8]) = __ldcs(
-      reinterpret_cast<const uint4*>(
-          b + static_cast<size_t>(tile * 32 + b_r0 + 16) * k + b_c8));
-  if (tid < 64) {
-    const uint4 av =
-        (b_r0 < m)
-            ? __ldg(reinterpret_cast<const uint4*>(
-                  a + static_cast<size_t>(b_r0) * k + b_c8))
-            : make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&sa[0][b_r0][b_c8]) = av;
+  const size_t k_start = static_cast<size_t>(st_begin) * 128 + b_c8;
+  const half* b_ptr0 = b + static_cast<size_t>(tile * 32 + b_r0) * k + k_start;
+  const half* b_ptr1 = b_ptr0 + static_cast<size_t>(16) * k;
+  const half* a_ptr = (tid < 128 && b_r0 < m)
+                          ? (a + static_cast<size_t>(b_r0) * k + k_start)
+                          : nullptr;
+
+  if (tid < 128 && b_r0 >= m) {
+    smem_u4[1024 + wr_a] = make_uint4(0u, 0u, 0u, 0u);
+    smem_u4[1152 + wr_a] = make_uint4(0u, 0u, 0u, 0u);
+  }
+  if (n_steps > 0) {
+    smem_u4[wr_b0] = __ldcs(reinterpret_cast<const uint4*>(b_ptr0));
+    smem_u4[wr_b0 + 256] = __ldcs(reinterpret_cast<const uint4*>(b_ptr1));
+    if (a_ptr != nullptr) {
+      smem_u4[1024 + wr_a] = __ldg(reinterpret_cast<const uint4*>(a_ptr));
+    }
   }
   __syncthreads();
 
-  float acc[8] = {};
-  int cur = 0;
-  const int kw = warp * 16;
-  for (int st = 0; st < n_steps; ++st) {
-    uint4 nb0, nb1, na;
-    if (st + 1 < n_steps) {
-      const int kb = (st + 1) * 64;
-      nb0 = __ldcs(reinterpret_cast<const uint4*>(
-          b + static_cast<size_t>(tile * 32 + b_r0) * k + kb + b_c8));
-      nb1 = __ldcs(reinterpret_cast<const uint4*>(
-          b + static_cast<size_t>(tile * 32 + b_r0 + 16) * k + kb + b_c8));
-      if (tid < 64) {
-        na = (b_r0 < m)
-                 ? __ldg(reinterpret_cast<const uint4*>(
-                       a + static_cast<size_t>(b_r0) * k + kb + b_c8))
-                 : make_uint4(0, 0, 0, 0);
+  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+  float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+  int sb_cur = 0;
+  int sa_cur = 1024;
+
+  for (int st = 1; st < n_steps; ++st) {
+    b_ptr0 += 128;
+    b_ptr1 += 128;
+    const uint4 nb0 = __ldcs(reinterpret_cast<const uint4*>(b_ptr0));
+    const uint4 nb1 = __ldcs(reinterpret_cast<const uint4*>(b_ptr1));
+    uint4 na = make_uint4(0u, 0u, 0u, 0u);
+    if (a_ptr != nullptr) {
+      a_ptr += 128;
+      na = __ldg(reinterpret_cast<const uint4*>(a_ptr));
+    }
+    hmma_k16_smem_step(smem_u4, sb_cur, sa_cur, rd_b0, rd_a0, c0, c1, c2, c3,
+                       c4, c5, c6, c7);
+    const int sb_nxt = sb_cur ^ 512;
+    const int sa_nxt = sa_cur ^ 128;
+    smem_u4[sb_nxt + wr_b0] = nb0;
+    smem_u4[sb_nxt + wr_b0 + 256] = nb1;
+    if (a_ptr != nullptr) {
+      smem_u4[sa_nxt + wr_a] = na;
+    }
+    __syncthreads();
+    sb_cur = sb_nxt;
+    sa_cur = sa_nxt;
+  }
+
+  if (n_steps > 0) {
+    hmma_k16_smem_step(smem_u4, sb_cur, sa_cur, rd_b0, rd_a0, c0, c1, c2, c3,
+                       c4, c5, c6, c7);
+  }
+
+  if (do_tail64) {
+    const int sb_t = sb_cur ^ 512;
+    const int sa_t = sa_cur ^ 128;
+    const size_t tail_step = (n_steps > 0) ? 128u : 0u;
+    if (b_u4 < 8) {
+      smem_u4[sb_t + wr_b0] =
+          __ldcs(reinterpret_cast<const uint4*>(b_ptr0 + tail_step));
+      smem_u4[sb_t + wr_b0 + 256] =
+          __ldcs(reinterpret_cast<const uint4*>(b_ptr1 + tail_step));
+      if (a_ptr != nullptr) {
+        smem_u4[sa_t + wr_a] =
+            __ldg(reinterpret_cast<const uint4*>(a_ptr + tail_step));
       }
     }
-    const uint4 wlo = *reinterpret_cast<const uint4*>(&sb[cur][col][kw]);
-    const uint4 whi = *reinterpret_cast<const uint4*>(&sb[cur][col][kw + 8]);
-    const uint4 a0 = *reinterpret_cast<const uint4*>(&sa[cur][r][kw]);
-    const uint4 a1 = *reinterpret_cast<const uint4*>(&sa[cur][r][kw + 8]);
-    FP16_MMA_8N8K4(acc, a0.x, a0.y, wlo.x, wlo.y);
-    FP16_MMA_8N8K4(acc, a0.z, a0.w, wlo.z, wlo.w);
-    FP16_MMA_8N8K4(acc, a1.x, a1.y, whi.x, whi.y);
-    FP16_MMA_8N8K4(acc, a1.z, a1.w, whi.z, whi.w);
-    if (st + 1 < n_steps) {
-      const int nxt = cur ^ 1;
-      *reinterpret_cast<uint4*>(&sb[nxt][b_r0][b_c8]) = nb0;
-      *reinterpret_cast<uint4*>(&sb[nxt][b_r0 + 16][b_c8]) = nb1;
-      if (tid < 64) *reinterpret_cast<uint4*>(&sa[nxt][b_r0][b_c8]) = na;
-      __syncthreads();
-      cur = nxt;
+    __syncthreads();
+    if (warp < 4) {
+      hmma_k16_smem_step(smem_u4, sb_t, sa_t, rd_b0, rd_a0, c0, c1, c2, c3, c4,
+                         c5, c6, c7);
     }
   }
 
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-    const int cc =
-        quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-    sred[warp][rr][cc] = acc[i];
-  }
   __syncthreads();
-  for (int idx = tid; idx < m * 32; idx += 128) {
-    const int rr = idx >> 5;
-    const int cc = idx & 31;
-    const float sum = sred[0][rr][cc] + sred[1][rr][cc] + sred[2][rr][cc] +
-                      sred[3][rr][cc];
-    c[static_cast<size_t>(rr) * n + tile * 32 + cc] =
-        __float2half_rn(sum * alpha);
+  auto sred = reinterpret_cast<float (*)[8][32]>(smem_u4);
+  const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
+  const int r_o = r_e | 2;
+  const int col0 = (quad << 3) | (lane & 2);
+  sred[warp][r_e][col0 + 0] = c0;
+  sred[warp][r_e][col0 + 1] = c1;
+  sred[warp][r_o][col0 + 0] = c2;
+  sred[warp][r_o][col0 + 1] = c3;
+  sred[warp][r_e][col0 + 4] = c4;
+  sred[warp][r_e][col0 + 5] = c5;
+  sred[warp][r_o][col0 + 4] = c6;
+  sred[warp][r_o][col0 + 5] = c7;
+  __syncthreads();
+
+  const int elems = m * 32;
+  if constexpr (!kSplitK) {
+    if (tid < elems) {
+      const int rr = tid >> 5;
+      const int cc = tid & 31;
+      const float sum = ((sred[0][rr][cc] + sred[1][rr][cc]) +
+                         (sred[2][rr][cc] + sred[3][rr][cc])) +
+                        ((sred[4][rr][cc] + sred[5][rr][cc]) +
+                         (sred[6][rr][cc] + sred[7][rr][cc]));
+      c[static_cast<size_t>(rr) * n + static_cast<size_t>(tile) * 32 + cc] =
+          __float2half_rn(sum * alpha);
+    }
+  } else {
+    if (split_k == 1) {
+      if (tid < elems) {
+        const int rr = tid >> 5;
+        const int cc = tid & 31;
+        const float sum = ((sred[0][rr][cc] + sred[1][rr][cc]) +
+                           (sred[2][rr][cc] + sred[3][rr][cc])) +
+                          ((sred[4][rr][cc] + sred[5][rr][cc]) +
+                           (sred[6][rr][cc] + sred[7][rr][cc]));
+        const size_t out_idx =
+            static_cast<size_t>(rr) * n + static_cast<size_t>(tile) * 32 + cc;
+        float val = sum * alpha;
+        if (beta != 0.0f) {
+          val = fmaf(beta, __half2float(c[out_idx]), val);
+        }
+        c[out_idx] = __float2half_rn(val);
+      }
+      return;
+    }
+
+    unsigned int* s_last_flag = reinterpret_cast<unsigned int*>(smem_u4 + 512);
+    const size_t tile_base = static_cast<size_t>(tile) *
+                             static_cast<size_t>(split_k) *
+                             static_cast<size_t>(elems);
+    if (tid < elems) {
+      const int rr = tid >> 5;
+      const int cc = tid & 31;
+      const float sum = ((sred[0][rr][cc] + sred[1][rr][cc]) +
+                         (sred[2][rr][cc] + sred[3][rr][cc])) +
+                        ((sred[4][rr][cc] + sred[5][rr][cc]) +
+                         (sred[6][rr][cc] + sred[7][rr][cc]));
+      splitk_partial[tile_base + static_cast<size_t>(kz) * elems + tid] = sum;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+      const unsigned int prev = atomicAdd(&splitk_done[tile], 1u);
+      const bool is_last = (prev == static_cast<unsigned int>(split_k - 1));
+      *s_last_flag = is_last ? 1u : 0u;
+      if (is_last) {
+        splitk_done[tile] = 0u;
+      }
+    }
+    __syncthreads();
+    if (*s_last_flag != 0u && tid < elems) {
+      float tot = 0.0f;
+      for (int s = 0; s < split_k; ++s) {
+        tot += __ldcg(&splitk_partial[tile_base +
+                                      static_cast<size_t>(s) * elems + tid]);
+      }
+      const int rr = tid >> 5;
+      const int cc = tid & 31;
+      const size_t out_idx =
+          static_cast<size_t>(rr) * n + static_cast<size_t>(tile) * 32 + cc;
+      float val = tot * alpha;
+      if (beta != 0.0f) {
+        val = fmaf(beta, __half2float(c[out_idx]), val);
+      }
+      c[out_idx] = __float2half_rn(val);
+    }
   }
 }
 
@@ -312,79 +432,118 @@ __global__ __launch_bounds__(128, 6) void fp16_bk64_n16_m8_kernel(
   }
 }
 
-// M <= 8, small N (N < 512, K%128==0): TileN=8, BK=128, 2-stage prefetch.
-// 16 threads/row * 16B = 256B coalesced bursts, kLd=144 (0 bank conflicts).
-__global__ __launch_bounds__(128, 6) void fp16_bk128_n8_m8_kernel(
+// M <= 8, small-N / wave-balanced zero-Split-K (K%128==0): TileN=8, BK=128,
+// 256B coalesced bursts, XOR-swizzled 8 KiB SMEM (0 bank conflicts on STS.128
+// & LDS.128, 8-12 CTAs/SM -> 32-48 warps/SM), scalar acc (lmem == 0B).
+__global__ __launch_bounds__(128, 8) void fp16_bk128_n8_m8_kernel(
     const half* __restrict__ a, const half* __restrict__ b,
-    half* __restrict__ c, int m, int n, int k, float alpha) {
-  constexpr int kLd = 144;  // 128 + 16: zero bank conflicts on STS.128 & LDS.128
-  __shared__ __align__(16) half sb[2][8][kLd];
-  __shared__ __align__(16) half sa[2][8][kLd];
-  __shared__ float sred[4][8][8];
+    half* __restrict__ c, int m, int n, int k, float alpha, float beta) {
+  // 8,192 B (512 uint4): [0..127] sb0, [128..255] sb1, [256..383] sa0,
+  // [384..511] sa1. Epilogue aliases sred[4][8][8] at [0..63].
+  __shared__ __align__(16) uint4 smem_u4[512];
 
-  const int tid = threadIdx.x;
+  const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const int tile = static_cast<int>(blockIdx.x);
+  const int n_steps = k >> 7;
+
+  const int b_r = tid >> 4;
+  const int b_u4 = tid & 15;
+  const int b_c8 = b_u4 << 3;
+  const int b_swz = ((b_r & 3) << 1) | (b_r >> 2);
+  const int wr_idx = (b_r << 4) | (b_u4 ^ b_swz);
+
   const int q_split = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int b_r = tid >> 4;          // 0..7
-  const int b_c8 = (tid & 15) * 8;   // 0, 8, ..., 120
-  const int n_steps = k >> 7;        // K / 128
+  const int r_swz = ((r & 3) << 1) | (r >> 2);
+  const int kw_u4 = (warp << 2) | q_split;
+  const int rd_idx = (r << 4) | (kw_u4 ^ r_swz);
 
-  *reinterpret_cast<uint4*>(&sb[0][b_r][b_c8]) = __ldcs(
-      reinterpret_cast<const uint4*>(
-          b + static_cast<size_t>(tile * 8 + b_r) * k + b_c8));
-  *reinterpret_cast<uint4*>(&sa[0][b_r][b_c8]) =
-      (b_r < m) ? __ldg(reinterpret_cast<const uint4*>(
-                      a + static_cast<size_t>(b_r) * k + b_c8))
-                : make_uint4(0, 0, 0, 0);
-  __syncthreads();
+  const half* b_ptr = b + static_cast<size_t>(tile * 8 + b_r) * k + b_c8;
+  const half* a_ptr =
+      (b_r < m) ? (a + static_cast<size_t>(b_r) * k + b_c8) : nullptr;
 
-  float acc[8] = {};
-  int cur = 0;
-  const int kw = warp * 32 + q_split * 8;
-  for (int st = 0; st < n_steps; ++st) {
-    uint4 nb, na;
-    if (st + 1 < n_steps) {
-      const int kb = (st + 1) * 128;
-      nb = __ldcs(reinterpret_cast<const uint4*>(
-          b + static_cast<size_t>(tile * 8 + b_r) * k + kb + b_c8));
-      na = (b_r < m) ? __ldg(reinterpret_cast<const uint4*>(
-                           a + static_cast<size_t>(b_r) * k + kb + b_c8))
-                     : make_uint4(0, 0, 0, 0);
-    }
-    const uint4 wv = *reinterpret_cast<const uint4*>(&sb[cur][r][kw]);
-    const uint4 av = *reinterpret_cast<const uint4*>(&sa[cur][r][kw]);
-    FP16_MMA_8N8K4(acc, av.x, av.y, wv.x, wv.y);
-    FP16_MMA_8N8K4(acc, av.z, av.w, wv.z, wv.w);
-    if (st + 1 < n_steps) {
-      const int nxt = cur ^ 1;
-      *reinterpret_cast<uint4*>(&sb[nxt][b_r][b_c8]) = nb;
-      *reinterpret_cast<uint4*>(&sa[nxt][b_r][b_c8]) = na;
-      __syncthreads();
-      cur = nxt;
-    }
+  if (a_ptr == nullptr) {
+    smem_u4[256 + wr_idx] = make_uint4(0u, 0u, 0u, 0u);
+    smem_u4[384 + wr_idx] = make_uint4(0u, 0u, 0u, 0u);
   }
-
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    float v = acc[i] + __shfl_xor_sync(0xffffffffu, acc[i], 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 8);
-    if (q_split == 0) {
-      const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-      const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-      sred[warp][rr][cc] = v;
+  if (n_steps > 0) {
+    smem_u4[wr_idx] = __ldcs(reinterpret_cast<const uint4*>(b_ptr));
+    if (a_ptr != nullptr) {
+      smem_u4[256 + wr_idx] = __ldg(reinterpret_cast<const uint4*>(a_ptr));
     }
   }
   __syncthreads();
+
+  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+  float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+  int sb_cur = 0;
+  int sa_cur = 256;
+
+  for (int st = 1; st < n_steps; ++st) {
+    b_ptr += 128;
+    const uint4 nb = __ldcs(reinterpret_cast<const uint4*>(b_ptr));
+    uint4 na = make_uint4(0u, 0u, 0u, 0u);
+    if (a_ptr != nullptr) {
+      a_ptr += 128;
+      na = __ldg(reinterpret_cast<const uint4*>(a_ptr));
+    }
+    hmma_k8_smem_step(smem_u4, sb_cur, sa_cur, rd_idx, rd_idx, c0, c1, c2, c3,
+                      c4, c5, c6, c7);
+    const int sb_nxt = sb_cur ^ 128;
+    const int sa_nxt = sa_cur ^ 128;
+    smem_u4[sb_nxt + wr_idx] = nb;
+    if (a_ptr != nullptr) {
+      smem_u4[sa_nxt + wr_idx] = na;
+    }
+    __syncthreads();
+    sb_cur = sb_nxt;
+    sa_cur = sa_nxt;
+  }
+
+  if (n_steps > 0) {
+    hmma_k8_smem_step(smem_u4, sb_cur, sa_cur, rd_idx, rd_idx, c0, c1, c2, c3,
+                      c4, c5, c6, c7);
+  }
+
+  auto red4 = [](float v) -> float {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    return v;
+  };
+  c0 = red4(c0); c1 = red4(c1); c2 = red4(c2); c3 = red4(c3);
+  c4 = red4(c4); c5 = red4(c5); c6 = red4(c6); c7 = red4(c7);
+
+  __syncthreads();
+  auto sred = reinterpret_cast<float (*)[8][8]>(smem_u4);
+  if (q_split == 0) {
+    const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int r_o = r_e | 2;
+    const int col0 = lane & 2;
+    sred[warp][r_e][col0 + 0] = c0;
+    sred[warp][r_e][col0 + 1] = c1;
+    sred[warp][r_o][col0 + 0] = c2;
+    sred[warp][r_o][col0 + 1] = c3;
+    sred[warp][r_e][col0 + 4] = c4;
+    sred[warp][r_e][col0 + 5] = c5;
+    sred[warp][r_o][col0 + 4] = c6;
+    sred[warp][r_o][col0 + 5] = c7;
+  }
+  __syncthreads();
+
   if (tid < m * 8) {
     const int rr = tid >> 3;
     const int cc = tid & 7;
-    const float sum = sred[0][rr][cc] + sred[1][rr][cc] + sred[2][rr][cc] +
-                      sred[3][rr][cc];
-    c[static_cast<size_t>(rr) * n + tile * 8 + cc] =
-        __float2half_rn(sum * alpha);
+    const float sum = (sred[0][rr][cc] + sred[1][rr][cc]) +
+                      (sred[2][rr][cc] + sred[3][rr][cc]);
+    const size_t out_idx =
+        static_cast<size_t>(rr) * n + static_cast<size_t>(tile) * 8 + cc;
+    float val = sum * alpha;
+    if (beta != 0.0f) {
+      val = fmaf(beta, __half2float(c[out_idx]), val);
+    }
+    c[out_idx] = __float2half_rn(val);
   }
 }
 
@@ -719,12 +878,22 @@ __global__ __launch_bounds__(256, 4) void fp16_pack_m8_concat_kernel(
   }
 }
 
-template <int Warps, int Tile, bool kSplitOut>
-__global__ __launch_bounds__(Warps * 32, (Warps == 16) ? 1 : ((Tile == 32) ? 2 : 3)) void
-fp16_m8_packed_kernel(half* __restrict__ output, SplitOutPod split_pod,
-                      const half* __restrict__ input,
-                      const half* __restrict__ weight, int m, int n, int k,
-                      float alpha) {
+__device__ __forceinline__ float m8_clamped_relu2(float x, float lim) {
+  if (!(x > 0.0f)) return 0.0f;
+  const float c = (lim > 0.0f) ? (lim * tanhf(x / lim)) : x;
+  return c * c;
+}
+
+template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi>
+__global__ __launch_bounds__(
+    Warps * 32, (Warps == 16) ? 1 : ((Warps == 4) ? 4 : ((Tile == 32) ? 2 : 3)))
+void fp16_m8_packed_kernel(void* __restrict__ output_raw, SplitOutPod split_pod,
+                           const half* __restrict__ input,
+                           const half* __restrict__ input1,
+                           const half* __restrict__ weight, int m, int n, int k,
+                           int k0, int k1, int a_row_stride, int a1_row_stride,
+                           float alpha, float beta, float clamp_limit,
+                           int out_fp32) {
   constexpr int SplitPerWarp = (Tile == 8) ? 4 : ((Tile == 16) ? 2 : 1);
   constexpr int Split = Warps * SplitPerWarp;
   __shared__ float partials[Split][8 * Tile];
@@ -741,67 +910,76 @@ fp16_m8_packed_kernel(half* __restrict__ output, SplitOutPod split_pod,
   const int groups = k >> 4;
   const int count = groups / Split;
   const int begin = split * count;
+  const bool k_concat_a = (!kSplitOut) && kExtraEpi && (input1 != nullptr);
+  const bool n_split_a = kSplitOut && kExtraEpi && (input1 != nullptr) &&
+                         (static_cast<int>(blockIdx.x) * Tile >= k0);
+  const half* my_x_base = n_split_a ? input1 : input;
+  const int lda0 = n_split_a
+                       ? ((a1_row_stride > 0) ? a1_row_stride : k)
+                       : ((a_row_stride > 0) ? a_row_stride
+                                             : (k_concat_a ? k0 : k));
+  const int lda1 = (a1_row_stride > 0) ? a1_row_stride : k1;
+  const int g0 = k0 >> 4;
+  const int g01 = (k0 + k1) >> 4;
 
   float accum[2][8] = {};
   uint4 w0, w1, a0, a1;
-  auto load_weight = [&](int group, uint4& first, uint4& second) {
-    const half* ptr =
-        weight +
-        ((static_cast<size_t>(blockIdx.x) * groups + group) * Tile + slot) * 16;
-    first = __ldcs(reinterpret_cast<const uint4*>(ptr));
-    second = __ldcs(reinterpret_cast<const uint4*>(ptr + 8));
-  };
-  const half* x_row =
-      (row < m) ? (input + static_cast<size_t>(row) * k) : nullptr;
+  const size_t w_step = static_cast<size_t>(Tile) * 16u;
+  const half* w_ptr =
+      weight +
+      ((static_cast<size_t>(blockIdx.x) * groups + begin) * Tile + slot) * 16;
+  const half* x0_row =
+      (row < m) ? (my_x_base + static_cast<size_t>(row) * lda0) : nullptr;
+  const half* x1_row =
+      (k_concat_a && row < m) ? (input1 + static_cast<size_t>(row) * lda1) : nullptr;
+  const half* x_ptr = (x0_row != nullptr) ? (x0_row + begin * 16) : nullptr;
 
-  if constexpr (Warps == 16) {
-    auto load_a = [&](int group, uint4& first, uint4& second) {
-      if (x_row != nullptr) {
-        const half* x = x_row + group * 16;
-        first = __ldg(reinterpret_cast<const uint4*>(x));
-        second = __ldg(reinterpret_cast<const uint4*>(x + 8));
-      } else {
-        first = make_uint4(0u, 0u, 0u, 0u);
-        second = make_uint4(0u, 0u, 0u, 0u);
+  auto resolve_xp = [&](int g) -> const half* {
+    if constexpr (!kSplitOut && kExtraEpi) {
+      if (input1 != nullptr) {
+        if (x0_row == nullptr) return nullptr;
+        if (g < g0) return x0_row + g * 16;
+        if (g < g01) return x1_row + (g - g0) * 16;
+        return nullptr;
       }
-    };
-    if (count > 0) {
-      load_weight(begin, w0, w1);
-      load_a(begin, a0, a1);
     }
-    for (int i = 0; i < count; ++i) {
+    return x_ptr;
+  };
+
+  auto load_wa = [&](const half* wp, const half* xp, uint4& wf0, uint4& wf1,
+                     uint4& af0, uint4& af1) {
+    wf0 = __ldcs(reinterpret_cast<const uint4*>(wp));
+    wf1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+    if (xp != nullptr) {
+      af0 = __ldg(reinterpret_cast<const uint4*>(xp));
+      af1 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+    } else {
+      af0 = make_uint4(0u, 0u, 0u, 0u);
+      af1 = make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+
+  if (count > 0) {
+    load_wa(w_ptr, resolve_xp(begin), w0, w1, a0, a1);
+#pragma unroll 1
+    for (int i = 0; i + 1 < count; ++i) {
+      w_ptr += w_step;
+      if (x_ptr != nullptr) x_ptr += 16;
       uint4 nw0, nw1, na0, na1;
-      if (i + 1 < count) {
-        load_weight(begin + i + 1, nw0, nw1);
-        load_a(begin + i + 1, na0, na1);
-      }
+      load_wa(w_ptr, resolve_xp(begin + i + 1), nw0, nw1, na0, na1);
       FP16_MMA_8N8K4(accum[0], a0.x, a0.y, w0.x, w0.y);
       FP16_MMA_8N8K4(accum[1], a0.z, a0.w, w0.z, w0.w);
       FP16_MMA_8N8K4(accum[0], a1.x, a1.y, w1.x, w1.y);
       FP16_MMA_8N8K4(accum[1], a1.z, a1.w, w1.z, w1.w);
-      if (i + 1 < count) {
-        w0 = nw0;
-        w1 = nw1;
-        a0 = na0;
-        a1 = na1;
-      }
+      w0 = nw0;
+      w1 = nw1;
+      a0 = na0;
+      a1 = na1;
     }
-  } else {
-#pragma unroll 2
-    for (int group = begin; group < begin + count; ++group) {
-      load_weight(group, w0, w1);
-      a0 = make_uint4(0u, 0u, 0u, 0u);
-      a1 = make_uint4(0u, 0u, 0u, 0u);
-      if (x_row != nullptr) {
-        const half* x = x_row + group * 16;
-        a0 = __ldg(reinterpret_cast<const uint4*>(x));
-        a1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
-      }
-      FP16_MMA_8N8K4(accum[0], a0.x, a0.y, w0.x, w0.y);
-      FP16_MMA_8N8K4(accum[1], a0.z, a0.w, w0.z, w0.w);
-      FP16_MMA_8N8K4(accum[0], a1.x, a1.y, w1.x, w1.y);
-      FP16_MMA_8N8K4(accum[1], a1.z, a1.w, w1.z, w1.w);
-    }
+    FP16_MMA_8N8K4(accum[0], a0.x, a0.y, w0.x, w0.y);
+    FP16_MMA_8N8K4(accum[1], a0.z, a0.w, w0.z, w0.w);
+    FP16_MMA_8N8K4(accum[0], a1.x, a1.y, w1.x, w1.y);
+    FP16_MMA_8N8K4(accum[1], a1.z, a1.w, w1.z, w1.w);
   }
 
 #pragma unroll
@@ -820,46 +998,98 @@ fp16_m8_packed_kernel(half* __restrict__ output, SplitOutPod split_pod,
     for (int part = 0; part < Split; ++part) {
       value += partials[part][element];
     }
+    value *= alpha;
     const int out_row = element / Tile;
     const int out_col = element % Tile;
     const int gcol = static_cast<int>(blockIdx.x) * Tile + out_col;
     if constexpr (kSplitOut) {
-      half* dst = nullptr;
+      void* dst = nullptr;
       int ld = 0;
       int lcol = 0;
+      int s_idx = 0;
       if (gcol < split_pod.e0) {
-        dst = split_pod.o0;
-        ld = split_pod.n0;
-        lcol = gcol;
+        dst = split_pod.o0; ld = split_pod.n0; lcol = gcol; s_idx = 0;
       } else if (gcol < split_pod.e1) {
-        dst = split_pod.o1;
-        ld = split_pod.n1;
-        lcol = gcol - split_pod.e0;
+        dst = split_pod.o1; ld = split_pod.n1; lcol = gcol - split_pod.e0; s_idx = 1;
       } else if (gcol < split_pod.e2) {
-        dst = split_pod.o2;
-        ld = split_pod.n2;
-        lcol = gcol - split_pod.e1;
+        dst = split_pod.o2; ld = split_pod.n2; lcol = gcol - split_pod.e1; s_idx = 2;
       } else if (gcol < split_pod.e3) {
-        dst = split_pod.o3;
-        ld = split_pod.n3;
-        lcol = gcol - split_pod.e2;
+        dst = split_pod.o3; ld = split_pod.n3; lcol = gcol - split_pod.e2; s_idx = 3;
       } else if (gcol < split_pod.e4) {
-        dst = split_pod.o4;
-        ld = split_pod.n4;
-        lcol = gcol - split_pod.e3;
+        dst = split_pod.o4; ld = split_pod.n4; lcol = gcol - split_pod.e3; s_idx = 4;
       }
       if (dst != nullptr) {
-        dst[static_cast<size_t>(out_row) * ld + lcol] =
-            __float2half_rn(value * alpha);
+        const size_t off = static_cast<size_t>(out_row) * ld + lcol;
+        if ((out_fp32 & (1 << s_idx)) != 0) {
+          static_cast<float*>(dst)[off] = value;
+        } else {
+          if constexpr (kExtraEpi) {
+            if (clamp_limit != 0.0f && (k0 == 0 || gcol >= k0)) {
+              value = m8_clamped_relu2(value, clamp_limit);
+            }
+          }
+          static_cast<half*>(dst)[off] = __float2half_rn(value);
+        }
       }
     } else {
-      output[static_cast<size_t>(out_row) * n + gcol] =
-          __float2half_rn(value * alpha);
+      const size_t off = static_cast<size_t>(out_row) * n + gcol;
+      if constexpr (kExtraEpi) {
+        if (out_fp32 != 0) {
+          static_cast<float*>(output_raw)[off] = value;
+        } else {
+          if (clamp_limit != 0.0f) {
+            value = m8_clamped_relu2(value, clamp_limit);
+          }
+          auto* out_h = static_cast<half*>(output_raw);
+          if (beta != 0.0f) {
+            value += beta * __half2float(out_h[off]);
+          }
+          out_h[off] = __float2half_rn(value);
+        }
+      } else {
+        static_cast<half*>(output_raw)[off] = __float2half_rn(value);
+      }
     }
   }
 }
 
 }  // namespace
+
+namespace onecat::sm70::fp16_detail {
+
+OnecatStatus launch_fp16_bk64_n32_m8_splitk(
+    const half* a, const half* b, half* c, float* splitk_partial,
+    unsigned int* splitk_done, int m, int n, int k, int split_k, float alpha,
+    float beta, cudaStream_t cu_stream) {
+  const int tiles = n >> 5;
+  if (split_k <= 1 && beta == 0.0f) {
+    static std::atomic<uint32_t> n32_carve_f{0u};
+    ensure_max_shared_carveout(n32_carve_f, fp16_bk128_n32_m8_kernel<false>);
+    fp16_bk128_n32_m8_kernel<false><<<static_cast<unsigned int>(tiles), 256, 0,
+                                      cu_stream>>>(a, b, c, nullptr, nullptr, m,
+                                                   n, k, alpha, 0.0f);
+    return check_kernel_launch("fp16_bk128_n32_m8_kernel<false>");
+  }
+  static std::atomic<uint32_t> n32_carve_t{0u};
+  ensure_max_shared_carveout(n32_carve_t, fp16_bk128_n32_m8_kernel<true>);
+  const dim3 grid(static_cast<unsigned int>(tiles), 1u,
+                  static_cast<unsigned int>(split_k));
+  fp16_bk128_n32_m8_kernel<true><<<grid, 256, 0, cu_stream>>>(
+      a, b, c, splitk_partial, splitk_done, m, n, k, alpha, beta);
+  return check_kernel_launch("fp16_bk128_n32_m8_kernel<true>");
+}
+
+OnecatStatus launch_fp16_bk128_n8_m8(const half* a, const half* b, half* c,
+                                     int m, int n, int k, float alpha,
+                                     float beta, cudaStream_t cu_stream) {
+  static std::atomic<uint32_t> n8_carve{0u};
+  ensure_max_shared_carveout(n8_carve, fp16_bk128_n8_m8_kernel);
+  fp16_bk128_n8_m8_kernel<<<static_cast<unsigned int>(n >> 3), 128, 0,
+                            cu_stream>>>(a, b, c, m, n, k, alpha, beta);
+  return check_kernel_launch("fp16_bk128_n8_m8_kernel");
+}
+
+}  // namespace onecat::sm70::fp16_detail
 
 extern "C" OnecatStatus onecat_gemm_fp16_hmma_sm70(
     OnecatSession sess, const OnecatGemmFp16HmmaDesc* desc,
@@ -901,13 +1131,12 @@ extern "C" OnecatStatus onecat_gemm_fp16_hmma_sm70(
   const auto* bh = static_cast<const half*>(b);
   auto* ch = static_cast<half*>(c);
 
-  // Coalesced 128B-burst BK=64 double-buffered HMMA884 for lm_head (770 GB/s).
+  // Coalesced 256B-burst BK=128 double-buffered HMMA884 for lm_head (770+ GB/s).
   // M<=8 keeps bit-exact M8 kernel; M=9..32 uses 2-row-group M16 weight reuse.
   if (n >= 4096 && (n % 32) == 0) {
     if (m <= 8) {
-      fp16_bk64_n32_m8_kernel<<<n / 32, 128, 0, cu_stream>>>(ah, bh, ch, m, n,
-                                                             k, alpha);
-      return check_kernel_launch("fp16_bk64_n32_m8_kernel");
+      return onecat::sm70::fp16_detail::launch_fp16_bk64_n32_m8_splitk(
+          ah, bh, ch, nullptr, nullptr, m, n, k, 1, alpha, 0.0f, cu_stream);
     }
     const dim3 grid(static_cast<unsigned int>(n / 32),
                     static_cast<unsigned int>((m + 15) / 16));
@@ -943,9 +1172,8 @@ extern "C" OnecatStatus onecat_gemm_fp16_hmma_sm70(
   }
   // Small-N projections (N=16, 128, 256): coalesced 256B-burst BK=128 TileN=8.
   if ((k % 128) == 0) {
-    fp16_bk128_n8_m8_kernel<<<n / 8, 128, 0, cu_stream>>>(ah, bh, ch, m, n, k,
-                                                          alpha);
-    return check_kernel_launch("fp16_bk128_n8_m8_kernel");
+    return onecat::sm70::fp16_detail::launch_fp16_bk128_n8_m8(
+        ah, bh, ch, m, n, k, alpha, 0.0f, cu_stream);
   }
   if ((n % 16) == 0) {
     fp16_bk64_n16_m8_kernel<<<n / 16, 128, 0, cu_stream>>>(ah, bh, ch, m, n, k,
@@ -1042,22 +1270,12 @@ extern "C" OnecatStatus onecat_fp16_pack_m8_concat(
       return ONECAT_ERR_INVALID_ARG;
     }
     total_n += n_list[i];
-    if (i == 0) {
-      pod.s0 = static_cast<const half*>(srcs[i]);
-      pod.e0 = total_n;
-    } else if (i == 1) {
-      pod.s1 = static_cast<const half*>(srcs[i]);
-      pod.e1 = total_n;
-    } else if (i == 2) {
-      pod.s2 = static_cast<const half*>(srcs[i]);
-      pod.e2 = total_n;
-    } else if (i == 3) {
-      pod.s3 = static_cast<const half*>(srcs[i]);
-      pod.e3 = total_n;
-    } else {
-      pod.s4 = static_cast<const half*>(srcs[i]);
-      pod.e4 = total_n;
-    }
+    const auto* sp = static_cast<const half*>(srcs[i]);
+    if (i == 0) { pod.s0 = sp; pod.e0 = total_n; }
+    else if (i == 1) { pod.s1 = sp; pod.e1 = total_n; }
+    else if (i == 2) { pod.s2 = sp; pod.e2 = total_n; }
+    else if (i == 3) { pod.s3 = sp; pod.e3 = total_n; }
+    else { pod.s4 = sp; pod.e4 = total_n; }
   }
   if ((total_n % tile) != 0) {
     onecat::detail::set_last_error(
@@ -1093,11 +1311,34 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   const int32_t tile = desc->tile;
   const int32_t warps = desc->warps;
   const float alpha = desc->alpha;
+  const float beta = desc->beta;
+  const float clamp_limit = desc->clamp_limit;
+  const int32_t a_row_stride = desc->a_row_stride;
+  const int32_t out_fp32 = desc->out_fp32;
+  const void* a1 = desc->a1;
+  const int32_t k0 = desc->k0;
+  const int32_t k1 = desc->k1;
+  const int32_t a1_row_stride = desc->a1_row_stride;
+  const bool dual_a = (a1 != nullptr);
   if (m == 0 || n == 0) return ONECAT_OK;
   if (a == nullptr || w_packed == nullptr || c == nullptr || m < 0 || m > 8 ||
       n < 0 || k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
-      (warps != 8 && warps != 16)) {
+      (warps != 4 && warps != 8 && warps != 16) || (warps == 4 && tile != 32)) {
     onecat::detail::set_last_error("onecat_gemm_fp16_m8_packed: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (dual_a) {
+    if (k0 <= 0 || (k0 & 15) != 0 || k1 <= 0 || (k1 & 15) != 0 ||
+        k0 + k1 > k ||
+        (a_row_stride != 0 && (a_row_stride < k0 || (a_row_stride & 7) != 0)) ||
+        (a1_row_stride != 0 &&
+         (a1_row_stride < k1 || (a1_row_stride & 7) != 0))) {
+      onecat::detail::set_last_error(
+          "onecat_gemm_fp16_m8_packed: invalid dual-A args");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+  } else if (a_row_stride != 0 && (a_row_stride < k || (a_row_stride & 7) != 0)) {
+    onecat::detail::set_last_error("onecat_gemm_fp16_m8_packed: invalid stride");
     return ONECAT_ERR_INVALID_ARG;
   }
   const int split_per_warp = (tile == 8) ? 4 : ((tile == 16) ? 2 : 1);
@@ -1114,26 +1355,28 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const auto* ah = static_cast<const half*>(a);
+  const auto* a1h = static_cast<const half*>(a1);
   const auto* wh = static_cast<const half*>(w_packed);
-  auto* ch = static_cast<half*>(c);
   SplitOutPod dummy{};
-#define LAUNCH_M8(W, T)                                                   \
-  fp16_m8_packed_kernel<W, T, false>                                      \
-      <<<static_cast<unsigned int>(n / T), W * 32, 0, cu_stream>>>(       \
-          ch, dummy, ah, wh, m, n, k, alpha)
-  if (tile == 8 && warps == 8) {
-    LAUNCH_M8(8, 8);
-  } else if (tile == 8 && warps == 16) {
-    LAUNCH_M8(16, 8);
-  } else if (tile == 16 && warps == 8) {
-    LAUNCH_M8(8, 16);
-  } else if (tile == 16 && warps == 16) {
-    LAUNCH_M8(16, 16);
-  } else if (tile == 32 && warps == 8) {
-    LAUNCH_M8(8, 32);
-  } else {
-    LAUNCH_M8(16, 32);
-  }
+  const bool extra =
+      (beta != 0.0f) || (clamp_limit != 0.0f) || (out_fp32 != 0) || dual_a;
+#define LAUNCH_M8(W, T, E)                                                     \
+  fp16_m8_packed_kernel<W, T, false, E>                                        \
+      <<<static_cast<unsigned int>(n / T), W * 32, 0, cu_stream>>>(            \
+          c, dummy, ah, a1h, wh, m, n, k, k0, k1, a_row_stride, a1_row_stride, \
+          alpha, beta, clamp_limit, out_fp32)
+#define DISPATCH_M8(E)                                                        \
+  do {                                                                        \
+    if (warps == 4) { LAUNCH_M8(4, 32, E); }                                  \
+    else if (tile == 8 && warps == 8) { LAUNCH_M8(8, 8, E); }                 \
+    else if (tile == 8 && warps == 16) { LAUNCH_M8(16, 8, E); }               \
+    else if (tile == 16 && warps == 8) { LAUNCH_M8(8, 16, E); }               \
+    else if (tile == 16 && warps == 16) { LAUNCH_M8(16, 16, E); }             \
+    else if (tile == 32 && warps == 8) { LAUNCH_M8(8, 32, E); }               \
+    else { LAUNCH_M8(16, 32, E); }                                            \
+  } while (0)
+  if (!extra) { DISPATCH_M8(false); } else { DISPATCH_M8(true); }
+#undef DISPATCH_M8
 #undef LAUNCH_M8
   return check_kernel_launch("fp16_m8_packed_kernel");
 }
@@ -1159,7 +1402,9 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
   if (a == nullptr || w_packed == nullptr || outputs == nullptr ||
       n_list == nullptr || num_outs <= 0 || num_outs > 5 || m < 0 || m > 8 ||
       k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
-      (warps != 8 && warps != 16)) {
+      (warps != 8 && warps != 16) ||
+      (desc->a_row_stride != 0 &&
+       (desc->a_row_stride < k || (desc->a_row_stride & 7) != 0))) {
     onecat::detail::set_last_error(
         "onecat_gemm_fp16_m8_packed_split: invalid args");
     return ONECAT_ERR_INVALID_ARG;
@@ -1173,27 +1418,22 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
       return ONECAT_ERR_INVALID_ARG;
     }
     total_n += n_list[i];
-    if (i == 0) {
-      pod.o0 = static_cast<half*>(outputs[i]);
-      pod.n0 = n_list[i];
-      pod.e0 = total_n;
-    } else if (i == 1) {
-      pod.o1 = static_cast<half*>(outputs[i]);
-      pod.n1 = n_list[i];
-      pod.e1 = total_n;
-    } else if (i == 2) {
-      pod.o2 = static_cast<half*>(outputs[i]);
-      pod.n2 = n_list[i];
-      pod.e2 = total_n;
-    } else if (i == 3) {
-      pod.o3 = static_cast<half*>(outputs[i]);
-      pod.n3 = n_list[i];
-      pod.e3 = total_n;
-    } else {
-      pod.o4 = static_cast<half*>(outputs[i]);
-      pod.n4 = n_list[i];
-      pod.e4 = total_n;
-    }
+    auto* op = static_cast<half*>(outputs[i]);
+    if (i == 0) { pod.o0 = op; pod.n0 = n_list[i]; pod.e0 = total_n; }
+    else if (i == 1) { pod.o1 = op; pod.n1 = n_list[i]; pod.e1 = total_n; }
+    else if (i == 2) { pod.o2 = op; pod.n2 = n_list[i]; pod.e2 = total_n; }
+    else if (i == 3) { pod.o3 = op; pod.n3 = n_list[i]; pod.e3 = total_n; }
+    else { pod.o4 = op; pod.n4 = n_list[i]; pod.e4 = total_n; }
+  }
+  const bool n_split_a = (desc->a1 != nullptr);
+  if (n_split_a &&
+      (desc->k0 <= 0 || desc->k0 >= total_n || (desc->k0 % tile) != 0 ||
+       desc->k1 != 0 ||
+       (desc->a1_row_stride != 0 &&
+        (desc->a1_row_stride < k || (desc->a1_row_stride & 7) != 0)))) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16_m8_packed_split: invalid N-split dual-A args");
+    return ONECAT_ERR_INVALID_ARG;
   }
   const int split_per_warp = (tile == 8) ? 4 : ((tile == 16) ? 2 : 1);
   if ((total_n % tile) != 0 || (k % (16 * warps * split_per_warp)) != 0) {
@@ -1209,24 +1449,26 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const auto* ah = static_cast<const half*>(a);
+  const auto* a1h = static_cast<const half*>(desc->a1);
   const auto* wh = static_cast<const half*>(w_packed);
-#define LAUNCH_M8_S(W, T)                                                   \
-  fp16_m8_packed_kernel<W, T, true>                                         \
-      <<<static_cast<unsigned int>(total_n / T), W * 32, 0, cu_stream>>>(   \
-          nullptr, pod, ah, wh, m, total_n, k, alpha)
-  if (tile == 8 && warps == 8) {
-    LAUNCH_M8_S(8, 8);
-  } else if (tile == 8 && warps == 16) {
-    LAUNCH_M8_S(16, 8);
-  } else if (tile == 16 && warps == 8) {
-    LAUNCH_M8_S(8, 16);
-  } else if (tile == 16 && warps == 16) {
-    LAUNCH_M8_S(16, 16);
-  } else if (tile == 32 && warps == 8) {
-    LAUNCH_M8_S(8, 32);
-  } else {
-    LAUNCH_M8_S(16, 32);
-  }
+  const bool extra = n_split_a || (desc->clamp_limit != 0.0f);
+#define LAUNCH_M8_S(W, T, E)                                                   \
+  fp16_m8_packed_kernel<W, T, true, E>                                         \
+      <<<static_cast<unsigned int>(total_n / T), W * 32, 0, cu_stream>>>(      \
+          nullptr, pod, ah, a1h, wh, m, total_n, k, desc->k0, 0,               \
+          desc->a_row_stride, desc->a1_row_stride, alpha, 0.0f,                \
+          desc->clamp_limit, desc->out_fp32)
+#define DISPATCH_M8_S(E)                                                       \
+  do {                                                                         \
+    if (tile == 8 && warps == 8) { LAUNCH_M8_S(8, 8, E); }                     \
+    else if (tile == 8 && warps == 16) { LAUNCH_M8_S(16, 8, E); }              \
+    else if (tile == 16 && warps == 8) { LAUNCH_M8_S(8, 16, E); }              \
+    else if (tile == 16 && warps == 16) { LAUNCH_M8_S(16, 16, E); }            \
+    else if (tile == 32 && warps == 8) { LAUNCH_M8_S(8, 32, E); }              \
+    else { LAUNCH_M8_S(16, 32, E); }                                           \
+  } while (0)
+  if (!extra) { DISPATCH_M8_S(false); } else { DISPATCH_M8_S(true); }
+#undef DISPATCH_M8_S
 #undef LAUNCH_M8_S
   return check_kernel_launch("fp16_m8_packed_split_kernel");
 }

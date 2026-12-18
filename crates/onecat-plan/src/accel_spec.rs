@@ -137,14 +137,20 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             | "mtp.fc_embedding.qweight"
             | "mtp.pre_projection.weight"
             | "mtp.pre_projection.weight_packed"
-            | "mtp.pre_projection.qweight" => {
+            | "mtp.pre_projection.qweight"
+            | "mtp.eh_proj.weight"
+            | "mtp.eh_proj.weight_packed"
+            | "mtp.eh_proj.qweight" => {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
-        if name.contains(".indexer.index_qk_proj.") {
+        if name.contains(".indexer.index_qk_proj.")
+            || name.contains(".indexer.k_proj.")
+            || name.contains(".indexer.wk.")
+        {
             has_qsa_indexer = true;
         }
         if let Some(rest) = name.strip_prefix("mtp.layers.")
@@ -501,6 +507,45 @@ pub(crate) fn resolve_spec(
                 ),
                 k,
             )
+        }
+        ModelFamily::Mistral5 => {
+            if drafter.has_dflash2 {
+                let mode = spec_mode_label(config, model_cfg, k);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::DFlash2Parallel,
+                        format!(
+                            "DFlash2-{k} ({mode}) parallel block draft + {n_layers}L Mistral5 verify"
+                        ),
+                    ),
+                    k,
+                )
+            } else if drafter.has_mtp {
+                let max_depth = if model_cfg.mtp_depth > 0 {
+                    model_cfg.mtp_depth
+                } else {
+                    3
+                };
+                let mk = k.min(max_depth).min(5);
+                let mode = spec_mode_label(config, model_cfg, mk);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::MtpAutoregressive,
+                        format!(
+                            "Mistral5 MTP-{mk} ({mode}, 1L depth={max_depth}) autoregressive draft + {n_layers}L verify"
+                        ),
+                    ),
+                    mk,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no DFlash2 or MTP drafter weights present in model/pack",
+                    ),
+                    0,
+                )
+            }
         }
         ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
             let mode = spec_mode_label(config, model_cfg, k);

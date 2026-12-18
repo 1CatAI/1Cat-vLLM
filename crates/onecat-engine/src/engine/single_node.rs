@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use onecat_models::MtpSyncInput;
 use parking_lot::Mutex;
+#[cfg(test)]
 use tokenizers::Tokenizer;
 
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledWork};
+use crate::tokenizer::TokenizerDecode;
 
 use super::lane_boot::{
     CapturedGraphTracker, LanePumpCtx, LanePumpOpts, MainStreamDirty, prepare_main_dispatch_stream,
@@ -39,11 +41,11 @@ use super::types::{
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn coordinator_loop(
+pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     mut scheduler: ContinuousScheduler,
     sched_cfg: SchedulerRebuildConfig,
     shared: Arc<SharedState>,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<T>,
     worker_txs: Vec<std_mpsc::Sender<WorkerCmd>>,
     worker_done_rxs: Vec<std_mpsc::Receiver<Result<WorkerResult>>>,
     mut graph_buckets: Vec<usize>,

@@ -3,7 +3,8 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatC2PoolNormDesc, OnecatKvBlockTransferDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
+    OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
+    OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
     OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
     OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
     OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
@@ -308,5 +309,23 @@ pub fn attn_mla_dcp_combine_invrope(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_dcp_combine_invrope(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn layernorm_fp16(desc: &OnecatLayerNormDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_layernorm_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dsa_indexer_prep_int8(desc: &OnecatDsaIndexerPrepDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dsa_indexer_prep_int8(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dcp_mqa_kv_write(desc: &OnecatDcpMqaKvWriteDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dcp_mqa_kv_write(desc, stream) })?;
     Ok(())
 }

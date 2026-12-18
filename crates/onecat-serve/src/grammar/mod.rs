@@ -629,6 +629,7 @@ fn active_prefix_for_constraint(
     let trimmed = prefix.trim_start();
     let had_think_close = implicit_thinking
         || trimmed.starts_with("<think>")
+        || trimmed.starts_with("[THINK]")
         || trimmed.starts_with("<|channel>thought")
         || trimmed.starts_with("<|content_thinking|>")
         || trimmed.starts_with("<|message_model|><|content_thinking|>");
