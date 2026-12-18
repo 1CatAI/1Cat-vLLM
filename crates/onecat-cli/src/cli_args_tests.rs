@@ -53,6 +53,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
         "--hicache-gb",
         "32.5",
         "--no-spec-dynamic",
+        "--no-prefill-lane",
         "--otel-endpoint",
         "http://127.0.0.1:4318/v1/traces",
         "--max-concurrency",
@@ -63,12 +64,14 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
         Commands::Serve {
             hicache_gb,
             no_spec_dynamic,
+            no_prefill_lane,
             otel_endpoint,
             max_concurrency,
             ..
         } => {
             assert_eq!(hicache_gb, 32.5);
             assert!(no_spec_dynamic);
+            assert!(no_prefill_lane);
             assert_eq!(
                 otel_endpoint.as_deref(),
                 Some("http://127.0.0.1:4318/v1/traces")

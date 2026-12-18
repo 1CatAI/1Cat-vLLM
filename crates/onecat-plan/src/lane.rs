@@ -227,6 +227,8 @@ impl PrefillLanePlan {
         plan.chunk_restricted = plan.chunk_restricted.min(plan.chunk_full);
         if config.pp_size > 1 {
             plan.disable("PP > 1 pipeline parallelism disables Same-GPU Mini-PD");
+        } else if !config.prefill_lane {
+            plan.disable("--no-prefill-lane: every prompt is prefilled on the main stream");
         } else if !matches!(
             model_cfg.family,
             ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense | ModelFamily::Mistral5
@@ -694,6 +696,13 @@ mod tests {
         assert_eq!(plan_32gb.chunk_restricted, 2048);
         assert_eq!(plan_32gb.max_concurrent_jobs, 8);
         assert!(plan_32gb.estimated_vram_reserve_bytes > 600 * 1024 * 1024);
+        let cfg_no_lane = EngineConfig {
+            prefill_lane: false,
+            ..cfg_tp4.clone()
+        };
+        let off = PrefillLanePlan::resolve_for_plan(&cfg_no_lane, &gpu, &q27_cfg, true, 22 * GIB);
+        assert!(!off.enabled);
+        assert_eq!(off.estimated_vram_reserve_bytes, 0);
 
         let cfg_tp2 = EngineConfig {
             tp_size: 2,
