@@ -27,7 +27,8 @@ pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
-    ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
+    ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, LoopBlendSelection,
+    SM70ExecutionPlan, VramBudget,
 };
 pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,

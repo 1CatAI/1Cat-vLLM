@@ -30,6 +30,23 @@ pub struct KernelSelection {
     pub sampler: String,
 }
 
+/// Inkling-2 loop-controller blend execution selection (PR #1898, Sub-step 1B).
+///
+/// `Auto` is the production default: the replica resolves the mode from the
+/// least free-VRAM headroom across the plan's TP devices at rank construction,
+/// so all ranks agree. `Legacy` / `Reference` are deterministic injection points
+/// for release-gate and test replays (injected planner input — NOT a runtime
+/// env-var knob, per the V2 architecture rules); the fail-closed geometry gate
+/// still downgrades an injected `Reference` on unsupported geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopBlendSelection {
+    #[default]
+    Auto,
+    Legacy,
+    Reference,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
@@ -60,6 +77,8 @@ pub struct SM70ExecutionPlan {
     pub prefill_lane: PrefillLanePlan,
     #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
+    #[serde(default)]
+    pub loop_blend: LoopBlendSelection,
 }
 
 impl SM70ExecutionPlan {
@@ -528,6 +547,10 @@ impl SM70ExecutionPlan {
             accel,
             prefill_lane,
             scheduler,
+            // Deterministic production default; the replica-wide resolution
+            // (least TP headroom) happens at rank construction, so every rank
+            // reads the same decision from the same plan.
+            loop_blend: LoopBlendSelection::Auto,
         })
     }
 }
