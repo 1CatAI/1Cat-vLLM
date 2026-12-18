@@ -37,7 +37,7 @@ pub fn discrete_spec_capture_widths(max_k: usize) -> Vec<usize> {
     match max_k {
         0 => Vec::new(),
         1..=2 => vec![max_k],
-        3 => vec![3, 1],
+        3 => vec![3, 2, 1],
         4 => vec![4, 2, 1],
         5 => vec![5, 2, 1],
         6 => vec![6, 3, 1],
@@ -514,7 +514,7 @@ mod spec_graph_tests {
         assert_eq!(discrete_spec_capture_widths(0), Vec::<usize>::new());
         assert_eq!(discrete_spec_capture_widths(1), vec![1]);
         assert_eq!(discrete_spec_capture_widths(2), vec![2]);
-        assert_eq!(discrete_spec_capture_widths(3), vec![3, 1]);
+        assert_eq!(discrete_spec_capture_widths(3), vec![3, 2, 1]);
         assert_eq!(discrete_spec_capture_widths(4), vec![4, 2, 1]);
         assert_eq!(discrete_spec_capture_widths(5), vec![5, 2, 1]);
         assert_eq!(discrete_spec_capture_widths(6), vec![6, 3, 1]);

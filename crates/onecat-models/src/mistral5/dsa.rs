@@ -18,7 +18,7 @@ use onecat_ops::{
 
 use crate::blocks::require_comm;
 
-use super::m8_pack::{forward_m8_packed, forward_m8_packed_split};
+use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_split};
 use super::types::{Mistral5DsaKvLayer, Mistral5DsaWeights, Mistral5ExecView};
 
 /// Reusable input descriptor for one Mistral 5 DSA attention layer (trunk or MTP).
@@ -115,10 +115,10 @@ impl Mistral5ExecView<'_> {
         let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
         let ws_bytes = sc.d_workspace.len();
 
-        // 1. Exact-FP16 fused 4/5-way M8-packed [wq, wkv, idx_wk, idx_wproj, pad] for 1 <= M <= 8,
-        //    falling back to unfused row-major wqkv GEMMs for prefill (M > 8).
-        let (q_src_in_qkv, k_src_ptr, v_src_ptr, kv_stride, kw_ready) = if (1..=8)
-            .contains(&args.num_tokens)
+        // 1. Exact-FP16 fused 4/5-way M8-packed [wq, wkv, idx_wk, idx_wproj, pad] for 1 <= M <= 32,
+        //    falling back to unfused row-major wqkv GEMMs for prefill (M > 32).
+        let use_m8 = (1..=M8_PACKED_MAX_TOKENS).contains(&args.num_tokens);
+        let (q_src_in_qkv, k_src_ptr, v_src_ptr, kv_stride, kw_ready) = if use_m8
             && let Some(ref f) = args.dsa.wqkv_idx_m8
         {
             let k_bytes = num_tokens_u * (f.idx_dim as usize) * 2;
@@ -262,9 +262,7 @@ impl Mistral5ExecView<'_> {
         )?;
 
         // 5. Row-sharded o_proj [H, local_q_dim] -> out_attn [T, H] + TP AllReduce.
-        if (1..=8).contains(&args.num_tokens)
-            && let Some(ref m8) = args.dsa.o_proj_m8
-        {
+        if use_m8 && let Some(ref m8) = args.dsa.o_proj_m8 {
             forward_m8_packed(m8, attn_out_src, args.out_attn, args.num_tokens, stream)?;
         } else {
             args.dsa.o_proj.forward(
@@ -432,7 +430,7 @@ impl Mistral5ExecView<'_> {
             eps: sh.dsa_norm_eps,
         };
         ops_mla::layernorm_fp16(&ln_desc, stream)?;
-        if (1..=8).contains(&args.num_tokens)
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&args.num_tokens)
             && let Some(ref m8) = idx.wq_b_m8
         {
             forward_m8_packed(

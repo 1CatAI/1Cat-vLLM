@@ -1419,7 +1419,8 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int32_t vec_h = desc->hidden_size >> 3;
   const int32_t threads = std::min<int32_t>(768, ((vec_h + 31) / 32) * 32);
-  const int32_t grid = std::min<int32_t>(desc->num_tokens, 16);
+  const int32_t max_grid = (threads <= 384) ? 32 : 16;
+  const int32_t grid = std::min<int32_t>(desc->num_tokens, max_grid);
   if (W == 4) {
     onecat::comm::p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel<4>
         <<<grid, threads, 0, cu_stream>>>(

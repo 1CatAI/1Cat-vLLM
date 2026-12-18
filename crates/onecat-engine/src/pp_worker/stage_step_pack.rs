@@ -324,7 +324,9 @@ mod tests {
         // Official DeepSeek-V4.1 default (T=1.0, top_p=1.0, top_k=-1) MUST use Full vocab!
         assert_eq!(shortlist_for(1.0, 1.0, -1, 0.0), Shortlist::Full);
         assert_eq!(shortlist_for(1.0, 0.95, -1, 0.0), Shortlist::CheckNucleus);
-        assert_eq!(shortlist_for(1.0, 0.95, -1, 0.05), Shortlist::Full);
+        assert_eq!(shortlist_for(1.0, 1.0, -1, 0.005), Shortlist::CheckNucleus);
+        assert_eq!(shortlist_for(1.0, 0.95, -1, 0.05), Shortlist::CheckNucleus);
+        assert_eq!(shortlist_for(1.0, 0.95, -1, 1.0), Shortlist::Full);
         assert_eq!(shortlist_for(1.0, 1.0, 100, 0.0), Shortlist::Full);
         assert_eq!(shortlist_for(1.0, 1.0, 64, 0.0), Shortlist::Bounded);
         assert_eq!(shortlist_for(0.0, 1.0, -1, 0.0), Shortlist::Bounded);

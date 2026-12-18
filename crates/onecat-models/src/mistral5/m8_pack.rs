@@ -27,8 +27,10 @@ use super::types::{
 const GIB: usize = 1024 * 1024 * 1024;
 /// Minimum free VRAM headroom preserved for KV cache + scratch + GDP state after static M8 packing.
 pub(super) const MIN_FREE_AFTER_STATIC_M8: usize = 5 * GIB;
+/// Maximum decode/verify token batch served by exact-FP16 M8-packed HMMA884 kernels (`1..=32`).
+pub(super) const M8_PACKED_MAX_TOKENS: i32 = 32;
 
-/// Pre-packed exact-FP16 `[N/tile, K/16, tile, 16]` decode weight for `1 <= M <= 8`.
+/// Pre-packed exact-FP16 `[N/tile, K/16, tile, 16]` decode weight for `1 <= M <= 32`.
 pub(super) struct PackedFp16M8 {
     pub(super) buf: DeviceBuffer,
     pub(super) n: i32,
@@ -364,7 +366,7 @@ fn m8_base_desc(
     }
 }
 
-/// Runs `onecat_gemm_fp16_m8_packed` (linear FP16) for `1 <= m <= 8`.
+/// Runs `onecat_gemm_fp16_m8_packed` (linear FP16) for `1 <= m <= 32`.
 #[inline]
 pub(super) fn forward_m8_packed(
     w: &PackedFp16M8,
@@ -376,7 +378,7 @@ pub(super) fn forward_m8_packed(
     ops_linear::gemm_fp16_m8_packed(&m8_base_desc(w, a, c, m), stream)
 }
 
-/// Runs `onecat_gemm_fp16_m8_packed` with fused Clamped-ReLU^2 epilogue for `1 <= m <= 8`.
+/// Runs `onecat_gemm_fp16_m8_packed` with fused Clamped-ReLU^2 epilogue for `1 <= m <= 32`.
 #[inline]
 pub(super) fn forward_m8_packed_relu2(
     w: &PackedFp16M8,
@@ -391,7 +393,7 @@ pub(super) fn forward_m8_packed_relu2(
     ops_linear::gemm_fp16_m8_packed(&desc, stream)
 }
 
-/// Runs `onecat_gemm_fp16_m8_packed` writing FP32 output (e.g. exact router logits) for `1 <= m <= 8`.
+/// Runs `onecat_gemm_fp16_m8_packed` writing FP32 output (e.g. exact router logits) for `1 <= m <= 32`.
 #[inline]
 pub(super) fn forward_m8_packed_fp32(
     w: &PackedFp16M8,
@@ -424,7 +426,7 @@ pub(super) fn forward_m8_packed_beta_strided(
 }
 
 /// Runs fused dual-input `onecat_gemm_fp16_m8_packed` (`C = A0 @ W0^T + A1 @ W1^T` in full FP32
-/// accumulation) against a K-concatenated `[W0, W1, zero_pad]` M8 weight for `1 <= m <= 8`.
+/// accumulation) against a K-concatenated `[W0, W1, zero_pad]` M8 weight for `1 <= m <= 32`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn forward_m8_packed_dual_a(
@@ -446,7 +448,7 @@ pub(super) fn forward_m8_packed_dual_a(
     ops_linear::gemm_fp16_m8_packed(&desc, stream)
 }
 
-/// Runs fused multi-output `onecat_gemm_fp16_m8_packed_split` (`<= 5` outputs) for `1 <= m <= 8`.
+/// Runs fused multi-output `onecat_gemm_fp16_m8_packed_split` (`<= 5` outputs) for `1 <= m <= 32`.
 #[inline]
 pub(super) fn forward_m8_packed_split(
     w: &PackedFp16M8,

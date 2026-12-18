@@ -18,7 +18,7 @@ use crate::GraphCaptureDims;
 use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
 use super::dsa::DsaLayerArgs;
-use super::m8_pack::{forward_m8_packed, forward_m8_packed_relu2};
+use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_relu2};
 use super::types::{
     Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5ExecView, Mistral5FfnWeights,
     Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits,
@@ -314,7 +314,7 @@ impl Mistral5ExecView<'_> {
             && (sh.ctx.tp_size == 2 || sh.ctx.tp_size == 4)
             && sh.wide_streams == 3
             && comm.is_some_and(|c| c.has_nvlink_p2p())
-            && num_tokens <= 32
+            && num_tokens <= 64
             && (h & 7) == 0
             && h <= 6144;
         let mut mode_a_compacted = false;
@@ -475,7 +475,7 @@ impl Mistral5ExecView<'_> {
         let fused_stride = ((qkv_gate_dim + db_dim) as usize).next_multiple_of(32) as i32;
         let norm1 = DevicePtr::from_buf(&sc.d_norm1);
 
-        if (1..=8).contains(&num_tokens)
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = gdp.wqkv_gate_m8
         {
             forward_m8_packed(
@@ -545,7 +545,7 @@ impl Mistral5ExecView<'_> {
         };
         ops_ssm::gdp_forward(sess, &gdp_desc, stream)?;
 
-        if (1..=8).contains(&num_tokens)
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = gdp.o_proj_m8
         {
             forward_m8_packed(
@@ -591,7 +591,7 @@ impl Mistral5ExecView<'_> {
     ) -> Result<()> {
         let (sh, sc) = (self.shared, self.scratch);
         let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
-        if (1..=8).contains(&num_tokens)
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = dense.w1_m8
         {
             forward_m8_packed_relu2(
@@ -620,7 +620,7 @@ impl Mistral5ExecView<'_> {
                 stream,
             )?;
         }
-        if (1..=8).contains(&num_tokens)
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = dense.w2_m8
         {
             forward_m8_packed(

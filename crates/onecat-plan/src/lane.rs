@@ -332,6 +332,10 @@ impl PrefillLanePlan {
                 plan.disable(format!(
                     "free VRAM ({post_weights_free_vram_bytes} B) below Mistral5 TP={tp} lane min ({min_required} B)"
                 ));
+            } else if first_gpu.total_vram_bytes >= 28 * 1024 * 1024 * 1024 {
+                // On 32 GiB+ GPUs, halve the inter-chunk lane idle bubble while staying
+                // within `estimated_vram_reserve_bytes` (already sized for `chunk_full`).
+                plan.chunk_restricted = 2048.min(plan.chunk_full);
             }
         }
         plan

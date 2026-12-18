@@ -4,15 +4,20 @@
 
 use anyhow::{Result, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::spec as ops_spec;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
+use onecat_ops::spec::{self as ops_spec, MtpCompactSyncArgs};
+use onecat_ops::tensor as ops_tensor;
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatMtpCommitSyncDesc, OnecatSliceCopyDesc,
+    OnecatStream, Session,
+};
 
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
     spec_graph_key,
 };
 
-use super::m8_pack::forward_m8_packed;
+use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
+use super::mtp::{MtpCtrlPtrs, MtpStepArgs, MtpStepScratch};
 use super::types::{Mistral5MtpState, Mistral5Rank};
 
 /// C ABI element offsets inside `h_round_meta` / `d_round_meta` for `onecat_mtp_*`.
@@ -165,6 +170,10 @@ impl Mistral5Rank {
         )?;
         {
             let mtp = self.mtp_mut()?;
+            if mtp.draft_d2h_inflight {
+                mtp.draft_d2h_done_ev.sync()?;
+                mtp.draft_d2h_inflight = false;
+            }
             mtp.sync_launched_in_round = false;
             let cap = mtp.h_round_meta.len();
             ensure!(off.total_len + 3 <= cap, "h_round_meta overflow");
@@ -237,6 +246,32 @@ impl Mistral5Rank {
         }
         self.spec_timer.mark_after_draft(stream)?;
 
+        // Overlap non-greedy draft token D2H on `copy_stream` with the 7.5 ms Target Verify pass
+        // so sampling starts immediately without a blocking `stream_sync` before rejection.
+        let mut overlapped_draft_d2h = false;
+        let n_drafts = actual_b * k;
+        if round.materialize_logits {
+            let copy_stream = sess.copy_stream();
+            if !copy_stream.is_null() && copy_stream != stream {
+                let mtp = self.mtp_mut()?;
+                ensure!(
+                    n_drafts <= mtp.h_round_out.len(),
+                    "h_round_out draft overflow"
+                );
+                mtp.draft_done_ev.record(stream)?;
+                ops_mem::stream_wait_event(copy_stream, &mtp.draft_done_ev)?;
+                let d_draft = DevicePtr::from_buf(&mtp.d_round_out);
+                ops_mem::memcpy_d2h_slice_async(
+                    &mut mtp.h_round_out[..n_drafts],
+                    d_draft,
+                    copy_stream,
+                )?;
+                mtp.draft_d2h_done_ev.record(copy_stream)?;
+                mtp.draft_d2h_inflight = true;
+                overlapped_draft_d2h = true;
+            }
+        }
+
         if use_graph {
             graph_cache.launch(
                 spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k),
@@ -250,7 +285,7 @@ impl Mistral5Rank {
         let draft_out_cap = self.mtp_ref()?.draft_out_cap;
         if round.materialize_logits {
             let rows = actual_verify as i32;
-            if (1..=8).contains(&rows)
+            if (1..=M8_PACKED_MAX_TOKENS).contains(&rows)
                 && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
                 && let Some(ref m8) = self.shared.weights.lm_head_m8
             {
@@ -270,14 +305,19 @@ impl Mistral5Rank {
                     .project_logits_only(sess, d_hid, rows, ws, ws_b, 32, 0, stream)?;
             }
             self.spec_timer.mark_after_verify(stream)?;
-            let (n_drafts, mtp) = (actual_b * k, self.mtp_mut()?);
-            ensure!(
-                n_drafts <= mtp.h_round_out.len(),
-                "h_round_out draft overflow"
-            );
-            let d_draft = DevicePtr::from_buf(&mtp.d_round_out);
-            ops_mem::memcpy_d2h_slice_async(&mut mtp.h_round_out[..n_drafts], d_draft, stream)?;
-            ops_mem::stream_sync(stream)?;
+            let mtp = self.mtp_mut()?;
+            if overlapped_draft_d2h {
+                mtp.draft_d2h_done_ev.sync()?;
+                mtp.draft_d2h_inflight = false;
+            } else {
+                ensure!(
+                    n_drafts <= mtp.h_round_out.len(),
+                    "h_round_out draft overflow"
+                );
+                let d_draft = DevicePtr::from_buf(&mtp.d_round_out);
+                ops_mem::memcpy_d2h_slice_async(&mut mtp.h_round_out[..n_drafts], d_draft, stream)?;
+                ops_mem::stream_sync(stream)?;
+            }
             return Ok((mtp.h_round_out[..n_drafts].to_vec(), Vec::new()));
         }
 
@@ -488,6 +528,180 @@ impl Mistral5Rank {
         mtp.d_sync_meta
             .copy_from_host_slice(&mtp.h_sync_meta[..len], st)?;
         Ok(())
+    }
+
+    /// Gathers exact accepted token positions `d_positions[b * k1 + accept[b]] -> ctrl.d_pos[b]`
+    /// on GPU (100% CUDA-Graph safe, exact for all `pos >= 0` including `pos == 0`).
+    fn compact_mtp_sync_positions(
+        &self,
+        ctrl: &MtpCtrlPtrs,
+        eff_b: usize,
+        k1: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let total = eff_b * k1;
+        let wide_b = (total * 16).next_multiple_of(256);
+        ensure!(
+            wide_b + eff_b * 16 <= self.scratch.d_update_tmp.len(),
+            "d_update_tmp too small for MTP sync position compaction"
+        );
+        let tmp_w = DeviceMutPtr::from_buf(&self.scratch.d_update_tmp);
+        let tmp_g = DeviceMutPtr::from_buf_offset(&self.scratch.d_update_tmp, wide_b);
+        let cp = |src, dst, rows, ss, ds| {
+            ops_tensor::tensor_slice_copy_fp16(
+                &OnecatSliceCopyDesc {
+                    src,
+                    dst,
+                    num_rows: rows,
+                    copy_cols: 2,
+                    src_stride: ss,
+                    src_col_off: 0,
+                    dst_stride: ds,
+                    dst_col_off: 0,
+                },
+                stream,
+            )
+        };
+        cp(
+            self.step_io.d_positions.as_ptr(),
+            tmp_w.as_mut_ptr(),
+            total as i32,
+            2,
+            8,
+        )?;
+        ops_tensor::gather_rows_fp16(
+            tmp_w.as_const(),
+            ctrl.d_accept.as_const(),
+            tmp_g,
+            eff_b as i32,
+            k1 as i32,
+            8,
+            stream,
+        )?;
+        cp(tmp_g.as_ptr(), ctrl.d_pos.as_mut_ptr(), eff_b as i32, 8, 2)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_mtp_sync_body(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        eff_b: usize,
+        k: usize,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (mtp, ctrl) = (self.mtp_ref()?, self.mtp_ctrl_ptrs(eff_b)?);
+        let (k1, total, h) = (k + 1, eff_b * (k + 1), self.shared.ctx.hidden_size);
+        // Reuse `step_io.d_token_ids` (sized >= eff_b*(k+1)) since Verify already consumed it.
+        ops_spec::mtp_prep_sync(
+            DevicePtr::from_buf(&mtp.d_sync_meta),
+            DeviceMutPtr::from_buf(&self.step_io.d_token_ids),
+            ctrl.d_accept,
+            total as i32,
+            eff_b as i32,
+            stream,
+        )?;
+        let full_dims = (
+            eff_b as i32,
+            total as i32,
+            k1 as i32,
+            max_kv_len,
+            max_blocks_per_seq,
+        );
+        let kv_args = MtpStepArgs::from_step_io(
+            &self.step_io,
+            DevicePtr::from_buf(&mtp.d_verify_hidden),
+            DeviceMutPtr::from_buf(&mtp.d_x),
+            full_dims,
+        );
+        if k == 0 {
+            let step_args = MtpStepArgs {
+                out: DeviceMutPtr::from_buf(&mtp.d_draft_h_out),
+                ..kv_args
+            };
+            self.forward_mtp_step(sess, comm, &step_args, stream)?;
+        } else {
+            // 1. Populate MTP KV + INT8 indexer cache for verify tokens & produce `d_x`/`d_norm1`.
+            self.exec_view().forward_mtp_kv_only(
+                sess,
+                comm,
+                &kv_args,
+                &mtp.d_eh_cat,
+                &mtp.d_x,
+                stream,
+            )?;
+            // 2. Compact final-accepted rows (`b*(k+1) + j_acc -> b`) so DSA readout, 512E MoE,
+            //    and AR run on ONLY `eff_b` rows instead of `eff_b*(k+1)` (4x less compute at K=3).
+            ops_spec::mtp_compact_sync_rows(
+                &MtpCompactSyncArgs {
+                    q_inout: DeviceMutPtr::from_buf(&self.scratch.d_norm1),
+                    gate_inout: DeviceMutPtr::null(),
+                    residual_inout: DeviceMutPtr::from_buf(&mtp.d_x),
+                    verify_seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
+                    accept_indices: ctrl.d_accept.as_const(),
+                    out_sync_seq_lens: ctrl.d_seq_lens,
+                    out_sync_q_start: ctrl.d_q_start,
+                    eff_b: eff_b as i32,
+                    k: k as i32,
+                    q_dim: h,
+                    hidden_size: h,
+                },
+                stream,
+            )?;
+            self.compact_mtp_sync_positions(&ctrl, eff_b, k1, stream)?;
+            // 3. Run DSA readout + 512E LatentMoE + mtp.norm on ONLY `eff_b` compacted rows,
+            //    writing directly to `mtp.d_draft_h_out` (idempotently rewriting `j_acc` KV slot).
+            let compact_args = MtpStepArgs {
+                tok: DevicePtr::null(),
+                hid: DevicePtr::null(),
+                bt: DevicePtr::from_buf(&self.step_io.d_block_table),
+                t2s: ctrl.d_q_start.as_const(),
+                pos: ctrl.d_pos.as_const(),
+                sl: ctrl.d_seq_lens.as_const(),
+                out: DeviceMutPtr::from_buf(&mtp.d_draft_h_out),
+                dims: (
+                    eff_b as i32,
+                    eff_b as i32,
+                    1,
+                    max_kv_len,
+                    max_blocks_per_seq,
+                ),
+            };
+            let mtp_sc = MtpStepScratch {
+                d_eh_cat: &mtp.d_eh_cat,
+                d_x: &mtp.d_x,
+                d_res: &mtp.d_res,
+            };
+            self.exec_view().forward_mtp_post_prologue(
+                sess,
+                comm,
+                &compact_args,
+                &mtp_sc,
+                stream,
+            )?;
+        }
+        self.run_mtp_lm_head_argmax(
+            sess,
+            comm,
+            DevicePtr::from_buf(&mtp.d_draft_h_out),
+            eff_b as i32,
+            ctrl.d_next_tok,
+            stream,
+        )?;
+        let commit = OnecatMtpCommitSyncDesc {
+            sync_meta: DevicePtr::from_buf(&mtp.d_sync_meta).as_typed_ptr::<i32>(),
+            d_last_hidden: mtp.d_draft_h_out.as_ptr(),
+            mtp_d_draft_next_tok: ctrl.d_next_tok.as_const().as_typed_ptr::<i32>(),
+            mtp_d_seq_hidden: mtp.d_hidden_slots.as_mut_ptr(),
+            mtp_d_seq_draft0: DeviceMutPtr::from_buf(&mtp.d_draft0_tokens)
+                .as_typed_mut_ptr::<i32>(),
+            slots_offset: (total + eff_b) as i32,
+            actual_b: eff_b as i32,
+            hidden_size: h,
+        };
+        ops_spec::mtp_commit_sync(&commit, stream)
     }
 
     pub(super) fn forward_mtp_sync_prepared_impl(

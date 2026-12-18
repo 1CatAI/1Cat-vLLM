@@ -18,6 +18,7 @@ use crate::blocks::{
     UnifiedLmHead, resolve_max_batch,
 };
 
+use super::moe::moe_normed_scratch_bytes;
 use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
     Mistral5ScratchCfg, Mistral5Weights,
@@ -28,7 +29,8 @@ pub(super) const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * 1024 * 1024;
 const GIB_U64: u64 = 1024 * 1024 * 1024;
 const KV_SAFETY_MARGIN_BYTES: usize = 512 * MIB;
-const IDX_SCORE_CHUNK_ROWS: usize = 64;
+pub(super) const IDX_SCORE_BUF_BASE_ROWS: usize = 64;
+pub(super) const IDX_SCORE_CHUNK_ROWS: usize = 256;
 
 /// Inputs for pure DCP-sharded DSA KV + INT8 indexer + MTP FP16 KV block sizing.
 #[derive(Debug, Clone, Copy)]
@@ -426,7 +428,7 @@ pub(super) fn alloc_mistral5_scratch(
         d_idx_q: b(mt * idx_h * idx_d * 2)?,
         d_idx_kw: b(mt * (idx_d + idx_h) * 2)?,
         d_idx_q_weights: b(mt * idx_h * 4)?,
-        d_idx_scores: b(IDX_SCORE_CHUNK_ROWS * idx_stride * 2)?,
+        d_idx_scores: b(IDX_SCORE_BUF_BASE_ROWS * idx_stride * 2)?,
         d_idx_owned_lb: z(max_batch * max_bt * 4)?,
         d_idx_owned_counts: z(max_batch * 4)?,
         d_idx_pairs_local: opt(dm, IDX_SCORE_CHUNK_ROWS * topk * 8)?,
@@ -438,7 +440,7 @@ pub(super) fn alloc_mistral5_scratch(
         d_latent_local: b(mt * lat_loc * 2)?,
         d_latent_full: b(mt * lat * 2)?,
         d_moe_out: b(mt * lat * 2)?,
-        d_moe_normed: b(mt * lat * 2)?,
+        d_moe_normed: b(moe_normed_scratch_bytes(mt, k_tok, lat))?,
         d_router_logits: b(mt * n_exp * 4)?,
         d_topk_ids: b(mt * k_tok * 4)?,
         d_topk_weights: b(mt * k_tok * 4)?,
@@ -448,10 +450,10 @@ pub(super) fn alloc_mistral5_scratch(
 
 fn alloc_mtp_state(
     sess: &Session,
-    dims: [usize; 5],
+    dims: [usize; 6],
     stream: OnecatStream,
 ) -> Result<Mistral5MtpState> {
-    let [h, mt, usable_gdn, steps, mb] = dims;
+    let [h, mt, usable_gdn, steps, mb, bt_rows] = dims;
     let (slots, v_toks) = (usable_gdn + 2, mb * (steps + 1));
     let draft_out_cap = (mb * steps).max(1);
     let round_out_len = draft_out_cap + v_toks;
@@ -480,7 +482,14 @@ fn alloc_mtp_state(
         h_sync_meta: PinnedBuf::filled(s_cap, 0i32)?,
         verify_lm_done_ev: Event::new(sess, false)?,
         verify_done_ev: Event::new(sess, false)?,
+        draft_done_ev: Event::new(sess, false)?,
+        draft_d2h_done_ev: Event::new(sess, false)?,
+        draft_d2h_inflight: false,
         sync_launched_in_round: false,
+        bt_dirty_cols: vec![0; bt_rows],
+        bt_shadow: vec![Vec::new(); bt_rows],
+        bt_shadow_valid: vec![false; bt_rows],
+        last_t2s_key: None,
     })
 }
 
@@ -731,7 +740,14 @@ pub(super) fn alloc_mistral5_runtime(
         .transpose()?;
     let mtp = has_mtp
         .then(|| {
-            let dims = [hidden, max_step_tokens, usable_gdn, mtp_steps, mtp_mb];
+            let dims = [
+                hidden,
+                max_step_tokens,
+                usable_gdn,
+                mtp_steps,
+                mtp_mb,
+                max_batch,
+            ];
             alloc_mtp_state(sess, dims, stream)
         })
         .transpose()?;

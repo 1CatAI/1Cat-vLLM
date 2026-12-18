@@ -13,7 +13,8 @@ use onecat_ops::spec::{
     sparse_topk_packed_u32_stride,
 };
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, OnecatSampleDesc, OnecatStream, Session, stream_sync,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatSampleDesc, OnecatStream, PinnedBuf,
+    Session, stream_sync,
 };
 
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
@@ -26,6 +27,7 @@ pub(crate) use self::shortlist::{Shortlist, covers_nucleus_for, shortlist_for};
 #[cfg(test)]
 mod tests;
 
+use self::spec::upload_staged_row_params;
 #[allow(unused_imports)]
 pub(in crate::engine) use self::spec::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
@@ -93,13 +95,26 @@ pub(super) fn build_standard_logprob_infos(
         .collect()
 }
 
+pub(super) struct ShortlistHostBufs {
+    pub(super) temps: [PinnedBuf<f32>; 2],
+    pub(super) temp_slot: usize,
+    pub(super) gathered_packed: PinnedBuf<f32>,
+}
+
+pub(super) struct Rank0HostBufs {
+    pub(super) params_u32: [PinnedBuf<u32>; 2],
+    pub(super) param_slot: usize,
+    pub(super) sampled_tokens: PinnedBuf<i32>,
+    pub(super) lp_vals: PinnedBuf<f32>,
+    pub(super) top_vals: PinnedBuf<f32>,
+    pub(super) top_ids: PinnedBuf<i32>,
+}
+
 pub(in crate::engine) struct SamplerBuffers {
     pub(in crate::engine) d_out_tokens: DeviceBuffer,
     pub(super) d_temperatures: DeviceBuffer,
-    pub(super) d_top_ps: Option<DeviceBuffer>,
-    pub(super) d_top_ks: Option<DeviceBuffer>,
-    pub(super) d_min_ps: Option<DeviceBuffer>,
-    pub(super) d_seeds: Option<DeviceBuffer>,
+    /// Single contiguous rank-0 staging buffer for `[seeds, temps, top_ps, top_ks, min_ps]`.
+    pub(super) d_spec_params: Option<DeviceBuffer>,
     d_rep_pen: DeviceBuffer,
     d_pres_pen: DeviceBuffer,
     d_freq_pen: DeviceBuffer,
@@ -117,10 +132,13 @@ pub(in crate::engine) struct SamplerBuffers {
     pub(super) d_out_logprobs: Option<DeviceBuffer>,
     pub(super) d_out_top_lp_vals: Option<DeviceBuffer>,
     pub(super) d_out_top_lp_ids: Option<DeviceBuffer>,
-    pub(super) d_spec_row_temps: Option<DeviceBuffer>,
     pub(super) d_spec_scratch_tokens: Option<DeviceBuffer>,
     /// Reusable full-vocab staging buffer for TP speculative fallback rows (zero per-step cudaMalloc).
     pub(super) d_full_spec_logits: Mutex<Option<DeviceBuffer>>,
+    /// Pre-allocated pinned host buffers for shortlist H2D/D2H (eliminates pageable UVA stalls).
+    pub(super) h_shortlist: Mutex<ShortlistHostBufs>,
+    /// Pre-allocated rank-0 pinned host staging for parameter H2D and token/logprob D2H.
+    pub(super) h_rank0: Option<Mutex<Rank0HostBufs>>,
     pub(super) max_batch: usize,
     pub(super) max_rows: usize,
     bitmask_words: usize,
@@ -144,13 +162,34 @@ impl SamplerBuffers {
                 None
             })
         };
+        let batch_cap = max_batch.max(1);
+        let rows_cap = max_rows.max(1);
+        let h_shortlist = ShortlistHostBufs {
+            temps: [PinnedBuf::zeroed(batch_cap)?, PinnedBuf::zeroed(batch_cap)?],
+            temp_slot: 0,
+            gathered_packed: PinnedBuf::zeroed(
+                world_size.max(1) * rows_cap * SPARSE_TOPK_PACK_STRIDE,
+            )?,
+        };
+        let h_rank0 = if rank == 0 {
+            Some(Mutex::new(Rank0HostBufs {
+                params_u32: [
+                    PinnedBuf::zeroed(rows_cap * 6)?,
+                    PinnedBuf::zeroed(rows_cap * 6)?,
+                ],
+                param_slot: 0,
+                sampled_tokens: PinnedBuf::zeroed(rows_cap)?,
+                lp_vals: PinnedBuf::zeroed(rows_cap)?,
+                top_vals: PinnedBuf::zeroed(rows_cap * MAX_TOP_LOGPROBS)?,
+                top_ids: PinnedBuf::filled(rows_cap * MAX_TOP_LOGPROBS, -1)?,
+            }))
+        } else {
+            None
+        };
         Ok(Self {
             d_out_tokens: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_temperatures: sess.alloc_zeroed(max_batch * 4, stream)?,
-            d_top_ps: alloc_r0(max_rows * 4)?,
-            d_top_ks: alloc_r0(max_rows * 4)?,
-            d_min_ps: alloc_r0(max_rows * 4)?,
-            d_seeds: alloc_r0(max_rows * 8)?,
+            d_spec_params: alloc_r0(rows_cap * 24)?,
             d_rep_pen: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_pres_pen: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_freq_pen: sess.alloc_zeroed(max_batch * 4, stream)?,
@@ -174,9 +213,10 @@ impl SamplerBuffers {
             d_out_logprobs: alloc_r0(max_rows * 4)?,
             d_out_top_lp_vals: alloc_r0(max_rows * MAX_TOP_LOGPROBS * 4)?,
             d_out_top_lp_ids: alloc_r0(max_rows * MAX_TOP_LOGPROBS * 4)?,
-            d_spec_row_temps: alloc_r0(max_rows * 4)?,
             d_spec_scratch_tokens: alloc_r0(max_rows * 4)?,
             d_full_spec_logits: Mutex::new(None),
+            h_shortlist: Mutex::new(h_shortlist),
+            h_rank0,
             max_batch,
             max_rows,
             bitmask_words,
@@ -489,17 +529,31 @@ fn read_standard_logprobs(
         .d_out_top_lp_ids
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?;
-    let mut lp_vals = vec![0.0f32; bu];
-    d_lp.copy_to_host_slice(&mut lp_vals, stream)?;
-    let mut top_vals = vec![0.0f32; bu * max_top_lp];
-    let mut top_ids = vec![-1i32; bu * max_top_lp];
+    let h_lock = sb
+        .h_rank0
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing rank 0 h_rank0"))?;
+    let mut h = h_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("SamplerBuffers h_rank0 lock poisoned"))?;
+    let top_n = bu * max_top_lp;
+    if bu > h.lp_vals.len() || top_n > h.top_vals.len() || top_n > h.top_ids.len() {
+        bail!(
+            "standard logprobs readback ({bu} rows, top {max_top_lp}) exceeds SamplerBuffers capacity"
+        );
+    }
+    d_lp.copy_to_host_slice(&mut h.lp_vals[..bu], stream)?;
     if max_top_lp > 0 {
-        d_tlp_v.copy_to_host_slice(&mut top_vals, stream)?;
-        d_tlp_i.copy_to_host_slice(&mut top_ids, stream)?;
+        d_tlp_v.copy_to_host_slice(&mut h.top_vals[..top_n], stream)?;
+        d_tlp_i.copy_to_host_slice(&mut h.top_ids[..top_n], stream)?;
     }
     stream_sync(stream)?;
     Ok(Some(build_standard_logprob_infos(
-        sampling, &lp_vals, &top_vals, &top_ids, max_top_lp,
+        sampling,
+        &h.lp_vals[..bu],
+        &h.top_vals[..top_n],
+        &h.top_ids[..top_n],
+        max_top_lp,
     )))
 }
 
@@ -544,9 +598,6 @@ pub(in crate::engine) fn sample_standard_step(
         stream,
     )?;
 
-    let top_ps: Vec<f32> = sampling.iter().map(|s| s.top_p).collect();
-    let top_ks: Vec<i32> = sampling.iter().map(|s| s.top_k).collect();
-    let min_ps: Vec<f32> = sampling.iter().map(|s| s.min_p).collect();
     let want_logprobs = sampling.iter().any(|s| s.logprobs || s.top_logprobs > 0);
     let max_top_lp = sampling
         .iter()
@@ -573,26 +624,7 @@ pub(in crate::engine) fn sample_standard_step(
     .filter(|batch| batch.uncovered.is_empty())
     {
         if rank == 0 {
-            let d_top_p = sb
-                .d_top_ps
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ps"))?;
-            let d_top_k = sb
-                .d_top_ks
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ks"))?;
-            let d_min_p = sb
-                .d_min_ps
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_min_ps"))?;
-            let d_seeds = sb
-                .d_seeds
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_seeds"))?;
-            d_top_p.copy_from_host_slice(&top_ps, stream)?;
-            d_top_k.copy_from_host_slice(&top_ks, stream)?;
-            d_min_p.copy_from_host_slice(&min_ps, stream)?;
-            d_seeds.copy_from_host_slice(seq_seeds, stream)?;
+            let (d_params, offsets) = upload_staged_row_params(sb, sampling, seq_seeds, 1, stream)?;
             let d_lp = sb
                 .d_out_logprobs
                 .as_ref()
@@ -607,10 +639,11 @@ pub(in crate::engine) fn sample_standard_step(
                 .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?;
             let merge_desc = OnecatTpMergeSampleDesc {
                 gathered_packed: gathered.packed,
-                temperatures: sb.d_temperatures.as_ptr() as *const f32,
-                top_ps: d_top_p.as_ptr() as *const f32,
-                top_ks: d_top_k.as_ptr() as *const i32,
-                min_ps: d_min_p.as_ptr() as *const f32,
+                temperatures: DevicePtr::from_buf_offset(d_params, offsets.temps)
+                    .as_typed_ptr::<f32>(),
+                top_ps: DevicePtr::from_buf_offset(d_params, offsets.top_ps).as_typed_ptr::<f32>(),
+                top_ks: DevicePtr::from_buf_offset(d_params, offsets.top_ks).as_typed_ptr::<i32>(),
+                min_ps: DevicePtr::from_buf_offset(d_params, offsets.min_ps).as_typed_ptr::<f32>(),
                 out_token_ids: sb.d_out_tokens.as_mut_ptr() as *mut i32,
                 out_token_logprobs: if want_logprobs {
                     d_lp.as_mut_ptr() as *mut f32
@@ -633,7 +666,7 @@ pub(in crate::engine) fn sample_standard_step(
                 num_rows: b,
                 k: SPARSE_TOPK_K as i32,
                 top_logprobs_n: max_top_lp as i32,
-                seeds: d_seeds.as_ptr() as *const u64,
+                seeds: DevicePtr::from_buf_offset(d_params, offsets.seeds).as_typed_ptr::<u64>(),
                 ..OnecatTpMergeSampleDesc::default()
             };
             ops_spec::tp_merge_topk_and_sample(&merge_desc, stream)?;
@@ -652,22 +685,7 @@ pub(in crate::engine) fn sample_standard_step(
                 sb.max_rows
             );
         }
-        let d_top_p = sb
-            .d_top_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ps"))?;
-        let d_top_k = sb
-            .d_top_ks
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_top_ks"))?;
-        let d_min_p = sb
-            .d_min_ps
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_min_ps"))?;
-        let d_seeds = sb
-            .d_seeds
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_seeds"))?;
+        let (d_params, offsets) = upload_staged_row_params(sb, sampling, seq_seeds, 1, stream)?;
         let d_lp = sb
             .d_out_logprobs
             .as_ref()
@@ -680,26 +698,19 @@ pub(in crate::engine) fn sample_standard_step(
             .d_out_top_lp_ids
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing rank 0 d_out_top_lp_ids"))?;
-        let temperatures: Vec<_> = sampling.iter().map(|p| p.temperature).collect();
-        sb.d_temperatures
-            .copy_from_host_slice(&temperatures, stream)?;
-        d_top_p.copy_from_host_slice(&top_ps, stream)?;
-        d_top_k.copy_from_host_slice(&top_ks, stream)?;
-        d_min_p.copy_from_host_slice(&min_ps, stream)?;
-        d_seeds.copy_from_host_slice(seq_seeds, stream)?;
         let sample_desc = OnecatSampleDesc {
             logits: full_logits,
             out_token_ids: sb.d_out_tokens.as_mut_ptr() as *mut i32,
-            temperatures: sb.d_temperatures.as_ptr() as *const f32,
-            top_ps: d_top_p.as_ptr() as *const f32,
-            top_ks: d_top_k.as_ptr() as *const i32,
+            temperatures: DevicePtr::from_buf_offset(d_params, offsets.temps).as_typed_ptr::<f32>(),
+            top_ps: DevicePtr::from_buf_offset(d_params, offsets.top_ps).as_typed_ptr::<f32>(),
+            top_ks: DevicePtr::from_buf_offset(d_params, offsets.top_ks).as_typed_ptr::<i32>(),
             seed: 0,
             step_offset: 0,
             batch_size: b,
             vocab_size,
             logits_fp32: false,
-            min_ps: d_min_p.as_ptr() as *const f32,
-            seeds: d_seeds.as_ptr() as *const u64,
+            min_ps: DevicePtr::from_buf_offset(d_params, offsets.min_ps).as_typed_ptr::<f32>(),
+            seeds: DevicePtr::from_buf_offset(d_params, offsets.seeds).as_typed_ptr::<u64>(),
             out_token_logprobs: if want_logprobs {
                 d_lp.as_mut_ptr() as *mut f32
             } else {

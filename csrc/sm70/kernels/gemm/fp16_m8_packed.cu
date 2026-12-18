@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp16_gemm_common.cuh"
+#include "fp16_m16_packed.cuh"
 #include "fp8_gemm_common.cuh"
 
 namespace {
@@ -12,6 +13,7 @@ using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp16_detail::ensure_max_shared_carveout;
 using onecat::sm70::fp16_detail::hmma_k16_smem_step;
 using onecat::sm70::fp16_detail::hmma_k8_smem_step;
+using onecat::sm70::fp16_detail::m8_clamped_relu2;
 using onecat::sm70::fp8_detail::PackConcatPod;
 using onecat::sm70::fp8_detail::SplitOutPod;
 
@@ -878,16 +880,6 @@ __global__ __launch_bounds__(256, 4) void fp16_pack_m8_concat_kernel(
   }
 }
 
-__device__ __forceinline__ float m8_clamped_relu2(float x, float lim) {
-  const float xf = __half2float(__float2half_rn(x));
-  if (isnan(xf)) return xf;
-  if (xf <= 0.0f) return 0.0f;
-  const float c = (lim > 0.0f) ? (lim * tanhf(xf / lim)) : xf;
-  if (isnan(c)) return c;
-  const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
-  return r * r;
-}
-
 template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi>
 __global__ __launch_bounds__(
     Warps * 32, (Warps == 16) ? 1 : ((Warps == 4) ? 4 : ((Tile == 32) ? 2 : 3)))
@@ -1327,7 +1319,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   const int32_t a1_row_stride = desc->a1_row_stride;
   const bool dual_a = (a1 != nullptr);
   if (m == 0 || n == 0) return ONECAT_OK;
-  if (a == nullptr || w_packed == nullptr || c == nullptr || m < 0 || m > 8 ||
+  if (a == nullptr || w_packed == nullptr || c == nullptr || m < 0 || m > 32 ||
       n < 0 || k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
       (warps != 4 && warps != 8 && warps != 16) || (warps == 4 && tile != 32) ||
       (out_fp32 != 0 && (beta != 0.0f || clamp_limit != 0.0f)) ||
@@ -1370,6 +1362,11 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   SplitOutPod dummy{};
   const bool extra =
       (beta != 0.0f) || (clamp_limit != 0.0f) || (out_fp32 != 0) || dual_a;
+  if (m > 8) {
+    return onecat::sm70::fp16_detail::launch_fp16_m16_packed(
+        c, ah, a1h, wh, m, n, k, k0, k1, tile, warps, a_row_stride,
+        a1_row_stride, alpha, beta, clamp_limit, out_fp32, extra, cu_stream);
+  }
 #define LAUNCH_M8(W, T, E)                                                     \
   fp16_m8_packed_kernel<W, T, false, E>                                        \
       <<<static_cast<unsigned int>(n / T), W * 32, 0, cu_stream>>>(            \
@@ -1410,7 +1407,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
   const float alpha = desc->alpha;
   if (m == 0) return ONECAT_OK;
   if (a == nullptr || w_packed == nullptr || outputs == nullptr ||
-      n_list == nullptr || num_outs <= 0 || num_outs > 5 || m < 0 || m > 8 ||
+      n_list == nullptr || num_outs <= 0 || num_outs > 5 || m < 0 || m > 32 ||
       k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
       (warps != 8 && warps != 16) || desc->beta != 0.0f ||
       ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(w_packed) |
@@ -1467,6 +1464,12 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
   const auto* a1h = static_cast<const half*>(desc->a1);
   const auto* wh = static_cast<const half*>(w_packed);
   const bool extra = n_split_a || (desc->clamp_limit != 0.0f);
+  if (m > 8) {
+    return onecat::sm70::fp16_detail::launch_fp16_m16_packed_split(
+        pod, ah, a1h, wh, m, total_n, k, desc->k0, tile, warps,
+        desc->a_row_stride, desc->a1_row_stride, alpha, desc->clamp_limit,
+        desc->out_fp32, extra, cu_stream);
+  }
 #define LAUNCH_M8_S(W, T, E)                                                   \
   fp16_m8_packed_kernel<W, T, true, E>                                         \
       <<<static_cast<unsigned int>(total_n / T), W * 32, 0, cu_stream>>>(      \

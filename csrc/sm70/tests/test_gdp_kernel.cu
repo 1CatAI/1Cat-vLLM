@@ -60,6 +60,7 @@ int g_failures = 0;
 struct DiffStats {
   double rel_l2 = 0.0;
   double max_abs = 0.0;
+  double cos_sim = 1.0;
   size_t diff_elems = 0;
   size_t non_finite = 0;
 };
@@ -128,7 +129,9 @@ DiffStats compare_fp16_exact(const std::vector<__half>& a,
                              const std::vector<__half>& b) {
   DiffStats s{};
   double d2 = 0.0;
+  double a2 = 0.0;
   double r2 = 0.0;
+  double dot = 0.0;
   const size_t n = std::min(a.size(), b.size());
   for (size_t i = 0; i < n; ++i) {
     const uint16_t ba = half_to_bits(a[i]);
@@ -139,14 +142,19 @@ DiffStats compare_fp16_exact(const std::vector<__half>& a,
       ++s.non_finite;
       continue;
     }
-    const double d =
-        std::fabs(static_cast<double>(fa) - static_cast<double>(fb));
+    const double da = static_cast<double>(fa);
+    const double db = static_cast<double>(fb);
+    const double d = std::fabs(da - db);
     if (ba != bb) ++s.diff_elems;
     if (d > s.max_abs) s.max_abs = d;
     d2 += d * d;
-    r2 += static_cast<double>(fb) * static_cast<double>(fb);
+    a2 += da * da;
+    r2 += db * db;
+    dot += da * db;
   }
   s.rel_l2 = std::sqrt(d2 / (r2 + 1e-12));
+  const double denom = std::sqrt(a2 * r2);
+  s.cos_sim = (denom > 1e-18) ? (dot / denom) : ((d2 <= 1e-18) ? 1.0 : 0.0);
   return s;
 }
 
@@ -154,7 +162,9 @@ DiffStats compare_f32_exact(const std::vector<float>& a,
                             const std::vector<float>& b) {
   DiffStats s{};
   double d2 = 0.0;
+  double a2 = 0.0;
   double r2 = 0.0;
+  double dot = 0.0;
   const size_t n = std::min(a.size(), b.size());
   for (size_t i = 0; i < n; ++i) {
     uint32_t ba = 0;
@@ -165,14 +175,19 @@ DiffStats compare_f32_exact(const std::vector<float>& a,
       ++s.non_finite;
       continue;
     }
-    const double d =
-        std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+    const double da = static_cast<double>(a[i]);
+    const double db = static_cast<double>(b[i]);
+    const double d = std::fabs(da - db);
     if (ba != bb) ++s.diff_elems;
     if (d > s.max_abs) s.max_abs = d;
     d2 += d * d;
-    r2 += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    a2 += da * da;
+    r2 += db * db;
+    dot += da * db;
   }
   s.rel_l2 = std::sqrt(d2 / (r2 + 1e-12));
+  const double denom = std::sqrt(a2 * r2);
+  s.cos_sim = (denom > 1e-18) ? (dot / denom) : ((d2 <= 1e-18) ? 1.0 : 0.0);
   return s;
 }
 
@@ -184,6 +199,18 @@ bool check_bound(const char* name, const DiffStats& s, double max_rel_l2,
       "  [%s] %-42s relL2=%.6f (<=%.6f) maxAbs=%.6f (<=%.6f) diff=%zu nan=%zu\n",
       ok ? "PASS" : "FAIL", name, s.rel_l2, max_rel_l2, s.max_abs, max_abs_lim,
       s.diff_elems, s.non_finite);
+  if (!ok) ++g_failures;
+  return ok;
+}
+
+bool check_wy_parity(const char* name, const DiffStats& s, double max_abs_lim,
+                     double min_cos) {
+  const bool ok = (s.non_finite == 0) && (s.max_abs <= max_abs_lim) &&
+                  (s.cos_sim >= min_cos);
+  std::printf(
+      "  [%s] %-42s maxAbs=%.6f (<=%.6f) cos=%.7f (>=%.7f) relL2=%.6f nan=%zu\n",
+      ok ? "PASS" : "FAIL", name, s.max_abs, max_abs_lim, s.cos_sim, min_cos,
+      s.rel_l2, s.non_finite);
   if (!ok) ++g_failures;
   return ok;
 }
@@ -924,7 +951,9 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
     return d;
   };
 
-  // --- Part A: Full 512 vs 300 + 212 prefix split ---
+  // --- Part A1: Chunk-aligned 512 vs 304 + 208 prefix split (bit-exact) ---
+  constexpr int32_t T1_aligned = 304;  // 19 * 16 (aligned to WY chunk C=16)
+  constexpr int32_t T2_aligned = T - T1_aligned;
   EXPECT_CUDA(cudaMemcpy(d_conv_a, h_init_conv.data(),
                          conv_slot_sz * sizeof(__half),
                          cudaMemcpyHostToDevice));
@@ -946,20 +975,21 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
   EXPECT_OK(onecat_gdp_forward(sess, &d_full, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
-  int32_t qsl_p1[2] = {0, T1};
+  int32_t qsl_a1[2] = {0, T1_aligned};
   EXPECT_CUDA(
-      cudaMemcpy(d_qsl, qsl_p1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
-  OnecatGdpStepDesc d_p1 = make_base_desc(0, T1, d_conv_b, d_ssm_b, d_out_b, nullptr);
-  EXPECT_OK(onecat_gdp_forward(sess, &d_p1, stream));
+      cudaMemcpy(d_qsl, qsl_a1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+  OnecatGdpStepDesc d_a1 =
+      make_base_desc(0, T1_aligned, d_conv_b, d_ssm_b, d_out_b, nullptr);
+  EXPECT_OK(onecat_gdp_forward(sess, &d_a1, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
-  int32_t qsl_p2[2] = {0, T2};
+  int32_t qsl_a2[2] = {0, T2_aligned};
   EXPECT_CUDA(
-      cudaMemcpy(d_qsl, qsl_p2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
-  OnecatGdpStepDesc d_p2 = make_base_desc(
-      T1, T2, d_conv_b, d_ssm_b,
-      d_out_b + static_cast<size_t>(T1) * out_dim, nullptr);
-  EXPECT_OK(onecat_gdp_forward(sess, &d_p2, stream));
+      cudaMemcpy(d_qsl, qsl_a2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+  OnecatGdpStepDesc d_a2 = make_base_desc(
+      T1_aligned, T2_aligned, d_conv_b, d_ssm_b,
+      d_out_b + static_cast<size_t>(T1_aligned) * out_dim, nullptr);
+  EXPECT_OK(onecat_gdp_forward(sess, &d_a2, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
   std::vector<__half> out_a(static_cast<size_t>(T) * out_dim);
@@ -980,13 +1010,108 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
                          cudaMemcpyDeviceToHost));
 
   bool ok = true;
-  ok = check_bit_exact("PrefixSplit 512 vs 300+212 [output]",
+  ok = check_bit_exact("PrefixSplit 512 vs 304+208 [output]",
                        compare_fp16_exact(out_a, out_b)) &&
+       ok;
+  ok = check_bit_exact("PrefixSplit 512 vs 304+208 [conv_state]",
+                       compare_fp16_exact(conv_a, conv_b)) &&
+       ok;
+  ok = check_bit_exact("PrefixSplit 512 vs 304+208 [ssm_state]",
+                       compare_f32_exact(ssm_a, ssm_b)) &&
+       ok;
+
+  // --- Part A2: Unaligned 512 vs 300 + 212 prefix split (WY HMMA parity) ---
+  EXPECT_CUDA(cudaMemcpy(d_conv_b, h_init_conv.data(),
+                         conv_slot_sz * sizeof(__half),
+                         cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_ssm_b, h_init_ssm.data(),
+                         ssm_slot_sz * sizeof(float), cudaMemcpyHostToDevice));
+  int32_t qsl_p1[2] = {0, T1};
+  EXPECT_CUDA(
+      cudaMemcpy(d_qsl, qsl_p1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+  OnecatGdpStepDesc d_p1 = make_base_desc(0, T1, d_conv_b, d_ssm_b, d_out_b, nullptr);
+  EXPECT_OK(onecat_gdp_forward(sess, &d_p1, stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+
+  int32_t qsl_p2[2] = {0, T2};
+  EXPECT_CUDA(
+      cudaMemcpy(d_qsl, qsl_p2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+  OnecatGdpStepDesc d_p2 = make_base_desc(
+      T1, T2, d_conv_b, d_ssm_b,
+      d_out_b + static_cast<size_t>(T1) * out_dim, nullptr);
+  EXPECT_OK(onecat_gdp_forward(sess, &d_p2, stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+
+  EXPECT_CUDA(cudaMemcpy(out_b.data(), d_out_b, out_b.size() * sizeof(__half),
+                         cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(conv_b.data(), d_conv_b, conv_slot_sz * sizeof(__half),
+                         cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(ssm_b.data(), d_ssm_b, ssm_slot_sz * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+
+  ok = check_wy_parity("PrefixSplit 512 vs 300+212 [output]",
+                       compare_fp16_exact(out_a, out_b), 3e-3, 0.99999) &&
        ok;
   ok = check_bit_exact("PrefixSplit 512 vs 300+212 [conv_state]",
                        compare_fp16_exact(conv_a, conv_b)) &&
        ok;
-  ok = check_bit_exact("PrefixSplit 512 vs 300+212 [ssm_state]",
+  ok = check_wy_parity("PrefixSplit 512 vs 300+212 [ssm_state]",
+                       compare_f32_exact(ssm_a, ssm_b), 3e-3, 0.99999) &&
+       ok;
+
+  // --- Part A3: Sub-64 sequential 48 vs 20 + 28 prefix split (bit-exact) ---
+  constexpr int32_t TS = 48, TS1 = 20, TS2 = 28;
+  EXPECT_CUDA(cudaMemcpy(d_conv_a, h_init_conv.data(),
+                         conv_slot_sz * sizeof(__half),
+                         cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_conv_b, h_init_conv.data(),
+                         conv_slot_sz * sizeof(__half),
+                         cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_ssm_a, h_init_ssm.data(),
+                         ssm_slot_sz * sizeof(float), cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_ssm_b, h_init_ssm.data(),
+                         ssm_slot_sz * sizeof(float), cudaMemcpyHostToDevice));
+  int32_t qsl_s[2] = {0, TS}, qsl_s1[2] = {0, TS1}, qsl_s2[2] = {0, TS2};
+  EXPECT_CUDA(
+      cudaMemcpy(d_qsl, qsl_s, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+  OnecatGdpStepDesc d_sfull =
+      make_base_desc(0, TS, d_conv_a, d_ssm_a, d_out_a, nullptr);
+  EXPECT_OK(onecat_gdp_forward(sess, &d_sfull, stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+  EXPECT_CUDA(
+      cudaMemcpy(d_qsl, qsl_s1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+  OnecatGdpStepDesc d_sp1 =
+      make_base_desc(0, TS1, d_conv_b, d_ssm_b, d_out_b, nullptr);
+  EXPECT_OK(onecat_gdp_forward(sess, &d_sp1, stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+  EXPECT_CUDA(
+      cudaMemcpy(d_qsl, qsl_s2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+  OnecatGdpStepDesc d_sp2 = make_base_desc(
+      TS1, TS2, d_conv_b, d_ssm_b,
+      d_out_b + static_cast<size_t>(TS1) * out_dim, nullptr);
+  EXPECT_OK(onecat_gdp_forward(sess, &d_sp2, stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+  std::vector<__half> sout_a(static_cast<size_t>(TS) * out_dim);
+  std::vector<__half> sout_b(static_cast<size_t>(TS) * out_dim);
+  EXPECT_CUDA(cudaMemcpy(sout_a.data(), d_out_a, sout_a.size() * sizeof(__half),
+                         cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(sout_b.data(), d_out_b, sout_b.size() * sizeof(__half),
+                         cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(conv_a.data(), d_conv_a, conv_slot_sz * sizeof(__half),
+                         cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(conv_b.data(), d_conv_b, conv_slot_sz * sizeof(__half),
+                         cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(ssm_a.data(), d_ssm_a, ssm_slot_sz * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(ssm_b.data(), d_ssm_b, ssm_slot_sz * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+  ok = check_bit_exact("PrefixSplit 48 vs 20+28 [output]",
+                       compare_fp16_exact(sout_a, sout_b)) &&
+       ok;
+  ok = check_bit_exact("PrefixSplit 48 vs 20+28 [conv_state]",
+                       compare_fp16_exact(conv_a, conv_b)) &&
+       ok;
+  ok = check_bit_exact("PrefixSplit 48 vs 20+28 [ssm_state]",
                        compare_f32_exact(ssm_a, ssm_b)) &&
        ok;
 
@@ -1285,6 +1410,377 @@ bool benchmark_gdp_point(OnecatSession sess, OnecatStream stream,
   return true;
 }
 
+// ============================================================================
+// Chunkwise Parallel WY HMMA884 GDP Prefill vs Sequential GPU Recurrence
+// ============================================================================
+
+bool run_wy_vs_seq_case(OnecatSession sess, OnecatStream stream,
+                        const char* name, const std::vector<int32_t>& seq_lens,
+                        float decay_lower_bound, bool use_o_f32_scratch,
+                        bool dt_bias_fp32, bool strided, uint32_t seed) {
+  constexpr int32_t Hk = 6, Hv = 6, Dk = 128, Dv = 64, R = 3, K = 4;
+  constexpr int32_t conv_dim = Hk * Dk + Hk * R * Dk + Hv * R * Dv;
+  constexpr int32_t out_dim = Hv * Dv;
+  constexpr int32_t beta_dim = Hv * R;
+
+  const int32_t num_seqs = static_cast<int32_t>(seq_lens.size());
+  std::vector<int32_t> h_qsl(num_seqs + 1, 0);
+  std::vector<int32_t> h_slots(num_seqs);
+  for (int32_t s = 0; s < num_seqs; ++s) {
+    h_qsl[s + 1] = h_qsl[s] + seq_lens[s];
+    h_slots[s] = s;
+  }
+  const int32_t T = h_qsl[num_seqs];
+  const int32_t qkv_stride = strided ? (conv_dim + out_dim) : conv_dim;
+  const int32_t z_stride = strided ? (conv_dim + out_dim) : out_dim;
+  const int32_t decay_stride = strided ? (Hv + beta_dim) : Hv;
+  const int32_t beta_stride = strided ? (Hv + beta_dim) : beta_dim;
+  const int32_t out_stride = strided ? (out_dim + 16) : out_dim;
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+  std::uniform_real_distribution<float> nw_dist(0.5f, 1.5f);
+
+  std::vector<__half> h_qkv(static_cast<size_t>(T) * qkv_stride);
+  std::vector<__half> h_z(static_cast<size_t>(T) * z_stride);
+  std::vector<__half> h_decay(static_cast<size_t>(T) * decay_stride);
+  std::vector<__half> h_beta(static_cast<size_t>(T) * beta_stride);
+  std::vector<__half> h_cw(static_cast<size_t>(conv_dim) * K);
+  std::vector<float> h_alog(Hv), h_dt_f32(Hv);
+  std::vector<__half> h_dt_f16(Hv), h_nw(out_dim);
+  const size_t conv_slot_sz = static_cast<size_t>(conv_dim) * 3;
+  const size_t ssm_slot_sz = static_cast<size_t>(Hv) * Dv * Dk;
+  std::vector<__half> h_init_conv(static_cast<size_t>(num_seqs) * conv_slot_sz);
+  std::vector<float> h_init_ssm(static_cast<size_t>(num_seqs) * ssm_slot_sz);
+
+  for (auto& x : h_qkv) x = __float2half_rn(dist(rng));
+  for (auto& x : h_z) x = __float2half_rn(dist(rng));
+  for (auto& x : h_decay) x = __float2half_rn(dist(rng));
+  for (auto& x : h_beta) x = __float2half_rn(dist(rng));
+  for (auto& x : h_cw) x = __float2half_rn(dist(rng) * 0.5f);
+  for (auto& x : h_alog) x = dist(rng);
+  for (int32_t i = 0; i < Hv; ++i) {
+    h_dt_f32[i] = dist(rng) - 0.5f;
+    h_dt_f16[i] = __float2half_rn(h_dt_f32[i]);
+  }
+  for (auto& x : h_nw) x = __float2half_rn(nw_dist(rng));
+  for (auto& x : h_init_conv) x = __float2half_rn(dist(rng) * 0.3f);
+  for (auto& x : h_init_ssm) x = dist(rng) * 0.25f;
+
+  __half *d_qkv = nullptr, *d_z = nullptr, *d_decay = nullptr,
+         *d_beta = nullptr, *d_cw = nullptr, *d_nw = nullptr,
+         *d_dt_f16 = nullptr, *d_scratch = nullptr, *d_conv_wy = nullptr,
+         *d_conv_seq = nullptr, *d_out_wy = nullptr, *d_out_seq = nullptr;
+  float *d_alog = nullptr, *d_dt_f32 = nullptr, *d_ssm_wy = nullptr,
+        *d_ssm_seq = nullptr, *d_of32 = nullptr;
+  int32_t *d_slots = nullptr, *d_qsl = nullptr;
+
+  EXPECT_CUDA(cudaMalloc(&d_qkv, h_qkv.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_z, h_z.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_decay, h_decay.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_beta, h_beta.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_cw, h_cw.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_nw, h_nw.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_alog, h_alog.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_dt_f32, h_dt_f32.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_dt_f16, h_dt_f16.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_scratch, static_cast<size_t>(T) * conv_dim * 2));
+  EXPECT_CUDA(cudaMalloc(&d_conv_wy, h_init_conv.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_conv_seq, h_init_conv.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_ssm_wy, h_init_ssm.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_ssm_seq, h_init_ssm.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_out_wy, static_cast<size_t>(T) * out_stride * 2));
+  EXPECT_CUDA(cudaMalloc(&d_out_seq, static_cast<size_t>(T) * out_stride * 2));
+  if (use_o_f32_scratch) {
+    EXPECT_CUDA(cudaMalloc(&d_of32, static_cast<size_t>(T) * out_dim * 4));
+  }
+  EXPECT_CUDA(cudaMalloc(&d_slots, h_slots.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_qsl, h_qsl.size() * 4));
+
+  EXPECT_CUDA(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_z, h_z.data(), h_z.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_decay, h_decay.data(), h_decay.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_alog, h_alog.data(), h_alog.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_dt_f32, h_dt_f32.data(), h_dt_f32.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_dt_f16, h_dt_f16.data(), h_dt_f16.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_conv_wy, h_init_conv.data(), h_init_conv.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_conv_seq, h_init_conv.data(), h_init_conv.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_ssm_wy, h_init_ssm.data(), h_init_ssm.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_ssm_seq, h_init_ssm.data(), h_init_ssm.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_qsl, h_qsl.data(), h_qsl.size() * 4, cudaMemcpyHostToDevice));
+
+  OnecatGdpStepDesc desc{};
+  desc.qkv_raw = d_qkv;
+  desc.gate_z = d_z;
+  desc.decay_raw = d_decay;
+  desc.beta_raw = d_beta;
+  desc.conv_weight = d_cw;
+  desc.conv_bias = nullptr;
+  desc.a_log = d_alog;
+  desc.dt_bias = dt_bias_fp32 ? static_cast<const void*>(d_dt_f32)
+                              : static_cast<const void*>(d_dt_f16);
+  desc.o_norm_weight = d_nw;
+  desc.conv_state = d_conv_wy;
+  desc.ssm_state = d_ssm_wy;
+  desc.state_slots = d_slots;
+  desc.out_state_slots = nullptr;
+  desc.query_start_loc = d_qsl;
+  desc.qkv_conv_scratch = d_scratch;
+  desc.o_f32_scratch = d_of32;
+  desc.output = d_out_wy;
+  desc.num_seqs = num_seqs;
+  desc.num_tokens = T;
+  desc.num_k_heads = Hk;
+  desc.num_v_heads = Hv;
+  desc.k_head_dim = Dk;
+  desc.v_head_dim = Dv;
+  desc.householder_rank = R;
+  desc.conv_kernel = K;
+  desc.qkv_row_stride = qkv_stride;
+  desc.z_row_stride = z_stride;
+  desc.decay_row_stride = decay_stride;
+  desc.beta_row_stride = beta_stride;
+  desc.out_row_stride = out_stride;
+  desc.rms_eps = 1e-5f;
+  desc.qk_l2_eps = 1e-6f;
+  desc.decay_lower_bound = decay_lower_bound;
+  desc.dt_bias_fp32 = dt_bias_fp32;
+  desc.norm_before_gate = false;
+  desc.per_channel_norm_weight = true;
+
+  // Chunkwise Parallel WY HMMA884 Prefill (with session workspace).
+  EXPECT_OK(onecat_gdp_forward(sess, &desc, stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+
+  // Sequential GPU Reference (sess == nullptr forces gdp_recurrence_vec_kernel).
+  OnecatGdpStepDesc desc_seq = desc;
+  desc_seq.conv_state = d_conv_seq;
+  desc_seq.ssm_state = d_ssm_seq;
+  desc_seq.output = d_out_seq;
+  EXPECT_OK(onecat_gdp_forward(nullptr, &desc_seq, stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+
+  std::vector<__half> out_wy_raw(static_cast<size_t>(T) * out_stride);
+  std::vector<__half> out_seq_raw(static_cast<size_t>(T) * out_stride);
+  std::vector<__half> out_wy(static_cast<size_t>(T) * out_dim);
+  std::vector<__half> out_seq(static_cast<size_t>(T) * out_dim);
+  std::vector<__half> conv_wy(h_init_conv.size()), conv_seq(h_init_conv.size());
+  std::vector<float> ssm_wy(h_init_ssm.size()), ssm_seq(h_init_ssm.size());
+  EXPECT_CUDA(cudaMemcpy(out_wy_raw.data(), d_out_wy, out_wy_raw.size() * 2, cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(out_seq_raw.data(), d_out_seq, out_seq_raw.size() * 2, cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(conv_wy.data(), d_conv_wy, conv_wy.size() * 2, cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(conv_seq.data(), d_conv_seq, conv_seq.size() * 2, cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(ssm_wy.data(), d_ssm_wy, ssm_wy.size() * 4, cudaMemcpyDeviceToHost));
+  EXPECT_CUDA(cudaMemcpy(ssm_seq.data(), d_ssm_seq, ssm_seq.size() * 4, cudaMemcpyDeviceToHost));
+  for (int32_t t = 0; t < T; ++t) {
+    std::memcpy(&out_wy[static_cast<size_t>(t) * out_dim],
+                &out_wy_raw[static_cast<size_t>(t) * out_stride],
+                static_cast<size_t>(out_dim) * sizeof(__half));
+    std::memcpy(&out_seq[static_cast<size_t>(t) * out_dim],
+                &out_seq_raw[static_cast<size_t>(t) * out_stride],
+                static_cast<size_t>(out_dim) * sizeof(__half));
+  }
+
+  char lbl[96];
+  bool ok = true;
+  std::snprintf(lbl, sizeof(lbl), "%s [output]", name);
+  ok = check_wy_parity(lbl, compare_fp16_exact(out_wy, out_seq), 3e-3, 0.99999) && ok;
+  std::snprintf(lbl, sizeof(lbl), "%s [ssm_state]", name);
+  ok = check_wy_parity(lbl, compare_f32_exact(ssm_wy, ssm_seq), 3e-3, 0.99999) && ok;
+  std::snprintf(lbl, sizeof(lbl), "%s [conv_state]", name);
+  ok = check_bit_exact(lbl, compare_fp16_exact(conv_wy, conv_seq)) && ok;
+
+  cudaFree(d_qkv);
+  cudaFree(d_z);
+  cudaFree(d_decay);
+  cudaFree(d_beta);
+  cudaFree(d_cw);
+  cudaFree(d_nw);
+  cudaFree(d_alog);
+  cudaFree(d_dt_f32);
+  cudaFree(d_dt_f16);
+  cudaFree(d_scratch);
+  cudaFree(d_conv_wy);
+  cudaFree(d_conv_seq);
+  cudaFree(d_ssm_wy);
+  cudaFree(d_ssm_seq);
+  cudaFree(d_out_wy);
+  cudaFree(d_out_seq);
+  if (d_of32 != nullptr) cudaFree(d_of32);
+  cudaFree(d_slots);
+  cudaFree(d_qsl);
+  return ok;
+}
+
+bool test_gdp_chunk_wy_vs_sequential(OnecatSession sess, OnecatStream stream) {
+  std::printf(
+      "\n=== Test: Chunkwise Parallel WY HMMA884 GDP vs Sequential GPU ===\n");
+  bool ok = true;
+  ok = run_wy_vs_seq_case(sess, stream, "WY T=64 clamp=-10", {64}, -10.0f,
+                          false, true, false, 8101) &&
+       ok;
+  ok = run_wy_vs_seq_case(sess, stream, "WY T=128 clamp=off oF32", {128}, 0.0f,
+                          true, true, false, 8102) &&
+       ok;
+  ok = run_wy_vs_seq_case(sess, stream, "WY T=512 clamp=-8", {512}, -8.0f,
+                          false, true, false, 8103) &&
+       ok;
+  ok = run_wy_vs_seq_case(sess, stream, "WY T=4096 tiled clamp=-10", {4096},
+                          -10.0f, false, true, false, 8104) &&
+       ok;
+  ok = run_wy_vs_seq_case(sess, stream, "WY MultiSeq [137,29,300] strided",
+                          {137, 29, 300}, -6.0f, false, false, true, 8105) &&
+       ok;
+  return ok;
+}
+
+bool benchmark_gdp_wy_vs_seq(OnecatSession sess, OnecatStream stream,
+                             int32_t seq_len, int32_t warmup_iters,
+                             int32_t timed_iters) {
+  constexpr int32_t Hk = 6, Hv = 6, Dk = 128, Dv = 64, R = 3, K = 4;
+  constexpr int32_t conv_dim = Hk * Dk + Hk * R * Dk + Hv * R * Dv;
+  constexpr int32_t out_dim = Hv * Dv;
+  constexpr int32_t beta_dim = Hv * R;
+  const int32_t qkvz_stride = conv_dim + out_dim;
+  const int32_t db_stride = Hv + beta_dim;
+
+  std::mt19937 rng(9001);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<__half> h_qkvz(static_cast<size_t>(seq_len) * qkvz_stride);
+  std::vector<__half> h_db(static_cast<size_t>(seq_len) * db_stride);
+  std::vector<__half> h_cw(static_cast<size_t>(conv_dim) * K);
+  std::vector<__half> h_nw(out_dim);
+  std::vector<__half> h_conv(static_cast<size_t>(conv_dim) * 3);
+  std::vector<float> h_alog(Hv), h_dt(Hv), h_ssm(static_cast<size_t>(Hv) * Dv * Dk);
+  for (auto& x : h_qkvz) x = __float2half_rn(dist(rng));
+  for (auto& x : h_db) x = __float2half_rn(dist(rng));
+  for (auto& x : h_cw) x = __float2half_rn(dist(rng) * 0.5f);
+  for (auto& x : h_nw) x = __float2half_rn(1.0f);
+  for (auto& x : h_conv) x = __float2half_rn(dist(rng) * 0.3f);
+  for (auto& x : h_alog) x = -0.5f;
+  for (auto& x : h_dt) x = -0.5f;
+  for (auto& x : h_ssm) x = dist(rng) * 0.25f;
+
+  int32_t h_slots[1] = {0};
+  int32_t h_qsl[2] = {0, seq_len};
+  __half *d_qkvz = nullptr, *d_db = nullptr, *d_cw = nullptr, *d_nw = nullptr,
+         *d_conv = nullptr, *d_scratch = nullptr, *d_out = nullptr;
+  float *d_alog = nullptr, *d_dt = nullptr, *d_ssm = nullptr;
+  int32_t *d_slots = nullptr, *d_qsl = nullptr;
+
+  EXPECT_CUDA(cudaMalloc(&d_qkvz, h_qkvz.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_db, h_db.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_cw, h_cw.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_nw, h_nw.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_conv, h_conv.size() * 2));
+  EXPECT_CUDA(cudaMalloc(&d_scratch, static_cast<size_t>(seq_len) * conv_dim * 2));
+  EXPECT_CUDA(cudaMalloc(&d_out, static_cast<size_t>(seq_len) * out_dim * 2));
+  EXPECT_CUDA(cudaMalloc(&d_alog, h_alog.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_dt, h_dt.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_ssm, h_ssm.size() * 4));
+  EXPECT_CUDA(cudaMalloc(&d_slots, sizeof(h_slots)));
+  EXPECT_CUDA(cudaMalloc(&d_qsl, sizeof(h_qsl)));
+
+  EXPECT_CUDA(cudaMemcpy(d_qkvz, h_qkvz.data(), h_qkvz.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_db, h_db.data(), h_db.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_conv, h_conv.data(), h_conv.size() * 2, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_alog, h_alog.data(), h_alog.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_dt, h_dt.data(), h_dt.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_ssm, h_ssm.data(), h_ssm.size() * 4, cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+  EXPECT_CUDA(cudaMemcpy(d_qsl, h_qsl, sizeof(h_qsl), cudaMemcpyHostToDevice));
+
+  OnecatGdpStepDesc desc{};
+  desc.qkv_raw = d_qkvz;
+  desc.gate_z = d_qkvz + conv_dim;
+  desc.decay_raw = d_db;
+  desc.beta_raw = d_db + Hv;
+  desc.conv_weight = d_cw;
+  desc.conv_bias = nullptr;
+  desc.a_log = d_alog;
+  desc.dt_bias = d_dt;
+  desc.o_norm_weight = d_nw;
+  desc.conv_state = d_conv;
+  desc.ssm_state = d_ssm;
+  desc.state_slots = d_slots;
+  desc.out_state_slots = nullptr;
+  desc.query_start_loc = d_qsl;
+  desc.qkv_conv_scratch = d_scratch;
+  desc.o_f32_scratch = nullptr;
+  desc.output = d_out;
+  desc.num_seqs = 1;
+  desc.num_tokens = seq_len;
+  desc.num_k_heads = Hk;
+  desc.num_v_heads = Hv;
+  desc.k_head_dim = Dk;
+  desc.v_head_dim = Dv;
+  desc.householder_rank = R;
+  desc.conv_kernel = K;
+  desc.qkv_row_stride = qkvz_stride;
+  desc.z_row_stride = qkvz_stride;
+  desc.decay_row_stride = db_stride;
+  desc.beta_row_stride = db_stride;
+  desc.out_row_stride = out_dim;
+  desc.rms_eps = 1e-5f;
+  desc.qk_l2_eps = 1e-6f;
+  desc.decay_lower_bound = -10.0f;
+  desc.dt_bias_fp32 = true;
+  desc.norm_before_gate = false;
+  desc.per_channel_norm_weight = true;
+
+  auto time_path = [&](OnecatSession run_sess, double* out_ms) -> bool {
+    for (int32_t i = 0; i < warmup_iters; ++i) {
+      EXPECT_OK(onecat_gdp_forward(run_sess, &desc, stream));
+    }
+    EXPECT_OK(onecat_stream_sync(stream));
+    OnecatEvent ev0 = nullptr, ev1 = nullptr;
+    EXPECT_OK(onecat_event_create(sess, true, &ev0));
+    EXPECT_OK(onecat_event_create(sess, true, &ev1));
+    EXPECT_OK(onecat_event_record(ev0, stream));
+    for (int32_t i = 0; i < timed_iters; ++i) {
+      EXPECT_OK(onecat_gdp_forward(run_sess, &desc, stream));
+    }
+    EXPECT_OK(onecat_event_record(ev1, stream));
+    EXPECT_OK(onecat_event_sync(ev1));
+    float us = 0.0f;
+    EXPECT_OK(onecat_event_elapsed_us(ev0, ev1, &us));
+    onecat_event_destroy(ev0);
+    onecat_event_destroy(ev1);
+    *out_ms = static_cast<double>(us) / (1000.0 * timed_iters);
+    return true;
+  };
+
+  double wy_ms = 0.0, seq_ms = 0.0;
+  bool ok = time_path(sess, &wy_ms) && time_path(nullptr, &seq_ms);
+  if (ok) {
+    std::printf(
+        "  [BENCH] Prefill T=%d (Hv=6 R=3 non-zero): WY=%.3f ms vs Seq=%.3f ms "
+        "(speedup=%.2fx, %d iters)\n",
+        seq_len, wy_ms, seq_ms, (wy_ms > 0.0) ? (seq_ms / wy_ms) : 0.0,
+        timed_iters);
+  }
+
+  cudaFree(d_qkvz);
+  cudaFree(d_db);
+  cudaFree(d_cw);
+  cudaFree(d_nw);
+  cudaFree(d_conv);
+  cudaFree(d_scratch);
+  cudaFree(d_out);
+  cudaFree(d_alog);
+  cudaFree(d_dt);
+  cudaFree(d_ssm);
+  cudaFree(d_slots);
+  cudaFree(d_qsl);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1441,6 +1937,9 @@ int main() {
   // 8. Bit-exact prefix-split & spec-verify parity tests.
   test_bit_exact_prefix_and_spec_parity(sess, stream);
 
+  // 8b. Chunkwise Parallel WY HMMA884 GDP vs Sequential GPU parity tests.
+  test_gdp_chunk_wy_vs_sequential(sess, stream);
+
   // 9. Edge cases & argument validation.
   test_edge_cases(sess, stream);
 
@@ -1454,6 +1953,7 @@ int main() {
                       false, 20, 200);
   benchmark_gdp_point(sess, stream, "Prefill T=512 (1 seq x 512 tok)", 1, 512,
                       false, 10, 50);
+  benchmark_gdp_wy_vs_seq(sess, stream, 4096, 5, 20);
 
   onecat_stream_destroy(stream);
   onecat_session_destroy(sess);
