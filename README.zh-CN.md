@@ -13,7 +13,23 @@
 
 [English](README.md) · **简体中文**
 
-**Make Volta Fast Again.**　·　Rust + CUDA　·　Tesla V100 / SM70　·　Apache 2.0
+<p align="center"><strong>Make Volta Fast Again.</strong></p>
+
+<p align="center">
+  <a href="crates/Cargo.toml"><img src="https://img.shields.io/badge/source-v2.3.0-2ea44f?style=flat-square" alt="V2 source · 2.3.0"></a>
+  <a href="#千问四卡机"><img src="https://img.shields.io/badge/benchmarks-V100-ff8c00?style=flat-square" alt="V100 性能实测"></a>
+  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
+  <a href="https://github.com/1CatAI/1CatRT/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1CatRT?style=flat-square&logo=github" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/1CatAI/1CatRT/releases"><img src="https://img.shields.io/badge/Release-GitHub-24292f?style=flat-square&logo=github&logoColor=white" alt="发布版本"></a>
+  <a href="#加入社区"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
+  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-%E5%AE%98%E6%96%B9%E7%A4%BE%E5%8C%BA-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord 官方社区"></a>
+</p>
 
 **四卡跑千问，整柜部署 DeepSeek。**
 
@@ -24,7 +40,45 @@
 | **[千问四卡机](#千问四卡机)** | 4 × V100，64 或 128 GB 总显存 | 代码生成、文件改写、团队编程助手 | [一猫之下 S4N](https://www.bilibili.com/video/BV1J4khz5EQd/) |
 | **[DeepSeek 柜机](#deepseek-柜机)** | 18U，16 × V100，512 GB 总显存 | 内网模型服务、长文档分析、多轮代码审查 | [18U 整柜实拍](https://www.bilibili.com/video/BV1btkrzWE1h/) |
 
-[引擎架构](#引擎架构) · [千问四卡实测](#千问四卡机) · [DeepSeek 柜机实测](#deepseek-柜机) · [单卡与双卡](#单卡与双卡对照) · [快速开始](#快速开始) · [社区](#选型与社区)
+[实机演示](#实机演示) · [加入社区](#加入社区) · [引擎架构](#引擎架构) · [千问四卡实测](#千问四卡机) · [DeepSeek 柜机实测](#deepseek-柜机) · [单卡与双卡](#单卡与双卡对照) · [快速开始](#快速开始)
+
+## 实机演示
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1J4khz5EQd/"><img src="docs/assets/demo/bilibili-BV1J4khz5EQd-s4n-qwen4.jpg" alt="一猫之下 S4N · 四卡 V100 本地运行千问 4" width="100%"></a><br>
+<b>一猫之下 S4N · 四卡 V100 本地运行千问 4</b><br>
+<sub><a href="https://www.bilibili.com/video/BV1J4khz5EQd/">▶ 哔哩哔哩 · 3:01</a></sub>
+</td>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1yQk4z6Evw/"><img src="docs/assets/demo/bilibili-BV1yQk4z6Evw-qwen4-day0.jpg" alt="千问 4 首发适配 · 多路编程助手并发演示" width="100%"></a><br>
+<b>千问 4 首发适配 · 多路编程助手并发演示</b><br>
+<sub><a href="https://www.bilibili.com/video/BV1yQk4z6Evw/">▶ 哔哩哔哩 · 5:41</a></sub>
+</td>
+</tr>
+</table>
+
+以上视频为早期版本实机演示。当前文档的测试配置与吞吐数据见 [V2 四卡实测](#千问四卡机)。
+
+## 加入社区
+
+扫码加入 **1CatRT 开源交流群 10**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
+
+<table align="center">
+<tr>
+<td align="center" width="50%" valign="top">
+<b>1CatRT 开源交流群 10</b><br>
+<a href="docs/assets/wechat-group-qr-10-20261218.jpg"><img src="docs/assets/wechat-group-qr-10-20261218.jpg" alt="1CatRT 开源交流群 10 微信二维码" width="206"></a><br>
+<sub>请在 2026 年 12 月 25 日前扫码</sub>
+</td>
+<td align="center" width="50%" valign="top">
+<b>1CatAI 官方 Discord</b><br>
+<a href="https://discord.gg/JXg75npf3e"><img src="docs/assets/discord-community-qr.jpg" alt="1CatAI 官方 Discord QR" width="304"></a><br>
+<sub><a href="https://discord.gg/JXg75npf3e">通过长期邀请加入 Discord</a></sub>
+</td>
+</tr>
+</table>
 
 ## 引擎架构
 
@@ -40,7 +94,10 @@
 
 在 [16 卡 DeepSeek 续聊测试](https://github.com/1CatAI/1CatRT/pull/1915)中，插入 84 个其他请求后，原会话仍命中 **148,720 / 148,743 个 token**。首个 token 等待时间从冷读的 **19.24 秒**降至续聊的 **0.44 秒**。新文档和已改写的内容仍要重新计算。
 
-### 控制面与计算面
+[![1CatRT 引擎架构与模块分布。10 个 Rust 模块通过 C ABI 调用 V100 SM70 原生 CUDA 后端，底部展示请求从接入到流式返回的五个步骤。](docs/assets/1catrt-architecture.zh-CN.png)](docs/assets/1catrt-architecture.zh-CN.png)
+
+<details>
+<summary>展开架构文字版与源码索引 · Rust 模块、C ABI 和 CUDA 算子</summary>
 
 **Rust 2024 · 10 个 crate · 6 个模型家族 · SM70 原生后端**
 
@@ -80,6 +137,8 @@
 SM70 算子在构建时编译。V100 通过软件解码等方式处理低精度权重，FP8 走[模拟计算路径](https://github.com/1CatAI/1CatRT/blob/51488bcca7efc195ff74455d462345e348cb94d8/crates/onecat-plan/src/backend.rs#L134-L142)，不要求显卡具备原生 FP8 Tensor Core。
 
 [源码快照 51488bc](https://github.com/1CatAI/1CatRT/tree/51488bcca7efc195ff74455d462345e348cb94d8) · Rust 472 个文件、263,433 行 · CUDA/C++ 与头文件 165 个、148,631 行。按物理行统计，含测试、注释和空行。
+
+</details>
 
 ### 一条请求如何生成回答
 
@@ -123,6 +182,11 @@ SM70 算子在构建时编译。V100 通过软件解码等方式处理低精度�
 ## DeepSeek 柜机
 
 **DeepSeek-V4.1-Flash · 4 节点 · 16 张 V100-SXM2 32 GB**
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1btkrzWE1h/"><img src="docs/assets/demo/deepseek-v41-rack-18u-4n.jpg" alt="18U DeepSeek 柜机 · 4 台 Dell C4140 与 16 张 V100" width="720"></a><br>
+  <sub><a href="https://www.bilibili.com/video/BV1btkrzWE1h/">▶ 18U DeepSeek 柜机 · 4 台 Dell C4140 与 16 张 V100 · 1:02</a></sub>
+</p>
 
 [18U 参考方案](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L127-L133)采用 4 台 Dell PowerEdge C4140，通过 56 Gb/s InfiniBand 互联。每台服务器上的 4 张卡协作计算，4 台服务器分担不同模型层（PP4 × TP4），对外提供统一的 API。
 
@@ -215,4 +279,4 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 
 讨论四卡机或 DeepSeek 柜机选型，可添加社区微信 **`YM_isi`**，注明目标模型、常用上下文长度和预计并发数。
 
-[Discord](https://discord.gg/S5gQ4HBpp) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [贡献指南](https://github.com/1CatAI/1CatRT/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) · [第三方声明](https://github.com/1CatAI/1CatRT/blob/main/NOTICE)
+[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [贡献指南](https://github.com/1CatAI/1CatRT/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) · [第三方声明](https://github.com/1CatAI/1CatRT/blob/main/NOTICE)
