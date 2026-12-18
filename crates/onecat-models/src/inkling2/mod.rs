@@ -39,9 +39,7 @@ use crate::blocks::{
 
 use self::attn_res::AttnResStackState;
 use self::dspark_load::Inkling2DSparkState;
-use self::loop_blend_mode::{
-    LoopBlendMode, effective_loop_blend_mode, loop_blend_buffer_plan, resolve_loop_blend_mode_auto,
-};
+use self::loop_blend_mode::{LoopBlendMode, LoopBlendScratchConfig, configure_loop_blend_scratch};
 use self::swa_ring::SwaRingManager;
 use self::types::{AttnResBlend, Inkling2LayerWeights, LoopConfig, SConvStateStorage};
 use self::weights::resolve_weights;
@@ -502,38 +500,30 @@ impl Inkling2Rank {
             .loop_cfg
             .as_ref()
             .map_or(0, |lc| lc.gate_rank as usize);
-        // Sub-step 1B (ref only): resolve the loop-blend mode before scratch allocation so
-        // each mode allocates only its own buffer layout (a fallback never reads the other
-        // mode's buffers). `1A+ref` is bitwise-identical to legacy and strictly faster, so
-        // `ref` is auto-enabled whenever the post-KV-arena VRAM headroom covers its extra
-        // scratch plus a safety margin; a failed device query fails closed to `legacy`.
-        // `ref` reuses existing C ABI entry points, so this is ABI-neutral.
-        let free_vram_bytes = onecat_ops::device_query(sess.device_id())
-            .ok()
-            .map(|info| info.free_vram_bytes);
-        let requested_loop_mode = if has_loop {
-            resolve_loop_blend_mode_auto(
-                free_vram_bytes,
+        // Sub-step 1B (ref only): resolve the replica-wide loop-blend mode and
+        // allocate its scratch group (fail-closed selection + OOM-only legacy
+        // retry + per-rank fallback logging live in loop_blend_mode.rs). `ref`
+        // reuses existing C ABI entry points, so this is ABI-neutral.
+        let loop_scratch = configure_loop_blend_scratch(
+            &LoopBlendScratchConfig {
+                selection: plan.loop_blend,
+                devices: &plan.devices,
+                has_loop,
+                hidden_size,
+                gate_rank,
                 hidden_buf_bytes,
                 max_step_tokens,
-                gate_rank,
-            )
-        } else {
-            LoopBlendMode::Legacy
-        };
-        let loop_blend_mode =
-            effective_loop_blend_mode(has_loop, requested_loop_mode, hidden_size, gate_rank);
-        let blend_plan = loop_blend_buffer_plan(has_loop, loop_blend_mode, hidden_buf_bytes);
-        let d_ctrl_pair = sess.alloc_buffer(blend_plan.pair_bytes)?;
-        let d_ctrl_mid = sess.alloc_buffer(if has_loop {
-            max_step_tokens * gate_rank * blend_plan.mid_streams * 2
-        } else {
-            0
-        })?;
-        let d_ctrl_gf = sess.alloc_buffer(blend_plan.gf_bytes)?;
-        let loop_blend_mid_bytes = d_ctrl_mid.len();
-        let loop_blend_scratch_bytes =
-            blend_plan.pair_bytes + loop_blend_mid_bytes + blend_plan.gf_bytes;
+                rank,
+            },
+            sess,
+        )?;
+        let loop_blend_mode = loop_scratch.mode;
+        let loop_blend_fallback = loop_scratch.fallback;
+        let loop_blend_decision_free_vram = loop_scratch.min_free_vram_bytes;
+        let d_ctrl_pair = loop_scratch.pair;
+        let d_ctrl_mid = loop_scratch.mid;
+        let d_ctrl_gf = loop_scratch.gf;
+        let loop_blend_scratch_bytes = loop_scratch.scratch_bytes;
 
         let d_rel_k_in = sess.alloc_buffer(
             if resolved.has_separate_qkv_norms && attn_res_stack.is_none() {
@@ -669,9 +659,10 @@ impl Inkling2Rank {
             has_loop,
             has_rel_attn = resolved.has_rel_attn,
             has_attn_res_stack = attn_res_stack.is_some(),
-            loop_blend_mode_requested = ?requested_loop_mode,
+            loop_blend_selection = ?plan.loop_blend,
             loop_blend_mode_resolved = ?loop_blend_mode,
-            loop_blend_free_vram_bytes = ?free_vram_bytes,
+            loop_blend_fallback = ?loop_blend_fallback,
+            loop_blend_decision_free_vram_bytes = ?loop_blend_decision_free_vram,
             loop_blend_scratch_bytes,
             pass_messages_max_tokens,
             pass_messages_scratch_bytes,

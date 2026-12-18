@@ -14,7 +14,9 @@ use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatAttnResStackDesc, OnecatStream, Session,
 };
+use tracing::warn;
 
+use super::loop_blend_mode::is_oom_alloc_error;
 use super::types::AttnResStackWeights;
 
 /// Maximum submitted token count for the Sub-step 1A batched loop-message scratch
@@ -28,7 +30,9 @@ pub(super) fn pass_messages_cap(
     max_step_tokens: usize,
 ) -> i32 {
     if has_loop && num_core_layers > 0 {
-        16.min(max_step_tokens as i32)
+        // Clamp before the usize -> i32 narrowing cast so the helper
+        // implements its own contract without relying on caller assumptions.
+        (max_step_tokens.min(16)) as i32
     } else {
         0
     }
@@ -119,7 +123,7 @@ impl AttnResStackState {
         let d_block_stack = sess.alloc_buffer(stack_bytes)?;
         let d_inputs_fp16 = sess.alloc_buffer(3 * block_stride_bytes)?;
         let d_attn_out_fp16 = sess.alloc_buffer(block_stride_bytes)?;
-        let pass_messages_max_tokens =
+        let mut pass_messages_max_tokens =
             pass_messages_cap(has_loop, num_core_layers, max_step_tokens);
         let (
             d_prelude_partial,
@@ -127,27 +131,15 @@ impl AttnResStackState {
             d_prelude_dests_f32,
             d_inputs_f32,
             d_messages_f32,
-            d_pass_messages_f32,
             d_mlp_in_f32,
         ) = if has_loop {
             let row_f32 = block_stride_bytes * 2;
-            let pass_msg_bytes = if pass_messages_max_tokens > 0 {
-                num_core_layers
-                    .checked_mul(4)
-                    .and_then(|v| v.checked_mul(pass_messages_max_tokens as usize))
-                    .and_then(|v| v.checked_mul(h))
-                    .and_then(|v| v.checked_mul(4))
-                    .ok_or_else(|| anyhow::anyhow!("AttnRes pass_messages buffer overflow"))?
-            } else {
-                0
-            };
             (
                 sess.alloc_buffer(block_stride_bytes)?,
                 sess.alloc_buffer(stack_bytes)?,
                 sess.alloc_buffer(3 * row_f32)?,
                 sess.alloc_buffer(3 * row_f32)?,
                 sess.alloc_buffer(4 * row_f32)?,
-                sess.alloc_buffer(pass_msg_bytes)?,
                 sess.alloc_buffer(row_f32)?,
             )
         } else {
@@ -158,8 +150,37 @@ impl AttnResStackState {
                 sess.alloc_buffer(0)?,
                 sess.alloc_buffer(0)?,
                 sess.alloc_buffer(0)?,
-                sess.alloc_buffer(0)?,
             )
+        };
+        // Sub-step 1A optional scratch: the batched per-pass message buffer.
+        // When it cannot be allocated for lack of memory, fall back to the
+        // existing per-visit path (cap = 0 makes should_batch_pass_messages
+        // false for every step); unrelated allocation failures propagate.
+        let pass_msg_bytes = if pass_messages_max_tokens > 0 {
+            num_core_layers
+                .checked_mul(4)
+                .and_then(|v| v.checked_mul(pass_messages_max_tokens as usize))
+                .and_then(|v| v.checked_mul(h))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| anyhow::anyhow!("AttnRes pass_messages buffer overflow"))?
+        } else {
+            0
+        };
+        let d_pass_messages_f32 = match sess.alloc_buffer(pass_msg_bytes) {
+            Ok(buf) => buf,
+            Err(err) if pass_msg_bytes > 0 && is_oom_alloc_error(&err) => {
+                warn!(
+                    num_core_layers,
+                    pass_messages_max_tokens,
+                    pass_msg_bytes,
+                    error = %err,
+                    "Inkling2 1A batched message scratch allocation failed (OOM); \
+                     falling back to the per-visit path"
+                );
+                pass_messages_max_tokens = 0;
+                sess.alloc_buffer(0)?
+            }
+            Err(err) => return Err(err.into()),
         };
 
         Ok(Self {
@@ -307,6 +328,8 @@ mod tests {
         let cap = 16usize;
         let row_bytes = h * 4;
         let allocated = num_core * 4 * cap * row_bytes;
+        // At the T = cap boundary every (core, stream) slice must fit whole in
+        // the preallocated buffer; the last stream ends exactly at the end.
         let mut seen = std::collections::HashSet::new();
         for core_idx in 0..num_core {
             for stream in 0..4 {
@@ -316,15 +339,24 @@ mod tests {
                     "duplicate offset core={core_idx} stream={stream}"
                 );
                 assert_eq!(off % row_bytes, 0);
-                assert!(off + row_bytes <= allocated);
                 assert_eq!(off, (core_idx * 4 + stream) * cap * row_bytes);
+                assert!(
+                    off + cap * row_bytes <= allocated,
+                    "full T=cap slice overruns scratch core={core_idx} stream={stream}"
+                );
             }
         }
-        // Actual T < cap uses contiguous [Q, T, H] rows with no overlap.
+        // Actual T < cap uses contiguous [Q, T, H] rows: exact packed offsets,
+        // no cross-stream overlap, and the whole T-row slice fits.
+        let mut seen_t5 = std::collections::HashSet::new();
         for core_idx in 0..num_core {
             for stream in 0..4 {
                 let off = pass_message_offset_bytes(core_idx, stream, 5, h);
-                assert_eq!(off % (5 * row_bytes), 0);
+                assert_eq!(off, (core_idx * 4 + stream) * 5 * row_bytes);
+                assert!(
+                    seen_t5.insert(off),
+                    "duplicate T=5 offset core={core_idx} stream={stream}"
+                );
                 assert!(off + 5 * row_bytes <= allocated);
             }
         }
