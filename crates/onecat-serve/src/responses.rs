@@ -30,7 +30,7 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{openai_kv_capacity_error, validate_kv_capacity};
+use crate::openai::openai_prompt::{openai_finish_reason_error, validate_kv_capacity};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
@@ -762,8 +762,9 @@ pub(crate) async fn collect_responses_nonstream(
             completion_tokens,
         )));
     };
-    if finish.is_capacity_error() {
-        return Err(Box::new(openai_kv_capacity_error(
+    if finish.is_error() {
+        return Err(Box::new(openai_finish_reason_error(
+            finish,
             guard,
             span,
             prompt_len,

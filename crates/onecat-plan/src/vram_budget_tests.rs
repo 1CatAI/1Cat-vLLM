@@ -19,7 +19,7 @@ const MIB: u64 = 1024 * 1024;
 
 fn v100_ecc_on_32gb(n: usize) -> Vec<DeviceInfo> {
     let all_bits = (1u32 << n) - 1;
-    // Exact ECC-ON 32GB V100 physical VRAM observed on Node01/02/04 (31.73 GiB).
+    // Exact ECC-ON 32GB V100 physical VRAM (31.73 GiB).
     let total = 34_069_626_880u64;
     let free = 33_600_000_000u64;
     (0..n as i32)
@@ -220,7 +220,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&tmp);
-    // Exact Flash-Next rank0 arena size from Node04/Node01 (`23,821,057,280 B = 22,717.5 MiB`).
+    // Exact Flash-Next rank0 arena size on 4x V100-32GB (`23,821,057,280 B = 22,717.5 MiB`).
     let arena_bytes = 23_821_057_280u64;
     write_fake_onecw(
         &tmp,
@@ -264,7 +264,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
         auto_plan.vram.kv_capacity_tokens
     );
 
-    // 2. Explicit `--max-concurrency 4`: matches Node04 actual 405,344 within ~1%!
+    // 2. Explicit `--max-concurrency 4`: matches measured 4x V100-32GB 405,344 within ~1%!
     let c4_plan = SM70ExecutionPlan::resolve(
         &EngineConfig {
             max_concurrency: 4,

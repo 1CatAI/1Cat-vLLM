@@ -13,7 +13,7 @@ use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine};
 use serde_json::{Value, json};
 
 use crate::metrics::ActiveRequestGuard;
-use crate::openai::openai_prompt::{KV_CAPACITY_ERR_MSG, KV_CAPACITY_ERR_TYPE};
+use crate::openai::openai_prompt::finish_reason_error_spec;
 pub(crate) use crate::openai_completion_stream::{CompletionSseMeta, stream_completion_sse};
 use crate::openai_types::{
     ChatChunkChoice, ChatCompletionChunk, ChatDelta, OpenAiFunctionCallDelta, OpenAiToolCallDelta,
@@ -180,8 +180,8 @@ impl ChatSseDriver {
         }
 
         if let Some(fr) = finish_reason {
-            if fr.is_capacity_error() {
-                frames.extend(self.finish_error(KV_CAPACITY_ERR_TYPE, KV_CAPACITY_ERR_MSG));
+            if let Some((_, err_type, err_msg)) = finish_reason_error_spec(fr) {
+                frames.extend(self.finish_error(err_type, err_msg));
                 return frames;
             }
             for ev in self.parser.finish_with_stop(fr, matched_stop) {
@@ -527,10 +527,7 @@ pub(crate) fn stream_chat_sse(
                         st.guard
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        if tok
-                            .finish_reason
-                            .is_some_and(FinishReason::is_capacity_error)
-                        {
+                        if tok.finish_reason.is_some_and(FinishReason::is_error) {
                             st.guard.mark_err();
                         } else {
                             st.guard.mark_ok();

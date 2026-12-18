@@ -94,14 +94,7 @@ impl PdOrchestrator {
     }
 
     fn select_prefill_peer(&self, cfg: &PdClientConfig, preferred: Option<&str>) -> String {
-        if let Some(pref) = preferred {
-            let norm = pref.trim().trim_end_matches('/');
-            if !norm.is_empty() {
-                return norm.to_string();
-            }
-        }
-        let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % cfg.peers.len().max(1);
-        cfg.peers.get(idx).cloned().unwrap_or_default()
+        resolve_prefill_peer(&cfg.peers, &self.rr_cursor, preferred)
     }
 
     pub(crate) async fn ensure_peer_connected(
@@ -202,7 +195,7 @@ impl PdOrchestrator {
             Err(e) => {
                 warn!(seq_id = req.id, %peer_url, error = %e, "PD Decode handshake failed");
                 self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                 return;
             }
         };
@@ -241,7 +234,7 @@ impl PdOrchestrator {
                 Err(e) => {
                     warn!(seq_id = req.id, %peer_url, error = %e, "PD remote prefill failed");
                     self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                    send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                    send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                     return;
                 }
             },
@@ -278,7 +271,7 @@ impl PdOrchestrator {
                         )
                         .await;
                     self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                    send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                    send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                     return;
                 }
             }
@@ -396,7 +389,7 @@ impl PdOrchestrator {
                         )
                         .await;
                     self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                    send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                    send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                     return;
                 }
             }
@@ -414,7 +407,7 @@ impl PdOrchestrator {
                     },
                 )
                 .await;
-            send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+            send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
             return;
         };
         let include_dspark = prefill_resp.has_dspark_ctx && local_tr.has_dspark();
@@ -452,7 +445,7 @@ impl PdOrchestrator {
                 self.cmd_abort_decode_reserve(req.id).await;
                 *peer_conn.connected_prefill_instance_id.write() = None;
                 self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                 return;
             }
         };
@@ -589,5 +582,59 @@ async fn wait_until_cancelled(
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Resolves the target Prefill peer URL for a Decode request, restricting `X-Onecat-Pd-Prefill`
+/// hints strictly to the configured `--pd-prefill` allowlist so untrusted headers cannot trigger
+/// SSRF, leak `--api-key` credentials, or grow `decode_peers` without bound.
+fn resolve_prefill_peer(
+    peers: &[String],
+    rr_cursor: &std::sync::atomic::AtomicUsize,
+    preferred: Option<&str>,
+) -> String {
+    if let Some(pref) = preferred {
+        let norm = pref.trim().trim_end_matches('/');
+        if !norm.is_empty() {
+            if peers.iter().any(|p| p == norm) {
+                return norm.to_string();
+            }
+            warn!(
+                preferred_peer = %norm,
+                "ignoring unconfigured X-Onecat-Pd-Prefill peer URL"
+            );
+        }
+    }
+    let idx = rr_cursor.fetch_add(1, Ordering::Relaxed) % peers.len().max(1);
+    peers.get(idx).cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::resolve_prefill_peer;
+
+    #[test]
+    fn select_prefill_peer_allows_only_configured_peers() {
+        let peers = vec![
+            "http://10.0.0.1:18000".to_string(),
+            "http://10.0.0.2:18000".to_string(),
+        ];
+        let rr = AtomicUsize::new(0);
+
+        assert_eq!(
+            resolve_prefill_peer(&peers, &rr, Some("http://10.0.0.2:18000/")),
+            "http://10.0.0.2:18000"
+        );
+        // Unconfigured / attacker-supplied URL must never be dialed; falls back to round-robin.
+        assert_eq!(
+            resolve_prefill_peer(&peers, &rr, Some("http://169.254.169.254:80")),
+            "http://10.0.0.1:18000"
+        );
+        assert_eq!(
+            resolve_prefill_peer(&peers, &rr, Some("https://evil.example/steal")),
+            "http://10.0.0.2:18000"
+        );
     }
 }

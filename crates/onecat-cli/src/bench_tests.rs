@@ -713,7 +713,11 @@ async fn rsi_0064_warmup_tolerates_natural_eos_but_fails_real_errors_and_formal_
     );
 
     // 2. Real failures (CapacityExceeded / Cancelled / negative token) MUST still fail warmup.
-    for fr in [FinishReason::Cancelled, FinishReason::CapacityExceeded] {
+    for fr in [
+        FinishReason::Cancelled,
+        FinishReason::CapacityExceeded,
+        FinishReason::InternalError,
+    ] {
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(mk_tok(-1, Some(fr), 0)).unwrap();
         let err = run_warmup_stream(

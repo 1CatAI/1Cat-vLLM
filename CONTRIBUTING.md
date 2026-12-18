@@ -1,6 +1,6 @@
-# Contributing to 1Cat-vLLM
+# Contributing to 1CatRT
 
-Thank you for contributing to **1Cat-vLLM V2** — the pure-Rust 2024 + zero-PyTorch AOT CUDA 12.8 inference engine for NVIDIA Tesla V100 (SM70).
+Thank you for contributing to **1CatRT** (formerly 1Cat-vLLM V2) — the pure-Rust 2024 + zero-PyTorch AOT CUDA 12.8 inference engine for NVIDIA Tesla V100 (SM70).
 
 > Legacy V1 (Python/PyTorch) is archived read-only on branch `release/v1.6` and tag `v1.6.1`. All active development targets V2 (`crates/` + `csrc/sm70/`). Zero tracked Python (`.py`) files or `libtorch` dependencies are allowed in V2.
 

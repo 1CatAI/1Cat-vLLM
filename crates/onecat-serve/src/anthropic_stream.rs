@@ -255,11 +255,10 @@ impl AnthropicStreamDriver {
             self.handle_event(ev, &mut out);
         }
         if let Some(fr) = finish_reason {
-            if fr.is_capacity_error() {
-                out.extend(self.finish_error(
-                    crate::openai::openai_prompt::KV_CAPACITY_ERR_TYPE,
-                    crate::openai::openai_prompt::KV_CAPACITY_ERR_MSG,
-                ));
+            if let Some((_, err_type, err_msg)) =
+                crate::openai::openai_prompt::finish_reason_error_spec(fr)
+            {
+                out.extend(self.finish_error(err_type, err_msg));
                 return out;
             }
             for ev in self
@@ -562,10 +561,7 @@ pub(crate) fn stream_anthropic_sse(
                         st.guard
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        if tok
-                            .finish_reason
-                            .is_some_and(FinishReason::is_capacity_error)
-                        {
+                        if tok.finish_reason.is_some_and(FinishReason::is_error) {
                             st.guard.mark_err();
                         } else {
                             st.guard.mark_ok();

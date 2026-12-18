@@ -26,9 +26,7 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{
-    KV_CAPACITY_ERR_MSG, KV_CAPACITY_ERR_TYPE, validate_kv_capacity,
-};
+use crate::openai::openai_prompt::{finish_reason_error_spec, validate_kv_capacity};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     validate_sampling_input,
@@ -565,15 +563,11 @@ pub(crate) async fn collect_anthropic_nonstream(
             "generation ended unexpectedly before completion",
         )));
     };
-    if finish.is_capacity_error() {
+    if let Some((status, err_type, err_msg)) = finish_reason_error_spec(finish) {
         span.record_tokens(prompt_len, completion_tokens);
         guard.metrics().record_tokens(prompt_len, completion_tokens);
         guard.finish_err();
-        return Err(Box::new(anthropic_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            KV_CAPACITY_ERR_TYPE,
-            KV_CAPACITY_ERR_MSG,
-        )));
+        return Err(Box::new(anthropic_error(status, err_type, err_msg)));
     }
 
     if let Some(ft) = first_tok_t {

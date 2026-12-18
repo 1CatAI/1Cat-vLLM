@@ -17,7 +17,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20303u, "expected v2.3.0 ABI 20303");
+  static_assert(ONECAT_ABI_VERSION == 20303u,
+                "expected 1CatRT 2.0.0 ABI 20303");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -30,7 +31,8 @@ int main() {
   size_t count = 0;
   const OnecatAbiLayoutEntry* table = onecat_abi_layout_table(&count);
   if (table == nullptr || count == 0) {
-    std::fprintf(stderr, "[FAIL] onecat_abi_layout_table returned empty/null\n");
+    std::fprintf(stderr,
+                 "[FAIL] onecat_abi_layout_table returned empty/null\n");
     return 1;
   }
   if (onecat_abi_layout_table(nullptr) != table) {
@@ -89,17 +91,15 @@ int main() {
         return 1;
       }
       if (e.size_or_offset >= cur_size) {
-        std::fprintf(stderr,
-                     "[FAIL] field %s::%s offset %zu >= struct size %zu\n",
-                     cur_struct.c_str(), e.field_name, e.size_or_offset,
-                     cur_size);
+        std::fprintf(
+            stderr, "[FAIL] field %s::%s offset %zu >= struct size %zu\n",
+            cur_struct.c_str(), e.field_name, e.size_or_offset, cur_size);
         return 1;
       }
       if (have_prev_field && e.size_or_offset <= prev_offset) {
-        std::fprintf(stderr,
-                     "[FAIL] non-monotonic offset for %s::%s (%zu <= %zu)\n",
-                     cur_struct.c_str(), e.field_name, e.size_or_offset,
-                     prev_offset);
+        std::fprintf(
+            stderr, "[FAIL] non-monotonic offset for %s::%s (%zu <= %zu)\n",
+            cur_struct.c_str(), e.field_name, e.size_or_offset, prev_offset);
         return 1;
       }
       prev_offset = e.size_or_offset;
@@ -115,33 +115,51 @@ int main() {
   }
 
   if (num_structs != 140u) {
-    std::fprintf(stderr,
-                 "[FAIL] expected 140 guarded ABI structs, got %zu\n",
+    std::fprintf(stderr, "[FAIL] expected 140 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
   const char* kRequiredStructs[] = {
-      "OnecatDeviceInfo",         "OnecatBackendInfo",
+      "OnecatDeviceInfo",
+      "OnecatBackendInfo",
       "OnecatSmPartitionInfo",
-      "OnecatVramPoolStats",      "OnecatAbiLayoutEntry",
-      "OnecatMoeSkinnyW2Desc",    "OnecatQkNormMropeKvDesc",
-      "OnecatDecodeRingAdvanceDesc", "OnecatGemmBf16Desc",
-      "OnecatMoeNvfp4GroupedDesc", "OnecatMoeDenseDesc",
-      "OnecatRelPagedAttnDesc",   "OnecatAttnResStackDesc",
+      "OnecatVramPoolStats",
+      "OnecatAbiLayoutEntry",
+      "OnecatMoeSkinnyW2Desc",
+      "OnecatQkNormMropeKvDesc",
+      "OnecatDecodeRingAdvanceDesc",
+      "OnecatGemmBf16Desc",
+      "OnecatMoeNvfp4GroupedDesc",
+      "OnecatMoeDenseDesc",
+      "OnecatRelPagedAttnDesc",
+      "OnecatAttnResStackDesc",
       "OnecatSpecSelectorDesc",
-      "OnecatLoopControllerDesc", "OnecatMoeNvfp4SoftcapDesc",
-      "OnecatSpecRnnMarkovDesc",  "OnecatDenseLinearExDesc",
-      "OnecatLoraBgmvDesc",       "OnecatDcpSlotMapDesc",
-      "OnecatDcpPagedLseDesc",    "OnecatDcpLseCombineDesc",
-      "OnecatMlaRingPrepDesc",    "OnecatMlaRingCommitDesc",
-      "OnecatPagedLatentInt8WriteDesc", "OnecatMlaIndexInt8Desc",
-      "OnecatMlaTopkLocalDesc",   "OnecatMlaTopkMergeDesc",
-      "OnecatMlaDcpInt8AttnDesc", "OnecatMlaDcpCombineDesc",
-      "OnecatKvBlockTransferDesc", "OnecatMoeMxfp4LatentDesc",
-      "OnecatDcpTokenSparseMqaDesc", "OnecatGdpStepDesc",
-      "OnecatWideResDesc", "OnecatMoeSigmoidTopkDesc",
-      "OnecatLayerNormDesc", "OnecatDsaIndexerPrepDesc",
-      "OnecatDcpMqaKvWriteDesc", "OnecatCommWideResDesc",
+      "OnecatLoopControllerDesc",
+      "OnecatMoeNvfp4SoftcapDesc",
+      "OnecatSpecRnnMarkovDesc",
+      "OnecatDenseLinearExDesc",
+      "OnecatLoraBgmvDesc",
+      "OnecatDcpSlotMapDesc",
+      "OnecatDcpPagedLseDesc",
+      "OnecatDcpLseCombineDesc",
+      "OnecatMlaRingPrepDesc",
+      "OnecatMlaRingCommitDesc",
+      "OnecatPagedLatentInt8WriteDesc",
+      "OnecatMlaIndexInt8Desc",
+      "OnecatMlaTopkLocalDesc",
+      "OnecatMlaTopkMergeDesc",
+      "OnecatMlaDcpInt8AttnDesc",
+      "OnecatMlaDcpCombineDesc",
+      "OnecatKvBlockTransferDesc",
+      "OnecatMoeMxfp4LatentDesc",
+      "OnecatDcpTokenSparseMqaDesc",
+      "OnecatGdpStepDesc",
+      "OnecatWideResDesc",
+      "OnecatMoeSigmoidTopkDesc",
+      "OnecatLayerNormDesc",
+      "OnecatDsaIndexerPrepDesc",
+      "OnecatDcpMqaKvWriteDesc",
+      "OnecatCommWideResDesc",
       "OnecatCommMoeRouteSumRmsNormDesc",
   };
   for (const char* req : kRequiredStructs) {
@@ -185,8 +203,9 @@ int main() {
                 "OnecatGdnVerify3In1Desc::o_f32_scratch must follow out_k16");
   static_assert(sizeof(OnecatVisionSdpaDesc) > 0, "empty desc");
 
-  std::printf("[PASS] test_abi_layout: verified %zu ABI structs "
-              "(%zu fields, %zu total table entries, abi_ver=%u)\n",
-              num_structs, num_fields, count, onecat_abi_version());
+  std::printf(
+      "[PASS] test_abi_layout: verified %zu ABI structs "
+      "(%zu fields, %zu total table entries, abi_ver=%u)\n",
+      num_structs, num_fields, count, onecat_abi_version());
   return 0;
 }

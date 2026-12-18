@@ -4,7 +4,7 @@
 
 Please report security vulnerabilities privately through GitHub Security Advisories for this repository:
 
-- **Private Advisory Form**: <https://github.com/1CatAI/1Cat-vLLM/security/advisories/new>
+- **Private Advisory Form**: <https://github.com/1CatAI/1CatRT/security/advisories/new>
 
 Do **not** open public GitHub issues, pull requests, or discussions for suspected security vulnerabilities.
 
@@ -19,23 +19,22 @@ When submitting a report, please include:
 
 | Version / Branch | Architecture | Security Support |
 | --- | --- | --- |
-| `2.3.x` (`main`) | Pure-Rust 2024 `onecat` + AOT SM70 CUDA `lib1cat_sm70.so` | Active security fixes |
-| `2.0.x` – `2.2.x` | V2 native engine | Upgrade to `2.3.x` (ABI `20300`) |
+| `2.0.x` (`main`) | Pure-Rust 2024 `onecat` + AOT SM70 CUDA `lib1cat_sm70.so` (ABI `20302`) | Active security fixes |
 | `1.6.x` (`release/v1.6`, tag `v1.6.1`) | Archived legacy V1 (Python/PyTorch) | Read-only archive; no security updates |
 
 ## Threat Model & Hardening Guidelines
 
-1Cat-vLLM V2 ships as a single native Rust executable (`onecat`) paired with an AOT-compiled SM70 shared library (`lib1cat_sm70.so`), with zero Python runtime and zero pickle deserialization. Operators deploying `onecat serve` or `onecat router` should apply the following boundaries:
+1CatRT (formerly 1Cat-vLLM V2) ships as a single native Rust executable (`onecat`) paired with an AOT-compiled SM70 shared library (`lib1cat_sm70.so`), with zero Python runtime and zero pickle deserialization. Operators deploying `onecat serve` or `onecat router` should apply the following boundaries:
 
 1. **HTTP / SSE API Exposure (`onecat-serve`)**
-   - Always configure `--api-key` and terminate TLS behind a reverse proxy or private network mesh when serving beyond `127.0.0.1`.
+   - Always configure `--api-key` and terminate TLS behind a reverse proxy or private network mesh when serving beyond `127.0.0.1`. Mutating admin/control endpoints (`/v1/sleep`, `/v1/wake`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, and router `/v1/router/workers`) fail closed with HTTP 403 unless `--api-key` is configured.
    - Restrict `--cors-allow-origin` (pass `none` or an explicit origin instead of the default `*`) in browser-reachable deployments.
    - Keep request guardrails bounded (`--max-body-mb`, `--max-queue-depth`, `--request-timeout-s`) to mitigate memory and queue exhaustion.
 2. **Multimodal Media Fetching (`onecat-vision`)**
    - Local `file://` media reads are **disabled by default**. Only enable `--allowed-local-media-path` for dedicated, read-only upload directories.
    - Remote `http(s)://` fetches to loopback and private RFC1918 networks are **blocked by default** to prevent SSRF. Do not pass `--allow-private-media-urls` unless the serving host is isolated.
-3. **Multi-Node Pipeline Parallelism (`--pp > 1`)**
-   - Inter-stage TCP rendezvous (`--pp-master`) and InfiniBand/NCCL activation transfers assume a trusted, isolated cluster network. Never expose `--pp-master` ports to untrusted networks.
+3. **Multi-Node Pipeline Parallelism (`--pp > 1`) & Disaggregated PD (`--pd-role`)**
+   - Inter-stage TCP rendezvous (`--pp-master`), InfiniBand/NCCL activation/KV transfers, and internal `/v1/internal/pd/*` endpoints assume a trusted, isolated cluster network (and should additionally configure `--api-key`). Never expose `--pp-master` or PD cluster nodes directly to untrusted networks. Decode nodes only honor `X-Onecat-Pd-Prefill` hints matching their configured `--pd-prefill` allowlist.
 4. **Model Artifacts & Templates**
    - Treat untrusted `.safetensors`, `.gguf`, `.1cw` packs, `tokenizer.json`, and `chat_template.jinja` files as untrusted inputs. Verify checksums from trusted sources before loading or packing.
 

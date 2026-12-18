@@ -27,6 +27,7 @@ pub mod otel;
 pub mod parsers;
 pub mod pd_api;
 pub mod pd_client;
+mod pd_wire_bin;
 pub mod responses;
 mod responses_stream;
 pub mod router;
