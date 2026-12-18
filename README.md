@@ -13,7 +13,23 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-**Make Volta Fast Again.** · Rust + CUDA · Tesla V100 / SM70 · Apache 2.0
+<p align="center"><strong>Make Volta Fast Again.</strong></p>
+
+<p align="center">
+  <a href="crates/Cargo.toml"><img src="https://img.shields.io/badge/source-v2.3.0-2ea44f?style=flat-square" alt="V2 source · 2.3.0"></a>
+  <a href="#qwen-on-four-gpus"><img src="https://img.shields.io/badge/benchmarks-V100-ff8c00?style=flat-square" alt="V100 benchmarks"></a>
+  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0"></a>
+  <a href="https://github.com/1CatAI/1CatRT/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1CatRT?style=flat-square&logo=github" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/1CatAI/1CatRT/releases"><img src="https://img.shields.io/badge/Release-GitHub-24292f?style=flat-square&logo=github&logoColor=white" alt="GitHub releases"></a>
+  <a href="#join-the-community"><img src="https://img.shields.io/badge/WeChat-YM__isi-07C160?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
+  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Join the official Discord"></a>
+</p>
 
 **Run Qwen on four GPUs or deploy DeepSeek across a single rack.**
 
@@ -24,7 +40,45 @@
 | **[Qwen on four GPUs](#qwen-on-four-gpus)** | 4 × V100, 64 or 128 GB total | Code generation, file rewrites, shared coding assistants | [1Cat S4N](https://www.bilibili.com/video/BV1J4khz5EQd/) |
 | **[DeepSeek rack](#deepseek-rack)** | 18U, 16 × V100, 512 GB total | Private API serving, long documents, multi-turn code review | [Rack tour](https://www.bilibili.com/video/BV1btkrzWE1h/) |
 
-[Architecture](#architecture) · [Qwen benchmarks](#qwen-on-four-gpus) · [DeepSeek benchmarks](#deepseek-rack) · [GPU scaling](#gpu-scaling) · [Quick start](#quick-start) · [Community](#community)
+[Hardware demos](#hardware-demos) · [Join the community](#join-the-community) · [Architecture](#architecture) · [Qwen benchmarks](#qwen-on-four-gpus) · [DeepSeek benchmarks](#deepseek-rack) · [GPU scaling](#gpu-scaling) · [Quick start](#quick-start)
+
+## Hardware demos
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1J4khz5EQd/"><img src="docs/assets/demo/bilibili-BV1J4khz5EQd-s4n-qwen4.jpg" alt="1Cat S4N · Qwen4 on four V100s" width="100%"></a><br>
+<b>1Cat S4N · Qwen4 on four V100s</b><br>
+<sub><a href="https://www.bilibili.com/video/BV1J4khz5EQd/">▶ Bilibili · 3:01</a></sub>
+</td>
+<td width="50%" align="center" valign="top">
+<a href="https://www.bilibili.com/video/BV1yQk4z6Evw/"><img src="docs/assets/demo/bilibili-BV1yQk4z6Evw-qwen4-day0.jpg" alt="Qwen4 launch demo · Concurrent coding agents" width="100%"></a><br>
+<b>Qwen4 launch demo · Concurrent coding agents</b><br>
+<sub><a href="https://www.bilibili.com/video/BV1yQk4z6Evw/">▶ Bilibili · 5:41</a></sub>
+</td>
+</tr>
+</table>
+
+These videos show earlier builds. See the [V2 benchmarks](#qwen-on-four-gpus) for the test configurations and measured throughput.
+
+## Join the community
+
+Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e) to discuss V100 setups and model support. If the WeChat code expires, add `YM_isi` and mention **1CatRT** for a new invite.
+
+<table align="center">
+<tr>
+<td align="center" width="50%" valign="top">
+<b>1CatRT WeChat group 10</b><br>
+<a href="docs/assets/wechat-group-qr-10-20261218.jpg"><img src="docs/assets/wechat-group-qr-10-20261218.jpg" alt="WeChat QR code for 1CatRT group 10" width="206"></a><br>
+<sub>Scan before 25 December 2026</sub>
+</td>
+<td align="center" width="50%" valign="top">
+<b>1CatAI Discord</b><br>
+<a href="https://discord.gg/JXg75npf3e"><img src="docs/assets/discord-community-qr.jpg" alt="1CatAI Discord QR" width="304"></a><br>
+<sub><a href="https://discord.gg/JXg75npf3e">Join Discord via the permanent invite</a></sub>
+</td>
+</tr>
+</table>
 
 ## Architecture
 
@@ -40,7 +94,10 @@ In a [4 × 16 GB DFlash2 A/B test](https://github.com/1CatAI/1CatRT/pull/1900), 
 
 In a [16-GPU DeepSeek test](https://github.com/1CatAI/1CatRT/pull/1915), a paused session retained **148,720 of 148,743 tokens** after 84 intervening requests. Time to first token dropped from **19.24 seconds** on a cold read to **0.44 seconds** on resume. New documents and uncached suffixes still require prefill.
 
-### Control and compute
+[![1CatRT architecture. Ten Rust crates connect through the C ABI to the native SM70 backend. Five stages trace a request from the gateway to a streamed response.](docs/assets/1catrt-architecture.en.png)](docs/assets/1catrt-architecture.en.png)
+
+<details>
+<summary>Expand the architecture notes and source links for Rust, the C ABI and CUDA</summary>
 
 **Rust 2024 · 10 crates · 6 model families · native SM70 backend**
 
@@ -80,6 +137,8 @@ Startup prepares the execution plan and weights. The arrows show runtime data fl
 SM70 kernels compile ahead of time. V100 handles low-precision weights with software decoding where needed. The [FP8 path](https://github.com/1CatAI/1CatRT/blob/51488bcca7efc195ff74455d462345e348cb94d8/crates/onecat-plan/src/backend.rs#L134-L142) uses emulation on Volta and does not require native FP8 Tensor Cores.
 
 [Source snapshot 51488bc](https://github.com/1CatAI/1CatRT/tree/51488bcca7efc195ff74455d462345e348cb94d8) · 472 Rust files (263,433 lines) and 165 CUDA/C++ sources and headers (148,631 lines). Physical lines include tests, comments and blank lines.
+
+</details>
 
 ### From request to response
 
@@ -123,6 +182,11 @@ This configuration uses native MTP-4 and INT8 KV without a separate draft model.
 ## DeepSeek rack
 
 **DeepSeek-V4.1-Flash · 4 nodes · 16 × V100-SXM2 32 GB**
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1btkrzWE1h/"><img src="docs/assets/demo/deepseek-v41-rack-18u-4n.jpg" alt="18U DeepSeek rack · Four Dell C4140 nodes and 16 V100 GPUs" width="720"></a><br>
+  <sub><a href="https://www.bilibili.com/video/BV1btkrzWE1h/">▶ 18U DeepSeek rack · Four Dell C4140 nodes and 16 V100 GPUs · 1:02</a></sub>
+</p>
 
 The [18U reference rack](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L127-L133) connects four Dell PowerEdge C4140 servers over 56 Gb/s InfiniBand. Each server runs tensor parallelism across four GPUs. The four servers divide the model into pipeline stages (PP4 × TP4) and expose a single API.
 
@@ -215,4 +279,4 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 
 For help sizing a four-GPU server or a DeepSeek rack, contact the community on WeChat at **`YM_isi`**. Include your target model, typical context length and expected concurrency.
 
-[Discord](https://discord.gg/S5gQ4HBpp) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](https://github.com/1CatAI/1CatRT/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) · [Third-party notices](https://github.com/1CatAI/1CatRT/blob/main/NOTICE)
+[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](https://github.com/1CatAI/1CatRT/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) · [Third-party notices](https://github.com/1CatAI/1CatRT/blob/main/NOTICE)
