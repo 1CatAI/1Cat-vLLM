@@ -137,7 +137,10 @@ fn resolve_tokenizer_profile(
 
     // Explicit `tokenizer.ggml.pre` takes priority; only fall back to unambiguously known
     // architecture families when `tokenizer.ggml.pre` is omitted in GGUF metadata.
+    // DeepSeek-V4.1 GGUFs carry the pre-tokenizer hash name of a derived tokenizer
+    // (`joyai-llm`); the vocabulary and split rules are DeepSeek-V3's.
     let effective_pre: &str = match pre_raw.as_deref() {
+        _ if arch_lc == "deepseek41" => "deepseek-v3",
         Some(p) if !p.is_empty() => p,
         _ => match arch_lc.as_str() {
             "qwen2" | "qwen3" | "qwen3moe" | "qwen3_moe" => "qwen2",
@@ -240,6 +243,27 @@ pub(super) fn maybe_write_gguf_tokenizer_files(
     overwrite_tok_cfg: bool,
     overwrite_tok_json: bool,
 ) -> Result<Option<&'static str>> {
+    write_gguf_tokenizer_files(
+        out_dir,
+        md,
+        &spec.gguf_arch,
+        spec.bos_token_id,
+        &spec.eos_token_ids,
+        overwrite_tok_cfg,
+        overwrite_tok_json,
+    )
+}
+
+/// `maybe_write_gguf_tokenizer_files` for packers without a `GgufModelSpec` (DeepSeek-V4.1).
+pub(crate) fn write_gguf_tokenizer_files(
+    out_dir: &Path,
+    md: &GgufMetadata,
+    gguf_arch: &str,
+    bos_token_id: Option<i64>,
+    eos_token_ids: &[i64],
+    overwrite_tok_cfg: bool,
+    overwrite_tok_json: bool,
+) -> Result<Option<&'static str>> {
     let tokens = md.tokenizer_tokens();
     let tok_cfg_path = out_dir.join("tokenizer_config.json");
     if (overwrite_tok_cfg || !tok_cfg_path.is_file())
@@ -250,14 +274,14 @@ pub(super) fn maybe_write_gguf_tokenizer_files(
         let mut tc = Map::new();
         tc.insert("chat_template".into(), json!(tpl));
         if let Some(s) = tokens.as_ref().and_then(|t| {
-            spec.bos_token_id
+            bos_token_id
                 .and_then(|b| usize::try_from(b).ok())
                 .and_then(|i| t.get(i))
         }) {
             tc.insert("bos_token".into(), json!(*s));
         }
         if let Some(s) = tokens.as_ref().and_then(|t| {
-            spec.eos_token_ids
+            eos_token_ids
                 .first()
                 .and_then(|&e| usize::try_from(e).ok())
                 .and_then(|i| t.get(i))
@@ -273,7 +297,7 @@ pub(super) fn maybe_write_gguf_tokenizer_files(
     let Some(toks) = tokens else {
         return Ok(None);
     };
-    let profile = resolve_tokenizer_profile(md, &spec.gguf_arch, &toks);
+    let profile = resolve_tokenizer_profile(md, gguf_arch, &toks);
     if overwrite_tok_json || !tok_json_path.is_file() {
         let doc = build_tokenizer_json(md, &toks, &profile);
         fs::write(&tok_json_path, serde_json::to_vec(&doc)?)?;

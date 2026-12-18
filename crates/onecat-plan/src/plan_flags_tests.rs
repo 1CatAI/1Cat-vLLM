@@ -282,3 +282,48 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         "got: {int8_err}"
     );
 }
+
+/// The `config.json` the DeepSeek-V4.1 GGUF packer writes (`text_config` nested, `quant_method:
+/// gguf`) plans as DeepSeek-V4.1 with GGML-native weights at TP4 x PP2.
+#[test]
+fn deepseek_v41_gguf_pack_config_plans_gguf_native() {
+    let model = ModelConfig::from_json_value(&json!({
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "gguf_architecture": "deepseek41",
+        "quantization_config": {
+            "quant_method": "gguf", "ggml_type": "iq2_xxs", "avg_bits_per_weight": 2.11
+        },
+        "bos_token_id": 0,
+        "eos_token_id": 1,
+        "text_config": {
+            "model_type": "deepseek_v41_text",
+            "vocab_size": 129280,
+            "hidden_size": 5120,
+            "moe_intermediate_size": 2304,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "n_routed_experts": 384,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 6,
+            "max_position_embeddings": 1048576
+        }
+    }))
+    .unwrap();
+    assert_eq!(model.family, crate::ModelFamily::DeepseekV41);
+    assert_eq!(model.quant_scheme, crate::QuantScheme::GgufNative);
+    assert!((model.quant_bits_per_weight - 2.11).abs() < 1e-4);
+    assert_eq!((model.num_experts, model.num_experts_per_tok), (384, 6));
+    assert_eq!(model.num_hidden_layers, 40);
+
+    let cfg = EngineConfig {
+        tp_size: 4,
+        pp_size: 2,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &full_mesh_v100s(4), &model).unwrap();
+    assert_eq!(plan.kernels.moe, "sm70_moe_fused_gguf");
+    assert!(plan.manifest_string().contains("quant=gguf_native"));
+}

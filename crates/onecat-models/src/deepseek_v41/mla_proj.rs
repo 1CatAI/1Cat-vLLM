@@ -267,8 +267,8 @@ impl DeepseekV41Rank {
         let full_in_cols = self.local_q_heads * self.head_dim;
         let full_out_cols = self.wo_a_out_dim;
 
-        let slice_group_weight = |g: usize| -> LinearWeight {
-            match *wo_a {
+        let slice_group_weight = |g: usize| -> Result<LinearWeight> {
+            Ok(match *wo_a {
                 LinearWeight::Fp8 {
                     codes,
                     scales,
@@ -307,10 +307,25 @@ impl DeepseekV41Rank {
                         k,
                     }
                 }
-                LinearWeight::Nvfp4 { .. }
-                | LinearWeight::Wna16 { .. }
-                | LinearWeight::GgufNative { .. } => *wo_a,
-            }
+                // Raw GGML rows: group g starts g * g_out rows in.
+                LinearWeight::GgufNative {
+                    weight,
+                    ggml_type,
+                    k,
+                    ..
+                } => {
+                    let row_bytes = onecat_weights::SourceDtype::from_ggml_id(ggml_type as u32)
+                        .ok_or_else(|| anyhow::anyhow!("wo_a: unknown GGML type {ggml_type:?}"))?
+                        .row_bytes(k as usize)?;
+                    LinearWeight::GgufNative {
+                        weight: weight.byte_add(g * (g_out as usize) * row_bytes),
+                        ggml_type,
+                        n: g_out,
+                        k,
+                    }
+                }
+                LinearWeight::Nvfp4 { .. } | LinearWeight::Wna16 { .. } => *wo_a,
+            })
         };
 
         if (1..=48).contains(&num_tokens)
@@ -361,8 +376,8 @@ impl DeepseekV41Rank {
         {
             let in_group_bytes = (num_tokens as usize) * (g_in as usize) * 2;
             let out_group_bytes = (num_tokens as usize) * (g_out as usize) * 2;
-            let w0 = slice_group_weight(0);
-            let w1 = slice_group_weight(1);
+            let w0 = slice_group_weight(0)?;
+            let w1 = slice_group_weight(1)?;
             if parallel_groups {
                 ops_mem::event_record(&self.ev_shared_start, stream)?;
                 ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
@@ -414,8 +429,8 @@ impl DeepseekV41Rank {
         }
 
         if num_tokens == 1 && parallel_groups {
-            let w0 = slice_group_weight(0);
-            let w1 = slice_group_weight(1);
+            let w0 = slice_group_weight(0)?;
+            let w1 = slice_group_weight(1)?;
             ops_mem::event_record(&self.ev_shared_start, stream)?;
             ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
             linear_forward_fast(
@@ -444,7 +459,7 @@ impl DeepseekV41Rank {
         }
 
         for g in 0..(self.local_o_groups as usize) {
-            let group_weight = slice_group_weight(g);
+            let group_weight = slice_group_weight(g)?;
             if num_tokens == 1 {
                 let in_ptr = DevicePtr::from_buf_offset(&self.d_attn_out, g * (g_in as usize) * 2);
                 let out_ptr =

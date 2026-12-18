@@ -82,7 +82,27 @@ pub(crate) struct PpCoordinator {
     pub(super) bt_tx_sync: SlotBlockTableSync,
     pub(super) dspark_rounds: u64,
     pub(super) dspark_accepted_tokens: u64,
+    /// Replies of stage 0 when it is the final stage (`pp_size == 1`), in submission order.
+    pub(super) local_replies: VecDeque<Vec<u8>>,
     shutdown_sent: bool,
+}
+
+/// Next `TAG_TOKENS` reply payload of the final PP stage: read from its socket, or, when stage 0
+/// is the final stage (no downstream peers), taken from the replies stage 0 queued itself.
+pub(super) fn next_final_reply(
+    peer_streams: &mut [TcpStream],
+    local_replies: &mut VecDeque<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let Some(last_sock) = peer_streams.last_mut() else {
+        return local_replies
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("final PP stage reply queue is empty"));
+    };
+    let (tag, reply) = read_frame(last_sock)?;
+    if tag != TAG_TOKENS {
+        bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
+    }
+    Ok(reply)
 }
 
 impl PpCoordinator {
@@ -94,18 +114,24 @@ impl PpCoordinator {
         let t_total = Instant::now();
         let t_boot = Instant::now();
         let pp_size = config.pp_size;
-        if pp_size < 2 || config.pp_stage != 0 {
+        if pp_size < 1 || config.pp_stage != 0 {
             bail!(
-                "PpCoordinator requires pp_size >= 2 and pp_stage == 0 (got {}/{})",
+                "PpCoordinator requires pp_size >= 1 and pp_stage == 0 (got {}/{})",
                 config.pp_stage,
                 pp_size
             );
         }
 
-        let bind_port = parse_master_port(config.pp_master.as_deref())?;
-        let bind_addr = format!("0.0.0.0:{bind_port}");
-        let listener = TcpListener::bind(&bind_addr)
-            .with_context(|| format!("Stage 0 failed to bind PP master TCP socket {bind_addr}"))?;
+        // `pp_size == 1`: stage 0 is the final stage itself (DSpark5 on one TP node); no peers.
+        let listener = if pp_size > 1 {
+            let bind_port = parse_master_port(config.pp_master.as_deref())?;
+            let bind_addr = format!("0.0.0.0:{bind_port}");
+            Some(TcpListener::bind(&bind_addr).with_context(|| {
+                format!("Stage 0 failed to bind PP master TCP socket {bind_addr}")
+            })?)
+        } else {
+            None
+        };
         let pd_listener = if plan.scheduler.pd_role.is_disaggregated() {
             Some(PdClusterTransport::bind_listener(
                 config.pp_master.as_deref(),
@@ -114,7 +140,6 @@ impl PpCoordinator {
             None
         };
         info!(
-            bind_addr = %bind_addr,
             pp_size,
             tp_size = config.tp_size,
             "PP Stage 0 listening for downstream stages 1..{}",
@@ -132,7 +157,9 @@ impl PpCoordinator {
 
         let mut peers: Vec<Option<TcpStream>> = (0..pp_size).map(|_| None).collect();
         let mut connected = 0usize;
-        while connected < pp_size - 1 {
+        while let Some(listener) = listener.as_ref()
+            && connected < pp_size - 1
+        {
             let (mut sock, addr) = listener.accept()?;
             let _ = sock.set_nodelay(true);
             let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
@@ -387,6 +414,7 @@ impl PpCoordinator {
                 bt_tx_sync: SlotBlockTableSync::default(),
                 dspark_rounds: 0,
                 dspark_accepted_tokens: 0,
+                local_replies: VecDeque::new(),
                 shutdown_sent: false,
             },
             startup,
@@ -500,17 +528,26 @@ impl PpCoordinator {
             write_frame(sock, TAG_STEP, &payload)
                 .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;
         }
-        let _ = self.stage0_pool.execute_local_step(frame)?;
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        let (tag, reply) =
-            read_frame(last_sock).context("failed reading TAG_TOKENS from final PP stage")?;
-        if tag != TAG_TOKENS {
-            bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-        }
+        self.run_stage0(frame)?;
+        let reply = self
+            .read_final_reply()
+            .context("failed reading TAG_TOKENS from final PP stage")?;
         StageStepReply::decode(&reply)
+    }
+
+    /// Runs `frame` on stage 0's local TP ranks. When stage 0 is the final stage its reply is
+    /// queued exactly as a downstream final stage would have sent it.
+    pub(super) fn run_stage0(&mut self, frame: Arc<PpWireFrame>) -> Result<()> {
+        let mb_id = frame.micro_batch_id;
+        let reply = self.stage0_pool.execute_local_step(frame)?;
+        if self.peer_streams.is_empty() {
+            self.local_replies.push_back(reply.encode_tagged(mb_id));
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_final_reply(&mut self) -> Result<Vec<u8>> {
+        next_final_reply(&mut self.peer_streams, &mut self.local_replies)
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -541,5 +578,36 @@ impl PpCoordinator {
 impl Drop for PpCoordinator {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod local_reply_tests {
+    use super::*;
+
+    #[test]
+    fn single_stage_replies_come_back_in_submission_order() -> Result<()> {
+        let first = StageStepReply::Standard {
+            tokens: vec![7, 9],
+            logprobs: Vec::new(),
+        };
+        let second = StageStepReply::Verify6Dspark {
+            accepted_counts: vec![3],
+            accepted_tokens: vec![1, 2, 3],
+            new_drafts: vec![4, 5, 6, 7, 8],
+            logprobs: Vec::new(),
+        };
+        let mut queue = VecDeque::new();
+        queue.push_back(first.encode_tagged(3));
+        queue.push_back(second.encode_tagged(4));
+        let mut no_peers: Vec<TcpStream> = Vec::new();
+        let (mb, got) =
+            StageStepReply::decode_tagged(&next_final_reply(&mut no_peers, &mut queue)?)?;
+        assert_eq!((mb, got), (3, first));
+        let (mb, got) =
+            StageStepReply::decode_tagged(&next_final_reply(&mut no_peers, &mut queue)?)?;
+        assert_eq!((mb, got), (4, second));
+        assert!(next_final_reply(&mut no_peers, &mut queue).is_err());
+        Ok(())
     }
 }

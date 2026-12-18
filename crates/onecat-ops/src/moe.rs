@@ -3,7 +3,8 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
+    OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeGgufExpertCacheDesc, OnecatMoeGgufW2Desc,
+    OnecatMoeGgufW13Desc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
     OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc,
     OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc,
     OnecatStream,
@@ -75,6 +76,66 @@ pub fn moe_gguf_forward(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_moe_gguf_forward(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// One rank's W13 slice of a GGUF MoE into a Q8_1 intermediate (TP over the
+/// intermediate; see `moe_gguf_w2_accum`).
+#[inline]
+pub fn moe_gguf_w13_q8(
+    sess: &Session,
+    desc: &OnecatMoeGgufW13Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_gguf_w13_q8(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// W2 rows of a GGUF MoE over an all-gathered (rank-major) Q8_1 intermediate,
+/// written into a column slice of a full-width FP16 or FP32 output.
+#[inline]
+pub fn moe_gguf_w2_accum(
+    sess: &Session,
+    desc: &OnecatMoeGgufW2Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_gguf_w2_accum(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// One step of a layer's GGUF MoE expert slot cache: routed experts at host positions are
+/// swapped into least recently used device slots and the expert tables follow (graph-safe).
+#[inline]
+pub fn moe_gguf_expert_cache_step(
+    sess: &Session,
+    desc: &OnecatMoeGgufExpertCacheDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_gguf_expert_cache_step(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// `dst[i] = to + (src[i] - lo)` for the `n` table entries inside `[lo, lo + len)`, else
+/// `src[i]` (an expert table moved into a staging copy of host-resident experts).
+#[inline]
+pub fn moe_gguf_expert_table_rebase(
+    src: DevicePtr,
+    dst: DeviceMutPtr,
+    n: usize,
+    (lo, len, to): (u64, u64, u64),
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_moe_gguf_expert_table_rebase(
+            src.as_typed_ptr::<u64>(),
+            dst.as_typed_mut_ptr::<u64>(),
+            i32::try_from(n)?,
+            lo,
+            len,
+            to,
+            stream,
+        )
+    })?;
     Ok(())
 }
 

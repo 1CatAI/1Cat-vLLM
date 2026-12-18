@@ -185,7 +185,7 @@ fn copy_tensors_to_safetensors(
     })
 }
 
-fn write_safetensors(
+pub(crate) fn write_safetensors(
     path: &Path,
     entries: &[(&str, &str, Vec<usize>, std::ops::Range<u64>)],
     write_data: impl FnOnce(&mut fs::File) -> Result<()>,

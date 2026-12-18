@@ -10,10 +10,10 @@ use onecat_models::{StepInput, VisionStepInput};
 
 use crate::request::TokenLogprobInfo;
 
-use super::coordinator::PpCoordinator;
+use super::coordinator::{PpCoordinator, next_final_reply};
 use super::wire::{
     PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
-    STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
+    STEP_MODE_STANDARD, StageStepReply, TAG_STEP, write_frame,
 };
 
 struct PrefillSubChunk {
@@ -33,16 +33,10 @@ impl PpCoordinator {
             self.in_flight_prefill_slots.clear();
             return Ok(());
         }
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
         while self.in_flight_prefill_replies > 0 {
-            let (tag, reply) = read_frame(last_sock)
+            let reply = self
+                .read_final_reply()
                 .context("failed draining in-flight pipelined prefill reply")?;
-            if tag != TAG_TOKENS {
-                bail!("expected TAG_TOKENS draining prefill reply, got tag {tag}");
-            }
             let _ = StageStepReply::decode(&reply)?;
             self.in_flight_prefill_replies -= 1;
         }
@@ -82,15 +76,9 @@ impl PpCoordinator {
             && (!is_output_step || step.input.logit_token_indices.len() == num_seqs);
         if can_stream_whole {
             while self.in_flight_prefill_replies >= max_in_flight {
-                let last_sock = self
-                    .peer_streams
-                    .last_mut()
-                    .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-                let (tag, reply) =
-                    read_frame(last_sock).context("failed reading pipelined prefill TAG_TOKENS")?;
-                if tag != TAG_TOKENS {
-                    bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-                }
+                let reply = self
+                    .read_final_reply()
+                    .context("failed reading pipelined prefill TAG_TOKENS")?;
                 let _ = StageStepReply::decode(&reply)?;
                 self.in_flight_prefill_replies -= 1;
             }
@@ -123,7 +111,7 @@ impl PpCoordinator {
                     )
                 })?;
             }
-            let _ = self.stage0_pool.execute_local_step(frame)?;
+            self.run_stage0(frame)?;
             if !is_output_step {
                 self.in_flight_prefill_replies += 1;
                 for &slot in &step.input.state_slots {
@@ -137,15 +125,9 @@ impl PpCoordinator {
                 });
             }
             self.drain_in_flight_prefill()?;
-            let last_sock = self
-                .peer_streams
-                .last_mut()
-                .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-            let (tag, reply) = read_frame(last_sock)
+            let reply = self
+                .read_final_reply()
                 .context("failed reading final streamed prefill TAG_TOKENS")?;
-            if tag != TAG_TOKENS {
-                bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-            }
             return StageStepReply::decode(&reply);
         }
 
@@ -197,6 +179,7 @@ impl PpCoordinator {
         let mut has_any_drafts = false;
 
         let consume_one_reply = |peer_streams: &mut [std::net::TcpStream],
+                                 local_replies: &mut VecDeque<Vec<u8>>,
                                  pending: &mut VecDeque<Option<usize>>,
                                  out_tokens: &mut [i32],
                                  out_drafts: &mut [i32],
@@ -206,14 +189,8 @@ impl PpCoordinator {
             let expected = pending
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("prefill reply queue underflow"))?;
-            let last_sock = peer_streams
-                .last_mut()
-                .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-            let (tag, reply) =
-                read_frame(last_sock).context("failed reading pipelined prefill TAG_TOKENS")?;
-            if tag != TAG_TOKENS {
-                bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-            }
+            let reply = next_final_reply(peer_streams, local_replies)
+                .context("failed reading pipelined prefill TAG_TOKENS")?;
             let decoded = StageStepReply::decode(&reply)?;
             if let Some(si) = expected {
                 match decoded {
@@ -263,6 +240,7 @@ impl PpCoordinator {
             while pending.len() >= max_in_flight {
                 consume_one_reply(
                     &mut self.peer_streams,
+                    &mut self.local_replies,
                     &mut pending,
                     &mut out_tokens,
                     &mut out_drafts,
@@ -307,7 +285,7 @@ impl PpCoordinator {
                     )
                 })?;
             }
-            let _ = self.stage0_pool.execute_local_step(frame)?;
+            self.run_stage0(frame)?;
             pending.push_back(item.emits_output.then_some(item.seq_idx));
         }
 
@@ -328,6 +306,7 @@ impl PpCoordinator {
         while !pending.is_empty() {
             consume_one_reply(
                 &mut self.peer_streams,
+                &mut self.local_replies,
                 &mut pending,
                 &mut out_tokens,
                 &mut out_drafts,

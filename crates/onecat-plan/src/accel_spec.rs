@@ -37,6 +37,8 @@ struct MinimalTensorMeta {
     dtype: String,
     #[serde(default)]
     layout: String,
+    #[serde(default)]
+    shape: Vec<i64>,
 }
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
@@ -64,6 +66,35 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// Routed experts stored as raw GGML blocks (GGUF packs): their bytes and experts per layer,
+    /// for budgeting a routed-expert host offload before load.
+    pub(crate) gguf_expert_bytes: u64,
+    pub(crate) gguf_num_experts: usize,
+    /// GGUF expert tensors (W13 and W2 of each MoE layer).
+    pub(crate) gguf_expert_tensors: usize,
+}
+
+impl OnecwPackProbe {
+    /// Device bytes saved when `fraction` of each layer's GGUF experts live in host memory: the
+    /// cold share of every expert tensor, less the one layer's worth a prefill stages on the GPU.
+    pub(crate) fn offloaded_expert_bytes(&self, fraction: f32) -> u64 {
+        let e = self.gguf_num_experts as u64;
+        if e == 0 || !fraction.is_finite() || fraction <= 0.0 {
+            return 0;
+        }
+        let cold = ((f64::from(fraction.min(1.0)) * e as f64).round() as u64).min(e);
+        let host = self.gguf_expert_bytes / e * cold;
+        let layers = (self.gguf_expert_tensors / 2).max(1) as u64;
+        host - host / layers
+    }
+
+    /// Rank-0 arena bytes that reach the GPU: routed experts offloaded to host memory
+    /// (`ONECAT_EXPERT_OFFLOAD_FRACTION`) never do.
+    pub(crate) fn resident_arena_bytes(&self) -> u64 {
+        let fraction = crate::ExpertOffloadSettings::from_env().map_or(0.0, |o| o.fraction);
+        self.arena_bytes
+            .saturating_sub(self.offloaded_expert_bytes(fraction))
+    }
 }
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
@@ -114,8 +145,18 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
+    let (mut gguf_expert_bytes, mut gguf_num_experts, mut gguf_expert_tensors) = (0u64, 0usize, 0);
     for t in &manifest.tensors {
         let name = t.name.as_str();
+        if (name.ends_with(".ffn.experts.w13.weight") || name.ends_with(".ffn.experts.w2.weight"))
+            && t.dtype.to_ascii_lowercase().starts_with("gguf_")
+            && let Some(&e) = t.shape.first()
+            && e > 0
+        {
+            gguf_expert_bytes += t.nbytes;
+            gguf_expert_tensors += 1;
+            gguf_num_experts = gguf_num_experts.max(e as usize);
+        }
         match name {
             "dflash2.meta" | "dflash2.config_meta" => {
                 has_df_meta = true;
@@ -220,6 +261,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         has_fp8_block_moe,
         df_kv_geom,
         df_sliding_window,
+        gguf_expert_bytes,
+        gguf_num_experts,
+        gguf_expert_tensors,
     })
 }
 
@@ -559,5 +603,28 @@ pub(crate) fn resolve_spec(
                 k,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod offload_tests {
+    use super::OnecwPackProbe;
+
+    #[test]
+    fn gguf_expert_offload_sheds_the_cold_share_of_expert_bytes() {
+        let p = OnecwPackProbe {
+            arena_bytes: 1 << 40,
+            gguf_expert_bytes: 80 * 384 * 1_000_000,
+            gguf_num_experts: 384,
+            gguf_expert_tensors: 80,
+            ..OnecwPackProbe::default()
+        };
+        assert_eq!(p.offloaded_expert_bytes(0.0), 0);
+        // 40 layers: one layer's cold experts stay on the GPU as the prefill staging buffer.
+        assert_eq!(p.offloaded_expert_bytes(0.25), 78 * 96 * 1_000_000);
+        assert_eq!(p.offloaded_expert_bytes(0.32), 78 * 123 * 1_000_000);
+        assert_eq!(p.offloaded_expert_bytes(0.40), 78 * 154 * 1_000_000);
+        assert_eq!(p.offloaded_expert_bytes(f32::NAN), 0);
+        assert_eq!(OnecwPackProbe::default().offloaded_expert_bytes(0.5), 0);
     }
 }

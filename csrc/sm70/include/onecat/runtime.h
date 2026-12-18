@@ -13,6 +13,8 @@ extern "C" {
 // ---- Hardware Probe ----
 OnecatStatus onecat_device_count(int32_t* out_count);
 OnecatStatus onecat_device_query(int32_t device_id, OnecatDeviceInfo* out_info);
+// PCI bus id of a device ("0000:1A:00.0"), NUL-terminated into out[len].
+OnecatStatus onecat_device_pci_bus_id(int32_t device_id, char* out, int32_t len);
 
 // ---- Device Session (owns cuBLAS/cuBLASLt handles & primary streams) ----
 OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess);
@@ -90,6 +92,11 @@ OnecatStatus onecat_pinned_ring_sync_all(OnecatPinnedRing ring);
 // metadata.
 OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes);
 OnecatStatus onecat_pinned_free(void* ptr);
+// Page-locked host memory mapped into the device address space (portable):
+// kernels read it in place over PCIe. *out_dev is its address on the calling
+// thread's device. Freed with onecat_pinned_free(*out_host).
+OnecatStatus onecat_pinned_alloc_mapped(void** out_host, void** out_dev,
+                                        size_t bytes);
 
 // ---- Fixed-Bucket CUDA Graph Cache (<2s capture, zero TorchDynamo) ----
 OnecatStatus onecat_graph_cache_create(OnecatSession sess,

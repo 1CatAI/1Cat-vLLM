@@ -80,7 +80,8 @@ pub(super) fn create_pp_link_comms(
     pp_recv_stream: OnecatStream,
     pp_send_stream: OnecatStream,
 ) -> Result<(Option<Comm>, Option<Comm>)> {
-    if pp_size < 2 || link_uids.len() != pp_size - 1 {
+    // `pp_size == 1` (one stage that is first and last, e.g. a DSpark5 TP4 node) has no links.
+    if pp_size == 0 || link_uids.len() != pp_size - 1 {
         bail!(
             "create_pp_link_comms: expected {} link UIDs for pp_size={pp_size}, got {}",
             pp_size.saturating_sub(1),

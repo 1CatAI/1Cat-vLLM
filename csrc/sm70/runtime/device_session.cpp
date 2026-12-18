@@ -135,6 +135,18 @@ OnecatStatus onecat_device_count(int32_t* out_count) {
   return ONECAT_OK;
 }
 
+OnecatStatus onecat_device_pci_bus_id(int32_t device_id, char* out,
+                                      int32_t len) {
+  if (out == nullptr || len < 13) {
+    onecat::detail::set_last_error(
+        "onecat_device_pci_bus_id: need a buffer of >= 13 bytes");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  out[0] = '\0';
+  ONECAT_CUDA_CHECK(cudaDeviceGetPCIBusId(out, len, device_id));
+  return ONECAT_OK;
+}
+
 OnecatStatus onecat_device_query(int32_t device_id,
                                  OnecatDeviceInfo* out_info) {
   if (!out_info) {

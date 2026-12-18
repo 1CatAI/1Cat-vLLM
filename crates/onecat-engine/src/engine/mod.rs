@@ -57,6 +57,16 @@ pub use self::types::{EngineStats, SleepReport, SleepState, WakeReport};
 #[cfg(test)]
 pub(crate) use self::submit::build_ngram_seed_step;
 
+/// The routed-expert host offload this process was started with (`--expert-offload-fraction`,
+/// carried in `ONECAT_EXPERT_OFFLOAD_FRACTION` / `_PROFILE`), as weight-loader options.
+pub(crate) fn expert_offload_config() -> Result<Option<onecat_weights::ExpertOffloadConfig>> {
+    let s = onecat_plan::ExpertOffloadSettings::from_env()?;
+    Ok(s.enabled().then(|| onecat_weights::ExpertOffloadConfig {
+        fraction: f64::from(s.fraction),
+        profile: s.profile,
+    }))
+}
+
 const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
@@ -150,8 +160,16 @@ impl OnecatEngine {
             }
         }
 
-        // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
-        if config.pp_size > 1 {
+        // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator). One TP stage with a
+        // DSpark5 drafter (DeepSeek-V4.1) takes it too: DSpark5 rounds exist only on that path.
+        if config.pp_size > 1
+            || pd_api::single_stage_dspark(
+                plan.pp_size,
+                model_cfg.family.supports_pipeline_parallel(),
+                &plan.accel.spec,
+                plan.scheduler.pd_role.is_disaggregated(),
+            )
+        {
             return pd_api::start_pp_engine(config, model_cfg, plan, tokenizer, eos_token_ids);
         }
 
@@ -549,7 +567,7 @@ impl OnecatEngine {
         token_seqs: &[Vec<i32>],
         dimensions: Option<usize>,
     ) -> Result<Vec<(Vec<f32>, usize)>> {
-        if self.config.pp_size > 1 {
+        if self.runs_stage_coordinator() {
             bail!(
                 "embeddings_unsupported: pp_size={} does not support native embeddings",
                 self.config.pp_size
@@ -595,6 +613,11 @@ impl OnecatEngine {
         self.shared.sleeping.load(Ordering::Acquire)
     }
 
+    /// True when a PP stage coordinator serves (PP > 1, or one DSpark5 stage): no rank workers.
+    fn runs_stage_coordinator(&self) -> bool {
+        self.config.pp_size > 1 || self.worker_txs.is_empty()
+    }
+
     pub fn is_alive(&self) -> bool {
         !self.shared.coordinator_exited.load(Ordering::Acquire)
             && !self.shared.shutdown.load(Ordering::Acquire)
@@ -615,7 +638,7 @@ impl OnecatEngine {
         if !self.loras.is_empty() {
             bail!("lora_in_use: unload adapters before sleep");
         }
-        if self.config.pp_size > 1 {
+        if self.runs_stage_coordinator() {
             bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
         }
         if !self.is_alive() {
@@ -660,7 +683,7 @@ impl OnecatEngine {
     /// across all TP ranks in lockstep, and resumes serving.
     pub fn wake(&self) -> Result<WakeReport> {
         let _guard = self.shared.lifecycle_lock.lock();
-        if self.config.pp_size > 1 {
+        if self.runs_stage_coordinator() {
             bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
         }
         if !self.is_alive() {

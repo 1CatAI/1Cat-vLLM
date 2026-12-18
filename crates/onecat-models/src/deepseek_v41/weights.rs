@@ -17,7 +17,9 @@ use onecat_weights::{
 use crate::LinearWeight;
 
 use super::EngramChannel;
-use super::engram::load_engram_gpu_weights;
+use super::engram::{EngramWkv, load_engram_gpu_weights};
+use super::moe_gguf::gguf_experts;
+use super::moe_gguf_offload::{alloc_cold_staging, offload_tables};
 use super::types::{
     CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
     MoeWeights, dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source,
@@ -166,6 +168,7 @@ pub(super) fn bind_stage_layers(
     let mut num_c2_states = 0usize;
     let mut local_idx_heads: i32 = 8;
     let mut idx_dim: i32 = 128;
+    let cold_staging = alloc_cold_staging(sess, arena, start_layer..end_layer)?;
 
     for (local_i, l) in (start_layer..end_layer).enumerate() {
         let lp = format!("layers.{l}");
@@ -193,12 +196,20 @@ pub(super) fn bind_stage_layers(
             .find(|(_, c)| c.layer == l)
         {
             let host = &channel.host;
+            // A GGUF pack ships the wkv in the rank's .1cw; FP8 sidecars keep it in engram_small.
+            let gguf_wkv = match LinearWeight::resolve_opt(arena, &format!("{lp}.engram.wkv")) {
+                Some(w @ LinearWeight::GgufNative { .. }) => Some(w),
+                Some(_) => anyhow::bail!("{lp}.engram.wkv.weight in the pack must be GGUF-native"),
+                None => None,
+            };
             Some(load_engram_gpu_weights(
                 sess,
                 &host.small_path,
                 l,
                 ch,
+                host.codec,
                 host.row_bias,
+                gguf_wkv,
                 rank,
                 tp_size,
                 hidden_size as usize,
@@ -286,10 +297,27 @@ pub(super) fn bind_stage_layers(
             None
         };
         let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
+        let w2 = arena.get(&format!("{lp}.ffn.experts.w2.weight"))?;
+        let tables = offload_tables(
+            sess,
+            arena,
+            (&w13_meta.name, &w2.0.name),
+            cold_staging.as_ref().map(|pipe| (pipe, l)),
+            stream,
+        )?;
+        let gguf = gguf_experts((w13_meta, w13_codes_raw), w2, tables)?;
+        let scale = |n: &str| -> Result<DevicePtr> {
+            if gguf.is_some() {
+                return Ok(DevicePtr::null());
+            }
+            Ok(DevicePtr::from_raw(
+                arena.get(&format!("{lp}.ffn.experts.{n}.scale"))?.1,
+            ))
+        };
         let w13_codes = DevicePtr::from_raw(w13_codes_raw);
-        let w13_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
-        let w2_codes = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
-        let w2_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
+        let w13_scales = scale("w13")?;
+        let w2_codes = DevicePtr::from_raw(w2.1);
+        let w2_scales = scale("w2")?;
         let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
             && (hidden_size % 64) == 0
             && (moe_inter_local % 64) == 0;
@@ -316,6 +344,7 @@ pub(super) fn bind_stage_layers(
             w2_gscales,
             qpn_prepacked: can_qpn,
             moe_layout: w13_meta.layout,
+            gguf,
             shared_gate_up: LinearWeight::resolve(
                 arena,
                 &format!("{lp}.ffn.shared_experts.gate_up_proj"),
@@ -408,11 +437,13 @@ pub(super) fn prepack_stage_weights(
                 qpn8_prepacked_count += 1;
             }
         }
-        if let Some(engram) = &mut layer.engram {
+        if let Some(engram) = &mut layer.engram
+            && let EngramWkv::Fp8 { codes, qpn8, .. } = &mut engram.wkv
+        {
             let nbytes = (engram.local_cols as usize) * 6144;
             if (engram.local_cols % 32) == 0 && nbytes > 0 && nbytes <= d_workspace.len() {
                 ops_moe::moe_fp8_qpn8_prepack(
-                    DevicePtr::from_buf(&engram.wkv_codes_fp8),
+                    DevicePtr::from_buf(codes),
                     DeviceMutPtr::from_buf(d_workspace),
                     1,
                     engram.local_cols,
@@ -420,12 +451,12 @@ pub(super) fn prepack_stage_weights(
                     stream,
                 )?;
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf(&engram.wkv_codes_fp8),
+                    DeviceMutPtr::from_buf(codes),
                     DevicePtr::from_buf(d_workspace),
                     nbytes,
                     stream,
                 )?;
-                engram.wkv_qpn8 = true;
+                *qpn8 = true;
                 qpn8_prepacked_count += 1;
             }
         }

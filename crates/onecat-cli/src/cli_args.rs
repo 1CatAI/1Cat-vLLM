@@ -5,9 +5,56 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
-    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS,
+    EXPERT_OFFLOAD_FRACTION_ENV, EXPERT_OFFLOAD_PROFILE_ENV, ExpertOffloadSettings,
+    HybridCheckpointLevelKind, PdRole, RadixEvictionPolicyKind, SchedulePolicyKind,
+    SchedulerPolicyConfig,
 };
+
+/// Routed-expert host offload (GGUF packs), shared across `plan`, `bench`, and `serve`.
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct ExpertOffloadArgs {
+    /// Share of each layer's routed experts kept in pinned host memory and read by the GPU over
+    /// PCIe instead of from VRAM (GGUF packs; e.g. 0.32; 0 = all experts on the GPU).
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) expert_offload_fraction: f32,
+    /// JSON routing profile (per layer, one count per expert): the most routed experts stay on
+    /// the GPU. Default: the lowest expert ids stay.
+    #[arg(long)]
+    pub(crate) expert_offload_profile: Option<PathBuf>,
+    /// With an offload: KV cache (GiB per rank) kept free when spare device slots for the
+    /// offloaded experts are sized from VRAM left after the load (default 1.5), or `off` to read
+    /// offloaded experts in place over PCIe only (no device slot cache).
+    #[arg(long)]
+    pub(crate) expert_cache_min_kv_gib: Option<String>,
+}
+
+impl ExpertOffloadArgs {
+    /// Hands the flags to the planner and the rank loaders (`ONECAT_EXPERT_OFFLOAD_FRACTION` /
+    /// `_PROFILE`); without flags, variables already in the environment stay in force.
+    pub(crate) fn export(&self) -> anyhow::Result<()> {
+        if let Some(v) = &self.expert_cache_min_kv_gib {
+            onecat_plan::parse_expert_cache_min_kv(Some(v))?;
+            // SAFETY: as below: set while parsing the command line, before any other thread.
+            unsafe { std::env::set_var(onecat_plan::EXPERT_CACHE_MIN_KV_ENV, v) };
+        }
+        if self.expert_offload_fraction == 0.0 && self.expert_offload_profile.is_none() {
+            return Ok(());
+        }
+        let fraction = self.expert_offload_fraction.to_string();
+        let profile = self.expert_offload_profile.clone();
+        ExpertOffloadSettings::parse(Some(&fraction), profile.clone())?;
+        // SAFETY: set once while parsing the command line, before any engine, rank or CUDA
+        // thread reads the environment (as `ensure_eager_cuda_module_loading` does).
+        unsafe {
+            std::env::set_var(EXPERT_OFFLOAD_FRACTION_ENV, &fraction);
+            if let Some(p) = &profile {
+                std::env::set_var(EXPERT_OFFLOAD_PROFILE_ENV, p);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
@@ -155,13 +202,25 @@ pub(crate) enum Commands {
         json: bool,
         #[command(flatten)]
         scheduler: SchedulerCliArgs,
+        #[command(flatten)]
+        offload: ExpertOffloadArgs,
     },
 
     /// Generate the DeepSeek-V4.1 Engram sidecar set (engram_hash / engram_small safetensors
-    /// and per-layer `engram-XX.rows` + `.json`) from a HuggingFace checkpoint (#1887).
+    /// and per-layer `engram-XX.rows` + `.json`) from a HuggingFace checkpoint (#1887), or with
+    /// `--from-gguf` from a GGUF backbone + Engram .gguf (the json then points at its IQ4_NL rows).
     Engram {
-        #[arg(long)]
-        model: PathBuf,
+        #[arg(long, required_unless_present = "from_gguf")]
+        model: Option<PathBuf>,
+        /// GGUF backbone (single file or shard 1); needs `--engram`.
+        #[arg(long, conflicts_with = "model", requires = "engram")]
+        from_gguf: Option<PathBuf>,
+        /// Engram .gguf holding `blk.L.engram_embd.weight` (IQ4_NL), read in place at serve time.
+        #[arg(long, requires = "from_gguf")]
+        engram: Option<PathBuf>,
+        /// Tensor-parallel size the GGUF wkv must split over (checked only).
+        #[arg(long, default_value_t = 4)]
+        tp: usize,
         #[arg(long)]
         out: PathBuf,
         /// Engram layer ids (default: `engram_layer_ids` from the model's config.json).
@@ -196,6 +255,10 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
+        /// DeepSeek-V4.1 GGUF: the Engram table GGUF (default: the one `*Engram*.gguf` beside
+        /// the backbone).
+        #[arg(long)]
+        engram_gguf: Option<PathBuf>,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]
@@ -360,6 +423,8 @@ pub(crate) enum Commands {
         spec_gpu_timing: bool,
         #[command(flatten)]
         scheduler: SchedulerCliArgs,
+        #[command(flatten)]
+        offload: ExpertOffloadArgs,
     },
 
     /// Launch OpenAI/Anthropic/Responses HTTP/SSE serving endpoint (/health, /ready, /v1/*, /metrics).
@@ -464,6 +529,8 @@ pub(crate) enum Commands {
         pd_min_prompt: usize,
         #[command(flatten)]
         scheduler: SchedulerCliArgs,
+        #[command(flatten)]
+        offload: ExpertOffloadArgs,
     },
 
     /// Launch SGLang-style Prefix-Aware DP or Disaggregated PD Load Balancer (`--workers` or `--prefill` + `--decode`).

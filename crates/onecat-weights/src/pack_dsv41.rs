@@ -583,4 +583,4 @@ pub fn pack_deepseek_v41_stage(
 
 #[cfg(test)]
 #[path = "pack_dsv41_tests.rs"]
-mod tests;
+pub(crate) mod tests;

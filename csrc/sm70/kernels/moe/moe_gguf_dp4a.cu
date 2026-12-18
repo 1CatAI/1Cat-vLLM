@@ -27,6 +27,18 @@ using onecat::sm70::gguf::ggml_row_bytes;
 using onecat::sm70::gguf::ggml_type_block_elems;
 using onecat::sm70::gguf::ggml_type_supported;
 
+// Base of expert `e`: from the optional per-expert table (device bank or
+// device-mapped pinned host memory, addressed alike) or base + e * bytes.
+__device__ __forceinline__ const uint8_t* moe_gguf_expert_base(
+    const uint8_t* base, const uint8_t* const* table, int e,
+    size_t expert_bytes) {
+  if (table != nullptr) {
+    return reinterpret_cast<const uint8_t*>(
+        __ldg(reinterpret_cast<const unsigned long long*>(table) + e));
+  }
+  return base + static_cast<size_t>(e) * expert_bytes;
+}
+
 // ============================================================================
 // Stage 1: Fused W13 (__dp4a) + SwiGLU (+ Clamp) + Direct Q8_1 Quantization
 // One CTA (4 warps = 128 threads) computes one 32-column Q8_1 intermediate
@@ -36,6 +48,7 @@ using onecat::sm70::gguf::ggml_type_supported;
 template <OnecatGgmlType W13Type>
 __global__ __launch_bounds__(128, 4) void moe_gguf_w13_swiglu_q8_kernel(
     const BlockQ8_1* __restrict__ x_q8, const uint8_t* __restrict__ w13_weight,
+    const uint8_t* const* __restrict__ w13_table,
     const int32_t* __restrict__ expert_ids, BlockQ8_1* __restrict__ inter_q8,
     int num_experts, int top_k, int hidden_groups, int inter_size,
     int inter_groups, float swiglu_limit, size_t w13_row_bytes,
@@ -71,7 +84,7 @@ __global__ __launch_bounds__(128, 4) void moe_gguf_w13_swiglu_q8_kernel(
   const BlockQ8_1* x_tok =
       x_q8 + static_cast<size_t>(tok) * static_cast<size_t>(hidden_groups);
   const uint8_t* e_w13 =
-      w13_weight + static_cast<size_t>(e) * w13_expert_bytes;
+      moe_gguf_expert_base(w13_weight, w13_table, e, w13_expert_bytes);
 
 #pragma unroll 1
   for (int r = 0; r < 8; ++r) {
@@ -124,16 +137,50 @@ __global__ __launch_bounds__(128, 4) void moe_gguf_w13_swiglu_q8_kernel(
 // Stage 2: W2 (__dp4a) + Deterministic FP32 Weighted Top-K Accumulation
 // One warp owns one (token, hidden_col) output element, accumulating across
 // all top_k experts in FP32 with zero atomic contention.
+//
+// kRanked: the intermediate arrives as `inter_ranks` rank-major blocks (an
+// all-gather of per-rank W13 outputs, each [num_slots, inter_local_groups]),
+// so Q8_1 group g of a slot lives in block g / inter_local_groups. The
+// unranked instantiation is the original single-block addressing. Output row
+// `tok` starts at tok * out_ld + out_col_offset, so a rank that owns a slice
+// of the hidden rows writes its columns of a full-width buffer.
 // ============================================================================
 
-template <OnecatGgmlType W2Type>
+template <bool kRanked>
+__device__ __forceinline__ const BlockQ8_1* moe_gguf_inter_group(
+    const BlockQ8_1* inter_q8, int slot, int g, int inter_local_groups,
+    size_t inter_rank_stride) {
+  if constexpr (kRanked) {
+    const int r = g / inter_local_groups;
+    return inter_q8 + static_cast<size_t>(r) * inter_rank_stride +
+           static_cast<size_t>(slot) * static_cast<size_t>(inter_local_groups) +
+           static_cast<size_t>(g - r * inter_local_groups);
+  } else {
+    return inter_q8 +
+           static_cast<size_t>(slot) * static_cast<size_t>(inter_local_groups) +
+           static_cast<size_t>(g);
+  }
+}
+
+__device__ __forceinline__ void moe_gguf_store_out(half* out, size_t idx,
+                                                   float v) {
+  out[idx] = __float2half_rn(v);
+}
+__device__ __forceinline__ void moe_gguf_store_out(float* out, size_t idx,
+                                                   float v) {
+  out[idx] = v;
+}
+
+template <OnecatGgmlType W2Type, bool kRanked, typename OutT>
 __global__ __launch_bounds__(128, 4) void moe_gguf_w2_accum_kernel(
     const BlockQ8_1* __restrict__ inter_q8,
     const uint8_t* __restrict__ w2_weight,
+    const uint8_t* const* __restrict__ w2_table,
     const int32_t* __restrict__ expert_ids,
-    const float* __restrict__ expert_weights, half* __restrict__ output,
+    const float* __restrict__ expert_weights, OutT* __restrict__ output,
     int num_experts, int top_k, int hidden_size, int inter_groups,
-    size_t w2_row_bytes, size_t w2_expert_bytes) {
+    int inter_local_groups, size_t inter_rank_stride, size_t out_ld,
+    int out_col_offset, size_t w2_row_bytes, size_t w2_expert_bytes) {
   using Fmt = GgufFormat<W2Type>;
   constexpr int kAllocWords =
       (Fmt::kSmemBookWords > 0) ? Fmt::kSmemBookWords : 1;
@@ -158,24 +205,26 @@ __global__ __launch_bounds__(128, 4) void moe_gguf_w2_accum_kernel(
       continue;
     }
     const float w_tok = __ldg(expert_weights + slot);
-    const uint8_t* w2_row = w2_weight + static_cast<size_t>(e) * w2_expert_bytes +
-                            static_cast<size_t>(col) * w2_row_bytes;
-    const BlockQ8_1* inter_slot =
-        inter_q8 + static_cast<size_t>(slot) * static_cast<size_t>(inter_groups);
-
+    const uint8_t* w2_row =
+        moe_gguf_expert_base(w2_weight, w2_table, e, w2_expert_bytes) +
+        static_cast<size_t>(col) * w2_row_bytes;
     float acc = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     for (int g = lane; g < inter_groups; g += 32) {
-      Fmt::template dot_group_multi<1>(w2_row, g, inter_slot + g, nullptr,
-                                       nullptr, nullptr, s_book, acc, d1, d2,
-                                       d3);
+      Fmt::template dot_group_multi<1>(
+          w2_row, g,
+          moe_gguf_inter_group<kRanked>(inter_q8, slot, g, inter_local_groups,
+                                        inter_rank_stride),
+          nullptr, nullptr, nullptr, s_book, acc, d1, d2, d3);
     }
     acc = warp_reduce_sum(acc);
     total = fmaf(acc, w_tok, total);
   }
 
   if (lane == 0) {
-    output[static_cast<size_t>(tok) * hidden_size + col] =
-        __float2half_rn(total);
+    moe_gguf_store_out(output,
+                       static_cast<size_t>(tok) * out_ld +
+                           static_cast<size_t>(out_col_offset + col),
+                       total);
   }
 }
 
@@ -185,6 +234,7 @@ __global__ __launch_bounds__(128, 4) void moe_gguf_w2_accum_kernel(
 
 template <OnecatGgmlType W13Type>
 OnecatStatus launch_moe_w13_typed(const BlockQ8_1* x_q8, const void* w13_weight,
+                                  const void* const* w13_table,
                                   const int32_t* expert_ids,
                                   BlockQ8_1* inter_q8, int num_slots,
                                   int num_experts, int top_k, int hidden_size,
@@ -198,29 +248,53 @@ OnecatStatus launch_moe_w13_typed(const BlockQ8_1* x_q8, const void* w13_weight,
   const dim3 grid(inter_groups, num_slots, 1);
   constexpr int kThreads = 128;
   moe_gguf_w13_swiglu_q8_kernel<W13Type><<<grid, kThreads, 0, cu_stream>>>(
-      x_q8, static_cast<const uint8_t*>(w13_weight), expert_ids, inter_q8,
+      x_q8, static_cast<const uint8_t*>(w13_weight),
+      reinterpret_cast<const uint8_t* const*>(w13_table), expert_ids, inter_q8,
       num_experts, top_k, hidden_groups, inter_size, inter_groups, swiglu_limit,
       w13_row_bytes, w13_expert_bytes);
   return check_kernel_launch("moe_gguf_w13_swiglu_q8_kernel");
 }
 
+// `hidden_size` is the number of W2 rows this call computes (the whole hidden
+// size, or one rank's slice of it); `inter_size` is the full W2 K.
 template <OnecatGgmlType W2Type>
 OnecatStatus launch_moe_w2_typed(const BlockQ8_1* inter_q8,
                                  const void* w2_weight,
+                                 const void* const* w2_table,
                                  const int32_t* expert_ids,
                                  const float* expert_weights, void* output,
                                  int num_tokens, int num_experts, int top_k,
                                  int hidden_size, int inter_size,
-                                 cudaStream_t cu_stream) {
+                                 int inter_ranks, size_t inter_rank_stride,
+                                 size_t out_ld, int out_col_offset,
+                                 bool output_fp32, cudaStream_t cu_stream) {
   const int inter_groups = inter_size / 32;
+  const int inter_local_groups = inter_groups / inter_ranks;
   const size_t w2_row_bytes = ggml_row_bytes(W2Type, inter_size);
   const size_t w2_expert_bytes = static_cast<size_t>(hidden_size) * w2_row_bytes;
   const dim3 grid(ceil_div(hidden_size, 4), num_tokens, 1);
   constexpr int kThreads = 128;
-  moe_gguf_w2_accum_kernel<W2Type><<<grid, kThreads, 0, cu_stream>>>(
-      inter_q8, static_cast<const uint8_t*>(w2_weight), expert_ids,
-      expert_weights, static_cast<half*>(output), num_experts, top_k,
-      hidden_size, inter_groups, w2_row_bytes, w2_expert_bytes);
+  const auto* w2 = static_cast<const uint8_t*>(w2_weight);
+  const auto* w2_tab = reinterpret_cast<const uint8_t* const*>(w2_table);
+#define ONECAT_MOE_W2_LAUNCH(RANKED, OUT_T)                                    \
+  moe_gguf_w2_accum_kernel<W2Type, RANKED, OUT_T>                              \
+      <<<grid, kThreads, 0, cu_stream>>>(                                      \
+          inter_q8, w2, w2_tab, expert_ids, expert_weights,                    \
+          static_cast<OUT_T*>(output), num_experts, top_k, hidden_size,        \
+          inter_groups, inter_local_groups, inter_rank_stride, out_ld,         \
+          out_col_offset, w2_row_bytes, w2_expert_bytes)
+  if (inter_ranks > 1) {
+    if (output_fp32) {
+      ONECAT_MOE_W2_LAUNCH(true, float);
+    } else {
+      ONECAT_MOE_W2_LAUNCH(true, half);
+    }
+  } else if (output_fp32) {
+    ONECAT_MOE_W2_LAUNCH(false, float);
+  } else {
+    ONECAT_MOE_W2_LAUNCH(false, half);
+  }
+#undef ONECAT_MOE_W2_LAUNCH
   return check_kernel_launch("moe_gguf_w2_accum_kernel");
 }
 
@@ -409,6 +483,7 @@ extern "C" OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
 
     st = ONECAT_MOE_DISPATCH_GGML_TYPE(
         desc->w13_type, launch_moe_w13_typed, x_q8_buf, desc->w13_weight,
+        nullptr,
         cur_ids, inter_q8_buf, cur_slots, desc->num_experts, top_k, H, I,
         desc->swiglu_limit, cu_stream);
     if (st != ONECAT_OK) {
@@ -417,12 +492,175 @@ extern "C" OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
 
     st = ONECAT_MOE_DISPATCH_GGML_TYPE(
         desc->w2_type, launch_moe_w2_typed, inter_q8_buf, desc->w2_weight,
+        nullptr,
         cur_ids, cur_wts, out_fp16 + static_cast<size_t>(t0) * H, cur_t,
-        desc->num_experts, top_k, H, I, cu_stream);
+        desc->num_experts, top_k, H, I, 1, size_t{0},
+        static_cast<size_t>(H), 0, false, cu_stream);
     if (st != ONECAT_OK) {
       return st;
     }
   }
 
+  return ONECAT_OK;
+}
+
+// ============================================================================
+// Split stages for tensor parallelism over the intermediate dimension
+// ("down rows"): each rank holds W13 rows for its slice of the intermediate
+// and W2 rows for its slice of the hidden size with the full intermediate as
+// K. A rank runs W13 on its slice, the caller all-gathers the Q8_1
+// intermediate (rank-major blocks), and W2 writes the rank's hidden columns.
+// With inter_ranks = 1 and the full hidden size the pair computes exactly what
+// onecat_moe_gguf_forward computes.
+// ============================================================================
+
+extern "C" OnecatStatus onecat_moe_gguf_w13_q8(OnecatSession sess,
+                                               const OnecatMoeGgufW13Desc* desc,
+                                               OnecatStream stream) {
+  if (sess == nullptr || desc == nullptr) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w13_q8: null session or desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens < 0 || desc->num_experts <= 0 || desc->top_k <= 0 ||
+      desc->hidden_size <= 0 || desc->intermediate_size <= 0) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w13_q8: invalid dimensions");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens == 0) {
+    return ONECAT_OK;
+  }
+  if (desc->hidden_states == nullptr ||
+      (desc->w13_weight == nullptr && desc->w13_expert_ptrs == nullptr) ||
+      desc->expert_ids == nullptr || desc->inter_q8 == nullptr ||
+      desc->workspace == nullptr) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w13_q8: null tensor pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!ggml_type_supported(desc->w13_type)) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w13_q8: unsupported w13_type=%d",
+                                   static_cast<int>(desc->w13_type));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int H = desc->hidden_size;
+  const int I = desc->intermediate_size;
+  if ((H % ggml_type_block_elems(desc->w13_type)) != 0 || (I % 32) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_moe_gguf_w13_q8: hidden_size (%d) must be a multiple of the "
+        "w13 block and intermediate_size (%d) of 32",
+        H, I);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_moe_gguf_w13_q8");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+  const int top_k = desc->top_k;
+  const size_t x_q8_per_tok = static_cast<size_t>(H / 32) * sizeof(BlockQ8_1);
+  size_t chunk_t = desc->workspace_bytes / x_q8_per_tok;
+  if (chunk_t == 0) {
+    onecat::detail::set_last_error(
+        "onecat_moe_gguf_w13_q8: workspace too small (need >= %zu B)", x_q8_per_tok);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  chunk_t = std::min<size_t>(chunk_t, static_cast<size_t>(65535 / top_k));
+  chunk_t = std::min<size_t>(chunk_t, static_cast<size_t>(desc->num_tokens));
+
+  const int inter_groups = I / 32;
+  auto* x_q8_buf = static_cast<BlockQ8_1*>(desc->workspace);
+  auto* inter = static_cast<BlockQ8_1*>(desc->inter_q8);
+  const auto* hidden_fp16 = static_cast<const half*>(desc->hidden_states);
+  for (int t0 = 0; t0 < desc->num_tokens; t0 += static_cast<int>(chunk_t)) {
+    const int cur_t = std::min<int>(static_cast<int>(chunk_t), desc->num_tokens - t0);
+    OnecatStatus st = onecat_gguf_quantize_q8_1(
+        hidden_fp16 + static_cast<size_t>(t0) * H, x_q8_buf, cur_t, H, stream);
+    if (st != ONECAT_OK) {
+      return st;
+    }
+    st = ONECAT_MOE_DISPATCH_GGML_TYPE(
+        desc->w13_type, launch_moe_w13_typed, x_q8_buf, desc->w13_weight,
+        desc->w13_expert_ptrs,
+        desc->expert_ids + static_cast<size_t>(t0) * top_k,
+        inter + static_cast<size_t>(t0) * top_k * inter_groups, cur_t * top_k,
+        desc->num_experts, top_k, H, I, desc->swiglu_limit, cu_stream);
+    if (st != ONECAT_OK) {
+      return st;
+    }
+  }
+  return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_moe_gguf_w2_accum(OnecatSession sess,
+                                                 const OnecatMoeGgufW2Desc* desc,
+                                                 OnecatStream stream) {
+  if (sess == nullptr || desc == nullptr) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w2_accum: null session or desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens < 0 || desc->num_slots < desc->num_tokens * desc->top_k ||
+      desc->num_experts <= 0 || desc->top_k <= 0 || desc->out_rows <= 0 ||
+      desc->intermediate_size <= 0 || desc->inter_ranks <= 0 ||
+      desc->out_col_offset < 0 ||
+      static_cast<int64_t>(desc->out_col_offset) + desc->out_rows > desc->out_ld) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w2_accum: invalid dimensions");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens == 0) {
+    return ONECAT_OK;
+  }
+  if (desc->inter_q8 == nullptr ||
+      (desc->w2_weight == nullptr && desc->w2_expert_ptrs == nullptr) ||
+      desc->expert_ids == nullptr || desc->expert_weights == nullptr ||
+      desc->output == nullptr) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w2_accum: null tensor pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!ggml_type_supported(desc->w2_type)) {
+    onecat::detail::set_last_error("onecat_moe_gguf_w2_accum: unsupported w2_type=%d",
+                                   static_cast<int>(desc->w2_type));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int I = desc->intermediate_size;
+  const int R = desc->inter_ranks;
+  if ((I % ggml_type_block_elems(desc->w2_type)) != 0 || (I % (32 * R)) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_moe_gguf_w2_accum: intermediate_size (%d) must be a multiple of the "
+        "w2 block and of 32 * inter_ranks (%d)",
+        I, R);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_moe_gguf_w2_accum");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+  // Each rank block holds num_slots rows of I / R / 32 groups.
+  const size_t rank_stride =
+      static_cast<size_t>(desc->num_slots) * static_cast<size_t>(I / 32 / R);
+  const size_t out_elem = desc->output_fp32 ? sizeof(float) : sizeof(half);
+  const int top_k = desc->top_k;
+  const int inter_local_groups = I / 32 / R;
+  for (int t0 = 0; t0 < desc->num_tokens; t0 += 65535) {
+    const int cur_t = std::min(65535, desc->num_tokens - t0);
+    // The kernel indexes slots from the chunk's first token, so the
+    // intermediate base moves by whole slots inside every rank block.
+    const auto* inter = static_cast<const BlockQ8_1*>(desc->inter_q8) +
+                        static_cast<size_t>(t0) * top_k * inter_local_groups;
+    void* out = static_cast<uint8_t*>(desc->output) +
+                static_cast<size_t>(t0) * static_cast<size_t>(desc->out_ld) * out_elem;
+    const OnecatStatus st = ONECAT_MOE_DISPATCH_GGML_TYPE(
+        desc->w2_type, launch_moe_w2_typed, inter, desc->w2_weight,
+        desc->w2_expert_ptrs,
+        desc->expert_ids + static_cast<size_t>(t0) * top_k,
+        desc->expert_weights + static_cast<size_t>(t0) * top_k, out, cur_t,
+        desc->num_experts, top_k, desc->out_rows, I, R, rank_stride,
+        static_cast<size_t>(desc->out_ld), desc->out_col_offset,
+        desc->output_fp32 != 0, cu_stream);
+    if (st != ONECAT_OK) {
+      return st;
+    }
+  }
   return ONECAT_OK;
 }

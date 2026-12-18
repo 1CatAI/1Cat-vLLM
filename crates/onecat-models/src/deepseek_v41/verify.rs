@@ -11,10 +11,7 @@ use crate::blocks::require_comm;
 use crate::{GraphCaptureDims, StepInput};
 
 use super::DeepseekV41Rank;
-use super::types::{
-    DSPARK_RING_LEN, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
-    DSV41_WIN_RING_LEN,
-};
+use super::types::{DSPARK_RING_LEN, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_WIN_RING_LEN};
 
 impl DeepseekV41Rank {
     fn clear_dspark_ctx_ring_slot(&self, slot: i32, stream: OnecatStream) -> Result<()> {
@@ -139,7 +136,7 @@ impl DeepseekV41Rank {
             ops_mem::memset_async(
                 DeviceMutPtr::from_buf(&channel.raw),
                 0,
-                total_toks * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES,
+                total_toks * DSV41_ENGRAM_HEADS * channel.host.codec.row_bytes(),
                 stream,
             )?;
         }

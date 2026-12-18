@@ -566,7 +566,7 @@ fn compute_generic_vram_budget(
             .ceil() as u64;
     let estimated_weights_bytes =
         match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
-            Some(p) => p.arena_bytes,
+            Some(p) => p.resident_arena_bytes(),
             None => formula_weights_bytes,
         };
 

@@ -3575,6 +3575,141 @@ impl Default for OnecatMoeGgufDesc {
     }
 }
 
+/// One rank's W13 slice of a GGUF MoE (`onecat_moe_gguf_w13_q8`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeGgufW13Desc {
+    pub hidden_states: *const c_void,
+    pub w13_weight: *const c_void,
+    pub expert_ids: *const i32,
+    pub inter_q8: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub swiglu_limit: f32,
+    pub w13_type: OnecatGgmlType,
+    /// Optional device table `[num_experts]` of per-expert W13 bases (device bank or
+    /// device-mapped pinned host memory); null = `w13_weight + e * expert bytes`.
+    pub w13_expert_ptrs: *const *const c_void,
+}
+
+impl Default for OnecatMoeGgufW13Desc {
+    fn default() -> Self {
+        Self {
+            hidden_states: std::ptr::null(),
+            w13_weight: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            inter_q8: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            swiglu_limit: 0.0,
+            w13_type: OnecatGgmlType::ONECAT_GGML_Q4_0,
+            w13_expert_ptrs: std::ptr::null(),
+        }
+    }
+}
+
+/// W2 rows of a GGUF MoE over an all-gathered Q8_1 intermediate
+/// (`onecat_moe_gguf_w2_accum`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeGgufW2Desc {
+    pub inter_q8: *const c_void,
+    pub w2_weight: *const c_void,
+    pub expert_ids: *const i32,
+    pub expert_weights: *const f32,
+    pub output: *mut c_void,
+    pub num_tokens: i32,
+    pub num_slots: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub out_rows: i32,
+    pub out_ld: i32,
+    pub out_col_offset: i32,
+    pub intermediate_size: i32,
+    pub inter_ranks: i32,
+    pub output_fp32: i32,
+    pub w2_type: OnecatGgmlType,
+    /// Optional device table `[num_experts]` of per-expert W2 bases, as `w13_expert_ptrs`.
+    pub w2_expert_ptrs: *const *const c_void,
+}
+
+impl Default for OnecatMoeGgufW2Desc {
+    fn default() -> Self {
+        Self {
+            inter_q8: std::ptr::null(),
+            w2_weight: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            expert_weights: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            num_tokens: 0,
+            num_slots: 0,
+            num_experts: 0,
+            top_k: 0,
+            out_rows: 0,
+            out_ld: 0,
+            out_col_offset: 0,
+            intermediate_size: 0,
+            inter_ranks: 1,
+            output_fp32: 0,
+            w2_type: OnecatGgmlType::ONECAT_GGML_Q4_0,
+            w2_expert_ptrs: std::ptr::null(),
+        }
+    }
+}
+
+/// One step of a layer's GGUF MoE expert slot cache
+/// (`onecat_moe_gguf_expert_cache_step`; layouts in `ops_moe.h`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeGgufExpertCacheDesc {
+    pub expert_ids: *const i32,
+    pub w13_table: *mut u64,
+    pub w2_table: *mut u64,
+    pub state: *mut i32,
+    pub addrs: *mut u64,
+    pub jobs: *mut i32,
+    /// Optional `[4]` host mirror of the counters (plain stores; may be null).
+    pub host_stats: *mut u64,
+    pub w13_expert_bytes: u64,
+    pub w2_expert_bytes: u64,
+    pub num_routes: i32,
+    pub num_experts: i32,
+    pub num_slots: i32,
+    pub num_host: i32,
+    pub max_swaps: i32,
+}
+
+impl Default for OnecatMoeGgufExpertCacheDesc {
+    fn default() -> Self {
+        Self {
+            expert_ids: std::ptr::null(),
+            w13_table: std::ptr::null_mut(),
+            w2_table: std::ptr::null_mut(),
+            state: std::ptr::null_mut(),
+            addrs: std::ptr::null_mut(),
+            jobs: std::ptr::null_mut(),
+            host_stats: std::ptr::null_mut(),
+            w13_expert_bytes: 0,
+            w2_expert_bytes: 0,
+            num_routes: 0,
+            num_experts: 0,
+            num_slots: 0,
+            num_host: 0,
+            max_swaps: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeNvfp4PrepackDesc {
@@ -6120,6 +6255,7 @@ unsafe extern "C" {
     pub fn onecat_query_backend_info(out: *mut OnecatBackendInfo) -> OnecatStatus;
     pub fn onecat_device_count(out_count: *mut i32) -> OnecatStatus;
     pub fn onecat_device_query(device_id: i32, out_info: *mut OnecatDeviceInfo) -> OnecatStatus;
+    pub fn onecat_device_pci_bus_id(device_id: i32, out: *mut c_char, len: i32) -> OnecatStatus;
     pub fn onecat_session_create(device_id: i32, out_sess: *mut OnecatSession) -> OnecatStatus;
     pub fn onecat_session_destroy(sess: OnecatSession);
     pub fn onecat_session_device_id(sess: OnecatSession) -> i32;
@@ -6219,6 +6355,11 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_pinned_ring_sync_all(ring: OnecatPinnedRing) -> OnecatStatus;
     pub fn onecat_pinned_alloc(out_ptr: *mut *mut c_void, bytes: usize) -> OnecatStatus;
+    pub fn onecat_pinned_alloc_mapped(
+        out_host: *mut *mut c_void,
+        out_dev: *mut *mut c_void,
+        bytes: usize,
+    ) -> OnecatStatus;
     pub fn onecat_pinned_free(ptr: *mut c_void) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
@@ -6880,6 +7021,12 @@ unsafe extern "C" {
         row_bias: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_ngram_embed_decode_rows_iq4nl_fp16(
+        raw_rows: *const u8,
+        out_fp16: *mut c_void,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_ngram_embed_gate_fp32(
         desc: *const OnecatNgramGateDesc,
         stream: OnecatStream,
@@ -7460,6 +7607,30 @@ unsafe extern "C" {
     pub fn onecat_moe_gguf_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeGgufDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_gguf_w13_q8(
+        sess: OnecatSession,
+        desc: *const OnecatMoeGgufW13Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_gguf_w2_accum(
+        sess: OnecatSession,
+        desc: *const OnecatMoeGgufW2Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_gguf_expert_cache_step(
+        sess: OnecatSession,
+        desc: *const OnecatMoeGgufExpertCacheDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_gguf_expert_table_rebase(
+        src: *const u64,
+        dst: *mut u64,
+        n: i32,
+        lo: u64,
+        len: u64,
+        to: u64,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_moe_nvfp4_qpn_prepack(

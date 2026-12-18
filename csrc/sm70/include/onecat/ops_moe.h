@@ -299,6 +299,118 @@ OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
                                      const OnecatMoeGgufDesc* desc,
                                      OnecatStream stream);
 
+// ---- GGUF MoE split into W13 and W2 for tensor parallelism over the
+// intermediate ("down rows", DeepSeek-V4.1 GGUF at TP > 1) ----
+// W13: one rank's slice of the intermediate. inter_q8 receives
+// [num_tokens * top_k, intermediate_size / 32] Q8_1 blocks (36 B each).
+typedef struct OnecatMoeGgufW13Desc {
+  const void* hidden_states;    // [num_tokens, hidden_size] FP16
+  const void* w13_weight;       // [num_experts, 2*inter_local, hidden_blocks] raw GGML
+  const int32_t* expert_ids;    // [num_tokens, top_k]
+  void* inter_q8;               // [num_tokens*top_k, inter_local/32] BlockQ8_1
+  void* workspace;              // >= hidden_size/32 * 36 B (more = larger token chunks)
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t hidden_size;
+  int32_t intermediate_size;    // this rank's slice
+  float swiglu_limit;           // <= 0 disables clamp
+  OnecatGgmlType w13_type;
+  // Optional device table [num_experts] of per-expert W13 bases (device
+  // memory or device-mapped pinned host memory: routed-expert offload). When
+  // set, expert e is read at w13_expert_ptrs[e] and w13_weight may be null;
+  // when null, at w13_weight + e * expert bytes.
+  const void* const* w13_expert_ptrs;
+} OnecatMoeGgufW13Desc;
+
+OnecatStatus onecat_moe_gguf_w13_q8(OnecatSession sess,
+                                    const OnecatMoeGgufW13Desc* desc,
+                                    OnecatStream stream);
+
+// W2: out_rows rows of W2 (one rank's slice of the hidden size) over the full
+// intermediate. inter_q8 holds inter_ranks rank-major blocks of
+// [num_slots, intermediate_size / inter_ranks / 32] Q8_1 groups (an
+// all-gather of the W13 outputs). Row t of the output starts at
+// t * out_ld + out_col_offset; only out_rows columns are written.
+typedef struct OnecatMoeGgufW2Desc {
+  const void* inter_q8;
+  const void* w2_weight;        // [num_experts, out_rows, inter_blocks] raw GGML
+  const int32_t* expert_ids;    // [num_tokens, top_k]
+  const float* expert_weights;  // [num_tokens, top_k]
+  void* output;                 // [num_tokens, out_ld] FP16, or FP32 if output_fp32
+  int32_t num_tokens;
+  int32_t num_slots;            // slots per rank block (>= num_tokens * top_k)
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t out_rows;
+  int32_t out_ld;
+  int32_t out_col_offset;
+  int32_t intermediate_size;    // full W2 K
+  int32_t inter_ranks;
+  int32_t output_fp32;
+  OnecatGgmlType w2_type;
+  // Optional device table [num_experts] of per-expert W2 bases, as
+  // w13_expert_ptrs above.
+  const void* const* w2_expert_ptrs;
+} OnecatMoeGgufW2Desc;
+
+OnecatStatus onecat_moe_gguf_w2_accum(OnecatSession sess,
+                                      const OnecatMoeGgufW2Desc* desc,
+                                      OnecatStream stream);
+
+// ---- GGUF MoE expert slot cache (routed experts offloaded to host memory) ----
+// One layer of one rank keeps num_slots experts in device memory and the rest
+// at num_host positions of device-mapped pinned host memory. The per-expert
+// tables the GGUF MoE stages read (w13_expert_ptrs / w2_expert_ptrs) always
+// point at an expert's current home. One step, before a pass's W13:
+//   1. a one-warp kernel marks the pass's routed experts; a routed expert at a
+//      host position takes the least recently used device slot no routed
+//      expert of the pass uses (empty slots first), at most max_swaps per pass
+//      (the rest are read in place over PCIe); the tables are updated;
+//   2. a copy kernel swaps the bytes: the incoming expert from its host
+//      position into the slot, the slot's previous expert (if any) back to that
+//      host position (H2D and D2H at once, 16-byte loads when aligned).
+// Everything lives in device memory and every launch is fixed-size: CUDA-graph
+// safe. Layouts (per layer):
+//   state  int32 [E + 2N + 1]: where[E] (>= 0 slot, < 0 -(host position + 1)),
+//          slot_owner[N] (-1 empty), slot_stamp[N] (pass of last use), clock.
+//   addrs  uint64 [2N + 2C + 4]: slot W13 bases [N], slot W2 bases [N], host
+//          W13 bases [C], host W2 bases [C] (device-visible), then counters
+//          hits / misses / swaps / spills (routed experts per pass, summed).
+//   jobs   int32 [1 + 2 * max_swaps]: count, then (slot, host position) pairs;
+//          the position is -(p + 1) when the slot was empty (nothing to save).
+// Limits: E <= 1024, N <= 2048, max_swaps <= 256.
+typedef struct OnecatMoeGgufExpertCacheDesc {
+  const int32_t* expert_ids;  // [num_routes] (< 0 or >= E: skipped)
+  uint64_t* w13_table;        // [E] live W13 bases
+  uint64_t* w2_table;         // [E] live W2 bases
+  int32_t* state;
+  uint64_t* addrs;
+  int32_t* jobs;              // scratch, may be shared by a rank's layers
+  uint64_t* host_stats;       // optional [4]: counters mirrored (plain stores)
+  uint64_t w13_expert_bytes;
+  uint64_t w2_expert_bytes;
+  int32_t num_routes;
+  int32_t num_experts;
+  int32_t num_slots;
+  int32_t num_host;
+  int32_t max_swaps;
+} OnecatMoeGgufExpertCacheDesc;
+
+OnecatStatus onecat_moe_gguf_expert_cache_step(
+    OnecatSession sess, const OnecatMoeGgufExpertCacheDesc* desc,
+    OnecatStream stream);
+
+// dst[i] = to + (src[i] - lo) when src[i] lies in [lo, lo + len), else src[i]:
+// an expert table with every host-resident expert moved into a staging copy
+// of the host arena (n <= 65536).
+OnecatStatus onecat_moe_gguf_expert_table_rebase(const uint64_t* src,
+                                                 uint64_t* dst, int32_t n,
+                                                 uint64_t lo, uint64_t len,
+                                                 uint64_t to,
+                                                 OnecatStream stream);
+
 // ---- Wave-2.2.1 Native NVFP4 Skinny & Grouped MoE (Decode + Prefill) ----
 typedef struct OnecatMoeNvfp4PrepackDesc {
   const void* raw_codes;   // [num_experts, n_rows, k_cols/2] uint8 RAW E2M1

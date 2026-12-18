@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 GPU Engram weights loader, decode, FP8 wkv, TP4 AllGather, & FP32 gate.
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 GPU Engram weights loader, decode, FP8 / GGUF wkv, TP4 AllGather, & FP32 gate.
 
 use std::path::Path;
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mhc as ops_mhc;
@@ -13,32 +13,49 @@ use onecat_ops::{
     OnecatNgramGateDesc, OnecatQuantLayout, OnecatStream, Session,
 };
 
-use crate::StepInput;
 use crate::blocks::require_comm;
+use crate::{LinearWeight, StepInput};
 
 use super::DeepseekV41Rank;
 use super::engram_host::wait_engram_ticket_and_upload;
-use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS};
-use onecat_weights::{SafetensorsSource, WeightSource};
+use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
+use onecat_weights::{SafetensorsSource, SourceDtype, WeightSource};
+
+/// The Engram key/value projection `[5*H out, 6144 in]`, row-split over TP.
+pub(super) enum EngramWkv {
+    /// `engram_small.safetensors` FP8 block-32 codes (prepacked to QPN8 when they fit) and
+    /// their scales, re-biased by the rows' `row_bias`.
+    Fp8 {
+        codes: DeviceBuffer,  // [local_cols, 6144] FP8 E4M3 (prepacked to QPN8)
+        scales: DeviceBuffer, // [local_cols/32, 192] FP32
+        qpn8: bool,
+    },
+    /// GGUF-native rows from the rank's `.1cw` (`layers.L.engram.wkv.weight`).
+    Gguf(LinearWeight),
+}
 
 pub(super) struct EngramGpuWeights {
     pub(super) channel: usize,
+    pub(super) codec: EngramRowCodec,
     pub(super) row_bias: i32,
-    pub(super) q_weight_fp32: DeviceBuffer,   // [4, H] FP32
-    pub(super) k_weight_fp32: DeviceBuffer,   // [4, H] FP32
-    pub(super) wkv_codes_fp8: DeviceBuffer,   // [local_cols, 6144] FP8 E4M3 (prepacked to QPN8)
-    pub(super) wkv_scales_fp32: DeviceBuffer, // [local_cols/32, 192] FP32
-    pub(super) local_cols: i32,               // 5*H / tp_size = 6400
-    pub(super) wkv_qpn8: bool,
+    pub(super) q_weight_fp32: DeviceBuffer, // [4, H] FP32
+    pub(super) k_weight_fp32: DeviceBuffer, // [4, H] FP32
+    pub(super) wkv: EngramWkv,
+    pub(super) local_cols: i32, // 5*H / tp_size = 6400
 }
 
+/// Loads one Engram layer's gate weights (F32 or BF16 `q_weight` / `k_weight` from
+/// `small_path`) and its wkv: `gguf_wkv` when the pack carries it GGUF-native, else the FP8
+/// `wkv.weight` / `wkv.scale` of `small_path`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_engram_gpu_weights(
     sess: &Session,
     small_path: &Path,
     layer_id: usize,
     channel: usize,
+    codec: EngramRowCodec,
     row_bias: i32,
+    gguf_wkv: Option<LinearWeight>,
     rank: usize,
     tp_size: usize,
     hidden_size: usize,
@@ -47,19 +64,29 @@ pub(super) fn load_engram_gpu_weights(
     let sf = SafetensorsSource::open(small_path)?;
     let prefix = format!("layers.{layer_id}.engram");
 
-    let bf16_to_f32 = |raw: &[u8]| -> Vec<f32> {
-        raw.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| {
-                let bits = u16::from_le_bytes([c[0], c[1]]) as u32;
-                f32::from_bits(bits << 16)
-            })
-            .collect()
+    let read_f32 = |name: &str| -> Result<Vec<f32>> {
+        let raw = sf.read_tensor_vec(name)?;
+        Ok(match sf.meta(name).map(|m| m.dtype) {
+            Some(SourceDtype::F32) => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            _ => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    let bits = u16::from_le_bytes([c[0], c[1]]) as u32;
+                    f32::from_bits(bits << 16)
+                })
+                .collect(),
+        })
     };
 
-    let q_f32 = bf16_to_f32(&sf.read_tensor_vec(&format!("{prefix}.q_weight"))?);
-    let k_f32 = bf16_to_f32(&sf.read_tensor_vec(&format!("{prefix}.k_weight"))?);
+    let q_f32 = read_f32(&format!("{prefix}.q_weight"))?;
+    let k_f32 = read_f32(&format!("{prefix}.k_weight"))?;
     anyhow::ensure!(
         q_f32.len() == 4 * hidden_size && k_f32.len() == q_f32.len(),
         "invalid {prefix} gate shape"
@@ -71,6 +98,28 @@ pub(super) fn load_engram_gpu_weights(
 
     let total_cols = 5 * hidden_size; // 25600
     let local_cols = total_cols / tp_size; // 6400
+    if let Some(wkv) = gguf_wkv {
+        ensure!(
+            matches!(wkv, LinearWeight::GgufNative { .. })
+                && wkv.out_features() as usize == local_cols
+                && wkv.in_features() == 6144,
+            "{prefix}.wkv.weight in the pack must be GGUF-native [{local_cols}, 6144]"
+        );
+        // FP8 rows carry 2^row_bias, which only the FP8 wkv scales take back out.
+        ensure!(
+            codec == EngramRowCodec::Iq4Nl144 || row_bias == 0,
+            "{prefix}: a GGUF-native wkv needs unbiased rows, got FP8 rows with row_bias {row_bias}"
+        );
+        return Ok(EngramGpuWeights {
+            channel,
+            codec,
+            row_bias,
+            q_weight_fp32,
+            k_weight_fp32,
+            wkv: EngramWkv::Gguf(wkv),
+            local_cols: local_cols as i32,
+        });
+    }
     let w_bytes = sf.read_row_slice(
         &format!("{prefix}.wkv.weight"),
         rank * local_cols,
@@ -110,13 +159,16 @@ pub(super) fn load_engram_gpu_weights(
 
     Ok(EngramGpuWeights {
         channel,
+        codec,
         row_bias,
         q_weight_fp32,
         k_weight_fp32,
-        wkv_codes_fp8,
-        wkv_scales_fp32,
+        wkv: EngramWkv::Fp8 {
+            codes: wkv_codes_fp8,
+            scales: wkv_scales_fp32,
+            qpn8: false,
+        },
         local_cols: local_cols as i32,
-        wkv_qpn8: false,
     })
 }
 
@@ -186,35 +238,60 @@ impl DeepseekV41Rank {
             wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
-        ops_mhc::ngram_embed_decode_rows_fp16(
-            DevicePtr::from_buf(&channel.raw),
-            DeviceMutPtr::from_buf(&self.d_engram_emb),
-            num_rows,
-            engram.row_bias,
-            stream,
-        )?;
+        match engram.codec {
+            EngramRowCodec::Fp8Rows264 => ops_mhc::ngram_embed_decode_rows_fp16(
+                DevicePtr::from_buf(&channel.raw),
+                DeviceMutPtr::from_buf(&self.d_engram_emb),
+                num_rows,
+                engram.row_bias,
+                stream,
+            )?,
+            EngramRowCodec::Iq4Nl144 => ops_mhc::ngram_embed_decode_rows_iq4nl_fp16(
+                DevicePtr::from_buf(&channel.raw),
+                DeviceMutPtr::from_buf(&self.d_engram_emb),
+                num_rows,
+                stream,
+            )?,
+        }
 
-        let wkv_layout = if engram.wkv_qpn8 {
-            OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
-        } else {
-            OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
-        };
-        let wkv_desc = OnecatGemmFp8Desc {
-            input: self.d_engram_emb.as_ptr(),
-            weight_codes: engram.wkv_codes_fp8.as_ptr(),
-            weight_scales: engram.wkv_scales_fp32.as_ptr(),
-            bias: ptr::null(),
-            output: self.d_engram_local.as_mut_ptr(),
-            workspace: self.d_workspace.as_mut_ptr(),
-            workspace_bytes: self.d_workspace.len(),
-            m: num_tokens,
-            n: engram.local_cols,
-            k: 6144,
-            block_n: 32,
-            block_k: 32,
-            layout: wkv_layout,
-        };
-        ops_linear::gemm_fp8(sess, &wkv_desc, stream)?;
+        match &engram.wkv {
+            EngramWkv::Fp8 {
+                codes,
+                scales,
+                qpn8,
+            } => {
+                let wkv_layout = if *qpn8 {
+                    OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+                } else {
+                    OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
+                };
+                let wkv_desc = OnecatGemmFp8Desc {
+                    input: self.d_engram_emb.as_ptr(),
+                    weight_codes: codes.as_ptr(),
+                    weight_scales: scales.as_ptr(),
+                    bias: ptr::null(),
+                    output: self.d_engram_local.as_mut_ptr(),
+                    workspace: self.d_workspace.as_mut_ptr(),
+                    workspace_bytes: self.d_workspace.len(),
+                    m: num_tokens,
+                    n: engram.local_cols,
+                    k: 6144,
+                    block_n: 32,
+                    block_k: 32,
+                    layout: wkv_layout,
+                };
+                ops_linear::gemm_fp8(sess, &wkv_desc, stream)?;
+            }
+            EngramWkv::Gguf(wkv) => wkv.forward(
+                sess,
+                self.d_engram_emb.as_ptr(),
+                self.d_engram_local.as_mut_ptr(),
+                num_tokens,
+                self.d_workspace.as_mut_ptr(),
+                self.d_workspace.len(),
+                stream,
+            )?,
+        }
 
         let total = num_tokens as usize;
         let local_cols = engram.local_cols as usize;

@@ -219,6 +219,14 @@ impl GgufSource {
         self.tensor_data_offset
     }
 
+    /// Returns the shard file holding tensor `name` and the absolute byte offset of its data
+    /// in that file (for readers that `pread` a tensor in place).
+    pub fn tensor_file_offset(&self, name: &str) -> Option<(&Path, u64)> {
+        self.entries
+            .get(name)
+            .map(|e| (self.shard_paths[e.shard_idx].as_path(), e.file_offset))
+    }
+
     /// Returns the primary (shard-0) GGUF file path.
     pub fn path(&self) -> &Path {
         &self.shard_paths[0]

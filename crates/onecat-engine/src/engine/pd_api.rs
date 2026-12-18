@@ -7,7 +7,9 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
-use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
+use onecat_plan::{
+    AccelDecision, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SpecAccelPolicy,
+};
 
 use crate::pd_disagg::PdOrchestrator;
 use crate::pd_wire::{PdControlCmd, PdPrefillTransport, PdStatusSnapshot};
@@ -57,6 +59,22 @@ pub(super) fn intersect_captured_spec_ks(
     }
     out.sort_unstable_by_key(|(b, _)| *b);
     out
+}
+
+/// True when a single-stage (`pp_size == 1`) engine of a family with a PP stage path (DeepSeek-V4.1)
+/// has an active DSpark5 drafter: its draft + verify rounds are implemented on that path only, so
+/// it boots there with stage 0 as the final stage. PD disaggregation keeps the single-node path.
+pub(super) fn single_stage_dspark(
+    pp_size: usize,
+    family_has_stage_path: bool,
+    spec: &AccelDecision<SpecAccelPolicy>,
+    pd_disaggregated: bool,
+) -> bool {
+    pp_size <= 1
+        && family_has_stage_path
+        && spec.active
+        && spec.policy == SpecAccelPolicy::DSparkMarkov
+        && !pd_disaggregated
 }
 
 /// Boots the multi-node Pipeline-Parallel Stage 0 engine (`pp_size > 1`), attaching optional
@@ -330,5 +348,25 @@ impl OnecatEngine {
     ) -> Result<()> {
         self.pd_orchestrator
             .attach_client(transport, peers, min_prompt_tokens, runtime)
+    }
+}
+
+#[cfg(test)]
+mod single_stage_dspark_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_active_dspark_single_stage_of_a_stage_path_family_takes_it() {
+        let on = AccelDecision::active(SpecAccelPolicy::DSparkMarkov, "sidecar");
+        let off = AccelDecision::fallback(SpecAccelPolicy::None, "no sidecar");
+        let mtp = AccelDecision::active(SpecAccelPolicy::MtpAutoregressive, "mtp");
+        assert!(single_stage_dspark(1, true, &on, false));
+        assert!(!single_stage_dspark(1, true, &off, false));
+        assert!(!single_stage_dspark(1, true, &mtp, false));
+        assert!(!single_stage_dspark(1, true, &on, true));
+        // Inkling2's DSpark runs on the single-node path (its family has no stage path).
+        assert!(!single_stage_dspark(1, false, &on, false));
+        // PP > 1 boots the stage path already; this predicate is for one stage only.
+        assert!(!single_stage_dspark(2, true, &on, false));
     }
 }

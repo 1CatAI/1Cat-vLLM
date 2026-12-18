@@ -61,6 +61,7 @@ pub(super) fn stage_rank_init(
         chunk_bytes: 16 * 1024 * 1024,
         repack_qpn2: config.repack_qpn2_on_load,
         strict_plan: config.strict_plan,
+        expert_offload: crate::engine::expert_offload_config()?,
     };
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
     let arena = WeightArena::load_rank(

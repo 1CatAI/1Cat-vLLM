@@ -649,6 +649,22 @@ pub(crate) fn load_embed_tokens_fp16(embed_from: &Path) -> Result<(Vec<u8>, Vec<
         })?;
         return Ok((raw, tm.shape.clone()));
     }
+    if embed_from.is_file()
+        && embed_from
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        // A DeepSeek-V4.1 GGUF backbone: `token_embd.weight` restored to FP16, as its own pack
+        // stores `embed_tokens.weight` (so a DSpark draft shares the backbone's exact embedding).
+        let src = crate::gguf::GgufSource::open(embed_from)?;
+        let e = crate::pack_dsv41_gguf_emit::rep_f16(
+            &crate::pack_dsv41_gguf_spec::Dsv41Tensors::new(&src),
+            "token_embd.weight",
+            "embed_tokens.weight".into(),
+        )?;
+        return Ok((e.bytes, e.shape));
+    }
     let st = RawSafetensorsStore::open(embed_from)?;
     let key = st
         .resolve_key(&["embed.weight", "model.embed_tokens.weight"])
