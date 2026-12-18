@@ -5,14 +5,19 @@
 mod buffers;
 mod dsa;
 mod layers;
+mod m8_pack;
+mod moe;
 mod mtp;
 mod mtp_sync;
+mod prefill_lane;
 mod runner;
 pub mod types;
 mod weights;
 
 #[cfg(test)]
 mod tests;
+
+use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use onecat_ops::{DevicePtr, OnecatStream, Session};
@@ -21,6 +26,7 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{ModelContext, SpecGpuTimer};
 
+use types::Mistral5Shared;
 pub use types::{Mistral5BlockSpec, Mistral5Rank, build_mistral5_blocks};
 
 fn resolve_hybrid_pattern(model_cfg: &ModelConfig) -> Result<String> {
@@ -160,21 +166,18 @@ impl Mistral5Rank {
             plan,
         );
 
-        Ok(Self {
+        let shared = Arc::new(Mistral5Shared {
             ctx,
             weights,
             gdn_pool: alloc.gdn_pool,
             dsa_kv: alloc.dsa_kv,
-            lm_head: alloc.lm_head,
-            step_io: alloc.step_io,
-            scratch: alloc.scratch,
-            mtp: alloc.mtp,
-            spec_timer: SpecGpuTimer::default(),
+            mtp_kv_layer: alloc.mtp_kv_layer,
             num_gdp_layers,
             num_dsa_layers,
             dcp_size,
             dcp_rank,
             local_q_heads,
+            local_kv_heads: alloc.local_kv_heads,
             head_dim,
             local_k_heads,
             local_v_heads,
@@ -199,6 +202,17 @@ impl Mistral5Rank {
             dsa_head_dim: model_cfg.dsa_head_dim.max(64) as i32,
             dsa_norm_eps,
             graph_max_kv_len: alloc.graph_max_kv_len,
+            max_blocks_per_seq_cap: alloc.max_blocks_per_seq_cap,
+            idx_score_stride: alloc.idx_score_stride,
+        });
+
+        Ok(Self {
+            shared,
+            lm_head: alloc.lm_head,
+            step_io: alloc.step_io,
+            scratch: alloc.scratch,
+            mtp: alloc.mtp,
+            spec_timer: SpecGpuTimer::default(),
             max_step_tokens: alloc.max_step_tokens,
             max_batch: alloc.max_batch,
             d_gdn_state_slots: alloc.d_gdn_state_slots,
@@ -210,13 +224,13 @@ impl Mistral5Rank {
     /// Number of Gated DeltaProduct (GDP) linear-attention layers in this Mistral 5 model.
     #[inline]
     pub fn num_gdp_layers(&self) -> usize {
-        self.num_gdp_layers
+        self.shared.num_gdp_layers
     }
 
     /// Number of trunk Token-Sparse DSA attention layers in this Mistral 5 model.
     #[inline]
     pub fn num_dsa_layers(&self) -> usize {
-        self.num_dsa_layers
+        self.shared.num_dsa_layers
     }
 
     /// Copies paged DSA KV + INT8 indexer blocks across all trunk DSA layers and optional MTP3.
@@ -227,11 +241,11 @@ impl Mistral5Rank {
         num_pairs: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.dsa_kv.copy_blocks(
+        self.shared.dsa_kv.copy_blocks(
             src_blocks,
             dst_blocks,
             num_pairs,
-            self.mtp.as_ref().map(|m| &m.kv_layer),
+            self.shared.mtp_kv_layer.as_ref(),
             stream,
         )
     }

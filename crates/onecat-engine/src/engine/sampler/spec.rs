@@ -173,8 +173,16 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     };
     let full_v = vocab_size as usize;
     let local_v = local_vocab as usize;
-    let d_full_tmp = if need_gather {
-        Some(sess.alloc_buffer(chunk_rows_cap * full_v * 2)?)
+    let full_logits_guard = if need_gather {
+        let mut guard = sb
+            .d_full_spec_logits
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SamplerBuffers d_full_spec_logits lock poisoned"))?;
+        let need_bytes = chunk_rows_cap * full_v * 2;
+        if guard.as_ref().is_none_or(|b| b.len() < need_bytes) {
+            *guard = Some(sess.alloc_buffer(need_bytes)?);
+        }
+        Some(guard)
     } else {
         None
     };
@@ -234,7 +242,9 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     // On the same stream overwrite provisional samples and logprobs only
     // where the shortlist could not certify the requested probability mass.
     for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_rows_cap) {
-        let chunk_logits_ptr = if let Some(ref full_buf) = d_full_tmp {
+        let chunk_logits_ptr = if let Some(full_buf) =
+            full_logits_guard.as_deref().and_then(|opt| opt.as_ref())
+        {
             let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
             for r in 0..chunk_rows {
                 let src = DevicePtr::from_raw(logits_ptr).byte_add((row_start + r) * local_v * 2);
@@ -314,7 +324,6 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
             b0.out_tlp_i.copy_to_host_slice(&mut top_ids, stream)?;
         }
         stream_sync(stream)?;
-        drop(d_full_tmp);
         let (counts, accepted_tokens) =
             match_spec_samples(draft_tokens, &sampled_tokens, n_seqs, vk);
         let logprobs = want_logprobs.then(|| {
@@ -323,7 +332,6 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         Ok((counts, accepted_tokens, logprobs))
     } else {
         stream_sync(stream)?;
-        drop(d_full_tmp);
         Ok((Vec::new(), Vec::new(), None))
     }
 }

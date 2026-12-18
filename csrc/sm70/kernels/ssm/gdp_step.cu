@@ -80,7 +80,9 @@ __device__ __forceinline__ float gdp_compute_decay_mul(
 // is 100% race-free and lmem == 0B.
 // ============================================================================
 
-__global__ __launch_bounds__(256, 4) void gdp_conv1d_k4_seq_kernel(
+template <int32_t kBlock>
+__global__ __launch_bounds__(kBlock, (kBlock == 32) ? 16 : ((kBlock == 64) ? 8 : 4))
+void gdp_conv1d_k4_seq_kernel(
     const __half* __restrict__ qkv_raw,
     const __half* __restrict__ conv_weight,
     const __half* __restrict__ conv_bias, __half* __restrict__ conv_state,
@@ -96,7 +98,7 @@ __global__ __launch_bounds__(256, 4) void gdp_conv1d_k4_seq_kernel(
     return;
   }
 
-  const int32_t c = c_block * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t c = c_block * kBlock + static_cast<int32_t>(threadIdx.x);
   if (c >= conv_dim) {
     return;
   }
@@ -461,6 +463,11 @@ struct GdpStateLane<128> {
     reinterpret_cast<float4*>(row_base)[lane] = s;
   }
 
+  __device__ __forceinline__ void store_cs(float* row_base,
+                                           int32_t lane) const {
+    __stcs(reinterpret_cast<float4*>(row_base) + lane, s);
+  }
+
   __device__ __forceinline__ void scale(float decay_mul) {
     s.x *= decay_mul;
     s.y *= decay_mul;
@@ -474,20 +481,21 @@ struct GdpStateLane<128> {
     const uint2 kh4 = __ldg(reinterpret_cast<const uint2*>(k_ptr) + lane);
     const float2 k01 = __half22float2(*reinterpret_cast<const half2*>(&kh4.x));
     const float2 k23 = __half22float2(*reinterpret_cast<const half2*>(&kh4.y));
-    const float k_sq = warp_reduce_sum(fmaf(
-        k01.x, k01.x, fmaf(k01.y, k01.y, fmaf(k23.x, k23.x, k23.y * k23.y))));
+    float k_sq = fmaf(
+        k01.x, k01.x, fmaf(k01.y, k01.y, fmaf(k23.x, k23.x, k23.y * k23.y)));
+    float dot_raw =
+        fmaf(s.x, k01.x, fmaf(s.y, k01.y, fmaf(s.z, k23.x, s.w * k23.y)));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, mask);
+      dot_raw += __shfl_xor_sync(0xFFFFFFFFu, dot_raw, mask);
+    }
     const float k_inv = rsqrtf(k_sq + qk_l2_eps);
-    const float kn0 = k01.x * k_inv;
-    const float kn1 = k01.y * k_inv;
-    const float kn2 = k23.x * k_inv;
-    const float kn3 = k23.y * k_inv;
-    const float dot_sk = warp_reduce_sum(
-        fmaf(s.x, kn0, fmaf(s.y, kn1, fmaf(s.z, kn2, s.w * kn3))));
-    const float delta = beta_r * (v_r - dot_sk);
-    s.x = fmaf(delta, kn0, s.x);
-    s.y = fmaf(delta, kn1, s.y);
-    s.z = fmaf(delta, kn2, s.z);
-    s.w = fmaf(delta, kn3, s.w);
+    const float delta_scaled = beta_r * (v_r - dot_raw * k_inv) * k_inv;
+    s.x = fmaf(delta_scaled, k01.x, s.x);
+    s.y = fmaf(delta_scaled, k01.y, s.y);
+    s.z = fmaf(delta_scaled, k23.x, s.z);
+    s.w = fmaf(delta_scaled, k23.y, s.w);
   }
 
   __device__ __forceinline__ float q_readout(const __half* __restrict__ q_ptr,
@@ -497,15 +505,16 @@ struct GdpStateLane<128> {
     const uint2 qh4 = __ldg(reinterpret_cast<const uint2*>(q_ptr) + lane);
     const float2 q01 = __half22float2(*reinterpret_cast<const half2*>(&qh4.x));
     const float2 q23 = __half22float2(*reinterpret_cast<const half2*>(&qh4.y));
-    const float q_sq = warp_reduce_sum(fmaf(
-        q01.x, q01.x, fmaf(q01.y, q01.y, fmaf(q23.x, q23.x, q23.y * q23.y))));
-    const float q_inv = rsqrtf(q_sq + qk_l2_eps) * kInvSqrt128;
-    const float qn0 = q01.x * q_inv;
-    const float qn1 = q01.y * q_inv;
-    const float qn2 = q23.x * q_inv;
-    const float qn3 = q23.y * q_inv;
-    return warp_reduce_sum(
-        fmaf(s.x, qn0, fmaf(s.y, qn1, fmaf(s.z, qn2, s.w * qn3))));
+    float q_sq = fmaf(
+        q01.x, q01.x, fmaf(q01.y, q01.y, fmaf(q23.x, q23.x, q23.y * q23.y)));
+    float o_raw =
+        fmaf(s.x, q01.x, fmaf(s.y, q01.y, fmaf(s.z, q23.x, s.w * q23.y)));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, mask);
+      o_raw += __shfl_xor_sync(0xFFFFFFFFu, o_raw, mask);
+    }
+    return o_raw * (rsqrtf(q_sq + qk_l2_eps) * kInvSqrt128);
   }
 };
 
@@ -521,6 +530,11 @@ struct GdpStateLane<64> {
     reinterpret_cast<float2*>(row_base)[lane] = s;
   }
 
+  __device__ __forceinline__ void store_cs(float* row_base,
+                                           int32_t lane) const {
+    __stcs(reinterpret_cast<float2*>(row_base) + lane, s);
+  }
+
   __device__ __forceinline__ void scale(float decay_mul) {
     s.x *= decay_mul;
     s.y *= decay_mul;
@@ -531,14 +545,17 @@ struct GdpStateLane<64> {
       float qk_l2_eps, int32_t lane) {
     const uint32_t kh2 = __ldg(reinterpret_cast<const uint32_t*>(k_ptr) + lane);
     const float2 k01 = __half22float2(*reinterpret_cast<const half2*>(&kh2));
-    const float k_sq = warp_reduce_sum(fmaf(k01.x, k01.x, k01.y * k01.y));
+    float k_sq = fmaf(k01.x, k01.x, k01.y * k01.y);
+    float dot_raw = fmaf(s.x, k01.x, s.y * k01.y);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, mask);
+      dot_raw += __shfl_xor_sync(0xFFFFFFFFu, dot_raw, mask);
+    }
     const float k_inv = rsqrtf(k_sq + qk_l2_eps);
-    const float kn0 = k01.x * k_inv;
-    const float kn1 = k01.y * k_inv;
-    const float dot_sk = warp_reduce_sum(fmaf(s.x, kn0, s.y * kn1));
-    const float delta = beta_r * (v_r - dot_sk);
-    s.x = fmaf(delta, kn0, s.x);
-    s.y = fmaf(delta, kn1, s.y);
+    const float delta_scaled = beta_r * (v_r - dot_raw * k_inv) * k_inv;
+    s.x = fmaf(delta_scaled, k01.x, s.x);
+    s.y = fmaf(delta_scaled, k01.y, s.y);
   }
 
   __device__ __forceinline__ float q_readout(const __half* __restrict__ q_ptr,
@@ -547,16 +564,20 @@ struct GdpStateLane<64> {
     constexpr float kInvSqrt64 = 0.125f;
     const uint32_t qh2 = __ldg(reinterpret_cast<const uint32_t*>(q_ptr) + lane);
     const float2 q01 = __half22float2(*reinterpret_cast<const half2*>(&qh2));
-    const float q_sq = warp_reduce_sum(fmaf(q01.x, q01.x, q01.y * q01.y));
-    const float q_inv = rsqrtf(q_sq + qk_l2_eps) * kInvSqrt64;
-    const float qn0 = q01.x * q_inv;
-    const float qn1 = q01.y * q_inv;
-    return warp_reduce_sum(fmaf(s.x, qn0, s.y * qn1));
+    float q_sq = fmaf(q01.x, q01.x, q01.y * q01.y);
+    float o_raw = fmaf(s.x, q01.x, s.y * q01.y);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, mask);
+      o_raw += __shfl_xor_sync(0xFFFFFFFFu, o_raw, mask);
+    }
+    return o_raw * (rsqrtf(q_sq + qk_l2_eps) * kInvSqrt64);
   }
 };
 
-template <int32_t kKDim, int32_t kRank>
-__global__ __launch_bounds__(128, 4) void gdp_recurrence_vec_kernel(
+template <int32_t kKDim, int32_t kRank, int32_t kVTile = 4>
+__global__ __launch_bounds__(kVTile * 32, (kVTile == 1) ? 16 : 4)
+void gdp_recurrence_vec_kernel(
     const __half* __restrict__ qkv_conv, const __half* __restrict__ decay_raw,
     const __half* __restrict__ beta_raw, const float* __restrict__ a_log,
     const void* __restrict__ dt_bias, float* __restrict__ ssm_state,
@@ -570,11 +591,11 @@ __global__ __launch_bounds__(128, 4) void gdp_recurrence_vec_kernel(
     float qk_l2_eps, float decay_lower_bound, bool clamp_decay,
     bool dt_bias_fp32) {
   static_assert(kKDim == 64 || kKDim == 128, "kKDim must be 64 or 128");
-  constexpr int32_t kVTile = 4;
+  static_assert(kVTile == 1 || kVTile == 4, "kVTile must be 1 or 4");
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t warp = tid >> 5;
-  const int32_t lane = tid & 31;
+  const int32_t warp = (kVTile == 1) ? 0 : (tid >> 5);
+  const int32_t lane = (kVTile == 1) ? tid : (tid & 31);
 
   const int32_t linear_cta = static_cast<int32_t>(blockIdx.x);
   const int32_t v_tile = linear_cta % num_v_tiles;
@@ -620,9 +641,9 @@ __global__ __launch_bounds__(128, 4) void gdp_recurrence_vec_kernel(
   const int32_t v_ch_base = q_dim + k_dim + vh * rank * v_head_dim;
   const int32_t beta_head_base = vh * rank;
 
-  const float neg_exp_a = -expf(__ldg(a_log + vh));
+  const float neg_exp_a = (lane == 0) ? (-expf(__ldg(a_log + vh))) : 0.0f;
   const float dt_b =
-      (dt_bias == nullptr)
+      (lane != 0 || dt_bias == nullptr)
           ? 0.0f
           : (dt_bias_fp32
                  ? __ldg(static_cast<const float*>(dt_bias) + vh)
@@ -643,32 +664,44 @@ __global__ __launch_bounds__(128, 4) void gdp_recurrence_vec_kernel(
     const int64_t tok = static_cast<int64_t>(t);
     const __half* qkv_tok = qkv_conv + tok * conv_dim;
 
-    // 1. Decay applied ONCE before r = 0 (steps r >= 1 have zero decay).
-    const float d_raw =
-        __half2float(__ldg(decay_raw + tok * decay_row_stride + vh));
-    const float decay_mul = gdp_compute_decay_mul(
-        d_raw, dt_b, neg_exp_a, decay_lower_bound, clamp_decay);
+    // 1. Decay applied ONCE before r = 0 (lane 0 computes SFU, broadcasts to warp).
+    float decay_mul = 0.0f;
+    if (lane == 0) {
+      const float d_raw =
+          __half2float(__ldg(decay_raw + tok * decay_row_stride + vh));
+      decay_mul = gdp_compute_decay_mul(d_raw, dt_b, neg_exp_a,
+                                        decay_lower_bound, clamp_decay);
+    }
+    decay_mul = __shfl_sync(0xFFFFFFFFu, decay_mul, 0);
     st.scale(decay_mul);
 
     // 2. Rank-R Householder updates (r = 0 .. rank - 1).
     if constexpr (kRank > 0) {
+      float beta_lane = 0.0f;
+      if (lane < kRank) {
+        beta_lane = sigmoid_f32(__half2float(
+            __ldg(beta_raw + tok * beta_row_stride + beta_head_base + lane)));
+      }
 #pragma unroll
       for (int32_t r = 0; r < kRank; ++r) {
         const __half* k_ptr = qkv_tok + k_ch_base + r * kKDim;
         const float v_r = __half2float(
             __ldg(qkv_tok + v_ch_base + r * v_head_dim + v_row));
-        const float b_raw = __half2float(
-            __ldg(beta_raw + tok * beta_row_stride + beta_head_base + r));
-        st.householder_update(k_ptr, v_r, sigmoid_f32(b_raw), qk_l2_eps, lane);
+        const float beta_r = __shfl_sync(0xFFFFFFFFu, beta_lane, r);
+        st.householder_update(k_ptr, v_r, beta_r, qk_l2_eps, lane);
       }
     } else {
       for (int32_t r = 0; r < rank; ++r) {
         const __half* k_ptr = qkv_tok + k_ch_base + r * kKDim;
         const float v_r = __half2float(
             __ldg(qkv_tok + v_ch_base + r * v_head_dim + v_row));
-        const float b_raw = __half2float(
-            __ldg(beta_raw + tok * beta_row_stride + beta_head_base + r));
-        st.householder_update(k_ptr, v_r, sigmoid_f32(b_raw), qk_l2_eps, lane);
+        float beta_r = 0.0f;
+        if (lane == 0) {
+          beta_r = sigmoid_f32(__half2float(
+              __ldg(beta_raw + tok * beta_row_stride + beta_head_base + r)));
+        }
+        beta_r = __shfl_sync(0xFFFFFFFFu, beta_r, 0);
+        st.householder_update(k_ptr, v_r, beta_r, qk_l2_eps, lane);
       }
     }
 
@@ -685,13 +718,14 @@ __global__ __launch_bounds__(128, 4) void gdp_recurrence_vec_kernel(
       }
     }
 
-    // 4. Optional per-token snapshot (speculative verify).
+    // 4. Optional per-token snapshot (speculative verify, streaming store to
+    //    avoid evicting hot model weights from L2).
     if (out_state_slots != nullptr) {
       const int32_t oslot = __ldg(out_state_slots + tok);
       if (oslot >= 0) {
-        st.store(ssm_state + static_cast<int64_t>(oslot) * state_slot_stride +
-                     state_row_offset,
-                 lane);
+        st.store_cs(ssm_state + static_cast<int64_t>(oslot) * state_slot_stride +
+                        state_row_offset,
+                    lane);
       }
     }
   }
@@ -898,16 +932,12 @@ __global__ __launch_bounds__(32, 8) void gdp_gated_rmsnorm_kernel(
   // Padding / out-of-range tokens bypass gate_z entirely to prevent 0 * NaN.
   const int32_t seq = gdp_find_seq_for_token(query_start_loc, num_seqs, tok);
   if (seq < 0 || __ldg(state_slots + seq) < 0) {
-    const __half zh = __float2half_rn(0.0f);
     if constexpr (kVDim == 64) {
-      output[out_base + lane] = zh;
-      output[out_base + lane + 32] = zh;
+      reinterpret_cast<uint32_t*>(output + out_base)[lane] = 0u;
     } else if constexpr (kVDim == 128) {
-      output[out_base + lane] = zh;
-      output[out_base + lane + 32] = zh;
-      output[out_base + lane + 64] = zh;
-      output[out_base + lane + 96] = zh;
+      reinterpret_cast<uint2*>(output + out_base)[lane] = make_uint2(0u, 0u);
     } else {
+      const __half zh = __float2half_rn(0.0f);
       for (int32_t d = lane; d < dv; d += 32) {
         output[out_base + d] = zh;
       }
@@ -924,51 +954,74 @@ __global__ __launch_bounds__(32, 8) void gdp_gated_rmsnorm_kernel(
       per_channel_norm_weight ? (o_norm_weight + static_cast<int64_t>(vh) * dv)
                               : o_norm_weight;
 
-  auto load_o = [&](int32_t d) -> float {
-    return (o_f32_scratch != nullptr)
-               ? __ldg(o_f32_scratch + f32_base + d)
-               : __half2float(output[out_base + d]);
-  };
-
   if constexpr (kVDim == 64) {
-    const int32_t d0 = lane;
-    const int32_t d1 = lane + 32;
-    const float o0 = load_o(d0);
-    const float o1 = load_o(d1);
-    const float g0 = silu_f32(__half2float(__ldg(gate_z + z_base + d0)));
-    const float g1 = silu_f32(__half2float(__ldg(gate_z + z_base + d1)));
-    const float w0 = __half2float(__ldg(w_base + d0));
-    const float w1 = __half2float(__ldg(w_base + d1));
+    float o0, o1;
+    if (o_f32_scratch != nullptr) {
+      const float2 ov = __ldg(
+          reinterpret_cast<const float2*>(o_f32_scratch + f32_base) + lane);
+      o0 = ov.x;
+      o1 = ov.y;
+    } else {
+      const uint32_t oh =
+          reinterpret_cast<const uint32_t*>(output + out_base)[lane];
+      const float2 o01 = __half22float2(*reinterpret_cast<const half2*>(&oh));
+      o0 = o01.x;
+      o1 = o01.y;
+    }
+    const uint32_t zh =
+        __ldg(reinterpret_cast<const uint32_t*>(gate_z + z_base) + lane);
+    const float2 z01 = __half22float2(*reinterpret_cast<const half2*>(&zh));
+    const uint32_t wh = __ldg(reinterpret_cast<const uint32_t*>(w_base) + lane);
+    const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wh));
+    const float g0 = silu_f32(z01.x);
+    const float g1 = silu_f32(z01.y);
+    float y0, y1;
     if (!norm_before_gate) {
       const float x0 = o0 * g0;
       const float x1 = o1 * g1;
       const float sq = warp_reduce_sum(fmaf(x0, x0, x1 * x1));
       const float rstd = rsqrtf(fmaf(sq, 1.0f / 64.0f, rms_eps));
-      output[out_base + d0] = __float2half_rn((x0 * rstd) * w0);
-      output[out_base + d1] = __float2half_rn((x1 * rstd) * w1);
+      y0 = (x0 * rstd) * w01.x;
+      y1 = (x1 * rstd) * w01.y;
     } else {
       const float sq = warp_reduce_sum(fmaf(o0, o0, o1 * o1));
       const float rstd = rsqrtf(fmaf(sq, 1.0f / 64.0f, rms_eps));
-      output[out_base + d0] = __float2half_rn((o0 * rstd) * w0 * g0);
-      output[out_base + d1] = __float2half_rn((o1 * rstd) * w1 * g1);
+      y0 = (o0 * rstd) * w01.x * g0;
+      y1 = (o1 * rstd) * w01.y * g1;
     }
+    const half2 h01 = __floats2half2_rn(y0, y1);
+    reinterpret_cast<uint32_t*>(output + out_base)[lane] =
+        *reinterpret_cast<const uint32_t*>(&h01);
   } else if constexpr (kVDim == 128) {
-    const int32_t d0 = lane;
-    const int32_t d1 = lane + 32;
-    const int32_t d2 = lane + 64;
-    const int32_t d3 = lane + 96;
-    const float o0 = load_o(d0);
-    const float o1 = load_o(d1);
-    const float o2 = load_o(d2);
-    const float o3 = load_o(d3);
-    const float g0 = silu_f32(__half2float(__ldg(gate_z + z_base + d0)));
-    const float g1 = silu_f32(__half2float(__ldg(gate_z + z_base + d1)));
-    const float g2 = silu_f32(__half2float(__ldg(gate_z + z_base + d2)));
-    const float g3 = silu_f32(__half2float(__ldg(gate_z + z_base + d3)));
-    const float w0 = __half2float(__ldg(w_base + d0));
-    const float w1 = __half2float(__ldg(w_base + d1));
-    const float w2 = __half2float(__ldg(w_base + d2));
-    const float w3 = __half2float(__ldg(w_base + d3));
+    float o0, o1, o2, o3;
+    if (o_f32_scratch != nullptr) {
+      const float4 ov = __ldg(
+          reinterpret_cast<const float4*>(o_f32_scratch + f32_base) + lane);
+      o0 = ov.x;
+      o1 = ov.y;
+      o2 = ov.z;
+      o3 = ov.w;
+    } else {
+      const uint2 oh = reinterpret_cast<const uint2*>(output + out_base)[lane];
+      const float2 o01 = __half22float2(*reinterpret_cast<const half2*>(&oh.x));
+      const float2 o23 = __half22float2(*reinterpret_cast<const half2*>(&oh.y));
+      o0 = o01.x;
+      o1 = o01.y;
+      o2 = o23.x;
+      o3 = o23.y;
+    }
+    const uint2 zh =
+        __ldg(reinterpret_cast<const uint2*>(gate_z + z_base) + lane);
+    const float2 z01 = __half22float2(*reinterpret_cast<const half2*>(&zh.x));
+    const float2 z23 = __half22float2(*reinterpret_cast<const half2*>(&zh.y));
+    const uint2 wh = __ldg(reinterpret_cast<const uint2*>(w_base) + lane);
+    const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wh.x));
+    const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wh.y));
+    const float g0 = silu_f32(z01.x);
+    const float g1 = silu_f32(z01.y);
+    const float g2 = silu_f32(z23.x);
+    const float g3 = silu_f32(z23.y);
+    float y0, y1, y2, y3;
     if (!norm_before_gate) {
       const float x0 = o0 * g0;
       const float x1 = o1 * g1;
@@ -977,20 +1030,30 @@ __global__ __launch_bounds__(32, 8) void gdp_gated_rmsnorm_kernel(
       const float sq = warp_reduce_sum(
           fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3))));
       const float rstd = rsqrtf(fmaf(sq, 1.0f / 128.0f, rms_eps));
-      output[out_base + d0] = __float2half_rn((x0 * rstd) * w0);
-      output[out_base + d1] = __float2half_rn((x1 * rstd) * w1);
-      output[out_base + d2] = __float2half_rn((x2 * rstd) * w2);
-      output[out_base + d3] = __float2half_rn((x3 * rstd) * w3);
+      y0 = (x0 * rstd) * w01.x;
+      y1 = (x1 * rstd) * w01.y;
+      y2 = (x2 * rstd) * w23.x;
+      y3 = (x3 * rstd) * w23.y;
     } else {
       const float sq = warp_reduce_sum(
           fmaf(o0, o0, fmaf(o1, o1, fmaf(o2, o2, o3 * o3))));
       const float rstd = rsqrtf(fmaf(sq, 1.0f / 128.0f, rms_eps));
-      output[out_base + d0] = __float2half_rn((o0 * rstd) * w0 * g0);
-      output[out_base + d1] = __float2half_rn((o1 * rstd) * w1 * g1);
-      output[out_base + d2] = __float2half_rn((o2 * rstd) * w2 * g2);
-      output[out_base + d3] = __float2half_rn((o3 * rstd) * w3 * g3);
+      y0 = (o0 * rstd) * w01.x * g0;
+      y1 = (o1 * rstd) * w01.y * g1;
+      y2 = (o2 * rstd) * w23.x * g2;
+      y3 = (o3 * rstd) * w23.y * g3;
     }
+    const half2 h01 = __floats2half2_rn(y0, y1);
+    const half2 h23 = __floats2half2_rn(y2, y3);
+    reinterpret_cast<uint2*>(output + out_base)[lane] = make_uint2(
+        *reinterpret_cast<const uint32_t*>(&h01),
+        *reinterpret_cast<const uint32_t*>(&h23));
   } else {
+    auto load_o = [&](int32_t d) -> float {
+      return (o_f32_scratch != nullptr)
+                 ? __ldg(o_f32_scratch + f32_base + d)
+                 : __half2float(output[out_base + d]);
+    };
     float sq = 0.0f;
     for (int32_t d = lane; d < dv; d += 32) {
       const float od = load_o(d);
@@ -1027,7 +1090,10 @@ OnecatStatus launch_gdp_recurrence_vec(
     int32_t decay_row_stride, int32_t beta_row_stride, int32_t out_row_stride,
     float qk_l2_eps, float decay_lower_bound, bool clamp_decay,
     bool dt_bias_fp32, cudaStream_t cu_stream) {
-  const int32_t num_v_tiles = ceil_div(v_head_dim, 4);
+  const int64_t total_vrows =
+      static_cast<int64_t>(num_seqs) * num_v_heads * v_head_dim;
+  const bool use_v1 = (total_vrows <= 2048);
+  const int32_t num_v_tiles = use_v1 ? v_head_dim : ceil_div(v_head_dim, 4);
   const int64_t total_ctas =
       static_cast<int64_t>(num_seqs) * num_v_heads * num_v_tiles;
   if (total_ctas > static_cast<int64_t>(INT_MAX)) {
@@ -1037,13 +1103,28 @@ OnecatStatus launch_gdp_recurrence_vec(
   }
   const unsigned int grid_x = static_cast<unsigned int>(total_ctas);
 
-#define ONECAT_LAUNCH_GDP_VEC(RANK_T)                                         \
-  gdp_recurrence_vec_kernel<kKDim, (RANK_T)><<<grid_x, 128, 0, cu_stream>>>(  \
-      qkv_conv, decay_raw, beta_raw, a_log, dt_bias, ssm_state, state_slots,  \
-      out_state_slots, query_start_loc, o_f32_scratch, output, num_k_heads,   \
-      num_v_heads, v_head_dim, householder_rank, conv_dim, decay_row_stride,  \
-      beta_row_stride, out_row_stride, num_v_tiles, qk_l2_eps,                \
-      decay_lower_bound, clamp_decay, dt_bias_fp32)
+#define ONECAT_LAUNCH_GDP_VEC(RANK_T)                                          \
+  do {                                                                         \
+    if (use_v1) {                                                              \
+      gdp_recurrence_vec_kernel<kKDim, (RANK_T), 1>                            \
+          <<<grid_x, 32, 0, cu_stream>>>(                                      \
+              qkv_conv, decay_raw, beta_raw, a_log, dt_bias, ssm_state,        \
+              state_slots, out_state_slots, query_start_loc, o_f32_scratch,    \
+              output, num_k_heads, num_v_heads, v_head_dim, householder_rank,  \
+              conv_dim, decay_row_stride, beta_row_stride, out_row_stride,     \
+              num_v_tiles, qk_l2_eps, decay_lower_bound, clamp_decay,          \
+              dt_bias_fp32);                                                   \
+    } else {                                                                   \
+      gdp_recurrence_vec_kernel<kKDim, (RANK_T), 4>                            \
+          <<<grid_x, 128, 0, cu_stream>>>(                                     \
+              qkv_conv, decay_raw, beta_raw, a_log, dt_bias, ssm_state,        \
+              state_slots, out_state_slots, query_start_loc, o_f32_scratch,    \
+              output, num_k_heads, num_v_heads, v_head_dim, householder_rank,  \
+              conv_dim, decay_row_stride, beta_row_stride, out_row_stride,     \
+              num_v_tiles, qk_l2_eps, decay_lower_bound, clamp_decay,          \
+              dt_bias_fp32);                                                   \
+    }                                                                          \
+  } while (0)
 
   switch (householder_rank) {
     case 1:
@@ -1226,11 +1307,37 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
         return st;
       }
     } else {
-      gdp_conv1d_k4_seq_kernel<<<static_cast<unsigned int>(conv_seq_ctas), 256,
-                                 0, cu_stream>>>(
-          qkv_raw_ptr, cw_ptr, cb_ptr, conv_st_ptr, desc->state_slots,
-          desc->out_state_slots, desc->query_start_loc, qkv_scratch_ptr,
-          desc->num_seqs, conv_dim, qkv_stride, num_c_blocks, cw_aligned8);
+      const bool use_b32 = (desc->num_seqs <= 4 && desc->num_tokens <= 16);
+      const bool use_b64 = !use_b32 && (desc->num_seqs <= 8 && desc->num_tokens <= 32);
+      const int32_t seq_c_blocks =
+          use_b32 ? ceil_div(conv_dim, 32)
+                  : (use_b64 ? ceil_div(conv_dim, 64) : num_c_blocks);
+      const int64_t seq_ctas =
+          static_cast<int64_t>(seq_c_blocks) * desc->num_seqs;
+      if (seq_ctas > static_cast<int64_t>(INT_MAX)) {
+        onecat::detail::set_last_error(
+            "onecat_gdp_forward: conv1d grid exceeds INT_MAX");
+        return ONECAT_ERR_INVALID_ARG;
+      }
+      if (use_b32) {
+        gdp_conv1d_k4_seq_kernel<32><<<static_cast<unsigned int>(seq_ctas), 32,
+                                       0, cu_stream>>>(
+            qkv_raw_ptr, cw_ptr, cb_ptr, conv_st_ptr, desc->state_slots,
+            desc->out_state_slots, desc->query_start_loc, qkv_scratch_ptr,
+            desc->num_seqs, conv_dim, qkv_stride, seq_c_blocks, cw_aligned8);
+      } else if (use_b64) {
+        gdp_conv1d_k4_seq_kernel<64><<<static_cast<unsigned int>(seq_ctas), 64,
+                                       0, cu_stream>>>(
+            qkv_raw_ptr, cw_ptr, cb_ptr, conv_st_ptr, desc->state_slots,
+            desc->out_state_slots, desc->query_start_loc, qkv_scratch_ptr,
+            desc->num_seqs, conv_dim, qkv_stride, seq_c_blocks, cw_aligned8);
+      } else {
+        gdp_conv1d_k4_seq_kernel<256><<<static_cast<unsigned int>(seq_ctas),
+                                        256, 0, cu_stream>>>(
+            qkv_raw_ptr, cw_ptr, cb_ptr, conv_st_ptr, desc->state_slots,
+            desc->out_state_slots, desc->query_start_loc, qkv_scratch_ptr,
+            desc->num_seqs, conv_dim, qkv_stride, seq_c_blocks, cw_aligned8);
+      }
       OnecatStatus st = onecat::detail::check_cuda(
           cudaGetLastError(), "onecat_gdp_forward(conv1d_k4_seq)");
       if (st != ONECAT_OK) {
@@ -1335,13 +1442,29 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
   }
   const dim3 norm_grid(static_cast<unsigned int>(desc->num_tokens),
                        static_cast<unsigned int>(desc->num_v_heads));
-  if (desc->v_head_dim == 64) {
+  const bool norm_vec64 =
+      (desc->o_f32_scratch == nullptr ||
+       (reinterpret_cast<uintptr_t>(desc->o_f32_scratch) & 7u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(gate_z_ptr) & 3u) == 0u) &&
+      ((z_stride & 1) == 0) &&
+      ((reinterpret_cast<uintptr_t>(nw_ptr) & 3u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(out_ptr) & 3u) == 0u) &&
+      ((out_stride & 1) == 0);
+  const bool norm_vec128 =
+      (desc->o_f32_scratch == nullptr ||
+       (reinterpret_cast<uintptr_t>(desc->o_f32_scratch) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(gate_z_ptr) & 7u) == 0u) &&
+      ((z_stride & 3) == 0) &&
+      ((reinterpret_cast<uintptr_t>(nw_ptr) & 7u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u) &&
+      ((out_stride & 3) == 0);
+  if (desc->v_head_dim == 64 && norm_vec64) {
     gdp_gated_rmsnorm_kernel<64><<<norm_grid, 32, 0, cu_stream>>>(
         desc->o_f32_scratch, gate_z_ptr, nw_ptr, desc->state_slots,
         desc->query_start_loc, out_ptr, desc->num_seqs, desc->num_v_heads, 64,
         z_stride, out_stride, rms_eps, desc->norm_before_gate,
         desc->per_channel_norm_weight);
-  } else if (desc->v_head_dim == 128) {
+  } else if (desc->v_head_dim == 128 && norm_vec128) {
     gdp_gated_rmsnorm_kernel<128><<<norm_grid, 32, 0, cu_stream>>>(
         desc->o_f32_scratch, gate_z_ptr, nw_ptr, desc->state_slots,
         desc->query_start_loc, out_ptr, desc->num_seqs, desc->num_v_heads, 128,

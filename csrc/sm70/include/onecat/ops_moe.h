@@ -509,6 +509,12 @@ typedef struct OnecatMoeMxfp4LatentDesc {
   float clamp_limit;            // > 0: limit * tanh(x / limit) before ReLU^2; <= 0: ReLU^2
   int32_t scale_mode;           // 0 = MXFP4_E8M0_32, 1 = NVFP4_FP8_16
   bool out_fp32;                // false = FP16 output, true = FP32 output
+  bool defer_route_sum;         // Decode (M<=16) only: write FP32 [M*top_k, H] to output, skip sum
+  const float* router_logits_fp32;  // Optional [M, E] FP32: fuse sigmoid-bias topk + route plan
+  const float* router_biases;       // Optional [E] FP32 score-space biases
+  int32_t* out_expert_ids;          // Required [M, top_k] when router_logits_fp32 != NULL
+  float* out_expert_weights;        // Required [M, top_k] when router_logits_fp32 != NULL
+  float routed_scale;               // Applied when router_logits_fp32 != NULL
 } OnecatMoeMxfp4LatentDesc;
 
 OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(

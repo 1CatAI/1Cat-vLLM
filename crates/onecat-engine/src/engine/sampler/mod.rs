@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use onecat_models::ModelRunner;
@@ -119,6 +119,8 @@ pub(in crate::engine) struct SamplerBuffers {
     pub(super) d_out_top_lp_ids: Option<DeviceBuffer>,
     pub(super) d_spec_row_temps: Option<DeviceBuffer>,
     pub(super) d_spec_scratch_tokens: Option<DeviceBuffer>,
+    /// Reusable full-vocab staging buffer for TP speculative fallback rows (zero per-step cudaMalloc).
+    pub(super) d_full_spec_logits: Mutex<Option<DeviceBuffer>>,
     pub(super) max_batch: usize,
     pub(super) max_rows: usize,
     bitmask_words: usize,
@@ -174,6 +176,7 @@ impl SamplerBuffers {
             d_out_top_lp_ids: alloc_r0(max_rows * MAX_TOP_LOGPROBS * 4)?,
             d_spec_row_temps: alloc_r0(max_rows * 4)?,
             d_spec_scratch_tokens: alloc_r0(max_rows * 4)?,
+            d_full_spec_logits: Mutex::new(None),
             max_batch,
             max_rows,
             bitmask_words,

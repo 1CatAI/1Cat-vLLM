@@ -3,10 +3,14 @@
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
+use onecat_ops::comm as ops_comm;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatDtype,
+    OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -14,9 +18,14 @@ use crate::blocks::{
     ForwardOutcome, PoolingStrategy, SpecGpuTiming, StepCancelContext, build_dummy_embed_step,
     pool_and_normalize, read_fp16_hidden_f32,
 };
-use crate::{GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
+use crate::{
+    GraphCaptureDims, LinearWeight, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner,
+    StepInput,
+};
 
-use super::types::Mistral5Rank;
+use super::m8_pack::{pack_m8_pair, pack_m8_single, pack_m8_triple};
+use super::prefill_lane::Mistral5PrefillLaneRunner;
+use super::types::{DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank};
 
 impl ModelRunner for Mistral5Rank {
     fn prepare_step(
@@ -26,10 +35,13 @@ impl ModelRunner for Mistral5Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
-        self.gdn_pool.zero_slots(&input.reset_state_slots, stream)?;
+        self.shared
+            .gdn_pool
+            .zero_slots_shared(&input.reset_state_slots, stream)?;
 
         let num_seqs = input.num_seqs as usize;
         let phys_slots = self
+            .shared
             .gdn_pool
             .map_logical_slots_to_phys(&input.state_slots[..num_seqs])?;
         self.h_gdn_state_slots[..num_seqs].copy_from_slice(&phys_slots);
@@ -72,11 +84,13 @@ impl ModelRunner for Mistral5Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
-        let completed = self.forward_backbone(sess, comm, dims, None, cancel, stream)?;
+        let completed = self
+            .exec_view()
+            .forward_backbone(sess, comm, dims, None, cancel, stream)?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);
         }
-        if self.lm_head.is_sharded() || self.ctx.rank == 0 {
+        if self.lm_head.is_sharded() || self.shared.ctx.rank == 0 {
             let (lm_input, lm_rows) = self.lm_head.select_lm_input(
                 &self.scratch.d_hidden,
                 dims.num_seqs,
@@ -110,13 +124,13 @@ impl ModelRunner for Mistral5Rank {
             "Mistral5 prepare_graph_capture: bucket_size {bucket_size} out of 1..={}",
             self.max_batch
         );
-        self.h_gdn_state_slots[..bucket_size].fill(self.gdn_pool.phys_dummy_slot);
+        self.h_gdn_state_slots[..bucket_size].fill(self.shared.gdn_pool.phys_dummy_slot);
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
-            self.dsa_kv.virtual_dummy_block,
-            self.dsa_kv.block_size,
-            self.gdn_pool.dummy_slot,
-            self.graph_max_kv_len,
+            self.shared.dsa_kv.virtual_dummy_block,
+            self.shared.dsa_kv.block_size,
+            self.shared.gdn_pool.dummy_slot,
+            self.shared.graph_max_kv_len,
             stream,
         )?;
         self.d_gdn_state_slots
@@ -140,18 +154,21 @@ impl ModelRunner for Mistral5Rank {
             "Mistral5 prepare_graph_replay: actual_b={actual_b} bucket={bucket_size} max={}",
             self.max_batch
         );
-        self.gdn_pool.zero_slots(&input.reset_state_slots, stream)?;
+        self.shared
+            .gdn_pool
+            .zero_slots_shared(&input.reset_state_slots, stream)?;
         let phys_slots = self
+            .shared
             .gdn_pool
             .map_logical_slots_to_phys(&input.state_slots[..actual_b])?;
         self.h_gdn_state_slots[..actual_b].copy_from_slice(&phys_slots);
-        self.h_gdn_state_slots[actual_b..bucket_size].fill(self.gdn_pool.phys_dummy_slot);
+        self.h_gdn_state_slots[actual_b..bucket_size].fill(self.shared.gdn_pool.phys_dummy_slot);
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
-            self.dsa_kv.virtual_dummy_block,
-            self.dsa_kv.block_size,
-            self.gdn_pool.dummy_slot,
+            self.shared.dsa_kv.virtual_dummy_block,
+            self.shared.dsa_kv.block_size,
+            self.shared.gdn_pool.dummy_slot,
             |s| s,
             stream,
         )?;
@@ -202,44 +219,46 @@ impl ModelRunner for Mistral5Rank {
 
     #[inline]
     fn graph_max_kv_len(&self) -> i32 {
-        self.graph_max_kv_len
+        self.shared.graph_max_kv_len
     }
 
     #[inline]
     fn usable_kv_blocks(&self) -> usize {
-        self.dsa_kv.usable_virtual_blocks
+        self.shared.dsa_kv.usable_virtual_blocks
     }
 
     #[inline]
     fn usable_gdn_slots(&self) -> usize {
-        self.gdn_pool.usable_slots
+        self.shared.gdn_pool.usable_slots
     }
 
     #[inline]
     fn num_gdn_prefix_slots(&self) -> usize {
-        self.gdn_pool.prefix_slots
+        self.shared.gdn_pool.prefix_slots
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.gdn_pool.restore_prefix_states(copies, stream)
+        self.shared
+            .gdn_pool
+            .restore_prefix_states_main(copies, stream)
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.gdn_pool.save_prefix_states(copies, stream)
+        self.shared.gdn_pool.save_prefix_states(copies, stream)
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
-        self.gdn_pool.release_slots(slots);
+        self.shared.gdn_pool.release_slots_shared(slots);
     }
 
     #[inline]
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
-        Some(&self.ctx.accel)
+        Some(&self.shared.ctx.accel)
     }
 
     #[inline]
     fn has_mtp(&self) -> bool {
-        self.mtp.is_some() && self.weights.mtp.is_some()
+        self.mtp.is_some() && self.shared.weights.mtp.is_some()
     }
 
     #[inline]
@@ -369,7 +388,7 @@ impl ModelRunner for Mistral5Rank {
 
     #[inline]
     fn kv_host_bytes_per_block(&self) -> usize {
-        self.dsa_kv.host_bytes_per_block(self.mtp.is_some())
+        self.shared.dsa_kv.host_bytes_per_block(self.mtp.is_some())
     }
 
     fn evict_kv_block_to_host_async(
@@ -379,10 +398,10 @@ impl ModelRunner for Mistral5Rank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        self.dsa_kv.evict_block_to_host_async(
+        self.shared.dsa_kv.evict_block_to_host_async(
             block_id,
             dst_host_buf,
-            self.mtp.as_ref().map(|m| &m.kv_layer),
+            self.shared.mtp_kv_layer.as_ref(),
             dma_stream,
             done_event,
         )
@@ -395,10 +414,10 @@ impl ModelRunner for Mistral5Rank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        self.dsa_kv.prefetch_block_from_host_async(
+        self.shared.dsa_kv.prefetch_block_from_host_async(
             src_host_buf,
             block_id,
-            self.mtp.as_ref().map(|m| &m.kv_layer),
+            self.shared.mtp_kv_layer.as_ref(),
             dma_stream,
             done_event,
         )
@@ -406,7 +425,7 @@ impl ModelRunner for Mistral5Rank {
 
     #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
-        self.gdn_pool.host_bytes_per_slot()
+        self.shared.gdn_pool.host_bytes_per_slot()
     }
 
     fn evict_gdn_slot_to_host_async(
@@ -416,7 +435,8 @@ impl ModelRunner for Mistral5Rank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        self.gdn_pool
+        self.shared
+            .gdn_pool
             .evict_slot_to_host_async(slot, dst_host_buf, dma_stream, done_event)
     }
 
@@ -427,8 +447,12 @@ impl ModelRunner for Mistral5Rank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        self.gdn_pool
-            .prefetch_slot_from_host_async(src_host_buf, slot, dma_stream, done_event)
+        self.shared.gdn_pool.prefetch_slot_from_host_async(
+            src_host_buf,
+            slot,
+            dma_stream,
+            done_event,
+        )
     }
 
     #[inline]
@@ -445,12 +469,13 @@ impl ModelRunner for Mistral5Rank {
     ) -> Result<Option<Vec<f32>>> {
         self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
-        self.forward_backbone(sess, comm, dims, None, None, stream)?;
+        self.exec_view()
+            .forward_backbone(sess, comm, dims, None, None, stream)?;
         let hidden = read_fp16_hidden_f32(
             &self.scratch.d_hidden,
             dims.num_tokens as usize,
-            self.ctx.hidden_size as usize,
-            self.ctx.rank,
+            self.shared.ctx.hidden_size as usize,
+            self.shared.ctx.rank,
             stream,
         )?;
         Ok(Some(hidden))
@@ -470,20 +495,20 @@ impl ModelRunner for Mistral5Rank {
         }
         let step = build_dummy_embed_step(
             token_ids,
-            self.dsa_kv.virtual_dummy_block,
-            self.dsa_kv.block_size,
-            self.gdn_pool.dummy_slot,
+            self.shared.dsa_kv.virtual_dummy_block,
+            self.shared.dsa_kv.block_size,
+            self.shared.gdn_pool.dummy_slot,
         )?;
         let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
             return Ok(None);
         };
-        if self.ctx.rank != 0 {
+        if self.shared.ctx.rank != 0 {
             return Ok(Some(Vec::new()));
         }
         Ok(Some(pool_and_normalize(
             &hidden,
             token_ids.len(),
-            self.ctx.hidden_size as usize,
+            self.shared.ctx.hidden_size as usize,
             pooling,
             dimensions,
         )))
@@ -491,13 +516,127 @@ impl ModelRunner for Mistral5Rank {
 
     fn warmup_comm(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         comm: Option<&Comm>,
-        _stream: OnecatStream,
+        stream: OnecatStream,
     ) -> Result<()> {
         if self.lm_head.is_sharded() || self.mtp.is_some() {
             let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
         }
+        let sh = &self.shared;
+        let tp = sh.ctx.tp_size;
+        let Some(comm_ref) = comm.filter(|_| tp > 1) else {
+            return Ok(());
+        };
+        let latent_dim = sh.moe_latent_dim.max(0) as usize;
+        let latent_local = sh.moe_latent_local.max(0) as usize;
+        let hidden = sh.ctx.hidden_size.max(0) as usize;
+        let per_layer_bytes = latent_dim.saturating_mul(hidden).saturating_mul(2);
+        let moe_count = sh
+            .weights
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.ffn, Mistral5FfnWeights::LatentMoE(_)))
+            .count()
+            + usize::from(sh.weights.mtp.is_some());
+        if per_layer_bytes == 0 || moe_count == 0 {
+            return Ok(());
+        }
+        // Deterministic across all TP ranks (exact VRAM already reserved in `buffers.rs`).
+        let gather_one = |moe: &Mistral5LatentMoEWeights| -> Result<()> {
+            if moe.down_rep_cache.get().is_some() {
+                return Ok(());
+            }
+            if let LinearWeight::Fp16 { weight, n, k } = moe.down_proj
+                && (n as usize) == latent_local
+                && (k as usize) == hidden
+            {
+                let dst = sess.alloc_buffer(per_layer_bytes)?;
+                ops_comm::all_gather(
+                    comm_ref,
+                    weight,
+                    DeviceMutPtr::from_buf(&dst),
+                    latent_local * hidden,
+                    OnecatDtype::ONECAT_DTYPE_FP16,
+                    stream,
+                )?;
+                let down_gate_shared_m8 = if let LinearWeight::Fp16 {
+                    weight: sw1_w,
+                    n: sw1_n,
+                    k: sw1_k,
+                } = moe.shared_w1
+                    && sw1_k == (hidden as i32)
+                {
+                    pack_m8_triple(
+                        sess,
+                        DevicePtr::from_buf(&dst),
+                        latent_dim as i32,
+                        moe.gate_weight,
+                        sh.num_experts,
+                        sw1_w,
+                        sw1_n,
+                        hidden as i32,
+                        stream,
+                    )?
+                } else {
+                    None
+                };
+                let down_gate_m8 = if down_gate_shared_m8.is_none() {
+                    pack_m8_pair(
+                        sess,
+                        DevicePtr::from_buf(&dst),
+                        latent_dim as i32,
+                        moe.gate_weight,
+                        sh.num_experts,
+                        hidden as i32,
+                        stream,
+                    )?
+                } else {
+                    None
+                };
+                let rep_m8 = if down_gate_shared_m8.is_none() && down_gate_m8.is_none() {
+                    pack_m8_single(
+                        sess,
+                        DevicePtr::from_buf(&dst),
+                        latent_dim as i32,
+                        hidden as i32,
+                        stream,
+                    )?
+                } else {
+                    None
+                };
+                let _ = moe.down_rep_cache.set(DownProjRepCache {
+                    rep: dst,
+                    rep_m8,
+                    down_gate_m8,
+                    down_gate_shared_m8,
+                });
+            }
+            Ok(())
+        };
+        for block in &sh.weights.blocks {
+            if let Mistral5FfnWeights::LatentMoE(ref moe) = block.ffn {
+                gather_one(moe)?;
+            }
+        }
+        if let Some(ref mtp_w) = sh.weights.mtp {
+            gather_one(&mtp_w.moe)?;
+        }
+        ops_mem::stream_sync(stream)?;
         Ok(())
+    }
+
+    fn create_prefill_lane_runner(
+        &self,
+        lane_sess: &Session,
+        max_chunk_tokens: usize,
+        stream: OnecatStream,
+    ) -> Result<Option<Box<dyn PrefillLaneRunner>>> {
+        Ok(Some(Box::new(Mistral5PrefillLaneRunner::new(
+            lane_sess,
+            Arc::clone(&self.shared),
+            max_chunk_tokens,
+            stream,
+        )?)))
     }
 }

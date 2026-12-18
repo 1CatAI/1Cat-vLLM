@@ -2,15 +2,21 @@
 // 1Cat-vLLM 2.3.0 — Shared types, block topology & runtime state structs for Mistral 5 (NemoChonk).
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
+use std::sync::{Arc, OnceLock};
+
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceBuffer, DevicePtr, OnecatKvCodec, PinnedBuf};
+use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, PinnedBuf};
 use onecat_weights::WeightArena;
+
+use onecat_plan::ModelConfig;
 
 use crate::LinearWeight;
 use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SpecGpuTimer, StepDeviceStaging, UnifiedLmHead,
     VocabParallelEmbed,
 };
+
+use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
 
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
 /// following FFN (`-`=Dense at `i+1`, `E`=Shortcut LatentMoE folded into checkpoint `layers.{i}`).
@@ -89,10 +95,10 @@ pub(super) struct WideResLogits {
 
 /// GPU-resident weights for one Gated DeltaProduct (GDP) linear-attention mixer.
 pub(super) struct Mistral5GdpWeights {
-    /// Fused `[q_dim + k_dim + v_dim + out_dim, hidden_size]` FP16 projection (column-sharded).
+    /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` FP16 projection.
     pub(super) wqkv_gate: DeviceBuffer,
-    /// Fused `[local_v_heads + local_v_heads * rank, hidden_size]` FP16 projection.
-    pub(super) w_decay_beta: DeviceBuffer,
+    /// Optional exact-FP16 M8-packed `wqkv_gate` for `1 <= M <= 8` decode/verify.
+    pub(super) wqkv_gate_m8: Option<PackedFp16M8>,
     /// Fused `[conv_dim_local, conv_kernel]` FP16 causal conv1d filter.
     pub(super) conv1d_weight: DeviceBuffer,
     /// Optional `[conv_dim_local]` FP16 conv1d bias (null if absent).
@@ -105,6 +111,8 @@ pub(super) struct Mistral5GdpWeights {
     pub(super) o_norm: DevicePtr,
     /// `[hidden_size, local_out_dim]` row-sharded output projection.
     pub(super) o_proj: LinearWeight,
+    /// Optional exact-FP16 M8-packed `o_proj` for `1 <= M <= 8` decode/verify.
+    pub(super) o_proj_m8: Option<PackedFp16M8>,
 }
 
 /// GPU-resident weights for one 4-head NoPE DSA lightning indexer (replicated across TP/DCP).
@@ -112,6 +120,7 @@ pub(super) struct Mistral5DsaIndexerWeights {
     pub(super) q_input_norm_w: DevicePtr,
     pub(super) q_input_norm_b: DevicePtr,
     pub(super) wq_b: LinearWeight,
+    pub(super) wq_b_m8: Option<PackedFp16M8>,
     /// Fused `[idx_head_dim + idx_heads, hidden_size]` FP16 `[wk; weights_proj]`.
     pub(super) wk_weights_proj: DeviceBuffer,
     pub(super) k_norm_w: DevicePtr,
@@ -122,8 +131,11 @@ pub(super) struct Mistral5DsaIndexerWeights {
 pub(super) struct Mistral5DsaWeights {
     /// Fused `[local_q_heads * head_dim + 2 * head_dim, hidden_size]` FP16 `[wq; wk; wv]`.
     pub(super) wqkv: DeviceBuffer,
+    /// Optional 4-way exact-FP16 M8-packed `[wq, wkv, idx_wk, idx_wproj]` split projection (`M<=8`).
+    pub(super) wqkv_idx_m8: Option<PackedDsaFusedM8>,
     /// `[hidden_size, local_q_heads * head_dim]` row-sharded output projection.
     pub(super) o_proj: LinearWeight,
+    pub(super) o_proj_m8: Option<PackedFp16M8>,
     pub(super) indexer: Mistral5DsaIndexerWeights,
 }
 
@@ -134,7 +146,19 @@ pub(super) enum Mistral5MixerWeights {
 
 pub(super) struct Mistral5DenseFfnWeights {
     pub(super) w1: LinearWeight,
+    pub(super) w1_m8: Option<PackedFp16M8>,
     pub(super) w2: LinearWeight,
+    pub(super) w2_m8: Option<PackedFp16M8>,
+}
+
+/// TP-replicated `down_proj` FP16 weight + exact-FP16 M8-packed copies initialized once in
+/// `warmup_comm` (lock-free atomic read on every MoE decode/verify step).
+pub(super) struct DownProjRepCache {
+    pub(super) rep: DeviceBuffer,
+    pub(super) rep_m8: Option<PackedFp16M8>,
+    pub(super) down_gate_m8: Option<PackedFp16M8>,
+    /// Optional 3-way N-split dual-A `[down_proj_rep, gate (FP32), shared_w1 (ClampedRelu2)]` M8.
+    pub(super) down_gate_shared_m8: Option<PackedFp16M8>,
 }
 
 /// GPU-resident weights for one Shortcut LatentMoE (512E MXFP4/NVFP4 + Clamped-ReLU2 shared expert).
@@ -145,16 +169,27 @@ pub(super) struct Mistral5LatentMoEWeights {
     pub(super) shortcut_norm: DevicePtr,
     /// `[num_experts, hidden_size]` FP16 replicated router gate weight.
     pub(super) gate_weight: DevicePtr,
+    /// Optional exact-FP16 M8-packed `gate_weight` (`out_fp32`) for `1 <= M <= 8`.
+    pub(super) gate_m8: Option<PackedFp16M8>,
     /// Optional `[num_experts]` FP32 load-balancing router biases (score space).
     pub(super) router_biases: DevicePtr,
     /// `[latent_local, hidden_size]` column-sharded down-projection.
     pub(super) down_proj: LinearWeight,
+    /// TP-replicated `down_proj` + fused `[down_proj_rep (FP16), gate (FP32)]` M8 cache populated
+    /// once during `warmup_comm` before any concurrent Mini-PD Prefill Lane execution.
+    pub(super) down_rep_cache: OnceLock<DownProjRepCache>,
     /// `[latent_dim]` FP16 replicated latent RMSNorm weight.
     pub(super) routed_norm: DevicePtr,
     /// `[hidden_size, latent_local]` row-sharded up-projection (fused with `shared_w2` AllReduce).
     pub(super) up_proj: LinearWeight,
+    /// Optional exact-FP16 M8-packed `up_proj` (`beta=1.0`, strided A) for `1 <= M <= 8`.
+    pub(super) up_proj_m8: Option<PackedFp16M8>,
     pub(super) shared_w1: LinearWeight,
+    pub(super) shared_w1_m8: Option<PackedFp16M8>,
     pub(super) shared_w2: LinearWeight,
+    pub(super) shared_w2_m8: Option<PackedFp16M8>,
+    /// Optional K-concatenated `[shared_w2, up_proj, zero_pad]` M8 weight for single-launch `1<=M<=8`.
+    pub(super) shared_up_m8: Option<PackedFp16M8>,
     /// QPN-prepacked routed expert matrices (`scale_mode`: 0=MXFP4, 1=NVFP4).
     pub(super) w1_qcodes: DevicePtr,
     pub(super) w1_qscales: DevicePtr,
@@ -189,6 +224,7 @@ pub(super) struct Mistral5MtpWeights {
     pub(super) norm_h: DevicePtr,
     pub(super) norm: DevicePtr,
     pub(super) eh_proj: LinearWeight,
+    pub(super) eh_proj_m8: Option<PackedFp16M8>,
     pub(super) attn_norm: DevicePtr,
     pub(super) dsa: Mistral5DsaWeights,
     pub(super) ffn_norm: DevicePtr,
@@ -202,6 +238,7 @@ pub(super) struct Mistral5Weights {
     pub(super) wide_readout_logit: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) lm_head_weight: LmHeadWeight,
+    pub(super) lm_head_m8: Option<PackedFp16M8>,
     pub(super) lm_head_sharded: bool,
     pub(super) vocab_local: i32,
     pub(super) vocab_offset: i32,
@@ -245,16 +282,13 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_update: DeviceBuffer,
     pub(super) d_update_tmp: DeviceBuffer,
     pub(super) d_qkv_gate: DeviceBuffer,
-    pub(super) d_decay_beta: DeviceBuffer,
     pub(super) d_conv_scratch: DeviceBuffer,
     pub(super) d_gdp_out: DeviceBuffer,
     pub(super) d_o_f32: DeviceBuffer,
     pub(super) d_dsa_qkv: DeviceBuffer,
     pub(super) d_dsa_q_ag: DeviceBuffer,
     pub(super) d_dsa_out_local: DeviceBuffer,
-    pub(super) d_dsa_lse_local: DeviceBuffer,
     pub(super) d_dsa_out_ag: DeviceBuffer,
-    pub(super) d_dsa_lse_ag: DeviceBuffer,
     pub(super) d_dsa_out: DeviceBuffer,
     pub(super) d_idx_q_in: DeviceBuffer,
     pub(super) d_idx_q: DeviceBuffer,
@@ -280,12 +314,88 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_workspace: DeviceBuffer,
 }
 
-/// Built-in 1-layer sequential MTP3 (`depth=3`) runtime state & staging buffers.
+/// Geometry inputs for allocating either Main Path or Mini-PD Prefill Lane `Mistral5Scratch`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Mistral5ScratchCfg {
+    pub(super) tp: usize,
+    pub(super) dcp: usize,
+    pub(super) max_tokens: usize,
+    pub(super) max_batch: usize,
+    pub(super) max_bt: usize,
+    pub(super) idx_stride: usize,
+    pub(super) gdp_conv_dim: usize,
+    pub(super) hidden_size: usize,
+    pub(super) wide_streams: usize,
+    pub(super) local_q_heads: usize,
+    pub(super) local_kv_heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) local_v_heads: usize,
+    pub(super) gdp_v_dim: usize,
+    pub(super) gdp_rank: usize,
+    pub(super) dsa_heads: usize,
+    pub(super) dsa_head_dim: usize,
+    pub(super) dsa_topk: usize,
+    pub(super) num_experts: usize,
+    pub(super) top_k: usize,
+    pub(super) moe_latent_dim: usize,
+    pub(super) moe_latent_local: usize,
+    pub(super) moe_inter_local: usize,
+    pub(super) ffn_inter_local: usize,
+}
+
+impl Mistral5ScratchCfg {
+    pub(super) fn from_model_cfg(
+        cfg: &ModelConfig,
+        dims: [usize; 7],
+        local_kv_heads: usize,
+    ) -> Self {
+        let [
+            tp,
+            dcp,
+            max_tokens,
+            max_batch,
+            max_bt,
+            idx_stride,
+            gdp_conv_dim,
+        ] = dims;
+        Self {
+            tp,
+            dcp,
+            max_tokens,
+            max_batch,
+            max_bt,
+            idx_stride,
+            gdp_conv_dim,
+            hidden_size: cfg.hidden_size.max(1),
+            wide_streams: cfg.wide_residual_streams.max(1),
+            local_q_heads: (cfg.num_attention_heads / tp).max(1),
+            local_kv_heads,
+            head_dim: cfg.head_dim.max(1),
+            local_v_heads: (cfg.linear_num_value_heads / tp).max(1),
+            gdp_v_dim: cfg.linear_value_head_dim.max(1),
+            gdp_rank: cfg.gdp_householder_rank.max(1),
+            dsa_heads: cfg.dsa_num_heads.max(1),
+            dsa_head_dim: cfg.dsa_head_dim.max(64),
+            dsa_topk: cfg.dsa_topk.max(1),
+            num_experts: cfg.num_experts.max(1),
+            top_k: cfg.num_experts_per_tok.max(1),
+            moe_latent_dim: cfg.moe_latent_dim.max(1),
+            moe_latent_local: (cfg.moe_latent_dim.max(1) / tp).max(1),
+            moe_inter_local: (cfg.moe_intermediate_size / tp).max(1),
+            ffn_inter_local: (cfg.intermediate_size / tp)
+                .max(cfg.shared_expert_intermediate_size / tp)
+                .max(1),
+        }
+    }
+}
+
+/// Built-in 1-layer sequential MTP3 (`depth=3`) Main-Path runtime state & staging buffers.
+/// The shared FP16 KV + INT8 indexer layer lives in `Mistral5Shared::mtp_kv_layer` so Main Path
+/// and Same-GPU Mini-PD Prefill Lane populate disjoint positions safely in parallel.
 pub(super) struct Mistral5MtpState {
     pub(super) steps: usize,
     pub(super) max_batch: usize,
     pub(super) capture_k: usize,
-    pub(super) kv_layer: Mistral5DsaKvLayer,
     /// `[max_mtp_slots, hidden_size]` FP16 last committed target hidden states.
     pub(super) d_hidden_slots: DeviceBuffer,
     /// `[max_mtp_slots]` INT32 pre-computed `draft_0` token IDs per sequence slot.
@@ -302,35 +412,34 @@ pub(super) struct Mistral5MtpState {
     /// `[max_batch * (K + 1), hidden_size]` FP16 saved target verify post-norm hidden states.
     pub(super) d_verify_hidden: DeviceBuffer,
     pub(super) d_draft_tokens_in: DeviceBuffer,
-    pub(super) d_draft_tokens_out: DeviceBuffer,
-    pub(super) h_draft_tokens_out: PinnedBuf<i32>,
-    pub(super) d_verify_tokens_out: DeviceBuffer,
-    pub(super) h_verify_tokens_out: PinnedBuf<i32>,
+    /// Contiguous `[draft_out_cap + verify_out_cap]` INT32 output buffer matching
+    /// `onecat_mtp_greedy_prep_sync` layout (`[0..draft_out_cap]` drafts, `[draft_out_cap..]` verify).
+    pub(super) draft_out_cap: usize,
+    pub(super) d_round_out: DeviceBuffer,
+    pub(super) h_round_out: PinnedBuf<i32>,
     pub(super) d_round_meta: DeviceBuffer,
     pub(super) h_round_meta: PinnedBuf<i32>,
     pub(super) d_sync_meta: DeviceBuffer,
     pub(super) h_sync_meta: PinnedBuf<i32>,
+    pub(super) verify_lm_done_ev: Event,
+    pub(super) verify_done_ev: Event,
     pub(super) sync_launched_in_round: bool,
 }
 
-/// Full rank-local Mistral 5 (`NemoChonk`) execution engine implementing `ModelRunner`.
-pub struct Mistral5Rank {
+/// Thread-safe read-only weights, KV arenas & GDP pool shared between `Mistral5Rank` (Main Path)
+/// and `Mistral5PrefillLaneRunner` (Same-GPU Mini-PD Prefill Lane) via `Arc<Mistral5Shared>`.
+pub(super) struct Mistral5Shared {
     pub(super) ctx: ModelContext,
     pub(super) weights: Mistral5Weights,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) dsa_kv: Mistral5DsaKvPool,
-    pub(super) lm_head: UnifiedLmHead,
-    pub(super) step_io: StepDeviceStaging,
-    pub(super) scratch: Mistral5Scratch,
-    pub(super) mtp: Option<Mistral5MtpState>,
-    pub(super) spec_timer: SpecGpuTimer,
-
-    // Geometry constants
+    pub(super) mtp_kv_layer: Option<Mistral5DsaKvLayer>,
     pub(super) num_gdp_layers: usize,
     pub(super) num_dsa_layers: usize,
     pub(super) dcp_size: usize,
     pub(super) dcp_rank: usize,
     pub(super) local_q_heads: i32,
+    pub(super) local_kv_heads: usize,
     pub(super) head_dim: i32,
     pub(super) local_k_heads: i32,
     pub(super) local_v_heads: i32,
@@ -355,11 +464,78 @@ pub struct Mistral5Rank {
     pub(super) dsa_head_dim: i32,
     pub(super) dsa_norm_eps: f32,
     pub(super) graph_max_kv_len: i32,
+    pub(super) max_blocks_per_seq_cap: usize,
+    pub(super) idx_score_stride: usize,
+}
+
+impl Mistral5Shared {
+    pub(super) fn scratch_cfg(&self, max_tokens: usize, max_batch: usize) -> Mistral5ScratchCfg {
+        Mistral5ScratchCfg {
+            tp: self.ctx.tp_size.max(1),
+            dcp: self.dcp_size.max(1),
+            max_tokens,
+            max_batch,
+            max_bt: self.max_blocks_per_seq_cap,
+            idx_stride: self.idx_score_stride,
+            gdp_conv_dim: self.gdp_conv_dim_local.max(1) as usize,
+            hidden_size: self.ctx.hidden_size.max(1) as usize,
+            wide_streams: self.wide_streams.max(1) as usize,
+            local_q_heads: self.local_q_heads.max(1) as usize,
+            local_kv_heads: self.local_kv_heads.max(1),
+            head_dim: self.head_dim.max(1) as usize,
+            local_v_heads: self.local_v_heads.max(1) as usize,
+            gdp_v_dim: self.gdp_v_dim.max(1) as usize,
+            gdp_rank: self.gdp_rank.max(1) as usize,
+            dsa_heads: self.dsa_heads.max(1) as usize,
+            dsa_head_dim: self.dsa_head_dim.max(64) as usize,
+            dsa_topk: self.dsa_topk.max(1) as usize,
+            num_experts: self.num_experts.max(1) as usize,
+            top_k: self.top_k.max(1) as usize,
+            moe_latent_dim: self.moe_latent_dim.max(1) as usize,
+            moe_latent_local: self.moe_latent_local.max(1) as usize,
+            moe_inter_local: self.moe_inter_local.max(1) as usize,
+            ffn_inter_local: self.dense_inter_local.max(self.shared_inter_local).max(1) as usize,
+        }
+    }
+}
+
+/// Zero-copy borrowed execution view uniting shared weights/arenas with per-lane private scratch
+/// (`Mistral5Rank` sets `allow_fused_1stage_ar = true`; `Mistral5PrefillLaneRunner` sets `false`).
+pub(super) struct Mistral5ExecView<'a> {
+    pub(super) shared: &'a Mistral5Shared,
+    pub(super) scratch: &'a Mistral5Scratch,
+    pub(super) step_io: &'a StepDeviceStaging,
+    pub(super) d_gdn_state_slots: &'a DeviceBuffer,
+    pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
+    pub(super) allow_fused_1stage_ar: bool,
+}
+
+/// Full rank-local Mistral 5 (`NemoChonk`) execution engine implementing `ModelRunner`.
+pub struct Mistral5Rank {
+    pub(super) shared: Arc<Mistral5Shared>,
+    pub(super) lm_head: UnifiedLmHead,
+    pub(super) step_io: StepDeviceStaging,
+    pub(super) scratch: Mistral5Scratch,
+    pub(super) mtp: Option<Mistral5MtpState>,
+    pub(super) spec_timer: SpecGpuTimer,
     pub(super) max_step_tokens: usize,
     pub(super) max_batch: usize,
-
     // Physical GDN/GDP state slot staging (decoupled logical -> physical mapping)
     pub(super) d_gdn_state_slots: DeviceBuffer,
     pub(super) h_gdn_state_slots: PinnedBuf<i32>,
     pub(super) d_verify_out_gdn_slots: DeviceBuffer,
+}
+
+impl Mistral5Rank {
+    #[inline]
+    pub(super) fn exec_view(&self) -> Mistral5ExecView<'_> {
+        Mistral5ExecView {
+            shared: &self.shared,
+            scratch: &self.scratch,
+            step_io: &self.step_io,
+            d_gdn_state_slots: &self.d_gdn_state_slots,
+            d_embed_local_ids: None,
+            allow_fused_1stage_ar: true,
+        }
+    }
 }

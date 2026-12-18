@@ -8,6 +8,7 @@ use super::buffers::{
     DsaKvLayoutArgs, compute_dsa_kv_block_layout, compute_idx_score_stride,
     dcp_virtual_to_phys_block, dsa_kv_per_block_bytes, resolve_dsa_kv_codec,
 };
+use super::m8_pack::pick_m8_geom;
 use super::types::build_mistral5_blocks;
 
 const OFFICIAL_NEMOCHONK_PATTERN: &str =
@@ -268,4 +269,30 @@ fn dcp_ownership_and_idx_score_stride_invariants() {
             assert!(stride >= max_kv / dcp_sz);
         }
     }
+}
+
+#[test]
+fn m8_packed_geom_covers_all_mistral5_tp4_trunk_and_lm_head_shapes() {
+    // Very wide N >= 16384 (LM-Head): Tile=32, Warps=8.
+    assert_eq!(pick_m8_geom(65_536, 3072), Some((32, 8)));
+    // Trunk N > 1024 with K%256==0 (1-wave 80..290 CTAs): Tile=16, Warps=8.
+    assert_eq!(pick_m8_geom(4640, 3072), Some((16, 8)));
+    assert_eq!(pick_m8_geom(4752, 3072), Some((16, 8)));
+    assert_eq!(pick_m8_geom(4096, 3072), Some((16, 8)));
+    assert_eq!(pick_m8_geom(3072, 3072), Some((16, 8)));
+    assert_eq!(pick_m8_geom(3072, 4096), Some((16, 8)));
+    assert_eq!(pick_m8_geom(3072, 6144), Some((16, 8)));
+    assert_eq!(pick_m8_geom(1680, 3072), Some((16, 8)));
+    assert_eq!(pick_m8_geom(1280, 3072), Some((16, 8)));
+    assert_eq!(pick_m8_geom(3072, 768), Some((16, 8)));
+    assert_eq!(pick_m8_geom(3072, 1024), Some((16, 8)));
+    assert_eq!(pick_m8_geom(3072, 1280), Some((16, 8)));
+    // Small N <= 1024 with K%512==0 (shared_w1 128 CTAs, down_proj_rep 96, idx wq_b 64): (8, 8).
+    assert_eq!(pick_m8_geom(1024, 3072), Some((8, 8)));
+    assert_eq!(pick_m8_geom(768, 3072), Some((8, 8)));
+    assert_eq!(pick_m8_geom(512, 3072), Some((8, 8)));
+    // Narrow-K fallbacks: GDP o_proj [3072, 384] -> (32, 8), unfused up_proj [3072, 192] -> (32, 4).
+    assert_eq!(pick_m8_geom(3072, 384), Some((32, 8)));
+    assert_eq!(pick_m8_geom(3072, 192), Some((32, 4)));
+    assert_eq!(pick_m8_geom(0, 3072), None);
 }

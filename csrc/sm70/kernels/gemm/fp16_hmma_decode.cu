@@ -10,14 +10,62 @@ using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::warp_reduce_sum;
 using onecat::sm70::fp16_detail::dot8_u4_f32;
+using onecat::sm70::fp16_detail::ensure_max_shared_carveout;
+using onecat::sm70::fp16_detail::fp16_mma_m8n8k4_rc;
+using onecat::sm70::fp16_detail::hmma_k16_smem_step;
+using onecat::sm70::fp16_detail::launch_fp16_bk64_n32_m8_splitk;
 using onecat::sm70::fp16_detail::write_gemv_elem;
+
+__device__ __forceinline__ float dot8_u4_u4_f32(uint4 wv, uint4 av) {
+  const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
+  const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
+  const float2 w45 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
+  const float2 w67 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
+  return dot8_u4_f32(av, w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                     w67.y);
+}
+
+__device__ __forceinline__ float gemv_m1_prefetch_dot(
+    const uint4* __restrict__ b_vec, const uint4* __restrict__ a_vec,
+    int start, int stride, int k_vec) {
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  int kv = start;
+  for (; kv + 3 * stride < k_vec; kv += 4 * stride) {
+    const uint4 wv0 = __ldcs(b_vec + kv);
+    const uint4 wv1 = __ldcs(b_vec + kv + stride);
+    const uint4 wv2 = __ldcs(b_vec + kv + 2 * stride);
+    const uint4 wv3 = __ldcs(b_vec + kv + 3 * stride);
+    const uint4 av0 = __ldg(a_vec + kv);
+    const uint4 av1 = __ldg(a_vec + kv + stride);
+    acc0 += dot8_u4_u4_f32(wv0, av0);
+    acc1 += dot8_u4_u4_f32(wv1, av1);
+    const uint4 av2 = __ldg(a_vec + kv + 2 * stride);
+    const uint4 av3 = __ldg(a_vec + kv + 3 * stride);
+    acc0 += dot8_u4_u4_f32(wv2, av2);
+    acc1 += dot8_u4_u4_f32(wv3, av3);
+  }
+  if (kv + stride < k_vec) {
+    const uint4 wv0 = __ldcs(b_vec + kv);
+    const uint4 wv1 = __ldcs(b_vec + kv + stride);
+    const uint4 av0 = __ldg(a_vec + kv);
+    const uint4 av1 = __ldg(a_vec + kv + stride);
+    acc0 += dot8_u4_u4_f32(wv0, av0);
+    acc1 += dot8_u4_u4_f32(wv1, av1);
+    kv += 2 * stride;
+  }
+  if (kv < k_vec) {
+    acc0 += dot8_u4_u4_f32(__ldcs(b_vec + kv), __ldg(a_vec + kv));
+  }
+  return acc0 + acc1;
+}
 
 // Warp-cooperative vectorized float4 (8xFP16) skinny GEMV for M <= 8.
 // Reads each weight row ONCE across all M tokens with 512B coalesced warp
 // loads. Explicit scalar accumulators guarantee zero local memory spill (lmem
 // == 0).
 template <int MaxM, bool OutFp32>
-__global__ __launch_bounds__(128, 4) void fp16_gemv_skinny_sm70_kernel(
+__global__ __launch_bounds__(128, (MaxM == 1 ? 8 : 4)) void fp16_gemv_skinny_sm70_kernel(
     const half* __restrict__ a, const half* __restrict__ b,
     const half* __restrict__ bias, void* __restrict__ c, int m, int n, int k,
     float alpha, float beta) {
@@ -43,62 +91,73 @@ __global__ __launch_bounds__(128, 4) void fp16_gemv_skinny_sm70_kernel(
   float acc6 = 0.0f;
   float acc7 = 0.0f;
 
-  for (int kv = lane; kv < k_vec; kv += 32) {
-    const uint4 wv = __ldcs(b_vec + kv);
-    const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
-    const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
-    const float2 w45 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
-    const float2 w67 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
+  if constexpr (MaxM == 1) {
+    acc0 = gemv_m1_prefetch_dot(b_vec, a_vec, lane, 32, k_vec);
+  } else {
+    for (int kv = lane; kv < k_vec; kv += 32) {
+      const uint4 wv = __ldcs(b_vec + kv);
+      const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
+      const float2 w45 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
+      const float2 w67 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
 
-    acc0 += dot8_u4_f32(__ldg(a_vec + kv), w01.x, w01.y, w23.x, w23.y, w45.x,
-                        w45.y, w67.x, w67.y);
-    if constexpr (MaxM >= 2) {
-      if (1 < m) {
-        acc1 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(1) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      acc0 += dot8_u4_f32(__ldg(a_vec + kv), w01.x, w01.y, w23.x, w23.y, w45.x,
+                          w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 2) {
+        if (1 < m) {
+          acc1 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(1) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 3) {
-      if (2 < m) {
-        acc2 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(2) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 3) {
+        if (2 < m) {
+          acc2 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(2) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 4) {
-      if (3 < m) {
-        acc3 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(3) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 4) {
+        if (3 < m) {
+          acc3 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(3) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 5) {
-      if (4 < m) {
-        acc4 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(4) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 5) {
+        if (4 < m) {
+          acc4 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(4) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 6) {
-      if (5 < m) {
-        acc5 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(5) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 6) {
+        if (5 < m) {
+          acc5 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(5) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 7) {
-      if (6 < m) {
-        acc6 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(6) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 7) {
+        if (6 < m) {
+          acc6 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(6) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 8) {
-      if (7 < m) {
-        acc7 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(7) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 8) {
+        if (7 < m) {
+          acc7 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(7) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
     }
   }
@@ -178,9 +237,8 @@ __global__ __launch_bounds__(128, 4) void fp16_gemv_skinny_sm70_kernel(
 template <int MaxM, int kWarps, bool OutFp32>
 __global__ __launch_bounds__(
     kWarps * 32,
-    (kWarps <= 8
-         ? 4
-         : 2)) void fp16_gemv_tiny_n_sm70_kernel(const half* __restrict__ a,
+    (kWarps == 4 && MaxM == 1) ? 8 : ((kWarps <= 8) ? 4 : 2)) void
+fp16_gemv_tiny_n_sm70_kernel(const half* __restrict__ a,
                                                  const half* __restrict__ b,
                                                  const half* __restrict__ bias,
                                                  void* __restrict__ c, int m,
@@ -211,62 +269,73 @@ __global__ __launch_bounds__(
   float acc7 = 0.0f;
 
   constexpr int kStride = kWarps * 32;
-  for (int kv = tid; kv < k_vec; kv += kStride) {
-    const uint4 wv = __ldcs(b_vec + kv);
-    const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
-    const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
-    const float2 w45 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
-    const float2 w67 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
+  if constexpr (MaxM == 1) {
+    acc0 = gemv_m1_prefetch_dot(b_vec, a_vec, tid, kStride, k_vec);
+  } else {
+    for (int kv = tid; kv < k_vec; kv += kStride) {
+      const uint4 wv = __ldcs(b_vec + kv);
+      const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
+      const float2 w45 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
+      const float2 w67 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
 
-    acc0 += dot8_u4_f32(__ldg(a_vec + kv), w01.x, w01.y, w23.x, w23.y, w45.x,
-                        w45.y, w67.x, w67.y);
-    if constexpr (MaxM >= 2) {
-      if (1 < m) {
-        acc1 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(1) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      acc0 += dot8_u4_f32(__ldg(a_vec + kv), w01.x, w01.y, w23.x, w23.y, w45.x,
+                          w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 2) {
+        if (1 < m) {
+          acc1 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(1) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 3) {
-      if (2 < m) {
-        acc2 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(2) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 3) {
+        if (2 < m) {
+          acc2 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(2) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 4) {
-      if (3 < m) {
-        acc3 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(3) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 4) {
+        if (3 < m) {
+          acc3 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(3) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 5) {
-      if (4 < m) {
-        acc4 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(4) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 5) {
+        if (4 < m) {
+          acc4 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(4) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 6) {
-      if (5 < m) {
-        acc5 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(5) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 6) {
+        if (5 < m) {
+          acc5 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(5) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 7) {
-      if (6 < m) {
-        acc6 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(6) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 7) {
+        if (6 < m) {
+          acc6 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(6) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
-    }
-    if constexpr (MaxM >= 8) {
-      if (7 < m) {
-        acc7 +=
-            dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(7) * k_vec + kv),
-                        w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+      if constexpr (MaxM >= 8) {
+        if (7 < m) {
+          acc7 +=
+              dot8_u4_f32(__ldg(a_vec + static_cast<size_t>(7) * k_vec + kv),
+                          w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x,
+                          w67.y);
+        }
       }
     }
   }
@@ -551,26 +620,6 @@ __global__ __launch_bounds__(256, 4) void fp16_gemv_tiny_nm8_sm70_kernel(
   }
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-__device__ __forceinline__ void fp16_mma_m8n8k4_rc(
-    float& c0, float& c1, float& c2, float& c3, float& c4, float& c5, float& c6,
-    float& c7, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
-      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3), "+f"(c4), "+f"(c5), "+f"(c6),
-        "+f"(c7)
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-}
-#else
-__device__ __forceinline__ void fp16_mma_m8n8k4_rc(float&, float&, float&,
-                                                   float&, float&, float&,
-                                                   float&, float&, uint32_t,
-                                                   uint32_t, uint32_t,
-                                                   uint32_t) {}
-#endif
-
 // Volta HMMA884 TensorCore tiny-N batched decode kernel (M=9..256, N<=64, N%8==0,
 // K%512==0, e.g. GDN in_proj_ba N=24, K=5120, M=20/40). Splits K across both
 // 32 intra-CTA warp-quads and `gridDim.z` CTAs (75 CTAs on 80 SMs at C=8!),
@@ -724,6 +773,310 @@ __global__ __launch_bounds__(256, 4) void fp16_hmma_tiny_n_sm70_kernel(
   }
 }
 
+// Coalesced 256B-burst BK=128 (with exact K%128==64 tail), TileN=16, M<=8
+// Volta HMMA884 FP32-accum decode/verify kernel (128 threads = 4 warps/CTA)
+// with optional deterministic per-session Split-K (`kSplitK`). XOR-swizzled
+// SMEM (zero bank conflicts on STS.128 & LDS.128), unioned epilogue (exact
+// 12,288 B -> 6-8 CTAs/SM = 24-32 warps/SM w/ MaxShared), stack=0B, lmem=0B.
+template <bool kSplitK>
+__global__ __launch_bounds__(128, 4) void fp16_bk128_n16_m8_splitk_kernel(
+    const half* __restrict__ a, const half* __restrict__ b,
+    half* __restrict__ c, float* __restrict__ splitk_partial,
+    unsigned int* __restrict__ splitk_done, int m, int n, int k, float alpha,
+    float beta) {
+  // 12,288 B (768 uint4): [0..255] sb0, [256..511] sb1, [512..639] sa0,
+  // [640..767] sa1. Epilogue aliases sred[4][8][16] at [0..127] and
+  // s_last_flag at [128] after __syncthreads().
+  __shared__ __align__(16) uint4 smem_u4[768];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int tile = static_cast<int>(blockIdx.x);
+  const int kz = kSplitK ? static_cast<int>(blockIdx.z) : 0;
+  const int split_k = kSplitK ? static_cast<int>(gridDim.z) : 1;
+
+  const int total_128 = k >> 7;
+  const int st_begin = kSplitK ? ((total_128 * kz) / split_k) : 0;
+  const int st_end = kSplitK ? ((total_128 * (kz + 1)) / split_k) : total_128;
+  const int n_steps = st_end - st_begin;
+  const bool do_tail64 = ((k & 64) != 0) && (!kSplitK || (kz == split_k - 1));
+
+  const int b_r0 = tid >> 4;
+  const int b_u4 = tid & 15;
+  const int b_c8 = b_u4 << 3;
+  const int wr_b0 = (b_r0 << 4) | (b_u4 ^ b_r0);
+  const int wr_b1 = 128 + (wr_b0 ^ 4);
+
+  const int quad = (lane >> 2) & 3;
+  const int n_half = quad & 1;
+  const int q_split = quad >> 1;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int col = (n_half << 3) | r;
+  const int col_swz = r ^ (n_half << 2);
+  const int kw_u4 = ((warp << 1) | q_split) << 1;
+  const int rd_b0 = (col << 4) | (kw_u4 ^ col_swz);
+  const int rd_a0 = (r << 4) | (kw_u4 ^ r);
+
+  const size_t k_start = static_cast<size_t>(st_begin) * 128 + b_c8;
+  const half* b_ptr0 = b + static_cast<size_t>(tile * 16 + b_r0) * k + k_start;
+  const half* b_ptr1 = b_ptr0 + static_cast<size_t>(8) * k;
+  const half* a_ptr =
+      (b_r0 < m) ? (a + static_cast<size_t>(b_r0) * k + k_start) : nullptr;
+
+  if (a_ptr == nullptr) {
+    smem_u4[512 + wr_b0] = make_uint4(0u, 0u, 0u, 0u);
+    smem_u4[640 + wr_b0] = make_uint4(0u, 0u, 0u, 0u);
+  }
+  if (n_steps > 0) {
+    smem_u4[wr_b0] = __ldcs(reinterpret_cast<const uint4*>(b_ptr0));
+    smem_u4[wr_b1] = __ldcs(reinterpret_cast<const uint4*>(b_ptr1));
+    if (a_ptr != nullptr) {
+      smem_u4[512 + wr_b0] = __ldg(reinterpret_cast<const uint4*>(a_ptr));
+    }
+  }
+  __syncthreads();
+
+  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+  float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+  int sb_cur = 0;
+  int sa_cur = 512;
+
+  for (int st = 1; st < n_steps; ++st) {
+    b_ptr0 += 128;
+    b_ptr1 += 128;
+    const uint4 nb0 = __ldcs(reinterpret_cast<const uint4*>(b_ptr0));
+    const uint4 nb1 = __ldcs(reinterpret_cast<const uint4*>(b_ptr1));
+    uint4 na = make_uint4(0u, 0u, 0u, 0u);
+    if (a_ptr != nullptr) {
+      a_ptr += 128;
+      na = __ldg(reinterpret_cast<const uint4*>(a_ptr));
+    }
+    hmma_k16_smem_step(smem_u4, sb_cur, sa_cur, rd_b0, rd_a0, c0, c1, c2, c3,
+                       c4, c5, c6, c7);
+    const int sb_nxt = sb_cur ^ 256;
+    const int sa_nxt = sa_cur ^ 128;
+    smem_u4[sb_nxt + wr_b0] = nb0;
+    smem_u4[sb_nxt + wr_b1] = nb1;
+    if (a_ptr != nullptr) {
+      smem_u4[sa_nxt + wr_b0] = na;
+    }
+    __syncthreads();
+    sb_cur = sb_nxt;
+    sa_cur = sa_nxt;
+  }
+
+  if (n_steps > 0) {
+    hmma_k16_smem_step(smem_u4, sb_cur, sa_cur, rd_b0, rd_a0, c0, c1, c2, c3,
+                       c4, c5, c6, c7);
+  }
+
+  if (do_tail64) {
+    const int sb_t = sb_cur ^ 256;
+    const int sa_t = sa_cur ^ 128;
+    const size_t tail_step = (n_steps > 0) ? 128u : 0u;
+    if (b_u4 < 8) {
+      smem_u4[sb_t + wr_b0] =
+          __ldcs(reinterpret_cast<const uint4*>(b_ptr0 + tail_step));
+      smem_u4[sb_t + wr_b1] =
+          __ldcs(reinterpret_cast<const uint4*>(b_ptr1 + tail_step));
+      if (a_ptr != nullptr) {
+        smem_u4[sa_t + wr_b0] =
+            __ldg(reinterpret_cast<const uint4*>(a_ptr + tail_step));
+      }
+    }
+    __syncthreads();
+    if (warp < 2) {
+      hmma_k16_smem_step(smem_u4, sb_t, sa_t, rd_b0, rd_a0, c0, c1, c2, c3, c4,
+                         c5, c6, c7);
+    }
+  }
+
+  c0 += __shfl_xor_sync(0xFFFFFFFFu, c0, 8);
+  c1 += __shfl_xor_sync(0xFFFFFFFFu, c1, 8);
+  c2 += __shfl_xor_sync(0xFFFFFFFFu, c2, 8);
+  c3 += __shfl_xor_sync(0xFFFFFFFFu, c3, 8);
+  c4 += __shfl_xor_sync(0xFFFFFFFFu, c4, 8);
+  c5 += __shfl_xor_sync(0xFFFFFFFFu, c5, 8);
+  c6 += __shfl_xor_sync(0xFFFFFFFFu, c6, 8);
+  c7 += __shfl_xor_sync(0xFFFFFFFFu, c7, 8);
+
+  __syncthreads();
+  auto sred = reinterpret_cast<float (*)[8][16]>(smem_u4);
+  if (q_split == 0) {
+    const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int r_o = r_e | 2;
+    const int col0 = (n_half << 3) | (lane & 2);
+    sred[warp][r_e][col0 + 0] = c0;
+    sred[warp][r_e][col0 + 1] = c1;
+    sred[warp][r_o][col0 + 0] = c2;
+    sred[warp][r_o][col0 + 1] = c3;
+    sred[warp][r_e][col0 + 4] = c4;
+    sred[warp][r_e][col0 + 5] = c5;
+    sred[warp][r_o][col0 + 4] = c6;
+    sred[warp][r_o][col0 + 5] = c7;
+  }
+  __syncthreads();
+
+  const int elems = m * 16;
+  if constexpr (!kSplitK) {
+    if (tid < elems) {
+      const int rr = tid >> 4;
+      const int cc = tid & 15;
+      const float sum = (sred[0][rr][cc] + sred[1][rr][cc]) +
+                        (sred[2][rr][cc] + sred[3][rr][cc]);
+      const size_t out_idx =
+          static_cast<size_t>(rr) * n + static_cast<size_t>(tile) * 16 + cc;
+      float val = sum * alpha;
+      if (beta != 0.0f) {
+        val = fmaf(beta, __half2float(c[out_idx]), val);
+      }
+      c[out_idx] = __float2half_rn(val);
+    }
+  } else {
+    unsigned int* s_last_flag = reinterpret_cast<unsigned int*>(smem_u4 + 128);
+    const size_t tile_base = static_cast<size_t>(tile) *
+                             static_cast<size_t>(split_k) *
+                             static_cast<size_t>(elems);
+    if (tid < elems) {
+      const int rr = tid >> 4;
+      const int cc = tid & 15;
+      const float sum = (sred[0][rr][cc] + sred[1][rr][cc]) +
+                        (sred[2][rr][cc] + sred[3][rr][cc]);
+      splitk_partial[tile_base + static_cast<size_t>(kz) * elems + tid] = sum;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+      const unsigned int prev = atomicAdd(&splitk_done[tile], 1u);
+      const bool is_last = (prev == static_cast<unsigned int>(split_k - 1));
+      *s_last_flag = is_last ? 1u : 0u;
+      if (is_last) {
+        splitk_done[tile] = 0u;
+      }
+    }
+    __syncthreads();
+    if (*s_last_flag != 0u && tid < elems) {
+      float tot = 0.0f;
+      for (int s = 0; s < split_k; ++s) {
+        tot += __ldcg(
+            &splitk_partial[tile_base + static_cast<size_t>(s) * elems + tid]);
+      }
+      const int rr = tid >> 4;
+      const int cc = tid & 15;
+      const size_t out_idx =
+          static_cast<size_t>(rr) * n + static_cast<size_t>(tile) * 16 + cc;
+      float val = tot * alpha;
+      if (beta != 0.0f) {
+        val = fmaf(beta, __half2float(c[out_idx]), val);
+      }
+      c[out_idx] = __float2half_rn(val);
+    }
+  }
+}
+
+int choose_hmma_split_k(int tiles, int num_k_steps, int m, int tile_n,
+                        int target_ctas, int min_steps, const float* partial,
+                        const unsigned int* done) {
+  if (partial == nullptr || done == nullptr || tiles <= 0 ||
+      static_cast<size_t>(tiles) > onecat::detail::kFp16TinyNDoneElems ||
+      num_k_steps < min_steps * 2) {
+    return 1;
+  }
+  const size_t elems_per_tile = static_cast<size_t>(m) * tile_n;
+  const int max_sk_scratch = static_cast<int>(
+      onecat::detail::kFp16TinyNPartialElems /
+      (static_cast<size_t>(tiles) * elems_per_tile));
+  const int max_sk_k = num_k_steps / min_steps;
+  const int max_sk_cta = std::max(1, target_ctas / tiles);
+  const int cap = std::min(max_sk_scratch, std::min(max_sk_k, max_sk_cta));
+  if (cap < 2) {
+    return 1;
+  }
+  auto score = [&](int sk) -> int {
+    const int ctas = tiles * sk;
+    const int waves = ceil_div(ctas, 80);
+    const int steps = ceil_div(num_k_steps, sk);
+    const int base = waves * steps * 16;
+    const int split_pen = (sk > 1) ? (8 + sk * 2) : 0;
+    const int under_pen = (ctas < 80) ? ((80 - ctas) * 4) : 0;
+    const int occ_bonus = (ctas >= 160) ? -4 : 0;
+    return base + split_pen + under_pen + occ_bonus;
+  };
+  int best_sk = 1;
+  int best_score = score(1);
+  for (int cand = 2; cand <= cap; ++cand) {
+    const int sc = score(cand);
+    if (sc < best_score) {
+      best_score = sc;
+      best_sk = cand;
+    }
+  }
+  return best_sk;
+}
+
+OnecatStatus launch_fp16_hmma_m8_decode(OnecatSession sess,
+                                        const OnecatGemmFp16Desc* desc,
+                                        cudaStream_t stream) {
+  const auto* a = static_cast<const half*>(desc->a);
+  const auto* b = static_cast<const half*>(desc->b);
+  auto* c = static_cast<half*>(desc->c);
+  float* partial = nullptr;
+  unsigned int* done = nullptr;
+  onecat::detail::unwrap_fp16_tiny_n_scratch(sess, &partial, &done);
+
+  // Very wide N >= 16384 (e.g. lm_head): BK=128 TileN=32 halves A L2 traffic.
+  if (desc->n >= 16384) {
+    return launch_fp16_bk64_n32_m8_splitk(a, b, c, partial, done, desc->m,
+                                          desc->n, desc->k, 1, desc->alpha,
+                                          desc->beta, stream);
+  }
+
+  // Medium-wide N in (1024, 2048] (e.g. DSA wqkv_idx N=1696 -> 53 tiles <= 64):
+  // BK=128 TileN=32 + wave-balanced Split-K>=3 fills 2-3x80 SM waves.
+  if (desc->n > 1024 && desc->n <= 2048) {
+    const int tiles32 = desc->n >> 5;
+    const int sk32 = choose_hmma_split_k(tiles32, desc->k >> 7, desc->m, 32,
+                                         240, 3, partial, done);
+    if (sk32 >= 3) {
+      return launch_fp16_bk64_n32_m8_splitk(a, b, c, partial, done, desc->m,
+                                            desc->n, desc->k, sk32, desc->alpha,
+                                            desc->beta, stream);
+    }
+  }
+
+  // Primary HMMA884 path: TileN=16, BK=128 (128 threads / 4 warps, 256B
+  // coalesced bursts, exact K%128==64 tail, stack=0B) + wave-balanced Split-K
+  // for N<=1024.
+  const int tiles16 = desc->n >> 4;
+  int sk16 = 1;
+  if (desc->n <= 1024) {
+    const int total_128 = desc->k >> 7;
+    const int min_steps = (total_128 >= 12) ? 3 : 2;
+    sk16 = choose_hmma_split_k(tiles16, total_128, desc->m, 16, 320, min_steps,
+                               partial, done);
+  }
+  if (sk16 <= 1) {
+    static std::atomic<uint32_t> n16_carve_f{0u};
+    ensure_max_shared_carveout(n16_carve_f,
+                               fp16_bk128_n16_m8_splitk_kernel<false>);
+    fp16_bk128_n16_m8_splitk_kernel<false>
+        <<<static_cast<unsigned int>(tiles16), 128, 0, stream>>>(
+            a, b, c, nullptr, nullptr, desc->m, desc->n, desc->k, desc->alpha,
+            desc->beta);
+    return check_kernel_launch("fp16_bk128_n16_m8_splitk_kernel<false>");
+  }
+  static std::atomic<uint32_t> n16_carve_t{0u};
+  ensure_max_shared_carveout(n16_carve_t,
+                             fp16_bk128_n16_m8_splitk_kernel<true>);
+  const dim3 grid(static_cast<unsigned int>(tiles16), 1u,
+                  static_cast<unsigned int>(sk16));
+  fp16_bk128_n16_m8_splitk_kernel<true><<<grid, 128, 0, stream>>>(
+      a, b, c, partial, done, desc->m, desc->n, desc->k, desc->alpha,
+      desc->beta);
+  return check_kernel_launch("fp16_bk128_n16_m8_splitk_kernel<true>");
+}
+
 template <bool OutFp32>
 void launch_skinny_gemv(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
   const auto* a = static_cast<const half*>(desc->a);
@@ -773,7 +1126,17 @@ void launch_skinny_gemv(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
     return;
   }
 
-  const int threads = (desc->n < 512) ? 32 : 128;
+  // Medium-small N (129..1024, e.g. down_proj N=192, wq_b N=512, q/k/v
+  // N=768/1024) at M==1: 4 warps/row gives 4x higher warp occupancy
+  // (9.6-51.2 warps/SM on V100) with 4-way weight prefetch.
+  if (desc->m == 1 && desc->n <= 1024 && desc->k >= 1024) {
+    fp16_gemv_tiny_n_sm70_kernel<1, 4, OutFp32>
+        <<<desc->n, 128, 0, stream>>>(a, b, bias, desc->c, desc->m, desc->n,
+                                      desc->k, desc->alpha, desc->beta);
+    return;
+  }
+
+  const int threads = (desc->n < 512) ? 32 : ((desc->n <= 1024) ? 64 : 128);
   const int warps = threads >> 5;
   const int blocks = ceil_div(desc->n, warps);
   if (desc->m == 1) {
@@ -806,6 +1169,18 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   // at M=6), Volta TensorCore cublasGemmEx is 3-4x faster (10 us vs 31-40 us).
   const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
+
+  // Volta HMMA884 TensorCore decode/verify fast path for 2 <= M <= 8
+  // (exact FP32 accumulation, bank-free swizzled SMEM + deterministic Split-K).
+  // Replaces compute-bound SIMT dot8_u4_f32 (313-570 GB/s -> 770-850 GB/s).
+  if (desc->m >= 2 && desc->m <= 8 && !desc->out_fp32 &&
+      desc->bias == nullptr && (desc->beta == 0.0f || desc->beta == 1.0f) &&
+      (desc->n & 31) == 0 && (desc->k & 63) == 0 && desc->n >= 512 &&
+      (desc->k >= 512 || (desc->k >= 192 && desc->n >= 2048)) && aligned16) {
+    *handled = true;
+    return launch_fp16_hmma_m8_decode(sess, desc, cu_stream);
+  }
+
   const bool use_skinny =
       desc->m <= 8 &&
       (desc->m <= 4 || desc->n < 256 || desc->n > 4096 || desc->k < 1024);

@@ -1585,12 +1585,631 @@ bool test_dcp_mqa_kv_write_and_e2e_pipeline(OnecatSession sess,
 }
 
 // ============================================================================
-// Test 5: V100 Microbenchmark Latency at 128K, M=4, top_k=2048, DCP=4
+// Test 5: Multi-CTA Local Top-K (32K, K=2048) & Unsorted/Sorted Merge Parity
+// ============================================================================
+
+uint32_t host_fp16_to_ord_key(__half h) {
+  uint16_t raw = 0u;
+  std::memcpy(&raw, &h, sizeof(raw));
+  if (raw == 0xFC00u || (raw & 0x7FFFu) > 0x7C00u) return 0u;
+  return (static_cast<uint32_t>(raw) ^ ((raw & 0x8000u) ? 0xFFFFu : 0x8000u)) &
+         0xFFFFu;
+}
+
+bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
+                                             OnecatStream st) {
+  std::printf(
+      "[RUN ] Test 5: Multi-CTA mla_index_topk_local (32K, K=2048) + "
+      "mla_index_topk_merge (sort_asc=0/1)\n");
+  std::mt19937 rng(20261206);
+  std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+
+  constexpr int32_t kStride = 32768;
+  constexpr int32_t kTopK = 2048;
+  constexpr int32_t kPageComp = 16;
+  constexpr int32_t kDcp = 4;
+  constexpr int32_t kMaxOwnedBlks = kStride / kPageComp;  // 2048
+  constexpr int32_t kMaxGlobalTokens = kMaxOwnedBlks * kDcp * kPageComp;
+
+  // --- Part A: Multi-CTA mla_index_topk_local (num_rows = 1, 4, plus empty) ---
+  auto verify_local_case = [&](const char* label, int32_t num_rows,
+                               const std::vector<int32_t>& row_vis,
+                               const std::vector<int32_t>& row_mode) -> bool {
+    const int32_t num_seqs = num_rows;
+    std::vector<int32_t> h_t2s(num_rows);
+    std::vector<int32_t> h_pos(num_rows);
+    std::vector<int32_t> h_ocnt(num_seqs, kMaxOwnedBlks);
+    std::vector<int32_t> h_olb(static_cast<size_t>(num_seqs) * kMaxOwnedBlks);
+    std::vector<__half> h_scores(static_cast<size_t>(num_rows) * kStride);
+
+    for (int32_t r = 0; r < num_rows; ++r) {
+      h_t2s[r] = r;
+      h_pos[r] = row_vis[r] - 1;  // vis_limit = (pos + 1) / 1 = row_vis[r]
+      // Assign non-contiguous strictly increasing owned logical block IDs (every 4th + r).
+      for (int32_t b = 0; b < kMaxOwnedBlks; ++b) {
+        h_olb[static_cast<size_t>(r) * kMaxOwnedBlks + b] = b * kDcp + (r % kDcp);
+      }
+      __half* s_row = h_scores.data() + static_cast<size_t>(r) * kStride;
+      if (row_mode[r] == 1) {
+        // All identical scores: worst-case tie stress (gt_total == 0, eq_need == topk).
+        const __half c = __float2half_rn(1.25f);
+        std::fill_n(s_row, kStride, c);
+      } else {
+        for (int32_t c = 0; c < kStride; ++c) {
+          if (c % 257 == 0) {
+            uint16_t neginf = 0xFC00u;
+            std::memcpy(&s_row[c], &neginf, sizeof(neginf));
+          } else if (c % 17 == 0) {
+            // Deliberate ties scattered across the row.
+            s_row[c] = __float2half_rn(2.5f);
+          } else {
+            s_row[c] = __float2half_rn(dist(rng));
+          }
+        }
+      }
+    }
+
+    DevBuf<__half> d_scores(sess, h_scores.size());
+    DevBuf<int32_t> d_t2s(sess, num_rows), d_pos(sess, num_rows);
+    DevBuf<int32_t> d_olb(sess, h_olb.size()), d_ocnt(sess, num_seqs);
+    DevBuf<int32_t> d_out_id(sess, static_cast<size_t>(num_rows) * kTopK);
+    DevBuf<uint64_t> d_out_pair(sess, static_cast<size_t>(num_rows) * kTopK);
+    CHECK_TRUE(d_scores.upload(h_scores, st) && d_t2s.upload(h_t2s, st) &&
+                   d_pos.upload(h_pos, st) && d_olb.upload(h_olb, st) &&
+                   d_ocnt.upload(h_ocnt, st),
+               "upload mcta topk_local inputs");
+    // Pre-fill outputs with sentinels to verify every output slot is written.
+    CHECK_OK(onecat_memset_async(d_out_id.ptr, 0x5A,
+                                 d_out_id.count * sizeof(int32_t), st));
+    CHECK_OK(onecat_memset_async(d_out_pair.ptr, 0x5A,
+                                 d_out_pair.count * sizeof(uint64_t), st));
+
+    OnecatMlaTopkLocalDesc tld{};
+    tld.scores_fp16 = d_scores.ptr;
+    tld.token_to_seq = d_t2s.ptr;
+    tld.positions = d_pos.ptr;
+    tld.owned_lb = d_olb.ptr;
+    tld.owned_counts = d_ocnt.ptr;
+    tld.out_topk_i32 = d_out_id.ptr;
+    tld.out_pairs_u64 = d_out_pair.ptr;
+    tld.num_rows = num_rows;
+    tld.score_stride = kStride;
+    tld.max_owned_blocks = kMaxOwnedBlks;
+    tld.page_size_comp = kPageComp;
+    tld.ratio = 1;
+    tld.elem_group_size = 1;
+    tld.topk = kTopK;
+    CHECK_OK(onecat_attn_mla_index_topk_local(&tld, st));
+
+    std::vector<int32_t> h_id;
+    std::vector<uint64_t> h_pair;
+    CHECK_TRUE(d_out_id.download(h_id, st) && d_out_pair.download(h_pair, st),
+               "dl mcta topk_local outputs");
+
+    std::vector<uint32_t> gid_key(kMaxGlobalTokens, 0u);
+    std::vector<uint8_t> gid_owned(kMaxGlobalTokens, 0u);
+    for (int32_t r = 0; r < num_rows; ++r) {
+      const int32_t vis = std::max(0, row_vis[r]);
+      std::vector<std::pair<uint32_t, int32_t>> valid;
+      valid.reserve(kStride);
+      std::vector<int32_t> touched;
+      touched.reserve(kStride);
+      for (int32_t lc = 0; lc < kStride; ++lc) {
+        const int32_t lb =
+            h_olb[static_cast<size_t>(r) * kMaxOwnedBlks + (lc / kPageComp)];
+        const int32_t gid = lb * kPageComp + (lc % kPageComp);
+        if (gid >= vis) break;
+        const uint32_t key =
+            host_fp16_to_ord_key(h_scores[static_cast<size_t>(r) * kStride + lc]);
+        if (key != 0u) {
+          valid.push_back({key, gid});
+          gid_key[gid] = key;
+          gid_owned[gid] = 1u;
+          touched.push_back(gid);
+        }
+      }
+      std::sort(valid.begin(), valid.end(),
+                [](const auto& a, const auto& b) { return a.first > b.first; });
+      const int32_t k_valid =
+          std::min<int32_t>(kTopK, static_cast<int32_t>(valid.size()));
+      const uint32_t pivot = (k_valid > 0) ? valid[k_valid - 1].first : 0u;
+      int32_t ref_gt = 0;
+      for (int32_t i = 0; i < k_valid; ++i) {
+        if (valid[i].first > pivot) ++ref_gt;
+      }
+      const int32_t ref_eq = k_valid - ref_gt;
+
+      std::unordered_set<int32_t> seen;
+      seen.reserve(static_cast<size_t>(k_valid) * 2 + 16);
+      int32_t got_gt = 0, got_eq = 0;
+      for (int32_t i = 0; i < kTopK; ++i) {
+        const int32_t gid = h_id[static_cast<size_t>(r) * kTopK + i];
+        const uint64_t pair = h_pair[static_cast<size_t>(r) * kTopK + i];
+        if (i < k_valid) {
+          CHECK_TRUE(gid >= 0 && gid < vis && gid < kMaxGlobalTokens &&
+                         gid_owned[gid] == 1u,
+                     "mcta topk_local emitted invalid/unowned gid");
+          CHECK_TRUE(seen.insert(gid).second,
+                     "mcta topk_local emitted duplicate gid");
+          const uint32_t pkey = static_cast<uint32_t>(pair >> 32);
+          const int32_t pgid = static_cast<int32_t>(pair & 0xFFFFFFFFu);
+          CHECK_TRUE(pgid == gid && pkey == gid_key[gid],
+                     "mcta topk_local pair mismatch vs score table");
+          CHECK_TRUE(pkey >= pivot,
+                     "mcta topk_local emitted key strictly below pivot");
+          if (pkey > pivot) ++got_gt;
+          else ++got_eq;
+        } else {
+          CHECK_TRUE(gid == -1 && pair == 0ull,
+                     "mcta topk_local tail must be padded with (-1, 0ull)");
+        }
+      }
+      CHECK_TRUE(got_gt == ref_gt && got_eq == ref_eq,
+                 "mcta topk_local exact gt/eq count mismatch vs CPU reference");
+      for (int32_t g : touched) {
+        gid_key[g] = 0u;
+        gid_owned[g] = 0u;
+      }
+    }
+    std::printf("       [PASS] local %-24s rows=%d topk=%d exact=100%%\n", label,
+                num_rows, kTopK);
+    return true;
+  };
+
+  if (!verify_local_case("M1_32K_ties", 1, {kMaxGlobalTokens}, {0})) return false;
+  if (!verify_local_case("M1_empty_vis0", 1, {0}, {0})) return false;
+  if (!verify_local_case("M4_32K_tail_takeall_ties", 4,
+                         {kMaxGlobalTokens, 27139 * kDcp + 11,
+                          1357 * kDcp + 3, kMaxGlobalTokens},
+                         {0, 0, 0, 1}))
+    return false;
+
+  // --- Part B: mla_index_topk_merge (num_rows = 1, 4; sort_asc = 0 and 1) ---
+  auto verify_merge_case = [&](int32_t num_rows, int32_t sort_asc) -> bool {
+    std::vector<uint64_t> h_pairs(static_cast<size_t>(kDcp) * num_rows * kTopK,
+                                  0ull);
+    std::vector<std::vector<std::pair<uint32_t, int32_t>>> cpu_rows(num_rows);
+
+    for (int32_t row = 0; row < num_rows; ++row) {
+      std::vector<uint32_t> gid_pool;
+      gid_pool.reserve(kDcp * kTopK);
+      for (int32_t i = 0; i < kDcp * kTopK; ++i) {
+        gid_pool.push_back(static_cast<uint32_t>(i * 7 + row * 3 + 1));
+      }
+      std::shuffle(gid_pool.begin(), gid_pool.end(), rng);
+      int32_t gcur = 0;
+      for (int32_t dr = 0; dr < kDcp; ++dr) {
+        for (int32_t j = 0; j < kTopK; ++j) {
+          const size_t idx =
+              (static_cast<size_t>(dr) * num_rows + row) * kTopK + j;
+          if (row == 3) {
+            h_pairs[idx] = 0ull;  // All empty row -> all -1 output
+            continue;
+          }
+          if (row == 2 && (dr * kTopK + j) >= 1234) {
+            h_pairs[idx] = 0ull;  // Sparse take_all row (< topk valid)
+            continue;
+          }
+          uint32_t key = 0u;
+          if (row == 1) {
+            // Heavy ties directly at the pivot bucket across all 4 ranks.
+            key = (j < 256) ? 0xB420u : ((j < 1200) ? 0xA810u : 0x9005u);
+          } else {
+            const __half hs = __float2half_rn(dist(rng));
+            key = host_fp16_to_ord_key(hs);
+            if (key == 0u) key = 0x8001u;
+          }
+          const int32_t gid = static_cast<int32_t>(gid_pool[gcur++]);
+          h_pairs[idx] = (static_cast<uint64_t>(key) << 32) |
+                         static_cast<uint32_t>(gid);
+          cpu_rows[row].push_back({key, gid});
+        }
+      }
+    }
+
+    DevBuf<uint64_t> d_pairs(sess, h_pairs.size());
+    DevBuf<int32_t> d_out(sess, static_cast<size_t>(num_rows) * kTopK);
+    CHECK_TRUE(d_pairs.upload(h_pairs, st), "upload merge pairs");
+    CHECK_OK(onecat_memset_async(d_out.ptr, 0x5A, d_out.count * sizeof(int32_t),
+                                 st));
+
+    OnecatMlaTopkMergeDesc md{};
+    md.gathered_pairs_u64 = d_pairs.ptr;
+    md.out_topk_i32 = d_out.ptr;
+    md.num_rows = num_rows;
+    md.dcp_size = kDcp;
+    md.topk = kTopK;
+    md.sort_ascending = sort_asc;
+    CHECK_OK(onecat_attn_mla_index_topk_merge(&md, st));
+
+    std::vector<int32_t> h_out;
+    CHECK_TRUE(d_out.download(h_out, st), "dl merge output");
+
+    for (int32_t row = 0; row < num_rows; ++row) {
+      auto& ref = cpu_rows[row];
+      std::vector<uint32_t> gid_to_key(kDcp * kTopK * 8 + 64, 0u);
+      for (const auto& kv : ref) gid_to_key[kv.second] = kv.first;
+      std::sort(ref.begin(), ref.end(),
+                [](const auto& a, const auto& b) { return a.first > b.first; });
+      const int32_t k_valid =
+          std::min<int32_t>(kTopK, static_cast<int32_t>(ref.size()));
+      const uint32_t pivot = (k_valid > 0) ? ref[k_valid - 1].first : 0u;
+      int32_t ref_gt = 0;
+      for (int32_t i = 0; i < k_valid; ++i) {
+        if (ref[i].first > pivot) ++ref_gt;
+      }
+      const int32_t ref_eq = k_valid - ref_gt;
+
+      std::unordered_set<int32_t> seen;
+      seen.reserve(static_cast<size_t>(k_valid) * 2 + 16);
+      int32_t got_gt = 0, got_eq = 0;
+      int32_t prev_gid = -1;
+      for (int32_t i = 0; i < kTopK; ++i) {
+        const int32_t gid = h_out[static_cast<size_t>(row) * kTopK + i];
+        if (i < k_valid) {
+          CHECK_TRUE(gid >= 0 &&
+                         static_cast<size_t>(gid) < gid_to_key.size() &&
+                         gid_to_key[gid] != 0u,
+                     "topk_merge emitted invalid gid");
+          CHECK_TRUE(seen.insert(gid).second,
+                     "topk_merge emitted duplicate gid");
+          const uint32_t key = gid_to_key[gid];
+          CHECK_TRUE(key >= pivot, "topk_merge emitted key below pivot");
+          if (key > pivot) ++got_gt;
+          else ++got_eq;
+          if (sort_asc != 0 && i > 0) {
+            CHECK_TRUE(gid > prev_gid,
+                       "topk_merge sort_ascending=1 must be strictly ascending");
+          }
+          prev_gid = gid;
+        } else {
+          CHECK_TRUE(gid == -1, "topk_merge tail must be padded with -1");
+        }
+      }
+      CHECK_TRUE(got_gt == ref_gt && got_eq == ref_eq,
+                 "topk_merge exact gt/eq count mismatch vs CPU reference");
+    }
+    std::printf(
+        "       [PASS] merge M=%d dcp=%d topk=%d sort_asc=%d exact=100%%\n",
+        num_rows, kDcp, kTopK, sort_asc);
+    return true;
+  };
+
+  for (int32_t m : {1, 4}) {
+    for (int32_t sa : {0, 1}) {
+      if (!verify_merge_case(m, sa)) return false;
+    }
+  }
+  return true;
+}
+
+// ============================================================================
+// Test 6: dcp_token_sparse_mqa Q16 Specialization (q_is_ag_layout=1, group_q=16,
+//         num_kv_heads=1, D=256, top_k=2048) FP16 & FP8_E4M3 vs CPU FP64 Ref
+// ============================================================================
+
+bool test_dcp_token_sparse_mqa_q16(OnecatSession sess, OnecatStream st) {
+  std::printf(
+      "[RUN ] Test 6: dcp_token_sparse_mqa Q16 AG (DCP=4, group_q=16, D=256, "
+      "K=2048, FP16/FP8)\n");
+  std::mt19937 rng(20261207);
+  std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+  constexpr int32_t kD = 256;
+  constexpr int32_t kBs = 16;
+  constexpr int32_t kDcp = 4;
+  constexpr int32_t kHqLocal = 4;
+  constexpr int32_t kHkv = 1;
+  constexpr int32_t kSeqLen = 8192;
+  constexpr int32_t kTopK = 2048;
+  constexpr int32_t kNumBlks = kSeqLen / kBs;  // 512
+  constexpr int32_t kVDummy = kNumBlks;
+  constexpr int32_t kPDummy = (kNumBlks + kDcp - 1) / kDcp;
+  constexpr int32_t kPhysTotal = kPDummy + 1;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  std::vector<int32_t> h_bt(kNumBlks);
+  std::iota(h_bt.begin(), h_bt.end(), 0);
+  std::shuffle(h_bt.begin(), h_bt.end(), rng);
+  std::vector<int32_t> h_all_t2s(kSeqLen, 0), h_all_pos(kSeqLen);
+  std::iota(h_all_pos.begin(), h_all_pos.end(), 0);
+  std::vector<int32_t> h_sl = {kSeqLen};
+
+  std::vector<__half> h_k_src(static_cast<size_t>(kSeqLen) * kD);
+  std::vector<__half> h_v_src(static_cast<size_t>(kSeqLen) * kD);
+  for (auto& x : h_k_src) x = __float2half_rn(dist(rng));
+  for (auto& x : h_v_src) x = __float2half_rn(dist(rng));
+
+  DevBuf<int32_t> d_bt(sess, kNumBlks), d_all_t2s(sess, kSeqLen),
+      d_all_pos(sess, kSeqLen), d_sl(sess, 1);
+  DevBuf<__half> d_k_src(sess, h_k_src.size()), d_v_src(sess, h_v_src.size());
+  DevBuf<uint8_t> d_ws(sess, 8 * 1024 * 1024);
+  CHECK_TRUE(d_bt.upload(h_bt, st) && d_all_t2s.upload(h_all_t2s, st) &&
+                 d_all_pos.upload(h_all_pos, st) && d_sl.upload(h_sl, st) &&
+                 d_k_src.upload(h_k_src, st) && d_v_src.upload(h_v_src, st),
+             "upload Q16 MQA base inputs");
+
+  struct Case {
+    const char* name;
+    OnecatKvCodec codec;
+    int32_t num_tokens;
+    bool use_splitk;
+    double min_cos_deq;
+    double min_cos_raw;
+  };
+  const Case cases[] = {
+      {"FP16_M4_splitk", ONECAT_KV_FP16, 4, true, 0.99999, 0.99999},
+      {"FP16_M4_nosplit", ONECAT_KV_FP16, 4, false, 0.99999, 0.99999},
+      {"FP8_M4_splitk", ONECAT_KV_FP8_E4M3, 4, true, 0.99995, 0.999},
+      {"FP8_M4_nosplit", ONECAT_KV_FP8_E4M3, 4, false, 0.99995, 0.999},
+      {"FP8_M1_splitk", ONECAT_KV_FP8_E4M3, 1, true, 0.99995, 0.999},
+  };
+
+  for (const auto& tc : cases) {
+    const int32_t m = tc.num_tokens;
+    const bool has_scales = (tc.codec != ONECAT_KV_FP16);
+    const size_t elem_bytes = (tc.codec == ONECAT_KV_FP16) ? 2u : 1u;
+    const size_t cache_bytes =
+        static_cast<size_t>(kPhysTotal) * kBs * kHkv * kD * elem_bytes;
+    const size_t sc_elems = static_cast<size_t>(kPhysTotal) * kBs * kHkv;
+
+    // Q in AllGathered layout [dcp_size=4, m, num_q_heads=4, D=256].
+    std::vector<__half> h_q(static_cast<size_t>(kDcp) * m * kHqLocal * kD);
+    for (auto& x : h_q) x = __float2half_rn(dist(rng));
+    std::vector<int32_t> h_t2s(m, 0), h_qpos(m);
+    for (int32_t t = 0; t < m; ++t) h_qpos[t] = kSeqLen - (m - t) * 13;
+
+    // Build top_k=2048 positions including causal-masked tail & -1 entries so
+    // per-split owned counts hit non-multiple-of-4 mini-batch tails!
+    std::vector<int32_t> h_tk(static_cast<size_t>(m) * kTopK, -1);
+    for (int32_t t = 0; t < m; ++t) {
+      std::vector<int32_t> perm(kSeqLen);
+      std::iota(perm.begin(), perm.end(), 0);
+      std::shuffle(perm.begin(), perm.end(), rng);
+      for (int32_t j = 0; j < kTopK; ++j) {
+        h_tk[static_cast<size_t>(t) * kTopK + j] =
+            (j < kTopK - 19) ? perm[j] : -1;
+      }
+    }
+
+    DevBuf<__half> d_q(sess, h_q.size());
+    DevBuf<int32_t> d_t2s(sess, m), d_qpos(sess, m), d_tk(sess, h_tk.size());
+    CHECK_TRUE(d_q.upload(h_q, st) && d_t2s.upload(h_t2s, st) &&
+                   d_qpos.upload(h_qpos, st) && d_tk.upload(h_tk, st),
+               "upload Q16 MQA case inputs");
+
+    // Store each rank's [dcp_size_sub, m, kHqLocal, kD] partials in contiguous
+    // buffers so we can combine across dr=0..3 for every sub_r=0..3.
+    const size_t sub_o_elems = static_cast<size_t>(m) * kHqLocal * kD;
+    const size_t sub_l_elems = static_cast<size_t>(m) * kHqLocal;
+    DevBuf<__half> d_o_by_rank(sess, static_cast<size_t>(kDcp) * kDcp * sub_o_elems);
+    DevBuf<float> d_l_by_rank(sess, static_cast<size_t>(kDcp) * kDcp * sub_l_elems);
+
+    std::vector<std::vector<uint8_t>> h_kc(kDcp), h_vc(kDcp);
+    std::vector<std::vector<float>> h_ks(kDcp), h_vs(kDcp);
+
+    for (int32_t dr = 0; dr < kDcp; ++dr) {
+      DevBuf<uint8_t> d_kc(sess, cache_bytes), d_vc(sess, cache_bytes);
+      DevBuf<float> d_ks(sess, has_scales ? sc_elems : 1u);
+      DevBuf<float> d_vs(sess, has_scales ? sc_elems : 1u);
+      CHECK_OK(onecat_memset_async(d_kc.ptr, 0, cache_bytes, st));
+      CHECK_OK(onecat_memset_async(d_vc.ptr, 0, cache_bytes, st));
+      if (has_scales) {
+        CHECK_OK(onecat_memset_async(d_ks.ptr, 0, sc_elems * sizeof(float), st));
+        CHECK_OK(onecat_memset_async(d_vs.ptr, 0, sc_elems * sizeof(float), st));
+      }
+
+      OnecatDcpMqaKvWriteDesc wd{};
+      wd.k_src_fp16 = d_k_src.ptr;
+      wd.v_src_fp16 = d_v_src.ptr;
+      wd.k_cache = d_kc.ptr;
+      wd.v_cache = d_vc.ptr;
+      wd.k_scales = has_scales ? d_ks.ptr : nullptr;
+      wd.v_scales = has_scales ? d_vs.ptr : nullptr;
+      wd.block_table = d_bt.ptr;
+      wd.token_to_seq = d_all_t2s.ptr;
+      wd.positions = d_all_pos.ptr;
+      wd.num_tokens = kSeqLen;
+      wd.num_kv_heads = kHkv;
+      wd.head_dim = kD;
+      wd.max_blocks_per_seq = kNumBlks;
+      wd.block_size = kBs;
+      wd.dcp_size = kDcp;
+      wd.dcp_rank = dr;
+      wd.virtual_dummy_block = kVDummy;
+      wd.phys_dummy_block = kPDummy;
+      wd.kv_codec = static_cast<int32_t>(tc.codec);
+      wd.fp8_amax_floor = 1e-10f;
+      CHECK_OK(onecat_dcp_mqa_kv_write(&wd, st));
+      CHECK_TRUE(d_kc.download(h_kc[dr], st) && d_vc.download(h_vc[dr], st),
+                 "dl Q16 kv cache");
+      if (has_scales) {
+        CHECK_TRUE(d_ks.download(h_ks[dr], st) && d_vs.download(h_vs[dr], st),
+                   "dl Q16 kv scales");
+      }
+
+      OnecatDcpTokenSparseMqaDesc td{};
+      td.q = d_q.ptr;
+      td.k_cache = d_kc.ptr;
+      td.v_cache = d_vc.ptr;
+      td.k_scales = has_scales ? d_ks.ptr : nullptr;
+      td.v_scales = has_scales ? d_vs.ptr : nullptr;
+      td.block_table = d_bt.ptr;
+      td.topk_tokens = d_tk.ptr;
+      td.token_to_seq = d_t2s.ptr;
+      td.seq_lens = d_sl.ptr;
+      td.query_positions = d_qpos.ptr;
+      td.out_local = d_o_by_rank.ptr + static_cast<size_t>(dr) * kDcp * sub_o_elems;
+      td.lse_local = d_l_by_rank.ptr + static_cast<size_t>(dr) * kDcp * sub_l_elems;
+      td.workspace = tc.use_splitk ? d_ws.ptr : nullptr;
+      td.workspace_bytes = tc.use_splitk ? d_ws.count : 0u;
+      td.peer_stride_bytes = 0;
+      td.num_seqs = 1;
+      td.num_tokens = m;
+      td.max_q_len = m;
+      td.top_k = kTopK;
+      td.topk_stride = kTopK;
+      td.max_blocks_per_seq = kNumBlks;
+      td.num_q_heads = kHqLocal;
+      td.num_kv_heads = kHkv;
+      td.head_dim = kD;
+      td.block_size = kBs;
+      td.dcp_size = kDcp;
+      td.dcp_rank = dr;
+      td.virtual_dummy_block = kVDummy;
+      td.phys_dummy_block = kPDummy;
+      td.q_is_ag_layout = 1;
+      td.softmax_scale = scale;
+      td.kv_codec = tc.codec;
+      CHECK_OK(onecat_attn_dcp_token_sparse_mqa(&td, st));
+    }
+
+    // Combine across all 4 DCP ranks for each sub-rank sr in 0..3.
+    std::vector<__half> h_got(static_cast<size_t>(kDcp) * sub_o_elems);
+    DevBuf<__half> d_comb(sess, sub_o_elems);
+    DevBuf<__half> d_sr_o(sess, static_cast<size_t>(kDcp) * sub_o_elems);
+    DevBuf<float> d_sr_l(sess, static_cast<size_t>(kDcp) * sub_l_elems);
+    for (int32_t sr = 0; sr < kDcp; ++sr) {
+      for (int32_t dr = 0; dr < kDcp; ++dr) {
+        CHECK_OK(onecat_memcpy_d2d_async(
+            d_sr_o.ptr + static_cast<size_t>(dr) * sub_o_elems,
+            d_o_by_rank.ptr +
+                (static_cast<size_t>(dr) * kDcp + sr) * sub_o_elems,
+            sub_o_elems * sizeof(__half), st));
+        CHECK_OK(onecat_memcpy_d2d_async(
+            d_sr_l.ptr + static_cast<size_t>(dr) * sub_l_elems,
+            d_l_by_rank.ptr +
+                (static_cast<size_t>(dr) * kDcp + sr) * sub_l_elems,
+            sub_l_elems * sizeof(float), st));
+      }
+      OnecatDcpLseCombineDesc cd{};
+      cd.out_partials = d_sr_o.ptr;
+      cd.lse_partials = d_sr_l.ptr;
+      cd.output = d_comb.ptr;
+      cd.peer_stride_bytes = 0;
+      cd.num_tokens = m;
+      cd.num_q_heads = kHqLocal;
+      cd.head_dim = kD;
+      cd.num_shards = kDcp;
+      CHECK_OK(onecat_attn_dcp_lse_combine(&cd, st));
+      std::vector<__half> h_sr;
+      CHECK_TRUE(d_comb.download(h_sr, st), "dl Q16 combined output");
+      std::copy(h_sr.begin(), h_sr.end(),
+                h_got.begin() + static_cast<size_t>(sr) * sub_o_elems);
+    }
+
+    auto deq_kv = [&](int32_t owner_r, size_t sh, int32_t d,
+                      bool is_v) -> double {
+      const auto& buf = is_v ? h_vc[owner_r] : h_kc[owner_r];
+      const size_t eidx = sh * kD + d;
+      if (tc.codec == ONECAT_KV_FP16) {
+        __half hv;
+        std::memcpy(&hv, &buf[eidx * 2], 2);
+        return static_cast<double>(__half2float(hv));
+      }
+      const float sc = is_v ? h_vs[owner_r][sh] : h_ks[owner_r][sh];
+      return static_cast<double>(host_fp8_e4m3fn_to_f32(buf[eidx])) *
+             static_cast<double>(sc);
+    };
+
+    std::vector<double> got_all, ref_deq_all, ref_raw_all;
+    got_all.reserve(h_got.size());
+    ref_deq_all.reserve(h_got.size());
+    ref_raw_all.reserve(h_got.size());
+    double max_abs_deq = 0.0;
+    int32_t nans = 0;
+
+    for (int32_t t = 0; t < m; ++t) {
+      const int32_t kv_lim = h_qpos[t] + 1;
+      std::vector<int32_t> valid_pos;
+      std::vector<std::pair<int32_t, size_t>> valid_locs;
+      valid_pos.reserve(kTopK);
+      valid_locs.reserve(kTopK);
+      for (int32_t j = 0; j < kTopK; ++j) {
+        const int32_t pos = h_tk[static_cast<size_t>(t) * kTopK + j];
+        if (pos < 0 || pos >= kv_lim) continue;
+        const int32_t vb = h_bt[pos / kBs];
+        valid_pos.push_back(pos);
+        valid_locs.push_back(
+            {vb % kDcp, static_cast<size_t>(vb / kDcp) * kBs + (pos % kBs)});
+      }
+      for (int32_t sr = 0; sr < kDcp; ++sr) {
+        for (int32_t lh = 0; lh < kHqLocal; ++lh) {
+          const size_t q_off =
+              ((static_cast<size_t>(sr) * m + t) * kHqLocal + lh) * kD;
+          std::vector<double> sc_deq(valid_pos.size()), sc_raw(valid_pos.size());
+          double m_deq = -std::numeric_limits<double>::infinity();
+          double m_raw = -std::numeric_limits<double>::infinity();
+          for (size_t idx = 0; idx < valid_pos.size(); ++idx) {
+            const int32_t dr = valid_locs[idx].first;
+            const size_t sh = valid_locs[idx].second;
+            const size_t raw_off = static_cast<size_t>(valid_pos[idx]) * kD;
+            double dd = 0.0, drw = 0.0;
+            for (int32_t d = 0; d < kD; ++d) {
+              const double qv = static_cast<double>(__half2float(h_q[q_off + d]));
+              dd += qv * deq_kv(dr, sh, d, false);
+              drw += qv * static_cast<double>(__half2float(h_k_src[raw_off + d]));
+            }
+            sc_deq[idx] = dd * double(scale);
+            sc_raw[idx] = drw * double(scale);
+            m_deq = std::max(m_deq, sc_deq[idx]);
+            m_raw = std::max(m_raw, sc_raw[idx]);
+          }
+          std::vector<double> o_deq(kD, 0.0), o_raw(kD, 0.0);
+          if (!valid_pos.empty()) {
+            double ld = 0.0, lr = 0.0;
+            for (size_t idx = 0; idx < valid_pos.size(); ++idx) {
+              const double wd = std::exp(sc_deq[idx] - m_deq);
+              const double wr = std::exp(sc_raw[idx] - m_raw);
+              ld += wd;
+              lr += wr;
+              const int32_t dr = valid_locs[idx].first;
+              const size_t sh = valid_locs[idx].second;
+              const size_t raw_off = static_cast<size_t>(valid_pos[idx]) * kD;
+              for (int32_t d = 0; d < kD; ++d) {
+                o_deq[d] += wd * deq_kv(dr, sh, d, true);
+                o_raw[d] +=
+                    wr * static_cast<double>(__half2float(h_v_src[raw_off + d]));
+              }
+            }
+            for (int32_t d = 0; d < kD; ++d) {
+              o_deq[d] /= ld;
+              o_raw[d] /= lr;
+            }
+          }
+          for (int32_t d = 0; d < kD; ++d) {
+            const float gv = __half2float(h_got[q_off + d]);
+            if (!std::isfinite(gv)) ++nans;
+            got_all.push_back(static_cast<double>(gv));
+            ref_deq_all.push_back(o_deq[d]);
+            ref_raw_all.push_back(o_raw[d]);
+            max_abs_deq = std::max(max_abs_deq, std::abs(double(gv) - o_deq[d]));
+          }
+        }
+      }
+    }
+
+    const double cos_deq = cosine_similarity(got_all, ref_deq_all);
+    const double cos_raw = cosine_similarity(got_all, ref_raw_all);
+    std::printf(
+        "       %-18s max_abs_deq=%.3e cos_deq=%.6f cos_raw=%.6f nans=%d\n",
+        tc.name, max_abs_deq, cos_deq, cos_raw, nans);
+    CHECK_TRUE(nans == 0, "Q16 MQA produced NaN/Inf");
+    CHECK_TRUE(cos_deq >= tc.min_cos_deq,
+               "Q16 MQA cosine vs dequantized CPU FP64 below threshold");
+    CHECK_TRUE(cos_raw >= tc.min_cos_raw,
+               "Q16 MQA cosine vs raw FP16 CPU FP64 below threshold");
+  }
+  return true;
+}
+
+// ============================================================================
+// Test 7: V100 Microbenchmark Latency at 128K, M=4, top_k=2048, DCP=4
 // ============================================================================
 
 bool test_bench_128k_m4_dcp4(OnecatSession sess, OnecatStream st) {
   std::printf(
-      "[RUN ] Test 5: V100 Microbenchmark (128K, M=4, top_k=2048, DCP=4)\n");
+      "[RUN ] Test 7: V100 Microbenchmark (128K, M=4, top_k=2048, DCP=4)\n");
   constexpr int32_t kSeqLen = 131072;
   constexpr int32_t kM = 4;
   constexpr int32_t kTopK = 2048;
@@ -1667,12 +2286,15 @@ bool test_bench_128k_m4_dcp4(OnecatSession sess, OnecatStream st) {
   DevBuf<int32_t> d_tk_out(sess, kM * kTopK);
   DevBuf<__half> d_qkv(sess, kM * (kHq + 2 * kHkv) * kD);
   DevBuf<__half> d_qattn(sess, kM * kHq * kD);
+  DevBuf<__half> d_qattn_ag(sess, kDcp * kM * kHq * kD);
   DevBuf<uint8_t> d_kc(sess, static_cast<size_t>(kPBlks) * kBs * kD * 2);
   DevBuf<uint8_t> d_vc(sess, static_cast<size_t>(kPBlks) * kBs * kD * 2);
   DevBuf<float> d_ks(sess, static_cast<size_t>(kPBlks) * kBs);
   DevBuf<float> d_vs(sess, static_cast<size_t>(kPBlks) * kBs);
   DevBuf<__half> d_o_local(sess, kM * kHq * kD);
   DevBuf<float> d_lse_local(sess, kM * kHq);
+  DevBuf<__half> d_o_local_ag(sess, kDcp * kM * kHq * kD);
+  DevBuf<float> d_lse_local_ag(sess, kDcp * kM * kHq);
   DevBuf<uint8_t> d_ws(sess, 16 * 1024 * 1024);
   DevBuf<int32_t> d_bt(sess, kVBlks), d_sl(sess, 1), d_t2s(sess, kM),
       d_pos(sess, kM), d_tk_in(sess, h_tk.size());
@@ -1682,6 +2304,7 @@ bool test_bench_128k_m4_dcp4(OnecatSession sess, OnecatStream st) {
   CHECK_OK(onecat_memset_async(d_lnb.ptr, 0, d_lnb.count * 2, st));
   CHECK_OK(onecat_memset_async(d_knb.ptr, 0, d_knb.count * 2, st));
   CHECK_OK(onecat_memset_async(d_qattn.ptr, 0, d_qattn.count * 2, st));
+  CHECK_OK(onecat_memset_async(d_qattn_ag.ptr, 0, d_qattn_ag.count * 2, st));
   CHECK_OK(onecat_memset_async(d_kc.ptr, 0, d_kc.count, st));
   CHECK_OK(onecat_memset_async(d_vc.ptr, 0, d_vc.count, st));
   CHECK_TRUE(d_kraw.upload(h_kraw, st) && d_knw.upload(h_knw, st) &&
@@ -1697,7 +2320,8 @@ bool test_bench_128k_m4_dcp4(OnecatSession sess, OnecatStream st) {
   constexpr int kWarm = 20;
   constexpr int kIters = 200;
   float us_ln = 0.0f, us_prep = 0.0f, us_score = 0.0f, us_tkl = 0.0f,
-        us_tkm = 0.0f, us_kv_fp16 = 0.0f, us_kv_fp8 = 0.0f, us_mqa = 0.0f;
+        us_tkm = 0.0f, us_tkm_unsorted = 0.0f, us_kv_fp16 = 0.0f,
+        us_kv_fp8 = 0.0f, us_mqa = 0.0f, us_mqa_q16 = 0.0f;
 
   OnecatLayerNormDesc lnd{};
   lnd.input = d_hid.ptr;
@@ -1798,6 +2422,11 @@ bool test_bench_128k_m4_dcp4(OnecatSession sess, OnecatStream st) {
                 [&]() { return onecat_attn_mla_index_topk_merge(&md, st); },
                 &us_tkm))
     return false;
+  md.sort_ascending = 0;
+  if (!bench_us(sess, st, kWarm, kIters,
+                [&]() { return onecat_attn_mla_index_topk_merge(&md, st); },
+                &us_tkm_unsorted))
+    return false;
 
   OnecatDcpMqaKvWriteDesc wd{};
   wd.k_src_fp16 = d_qkv.ptr + kHq * kD;
@@ -1870,8 +2499,18 @@ bool test_bench_128k_m4_dcp4(OnecatSession sess, OnecatStream st) {
                 &us_mqa))
     return false;
 
-  const float total_layer_us =
-      us_ln + us_prep + us_score + us_tkl + us_tkm + us_kv_fp8 + us_mqa;
+  OnecatDcpTokenSparseMqaDesc td_q16 = td;
+  td_q16.q = d_qattn_ag.ptr;
+  td_q16.out_local = d_o_local_ag.ptr;
+  td_q16.lse_local = d_lse_local_ag.ptr;
+  td_q16.q_is_ag_layout = 1;
+  if (!bench_us(sess, st, kWarm, kIters,
+                [&]() { return onecat_attn_dcp_token_sparse_mqa(&td_q16, st); },
+                &us_mqa_q16))
+    return false;
+
+  const float total_layer_us = us_ln + us_prep + us_score + us_tkl +
+                               us_tkm_unsorted + us_kv_fp8 + us_mqa_q16;
   std::printf("       [BENCH] layernorm_fp16         (M=4, H=3072)        %.2f us\n",
               us_ln);
   std::printf("       [BENCH] dsa_indexer_prep_int8  (M=4, H=4, DCP=4)    %.2f us\n",
@@ -1880,14 +2519,18 @@ bool test_bench_128k_m4_dcp4(OnecatSession sess, OnecatStream st) {
               us_score);
   std::printf("       [BENCH] mla_index_topk_local   (32K, M=4, K=2048)   %.2f us\n",
               us_tkl);
-  std::printf("       [BENCH] mla_index_topk_merge   (DCP=4, M=4, K=2048) %.2f us\n",
+  std::printf("       [BENCH] mla_index_topk_merge   (sort=1, DCP=4, M=4) %.2f us\n",
               us_tkm);
+  std::printf("       [BENCH] mla_index_topk_merge   (sort=0, DCP=4, M=4) %.2f us\n",
+              us_tkm_unsorted);
   std::printf("       [BENCH] dcp_mqa_kv_write FP16  (M=4, D=256, DCP=4)  %.2f us\n",
               us_kv_fp16);
   std::printf("       [BENCH] dcp_mqa_kv_write FP8   (M=4, D=256, DCP=4)  %.2f us\n",
               us_kv_fp8);
-  std::printf("       [BENCH] dcp_token_sparse_mqa   (128K, K=2048, FP8)  %.2f us\n",
+  std::printf("       [BENCH] dcp_token_sparse_mqa   (Q4 flat, K=2048)    %.2f us\n",
               us_mqa);
+  std::printf("       [BENCH] dcp_token_sparse_mqa   (Q16 AG, K=2048,FP8) %.2f us\n",
+              us_mqa_q16);
   std::printf(
       "       [BENCH] TOTAL DSA PIPELINE     %.2f us/layer (8 layers = %.3f ms)\n",
       total_layer_us, total_layer_us * 8.0f * 1e-3f);
@@ -1925,6 +2568,8 @@ int main() {
   ok &= test_dsa_indexer_prep_int8(sess, st);
   ok &= test_mla_indexer_v4_h4_and_regression(sess, st);
   ok &= test_dcp_mqa_kv_write_and_e2e_pipeline(sess, st);
+  ok &= test_mcta_topk_local_and_unsorted_merge(sess, st);
+  ok &= test_dcp_token_sparse_mqa_q16(sess, st);
   ok &= test_bench_128k_m4_dcp4(sess, st);
 
   onecat_session_destroy(sess);

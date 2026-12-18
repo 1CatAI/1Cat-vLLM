@@ -144,12 +144,8 @@ __device__ __forceinline__ float dot_row_fp16_f32(const half* x_src,
   return warp_reduce_sum(acc);
 }
 
-// Order-preserving (key, id) -> uint64_t for deterministic Top-K:
-//   - NaN maps to +Inf; ties break strictly in favor of lower expert index id.
-//   - All valid entries satisfy 0 < packed < UINT64_MAX.
-__device__ __forceinline__ uint64_t pack_router_key_id(float logit, float bias,
-                                                       bool bias_on_logits,
-                                                       int32_t id) {
+__device__ __forceinline__ uint32_t pack_router_key_u32(float logit, float bias,
+                                                        bool bias_on_logits) {
   float key = bias_on_logits ? (logit + bias) : (sigmoid_f32(logit) + bias);
   if (isnan(key)) {
     key = INFINITY;
@@ -157,7 +153,16 @@ __device__ __forceinline__ uint64_t pack_router_key_id(float logit, float bias,
     key = 0.0f;
   }
   const uint32_t u = __float_as_uint(key);
-  const uint32_t ordered = (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+  return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+}
+
+// Order-preserving (key, id) -> uint64_t for deterministic Top-K:
+//   - NaN maps to +Inf; ties break strictly in favor of lower expert index id.
+//   - All valid entries satisfy 0 < packed < UINT64_MAX.
+__device__ __forceinline__ uint64_t pack_router_key_id(float logit, float bias,
+                                                       bool bias_on_logits,
+                                                       int32_t id) {
+  const uint32_t ordered = pack_router_key_u32(logit, bias, bias_on_logits);
   const uint32_t inv_id = 0xFFFFFFFFu - static_cast<uint32_t>(id);
   return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(inv_id);
 }
@@ -184,29 +189,25 @@ __device__ __forceinline__ uint64_t warp_reduce_max_u64(uint64_t val) {
   return val;
 }
 
-// Race-free 8-warp block max selection (2 barriers/iter): `s_warp_max[8]` and
-// `*s_best` are written on opposite sides of barrier #1.
+// Race-free 8-warp block max selection (1 barrier/iter via ping-pong
+// `s_warp_max[2][8]`): every warp independently reduces the 8 warp maxima via
+// broadcast SMEM read (`lane & 7`) + 3 XOR shuffles.
 __device__ __forceinline__ uint64_t select_block_max_u64_8w(
-    uint64_t val, uint64_t* s_warp_max, uint64_t* s_best, int32_t* s_topk_ids,
-    int k) {
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint64_t val, uint64_t (*s_warp_max)[8], int32_t* s_topk_ids, int k) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31, warp = tid >> 5;
+  const int buf = k & 1;
   val = warp_reduce_max_u64(val);
-  if (lane == 0) s_warp_max[warp] = val;
+  if (lane == 0) s_warp_max[buf][warp] = val;
   __syncthreads();
-  if (warp == 0) {
-    uint64_t best = (lane < 8) ? s_warp_max[lane] : 0ull;
+  uint64_t best = s_warp_max[buf][lane & 7];
 #pragma unroll
-    for (int mask = 4; mask > 0; mask >>= 1) {
-      const uint64_t other = shfl_xor_u64(best, mask);
-      if (other > best) best = other;
-    }
-    if (lane == 0) {
-      *s_best = best;
-      s_topk_ids[k] = unpack_router_id(best);
-    }
+  for (int mask = 4; mask > 0; mask >>= 1) {
+    const uint64_t other = shfl_xor_u64(best, mask);
+    if (other > best) best = other;
   }
-  __syncthreads();
-  return *s_best;
+  if (tid == 0) s_topk_ids[k] = unpack_router_id(best);
+  return best;
 }
 
 __device__ __forceinline__ void write_topk_scores_epilogue(
@@ -224,8 +225,8 @@ template <int kPerThread>
 __device__ __forceinline__ void run_topk_from_row(
     const float* logits_row, const float* router_biases, int32_t* ids_row,
     float* weights_row, int num_experts, int top_k, float routed_scale,
-    bool bias_on_logits, uint64_t* s_warp_max, uint64_t* s_best,
-    int32_t* s_topk_ids, int tid) {
+    bool bias_on_logits, uint64_t (*s_warp_max)[8], int32_t* s_topk_ids,
+    int tid) {
   const bool has_bias = (router_biases != nullptr);
   auto load_packed = [&](int e) -> uint64_t {
     if (e >= num_experts) return 0ull;
@@ -247,7 +248,7 @@ __device__ __forceinline__ void run_topk_from_row(
       if (p3 > local_best) local_best = p3;
     }
     const uint64_t gbest =
-        select_block_max_u64_8w(local_best, s_warp_max, s_best, s_topk_ids, k);
+        select_block_max_u64_8w(local_best, s_warp_max, s_topk_ids, k);
     if (p0 == gbest) p0 = 0ull;
     if constexpr (kPerThread >= 2) {
       if (p1 == gbest) p1 = 0ull;
@@ -258,6 +259,7 @@ __device__ __forceinline__ void run_topk_from_row(
     }
   }
   if (tid < 32) {
+    __syncwarp();
     const int32_t eid = (tid < top_k) ? s_topk_ids[tid] : 0;
     const float lg = (tid < top_k) ? logits_row[eid] : 0.0f;
     write_topk_scores_epilogue(eid, lg, ids_row, weights_row, top_k,
@@ -653,8 +655,7 @@ struct MoeRouterArgs {
 template <int kPerThread>
 __global__ __launch_bounds__(256, 2) void moe_sigmoid_bias_topk_fast_kernel(
     MoeRouterArgs args) {
-  __shared__ uint64_t s_warp_max[8];
-  __shared__ uint64_t s_best;
+  __shared__ uint64_t s_warp_max[2][8];
   __shared__ int32_t s_topk_ids[32];
   const int tid = static_cast<int>(threadIdx.x);
 
@@ -665,15 +666,14 @@ __global__ __launch_bounds__(256, 2) void moe_sigmoid_bias_topk_fast_kernel(
         args.out_topk_ids + static_cast<size_t>(tok) * args.top_k,
         args.out_topk_weights + static_cast<size_t>(tok) * args.top_k,
         args.num_experts, args.top_k, args.routed_scale, args.bias_on_logits,
-        s_warp_max, &s_best, s_topk_ids, tid);
+        s_warp_max, s_topk_ids, tid);
     __syncthreads();
   }
 }
 
 __global__ __launch_bounds__(256, 2) void moe_sigmoid_bias_topk_generic_kernel(
     MoeRouterArgs args) {
-  __shared__ uint64_t s_warp_max[8];
-  __shared__ uint64_t s_best;
+  __shared__ uint64_t s_warp_max[2][8];
   __shared__ int32_t s_topk_ids[32];
   const int tid = static_cast<int>(threadIdx.x);
   const bool has_bias = (args.router_biases != nullptr);
@@ -690,10 +690,11 @@ __global__ __launch_bounds__(256, 2) void moe_sigmoid_bias_topk_generic_kernel(
             pack_router_key_id(logits_row[e], b, args.bias_on_logits, e);
         if (p < upper_bound && p > local_best) local_best = p;
       }
-      upper_bound = select_block_max_u64_8w(local_best, s_warp_max, &s_best,
-                                            s_topk_ids, k);
+      upper_bound =
+          select_block_max_u64_8w(local_best, s_warp_max, s_topk_ids, k);
     }
     if (tid < 32) {
+      __syncwarp();
       const int32_t eid = (tid < args.top_k) ? s_topk_ids[tid] : 0;
       const float lg = (tid < args.top_k) ? logits_row[eid] : 0.0f;
       write_topk_scores_epilogue(
@@ -718,6 +719,118 @@ OnecatStatus launch_sigmoid_bias_topk_fp32(const MoeRouterArgs& args,
     moe_sigmoid_bias_topk_generic_kernel<<<blocks, 256, 0, cu_stream>>>(args);
   }
   return check_kernel_launch("moe_sigmoid_bias_topk_fp32_kernel");
+}
+
+// Volta SM70 zero-SMEM-loop 4-way pipelined HMMA884 FP32-output Gate GEMM
+// (BM=8, BN=8, 8 warps = 256 threads/CTA, 32 K-splits x 4x uint4 in-flight,
+// dual accumulators, 2 KiB epilogue SMEM, 1 barrier total, deterministic,
+// zero atomicAdd, lmem == 0B).
+__global__ __launch_bounds__(256, 3) void moe_gate_hmma_n8_fp32_kernel(
+    MoeRouterArgs args) {
+  __shared__ float sred[8][8][8];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int split = (warp << 2) | quad;  // 0..31
+
+  const int n_base = static_cast<int>(blockIdx.x) * 8;
+  const int m_base = static_cast<int>(blockIdx.y) * 8;
+  const int h = args.hidden_size;
+  const int k_u4 = h >> 3;
+
+  const uint4* b_v = reinterpret_cast<const uint4*>(
+      args.gate_weight + static_cast<size_t>(n_base + r) * h);
+  const int a_row = m_base + r;
+  const uint4* a_v =
+      (a_row < args.num_tokens)
+          ? reinterpret_cast<const uint4*>(
+                args.hidden + static_cast<size_t>(a_row) * h)
+          : nullptr;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+  float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+
+  int g = split;
+  for (; g + 96 < k_u4; g += 128) {
+    const uint4 b0 = __ldcs(b_v + g);
+    const uint4 b1 = __ldcs(b_v + g + 32);
+    const uint4 b2 = __ldcs(b_v + g + 64);
+    const uint4 b3 = __ldcs(b_v + g + 96);
+    const uint4 a0 = (a_v != nullptr) ? __ldg(a_v + g) : z4;
+    const uint4 a1 = (a_v != nullptr) ? __ldg(a_v + g + 32) : z4;
+    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a0.x, a0.y,
+                               b0.x, b0.y);
+    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a0.z, a0.w,
+                               b0.z, b0.w);
+    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a1.x, a1.y,
+                               b1.x, b1.y);
+    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a1.z, a1.w,
+                               b1.z, b1.w);
+    const uint4 a2 = (a_v != nullptr) ? __ldg(a_v + g + 64) : z4;
+    const uint4 a3 = (a_v != nullptr) ? __ldg(a_v + g + 96) : z4;
+    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a2.x, a2.y,
+                               b2.x, b2.y);
+    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a2.z, a2.w,
+                               b2.z, b2.w);
+    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a3.x, a3.y,
+                               b3.x, b3.y);
+    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a3.z, a3.w,
+                               b3.z, b3.w);
+  }
+  for (; g < k_u4; g += 32) {
+    const uint4 b0 = __ldcs(b_v + g);
+    const uint4 a0 = (a_v != nullptr) ? __ldg(a_v + g) : z4;
+    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a0.x, a0.y,
+                               b0.x, b0.y);
+    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a0.z, a0.w,
+                               b0.z, b0.w);
+  }
+  c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+  c4 += d4; c5 += d5; c6 += d6; c7 += d7;
+
+  auto red4 = [](float v) -> float {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    return v;
+  };
+  c0 = red4(c0); c1 = red4(c1); c2 = red4(c2); c3 = red4(c3);
+  c4 = red4(c4); c5 = red4(c5); c6 = red4(c6); c7 = red4(c7);
+
+  if (quad == 0) {
+    const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int r_o = r_e | 2;
+    const int col0 = lane & 2;
+    sred[warp][r_e][col0 + 0] = c0;
+    sred[warp][r_e][col0 + 1] = c1;
+    sred[warp][r_o][col0 + 0] = c2;
+    sred[warp][r_o][col0 + 1] = c3;
+    sred[warp][r_e][col0 + 4] = c4;
+    sred[warp][r_e][col0 + 5] = c5;
+    sred[warp][r_o][col0 + 4] = c6;
+    sred[warp][r_o][col0 + 5] = c7;
+  }
+  __syncthreads();
+
+  if (tid < 64) {
+    const int lr = tid >> 3;
+    const int lc = tid & 7;
+    const int rr = m_base + lr;
+    if (rr < args.num_tokens) {
+      const float tot =
+          ((sred[0][lr][lc] + sred[1][lr][lc]) +
+           (sred[2][lr][lc] + sred[3][lr][lc])) +
+          ((sred[4][lr][lc] + sred[5][lr][lc]) +
+           (sred[6][lr][lc] + sred[7][lr][lc]));
+      args.logits_scratch[static_cast<size_t>(rr) * args.num_experts + n_base +
+                          lc] = tot;
+    }
+  }
 }
 
 // High-occupancy 2D Split-E FP32-accumulate Gate GEMV (4 warps, 4 experts/CTA).
@@ -754,14 +867,35 @@ __global__ __launch_bounds__(128, 4) void moe_gate_gemv_fp16_to_fp32_kernel(
       const uint4* x1_v = reinterpret_cast<const uint4*>(x1);
       const uint4* x2_v = reinterpret_cast<const uint4*>(x2);
       const uint4* x3_v = reinterpret_cast<const uint4*>(x3);
-      for (int i = lane; i < vec_h; i += 32) {
-        const uint4 wv = __ldg(w_v + i);
-        const float2 w0 = u32_to_f2(wv.x), w1 = u32_to_f2(wv.y);
-        const float2 w2 = u32_to_f2(wv.z), w3 = u32_to_f2(wv.w);
-        acc0 += dot8_u4_f32(__ldg(x0_v + i), w0, w1, w2, w3);
-        if constexpr (kTileM >= 2) if (v1) acc1 += dot8_u4_f32(__ldg(x1_v + i), w0, w1, w2, w3);
-        if constexpr (kTileM >= 3) if (v2) acc2 += dot8_u4_f32(__ldg(x2_v + i), w0, w1, w2, w3);
-        if constexpr (kTileM >= 4) if (v3) acc3 += dot8_u4_f32(__ldg(x3_v + i), w0, w1, w2, w3);
+      if constexpr (kTileM == 1) {
+        int i = lane;
+        float acc_b = 0.0f;
+        for (; i + 32 < vec_h; i += 64) {
+          const uint4 wv0 = __ldcs(w_v + i);
+          const uint4 wv1 = __ldcs(w_v + i + 32);
+          const uint4 xv0 = __ldg(x0_v + i);
+          const uint4 xv1 = __ldg(x0_v + i + 32);
+          acc0 += dot8_u4_f32(xv0, u32_to_f2(wv0.x), u32_to_f2(wv0.y),
+                              u32_to_f2(wv0.z), u32_to_f2(wv0.w));
+          acc_b += dot8_u4_f32(xv1, u32_to_f2(wv1.x), u32_to_f2(wv1.y),
+                               u32_to_f2(wv1.z), u32_to_f2(wv1.w));
+        }
+        if (i < vec_h) {
+          const uint4 wv = __ldcs(w_v + i);
+          acc0 += dot8_u4_f32(__ldg(x0_v + i), u32_to_f2(wv.x), u32_to_f2(wv.y),
+                              u32_to_f2(wv.z), u32_to_f2(wv.w));
+        }
+        acc0 += acc_b;
+      } else {
+        for (int i = lane; i < vec_h; i += 32) {
+          const uint4 wv = __ldcs(w_v + i);
+          const float2 w0 = u32_to_f2(wv.x), w1 = u32_to_f2(wv.y);
+          const float2 w2 = u32_to_f2(wv.z), w3 = u32_to_f2(wv.w);
+          acc0 += dot8_u4_f32(__ldg(x0_v + i), w0, w1, w2, w3);
+          if constexpr (kTileM >= 2) if (v1) acc1 += dot8_u4_f32(__ldg(x1_v + i), w0, w1, w2, w3);
+          if constexpr (kTileM >= 3) if (v2) acc2 += dot8_u4_f32(__ldg(x2_v + i), w0, w1, w2, w3);
+          if constexpr (kTileM >= 4) if (v3) acc3 += dot8_u4_f32(__ldg(x3_v + i), w0, w1, w2, w3);
+        }
       }
     } else {
       for (int k = lane; k < args.hidden_size; k += 32) {
@@ -792,8 +926,7 @@ __global__ __launch_bounds__(256, 2) void moe_gate_fused_single_cta_kernel(
     MoeRouterArgs args) {
   __shared__ uint4 s_hidden_u4[512];
   __shared__ float s_logits[1024];
-  __shared__ uint64_t s_warp_max[8];
-  __shared__ uint64_t s_best;
+  __shared__ uint64_t s_warp_max[2][8];
   __shared__ int32_t s_topk_ids[32];
 
   half* s_hidden = reinterpret_cast<half*>(s_hidden_u4);
@@ -830,7 +963,7 @@ __global__ __launch_bounds__(256, 2) void moe_gate_fused_single_cta_kernel(
         args.out_topk_ids + static_cast<size_t>(tok) * args.top_k,
         args.out_topk_weights + static_cast<size_t>(tok) * args.top_k,
         args.num_experts, args.top_k, args.routed_scale, args.bias_on_logits,
-        s_warp_max, &s_best, s_topk_ids, tid);
+        s_warp_max, s_topk_ids, tid);
     __syncthreads();
   }
 }
@@ -1166,6 +1299,17 @@ extern "C" OnecatStatus onecat_moe_gate_sigmoid_bias_topk_fp16(
                     is_aligned16(args.hidden) && is_aligned16(args.gate_weight);
 
   if (args.logits_scratch != nullptr) {
+    if (vec8 && args.num_tokens >= 2 && (args.num_experts & 7) == 0 &&
+        (args.hidden_size & 127) == 0 && args.hidden_size >= 256) {
+      const dim3 grid(static_cast<unsigned int>(args.num_experts >> 3),
+                      static_cast<unsigned int>(ceil_div(args.num_tokens, 8)),
+                      1u);
+      moe_gate_hmma_n8_fp32_kernel<<<grid, 256, 0, cu_stream>>>(args);
+      const OnecatStatus st =
+          check_kernel_launch("moe_gate_hmma_n8_fp32_kernel");
+      if (st != ONECAT_OK) return st;
+      return launch_sigmoid_bias_topk_fp32(args, cu_stream);
+    }
     if (vec8) dispatch_gate_gemv<true>(args, cu_stream);
     else dispatch_gate_gemv<false>(args, cu_stream);
     const OnecatStatus st =

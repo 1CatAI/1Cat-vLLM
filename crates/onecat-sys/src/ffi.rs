@@ -323,6 +323,84 @@ impl Default for OnecatCommRmsNormDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatCommWideResDesc {
+    pub streams_in: *const c_void,
+    pub streams_out: *mut c_void,
+    pub update_partial: *const c_void,
+    pub write_logit: *const f32,
+    pub retention_logit: *const f32,
+    pub read_logit1: *const f32,
+    pub norm_weight1: *const c_void,
+    pub out1: *mut c_void,
+    pub read_logit2: *const f32,
+    pub norm_weight2: *const c_void,
+    pub out2: *mut c_void,
+    pub num_tokens: i32,
+    pub num_streams: i32,
+    pub hidden_size: i32,
+    pub max_forget: f32,
+    pub eps1: f32,
+    pub eps2: f32,
+}
+
+impl Default for OnecatCommWideResDesc {
+    fn default() -> Self {
+        Self {
+            streams_in: std::ptr::null(),
+            streams_out: std::ptr::null_mut(),
+            update_partial: std::ptr::null(),
+            write_logit: std::ptr::null(),
+            retention_logit: std::ptr::null(),
+            read_logit1: std::ptr::null(),
+            norm_weight1: std::ptr::null(),
+            out1: std::ptr::null_mut(),
+            read_logit2: std::ptr::null(),
+            norm_weight2: std::ptr::null(),
+            out2: std::ptr::null_mut(),
+            num_tokens: 0,
+            num_streams: 0,
+            hidden_size: 0,
+            max_forget: 0.0,
+            eps1: 0.0,
+            eps2: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCommMoeRouteSumRmsNormDesc {
+    pub down_f32: *const f32,
+    pub expert_ids: *const i32,
+    pub expert_weights: *const f32,
+    pub norm_weight: *const c_void,
+    pub output: *mut c_void,
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+}
+
+impl Default for OnecatCommMoeRouteSumRmsNormDesc {
+    fn default() -> Self {
+        Self {
+            down_f32: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            expert_weights: std::ptr::null(),
+            norm_weight: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            num_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+            hidden_size: 0,
+            eps: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatP2pArConvRmsNormDesc {
     pub partial: *const c_void,
     pub delta: *const c_void,
@@ -734,6 +812,14 @@ pub struct OnecatGemmFp16M8PackedDesc {
     pub tile: i32,
     pub warps: i32,
     pub alpha: f32,
+    pub beta: f32,
+    pub clamp_limit: f32,
+    pub a_row_stride: i32,
+    pub out_fp32: i32,
+    pub a1: *const c_void,
+    pub k0: i32,
+    pub k1: i32,
+    pub a1_row_stride: i32,
 }
 
 impl Default for OnecatGemmFp16M8PackedDesc {
@@ -751,6 +837,14 @@ impl Default for OnecatGemmFp16M8PackedDesc {
             tile: 0,
             warps: 0,
             alpha: 0.0,
+            beta: 0.0,
+            clamp_limit: 0.0,
+            a_row_stride: 0,
+            out_fp32: 0,
+            a1: std::ptr::null(),
+            k0: 0,
+            k1: 0,
+            a1_row_stride: 0,
         }
     }
 }
@@ -3296,6 +3390,12 @@ pub struct OnecatMoeMxfp4LatentDesc {
     pub clamp_limit: f32,
     pub scale_mode: i32,
     pub out_fp32: bool,
+    pub defer_route_sum: bool,
+    pub router_logits_fp32: *const f32,
+    pub router_biases: *const f32,
+    pub out_expert_ids: *mut i32,
+    pub out_expert_weights: *mut f32,
+    pub routed_scale: f32,
 }
 
 impl Default for OnecatMoeMxfp4LatentDesc {
@@ -3321,6 +3421,12 @@ impl Default for OnecatMoeMxfp4LatentDesc {
             clamp_limit: 0.0,
             scale_mode: 0,
             out_fp32: false,
+            defer_route_sum: false,
+            router_logits_fp32: std::ptr::null(),
+            router_biases: std::ptr::null(),
+            out_expert_ids: std::ptr::null_mut(),
+            out_expert_weights: std::ptr::null_mut(),
+            routed_scale: 0.0,
         }
     }
 }
@@ -6274,6 +6380,16 @@ unsafe extern "C" {
     pub fn onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommWideResDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommMoeRouteSumRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_top1x_argmax(

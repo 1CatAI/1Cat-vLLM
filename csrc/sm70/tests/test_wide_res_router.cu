@@ -8,6 +8,7 @@
 // and reports V100 microbenchmark latency (us) and effective HBM bandwidth.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
+#include "onecat/comm.h"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -999,6 +1001,569 @@ bool test_invalid_args(OnecatStream st) {
   return true;
 }
 
+// ============================================================================
+// 7. 1-Stage Sentinel-Push Fused AR + Wide Residual + RMSNorm Tests (TP2/TP4)
+// ============================================================================
+
+static_assert(sizeof(OnecatCommWideResDesc) == 112,
+              "OnecatCommWideResDesc C ABI size mismatch");
+static_assert(offsetof(OnecatCommWideResDesc, streams_in) == 0,
+              "OnecatCommWideResDesc::streams_in offset");
+static_assert(offsetof(OnecatCommWideResDesc, streams_out) == 8,
+              "OnecatCommWideResDesc::streams_out offset");
+static_assert(offsetof(OnecatCommWideResDesc, update_partial) == 16,
+              "OnecatCommWideResDesc::update_partial offset");
+static_assert(offsetof(OnecatCommWideResDesc, write_logit) == 24,
+              "OnecatCommWideResDesc::write_logit offset");
+static_assert(offsetof(OnecatCommWideResDesc, retention_logit) == 32,
+              "OnecatCommWideResDesc::retention_logit offset");
+static_assert(offsetof(OnecatCommWideResDesc, read_logit1) == 40,
+              "OnecatCommWideResDesc::read_logit1 offset");
+static_assert(offsetof(OnecatCommWideResDesc, norm_weight1) == 48,
+              "OnecatCommWideResDesc::norm_weight1 offset");
+static_assert(offsetof(OnecatCommWideResDesc, out1) == 56,
+              "OnecatCommWideResDesc::out1 offset");
+static_assert(offsetof(OnecatCommWideResDesc, read_logit2) == 64,
+              "OnecatCommWideResDesc::read_logit2 offset");
+static_assert(offsetof(OnecatCommWideResDesc, norm_weight2) == 72,
+              "OnecatCommWideResDesc::norm_weight2 offset");
+static_assert(offsetof(OnecatCommWideResDesc, out2) == 80,
+              "OnecatCommWideResDesc::out2 offset");
+static_assert(offsetof(OnecatCommWideResDesc, num_tokens) == 88,
+              "OnecatCommWideResDesc::num_tokens offset");
+static_assert(offsetof(OnecatCommWideResDesc, num_streams) == 92,
+              "OnecatCommWideResDesc::num_streams offset");
+static_assert(offsetof(OnecatCommWideResDesc, hidden_size) == 96,
+              "OnecatCommWideResDesc::hidden_size offset");
+static_assert(offsetof(OnecatCommWideResDesc, max_forget) == 100,
+              "OnecatCommWideResDesc::max_forget offset");
+static_assert(offsetof(OnecatCommWideResDesc, eps1) == 104,
+              "OnecatCommWideResDesc::eps1 offset");
+static_assert(offsetof(OnecatCommWideResDesc, eps2) == 108,
+              "OnecatCommWideResDesc::eps2 offset");
+
+bool test_comm_wide_res_single_gpu_validation(OnecatSession sess,
+                                              OnecatStream st) {
+  OnecatComm comm1 = nullptr;
+  CHECK_OK(onecat_comm_create_local_p2p(&sess, 1, &comm1));
+
+  DevBuf<half> d_buf(sess, 3 * 64);
+  DevBuf<float> d_logits(sess, 3);
+
+  OnecatCommWideResDesc desc{};
+  desc.streams_in = d_buf.ptr;
+  desc.streams_out = d_buf.ptr;
+  desc.update_partial = d_buf.ptr;
+  desc.write_logit = d_logits.ptr;
+  desc.retention_logit = d_logits.ptr;
+  desc.read_logit1 = d_logits.ptr;
+  desc.norm_weight1 = d_buf.ptr;
+  desc.out1 = d_buf.ptr;
+  desc.num_tokens = 1;
+  desc.num_streams = 3;
+  desc.hidden_size = 64;
+  desc.max_forget = 0.1f;
+  desc.eps1 = 1e-5f;
+
+  CHECK_ERR(onecat_comm_1stage_push_wide_res_rmsnorm_fp16(nullptr, &desc, st),
+            ONECAT_ERR_INVALID_ARG);
+  CHECK_ERR(onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm1, nullptr, st),
+            ONECAT_ERR_INVALID_ARG);
+  {
+    OnecatCommWideResDesc z = desc;
+    z.num_tokens = 0;
+    CHECK_OK(onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm1, &z, st));
+  }
+  {
+    OnecatCommWideResDesc bad = desc;
+    bad.num_tokens = -1;
+    CHECK_ERR(onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm1, &bad, st),
+              ONECAT_ERR_INVALID_ARG);
+  }
+  {
+    OnecatCommWideResDesc bad = desc;
+    bad.streams_in = nullptr;
+    CHECK_ERR(onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm1, &bad, st),
+              ONECAT_ERR_INVALID_ARG);
+  }
+  {
+    OnecatCommWideResDesc bad = desc;
+    bad.out1 = nullptr;
+    CHECK_ERR(onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm1, &bad, st),
+              ONECAT_ERR_INVALID_ARG);
+  }
+  // Single-GPU world_size == 1 must return ONECAT_ERR_UNSUPPORTED.
+  CHECK_ERR(onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm1, &desc, st),
+            ONECAT_ERR_UNSUPPORTED);
+
+  onecat_comm_destroy(comm1);
+  std::printf("[PASS] comm_1stage_push_wide_res single-GPU layout & validation\n");
+  return true;
+}
+
+bool run_comm_wide_res_tp(int world) {
+  OnecatSession sess[4] = {};
+  OnecatStream streams[4] = {};
+  OnecatComm comms[4] = {};
+  for (int r = 0; r < world; ++r) {
+    CHECK_OK(onecat_session_create(r, &sess[r]));
+    CHECK_OK(onecat_stream_create(sess[r], 0, &streams[r]));
+  }
+  CHECK_OK(onecat_comm_create_local_p2p(sess, world, comms));
+
+  auto cleanup = [&]() {
+    for (int r = 0; r < world; ++r) {
+      if (comms[r]) onecat_comm_destroy(comms[r]);
+      if (streams[r]) onecat_stream_destroy(streams[r]);
+      if (sess[r]) onecat_session_destroy(sess[r]);
+    }
+  };
+
+  if (!onecat_comm_has_nvlink_p2p(comms[0])) {
+    std::printf(
+        "[SKIP] comm_1stage_push_wide_res TP%d (NVLink P2P unavailable)\n",
+        world);
+    cleanup();
+    return true;
+  }
+
+  // Unsupported shape / alignment guard checks on multi-GPU comm (rank 0).
+  {
+    DevBuf<half> d_tmp(sess[0], 4 * 3 * 64);
+    DevBuf<float> d_lg(sess[0], 4);
+    OnecatCommWideResDesc base{};
+    base.streams_in = d_tmp.ptr;
+    base.streams_out = d_tmp.ptr;
+    base.update_partial = d_tmp.ptr;
+    base.write_logit = d_lg.ptr;
+    base.retention_logit = d_lg.ptr;
+    base.num_tokens = 1;
+    base.num_streams = 3;
+    base.hidden_size = 64;
+
+    OnecatCommWideResDesc b1 = base;
+    b1.num_streams = 4;
+    if (onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comms[0], &b1,
+                                                      streams[0]) !=
+        ONECAT_ERR_UNSUPPORTED) {
+      std::fprintf(stderr, "[FAIL] expected UNSUPPORTED for num_streams=4\n");
+      ++g_failures;
+      cleanup();
+      return false;
+    }
+    OnecatCommWideResDesc b2 = base;
+    b2.hidden_size = 3076;
+    if (onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comms[0], &b2,
+                                                      streams[0]) !=
+        ONECAT_ERR_UNSUPPORTED) {
+      std::fprintf(stderr, "[FAIL] expected UNSUPPORTED for H%%8!=0\n");
+      ++g_failures;
+      cleanup();
+      return false;
+    }
+    OnecatCommWideResDesc b3 = base;
+    b3.hidden_size = 6152;
+    if (onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comms[0], &b3,
+                                                      streams[0]) !=
+        ONECAT_ERR_UNSUPPORTED) {
+      std::fprintf(stderr, "[FAIL] expected UNSUPPORTED for H>6144\n");
+      ++g_failures;
+      cleanup();
+      return false;
+    }
+    OnecatCommWideResDesc b4 = base;
+    b4.streams_in = static_cast<const half*>(d_tmp.ptr) + 1;
+    if (onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comms[0], &b4,
+                                                      streams[0]) !=
+        ONECAT_ERR_UNSUPPORTED) {
+      std::fprintf(stderr, "[FAIL] expected UNSUPPORTED for unaligned ptr\n");
+      ++g_failures;
+      cleanup();
+      return false;
+    }
+  }
+
+  struct CommCase {
+    const char* name;
+    int32_t m;
+    int32_t h;
+    bool in_place;
+    bool r1;
+    bool r2;
+    uint32_t seed;
+    bool do_bench;
+  };
+  const CommCase cases[] = {
+      {"dual_inplace_m4_h3072", 4, 3072, true, true, true, 701, true},
+      {"single_oop_m4_h3072", 4, 3072, false, true, false, 702, false},
+      {"read2_only_m1_h3072", 1, 3072, true, false, true, 703, false},
+      {"write_only_m4_h3072", 4, 3072, true, false, false, 704, false},
+      {"grid_stride_m40_h3072", 40, 3072, true, true, true, 705, false},
+  };
+
+  bool ok = true;
+  for (const auto& c : cases) {
+    const size_t s_elems = static_cast<size_t>(c.m) * 3u * c.h;
+    const size_t t_elems = static_cast<size_t>(c.m) * c.h;
+    const auto h_streams = rand_fp16(s_elems, c.seed + 1, -1.5f, 1.5f);
+    std::vector<half> h_part[4];
+    for (int r = 0; r < world; ++r) {
+      h_part[r] = rand_fp16(t_elems, c.seed + 10u + static_cast<uint32_t>(r),
+                            -0.4f, 0.4f);
+    }
+    const auto h_wl = rand_fp32(3, c.seed + 2, -2.0f, 2.0f);
+    const auto h_rl = rand_fp32(3, c.seed + 3, -2.0f, 2.0f);
+    const auto h_rd1 = rand_fp32(3, c.seed + 4, -2.0f, 2.0f);
+    const auto h_rd2 = rand_fp32(3, c.seed + 5, -2.0f, 2.0f);
+    const auto h_nw1 = rand_fp16(c.h, c.seed + 6, 0.5f, 1.5f);
+    const auto h_nw2 = rand_fp16(c.h, c.seed + 7, 0.5f, 1.5f);
+    const float max_forget = 0.1f;
+    const float eps1 = 1e-5f;
+    const float eps2 = 2e-5f;
+
+    std::vector<DevBuf<half>*> d_st_in(world), d_st_out(world), d_upd(world),
+        d_nw1(world), d_nw2(world), d_o1(world), d_o2(world);
+    std::vector<DevBuf<half>*> d_ref_st(world), d_ref_upd(world),
+        d_ref_o1(world), d_ref_o2(world);
+    std::vector<DevBuf<float>*> d_wl(world), d_rl(world), d_rd1(world),
+        d_rd2(world);
+
+    for (int r = 0; r < world; ++r) {
+      d_st_in[r] = new DevBuf<half>(sess[r], s_elems);
+      d_st_out[r] = new DevBuf<half>(sess[r], c.in_place ? 0 : s_elems);
+      d_upd[r] = new DevBuf<half>(sess[r], t_elems);
+      d_nw1[r] = new DevBuf<half>(sess[r], c.h);
+      d_nw2[r] = new DevBuf<half>(sess[r], c.h);
+      d_o1[r] = new DevBuf<half>(sess[r], t_elems);
+      d_o2[r] = new DevBuf<half>(sess[r], t_elems);
+      d_ref_st[r] = new DevBuf<half>(sess[r], s_elems);
+      d_ref_upd[r] = new DevBuf<half>(sess[r], t_elems);
+      d_ref_o1[r] = new DevBuf<half>(sess[r], t_elems);
+      d_ref_o2[r] = new DevBuf<half>(sess[r], t_elems);
+      d_wl[r] = new DevBuf<float>(sess[r], 3);
+      d_rl[r] = new DevBuf<float>(sess[r], 3);
+      d_rd1[r] = new DevBuf<float>(sess[r], 3);
+      d_rd2[r] = new DevBuf<float>(sess[r], 3);
+
+      ok &= d_st_in[r]->upload(h_streams, streams[r]);
+      ok &= d_upd[r]->upload(h_part[r], streams[r]);
+      ok &= d_nw1[r]->upload(h_nw1, streams[r]);
+      ok &= d_nw2[r]->upload(h_nw2, streams[r]);
+      ok &= d_ref_st[r]->upload(h_streams, streams[r]);
+      ok &= d_ref_upd[r]->upload(h_part[r], streams[r]);
+      ok &= d_wl[r]->upload(h_wl, streams[r]);
+      ok &= d_rl[r]->upload(h_rl, streams[r]);
+      ok &= d_rd1[r]->upload(h_rd1, streams[r]);
+      ok &= d_rd2[r]->upload(h_rd2, streams[r]);
+    }
+    for (int r = 0; r < world; ++r) {
+      ok &= (onecat_stream_sync(streams[r]) == ONECAT_OK);
+    }
+
+    // Fused 1-stage sentinel-push launch across all ranks.
+    OnecatCommWideResDesc fdesc[4] = {};
+    for (int r = 0; r < world; ++r) {
+      fdesc[r].streams_in = d_st_in[r]->ptr;
+      fdesc[r].streams_out = c.in_place ? d_st_in[r]->ptr : d_st_out[r]->ptr;
+      fdesc[r].update_partial = d_upd[r]->ptr;
+      fdesc[r].write_logit = d_wl[r]->ptr;
+      fdesc[r].retention_logit = d_rl[r]->ptr;
+      fdesc[r].read_logit1 = c.r1 ? d_rd1[r]->ptr : nullptr;
+      fdesc[r].norm_weight1 = c.r1 ? d_nw1[r]->ptr : nullptr;
+      fdesc[r].out1 = c.r1 ? d_o1[r]->ptr : nullptr;
+      fdesc[r].read_logit2 = c.r2 ? d_rd2[r]->ptr : nullptr;
+      fdesc[r].norm_weight2 = c.r2 ? d_nw2[r]->ptr : nullptr;
+      fdesc[r].out2 = c.r2 ? d_o2[r]->ptr : nullptr;
+      fdesc[r].num_tokens = c.m;
+      fdesc[r].num_streams = 3;
+      fdesc[r].hidden_size = c.h;
+      fdesc[r].max_forget = max_forget;
+      fdesc[r].eps1 = eps1;
+      fdesc[r].eps2 = eps2;
+      ok &= (onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
+                 comms[r], &fdesc[r], streams[r]) == ONECAT_OK);
+    }
+    for (int r = 0; r < world; ++r) {
+      ok &= (onecat_stream_sync(streams[r]) == ONECAT_OK);
+    }
+    // Unfused reference: launch all-rank all_reduce first, then wide_res
+    // (never interleave a lazy-loaded kernel inside a collective launch loop).
+    for (int r = 0; r < world; ++r) {
+      ok &= (onecat_comm_all_reduce(comms[r], d_ref_upd[r]->ptr,
+                                    d_ref_upd[r]->ptr, t_elems,
+                                    ONECAT_DTYPE_FP16, streams[r]) ==
+             ONECAT_OK);
+    }
+    for (int r = 0; r < world; ++r) {
+      ok &= (onecat_stream_sync(streams[r]) == ONECAT_OK);
+    }
+    OnecatWideResDesc udesc[4] = {};
+    for (int r = 0; r < world; ++r) {
+      udesc[r].streams_in = d_ref_st[r]->ptr;
+      udesc[r].streams_out = d_ref_st[r]->ptr;
+      udesc[r].update = d_ref_upd[r]->ptr;
+      udesc[r].write_logit = d_wl[r]->ptr;
+      udesc[r].retention_logit = d_rl[r]->ptr;
+      udesc[r].read_logit1 = c.r1 ? d_rd1[r]->ptr : nullptr;
+      udesc[r].norm_weight1 = c.r1 ? d_nw1[r]->ptr : nullptr;
+      udesc[r].out1 = c.r1 ? d_ref_o1[r]->ptr : nullptr;
+      udesc[r].read_logit2 = c.r2 ? d_rd2[r]->ptr : nullptr;
+      udesc[r].norm_weight2 = c.r2 ? d_nw2[r]->ptr : nullptr;
+      udesc[r].out2 = c.r2 ? d_ref_o2[r]->ptr : nullptr;
+      udesc[r].num_tokens = c.m;
+      udesc[r].num_streams = 3;
+      udesc[r].hidden_size = c.h;
+      udesc[r].max_forget = max_forget;
+      udesc[r].eps1 = eps1;
+      udesc[r].eps2 = eps2;
+      ok &= (onecat_wide_res_write_read_rmsnorm_fp16(&udesc[r], streams[r]) ==
+             ONECAT_OK);
+    }
+    for (int r = 0; r < world; ++r) {
+      ok &= (onecat_stream_sync(streams[r]) == ONECAT_OK);
+    }
+
+    std::vector<half> got_s[4], got_o1[4], got_o2[4];
+    std::vector<half> ref_s0, ref_o1_0, ref_o2_0;
+    for (int r = 0; r < world; ++r) {
+      const DevBuf<half>* st_buf = c.in_place ? d_st_in[r] : d_st_out[r];
+      ok &= st_buf->download(got_s[r], streams[r]);
+      if (c.r1) ok &= d_o1[r]->download(got_o1[r], streams[r]);
+      if (c.r2) ok &= d_o2[r]->download(got_o2[r], streams[r]);
+    }
+    ok &= d_ref_st[0]->download(ref_s0, streams[0]);
+    if (c.r1) ok &= d_ref_o1[0]->download(ref_o1_0, streams[0]);
+    if (c.r2) ok &= d_ref_o2[0]->download(ref_o2_0, streams[0]);
+
+    // 1. Cross-rank bit-exactness: rank 0 == rank r for all r.
+    for (int r = 1; r < world; ++r) {
+      if (std::memcmp(got_s[0].data(), got_s[r].data(),
+                      s_elems * sizeof(half)) != 0) {
+        std::fprintf(stderr, "[FAIL] TP%d %s: streams rank0 != rank%d\n", world,
+                     c.name, r);
+        ++g_failures;
+        ok = false;
+      }
+      if (c.r1 && std::memcmp(got_o1[0].data(), got_o1[r].data(),
+                              t_elems * sizeof(half)) != 0) {
+        std::fprintf(stderr, "[FAIL] TP%d %s: out1 rank0 != rank%d\n", world,
+                     c.name, r);
+        ++g_failures;
+        ok = false;
+      }
+      if (c.r2 && std::memcmp(got_o2[0].data(), got_o2[r].data(),
+                              t_elems * sizeof(half)) != 0) {
+        std::fprintf(stderr, "[FAIL] TP%d %s: out2 rank0 != rank%d\n", world,
+                     c.name, r);
+        ++g_failures;
+        ok = false;
+      }
+    }
+
+    // 2. Parity vs unfused all_reduce + wide_res_write_read_rmsnorm.
+    const double tol_s = (world == 2) ? 0.0 : 4e-3;
+    const double tol_o = (world == 2) ? 0.0 : 8e-3;
+    const double min_c = (world == 2) ? 1.0 : 0.99999;
+    const ErrorMetrics em_s =
+        compare_f64(halves_to_f64(ref_s0), halves_to_f64(got_s[0]));
+    ok &= check_metrics(c.name, em_s, min_c, tol_s);
+    ErrorMetrics em_1{};
+    ErrorMetrics em_2{};
+    if (c.r1) {
+      em_1 = compare_f64(halves_to_f64(ref_o1_0), halves_to_f64(got_o1[0]));
+      ok &= check_metrics(c.name, em_1, min_c, tol_o);
+    }
+    if (c.r2) {
+      em_2 = compare_f64(halves_to_f64(ref_o2_0), halves_to_f64(got_o2[0]));
+      ok &= check_metrics(c.name, em_2, min_c, tol_o);
+    }
+
+    if (c.do_bench && ok) {
+      for (int r = 0; r < world; ++r) {
+        d_st_in[r]->upload(h_streams, streams[r]);
+      }
+      for (int r = 0; r < world; ++r) onecat_stream_sync(streams[r]);
+      for (int it = 0; it < 20; ++it) {
+        for (int r = 0; r < world; ++r) {
+          onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comms[r], &fdesc[r],
+                                                        streams[r]);
+        }
+      }
+      for (int r = 0; r < world; ++r) onecat_stream_sync(streams[r]);
+      OnecatEvent ev0 = nullptr;
+      OnecatEvent ev1 = nullptr;
+      onecat_event_create(sess[0], true, &ev0);
+      onecat_event_create(sess[0], true, &ev1);
+      onecat_event_record(ev0, streams[0]);
+      for (int it = 0; it < 200; ++it) {
+        for (int r = 0; r < world; ++r) {
+          onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comms[r], &fdesc[r],
+                                                        streams[r]);
+        }
+      }
+      onecat_event_record(ev1, streams[0]);
+      for (int r = 0; r < world; ++r) onecat_stream_sync(streams[r]);
+      float fused_us = 0.0f;
+      onecat_event_elapsed_us(ev0, ev1, &fused_us);
+      fused_us /= 200.0f;
+      onecat_event_destroy(ev0);
+      onecat_event_destroy(ev1);
+      std::printf(
+          "[PASS] comm_1stage_push_wide_res TP%d %s: rank_exact=1 "
+          "s_err=%.2e o1_err=%.2e o2_err=%.2e | %.2f us\n",
+          world, c.name, em_s.max_abs, em_1.max_abs, em_2.max_abs, fused_us);
+    } else if (ok) {
+      std::printf(
+          "[PASS] comm_1stage_push_wide_res TP%d %s: rank_exact=1 "
+          "s_err=%.2e o1_err=%.2e o2_err=%.2e\n",
+          world, c.name, em_s.max_abs, em_1.max_abs, em_2.max_abs);
+    }
+
+    for (int r = 0; r < world; ++r) {
+      delete d_st_in[r];
+      delete d_st_out[r];
+      delete d_upd[r];
+      delete d_nw1[r];
+      delete d_nw2[r];
+      delete d_o1[r];
+      delete d_o2[r];
+      delete d_ref_st[r];
+      delete d_ref_upd[r];
+      delete d_ref_o1[r];
+      delete d_ref_o2[r];
+      delete d_wl[r];
+      delete d_rl[r];
+      delete d_rd1[r];
+      delete d_rd2[r];
+    }
+  }
+
+  // Interleaved 64x back-to-back lockstep test: wide_res (H=3072) +
+  // overwrite_res (H=768, residual_inout=nullptr) sharing push_gen/push_buf.
+  {
+    constexpr int32_t kM = 4;
+    constexpr int32_t kH = 3072;
+    constexpr int32_t kHMoe = 768;
+    const auto h_st = rand_fp16(kM * 3 * kH, 801, -0.5f, 0.5f);
+    const auto h_up = rand_fp16(kM * kH, 802, -0.05f, 0.05f);
+    const auto h_moe = rand_fp16(kM * kHMoe, 803, -0.5f, 0.5f);
+    const auto h_w1 = rand_fp16(kH, 804, 0.8f, 1.2f);
+    const auto h_w2 = rand_fp16(kH, 805, 0.8f, 1.2f);
+    const auto h_wm = rand_fp16(kHMoe, 806, 0.8f, 1.2f);
+    const std::vector<float> h_lg = {0.1f, -0.2f, 0.3f};
+
+    std::vector<DevBuf<half>*> d_st(world), d_up(world), d_o1(world),
+        d_o2(world), d_w1(world), d_w2(world), d_moe(world), d_wm(world);
+    std::vector<DevBuf<float>*> d_lg(world);
+    for (int r = 0; r < world; ++r) {
+      d_st[r] = new DevBuf<half>(sess[r], h_st.size());
+      d_up[r] = new DevBuf<half>(sess[r], h_up.size());
+      d_o1[r] = new DevBuf<half>(sess[r], h_up.size());
+      d_o2[r] = new DevBuf<half>(sess[r], h_up.size());
+      d_w1[r] = new DevBuf<half>(sess[r], kH);
+      d_w2[r] = new DevBuf<half>(sess[r], kH);
+      d_moe[r] = new DevBuf<half>(sess[r], h_moe.size());
+      d_wm[r] = new DevBuf<half>(sess[r], kHMoe);
+      d_lg[r] = new DevBuf<float>(sess[r], 3);
+      ok &= d_st[r]->upload(h_st, streams[r]);
+      ok &= d_up[r]->upload(h_up, streams[r]);
+      ok &= d_w1[r]->upload(h_w1, streams[r]);
+      ok &= d_w2[r]->upload(h_w2, streams[r]);
+      ok &= d_moe[r]->upload(h_moe, streams[r]);
+      ok &= d_wm[r]->upload(h_wm, streams[r]);
+      ok &= d_lg[r]->upload(h_lg, streams[r]);
+    }
+    for (int r = 0; r < world; ++r) onecat_stream_sync(streams[r]);
+
+    for (int it = 0; it < 64; ++it) {
+      for (int r = 0; r < world; ++r) {
+        OnecatCommWideResDesc wd{};
+        wd.streams_in = d_st[r]->ptr;
+        wd.streams_out = d_st[r]->ptr;
+        wd.update_partial = d_up[r]->ptr;
+        wd.write_logit = d_lg[r]->ptr;
+        wd.retention_logit = d_lg[r]->ptr;
+        wd.read_logit1 = d_lg[r]->ptr;
+        wd.norm_weight1 = d_w1[r]->ptr;
+        wd.out1 = d_o1[r]->ptr;
+        wd.read_logit2 = d_lg[r]->ptr;
+        wd.norm_weight2 = d_w2[r]->ptr;
+        wd.out2 = d_o2[r]->ptr;
+        wd.num_tokens = kM;
+        wd.num_streams = 3;
+        wd.hidden_size = kH;
+        wd.max_forget = 0.1f;
+        wd.eps1 = 1e-5f;
+        wd.eps2 = 1e-5f;
+        ok &= (onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
+                   comms[r], &wd, streams[r]) == ONECAT_OK);
+      }
+      for (int r = 0; r < world; ++r) {
+        OnecatCommRmsNormDesc md{};
+        md.hidden_inout = d_moe[r]->ptr;
+        md.residual_inout = nullptr;
+        md.norm_weight = d_wm[r]->ptr;
+        md.num_tokens = kM;
+        md.hidden_size = kHMoe;
+        md.eps = 1e-5f;
+        ok &= (onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
+                   comms[r], &md, streams[r]) == ONECAT_OK);
+      }
+    }
+    for (int r = 0; r < world; ++r) {
+      ok &= (onecat_stream_sync(streams[r]) == ONECAT_OK);
+    }
+
+    std::vector<half> o1_0, o1_r, moe_0, moe_r;
+    ok &= d_o1[0]->download(o1_0, streams[0]);
+    ok &= d_moe[0]->download(moe_0, streams[0]);
+    for (int r = 1; r < world; ++r) {
+      ok &= d_o1[r]->download(o1_r, streams[r]);
+      ok &= d_moe[r]->download(moe_r, streams[r]);
+      if (std::memcmp(o1_0.data(), o1_r.data(), o1_0.size() * sizeof(half)) !=
+              0 ||
+          std::memcmp(moe_0.data(), moe_r.data(),
+                      moe_0.size() * sizeof(half)) != 0) {
+        std::fprintf(stderr,
+                     "[FAIL] TP%d interleaved_64x rank0 != rank%d\n", world, r);
+        ++g_failures;
+        ok = false;
+      }
+    }
+    if (ok) {
+      std::printf(
+          "[PASS] comm_1stage_push_wide_res TP%d interleaved_64x "
+          "(wide_res+overwrite_res): rank_exact=1\n",
+          world);
+    }
+    for (int r = 0; r < world; ++r) {
+      delete d_st[r];
+      delete d_up[r];
+      delete d_o1[r];
+      delete d_o2[r];
+      delete d_w1[r];
+      delete d_w2[r];
+      delete d_moe[r];
+      delete d_wm[r];
+      delete d_lg[r];
+    }
+  }
+
+  cleanup();
+  return ok;
+}
+
+bool test_comm_1stage_push_wide_res_rmsnorm(int32_t dev_count) {
+  bool ok = true;
+  if (dev_count >= 2) {
+    ok &= run_comm_wide_res_tp(2);
+  }
+  if (dev_count >= 4) {
+    ok &= run_comm_wide_res_tp(4);
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1031,9 +1596,12 @@ int main() {
   ok &= test_clamped_relu2(sess, st);
   ok &= test_moe_sigmoid_bias_topk_fp32(sess, st);
   ok &= test_moe_gate_sigmoid_bias_topk_fp16(sess, st);
+  ok &= test_comm_wide_res_single_gpu_validation(sess, st);
 
   onecat_session_sync(sess);
   onecat_session_destroy(sess);
+
+  ok &= test_comm_1stage_push_wide_res_rmsnorm(dev_count);
 
   if (!ok || g_failures > 0) {
     std::fprintf(stderr, "test_wide_res_router FAILED with %d failure(s).\n",

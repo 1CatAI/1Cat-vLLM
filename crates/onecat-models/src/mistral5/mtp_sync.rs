@@ -12,6 +12,7 @@ use crate::{
     spec_graph_key,
 };
 
+use super::m8_pack::forward_m8_packed;
 use super::mtp::{RoundMetaOffsets, round_meta_offsets};
 use super::types::{Mistral5MtpState, Mistral5Rank};
 
@@ -71,7 +72,7 @@ impl Mistral5Rank {
         let k = (round.mtp_steps as usize).clamp(1, max_k);
         let (k1, verify_max_kv) = (k + 1, round.max_kv_len + (k as i32) + 1);
         let use_graph = self.lm_head.can_capture_argmax(comm)
-            && verify_max_kv <= self.graph_max_kv_len
+            && verify_max_kv <= self.shared.graph_max_kv_len
             && bucket_size.is_some_and(|b| {
                 b >= actual_b
                     && b <= max_batch_mtp
@@ -86,15 +87,17 @@ impl Mistral5Rank {
         ensure!(actual_b <= eff_b && eff_b <= max_batch_mtp, "MTP batch OOB");
 
         let (actual_verify, off) = (actual_b * k1, round_meta_offsets(eff_b, k));
-        let block_size = self.dsa_kv.block_size.max(1);
+        let block_size = self.shared.dsa_kv.block_size.max(1);
         let (dummy_slot, phys_dummy_gdn) = (
-            self.dsa_kv.virtual_dummy_block * block_size,
-            self.gdn_pool.phys_dummy_slot,
+            self.shared.dsa_kv.virtual_dummy_block * block_size,
+            self.shared.gdn_pool.phys_dummy_slot,
         );
         let phys_in = self
+            .shared
             .gdn_pool
             .map_logical_slots_to_phys(&round.state_slots[..actual_b])?;
         let phys_out = self
+            .shared
             .gdn_pool
             .map_logical_slots_to_phys(&round.out_state_slots[..actual_verify])?;
 
@@ -195,53 +198,99 @@ impl Mistral5Rank {
         }
 
         let d_hid = DevicePtr::from_buf(&self.scratch.d_hidden);
+        let draft_out_cap = self.mtp_ref()?.draft_out_cap;
         if round.materialize_logits {
-            let (ws, ws_b) = (
-                DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-                self.scratch.d_workspace.len(),
+            let rows = actual_verify as i32;
+            if (1..=8).contains(&rows)
+                && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
+                && let Some(ref m8) = self.shared.weights.lm_head_m8
+            {
+                forward_m8_packed(
+                    m8,
+                    d_hid,
+                    DeviceMutPtr::from_buf(&self.lm_head.d_logits),
+                    rows,
+                    stream,
+                )?;
+            } else {
+                let (ws, ws_b) = (
+                    DeviceMutPtr::from_buf(&self.scratch.d_workspace),
+                    self.scratch.d_workspace.len(),
+                );
+                self.lm_head
+                    .project_logits_only(sess, d_hid, rows, ws, ws_b, 8, 0, stream)?;
+            }
+            self.spec_timer.mark_after_verify(stream)?;
+            let (n_drafts, mtp) = (actual_b * k, self.mtp_mut()?);
+            ensure!(
+                n_drafts <= mtp.h_round_out.len(),
+                "h_round_out draft overflow"
             );
-            self.lm_head.project_logits_only(
-                sess,
-                d_hid,
-                actual_verify as i32,
-                ws,
-                ws_b,
-                8,
-                0,
+            let d_draft = DevicePtr::from_buf(&mtp.d_round_out);
+            ops_mem::memcpy_d2h_slice_async(&mut mtp.h_round_out[..n_drafts], d_draft, stream)?;
+            ops_mem::stream_sync(stream)?;
+            return Ok((mtp.h_round_out[..n_drafts].to_vec(), Vec::new()));
+        }
+
+        let ver_out =
+            DeviceMutPtr::from_buf_offset(&self.mtp_ref()?.d_round_out, draft_out_cap * 4);
+        self.run_mtp_lm_head_argmax(sess, comm, d_hid, actual_verify as i32, ver_out, stream)?;
+
+        // Overlapped in-round MTP_SYNC_GRAPH + single pinned D2H on copy_stream (eliminates
+        // post-verify IPC stall & lets non-zero TP ranks stay 100% asynchronous).
+        let sync_verify_on_host =
+            self.shared.ctx.rank == 0 || comm.is_none() || !self.lm_head.is_sharded();
+        if sync_verify_on_host {
+            self.spec_timer.mark_after_verify(stream)?;
+            self.mtp_ref()?.verify_lm_done_ev.record(stream)?;
+        }
+
+        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
+        let can_launch_sync_in_round =
+            use_graph && self.lm_head.can_capture_argmax(comm) && graph_cache.has(sync_key);
+        if can_launch_sync_in_round {
+            let mtp = self.mtp_mut()?;
+            ops_spec::mtp_greedy_prep_sync(
+                DevicePtr::from_buf(&mtp.d_round_meta),
+                DevicePtr::from_buf(&mtp.d_round_out),
+                DeviceMutPtr::from_buf(&mtp.d_sync_meta),
+                draft_out_cap as i32,
+                eff_b as i32,
+                k as i32,
                 stream,
             )?;
-        } else {
-            let ver_out = DeviceMutPtr::from_buf(&self.mtp_ref()?.d_verify_tokens_out);
-            self.run_mtp_lm_head_argmax(sess, comm, d_hid, actual_verify as i32, ver_out, stream)?;
+            graph_cache.launch(sync_key, stream)?;
+            mtp.sync_launched_in_round = true;
         }
-        self.spec_timer.mark_after_verify(stream)?;
 
+        if !sync_verify_on_host {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let d2h_stream = if can_launch_sync_in_round {
+            sess.copy_stream()
+        } else {
+            stream
+        };
         let (n_drafts, mtp) = (actual_b * k, self.mtp_mut()?);
         ensure!(
-            n_drafts <= mtp.h_draft_tokens_out.len(),
-            "h_draft_tokens_out overflow"
+            draft_out_cap + actual_verify <= mtp.h_round_out.len(),
+            "h_round_out overflow"
         );
-        let d_draft = DevicePtr::from_buf(&mtp.d_draft_tokens_out);
-        ops_mem::memcpy_d2h_slice_async(&mut mtp.h_draft_tokens_out[..n_drafts], d_draft, stream)?;
-        if !round.materialize_logits {
-            ensure!(
-                actual_verify <= mtp.h_verify_tokens_out.len(),
-                "h_verify_tokens_out overflow"
-            );
-            let d_ver = DevicePtr::from_buf(&mtp.d_verify_tokens_out);
-            ops_mem::memcpy_d2h_slice_async(
-                &mut mtp.h_verify_tokens_out[..actual_verify],
-                d_ver,
-                stream,
-            )?;
+        if can_launch_sync_in_round {
+            ops_mem::stream_wait_event(d2h_stream, &mtp.verify_lm_done_ev)?;
         }
-        ops_mem::stream_sync(stream)?;
-        let ver = if round.materialize_logits {
-            Vec::new()
-        } else {
-            mtp.h_verify_tokens_out[..actual_verify].to_vec()
-        };
-        Ok((mtp.h_draft_tokens_out[..n_drafts].to_vec(), ver))
+        let d_all = DevicePtr::from_buf(&mtp.d_round_out);
+        ops_mem::memcpy_d2h_slice_async(
+            &mut mtp.h_round_out[..draft_out_cap + actual_verify],
+            d_all,
+            d2h_stream,
+        )?;
+        mtp.verify_done_ev.record(d2h_stream)?;
+        mtp.verify_done_ev.sync()?;
+        Ok((
+            mtp.h_round_out[..n_drafts].to_vec(),
+            mtp.h_round_out[draft_out_cap..draft_out_cap + actual_verify].to_vec(),
+        ))
     }
 
     pub(super) fn execute_mtp_sync_impl(
@@ -252,7 +301,7 @@ impl Mistral5Rank {
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.mtp.is_none() || self.weights.mtp.is_none() || sync.num_seqs <= 0 {
+        if self.mtp.is_none() || self.shared.weights.mtp.is_none() || sync.num_seqs <= 0 {
             return Ok(());
         }
         let actual_b = sync.num_seqs as usize;
@@ -300,7 +349,7 @@ impl Mistral5Rank {
         let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
         if verify_used_graph
             && self.lm_head.can_capture_argmax(comm)
-            && max_kv_len <= self.graph_max_kv_len
+            && max_kv_len <= self.shared.graph_max_kv_len
             && sync.bucket_size == Some(eff_b)
             && graph_cache.has(sync_key)
         {
@@ -319,11 +368,11 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         self.upload_mtp_bt_and_t2s(None, 0, b, k + 1, false, st)?;
-        let bs = self.dsa_kv.block_size.max(1);
-        let dummy_gdn = self.gdn_pool.phys_dummy_slot;
-        let row_b = (self.ctx.hidden_size as usize) * 2;
+        let bs = self.shared.dsa_kv.block_size.max(1);
+        let dummy_gdn = self.shared.gdn_pool.phys_dummy_slot;
+        let row_b = (self.shared.ctx.hidden_size as usize) * 2;
         let (dummy_slot, off) = (
-            self.dsa_kv.virtual_dummy_block * bs,
+            self.shared.dsa_kv.virtual_dummy_block * bs,
             round_meta_offsets(b, k),
         );
         let mtp = self.mtp_mut()?;
@@ -346,7 +395,7 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_draft_steps(sess, comm, b, k, self.graph_max_kv_len, bt, true, st)
+        self.run_mtp_draft_steps(sess, comm, b, k, self.shared.graph_max_kv_len, bt, true, st)
     }
 
     pub(super) fn prepare_mtp_verify_capture_impl(
@@ -371,7 +420,7 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_verify_backbone(sess, comm, b, k + 1, self.graph_max_kv_len, bt, st)
+        self.run_mtp_verify_backbone(sess, comm, b, k + 1, self.shared.graph_max_kv_len, bt, st)
     }
 
     pub(super) fn prepare_mtp_sync_capture_impl(
@@ -401,6 +450,6 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_sync_body(sess, comm, b, k, self.graph_max_kv_len, bt, st)
+        self.run_mtp_sync_body(sess, comm, b, k, self.shared.graph_max_kv_len, bt, st)
     }
 }

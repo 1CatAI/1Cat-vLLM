@@ -570,6 +570,396 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
 }
 
 // ============================================================================
+// 2b. Mode A H=4 Multi-Query-Parallel Volta HMMA884 Scorer (!is_ag fast path)
+//     Packs 2 tokens (2x4 heads = 8 rows) into every m8n8k4 HMMA instruction!
+//     - nt in {3, 4}: ALL 8 warps active (2 token-pairs x 4 key-chunks of 32
+//       keys) in ONE SINGLE PASS over XOR-swizzled bank-free ks[128][128]!
+//     - nt in {1, 2}: ALL 8 warps active (8 key-chunks of 16 keys, 2-way K
+//       split reduced in-register via shfl_xor(8) before ReLU)!
+//     Direct L1-cached owned_lb + block_table lookup (zero s_row_idx/s_gcol
+//     SMEM), early exit for empty tail CTAs, and 1-barrier single-seq M<=4
+//     fast path (s_q/vis/w preloaded once before col0 loop), regs <= 96, lmem=0.
+// ============================================================================
+
+template <bool EmitBlkMax>
+__global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_h4_kernel(
+    const __half* __restrict__ q_idx_fp16,
+    const int8_t* __restrict__ k_idx_cache_i8,
+    const float* __restrict__ k_idx_scales_fp32,
+    const float* __restrict__ q_weights_fp32,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ owned_lb,
+    const int32_t* __restrict__ owned_counts, __half* __restrict__ out_scores,
+    __half* __restrict__ out_blk_max, int32_t num_rows, int32_t page_size_comp,
+    int32_t max_blocks_per_seq, int32_t max_owned_blocks, int32_t ratio,
+    int32_t score_stride, int32_t dcp_size, int32_t dcp_mask, int32_t dcp_shift,
+    int32_t dcp_rank, int32_t virtual_dummy_block, int32_t phys_dummy_block,
+    int32_t /*q_layout*/, int32_t t_tile) {
+  (void)dcp_size;
+  constexpr int kD = 128, kKTile = 128;
+
+  __shared__ alignas(16) uint4 s_ks_u4[kKTile * 16];  // 32,768 B (swizzled)
+  __shared__ alignas(16) __half s_q[16][kD + 8];      //  4,352 B (0-conflict)
+  __shared__ int64_t s_row_idx[kKTile];               //  1,024 B (pre-resolved)
+
+  const int32_t col_start = static_cast<int32_t>(blockIdx.x) * kKTile;
+  if (col_start >= score_stride) return;
+  const int32_t col_step = static_cast<int32_t>(gridDim.x) * kKTile;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5, lane = tid & 31;
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int sub_t = lane >> 4;
+  const int col_a = lane & 2;
+  const int h0 = lane & 1;
+  const int h2 = h0 + 2;
+
+  const bool p_pow2 = ((page_size_comp & (page_size_comp - 1)) == 0);
+  const int32_t p_shift = p_pow2 ? idx_dcp_pow2_shift(page_size_comp) : -1;
+  const int32_t p_mask = page_size_comp - 1;
+  const __half neg_inf = idx_neg_inf_half();
+
+  const int32_t seq0 =
+      (num_rows <= 4 && gridDim.y == 1) ? __ldg(token_to_seq) : -1;
+  bool fast_single_seq = (seq0 >= 0);
+  for (int32_t t = 1; fast_single_seq && t < num_rows; ++t) {
+    if (__ldg(token_to_seq + t) != seq0) fast_single_seq = false;
+  }
+
+  auto load_q_tile = [&](int32_t tok_base, int nt_val) {
+    const int q_r = tid >> 4, q_c = (tid & 15) << 3;
+    const __half* q_base =
+        q_idx_fp16 + static_cast<int64_t>(tok_base) * (4 * kD);
+    *reinterpret_cast<uint4*>(&s_q[q_r][q_c]) =
+        (tid < nt_val * 64)
+            ? __ldg(reinterpret_cast<const uint4*>(
+                  q_base + (static_cast<int64_t>(q_r) << 7) + q_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  int32_t f_total_local = 0;
+  int32_t f_vis0 = 0, f_vis1 = 0, f_vis2 = 0, f_vis3 = 0, f_max_vis = 0;
+  float f_w0 = 0.0f, f_w2 = 0.0f;
+  if (fast_single_seq) {
+    f_total_local =
+        min(__ldg(owned_counts + seq0) * page_size_comp, score_stride);
+    if (col_start >= f_total_local) return;
+    auto load_vis = [&](int32_t t) -> int32_t {
+      if (t >= num_rows) return 0;
+      const int32_t p = __ldg(positions + t);
+      return (p >= 0) ? ((p + 1) / ratio) : 0;
+    };
+    f_vis0 = load_vis(0); f_vis1 = load_vis(1);
+    f_vis2 = load_vis(2); f_vis3 = load_vis(3);
+    f_max_vis = max(max(f_vis0, f_vis1), max(f_vis2, f_vis3));
+    load_q_tile(0, num_rows);
+    const int32_t my_dt = (num_rows <= 2) ? sub_t : (((wid & 1) << 1) | sub_t);
+    if (my_dt < num_rows) {
+      f_w0 = __ldg(q_weights_fp32 + static_cast<int64_t>(my_dt) * 4 + h0);
+      f_w2 = __ldg(q_weights_fp32 + static_cast<int64_t>(my_dt) * 4 + h2);
+    }
+  }
+
+  auto get_gcol = [&](const int32_t* seq_olb, int32_t lc) -> int32_t {
+    if (seq_olb == nullptr) return -1;
+    const int32_t blk = (p_shift >= 0) ? (lc >> p_shift) : (lc / page_size_comp);
+    const int32_t off = (p_shift >= 0) ? (lc & p_mask) : (lc - blk * page_size_comp);
+    const int32_t lb = __ldg(seq_olb + blk);
+    return (lb >= 0) ? (lb * page_size_comp + off) : -1;
+  };
+  auto fill_neg_inf_row = [&](int32_t tok_i, int32_t col0) {
+    if (tid < kKTile && (col0 + tid) < score_stride) {
+      out_scores[static_cast<int64_t>(tok_i) * score_stride + col0 + tid] = neg_inf;
+    }
+    if constexpr (EmitBlkMax) {
+      if (tid < (kKTile >> 3) && ((col0 >> 3) + tid) < (score_stride >> 3)) {
+        out_blk_max[static_cast<int64_t>(tok_i) * (score_stride >> 3) +
+                    (col0 >> 3) + tid] = neg_inf;
+      }
+    }
+  };
+  auto load_ks_tile = [&](int32_t cur_seq, int32_t col0, int32_t valid_cols) {
+    const int32_t* seq_olb =
+        owned_lb + static_cast<int64_t>(cur_seq) * max_owned_blocks;
+    const int32_t* seq_bt =
+        block_table + static_cast<int64_t>(cur_seq) * max_blocks_per_seq;
+    if (tid < kKTile) {
+      int64_t ridx = -1;
+      if (tid < valid_cols) {
+        const int32_t lc = col0 + tid;
+        const int32_t blk =
+            (p_shift >= 0) ? (lc >> p_shift) : (lc / page_size_comp);
+        const int32_t lb = __ldg(seq_olb + blk);
+        if (lb >= 0) {
+          const int32_t pb = idx_dcp_filter_block(
+              __ldg(seq_bt + lb), dcp_mask, dcp_shift, dcp_rank,
+              virtual_dummy_block, phys_dummy_block);
+          if (pb >= 0) {
+            const int32_t off =
+                (p_shift >= 0) ? (lc & p_mask) : (lc % page_size_comp);
+            ridx = static_cast<int64_t>(pb) * page_size_comp + off;
+          }
+        }
+      }
+      s_row_idx[tid] = ridx;
+    }
+    __syncthreads();
+    uint4 raw_buf[4];
+    float sc_buf[4];
+    bool ok_buf[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i = tid + u * 256, j = i >> 3, c = (i & 7) << 4;
+      const int64_t ridx = (j < valid_cols) ? s_row_idx[j] : -1;
+      if (ridx >= 0) {
+        raw_buf[u] = __ldcs(
+            reinterpret_cast<const uint4*>(k_idx_cache_i8 + ridx * kD + c));
+        sc_buf[u] = __ldg(k_idx_scales_fp32 + ridx * 2 + (c >> 6));
+        ok_buf[u] = true;
+      } else {
+        raw_buf[u] = make_uint4(0u, 0u, 0u, 0u);
+        sc_buf[u] = 0.0f;
+        ok_buf[u] = false;
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i = tid + u * 256, j = i >> 3;
+      const int c_u4 = (i & 7) << 1, flip = (i >> 2) & 1;
+      const int swz = (j & 3) | ((j & 8) >> 1);
+      uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = make_uint4(0u, 0u, 0u, 0u);
+      if (ok_buf[u]) {
+        lo = idx_dequant_i8x8_fast(make_uint2(raw_buf[u].x, raw_buf[u].y),
+                                   sc_buf[u]);
+        hi = idx_dequant_i8x8_fast(make_uint2(raw_buf[u].z, raw_buf[u].w),
+                                   sc_buf[u]);
+      }
+      s_ks_u4[(j << 4) | ((c_u4 | flip) ^ swz)] = flip ? hi : lo;
+      s_ks_u4[(j << 4) | ((c_u4 | (flip ^ 1)) ^ swz)] = flip ? lo : hi;
+    }
+  };
+
+  auto reduce_emit_4keys = [&](int32_t col0, const int32_t* seq_olb,
+                               int32_t valid_cols, int32_t tok_i, int32_t vis_i,
+                               bool tok_active, bool write_lane,
+                               int32_t key_base, int32_t blk_in_tile,
+                               const float c[8]) {
+    const float w0 =
+        fast_single_seq
+            ? f_w0
+            : (tok_active
+                   ? __ldg(q_weights_fp32 + static_cast<int64_t>(tok_i) * 4 + h0)
+                   : 0.0f);
+    const float w2 =
+        fast_single_seq
+            ? f_w2
+            : (tok_active
+                   ? __ldg(q_weights_fp32 + static_cast<int64_t>(tok_i) * 4 + h2)
+                   : 0.0f);
+    float s0 = fmaxf(c[0], 0.0f) * w0 + fmaxf(c[2], 0.0f) * w2;
+    float s1 = fmaxf(c[1], 0.0f) * w0 + fmaxf(c[3], 0.0f) * w2;
+    float s4 = fmaxf(c[4], 0.0f) * w0 + fmaxf(c[6], 0.0f) * w2;
+    float s5 = fmaxf(c[5], 0.0f) * w0 + fmaxf(c[7], 0.0f) * w2;
+    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1);
+    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1);
+    s4 += __shfl_xor_sync(0xFFFFFFFFu, s4, 1);
+    s5 += __shfl_xor_sync(0xFFFFFFFFu, s5, 1);
+    const int32_t j0 = key_base + col_a;
+    const bool fast_gcol = (p_shift >= 0 && page_size_comp >= 8);
+    int32_t gcol_blk_base = -1;
+    if (fast_gcol && seq_olb != nullptr && key_base < valid_cols) {
+      const int32_t lc_b = col0 + key_base;
+      const int32_t lb_b = __ldg(seq_olb + (lc_b >> p_shift));
+      gcol_blk_base = (lb_b >= 0) ? ((lb_b << p_shift) + (lc_b & p_mask)) : -1;
+    }
+    auto eval_k = [&](int32_t jj, int32_t d8, float sv, __half& out_h) -> float {
+      int32_t gcol = -1;
+      if (jj < valid_cols && seq_olb != nullptr) {
+        gcol = fast_gcol ? ((gcol_blk_base >= 0) ? (gcol_blk_base + d8) : -1)
+                         : get_gcol(seq_olb, col0 + jj);
+      }
+      const bool ok = tok_active && (jj < valid_cols) && (gcol >= 0) && (gcol < vis_i);
+      out_h = ok ? __float2half_rn(sv) : neg_inf;
+      if constexpr (EmitBlkMax) {
+        const bool is_last = ok && (vis_i > 0) && ((gcol >> 3) == ((vis_i - 1) >> 3));
+        return is_last ? INFINITY : (ok ? __half2float(out_h) : -INFINITY);
+      } else {
+        return -INFINITY;
+      }
+    };
+    __half hv0, hv1, hv4, hv5;
+    const float b0 = eval_k(j0 + 0, col_a + 0, s0, hv0);
+    const float b1 = eval_k(j0 + 1, col_a + 1, s1, hv1);
+    const float b4 = eval_k(j0 + 4, col_a + 4, s4, hv4);
+    const float b5 = eval_k(j0 + 5, col_a + 5, s5, hv5);
+    if (tok_active && write_lane) {
+      __half* dst = out_scores + static_cast<int64_t>(tok_i) * score_stride + col0;
+      const bool a4 = ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u);
+      if (a4 && (col0 + j0 + 1) < score_stride) {
+        *reinterpret_cast<half2*>(dst + j0) = __halves2half2(hv0, hv1);
+      } else {
+        if ((col0 + j0 + 0) < score_stride) dst[j0 + 0] = hv0;
+        if ((col0 + j0 + 1) < score_stride) dst[j0 + 1] = hv1;
+      }
+      if (a4 && (col0 + j0 + 5) < score_stride) {
+        *reinterpret_cast<half2*>(dst + j0 + 4) = __halves2half2(hv4, hv5);
+      } else {
+        if ((col0 + j0 + 4) < score_stride) dst[j0 + 4] = hv4;
+        if ((col0 + j0 + 5) < score_stride) dst[j0 + 5] = hv5;
+      }
+    }
+    if constexpr (EmitBlkMax) {
+      const float bm4 = fmaxf(fmaxf(b0, b1), fmaxf(b4, b5));
+      const float bm8 = fmaxf(bm4, __shfl_xor_sync(0xFFFFFFFFu, bm4, 2));
+      if (tok_active && write_lane && col_a == 0) {
+        const int32_t b_idx = (col0 >> 3) + blk_in_tile;
+        if (b_idx < (score_stride >> 3)) {
+          out_blk_max[static_cast<int64_t>(tok_i) * (score_stride >> 3) + b_idx] =
+              (isinf(bm8) && (bm8 > 0.0f))
+                  ? __ushort_as_half(0x7C00u)
+                  : (isfinite(bm8) ? __float2half_rn(bm8) : neg_inf);
+        }
+      }
+    }
+  };
+
+  const int32_t t_stride = static_cast<int32_t>(gridDim.y) * t_tile;
+  bool ks_dirty = false;
+  for (int32_t col0 = col_start; col0 < score_stride; col0 += col_step) {
+    if (fast_single_seq && col0 >= f_total_local) break;
+    int32_t loaded_seq = -2, loaded_valid_cols = 0;
+    bool any_active = false;
+    for (int32_t t_beg = static_cast<int32_t>(blockIdx.y) * t_tile;
+         t_beg < num_rows; t_beg += t_stride) {
+      const int32_t t_end = min(num_rows, t_beg + t_tile);
+      for (int32_t tok = t_beg; tok < t_end;) {
+        const int32_t cur_seq = fast_single_seq ? seq0 : __ldg(token_to_seq + tok);
+        const int32_t* seq_olb =
+            (cur_seq >= 0)
+                ? (owned_lb + static_cast<int64_t>(cur_seq) * max_owned_blocks)
+                : nullptr;
+        int32_t vis0 = 0, vis1 = 0, vis2 = 0, vis3 = 0;
+        int nt = 1;
+
+        if (fast_single_seq) {
+          loaded_valid_cols = min(kKTile, f_total_local - col0);
+          any_active = true;
+          const int32_t first_gcol = get_gcol(seq_olb, col0);
+          if (first_gcol < 0 || first_gcol >= f_max_vis) {
+            for (int32_t t = 0; t < num_rows; ++t) fill_neg_inf_row(t, col0);
+            tok = t_end;
+            continue;
+          }
+          if (ks_dirty) { __syncthreads(); ks_dirty = false; }
+          load_ks_tile(seq0, col0, loaded_valid_cols);
+          __syncthreads();  // 1-barrier fast path: syncs both s_q and s_ks_u4!
+          ks_dirty = true;
+          vis0 = f_vis0; vis1 = f_vis1; vis2 = f_vis2; vis3 = f_vis3;
+          nt = num_rows;
+        } else {
+          int32_t cur_valid = loaded_valid_cols;
+          if (cur_seq != loaded_seq) {
+            const int32_t ocnt = (cur_seq >= 0) ? __ldg(owned_counts + cur_seq) : 0;
+            const int32_t total_local = min(ocnt * page_size_comp, score_stride);
+            cur_valid = max(0, min(kKTile, total_local - col0));
+            if (cur_valid <= 0) {
+              loaded_seq = cur_seq;
+              loaded_valid_cols = 0;
+              do { ++tok; } while (tok < t_end && __ldg(token_to_seq + tok) == cur_seq);
+              continue;
+            }
+            any_active = true;
+          } else if (cur_valid <= 0) {
+            ++tok;
+            continue;
+          }
+
+          const int32_t first_gcol = get_gcol(seq_olb, col0);
+          const int32_t pos0 = __ldg(positions + tok);
+          vis0 = (cur_seq >= 0 && pos0 >= 0) ? ((pos0 + 1) / ratio) : 0;
+          if (first_gcol < 0 || first_gcol >= vis0) {
+            fill_neg_inf_row(tok, col0);
+            ++tok;
+            continue;
+          }
+          if (cur_seq != loaded_seq) {
+            if (ks_dirty) { __syncthreads(); ks_dirty = false; }
+            loaded_valid_cols = cur_valid;
+            load_ks_tile(cur_seq, col0, loaded_valid_cols);
+            loaded_seq = cur_seq;
+          }
+          auto try_add_tok = [&](int dt, int32_t& vis_out) -> bool {
+            if ((tok + dt) < t_end && __ldg(token_to_seq + tok + dt) == cur_seq) {
+              const int32_t pn = __ldg(positions + tok + dt);
+              const int32_t vn = (pn >= 0) ? ((pn + 1) / ratio) : 0;
+              if (first_gcol < vn) { vis_out = vn; nt = dt + 1; return true; }
+            }
+            return false;
+          };
+          if (try_add_tok(1, vis1) && try_add_tok(2, vis2)) (void)try_add_tok(3, vis3);
+          load_q_tile(tok, nt);
+          __syncthreads();  // Syncs both s_q and (if just loaded) s_ks_u4!
+          ks_dirty = true;
+        }
+
+        if (nt <= 2) {
+          const int n_half = qp & 1, k_split = qp >> 1;
+          const int b_row = wid * 16 + n_half * 8 + r;
+          const int b_swz = (b_row & 3) | ((b_row & 8) >> 1);
+          const int k_u4_beg = k_split << 3;
+          float c[8] = {};
+#pragma unroll 4
+          for (int ku = 0; ku < 8; ++ku) {
+            const int k_u4 = k_u4_beg + ku;
+            const uint4 a0 = *reinterpret_cast<const uint4*>(&s_q[r][k_u4 << 3]);
+            const uint4 b0 = s_ks_u4[(b_row << 4) | (k_u4 ^ b_swz)];
+            MLA_IDX4_MMA_8N8K4(c, a0.x, a0.y, b0.x, b0.y);
+            MLA_IDX4_MMA_8N8K4(c, a0.z, a0.w, b0.z, b0.w);
+          }
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            c[i] += __shfl_xor_sync(0xFFFFFFFFu, c[i], 8);
+          }
+          reduce_emit_4keys(col0, seq_olb, loaded_valid_cols, tok + sub_t,
+                            (sub_t == 0) ? vis0 : vis1, (sub_t < nt),
+                            (k_split == 0) && ((lane & 1) == 0),
+                            wid * 16 + n_half * 8, wid * 2 + n_half, c);
+        } else {
+          const int pair_id = wid & 1, key_chunk = wid >> 1;
+          const int b_row = key_chunk * 32 + qp * 8 + r;
+          const int b_swz = (b_row & 3) | ((b_row & 8) >> 1);
+          const int q_row = (pair_id << 3) + r;
+          float c[8] = {};
+#pragma unroll 4
+          for (int k_u4 = 0; k_u4 < 16; ++k_u4) {
+            const uint4 a0 = *reinterpret_cast<const uint4*>(&s_q[q_row][k_u4 << 3]);
+            const uint4 b0 = s_ks_u4[(b_row << 4) | (k_u4 ^ b_swz)];
+            MLA_IDX4_MMA_8N8K4(c, a0.x, a0.y, b0.x, b0.y);
+            MLA_IDX4_MMA_8N8K4(c, a0.z, a0.w, b0.z, b0.w);
+          }
+          const int dt = (pair_id << 1) | sub_t;
+          const int32_t vis_i = (pair_id == 0) ? ((sub_t == 0) ? vis0 : vis1)
+                                               : ((sub_t == 0) ? vis2 : vis3);
+          reduce_emit_4keys(col0, seq_olb, loaded_valid_cols, tok + dt, vis_i,
+                            (dt < nt), ((lane & 1) == 0),
+                            key_chunk * 32 + qp * 8, key_chunk * 4 + qp, c);
+        }
+        tok += nt;
+        if (!fast_single_seq &&
+            (tok < t_end || (t_beg + t_stride) < num_rows)) {
+          __syncthreads();
+          ks_dirty = false;
+        }
+      }
+    }
+    if (!any_active) break;
+  }
+}
+
+// ============================================================================
 // 3. Mode B: Compacted Multi-Block Candidate HMMA884 INT8 Indexer Scorer
 //    2x uint4 16B loads + zero-I2F PRMT dequant + packed Q+W AG support.
 // ============================================================================
@@ -995,13 +1385,22 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<4, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_h4_kernel<true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_h4_kernel<false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
     if (dbit != 0u) {
       mode_a_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
     }
   }
 
   // Split Y per sequence for multi-seq decode (M<=64) so each CTA loads `ks` ONCE;
-  // cap gx=160 (2 CTAs/SM) for M<=64 to cut empty tail CTA overhead on 1M graphs!
+  // for H=4 fast path with M<=16, raise gx cap to 320 so 128K-135K owned keys
+  // (<=264 tiles of 128) run 1 tile/CTA with zero 2nd-wave tail imbalance!
+  const bool use_h4_fast =
+      (desc->idx_heads == 4 && (q_layout == 0 || dcp_size <= 1));
   const int32_t t_tile =
       (desc->num_rows <= 64 && desc->num_seqs > 1)
           ? std::max<int32_t>(
@@ -1034,6 +1433,9 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   } else if (desc->idx_heads == 8) {
     if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<8, true>, bm_h);
     else launch_a(mla_index_score_int8_mode_a_kernel<8, false>, nullptr);
+  } else if (use_h4_fast) {
+    if (emit_bm) launch_a(mla_index_score_int8_mode_a_h4_kernel<true>, bm_h);
+    else launch_a(mla_index_score_int8_mode_a_h4_kernel<false>, nullptr);
   } else {
     if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<4, true>, bm_h);
     else launch_a(mla_index_score_int8_mode_a_kernel<4, false>, nullptr);

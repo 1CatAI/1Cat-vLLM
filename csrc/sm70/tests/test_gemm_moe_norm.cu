@@ -6505,15 +6505,23 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
       make_routing(M, E, top_k, 0xBEEF0000u ^ static_cast<uint32_t>(M * 31 + E),
                    eids, ews);
 
-      // For bit-exact M=1 vs M=4 decode parity: copy token 0 of M=4 from M=1.
+      // For bit-exact M=1 vs M=4 vs M=16 decode parity: copy token 0 from M=1.
+      // At M=16, also route tokens 1..11 to token 0's experts (cnt >= 12 > 8)
+      // to exercise full 8-row pass + multi-pass cb/sb rewind with distinct x.
       if (cfg.run_extra_checks && M == 1) {
         saved_m4_in = h_x;
         saved_m4_eids = eids;
         saved_m4_ews = ews;
-      } else if (cfg.run_extra_checks && M == 4) {
+      } else if (cfg.run_extra_checks && (M == 4 || M == 16)) {
         std::copy(saved_m4_in.begin(), saved_m4_in.end(), h_x.begin());
         std::copy(saved_m4_eids.begin(), saved_m4_eids.end(), eids.begin());
         std::copy(saved_m4_ews.begin(), saved_m4_ews.end(), ews.begin());
+        if (M == 16) {
+          for (int t = 1; t < 12; ++t) {
+            std::copy(saved_m4_eids.begin(), saved_m4_eids.end(),
+                      eids.begin() + static_cast<size_t>(t) * top_k);
+          }
+        }
       }
 
       DevBuf d_x(sess, h_x.size() * sizeof(half));
@@ -6567,15 +6575,15 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
 
       if (cfg.run_extra_checks && M == 1) {
         saved_m1_tok0 = got_h;
-      } else if (cfg.run_extra_checks && M == 4) {
+      } else if (cfg.run_extra_checks && (M == 4 || M == 16)) {
         int bit_diffs = 0;
         for (int c = 0; c < H; ++c) {
           if (h_to_u16(got_h[c]) != h_to_u16(saved_m1_tok0[c])) ++bit_diffs;
         }
         CHECK_COND(bit_diffs == 0,
-                   "moe_latent M=1 vs M=4 token0 must be bit-exact!");
-        std::printf("[PASS] moe_latent MXFP4 %s M=1 vs M=4 token0 bit-exact\n",
-                    cfg.tag);
+                   "moe_latent M=1 vs M=4/16 token0 must be bit-exact!");
+        std::printf("[PASS] moe_latent MXFP4 %s M=1 vs M=%d token0 bit-exact\n",
+                    cfg.tag, M);
       }
 
       // Verify out_fp32 == true on all M for E32_I256 and on M=4 for E512_I1024.
@@ -6649,6 +6657,113 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
         onecat_event_destroy(ev1);
       }
     }
+
+    // Clustered MTP3 Verify (M=4, ~20 unique active experts out of 512, cnt=1..4)
+    // parity, determinism, and roofline timing matching real 128K MTP3 Verify.
+    if (cfg.run_perf) {
+      constexpr int kMtpM = 4;
+      std::vector<half> h_x(static_cast<size_t>(kMtpM) * H);
+      uint32_t xst = 0xD15EA5E0u;
+      for (size_t i = 0; i < h_x.size(); ++i) {
+        xst = xst * 1664525u + 1013904223u;
+        h_x[i] = f32_to_h(
+            (static_cast<float>((xst >> 8) & 0xFFFFu) / 32768.0f - 1.0f) *
+            0.5f);
+      }
+      // 4 consecutive tokens sharing a 20-expert active pool (cnt in 1..4,
+      // exercising cross-32 slot matching in moe_latent_route_plan_small_kernel).
+      std::vector<int32_t> eids(static_cast<size_t>(kMtpM) * top_k);
+      std::vector<float> ews(static_cast<size_t>(kMtpM) * top_k);
+      const int pool[20] = {3,   17,  42,  65,  89,  113, 140, 177, 204, 231,
+                            258, 289, 312, 349, 380, 405, 433, 461, 488, 507};
+      const int tok_offs[4] = {0, 3, 6, 10};
+      for (int t = 0; t < kMtpM; ++t) {
+        float wsum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+          eids[static_cast<size_t>(t) * top_k + k] =
+              pool[(tok_offs[t] + k) % 20];
+          const float w = 0.2f + 0.05f * static_cast<float>((t + k) % 7);
+          ews[static_cast<size_t>(t) * top_k + k] = w;
+          wsum += w;
+        }
+        const float inv = 1.5f / wsum;
+        for (int k = 0; k < top_k; ++k)
+          ews[static_cast<size_t>(t) * top_k + k] *= inv;
+      }
+
+      DevBuf d_x(sess, h_x.size() * sizeof(half));
+      DevBuf d_eids(sess, eids.size() * sizeof(int32_t));
+      DevBuf d_ews(sess, ews.size() * sizeof(float));
+      DevBuf d_out1(sess, static_cast<size_t>(kMtpM) * H * sizeof(half));
+      DevBuf d_out2(sess, static_cast<size_t>(kMtpM) * H * sizeof(half));
+      CHECK_OK(copy_h2d(d_x.ptr, h_x, stream));
+      CHECK_OK(copy_h2d(d_eids.ptr, eids, stream));
+      CHECK_OK(copy_h2d(d_ews.ptr, ews, stream));
+
+      const auto ref = cpu_latent_moe_ref(h_x, h_w1c, h_w1s, nullptr, h_w2c,
+                                          h_w2s, nullptr, eids, ews, kMtpM, E,
+                                          top_k, H, I, 16.0, 0);
+      double ref_max = 1.0;
+      for (double v : ref) ref_max = std::max(ref_max, std::abs(v));
+
+      OnecatMoeMxfp4LatentDesc desc{};
+      desc.hidden_states = d_x.ptr;
+      desc.w1_qcodes = d_w1c.ptr;
+      desc.w1_qscales = d_w1s.ptr;
+      desc.w1_gscales = static_cast<const float*>(d_w1g.ptr);
+      desc.w2_qcodes = d_w2c.ptr;
+      desc.w2_qscales = d_w2s.ptr;
+      desc.w2_gscales = static_cast<const float*>(d_w2g.ptr);
+      desc.expert_ids = static_cast<const int32_t*>(d_eids.ptr);
+      desc.expert_weights = static_cast<const float*>(d_ews.ptr);
+      desc.output = d_out1.ptr;
+      desc.workspace = d_ws.ptr;
+      desc.workspace_bytes = d_ws.bytes;
+      desc.num_tokens = kMtpM;
+      desc.num_experts = E;
+      desc.top_k = top_k;
+      desc.hidden_size = H;
+      desc.intermediate_size = I;
+      desc.clamp_limit = 16.0f;
+      desc.scale_mode = 0;
+      desc.out_fp32 = false;
+
+      CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+      desc.output = d_out2.ptr;
+      CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+      std::vector<half> got1(static_cast<size_t>(kMtpM) * H);
+      std::vector<half> got2(static_cast<size_t>(kMtpM) * H);
+      CHECK_OK(copy_d2h(got1, d_out1.ptr, stream));
+      CHECK_OK(copy_d2h(got2, d_out2.ptr, stream));
+      int det_diffs = 0;
+      std::vector<double> got_d(got1.size());
+      for (size_t i = 0; i < got1.size(); ++i) {
+        if (h_to_u16(got1[i]) != h_to_u16(got2[i])) ++det_diffs;
+        got_d[i] = h_to_f64(got1[i]);
+      }
+      CHECK_COND(det_diffs == 0, "moe_latent MTP3 clustered determinism fail!");
+      check_metrics("moe_latent MXFP4 E512_I1024 M=4 MTP3~20E",
+                    compare_f64(ref, got_d), 5e-3 * ref_max + 2e-2, 0.9998);
+
+      OnecatEvent ev0 = nullptr, ev1 = nullptr;
+      CHECK_OK(onecat_event_create(sess, true, &ev0));
+      CHECK_OK(onecat_event_create(sess, true, &ev1));
+      for (int i = 0; i < 5; ++i)
+        CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+      CHECK_OK(onecat_event_record(ev0, stream));
+      for (int i = 0; i < 50; ++i)
+        CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+      CHECK_OK(onecat_event_record(ev1, stream));
+      CHECK_OK(onecat_event_sync(ev1));
+      float us = 0.0f;
+      CHECK_OK(onecat_event_elapsed_us(ev0, ev1, &us));
+      std::printf(
+          "[PERF] moe_mxfp4_latent E=%d K=%d H=%d I=%d M= 4 (MTP3 ~20E): "
+          "%.1f us\n",
+          E, top_k, H, I, static_cast<double>(us) / 50.0);
+      onecat_event_destroy(ev0);
+      onecat_event_destroy(ev1);
+    }
   }
 
   // 27b. Optional NVFP4 scale_mode=1 (FP8 E4M3FN group-16) verification (M=4 & M=64).
@@ -6708,13 +6823,26 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
     np2.k_cols = I;
     CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&np2, stream));
 
-    for (int M : {4, 64}) {
+    std::vector<half> nv_m1_tok0;
+    std::vector<half> nv_m1_in;
+    std::vector<int32_t> nv_m1_eids;
+    std::vector<float> nv_m1_ews;
+    for (int M : {1, 4, 64}) {
       std::vector<half> h_x(static_cast<size_t>(M) * H);
       for (auto& v : h_x) v = f32_to_h(act_dist(rng_nv));
       std::vector<int32_t> eids;
       std::vector<float> ews;
       make_routing(M, E, top_k, 0xFACE0000u ^ static_cast<uint32_t>(M), eids,
                    ews);
+      if (M == 1) {
+        nv_m1_in = h_x;
+        nv_m1_eids = eids;
+        nv_m1_ews = ews;
+      } else if (M == 4) {
+        std::copy(nv_m1_in.begin(), nv_m1_in.end(), h_x.begin());
+        std::copy(nv_m1_eids.begin(), nv_m1_eids.end(), eids.begin());
+        std::copy(nv_m1_ews.begin(), nv_m1_ews.end(), ews.begin());
+      }
       DevBuf d_x(sess, h_x.size() * sizeof(half));
       DevBuf d_eids(sess, eids.size() * sizeof(int32_t));
       DevBuf d_ews(sess, ews.size() * sizeof(float));
@@ -6760,6 +6888,17 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
       std::snprintf(label, sizeof(label), "moe_latent NVFP4 E32_I256 M=%d fp16",
                     M);
       check_metrics(label, compare_f64(ref, got), 5e-3 * ref_max + 2e-2, 0.9998);
+      if (M == 1) {
+        nv_m1_tok0 = got_h;
+      } else if (M == 4) {
+        int bit_diffs = 0;
+        for (int c = 0; c < H; ++c) {
+          if (h_to_u16(got_h[c]) != h_to_u16(nv_m1_tok0[c])) ++bit_diffs;
+        }
+        CHECK_COND(bit_diffs == 0,
+                   "moe_latent NVFP4 M=1 vs M=4 token0 must be bit-exact!");
+        std::printf("[PASS] moe_latent NVFP4 E32_I256 M=1 vs M=4 token0 bit-exact\n");
+      }
     }
   }
   return true;

@@ -4,26 +4,24 @@
 
 use std::ptr;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
-use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::ssm as ops_ssm;
-use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGdpStepDesc, OnecatGemmFp16Desc,
-    OnecatMoeMxfp4LatentDesc, OnecatMoeSigmoidTopkDesc, OnecatRmsNormDesc, OnecatSliceCopyDesc,
-    OnecatStream, OnecatWideResDesc, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatCommWideResDesc, OnecatDtype, OnecatGdpStepDesc,
+    OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream, OnecatWideResDesc, Session,
 };
 
 use crate::GraphCaptureDims;
 use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
 use super::dsa::DsaLayerArgs;
+use super::m8_pack::{forward_m8_packed, forward_m8_packed_relu2};
 use super::types::{
-    Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5FfnWeights, Mistral5GdpWeights,
-    Mistral5LatentMoEWeights, Mistral5MixerWeights, Mistral5Rank, WideResLogits,
+    Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5ExecView, Mistral5FfnWeights,
+    Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits,
 };
 
 struct WideReadPair {
@@ -61,7 +59,7 @@ pub(super) fn rms_norm_fp16(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn gemm_fp16(
+pub(super) fn gemm_fp16_beta(
     sess: &Session,
     a: DevicePtr,
     b: DevicePtr,
@@ -69,6 +67,7 @@ fn gemm_fp16(
     m: i32,
     n: i32,
     k: i32,
+    beta: f32,
     out_fp32: bool,
     stream: OnecatStream,
 ) -> Result<()> {
@@ -80,6 +79,7 @@ fn gemm_fp16(
         n,
         k,
         alpha: 1.0,
+        beta,
         out_fp32,
         accumulate_fp32: true,
         ..Default::default()
@@ -87,8 +87,24 @@ fn gemm_fp16(
     ops_linear::gemm_fp16(sess, &desc, stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn all_reduce_fp16(
+pub(super) fn gemm_fp16(
+    sess: &Session,
+    a: DevicePtr,
+    b: DevicePtr,
+    c: DeviceMutPtr,
+    m: i32,
+    n: i32,
+    k: i32,
+    out_fp32: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    gemm_fp16_beta(sess, a, b, c, m, n, k, 0.0, out_fp32, stream)
+}
+
+#[inline]
+pub(super) fn all_reduce_fp16(
     tp_size: usize,
     comm: Option<&Comm>,
     buf: DeviceMutPtr,
@@ -110,7 +126,7 @@ fn all_reduce_fp16(
     Ok(())
 }
 
-impl Mistral5Rank {
+impl Mistral5ExecView<'_> {
     #[inline]
     fn block_pre_read(&self, block: &Mistral5BlockWeights) -> WideReadPair {
         let (r2, nw2, o2) = match &block.ffn {
@@ -153,12 +169,9 @@ impl Mistral5Rank {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (h, eps, d_st) = (
-            self.ctx.hidden_size,
-            self.ctx.rms_eps,
-            &self.scratch.d_streams,
-        );
-        if self.wide_streams <= 1
+        let sh = self.shared;
+        let (h, eps, d_st) = (sh.ctx.hidden_size, sh.ctx.rms_eps, &self.scratch.d_streams);
+        if sh.wide_streams <= 1
             && (write_conn.is_some_and(|c| c.write.is_null()) || reads.r1.is_null())
         {
             let st_p = DevicePtr::from_buf(d_st);
@@ -197,13 +210,53 @@ impl Mistral5Rank {
             norm_weight2: reads.nw2.as_ptr(),
             out2: reads.o2.as_mut_ptr(),
             num_tokens,
-            num_streams: self.wide_streams,
+            num_streams: sh.wide_streams,
             hidden_size: h,
-            max_forget: self.wide_max_forget,
+            max_forget: sh.wide_max_forget,
             eps1: eps,
             eps2: eps,
         };
         ops_norm::wide_res_write_read_rmsnorm_fp16(&desc, stream)
+    }
+
+    /// Fuses TP2/TP4 1-stage sentinel-push AllReduce directly into Wide Residual write+read+RMSNorm
+    /// when `fuse_ar` is enabled, falling back cleanly to `wide_res_step` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn wide_res_ar_step(
+        &self,
+        comm: Option<&Comm>,
+        write_conn: WideResLogits,
+        update: DevicePtr,
+        reads: &WideReadPair,
+        num_tokens: i32,
+        fuse_ar: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if fuse_ar && let Some(c) = comm {
+            let sh = self.shared;
+            let (h, eps, d_st) = (sh.ctx.hidden_size, sh.ctx.rms_eps, &self.scratch.d_streams);
+            let desc = OnecatCommWideResDesc {
+                streams_in: d_st.as_ptr(),
+                streams_out: d_st.as_mut_ptr(),
+                update_partial: update.as_ptr(),
+                write_logit: write_conn.write.as_typed_ptr::<f32>(),
+                retention_logit: write_conn.retention.as_typed_ptr::<f32>(),
+                read_logit1: reads.r1.as_typed_ptr::<f32>(),
+                norm_weight1: reads.nw1.as_ptr(),
+                out1: reads.o1.as_mut_ptr(),
+                read_logit2: reads.r2.as_typed_ptr::<f32>(),
+                norm_weight2: reads.nw2.as_ptr(),
+                out2: reads.o2.as_mut_ptr(),
+                num_tokens,
+                num_streams: sh.wide_streams,
+                hidden_size: h,
+                max_forget: sh.wide_max_forget,
+                eps1: eps,
+                eps2: eps,
+            };
+            return ops_comm::push_1stage_wide_res_rmsnorm_fp16(c, &desc, stream);
+        }
+        self.wide_res_step(Some(write_conn), update, reads, num_tokens, stream)
     }
 
     /// Runs the 40-block Mistral 5 backbone and writes final normalized hidden states
@@ -222,17 +275,15 @@ impl Mistral5Rank {
         if num_seqs <= 0 || num_tokens <= 0 {
             return Ok(true);
         }
-        let (h, num_blocks, sc) = (
-            self.ctx.hidden_size,
-            self.weights.blocks.len(),
-            &self.scratch,
-        );
+        let sh = self.shared;
+        let (h, num_blocks, sc) = (sh.ctx.hidden_size, sh.weights.blocks.len(), self.scratch);
         let d_hid_p = DevicePtr::from_buf(&sc.d_hidden);
         let d_hid_m = DeviceMutPtr::from_buf(&sc.d_hidden);
-        self.weights.embed.lookup(
+        sh.weights.embed.lookup_with_scratch(
             comm,
             DevicePtr::from_buf(&self.step_io.d_token_ids),
             d_hid_m,
+            self.d_embed_local_ids,
             num_tokens,
             stream,
         )?;
@@ -240,25 +291,32 @@ impl Mistral5Rank {
             d_hid_p,
             DeviceMutPtr::from_buf(&sc.d_streams),
             num_tokens,
-            self.wide_streams,
+            sh.wide_streams,
             h,
             stream,
         )?;
         if num_blocks == 0 {
             rms_norm_fp16(
                 d_hid_p,
-                self.weights.final_norm,
+                sh.weights.final_norm,
                 d_hid_m,
                 num_tokens,
                 h,
-                self.ctx.rms_eps,
+                sh.ctx.rms_eps,
                 stream,
             )?;
             return Ok(true);
         }
 
-        let init_reads = self.block_pre_read(&self.weights.blocks[0]);
+        let init_reads = self.block_pre_read(&sh.weights.blocks[0]);
         self.wide_res_step(None, DevicePtr::null(), &init_reads, num_tokens, stream)?;
+        let fuse_ar = self.allow_fused_1stage_ar
+            && (sh.ctx.tp_size == 2 || sh.ctx.tp_size == 4)
+            && sh.wide_streams == 3
+            && comm.is_some_and(|c| c.has_nvlink_p2p())
+            && num_tokens <= 32
+            && (h & 7) == 0
+            && h <= 6144;
         let mut mode_a_compacted = false;
         let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
 
@@ -266,7 +324,7 @@ impl Mistral5Rank {
             if pacer.before_layer(b_idx)? {
                 return Ok(false);
             }
-            let block = &self.weights.blocks[b_idx];
+            let block = &sh.weights.blocks[b_idx];
             match &block.mixer {
                 Mistral5MixerWeights::Gdp(gdp) => {
                     let li = block.spec.gdp_layer_idx.ok_or_else(|| {
@@ -280,6 +338,7 @@ impl Mistral5Rank {
                         num_seqs,
                         num_tokens,
                         out_state_slots,
+                        fuse_ar,
                         stream,
                     )?;
                 }
@@ -287,7 +346,7 @@ impl Mistral5Rank {
                     let li = block.spec.dsa_layer_idx.ok_or_else(|| {
                         anyhow::anyhow!("block {b_idx} DSA missing dsa_layer_idx")
                     })?;
-                    let kv_layer = self
+                    let kv_layer = sh
                         .dsa_kv
                         .layers
                         .get(li)
@@ -295,7 +354,7 @@ impl Mistral5Rank {
                     let dsa_args = DsaLayerArgs {
                         dsa,
                         kv_layer,
-                        kv_codec: self.dsa_kv.kv_codec,
+                        kv_codec: sh.dsa_kv.kv_codec,
                         normed_attn: DevicePtr::from_buf(&sc.d_norm1),
                         block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
                         token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq),
@@ -307,23 +366,32 @@ impl Mistral5Rank {
                         max_q_len: dims.max_q_len,
                         max_kv_len: dims.max_kv_len,
                         max_blocks_per_seq: dims.max_blocks_per_seq,
+                        defer_output_ar: fuse_ar,
                     };
                     self.forward_dsa_layer(sess, comm, &dsa_args, &mut mode_a_compacted, stream)?;
                 }
             }
 
             let next_reads = if b_idx + 1 < num_blocks {
-                self.block_pre_read(&self.weights.blocks[b_idx + 1])
+                self.block_pre_read(&sh.weights.blocks[b_idx + 1])
             } else {
                 Self::single_read(
-                    self.weights.wide_readout_logit,
-                    self.weights.final_norm,
+                    sh.weights.wide_readout_logit,
+                    sh.weights.final_norm,
                     d_hid_m,
                 )
             };
             let upd = DevicePtr::from_buf(&sc.d_update);
             if matches!(block.ffn, Mistral5FfnWeights::None) {
-                self.wide_res_step(Some(block.attn_conn), upd, &next_reads, num_tokens, stream)?;
+                self.wide_res_ar_step(
+                    comm,
+                    block.attn_conn,
+                    upd,
+                    &next_reads,
+                    num_tokens,
+                    fuse_ar,
+                    stream,
+                )?;
             } else {
                 let ffn_conn = block
                     .ffn_conn
@@ -333,10 +401,18 @@ impl Mistral5Rank {
                     block.ffn_norm,
                     DeviceMutPtr::from_buf(&sc.d_norm1),
                 );
-                self.wide_res_step(Some(block.attn_conn), upd, &ffn_r, num_tokens, stream)?;
+                self.wide_res_ar_step(
+                    comm,
+                    block.attn_conn,
+                    upd,
+                    &ffn_r,
+                    num_tokens,
+                    fuse_ar,
+                    stream,
+                )?;
                 match &block.ffn {
                     Mistral5FfnWeights::Dense(dense) => {
-                        self.forward_dense_ffn(sess, comm, dense, num_tokens, stream)?;
+                        self.forward_dense_ffn(sess, comm, dense, num_tokens, fuse_ar, stream)?;
                     }
                     Mistral5FfnWeights::LatentMoE(moe) => {
                         let sc_in = if moe.shortcut_read_logit.is_null() {
@@ -352,12 +428,21 @@ impl Mistral5Rank {
                             sc_in,
                             DeviceMutPtr::from_buf(&sc.d_update),
                             num_tokens,
+                            fuse_ar,
                             stream,
                         )?;
                     }
                     Mistral5FfnWeights::None => {}
                 }
-                self.wide_res_step(Some(ffn_conn), upd, &next_reads, num_tokens, stream)?;
+                self.wide_res_ar_step(
+                    comm,
+                    ffn_conn,
+                    upd,
+                    &next_reads,
+                    num_tokens,
+                    fuse_ar,
+                    stream,
+                )?;
             }
             pacer.after_layer(b_idx, stream)?;
         }
@@ -374,49 +459,54 @@ impl Mistral5Rank {
         num_seqs: i32,
         num_tokens: i32,
         out_state_slots: Option<DevicePtr>,
+        defer_output_ar: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        let state = self
+        let sh = self.shared;
+        let state = sh
             .gdn_pool
             .layers
             .get(gdp_layer_idx)
             .ok_or_else(|| anyhow::anyhow!("GDP layer {gdp_layer_idx} out of bounds"))?;
-        let (sc, h, conv_dim) = (&self.scratch, self.ctx.hidden_size, self.gdp_conv_dim_local);
-        let out_dim = self.local_v_heads * self.gdp_v_dim;
-        let (qkv_stride, db_stride) =
-            (conv_dim + out_dim, self.local_v_heads * (1 + self.gdp_rank));
+        let (sc, h, conv_dim) = (self.scratch, sh.ctx.hidden_size, sh.gdp_conv_dim_local);
+        let out_dim = sh.local_v_heads * sh.gdp_v_dim;
+        let qkv_gate_dim = conv_dim + out_dim;
+        let db_dim = sh.local_v_heads * (1 + sh.gdp_rank);
+        let fused_stride = ((qkv_gate_dim + db_dim) as usize).next_multiple_of(32) as i32;
         let norm1 = DevicePtr::from_buf(&sc.d_norm1);
 
-        gemm_fp16(
-            sess,
-            norm1,
-            DevicePtr::from_buf(&gdp.wqkv_gate),
-            DeviceMutPtr::from_buf(&sc.d_qkv_gate),
-            num_tokens,
-            qkv_stride,
-            h,
-            false,
-            stream,
-        )?;
-        gemm_fp16(
-            sess,
-            norm1,
-            DevicePtr::from_buf(&gdp.w_decay_beta),
-            DeviceMutPtr::from_buf(&sc.d_decay_beta),
-            num_tokens,
-            db_stride,
-            h,
-            false,
-            stream,
-        )?;
+        if (1..=8).contains(&num_tokens)
+            && let Some(ref m8) = gdp.wqkv_gate_m8
+        {
+            forward_m8_packed(
+                m8,
+                norm1,
+                DeviceMutPtr::from_buf(&sc.d_qkv_gate),
+                num_tokens,
+                stream,
+            )?;
+        } else {
+            gemm_fp16(
+                sess,
+                norm1,
+                DevicePtr::from_buf(&gdp.wqkv_gate),
+                DeviceMutPtr::from_buf(&sc.d_qkv_gate),
+                num_tokens,
+                fused_stride,
+                h,
+                false,
+                stream,
+            )?;
+        }
 
         let gdp_desc = OnecatGdpStepDesc {
             qkv_raw: sc.d_qkv_gate.as_ptr(),
             gate_z: DevicePtr::from_buf_offset(&sc.d_qkv_gate, (conv_dim as usize) * 2).as_ptr(),
-            decay_raw: sc.d_decay_beta.as_ptr(),
+            decay_raw: DevicePtr::from_buf_offset(&sc.d_qkv_gate, (qkv_gate_dim as usize) * 2)
+                .as_ptr(),
             beta_raw: DevicePtr::from_buf_offset(
-                &sc.d_decay_beta,
-                (self.local_v_heads as usize) * 2,
+                &sc.d_qkv_gate,
+                ((qkv_gate_dim + sh.local_v_heads) as usize) * 2,
             )
             .as_ptr(),
             conv_weight: gdp.conv1d_weight.as_ptr(),
@@ -426,7 +516,7 @@ impl Mistral5Rank {
             o_norm_weight: gdp.o_norm.as_ptr(),
             conv_state: state.conv_state.as_mut_ptr(),
             ssm_state: state.ssm_state.as_mut_ptr(),
-            state_slots: DevicePtr::from_buf(&self.d_gdn_state_slots).as_typed_ptr::<i32>(),
+            state_slots: DevicePtr::from_buf(self.d_gdn_state_slots).as_typed_ptr::<i32>(),
             out_state_slots: DevicePtr::from_opt(out_state_slots).as_typed_ptr::<i32>(),
             query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
                 .as_typed_ptr::<i32>(),
@@ -435,18 +525,18 @@ impl Mistral5Rank {
             output: sc.d_gdp_out.as_mut_ptr(),
             num_seqs,
             num_tokens,
-            num_k_heads: self.local_k_heads,
-            num_v_heads: self.local_v_heads,
-            k_head_dim: self.gdp_k_dim,
-            v_head_dim: self.gdp_v_dim,
-            householder_rank: self.gdp_rank,
-            conv_kernel: self.gdp_conv_kernel,
-            qkv_row_stride: qkv_stride,
-            z_row_stride: qkv_stride,
-            decay_row_stride: db_stride,
-            beta_row_stride: db_stride,
+            num_k_heads: sh.local_k_heads,
+            num_v_heads: sh.local_v_heads,
+            k_head_dim: sh.gdp_k_dim,
+            v_head_dim: sh.gdp_v_dim,
+            householder_rank: sh.gdp_rank,
+            conv_kernel: sh.gdp_conv_kernel,
+            qkv_row_stride: fused_stride,
+            z_row_stride: fused_stride,
+            decay_row_stride: fused_stride,
+            beta_row_stride: fused_stride,
             out_row_stride: out_dim,
-            rms_eps: self.ctx.rms_eps,
+            rms_eps: sh.ctx.rms_eps,
             qk_l2_eps: 1e-6,
             decay_lower_bound: 0.0,
             dt_bias_fp32: true,
@@ -455,24 +545,39 @@ impl Mistral5Rank {
         };
         ops_ssm::gdp_forward(sess, &gdp_desc, stream)?;
 
-        let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
-        gdp.o_proj.forward(
-            sess,
-            sc.d_gdp_out.as_ptr(),
-            sc.d_update.as_mut_ptr(),
-            num_tokens,
-            ws,
-            ws_b,
-            stream,
-        )?;
-        all_reduce_fp16(
-            self.ctx.tp_size,
-            comm,
-            DeviceMutPtr::from_buf(&sc.d_update),
-            (num_tokens as usize) * (h as usize),
-            "Mistral5 GDP o_proj AllReduce",
-            stream,
-        )
+        if (1..=8).contains(&num_tokens)
+            && let Some(ref m8) = gdp.o_proj_m8
+        {
+            forward_m8_packed(
+                m8,
+                DevicePtr::from_buf(&sc.d_gdp_out),
+                DeviceMutPtr::from_buf(&sc.d_update),
+                num_tokens,
+                stream,
+            )?;
+        } else {
+            let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
+            gdp.o_proj.forward(
+                sess,
+                sc.d_gdp_out.as_ptr(),
+                sc.d_update.as_mut_ptr(),
+                num_tokens,
+                ws,
+                ws_b,
+                stream,
+            )?;
+        }
+        if !defer_output_ar {
+            all_reduce_fp16(
+                sh.ctx.tp_size,
+                comm,
+                DeviceMutPtr::from_buf(&sc.d_update),
+                (num_tokens as usize) * (h as usize),
+                "Mistral5 GDP o_proj AllReduce",
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     fn forward_dense_ffn(
@@ -481,279 +586,71 @@ impl Mistral5Rank {
         comm: Option<&Comm>,
         dense: &Mistral5DenseFfnWeights,
         num_tokens: i32,
+        defer_output_ar: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        let sc = &self.scratch;
+        let (sh, sc) = (self.shared, self.scratch);
         let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
-        dense.w1.forward(
-            sess,
-            sc.d_norm1.as_ptr(),
-            sc.d_ffn_inter.as_mut_ptr(),
-            num_tokens,
-            ws,
-            ws_b,
-            stream,
-        )?;
-        ops_norm::clamped_relu2_fp16(
-            DevicePtr::from_buf(&sc.d_ffn_inter),
-            DeviceMutPtr::from_buf(&sc.d_ffn_inter),
-            (num_tokens as i64) * (self.dense_inter_local as i64),
-            self.moe_clamp_limit,
-            stream,
-        )?;
-        dense.w2.forward(
-            sess,
-            sc.d_ffn_inter.as_ptr(),
-            sc.d_update.as_mut_ptr(),
-            num_tokens,
-            ws,
-            ws_b,
-            stream,
-        )?;
-        all_reduce_fp16(
-            self.ctx.tp_size,
-            comm,
-            DeviceMutPtr::from_buf(&sc.d_update),
-            (num_tokens as usize) * (self.ctx.hidden_size as usize),
-            "Mistral5 Dense FFN AllReduce",
-            stream,
-        )
-    }
-
-    /// Executes one Shortcut LatentMoE layer (512E MXFP4/NVFP4 routed experts + Clamped-ReLU2
-    /// shared expert + single-AllReduce fused epilogue). Shared by trunk blocks and MTP3.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn forward_latent_moe(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        moe: &Mistral5LatentMoEWeights,
-        ffn_in: DevicePtr,
-        shortcut_in: DevicePtr,
-        out_buf: DeviceMutPtr,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if num_tokens <= 0 {
-            return Ok(());
-        }
-        let (sc, h, tp) = (&self.scratch, self.ctx.hidden_size, self.ctx.tp_size);
-        let num_tokens_u = num_tokens as usize;
-        let (ws_ptr, ws_b) = (
-            DeviceMutPtr::from_buf(&sc.d_workspace),
-            sc.d_workspace.len(),
-        );
-        let ws_raw = ws_ptr.as_mut_ptr();
-
-        // 1. Replicated Sigmoid + score-space load-balancing bias Top-K router.
-        let mut r_desc = OnecatMoeSigmoidTopkDesc {
-            router_biases: moe.router_biases.as_typed_ptr::<f32>(),
-            out_topk_ids: DeviceMutPtr::from_buf(&sc.d_topk_ids).as_typed_mut_ptr::<i32>(),
-            out_topk_weights: DeviceMutPtr::from_buf(&sc.d_topk_weights).as_typed_mut_ptr::<f32>(),
-            num_tokens,
-            hidden_size: h,
-            num_experts: self.num_experts,
-            top_k: self.top_k,
-            routed_scale: self.moe_routed_scale,
-            bias_on_logits: false,
-            ..Default::default()
-        };
-        if num_tokens <= 32 {
-            r_desc.hidden_fp16 = shortcut_in.as_ptr();
-            r_desc.gate_weight_fp16 = moe.gate_weight.as_ptr();
-            r_desc.logits_scratch =
-                DeviceMutPtr::from_buf(&sc.d_router_logits).as_typed_mut_ptr::<f32>();
-            ops_norm::moe_gate_sigmoid_bias_topk_fp16(&r_desc, stream)?;
-        } else {
-            gemm_fp16(
-                sess,
-                shortcut_in,
-                moe.gate_weight,
-                DeviceMutPtr::from_buf(&sc.d_router_logits),
+        if (1..=8).contains(&num_tokens)
+            && let Some(ref m8) = dense.w1_m8
+        {
+            forward_m8_packed_relu2(
+                m8,
+                DevicePtr::from_buf(&sc.d_norm1),
+                DeviceMutPtr::from_buf(&sc.d_ffn_inter),
                 num_tokens,
-                self.num_experts,
-                h,
-                true,
+                sh.moe_clamp_limit,
                 stream,
             )?;
-            r_desc.logits_fp32 = DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
-            ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
+        } else {
+            dense.w1.forward(
+                sess,
+                sc.d_norm1.as_ptr(),
+                sc.d_ffn_inter.as_mut_ptr(),
+                num_tokens,
+                ws,
+                ws_b,
+                stream,
+            )?;
+            ops_norm::clamped_relu2_fp16(
+                DevicePtr::from_buf(&sc.d_ffn_inter),
+                DeviceMutPtr::from_buf(&sc.d_ffn_inter),
+                (num_tokens as i64) * (sh.dense_inter_local as i64),
+                sh.moe_clamp_limit,
+                stream,
+            )?;
         }
-
-        // 2. Column-sharded down_proj [latent_local, H] + TP AllGather -> [T, moe_latent_dim].
-        moe.down_proj.forward(
-            sess,
-            shortcut_in.as_ptr(),
-            sc.d_latent_local.as_mut_ptr(),
-            num_tokens,
-            ws_raw,
-            ws_b,
-            stream,
-        )?;
-        let latent_in = if tp > 1 {
-            let comm_ref = require_comm(comm, "Mistral5 LatentMoE down_proj AllGather")?;
-            let local_cols = self.moe_latent_local as usize;
-            if num_tokens_u == 1 {
-                ops_comm::all_gather(
-                    comm_ref,
-                    DevicePtr::from_buf(&sc.d_latent_local),
-                    DeviceMutPtr::from_buf(&sc.d_latent_full),
-                    local_cols,
-                    OnecatDtype::ONECAT_DTYPE_FP16,
-                    stream,
-                )?;
-            } else {
-                let rank_bytes = num_tokens_u * local_cols * 2;
-                if tp * rank_bytes > ws_b {
-                    bail!(
-                        "LatentMoE AllGather ({} B) > workspace ({ws_b} B)",
-                        tp * rank_bytes
-                    );
-                }
-                ops_comm::all_gather(
-                    comm_ref,
-                    DevicePtr::from_buf(&sc.d_latent_local),
-                    ws_ptr,
-                    num_tokens_u * local_cols,
-                    OnecatDtype::ONECAT_DTYPE_FP16,
-                    stream,
-                )?;
-                for r in 0..tp {
-                    let cp = OnecatSliceCopyDesc {
-                        src: ws_ptr.as_const().byte_add(r * rank_bytes).as_ptr(),
-                        dst: sc.d_latent_full.as_mut_ptr(),
-                        num_rows: num_tokens,
-                        copy_cols: self.moe_latent_local,
-                        src_stride: self.moe_latent_local,
-                        src_col_off: 0,
-                        dst_stride: self.moe_latent_dim,
-                        dst_col_off: (r as i32) * self.moe_latent_local,
-                    };
-                    ops_tensor::tensor_slice_copy_fp16(&cp, stream)?;
-                }
-            }
-            DevicePtr::from_buf(&sc.d_latent_full)
+        if (1..=8).contains(&num_tokens)
+            && let Some(ref m8) = dense.w2_m8
+        {
+            forward_m8_packed(
+                m8,
+                DevicePtr::from_buf(&sc.d_ffn_inter),
+                DeviceMutPtr::from_buf(&sc.d_update),
+                num_tokens,
+                stream,
+            )?;
         } else {
-            DevicePtr::from_buf(&sc.d_latent_local)
-        };
-
-        // 3. Routed 512E MXFP4/NVFP4 latent MoE -> TP AllReduce -> latent RMSNorm.
-        let moe_desc = OnecatMoeMxfp4LatentDesc {
-            hidden_states: latent_in.as_ptr(),
-            w1_qcodes: moe.w1_qcodes.as_ptr(),
-            w1_qscales: moe.w1_qscales.as_ptr(),
-            w1_gscales: moe.w1_gscales.as_typed_ptr::<f32>(),
-            w2_qcodes: moe.w2_qcodes.as_ptr(),
-            w2_qscales: moe.w2_qscales.as_ptr(),
-            w2_gscales: moe.w2_gscales.as_typed_ptr::<f32>(),
-            expert_ids: DevicePtr::from_buf(&sc.d_topk_ids).as_typed_ptr::<i32>(),
-            expert_weights: DevicePtr::from_buf(&sc.d_topk_weights).as_typed_ptr::<f32>(),
-            output: sc.d_moe_out.as_mut_ptr(),
-            workspace: ws_raw,
-            workspace_bytes: ws_b,
-            num_tokens,
-            num_experts: self.num_experts,
-            top_k: self.top_k,
-            hidden_size: self.moe_latent_dim,
-            intermediate_size: self.moe_inter_local,
-            clamp_limit: self.moe_clamp_limit,
-            scale_mode: moe.scale_mode,
-            out_fp32: false,
-        };
-        ops_moe::moe_mxfp4_qpn_latent_forward(&moe_desc, stream)?;
-        all_reduce_fp16(
-            tp,
-            comm,
-            DeviceMutPtr::from_buf(&sc.d_moe_out),
-            num_tokens_u * (self.moe_latent_dim as usize),
-            "Mistral5 LatentMoE routed AllReduce",
-            stream,
-        )?;
-        rms_norm_fp16(
-            DevicePtr::from_buf(&sc.d_moe_out),
-            moe.routed_norm,
-            DeviceMutPtr::from_buf(&sc.d_moe_normed),
-            num_tokens,
-            self.moe_latent_dim,
-            self.ctx.rms_eps,
-            stream,
-        )?;
-
-        // 4. Fused Single-AllReduce Epilogue: up_proj(slice) + shared_expert -> ONE AllReduce.
-        let up_in = if tp == 1 {
-            DevicePtr::from_buf(&sc.d_moe_normed)
-        } else if num_tokens_u == 1 {
-            DevicePtr::from_buf_offset(
-                &sc.d_moe_normed,
-                self.ctx.rank * (self.moe_latent_local as usize) * 2,
-            )
-        } else {
-            let cp = OnecatSliceCopyDesc {
-                src: sc.d_moe_normed.as_ptr(),
-                dst: sc.d_latent_local.as_mut_ptr(),
-                num_rows: num_tokens,
-                copy_cols: self.moe_latent_local,
-                src_stride: self.moe_latent_dim,
-                src_col_off: (self.ctx.rank as i32) * self.moe_latent_local,
-                dst_stride: self.moe_latent_local,
-                dst_col_off: 0,
-            };
-            ops_tensor::tensor_slice_copy_fp16(&cp, stream)?;
-            DevicePtr::from_buf(&sc.d_latent_local)
-        };
-        moe.up_proj.forward(
-            sess,
-            up_in.as_ptr(),
-            sc.d_update_tmp.as_mut_ptr(),
-            num_tokens,
-            ws_raw,
-            ws_b,
-            stream,
-        )?;
-
-        ensure!(
-            self.shared_inter_local > 0,
-            "Mistral5 shared_inter_local must be positive"
-        );
-        moe.shared_w1.forward(
-            sess,
-            ffn_in.as_ptr(),
-            sc.d_ffn_inter.as_mut_ptr(),
-            num_tokens,
-            ws_raw,
-            ws_b,
-            stream,
-        )?;
-        ops_norm::clamped_relu2_fp16(
-            DevicePtr::from_buf(&sc.d_ffn_inter),
-            DeviceMutPtr::from_buf(&sc.d_ffn_inter),
-            (num_tokens as i64) * (self.shared_inter_local as i64),
-            self.moe_clamp_limit,
-            stream,
-        )?;
-        moe.shared_w2.forward(
-            sess,
-            sc.d_ffn_inter.as_ptr(),
-            out_buf.as_mut_ptr(),
-            num_tokens,
-            ws_raw,
-            ws_b,
-            stream,
-        )?;
-        ops_norm::add_fp16(
-            out_buf.as_const(),
-            DevicePtr::from_buf(&sc.d_update_tmp),
-            out_buf,
-            (num_tokens as i64) * (h as i64),
-            stream,
-        )?;
-        all_reduce_fp16(
-            tp,
-            comm,
-            out_buf,
-            num_tokens_u * (h as usize),
-            "Mistral5 LatentMoE fused epilogue AllReduce",
-            stream,
-        )
+            dense.w2.forward(
+                sess,
+                sc.d_ffn_inter.as_ptr(),
+                sc.d_update.as_mut_ptr(),
+                num_tokens,
+                ws,
+                ws_b,
+                stream,
+            )?;
+        }
+        if !defer_output_ar {
+            all_reduce_fp16(
+                sh.ctx.tp_size,
+                comm,
+                DeviceMutPtr::from_buf(&sc.d_update),
+                (num_tokens as usize) * (sh.ctx.hidden_size as usize),
+                "Mistral5 Dense FFN AllReduce",
+                stream,
+            )?;
+        }
+        Ok(())
     }
 }

@@ -19,7 +19,8 @@ use crate::blocks::{
 };
 
 use super::types::{
-    Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5Scratch, Mistral5Weights,
+    Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5Scratch, Mistral5ScratchCfg,
+    Mistral5Weights,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -32,11 +33,15 @@ const IDX_SCORE_CHUNK_ROWS: usize = 64;
 pub(super) struct Mistral5RuntimeAlloc {
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) dsa_kv: Mistral5DsaKvPool,
+    pub(super) mtp_kv_layer: Option<Mistral5DsaKvLayer>,
     pub(super) lm_head: UnifiedLmHead,
     pub(super) step_io: StepDeviceStaging,
     pub(super) scratch: Mistral5Scratch,
     pub(super) mtp: Option<Mistral5MtpState>,
+    pub(super) local_kv_heads: usize,
     pub(super) graph_max_kv_len: i32,
+    pub(super) max_blocks_per_seq_cap: usize,
+    pub(super) idx_score_stride: usize,
     pub(super) max_step_tokens: usize,
     pub(super) max_batch: usize,
     pub(super) d_gdn_state_slots: DeviceBuffer,
@@ -390,41 +395,33 @@ fn resolve_local_kv_heads(cfg: &ModelConfig, tp: usize) -> usize {
     if kv >= tp { kv / tp } else { kv }.max(1)
 }
 
-fn alloc_scratch(
+pub(super) fn alloc_mistral5_scratch(
     sess: &Session,
-    cfg: &ModelConfig,
-    dims: [usize; 7],
+    c: &Mistral5ScratchCfg,
     stream: OnecatStream,
 ) -> Result<Mistral5Scratch> {
-    let [tp, dcp, mt, max_batch, max_bt, idx_stride, gdp_conv_dim] = dims;
-    let (h, ws) = (cfg.hidden_size.max(1), cfg.wide_residual_streams.max(1));
-    let lq = (cfg.num_attention_heads / tp).max(1);
-    let (lkv, hd) = (resolve_local_kv_heads(cfg, tp), cfg.head_dim.max(1));
-    let (q_dim, kv_dim) = (lq * hd, lkv * hd);
-    let lv = (cfg.linear_num_value_heads / tp).max(1);
-    let (gdp_out, gdp_r) = (
-        lv * cfg.linear_value_head_dim.max(1),
-        cfg.gdp_householder_rank.max(1),
+    let (tp, dcp, mt, max_batch, max_bt, idx_stride, gdp_conv_dim) = (
+        c.tp,
+        c.dcp,
+        c.max_tokens,
+        c.max_batch,
+        c.max_bt,
+        c.idx_stride,
+        c.gdp_conv_dim,
     );
-    let (idx_h, idx_d, topk) = (
-        cfg.dsa_num_heads.max(1),
-        cfg.dsa_head_dim.max(64),
-        cfg.dsa_topk.max(1),
-    );
-    let (n_exp, k_tok) = (cfg.num_experts.max(1), cfg.num_experts_per_tok.max(1));
-    let (lat, lat_loc) = (
-        cfg.moe_latent_dim.max(1),
-        (cfg.moe_latent_dim.max(1) / tp).max(1),
-    );
-    let moe_inter = (cfg.moe_intermediate_size / tp).max(1);
-    let ffn_inter = (cfg.intermediate_size / tp)
-        .max(cfg.shared_expert_intermediate_size / tp)
-        .max(1);
+    let (h, ws, lq, hd) = (c.hidden_size, c.wide_streams, c.local_q_heads, c.head_dim);
+    let (q_dim, kv_dim) = (lq * hd, c.local_kv_heads * hd);
+    let (lv, gdp_out, gdp_r) = (c.local_v_heads, c.local_v_heads * c.gdp_v_dim, c.gdp_rank);
+    let (idx_h, idx_d, topk) = (c.dsa_heads, c.dsa_head_dim, c.dsa_topk);
+    let (n_exp, k_tok, lat, lat_loc) =
+        (c.num_experts, c.top_k, c.moe_latent_dim, c.moe_latent_local);
+    let (moe_inter, ffn_inter) = (c.moe_inter_local, c.ffn_inter_local);
     let ws_bytes = ((mt * k_tok * (moe_inter + lat) * 2) + 8 * MIB).clamp(64 * MIB, 192 * MIB);
     let b = |n: usize| sess.alloc_buffer(n);
     let z = |n: usize| sess.alloc_zeroed(n, stream);
     let opt = |on: bool, n: usize| b(if on { n } else { 0 });
     let dm = dcp > 1;
+    let dsa_peer_bytes = (mt * q_dim * 2).next_multiple_of(16) + (mt * lq * 4).next_multiple_of(16);
     Ok(Mistral5Scratch {
         d_hidden: b(mt * h * 2)?,
         d_streams: z(mt * ws * h * 2)?,
@@ -432,17 +429,14 @@ fn alloc_scratch(
         d_norm2: b(mt * h * 2)?,
         d_update: b(mt * h * 2)?,
         d_update_tmp: b(mt * h * 2)?,
-        d_qkv_gate: b(mt * (gdp_conv_dim + gdp_out) * 2)?,
-        d_decay_beta: b(mt * lv * (1 + gdp_r) * 2)?,
+        d_qkv_gate: b(mt * (gdp_conv_dim + gdp_out + lv * (1 + gdp_r)).next_multiple_of(32) * 2)?,
         d_conv_scratch: b(mt * gdp_conv_dim * 2)?,
         d_gdp_out: b(mt * gdp_out * 2)?,
         d_o_f32: b(mt * gdp_out.max(q_dim) * 4)?,
         d_dsa_qkv: b(mt * (q_dim + 2 * kv_dim) * 2)?,
         d_dsa_q_ag: opt(dm, tp * mt * q_dim * 2)?,
-        d_dsa_out_local: b(dcp * mt * q_dim * 2)?,
-        d_dsa_lse_local: b(dcp * mt * lq * 4)?,
-        d_dsa_out_ag: opt(dm, dcp * mt * q_dim * 2)?,
-        d_dsa_lse_ag: opt(dm, dcp * mt * lq * 4)?,
+        d_dsa_out_local: b(dcp * dsa_peer_bytes)?,
+        d_dsa_out_ag: opt(dm, dcp * dsa_peer_bytes)?,
         d_dsa_out: b(mt * q_dim * 2)?,
         d_idx_q_in: b(mt * h * 2)?,
         d_idx_q: b(mt * idx_h * idx_d * 2)?,
@@ -472,11 +466,12 @@ fn alloc_scratch(
 fn alloc_mtp_state(
     sess: &Session,
     dims: [usize; 5],
-    kv_layout: &DsaKvBlockLayout,
     stream: OnecatStream,
 ) -> Result<Mistral5MtpState> {
     let [h, mt, usable_gdn, steps, mb] = dims;
     let (slots, v_toks) = (usable_gdn + 2, mb * (steps + 1));
+    let draft_out_cap = (mb * steps).max(1);
+    let round_out_len = draft_out_cap + v_toks;
     let (r_cap, s_cap) = (v_toks * 8 + mb * 8 + 16, v_toks * 2 + mb * 4 + 16);
     let b = |n: usize| sess.alloc_buffer(n);
     let z = |n: usize| sess.alloc_zeroed(n, stream);
@@ -484,7 +479,6 @@ fn alloc_mtp_state(
         steps,
         max_batch: mb,
         capture_k: steps,
-        kv_layer: alloc_dsa_kv_layer(sess, kv_layout, true, stream)?,
         d_hidden_slots: z(slots * h * 2)?,
         d_draft0_tokens: z(slots * 4)?,
         d_eh_cat: b(mt * 2 * h * 2)?,
@@ -494,14 +488,15 @@ fn alloc_mtp_state(
         d_draft_h_out: z(mb * h * 2)?,
         d_verify_hidden: b(v_toks * h * 2)?,
         d_draft_tokens_in: z(mb * 4)?,
-        d_draft_tokens_out: z(mb * steps * 4)?,
-        h_draft_tokens_out: PinnedBuf::filled(mb * steps, 0i32)?,
-        d_verify_tokens_out: z(v_toks * 4)?,
-        h_verify_tokens_out: PinnedBuf::filled(v_toks, 0i32)?,
+        draft_out_cap,
+        d_round_out: z(round_out_len * 4)?,
+        h_round_out: PinnedBuf::filled(round_out_len, 0i32)?,
         d_round_meta: z(r_cap * 4)?,
         h_round_meta: PinnedBuf::filled(r_cap, 0i32)?,
         d_sync_meta: z(s_cap * 4)?,
         h_sync_meta: PinnedBuf::filled(s_cap, 0i32)?,
+        verify_lm_done_ev: Event::new(sess, false)?,
+        verify_done_ev: Event::new(sess, false)?,
         sync_launched_in_round: false,
     })
 }
@@ -581,18 +576,33 @@ pub(super) fn alloc_mistral5_runtime(
         }
     }
 
-    let sc_dims = [
-        tp_size,
-        dcp_size,
-        max_step_tokens,
-        max_batch,
-        max_bt,
-        idx_stride,
-        gdp_conv_dim,
-    ];
-    let scratch = alloc_scratch(sess, model_cfg, sc_dims, stream)?;
+    let sc_cfg = Mistral5ScratchCfg::from_model_cfg(
+        model_cfg,
+        [
+            tp_size,
+            dcp_size,
+            max_step_tokens,
+            max_batch,
+            max_bt,
+            idx_stride,
+            gdp_conv_dim,
+        ],
+        lkv,
+    );
+    let scratch = alloc_mistral5_scratch(sess, &sc_cfg, stream)?;
 
-    let usable_gdn = max_batch + 4 + if has_mtp { mtp_mb * (mtp_steps + 1) } else { 0 };
+    let lane_extra_gdn = if plan.prefill_lane.enabled {
+        plan.prefill_lane.max_concurrent_jobs
+    } else {
+        0
+    };
+    let prefill_lane_res = if plan.prefill_lane.enabled {
+        plan.prefill_lane.estimated_vram_reserve_bytes
+    } else {
+        0
+    };
+    let usable_gdn =
+        max_batch + 4 + lane_extra_gdn + if has_mtp { mtp_mb * (mtp_steps + 1) } else { 0 };
     let (conv_sb, ssm_sb) = (
         gdp_conv_dim * gdp_k.saturating_sub(1) * 2,
         lv * gdp_kd * gdp_vd * 4,
@@ -626,8 +636,9 @@ pub(super) fn alloc_mistral5_runtime(
     let min_kv_b = (plan.max_context.div_ceil(block_size).div_ceil(dcp_size) + 1)
         .saturating_mul(blk_b.bytes_per_phys_block);
     let base_gdn_b = num_gdp_layers * (usable_gdn + 1) * (conv_sb + ssm_sb);
-    let free_after = (device_query(sess.device_id())?.free_vram_bytes as usize)
-        .saturating_sub(base_gdn_b + mtp_res + step_io_res + KV_SAFETY_MARGIN_BYTES);
+    let free_after = (device_query(sess.device_id())?.free_vram_bytes as usize).saturating_sub(
+        base_gdn_b + mtp_res + step_io_res + prefill_lane_res + KV_SAFETY_MARGIN_BYTES,
+    );
     let (_, prefix_budget_bytes) = compute_dynamic_prefix_gdn_slots_with_kv_floor(
         plan.enable_prefix_cache,
         num_gdp_layers,
@@ -660,9 +671,23 @@ pub(super) fn alloc_mistral5_runtime(
     let h_gdn_state_slots = PinnedBuf::filled(max_batch, gdn_pool.phys_dummy_slot)?;
     let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
 
+    let num_moe_total =
+        weights.blocks.iter().filter(|b| b.spec.is_moe).count() + usize::from(has_mtp);
+    // Reserve VRAM for `down_proj_rep` + fused `down_gate_shared_m8` (`down + gate + shared_w1`).
+    let down_rep_res = if tp_size > 1 && num_moe_total > 0 {
+        let shared_loc = (model_cfg.shared_expert_intermediate_size / tp_size.max(1)).max(1);
+        let rows = 2 * model_cfg.moe_latent_dim.max(1) + model_cfg.num_experts.max(1) + shared_loc;
+        (num_moe_total * rows * hidden * 2).next_multiple_of(MIB)
+    } else {
+        0
+    };
     let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
         free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
-        safety_margin_bytes: KV_SAFETY_MARGIN_BYTES + step_io_res + mtp_res,
+        safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
+            + step_io_res
+            + mtp_res
+            + down_rep_res
+            + prefill_lane_res,
         kv_codec_kind: plan.kv_codec,
         num_dsa_layers,
         has_mtp,
@@ -715,10 +740,13 @@ pub(super) fn alloc_mistral5_runtime(
             .map(|_| alloc_dsa_kv_layer(sess, &kv_layout, false, stream))
             .collect::<Result<Vec<_>>>()?,
     };
+    let mtp_kv_layer = has_mtp
+        .then(|| alloc_dsa_kv_layer(sess, &kv_layout, true, stream))
+        .transpose()?;
     let mtp = has_mtp
         .then(|| {
             let dims = [hidden, max_step_tokens, usable_gdn, mtp_steps, mtp_mb];
-            alloc_mtp_state(sess, dims, &kv_layout, stream)
+            alloc_mtp_state(sess, dims, stream)
         })
         .transpose()?;
 
@@ -734,6 +762,7 @@ pub(super) fn alloc_mistral5_runtime(
             gdp_layers = num_gdp_layers,
             gdp_slots = gdn_pool.usable_slots,
             gdp_prefix = gdn_pool.prefix_slots,
+            prefill_lane_res_mb = prefill_lane_res / MIB,
             idx_stride,
             ws_mb = scratch.d_workspace.len() / MIB,
             has_mtp = mtp.is_some(),
@@ -743,11 +772,15 @@ pub(super) fn alloc_mistral5_runtime(
     Ok(Mistral5RuntimeAlloc {
         gdn_pool,
         dsa_kv,
+        mtp_kv_layer,
         lm_head,
         step_io,
         scratch,
         mtp,
+        local_kv_heads: lkv,
         graph_max_kv_len,
+        max_blocks_per_seq_cap: max_bt,
+        idx_score_stride: idx_stride,
         max_step_tokens,
         max_batch,
         d_gdn_state_slots,

@@ -62,6 +62,151 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatCommRmsNormDesc, recv_only),
     ),
     (
+        "OnecatCommWideResDesc",
+        None,
+        size_of::<ffi::OnecatCommWideResDesc>(),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("streams_in"),
+        offset_of!(ffi::OnecatCommWideResDesc, streams_in),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("streams_out"),
+        offset_of!(ffi::OnecatCommWideResDesc, streams_out),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("update_partial"),
+        offset_of!(ffi::OnecatCommWideResDesc, update_partial),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("write_logit"),
+        offset_of!(ffi::OnecatCommWideResDesc, write_logit),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("retention_logit"),
+        offset_of!(ffi::OnecatCommWideResDesc, retention_logit),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("read_logit1"),
+        offset_of!(ffi::OnecatCommWideResDesc, read_logit1),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("norm_weight1"),
+        offset_of!(ffi::OnecatCommWideResDesc, norm_weight1),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("out1"),
+        offset_of!(ffi::OnecatCommWideResDesc, out1),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("read_logit2"),
+        offset_of!(ffi::OnecatCommWideResDesc, read_logit2),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("norm_weight2"),
+        offset_of!(ffi::OnecatCommWideResDesc, norm_weight2),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("out2"),
+        offset_of!(ffi::OnecatCommWideResDesc, out2),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatCommWideResDesc, num_tokens),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("num_streams"),
+        offset_of!(ffi::OnecatCommWideResDesc, num_streams),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatCommWideResDesc, hidden_size),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("max_forget"),
+        offset_of!(ffi::OnecatCommWideResDesc, max_forget),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("eps1"),
+        offset_of!(ffi::OnecatCommWideResDesc, eps1),
+    ),
+    (
+        "OnecatCommWideResDesc",
+        Some("eps2"),
+        offset_of!(ffi::OnecatCommWideResDesc, eps2),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        None,
+        size_of::<ffi::OnecatCommMoeRouteSumRmsNormDesc>(),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("down_f32"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, down_f32),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("expert_ids"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, expert_ids),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("expert_weights"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, expert_weights),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("norm_weight"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, norm_weight),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, output),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, num_tokens),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, num_experts),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, top_k),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, hidden_size),
+    ),
+    (
+        "OnecatCommMoeRouteSumRmsNormDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, eps),
+    ),
+    (
         "OnecatP2pArConvRmsNormDesc",
         None,
         size_of::<ffi::OnecatP2pArConvRmsNormDesc>(),
@@ -2690,6 +2835,46 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatGemmFp16M8PackedDesc",
         Some("alpha"),
         offset_of!(ffi::OnecatGemmFp16M8PackedDesc, alpha),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("beta"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, beta),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("clamp_limit"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, clamp_limit),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("a_row_stride"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, a_row_stride),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, out_fp32),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("a1"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, a1),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("k0"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, k0),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("k1"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, k1),
+    ),
+    (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("a1_row_stride"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, a1_row_stride),
     ),
     (
         "OnecatNvfp4QkvzBaDesc",
@@ -10274,6 +10459,36 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeMxfp4LatentDesc",
         Some("out_fp32"),
         offset_of!(ffi::OnecatMoeMxfp4LatentDesc, out_fp32),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("defer_route_sum"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, defer_route_sum),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("router_logits_fp32"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, router_logits_fp32),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("router_biases"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, router_biases),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("out_expert_ids"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, out_expert_ids),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("out_expert_weights"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, out_expert_weights),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("routed_scale"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, routed_scale),
     ),
     (
         "OnecatDcpTokenSparseMqaDesc",

@@ -3,14 +3,17 @@
 // Prefill Sync, K-Step Draft + Target Verify Round, Post-Verify Sync & CUDA Graph Capture.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
+use std::ptr;
+
 use anyhow::{Result, ensure};
+use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatKvCodec, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc,
-    OnecatMtpPrepRoundDesc, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommRmsNormDesc, OnecatKvCodec,
+    OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatStream, Session,
 };
 
 use crate::blocks::StepDeviceStaging;
@@ -18,7 +21,8 @@ use crate::{GraphCaptureDims, StepInput};
 
 use super::dsa::DsaLayerArgs;
 use super::layers::rms_norm_fp16;
-use super::types::{Mistral5MtpState, Mistral5Rank};
+use super::m8_pack::forward_m8_packed;
+use super::types::{Mistral5ExecView, Mistral5MtpState, Mistral5Rank};
 
 /// C ABI element offsets inside `h_round_meta` / `d_round_meta` for `onecat_mtp_*`.
 #[derive(Debug, Clone, Copy)]
@@ -81,20 +85,26 @@ pub(super) struct MtpCtrlPtrs {
     pub(super) d_accept: DeviceMutPtr,
 }
 
-struct MtpStepArgs {
-    tok: DevicePtr,
-    hid: DevicePtr,
-    bt: DevicePtr,
-    t2s: DevicePtr,
-    pos: DevicePtr,
-    sl: DevicePtr,
-    out: DeviceMutPtr,
-    dims: (i32, i32, i32, i32, i32),
+pub(super) struct MtpStepArgs {
+    pub(super) tok: DevicePtr,
+    pub(super) hid: DevicePtr,
+    pub(super) bt: DevicePtr,
+    pub(super) t2s: DevicePtr,
+    pub(super) pos: DevicePtr,
+    pub(super) sl: DevicePtr,
+    pub(super) out: DeviceMutPtr,
+    pub(super) dims: (i32, i32, i32, i32, i32),
+}
+
+pub(super) struct MtpStepScratch<'a> {
+    pub(super) d_eh_cat: &'a DeviceBuffer,
+    pub(super) d_x: &'a DeviceBuffer,
+    pub(super) d_res: &'a DeviceBuffer,
 }
 
 impl MtpStepArgs {
     #[inline]
-    fn from_step_io(
+    pub(super) fn from_step_io(
         io: &StepDeviceStaging,
         hid: DevicePtr,
         out: DeviceMutPtr,
@@ -109,6 +119,177 @@ impl MtpStepArgs {
             sl: DevicePtr::from_buf(&io.d_seq_lens),
             out,
             dims,
+        }
+    }
+}
+
+impl Mistral5ExecView<'_> {
+    /// Executes one single-stream 1-layer Mistral 5 MTP step (`[e, h]` -> `eh_proj` ->
+    /// 4-head NoPE DSA with FP16 KV cache -> Shortcut LatentMoE -> `mtp.norm` -> `out`).
+    /// Never modifies `self.scratch.d_hidden` or `self.scratch.d_streams`.
+    pub(super) fn forward_mtp_step(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        a: &MtpStepArgs,
+        mtp_sc: &MtpStepScratch<'_>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (num_seqs, num_tokens, max_q_len, max_kv_len, max_blocks_per_seq) = a.dims;
+        if num_seqs <= 0 || num_tokens <= 0 {
+            return Ok(());
+        }
+        let sh = self.shared;
+        let mtp_w = sh
+            .weights
+            .mtp
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("MTP weights missing"))?;
+        let mtp_kv = sh
+            .mtp_kv_layer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("MTP KV layer missing"))?;
+        let (sc, h, eps) = (self.scratch, sh.ctx.hidden_size, sh.ctx.rms_eps);
+        let norm = |inp, w, out| rms_norm_fp16(inp, w, out, num_tokens, h, eps, stream);
+        let (n1_p, n1_m) = (
+            DevicePtr::from_buf(&sc.d_norm1),
+            DeviceMutPtr::from_buf(&sc.d_norm1),
+        );
+        let (n2_p, n2_m) = (
+            DevicePtr::from_buf(&sc.d_norm2),
+            DeviceMutPtr::from_buf(&sc.d_norm2),
+        );
+        let (res_p, res_m) = (
+            DevicePtr::from_buf(mtp_sc.d_res),
+            DeviceMutPtr::from_buf(mtp_sc.d_res),
+        );
+        let (upd_p, upd_m) = (
+            DevicePtr::from_buf(&sc.d_update),
+            DeviceMutPtr::from_buf(&sc.d_update),
+        );
+
+        // 1. Embed token IDs + optional Megatron-style (norm_e, norm_h) + exact [e, h] concat.
+        sh.weights.embed.lookup_with_scratch(
+            comm,
+            a.tok,
+            n1_m,
+            self.d_embed_local_ids,
+            num_tokens,
+            stream,
+        )?;
+        let e_ptr = if !mtp_w.norm_e.is_null() {
+            norm(n1_p, mtp_w.norm_e, DeviceMutPtr::from_buf(&sc.d_update_tmp))?;
+            DevicePtr::from_buf(&sc.d_update_tmp)
+        } else {
+            n1_p
+        };
+        let h_ptr = if !mtp_w.norm_h.is_null() {
+            norm(a.hid, mtp_w.norm_h, n2_m)?;
+            n2_p
+        } else {
+            a.hid
+        };
+        let eh_m = DeviceMutPtr::from_buf(mtp_sc.d_eh_cat);
+        ops_tensor::concat_2way_fp16(e_ptr, h_ptr, eh_m, num_tokens, h, h, stream)?;
+        if (1..=8).contains(&num_tokens)
+            && let Some(ref m8) = mtp_w.eh_proj_m8
+        {
+            forward_m8_packed(
+                m8,
+                DevicePtr::from_buf(mtp_sc.d_eh_cat),
+                DeviceMutPtr::from_buf(mtp_sc.d_x),
+                num_tokens,
+                stream,
+            )?;
+        } else {
+            let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
+            mtp_w.eh_proj.forward(
+                sess,
+                mtp_sc.d_eh_cat.as_ptr(),
+                mtp_sc.d_x.as_mut_ptr(),
+                num_tokens,
+                ws,
+                ws_b,
+                stream,
+            )?;
+        }
+
+        // 2. Single-stream residual: d_res = d_x (also pre-attention shortcut).
+        let x_p = DevicePtr::from_buf(mtp_sc.d_x);
+        ops_mem::memcpy_d2d_async(res_m, x_p, (num_tokens as usize) * (h as usize) * 2, stream)?;
+        norm(x_p, mtp_w.attn_norm, n1_m)?;
+        let has_shortcut = !mtp_w.moe.shortcut_norm.is_null();
+        if has_shortcut {
+            norm(res_p, mtp_w.moe.shortcut_norm, n2_m)?;
+        }
+
+        // 3. MTP 4-head NoPE DSA with FP16 KV cache (official mtp.dsa.fp8_kv_cache == false).
+        let fuse_mtp_ar = self.allow_fused_1stage_ar
+            && (sh.ctx.tp_size == 2 || sh.ctx.tp_size == 4)
+            && comm.is_some_and(|c| c.has_nvlink_p2p())
+            && num_tokens <= 32
+            && (h & 7) == 0
+            && h <= 6144;
+        let mut mode_a_compacted = false;
+        let dsa_args = DsaLayerArgs {
+            dsa: &mtp_w.dsa,
+            kv_layer: mtp_kv,
+            kv_codec: OnecatKvCodec::ONECAT_KV_FP16,
+            normed_attn: n1_p,
+            block_table: a.bt,
+            token_to_seq: a.t2s,
+            positions: a.pos,
+            seq_lens: a.sl,
+            out_attn: upd_m,
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            defer_output_ar: fuse_mtp_ar,
+        };
+        self.forward_dsa_layer(sess, comm, &dsa_args, &mut mode_a_compacted, stream)?;
+
+        // 4. Residual add + ffn_norm -> LatentMoE -> final residual add + mtp.norm.
+        if fuse_mtp_ar && let Some(c) = comm {
+            let attn_ar_desc = OnecatCommRmsNormDesc {
+                hidden_inout: upd_m.as_mut_ptr(),
+                residual_inout: res_m.as_mut_ptr(),
+                norm_weight: mtp_w.ffn_norm.as_ptr(),
+                k16_output: ptr::null_mut(),
+                num_tokens,
+                hidden_size: h,
+                eps,
+                gemma_style: false,
+                recv_only: false,
+            };
+            ops_comm::push_1stage_rms_norm_fp16(c, &attn_ar_desc, stream)?;
+            let sc_in = if has_shortcut { n2_p } else { upd_p };
+            self.forward_latent_moe(
+                sess, comm, &mtp_w.moe, upd_p, sc_in, a.out, num_tokens, true, stream,
+            )?;
+            let ffn_ar_desc = OnecatCommRmsNormDesc {
+                hidden_inout: a.out.as_mut_ptr(),
+                residual_inout: res_m.as_mut_ptr(),
+                norm_weight: mtp_w.norm.as_ptr(),
+                k16_output: ptr::null_mut(),
+                num_tokens,
+                hidden_size: h,
+                eps,
+                gemma_style: false,
+                recv_only: false,
+            };
+            ops_comm::push_1stage_rms_norm_fp16(c, &ffn_ar_desc, stream)
+        } else {
+            let numel = (num_tokens as i64) * (h as i64);
+            ops_norm::add_fp16(res_p, upd_p, res_m, numel, stream)?;
+            norm(res_p, mtp_w.ffn_norm, n1_m)?;
+            let sc_in = if has_shortcut { n2_p } else { n1_p };
+            self.forward_latent_moe(
+                sess, comm, &mtp_w.moe, n1_p, sc_in, upd_m, num_tokens, false, stream,
+            )?;
+            ops_norm::add_fp16(res_p, upd_p, res_m, numel, stream)?;
+            norm(res_p, mtp_w.norm, a.out)
         }
     }
 }
@@ -176,15 +357,14 @@ impl Mistral5Rank {
             mtp_d_slot_mapping: ctrl.d_slot.as_typed_mut_ptr::<i32>(),
             mtp_d_seq_lens: ctrl.d_seq_lens.as_typed_mut_ptr::<i32>(),
             mtp_d_query_start_loc: ctrl.d_q_start.as_typed_mut_ptr::<i32>(),
-            mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_draft_tokens_out)
-                .as_typed_mut_ptr::<i32>(),
+            mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out).as_typed_mut_ptr::<i32>(),
             mtp_d_seq_hidden: mtp.d_hidden_slots.as_ptr(),
             mtp_d_seq_draft0: DevicePtr::from_buf(&mtp.d_draft0_tokens).as_typed_ptr::<i32>(),
             mtp_d_in_hidden: mtp.d_draft_h_in.as_mut_ptr(),
             actual_b: eff_b as i32,
             eff_b: eff_b as i32,
             k: k as i32,
-            hidden_size: self.ctx.hidden_size,
+            hidden_size: self.shared.ctx.hidden_size,
         }
     }
 
@@ -202,7 +382,9 @@ impl Mistral5Rank {
             DeviceMutPtr::from_buf(&self.scratch.d_workspace),
             self.scratch.d_workspace.len(),
         );
-        if self.lm_head.qpn8_target().is_some() && self.lm_head.can_capture_argmax(comm) {
+        if (self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some())
+            && self.lm_head.can_capture_argmax(comm)
+        {
             return self.lm_head.run_qpn8_certify_argmax(
                 sess, comm, lm_input, num_rows, out_tok, true, ws, ws_b, stream,
             );
@@ -211,6 +393,32 @@ impl Mistral5Rank {
             .project_and_local_argmax(sess, lm_input, num_rows, ws, ws_b, 8, 0, stream)?;
         self.lm_head
             .finish_greedy_argmax(comm, num_rows, out_tok, true, true, false, stream)
+    }
+
+    /// Fast QPN4 draft-only argmax for MTP draft steps & `draft_0` (zero target distribution
+    /// shift: every draft token is verified by the exact target model).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_mtp_draft_lm_head_argmax(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        out_tok: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (ws, ws_b) = (
+            DeviceMutPtr::from_buf(&self.scratch.d_workspace),
+            self.scratch.d_workspace.len(),
+        );
+        if (self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some())
+            && self.lm_head.can_capture_argmax(comm)
+        {
+            return self
+                .lm_head
+                .run_qpn_draft_argmax(sess, comm, lm_input, num_rows, out_tok, ws, ws_b, stream);
+        }
+        self.run_mtp_lm_head_argmax(sess, comm, lm_input, num_rows, out_tok, stream)
     }
 
     /// Runs target verify backbone + copies post-norm hidden states into `mtp.d_verify_hidden`.
@@ -234,18 +442,16 @@ impl Mistral5Rank {
             max_blocks_per_seq,
         };
         let out_ss = Some(DevicePtr::from_buf(&self.d_verify_out_gdn_slots));
-        self.forward_backbone(sess, comm, dims, out_ss, None, stream)?;
+        self.exec_view()
+            .forward_backbone(sess, comm, dims, out_ss, None, stream)?;
         ops_mem::memcpy_d2d_async(
             DeviceMutPtr::from_buf(&self.mtp_ref()?.d_verify_hidden),
             DevicePtr::from_buf(&self.scratch.d_hidden),
-            vt * (self.ctx.hidden_size as usize) * 2,
+            vt * (self.shared.ctx.hidden_size as usize) * 2,
             stream,
         )
     }
 
-    /// Executes one single-stream 1-layer Mistral 5 MTP step (`[e, h]` -> `eh_proj` ->
-    /// 4-head NoPE DSA with FP16 KV cache -> Shortcut LatentMoE -> `mtp.norm` -> `out`).
-    /// Never modifies `self.scratch.d_hidden` or `self.scratch.d_streams`.
     fn forward_mtp_step(
         &self,
         sess: &Session,
@@ -253,107 +459,14 @@ impl Mistral5Rank {
         a: &MtpStepArgs,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (num_seqs, num_tokens, max_q_len, max_kv_len, max_blocks_per_seq) = a.dims;
-        if num_seqs <= 0 || num_tokens <= 0 {
-            return Ok(());
-        }
-        let mtp_w = self
-            .weights
-            .mtp
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("MTP weights missing"))?;
-        let (mtp_s, sc, h, eps) = (
-            self.mtp_ref()?,
-            &self.scratch,
-            self.ctx.hidden_size,
-            self.ctx.rms_eps,
-        );
-        let norm = |inp, w, out| rms_norm_fp16(inp, w, out, num_tokens, h, eps, stream);
-        let (n1_p, n1_m) = (
-            DevicePtr::from_buf(&sc.d_norm1),
-            DeviceMutPtr::from_buf(&sc.d_norm1),
-        );
-        let (n2_p, n2_m) = (
-            DevicePtr::from_buf(&sc.d_norm2),
-            DeviceMutPtr::from_buf(&sc.d_norm2),
-        );
-        let (res_p, res_m) = (
-            DevicePtr::from_buf(&mtp_s.d_res),
-            DeviceMutPtr::from_buf(&mtp_s.d_res),
-        );
-        let (upd_p, upd_m) = (
-            DevicePtr::from_buf(&sc.d_update),
-            DeviceMutPtr::from_buf(&sc.d_update),
-        );
-
-        // 1. Embed token IDs + optional Megatron-style (norm_e, norm_h) + exact [e, h] concat.
-        self.weights
-            .embed
-            .lookup(comm, a.tok, n1_m, num_tokens, stream)?;
-        let e_ptr = if !mtp_w.norm_e.is_null() {
-            norm(n1_p, mtp_w.norm_e, DeviceMutPtr::from_buf(&sc.d_update_tmp))?;
-            DevicePtr::from_buf(&sc.d_update_tmp)
-        } else {
-            n1_p
+        let mtp_s = self.mtp_ref()?;
+        let mtp_sc = MtpStepScratch {
+            d_eh_cat: &mtp_s.d_eh_cat,
+            d_x: &mtp_s.d_x,
+            d_res: &mtp_s.d_res,
         };
-        let h_ptr = if !mtp_w.norm_h.is_null() {
-            norm(a.hid, mtp_w.norm_h, n2_m)?;
-            n2_p
-        } else {
-            a.hid
-        };
-        let eh_m = DeviceMutPtr::from_buf(&mtp_s.d_eh_cat);
-        ops_tensor::concat_2way_fp16(e_ptr, h_ptr, eh_m, num_tokens, h, h, stream)?;
-        let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
-        mtp_w.eh_proj.forward(
-            sess,
-            mtp_s.d_eh_cat.as_ptr(),
-            mtp_s.d_x.as_mut_ptr(),
-            num_tokens,
-            ws,
-            ws_b,
-            stream,
-        )?;
-
-        // 2. Single-stream residual: d_res = d_x (also pre-attention shortcut).
-        let x_p = DevicePtr::from_buf(&mtp_s.d_x);
-        ops_mem::memcpy_d2d_async(res_m, x_p, (num_tokens as usize) * (h as usize) * 2, stream)?;
-        norm(x_p, mtp_w.attn_norm, n1_m)?;
-        let has_shortcut = !mtp_w.moe.shortcut_norm.is_null();
-        if has_shortcut {
-            norm(res_p, mtp_w.moe.shortcut_norm, n2_m)?;
-        }
-
-        // 3. MTP 4-head NoPE DSA with FP16 KV cache (official mtp.dsa.fp8_kv_cache == false).
-        let mut mode_a_compacted = false;
-        let dsa_args = DsaLayerArgs {
-            dsa: &mtp_w.dsa,
-            kv_layer: &mtp_s.kv_layer,
-            kv_codec: OnecatKvCodec::ONECAT_KV_FP16,
-            normed_attn: n1_p,
-            block_table: a.bt,
-            token_to_seq: a.t2s,
-            positions: a.pos,
-            seq_lens: a.sl,
-            out_attn: upd_m,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-        };
-        self.forward_dsa_layer(sess, comm, &dsa_args, &mut mode_a_compacted, stream)?;
-
-        // 4. Residual add + ffn_norm -> LatentMoE -> final residual add + mtp.norm.
-        let numel = (num_tokens as i64) * (h as i64);
-        ops_norm::add_fp16(res_p, upd_p, res_m, numel, stream)?;
-        norm(res_p, mtp_w.ffn_norm, n1_m)?;
-        let sc_in = if has_shortcut { n2_p } else { n1_p };
-        self.forward_latent_moe(
-            sess, comm, &mtp_w.moe, n1_p, sc_in, upd_m, num_tokens, stream,
-        )?;
-        ops_norm::add_fp16(res_p, upd_p, res_m, numel, stream)?;
-        norm(res_p, mtp_w.norm, a.out)
+        self.exec_view()
+            .forward_mtp_step(sess, comm, a, &mtp_sc, stream)
     }
 
     /// Populates MTP DSA KV/indexer cache after a target prefill step and saves
@@ -367,7 +480,7 @@ impl Mistral5Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         if self.mtp.is_none()
-            || self.weights.mtp.is_none()
+            || self.shared.weights.mtp.is_none()
             || input.mtp_shifted_tokens.is_empty()
             || input.num_tokens <= 0
             || input.num_seqs <= 0
@@ -432,7 +545,7 @@ impl Mistral5Rank {
         if finished.is_empty() {
             return Ok(());
         }
-        let row_b = (self.ctx.hidden_size as usize) * 2;
+        let row_b = (self.shared.ctx.hidden_size as usize) * 2;
         {
             let mtp = self.mtp_ref()?;
             for (r, &(slot, tok)) in finished.iter().enumerate() {
@@ -445,7 +558,7 @@ impl Mistral5Rank {
         }
         let ctrl = self.mtp_ctrl_ptrs(finished.len())?;
         let lm_in = DevicePtr::from_buf(&self.lm_head.d_last_hidden);
-        self.run_mtp_lm_head_argmax(
+        self.run_mtp_draft_lm_head_argmax(
             sess,
             comm,
             lm_in,
@@ -474,7 +587,7 @@ impl Mistral5Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let (mtp, ctrl) = (self.mtp_ref()?, self.mtp_ctrl_ptrs(eff_b)?);
-        let row_b = (self.ctx.hidden_size as usize) * 2;
+        let row_b = (self.shared.ctx.hidden_size as usize) * 2;
         ops_spec::mtp_prep_round(&self.prep_round_desc(mtp, &ctrl, eff_b, k), stream)?;
 
         for step in 1..k {
@@ -494,7 +607,7 @@ impl Mistral5Rank {
                 dims: (eff_b as i32, eff_b as i32, 1, max_kv, max_blocks_per_seq),
             };
             self.forward_mtp_step(sess, comm, &step_args, stream)?;
-            self.run_mtp_lm_head_argmax(
+            self.run_mtp_draft_lm_head_argmax(
                 sess,
                 comm,
                 DevicePtr::from_buf(&mtp.d_draft_h_out),
@@ -509,8 +622,7 @@ impl Mistral5Rank {
                     .as_typed_mut_ptr::<i32>(),
                 d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
                     .as_typed_mut_ptr::<i32>(),
-                mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_draft_tokens_out)
-                    .as_typed_mut_ptr::<i32>(),
+                mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out).as_typed_mut_ptr::<i32>(),
                 mtp_d_positions: ctrl.d_pos.as_typed_mut_ptr::<i32>(),
                 mtp_d_slot_mapping: ctrl.d_slot.as_typed_mut_ptr::<i32>(),
                 mtp_d_seq_lens: ctrl.d_seq_lens.as_typed_mut_ptr::<i32>(),
@@ -543,7 +655,7 @@ impl Mistral5Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let (mtp, ctrl) = (self.mtp_ref()?, self.mtp_ctrl_ptrs(eff_b)?);
-        let (k1, total, h) = (k + 1, eff_b * (k + 1), self.ctx.hidden_size);
+        let (k1, total, h) = (k + 1, eff_b * (k + 1), self.shared.ctx.hidden_size);
         // Reuse `step_io.d_token_ids` (sized >= eff_b*(k+1)) since Verify already consumed it.
         ops_spec::mtp_prep_sync(
             DevicePtr::from_buf(&mtp.d_sync_meta),
@@ -576,7 +688,7 @@ impl Mistral5Rank {
             h,
             stream,
         )?;
-        self.run_mtp_lm_head_argmax(
+        self.run_mtp_draft_lm_head_argmax(
             sess,
             comm,
             DevicePtr::from_buf(&mtp.d_draft_h_out),
@@ -609,7 +721,7 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let (dst_stride, dummy_kv) = (
             self.step_io.max_blocks_per_seq_cap,
-            self.dsa_kv.virtual_dummy_block,
+            self.shared.dsa_kv.virtual_dummy_block,
         );
         for b in 0..eff_b {
             let row = b * dst_stride;
