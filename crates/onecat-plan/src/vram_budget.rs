@@ -10,6 +10,7 @@ use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
 use crate::capacity::VramBudget;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
+use crate::mistral5_config::evaluate_mistral5_single;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::qwen4_budget::evaluate_qwen4_single;
 
@@ -201,8 +202,7 @@ pub(crate) fn resolve_budget_and_concurrency(
             eval.prefix_gdn_slots >= min_prefix
         };
         let lane_ok = if cand > 16 && ref4.prefill_lane.enabled {
-            let need_chunk_parity =
-                model_cfg.family == ModelFamily::Qwen4Moe && model_cfg.num_experts >= 512;
+            let need_chunk_parity = model_cfg.num_experts >= 512;
             eval.prefill_lane.enabled
                 && (!need_chunk_parity
                     || eval.prefill_lane.chunk_full >= ref4.prefill_lane.chunk_full)
@@ -319,6 +319,16 @@ fn evaluate_single(
             free_vram_bytes,
             pack_probe,
         );
+    }
+    if model_cfg.family == ModelFamily::Mistral5 {
+        let hw = (
+            first_gpu,
+            nvlink_full_mesh,
+            total_vram_bytes,
+            free_vram_bytes,
+        );
+        let args = (spec_budget.0, spec_budget.1, dcp_size, prefill_chunk);
+        return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe);
     }
     let vram = compute_generic_vram_budget(
         config,

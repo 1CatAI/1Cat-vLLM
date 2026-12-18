@@ -6,15 +6,16 @@ use std::sync::{Arc, OnceLock};
 
 use llguidance::toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use llguidance::{ParserFactory, token_bytes_from_tokenizer_json};
+use onecat_engine::{OnecatTokenizer, TekkenTokenizer};
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
-/// Pure-Rust `toktrie::TokenizerEnv` wrapping a `TokTrie` constructed from HF `tokenizer.json`
-/// or decoded vocab pieces, with canonical HF BPE tokenization when a real tokenizer is attached.
+/// Pure-Rust `toktrie::TokenizerEnv` wrapping a `TokTrie` constructed from HF `tokenizer.json`,
+/// Mistral `tekken.json`, or decoded vocab pieces, with canonical tokenization when attached.
 pub struct OnecatTokEnv {
     trie: TokTrie,
     vocab_size: usize,
-    hf_tokenizer: Option<Arc<Tokenizer>>,
+    tokenizer: Option<Arc<OnecatTokenizer>>,
     canonical: bool,
 }
 
@@ -24,14 +25,24 @@ impl OnecatTokEnv {
         vocab_size: usize,
         eos_token_ids: &[u32],
     ) -> Result<Self, String> {
-        Self::from_token_bytes_with_tokenizer(words, vocab_size, eos_token_ids, None)
+        Self::from_token_bytes_with_onecat_tokenizer(words, vocab_size, eos_token_ids, None)
     }
 
     pub fn from_token_bytes_with_tokenizer(
-        mut words: Vec<Vec<u8>>,
+        words: Vec<Vec<u8>>,
         vocab_size: usize,
         eos_token_ids: &[u32],
         hf_tokenizer: Option<Arc<Tokenizer>>,
+    ) -> Result<Self, String> {
+        let tok = hf_tokenizer.map(|t| Arc::new(OnecatTokenizer::from_hf_arc(t)));
+        Self::from_token_bytes_with_onecat_tokenizer(words, vocab_size, eos_token_ids, tok)
+    }
+
+    pub fn from_token_bytes_with_onecat_tokenizer(
+        mut words: Vec<Vec<u8>>,
+        vocab_size: usize,
+        eos_token_ids: &[u32],
+        tokenizer: Option<Arc<OnecatTokenizer>>,
     ) -> Result<Self, String> {
         if vocab_size == 0 {
             return Err("vocab_size must be non-zero".to_string());
@@ -78,11 +89,11 @@ impl OnecatTokEnv {
 
         let info = TokRxInfo::new(words.len() as u32, primary_eos);
         let trie = TokTrie::from(&info, &words).with_eos_tokens(&valid_eos);
-        let canonical = hf_tokenizer.is_some();
+        let canonical = tokenizer.is_some();
         Ok(Self {
             trie,
             vocab_size,
-            hf_tokenizer,
+            tokenizer,
             canonical,
         })
     }
@@ -115,12 +126,18 @@ impl TokenizerEnv for OnecatTokEnv {
         if s.is_empty() {
             return Vec::new();
         }
-        if let Some(ref tok) = self.hf_tokenizer
+        if let Some(ref tok) = self.tokenizer
             && let Ok(text) = std::str::from_utf8(s)
-            && let Ok(enc) = tok.encode(text, false)
         {
-            let ids: Vec<TokenId> = enc.get_ids().to_vec();
-            if ids.iter().all(|&id| (id as usize) < self.vocab_size)
+            if let Ok(ids) = tok.encode_prompt(text)
+                && ids.iter().all(|&id| (id as usize) < self.vocab_size)
+                && self.trie.decode_raw(&ids) == s
+            {
+                return ids;
+            }
+            if tok.is_tekken()
+                && let Ok(ids) = tok.encode(text, false)
+                && ids.iter().all(|&id| (id as usize) < self.vocab_size)
                 && self.trie.decode_raw(&ids) == s
             {
                 return ids;
@@ -153,7 +170,7 @@ pub(crate) fn build_parser_factory_for_mask(
     qwen4_tool_tokens: bool,
 ) -> Result<Arc<ParserFactory>, String> {
     let vocab_size = vocab_pieces.len();
-    let tok_json_loaded = [
+    let tok_loaded = [
         model_dir.join("tokenizer.json"),
         pack_dir.join("tokenizer.json"),
     ]
@@ -163,30 +180,57 @@ pub(crate) fn build_parser_factory_for_mask(
         let raw = std::fs::read_to_string(p).ok()?;
         let val = serde_json::from_str::<Value>(&raw).ok()?;
         let words = token_bytes_from_tokenizer_json(&val).ok()?;
-        let hf_tok = Tokenizer::from_bytes(raw.as_bytes()).ok().map(Arc::new);
-        Some((words, hf_tok))
+        let tok = Tokenizer::from_bytes(raw.as_bytes())
+            .ok()
+            .map(|t| Arc::new(OnecatTokenizer::from_hf(t)));
+        Some((words, tok))
+    })
+    .or_else(|| {
+        [model_dir.join("tekken.json"), pack_dir.join("tekken.json")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .and_then(|p| {
+                let tekken = TekkenTokenizer::from_file(&p).ok()?;
+                let words = tekken.to_toktrie_bytes(TokTrie::SPECIAL_TOKEN_MARKER);
+                let tok = Arc::new(OnecatTokenizer::from_tekken(tekken));
+                Some((words, Some(tok)))
+            })
     });
 
-    let tok_env = match tok_json_loaded {
-        Some((mut words, hf_tok)) if vocab_size > 0 => {
+    let tok_env = match tok_loaded {
+        Some((mut words, tok)) if vocab_size > 0 => {
             if qwen4_tool_tokens {
                 expose_tool_delimiters(&mut words);
             }
-            OnecatTokEnv::from_token_bytes_with_tokenizer(words, vocab_size, eos_token_ids, hf_tok)?
-                .into_tok_env()
+            OnecatTokEnv::from_token_bytes_with_onecat_tokenizer(
+                words,
+                vocab_size,
+                eos_token_ids,
+                tok,
+            )?
+            .into_tok_env()
         }
         _ => OnecatTokEnv::from_vocab_pieces(vocab_pieces, eos_token_ids)?.into_tok_env(),
     };
     build_parser_factory_from_env(tok_env)
 }
 
-// HF marks the Qwen4 XML delimiters as special. The tool grammar matches literal
-// bytes, so the native single-token spellings would otherwise be masked out.
+// HF / Tekken marks Qwen4 XML and Mistral 5 control tool delimiters as special. The tool grammar
+// matches literal bytes, so the native single-token spellings would otherwise be masked out.
 // Keep all other control tokens special. from_token_bytes re-marks every EOS.
 fn expose_tool_delimiters(words: &mut [Vec<u8>]) {
     for word in words {
         if let Some(raw) = word.strip_prefix(&[TokTrie::SPECIAL_TOKEN_MARKER])
-            && matches!(raw, b"<tool_call>" | b"</tool_call>")
+            && matches!(
+                raw,
+                b"<tool_call>"
+                    | b"</tool_call>"
+                    | b"[TOOL_CALLS]"
+                    | b"[ARGS]"
+                    | b"[CALL_ID]"
+                    | b"[THINK]"
+                    | b"[/THINK]"
+            )
         {
             word.remove(0);
         }
@@ -289,6 +333,7 @@ pub fn active_structured_prefix(
     } else if implicit_thinking {
         let close_candidates = [
             ("</think>", false),
+            ("[/THINK]", false),
             ("<channel|>", false),
             ("<|content_text|>", false),
             ("<|end_message|>", true),
@@ -306,6 +351,9 @@ pub fn active_structured_prefix(
     } else if trimmed.starts_with("<think>") {
         let idx = prefix.find("</think>")?;
         &prefix[idx + "</think>".len()..]
+    } else if let Some(rest) = trimmed.strip_prefix("[THINK]") {
+        let close_rel = rest.find("[/THINK]")?;
+        &rest[close_rel + "[/THINK]".len()..]
     } else {
         prefix
     };
@@ -503,5 +551,109 @@ mod tests {
         assert!(fallback_llg.forced_tokens_for_prefix("", size).is_empty());
         assert!(fallback_llg.forced_tokens().is_empty());
         assert!(fallback_llg.bitmask_for_prefix("", size).is_some());
+    }
+
+    #[test]
+    fn mistral5_tekken_grammar_exposes_tool_delimiters_and_strips_think() {
+        assert!(active_structured_prefix("[THINK]draft", false, true).is_none());
+        assert_eq!(
+            active_structured_prefix("[THINK]draft[/THINK]\n{\"a\":1}", false, true),
+            Some("{\"a\":1}")
+        );
+        assert!(active_structured_prefix("draft", true, true).is_none());
+        assert_eq!(
+            active_structured_prefix("draft[/THINK] {\"a\":1}", true, true),
+            Some("{\"a\":1}")
+        );
+
+        let mut words: Vec<_> = (0..128u8).map(|b| vec![b]).collect();
+        // 128=[TOOL_CALLS], 129=[ARGS], 130=[CALL_ID], 131=</s>
+        for s in ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "</s>"] {
+            let mut word = vec![TokTrie::SPECIAL_TOKEN_MARKER];
+            word.extend_from_slice(s.as_bytes());
+            words.push(word);
+        }
+        let tools = [json!({
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"],
+                "additionalProperties": false
+            }
+        })];
+        let mut opts = ToolGrammarOptions::new(ParserFamily::Mistral5);
+        opts.parallel_tool_calls = false;
+        opts.allow_optional_think = false;
+        let c = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
+            .unwrap()
+            .unwrap();
+        assert!(c.qwen4_tool_tokens);
+        let size = words.len();
+        expose_tool_delimiters(&mut words);
+        let env = OnecatTokEnv::from_token_bytes(words, size, &[131]).unwrap();
+        let factory = build_parser_factory_from_env(env.into_tok_env()).unwrap();
+        let mask = c.instantiate(&factory, size, true, false).unwrap();
+        let allowed = |prefix: &str| {
+            unpack_bitmask_u32(&mask.bitmask_for_prefix(prefix, size).unwrap(), size)
+        };
+        let start = allowed("");
+        assert_eq!(start[128], 1); // [TOOL_CALLS] allowed
+        assert_eq!(start[131], 0); // </s> blocked
+        let after_name = allowed("[TOOL_CALLS]lookup");
+        assert_eq!(after_name[129], 1); // [ARGS] allowed directly
+        assert_eq!(after_name[130], 1); // [CALL_ID] also allowed
+        let done = allowed("[TOOL_CALLS]lookup[CALL_ID]c1[ARGS]{\"q\":\"ok\"}");
+        assert_eq!(done[131], 1); // </s> allowed after closing brace
+    }
+
+    #[test]
+    fn tekken_json_parser_factory_loads_and_supports_canonical_jump_forward() {
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut vocab: Vec<Value> = (0u16..256)
+            .map(|b| json!({"rank": b, "token_bytes": b64(&[b as u8]), "token_str": null}))
+            .collect();
+        vocab.push(json!({"rank": 256, "token_bytes": b64(b"lookup"), "token_str": "lookup"}));
+        let total = 1000 + vocab.len();
+        let tekken_doc = json!({
+            "config": {
+                "pattern": r"[^\r\n\p{L}\p{N}]?[\p{L}]+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+",
+                "num_vocab_tokens": total,
+                "default_vocab_size": total,
+                "default_num_special_tokens": 1000,
+                "version": "v15"
+            },
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+                {"rank": 32, "token_str": "[ARGS]", "is_control": true},
+                {"rank": 33, "token_str": "[CALL_ID]", "is_control": true},
+                {"rank": 34, "token_str": "[THINK]", "is_control": false},
+                {"rank": 35, "token_str": "[/THINK]", "is_control": false}
+            ],
+            "vocab": vocab
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "onecat_serve_tekken_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), tekken_doc.to_string()).unwrap();
+
+        let vocab_pieces: Vec<String> = (0..total).map(|i| format!("t{i}")).collect();
+        let factory = build_parser_factory_for_mask(&dir, &dir, &vocab_pieces, &[2], true).unwrap();
+        let grammar = ConstraintKind::Grammar {
+            lark: "start: \"[TOOL_CALLS]lookup[ARGS]\" (\"a\" | \"b\")".to_string(),
+        };
+        let llg =
+            LlGuidanceConstraint::from_factory(&factory, grammar, total, true, false).unwrap();
+        // Canonical Tekken Jump-Forward emits native [TOOL_CALLS] (9), "lookup" (1256), [ARGS] (32).
+        assert_eq!(llg.forced_tokens_for_prefix("", total), vec![9, 1256, 32]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

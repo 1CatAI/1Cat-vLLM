@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use tokenizers::Tokenizer;
 use tracing::error;
 
 use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
+use crate::tokenizer::OnecatTokenizer;
 
 use super::pd_api::{flush_newly_held_prefills, handle_pp_control_cmd};
 use super::types::take_control_cmd;
@@ -20,7 +20,7 @@ const PD_HOLD_TTL: Duration = Duration::from_secs(120);
 pub(super) fn pp_coordinator_loop(
     mut scheduler: ContinuousScheduler,
     shared: Arc<SharedState>,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<OnecatTokenizer>,
     mut pp_coord: PpCoordinator,
     captured_buckets: Vec<usize>,
     graph_max_kv_len: i32,

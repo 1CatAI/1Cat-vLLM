@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpSyncInput, SpecGpuTiming, StepCancelGate};
+#[cfg(test)]
 use tokenizers::Tokenizer;
 use tracing::error;
 
 use crate::request::TokenLogprobInfo;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledStep, ScheduledWork};
+use crate::tokenizer::TokenizerDecode;
 
 use super::single_node_control::{Rank0TokenReply, recv_rank0_tokens};
 use super::types::{
@@ -103,12 +105,12 @@ pub(super) fn plan_lookahead(
     Some(LookaheadPlan { bucket })
 }
 
-pub(super) fn commit_standard_step(
+pub(super) fn commit_standard_step<T: TokenizerDecode + ?Sized>(
     scheduler: &mut ContinuousScheduler,
     scheduled: &ScheduledStep,
     sampled_tokens: &[i32],
     step_logprobs: Option<&[Option<TokenLogprobInfo>]>,
-    tokenizer: &Tokenizer,
+    tokenizer: &T,
     state: (
         &mut Vec<DeferredToken>,
         &mut HashMap<u64, usize>,

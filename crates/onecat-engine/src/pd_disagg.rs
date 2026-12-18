@@ -9,7 +9,6 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use onecat_plan::PdRole;
 use parking_lot::RwLock;
-use tokenizers::Tokenizer;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::info;
 
@@ -21,6 +20,7 @@ use crate::pd_wire::{
 };
 use crate::pp_worker::PdClusterTransport;
 use crate::request::{CancellationToken, GenerateRequest, TokenMaskProvider};
+use crate::tokenizer::OnecatTokenizer;
 
 pub(crate) struct DecodePeerConn {
     pub(crate) peer_id: u64,
@@ -61,7 +61,7 @@ pub struct PdOrchestrator {
     pub(crate) total_kv_blocks: usize,
     pub(crate) vocab_size: usize,
     pub(crate) eos_token_ids: Vec<i32>,
-    pub(crate) tokenizer: Arc<Tokenizer>,
+    pub(crate) tokenizer: Arc<OnecatTokenizer>,
     pub(crate) shared: Arc<SharedState>,
     pub(crate) local_transport: Option<Arc<PdClusterTransport>>,
     pub(crate) client: RwLock<Option<Arc<PdClientConfig>>>,
@@ -86,7 +86,7 @@ impl PdOrchestrator {
         total_kv_blocks: usize,
         vocab_size: usize,
         eos_token_ids: Vec<i32>,
-        tokenizer: Arc<Tokenizer>,
+        tokenizer: Arc<OnecatTokenizer>,
         shared: Arc<SharedState>,
         local_transport: Option<Arc<PdClusterTransport>>,
     ) -> Arc<Self> {

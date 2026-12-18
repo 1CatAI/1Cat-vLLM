@@ -8,6 +8,7 @@ use uuid::Uuid;
 use super::dsml::{DsmlStreamParser, InklingToolStreamParser};
 use super::gemma4::Gemma4ToolStreamParser;
 use super::hermes::HermesQwenStreamParser;
+use super::mistral_tools::MistralToolStreamParser;
 use super::tool_schema::ToolParamSchemaIndex;
 
 /// Supported model-family tool call wire formats.
@@ -19,6 +20,7 @@ pub enum ToolParserKind {
     DeepSeekV32V4,
     Inkling2,
     Gemma4,
+    Mistral,
 }
 
 /// Incremental tool-call or visible text event emitted while streaming.
@@ -99,6 +101,7 @@ enum ParserInner {
     DsmlOrHermes(Box<(DsmlStreamParser, HermesQwenStreamParser, DualToolReindexer)>),
     Inkling(InklingToolStreamParser),
     Gemma4(Gemma4ToolStreamParser),
+    Mistral(MistralToolStreamParser),
 }
 
 impl ToolCallStreamParser {
@@ -127,6 +130,7 @@ impl ToolCallStreamParser {
             ))),
             ToolParserKind::Inkling2 => ParserInner::Inkling(InklingToolStreamParser::new(true)),
             ToolParserKind::Gemma4 => ParserInner::Gemma4(Gemma4ToolStreamParser::new()),
+            ToolParserKind::Mistral => ParserInner::Mistral(MistralToolStreamParser::new()),
         };
         Self { inner }
     }
@@ -147,6 +151,7 @@ impl ToolCallStreamParser {
             }
             ParserInner::Inkling(p) => p.has_in_flight_tool_call(),
             ParserInner::Gemma4(p) => p.has_in_flight_tool_call(),
+            ParserInner::Mistral(p) => p.has_in_flight_tool_call(),
         }
     }
 
@@ -174,6 +179,7 @@ impl ToolCallStreamParser {
             }
             ParserInner::Inkling(p) => p.push(delta),
             ParserInner::Gemma4(p) => p.push(delta),
+            ParserInner::Mistral(p) => p.push(delta),
         };
         coalesce_tool_deltas(raw)
     }
@@ -202,6 +208,7 @@ impl ToolCallStreamParser {
             }
             ParserInner::Inkling(p) => p.finish(),
             ParserInner::Gemma4(p) => p.finish(),
+            ParserInner::Mistral(p) => p.finish(),
         };
         coalesce_tool_deltas(raw)
     }
@@ -230,6 +237,7 @@ impl ToolCallStreamParser {
             }
             ParserInner::Inkling(p) => p.finish_truncated(),
             ParserInner::Gemma4(p) => p.finish_truncated(),
+            ParserInner::Mistral(p) => p.finish_truncated(),
         };
         coalesce_tool_deltas(raw)
     }

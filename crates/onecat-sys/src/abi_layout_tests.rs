@@ -10170,6 +10170,111 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("is_scatter"),
         offset_of!(ffi::OnecatKvBlockTransferDesc, is_scatter),
     ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        None,
+        size_of::<ffi::OnecatMoeMxfp4LatentDesc>(),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("hidden_states"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, hidden_states),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("w1_qcodes"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, w1_qcodes),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("w1_qscales"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, w1_qscales),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("w1_gscales"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, w1_gscales),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("w2_qcodes"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, w2_qcodes),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("w2_qscales"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, w2_qscales),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("w2_gscales"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, w2_gscales),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("expert_ids"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, expert_ids),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("expert_weights"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, expert_weights),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, output),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, workspace),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, workspace_bytes),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, num_tokens),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, num_experts),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, top_k),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("intermediate_size"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, intermediate_size),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("clamp_limit"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, clamp_limit),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("scale_mode"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, scale_mode),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, out_fp32),
+    ),
 ];
 
 #[test]

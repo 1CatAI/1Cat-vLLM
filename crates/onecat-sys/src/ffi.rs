@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20302;
+pub const ONECAT_ABI_VERSION: u32 = 20303;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -99,6 +99,7 @@ pub enum OnecatMoeActivation {
     #[default]
     ONECAT_MOE_ACT_SWIGLU = 0,
     ONECAT_MOE_ACT_GEGLU = 1,
+    ONECAT_MOE_ACT_CLAMPED_RELU2 = 2,
 }
 
 #[repr(C)]
@@ -3268,6 +3269,58 @@ impl Default for OnecatMoeMxfp4ForwardDesc {
             hidden_size: 0,
             intermediate_size: 0,
             swiglu_limit: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeMxfp4LatentDesc {
+    pub hidden_states: *const c_void,
+    pub w1_qcodes: *const c_void,
+    pub w1_qscales: *const c_void,
+    pub w1_gscales: *const f32,
+    pub w2_qcodes: *const c_void,
+    pub w2_qscales: *const c_void,
+    pub w2_gscales: *const f32,
+    pub expert_ids: *const i32,
+    pub expert_weights: *const f32,
+    pub output: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub clamp_limit: f32,
+    pub scale_mode: i32,
+    pub out_fp32: bool,
+}
+
+impl Default for OnecatMoeMxfp4LatentDesc {
+    fn default() -> Self {
+        Self {
+            hidden_states: std::ptr::null(),
+            w1_qcodes: std::ptr::null(),
+            w1_qscales: std::ptr::null(),
+            w1_gscales: std::ptr::null(),
+            w2_qcodes: std::ptr::null(),
+            w2_qscales: std::ptr::null(),
+            w2_gscales: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            expert_weights: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            clamp_limit: 0.0,
+            scale_mode: 0,
+            out_fp32: false,
         }
     }
 }
@@ -6901,6 +6954,10 @@ unsafe extern "C" {
     pub fn onecat_moe_dense_softcap_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeDenseSoftcapDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_mxfp4_qpn_latent_forward(
+        desc: *const OnecatMoeMxfp4LatentDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
 

@@ -242,7 +242,7 @@ pub fn compile_tool_grammar(
     let lark = build_tool_lark(&selected, require_call, opts)?;
     let mut constraint = JsonSchemaCompiler::compile(&ResponseFormat::Grammar { grammar: lark })?;
     if let Some(c) = &mut constraint {
-        c.qwen4_tool_tokens = opts.family == ParserFamily::Qwen4;
+        c.qwen4_tool_tokens = matches!(opts.family, ParserFamily::Qwen4 | ParserFamily::Mistral5);
     }
     Ok(constraint)
 }
@@ -265,6 +265,7 @@ pub fn build_tool_lark(
         ParserFamily::DeepSeekV32 => build_dsml_lark(tools, require_call, opts, DSML_V32_TAGS),
         ParserFamily::Inkling2 => Ok(build_inkling2_lark(tools, require_call, opts)),
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
+        ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
     }
 }
 
@@ -295,6 +296,11 @@ pub fn build_json_with_optional_thinking_lark(schema: &Value, family: ParserFami
             );
             let _ = writeln!(g, "ink_think_close[lazy]: /(.|\\n)*({txt_esc}|{end_esc})/");
             g.push_str("WS: /[ \\t\\r\\n]+/\n");
+        }
+        ParserFamily::Mistral5 => {
+            let _ = writeln!(g, "start: think_block? WS? body");
+            let _ = writeln!(g, "body: %json {schema_str}");
+            append_mistral_think_rules(&mut g);
         }
         ParserFamily::Qwen
         | ParserFamily::Qwen4
@@ -499,6 +505,69 @@ fn build_inkling2_lark(
         let _ = writeln!(g, "ink_think_close[lazy]: /(.|\\n)*({txt_esc}|{end_esc})/");
     }
     g
+}
+
+fn build_mistral5_lark(
+    tools: &[ToolDefinition],
+    require_call: bool,
+    opts: ToolGrammarOptions,
+) -> String {
+    let mut g = String::new();
+    let start_rhs = if opts.allow_optional_think {
+        "think_block? body"
+    } else {
+        "body"
+    };
+    let _ = writeln!(g, "start: {start_rhs}");
+    g.push_str("call_id_opt: \"[CALL_ID]\" /[A-Za-z0-9_-]{1,32}/\n");
+
+    if require_call {
+        let body_rhs = if opts.parallel_tool_calls {
+            "tool_call+"
+        } else {
+            "tool_call"
+        };
+        let _ = writeln!(g, "body: {body_rhs}");
+        let alts: Vec<String> = (0..tools.len()).map(|i| format!("call_{i}")).collect();
+        let _ = writeln!(g, "tool_call: {}", alts.join(" | "));
+        for (i, tool) in tools.iter().enumerate() {
+            let schema_str =
+                serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_string());
+            let head = lark_literal(&format!("[TOOL_CALLS]{}", tool.name));
+            let _ = writeln!(
+                g,
+                "call_{i}: {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
+            );
+        }
+    } else {
+        let open_esc = escape_lark_regex_literal("[TOOL_CALLS]");
+        g.push_str("body: SAFE_TEXT? | prefix_to_mc tool_call_tail\n");
+        let _ = writeln!(g, "SAFE_TEXT: /(?s:.+)/ & ~/(?s:.*){open_esc}(?s:.*)/");
+        let _ = writeln!(g, "prefix_to_mc[lazy]: /(.|\\n)*{open_esc}/");
+        let alts: Vec<String> = (0..tools.len()).map(|i| format!("tail_{i}")).collect();
+        let _ = writeln!(g, "tool_call_tail: {}", alts.join(" | "));
+        for (i, tool) in tools.iter().enumerate() {
+            let schema_str =
+                serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_string());
+            let head = lark_literal(&tool.name);
+            let _ = writeln!(
+                g,
+                "tail_{i}: {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
+            );
+        }
+    }
+
+    if opts.allow_optional_think {
+        append_mistral_think_rules(&mut g);
+    }
+    g
+}
+
+fn append_mistral_think_rules(g: &mut String) {
+    let end_esc = escape_lark_regex_literal("[/THINK]");
+    g.push_str("think_block: \"[THINK]\" mistral_think_close WS?\n");
+    let _ = writeln!(g, "mistral_think_close[lazy]: /(.|\\n)*{end_esc}/");
+    g.push_str("WS: /[ \\t\\r\\n]+/\n");
 }
 
 pub(super) fn append_think_tag_rules(g: &mut String) {

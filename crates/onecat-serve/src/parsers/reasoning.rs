@@ -15,6 +15,10 @@ const GEMMA4_THINK_START: &str = "<|channel>thought\n";
 const GEMMA4_THINK_END: &str = "<channel|>";
 const GEMMA4_TOOL_START: &str = "<|tool_call>";
 
+const MISTRAL_THINK_START: &str = "[THINK]";
+const MISTRAL_THINK_END: &str = "[/THINK]";
+const MISTRAL_TOOL_START: &str = "[TOOL_CALLS]";
+
 /// Incremental output produced by `ReasoningStreamParser`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReasoningDelta {
@@ -31,6 +35,8 @@ pub enum ReasoningStyle {
     Inkling,
     /// Gemma 4 `<|channel>thought\n...<channel|>`.
     Gemma4,
+    /// Mistral 5 / Tekken v15 `[THINK]...[/THINK]`.
+    MistralThink,
     /// Pass-through (all output emitted directly as `Content`).
     Disabled,
 }
@@ -90,6 +96,7 @@ pub struct ReasoningStreamParser {
     buf: String,
     held_close: String,
     strip_leading_close: bool,
+    leading_close_tag: &'static str,
 }
 
 impl ReasoningStreamParser {
@@ -119,6 +126,7 @@ impl ReasoningStreamParser {
             buf: String::new(),
             held_close: String::new(),
             strip_leading_close: false,
+            leading_close_tag: THINK_END,
         }
     }
 
@@ -126,12 +134,23 @@ impl ReasoningStreamParser {
     /// that strips only a single orphan leading `</think>` at byte offset 0 when followed by
     /// visible content, while preserving lone literal `</think>`, mid-content tags, and code.
     pub(crate) fn new_disabled_strip_leading_close() -> Self {
+        Self::new_disabled_strip_close_tag(THINK_END)
+    }
+
+    /// Creates a pass-through parser for `enable_thinking=false` on Mistral 5 models
+    /// that strips only a single orphan leading `[/THINK]` at byte offset 0 when followed by content.
+    pub(crate) fn new_disabled_strip_mistral_close() -> Self {
+        Self::new_disabled_strip_close_tag(MISTRAL_THINK_END)
+    }
+
+    fn new_disabled_strip_close_tag(tag: &'static str) -> Self {
         Self {
             style: ReasoningStyle::Disabled,
             state: State::Before { at_start: true },
             buf: String::new(),
             held_close: String::new(),
             strip_leading_close: true,
+            leading_close_tag: tag,
         }
     }
 
@@ -217,6 +236,7 @@ impl ReasoningStreamParser {
         match self.style {
             ReasoningStyle::Inkling => &[INKLING_MODEL_THINK_START, INKLING_THINK_START],
             ReasoningStyle::Gemma4 => &[GEMMA4_THINK_START],
+            ReasoningStyle::MistralThink => &[MISTRAL_THINK_START],
             ReasoningStyle::ThinkTag { .. } => &[THINK_START],
             ReasoningStyle::Disabled => &[],
         }
@@ -228,6 +248,8 @@ impl ReasoningStreamParser {
                 allow_implicit_tool_end: true,
             } if implicit => &[THINK_END, TOOL_CALL_START],
             ReasoningStyle::ThinkTag { .. } => &[THINK_END],
+            ReasoningStyle::MistralThink if implicit => &[MISTRAL_THINK_END, MISTRAL_TOOL_START],
+            ReasoningStyle::MistralThink => &[MISTRAL_THINK_END],
             ReasoningStyle::Inkling => &[INKLING_TEXT_START, INKLING_END_MSG, INKLING_TOOL_START],
             ReasoningStyle::Gemma4 => &[GEMMA4_THINK_END, GEMMA4_TOOL_START],
             ReasoningStyle::Disabled => &[],
@@ -236,14 +258,15 @@ impl ReasoningStreamParser {
 
     fn step_before_think(&mut self, at_start: bool, out: &mut Vec<ReasoningDelta>) -> bool {
         if self.style == ReasoningStyle::Disabled && self.strip_leading_close {
-            if self.buf.starts_with(THINK_END) {
-                self.buf.drain(..THINK_END.len());
+            let close_tag = self.leading_close_tag;
+            if self.buf.starts_with(close_tag) {
+                self.buf.drain(..close_tag.len());
                 self.held_close.clear();
-                self.held_close.push_str(THINK_END);
+                self.held_close.push_str(close_tag);
                 self.state = State::AfterLeadingClose { strip_newlines: 2 };
                 return !self.buf.is_empty();
             }
-            if THINK_END.starts_with(&self.buf) {
+            if close_tag.starts_with(&self.buf) {
                 return false;
             }
             self.state = State::After { strip_newlines: 0 };
@@ -271,16 +294,24 @@ impl ReasoningStreamParser {
                     return false;
                 }
             }
-            if matches!(self.style, ReasoningStyle::ThinkTag { .. }) {
+            if matches!(
+                self.style,
+                ReasoningStyle::ThinkTag { .. } | ReasoningStyle::MistralThink
+            ) {
+                let close_tag = if self.style == ReasoningStyle::MistralThink {
+                    MISTRAL_THINK_END
+                } else {
+                    THINK_END
+                };
                 if trimmed_len == 0 {
-                    if self.buf.starts_with(THINK_END) {
-                        self.buf.drain(..THINK_END.len());
+                    if self.buf.starts_with(close_tag) {
+                        self.buf.drain(..close_tag.len());
                         self.held_close.clear();
-                        self.held_close.push_str(THINK_END);
+                        self.held_close.push_str(close_tag);
                         self.state = State::AfterLeadingClose { strip_newlines: 2 };
                         return !self.buf.is_empty();
                     }
-                    if THINK_END.starts_with(&self.buf) {
+                    if close_tag.starts_with(&self.buf) {
                         return false;
                     }
                 }
@@ -347,23 +378,31 @@ impl ReasoningStreamParser {
         implicit: bool,
         out: &mut Vec<ReasoningDelta>,
     ) -> bool {
-        // Guard against models duplicating `<think>` right at the start of implicit thinking.
+        // Guard against models duplicating `<think>` / `[THINK]` right at the start of implicit thinking.
         if at_think_start {
-            if matches!(self.style, ReasoningStyle::ThinkTag { .. }) {
+            if matches!(
+                self.style,
+                ReasoningStyle::ThinkTag { .. } | ReasoningStyle::MistralThink
+            ) {
+                let open_tag = if self.style == ReasoningStyle::MistralThink {
+                    MISTRAL_THINK_START
+                } else {
+                    THINK_START
+                };
                 let trimmed_len = self.buf.len() - self.buf.trim_start().len();
                 let rest = &self.buf[trimmed_len..];
                 if rest.is_empty() {
                     return false;
                 }
-                if rest.starts_with(THINK_START) {
-                    self.buf.drain(..trimmed_len + THINK_START.len());
+                if rest.starts_with(open_tag) {
+                    self.buf.drain(..trimmed_len + open_tag.len());
                     self.state = State::Inside {
                         at_think_start: false,
                         implicit: false,
                     };
                     return !self.buf.is_empty();
                 }
-                if THINK_START.starts_with(rest) {
+                if open_tag.starts_with(rest) {
                     return false;
                 }
             }
@@ -383,15 +422,17 @@ impl ReasoningStreamParser {
             if pos > 0 {
                 out.push(ReasoningDelta::Reasoning(self.buf[..pos].to_string()));
             }
-            // Implicit end tags (like `<tool_call>` or Inkling/Gemma4 tool start) are preserved for the tool parser.
-            let preserve_tag =
-                tag == TOOL_CALL_START || tag == INKLING_TOOL_START || tag == GEMMA4_TOOL_START;
+            // Implicit end tags (like `<tool_call>` or Inkling/Gemma4/Mistral tool start) are preserved for the tool parser.
+            let preserve_tag = tag == TOOL_CALL_START
+                || tag == INKLING_TOOL_START
+                || tag == GEMMA4_TOOL_START
+                || tag == MISTRAL_TOOL_START;
             if preserve_tag {
                 self.buf.drain(..pos);
                 self.state = State::After { strip_newlines: 0 };
             } else {
                 self.buf.drain(..pos + tag.len());
-                let strip_nl = if tag == THINK_END || tag == GEMMA4_THINK_END {
+                let strip_nl = if matches!(tag, THINK_END | GEMMA4_THINK_END | MISTRAL_THINK_END) {
                     2
                 } else {
                     0

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use onecat_ops::comm as ops_comm;
 use onecat_plan::PdRole;
-use tokenizers::Tokenizer;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -25,6 +24,7 @@ use crate::request::{
 use crate::scheduler::{
     PdActivateDecodeSpec, PdDecodeReserveSpec, PdReserveOutcome, decode_token_with_raw_bytes,
 };
+use crate::tokenizer::OnecatTokenizer;
 
 impl PdOrchestrator {
     /// Pre-warms IB RDMA NCCL peer connections to all configured Prefill peers in the background.
@@ -565,7 +565,7 @@ fn send_terminal(
     });
 }
 
-fn decode_single_token(tokenizer: &Tokenizer, tok: i32) -> String {
+fn decode_single_token(tokenizer: &OnecatTokenizer, tok: i32) -> String {
     if tok < 0 {
         return String::new();
     }
@@ -573,7 +573,8 @@ fn decode_single_token(tokenizer: &Tokenizer, tok: i32) -> String {
     match bytes {
         Some(b) => String::from_utf8_lossy(&b).into_owned(),
         None => match raw.as_str() {
-            "<think>" | "</think>" | "<tool_call>" | "</tool_call>" => raw,
+            "<think>" | "</think>" | "<tool_call>" | "</tool_call>" | "[THINK]" | "[/THINK]"
+            | "[TOOL_CALLS]" | "[ARGS]" | "[CALL_ID]" => raw,
             _ => String::new(),
         },
     }

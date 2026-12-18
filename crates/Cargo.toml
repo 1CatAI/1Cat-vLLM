@@ -36,6 +36,7 @@ uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"
 minijinja = { version = "2", features = ["builtins", "json", "loop_controls"] }
 base64 = "0.22"
+fancy-regex = "0.14"
 
 onecat-sys = { path = "onecat-sys" }
 onecat-ops = { path = "onecat-ops" }

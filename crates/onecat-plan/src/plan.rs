@@ -65,7 +65,7 @@ pub struct SM70ExecutionPlan {
 impl SM70ExecutionPlan {
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA with 1 shared compressed KV latent on TP=4 -> `dcp_size = 4`).
+    /// DeepSeek-V4.1 MLA or Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
         if model_cfg.family == ModelFamily::DeepseekV41
             && tp_size > 1
@@ -74,8 +74,18 @@ impl SM70ExecutionPlan {
         {
             return tp_size;
         }
-        if model_cfg.family == ModelFamily::Qwen4Moe
-            && model_cfg.num_experts > 0
+        if model_cfg.family == ModelFamily::Mistral5
+            && model_cfg.num_key_value_heads == 1
+            && tp_size > 1
+            && tp_size.is_power_of_two()
+            && tp_size <= 8
+        {
+            return tp_size;
+        }
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
+        ) && model_cfg.num_experts > 0
             && model_cfg.num_key_value_heads > 0
             && model_cfg.num_key_value_heads < tp_size
             && tp_size.is_multiple_of(model_cfg.num_key_value_heads)
@@ -336,17 +346,19 @@ impl SM70ExecutionPlan {
             QuantScheme::GgufNative => "sm70_gguf_dp4a_decode + cublaslt_fp16_prefill",
             QuantScheme::Fp16 => "cublas_fp16_fp32acc",
         };
-        if model_cfg.family == ModelFamily::Qwen4Moe
-            && !matches!(
-                config.kv_codec,
-                KvCodecKind::Fp16
-                    | KvCodecKind::Fp8E4m3
-                    | KvCodecKind::Int8PerTokenHead
-                    | KvCodecKind::Tq4Nc
-            )
-        {
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
+        ) && !matches!(
+            config.kv_codec,
+            KvCodecKind::Fp16
+                | KvCodecKind::Fp8E4m3
+                | KvCodecKind::Int8PerTokenHead
+                | KvCodecKind::Tq4Nc
+        ) {
             bail!(
-                "Qwen4Moe supports kv_codec fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
+                "{} supports kv_codec fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
+                model_cfg.family.as_str(),
                 config.kv_codec.as_str()
             );
         }
@@ -374,6 +386,13 @@ impl SM70ExecutionPlan {
                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
                 KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + qsa_sparse_tq4_nc_qo",
             },
+            ModelFamily::Mistral5 => match kv_codec {
+                KvCodecKind::Fp16 => "flash_v100_paged_sm70 + dsa_sparse_nope_dcp",
+                KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + dsa_sparse_fp8_e4m3",
+                KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + dsa_sparse_int8",
+                KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + dsa_sparse_nvfp4",
+                KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + dsa_sparse_tq4_nc",
+            },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",
         };
@@ -392,7 +411,11 @@ impl SM70ExecutionPlan {
             "none (dense)"
         };
         let ssm_kernel = if model_cfg.num_gdn_layers() > 0 {
-            "sm70_gdn_aot_fused"
+            if model_cfg.family == ModelFamily::Mistral5 {
+                "sm70_gdp_householder_fused"
+            } else {
+                "sm70_gdn_aot_fused"
+            }
         } else {
             "none"
         };

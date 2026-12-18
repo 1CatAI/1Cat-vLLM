@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Jinja2 chat template renderer (minijinja) with HF auto-load, tools & multimodal extraction.
 
+#[path = "mistral_chat.rs"]
+pub(crate) mod mistral_chat;
+
 use std::fs;
 use std::path::Path;
 
@@ -8,6 +11,8 @@ use minijinja::{Environment, Error as MiniJinjaError, ErrorKind, UndefinedBehavi
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::{debug, warn};
+
+use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 
 use crate::chat_template_pycompat::pycompat_unknown_method;
 use crate::chat_templates_builtin::{
@@ -38,6 +43,7 @@ pub enum TemplateFamily {
     Inkling2,
     Llama3,
     Gemma4,
+    Mistral5,
 }
 
 impl TemplateFamily {
@@ -54,6 +60,8 @@ impl TemplateFamily {
             Some(Self::Gemma4)
         } else if s.contains("inkling") {
             Some(Self::Inkling2)
+        } else if is_mistral_ident(&s) {
+            Some(Self::Mistral5)
         } else if s.contains("llama") {
             Some(Self::Llama3)
         } else if s.contains("qwen4") {
@@ -83,6 +91,7 @@ impl TemplateFamily {
             Self::Inkling2 => "inkling2",
             Self::Llama3 => "llama3",
             Self::Gemma4 => "gemma4",
+            Self::Mistral5 => "mistral5",
         }
     }
 
@@ -95,6 +104,7 @@ impl TemplateFamily {
             Self::Inkling2 => "builtin_inkling2",
             Self::Llama3 => "builtin_llama3",
             Self::Gemma4 => "builtin_gemma4",
+            Self::Mistral5 => "builtin_mistral5",
         }
     }
 }
@@ -430,6 +440,9 @@ impl ChatTemplateRenderer {
                 let (text, order) = render_deepseek_v32_chat(messages, opts);
                 return (text, Some(order));
             }
+            TemplateFamily::Mistral5 => {
+                return (render_mistral5_chat(messages, opts), None);
+            }
             _ => {}
         }
         let effective_ctx;
@@ -508,6 +521,7 @@ fn make_env<'s>() -> Environment<'s> {
 pub fn detect_implicit_thinking(prompt: &str) -> bool {
     let tail = prompt.trim_end();
     if tail.ends_with("<think>")
+        || tail.ends_with("[THINK]")
         || tail.ends_with("<|content_thinking|>")
         || tail.ends_with("<|channel>thought")
     {
@@ -519,6 +533,7 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         "<|message_model|>",
         "<|turn>model",
         "<|start_header_id|>assistant<|end_header_id|>",
+        "[/INST]",
     ];
     let Some(gen_anchor) = GEN_ANCHORS.iter().filter_map(|a| prompt.rfind(a)).max() else {
         return false;
@@ -534,6 +549,9 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
             .chain(after_gen.rfind("<|content_text|>"))
             .max();
         return closed.is_none_or(|c| o > c);
+    }
+    if let Some(o) = after_gen.rfind("[THINK]") {
+        return after_gen.rfind("[/THINK]").is_none_or(|c| o > c);
     }
     match (after_gen.rfind("<think>"), after_gen.rfind("</think>")) {
         (Some(o), Some(c)) => o > c,

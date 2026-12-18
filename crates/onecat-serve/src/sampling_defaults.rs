@@ -471,25 +471,13 @@ pub fn extract_anthropic_document_text(
 }
 
 /// Finds the model's closing reasoning tag token ID tailored to `family`
-/// (`<|end_message|>` for Inkling-2, `<channel|>` for Gemma 4, `</think>` for Qwen/DeepSeek).
+/// (`<|end_message|>` for Inkling-2, `<channel|>` for Gemma 4, `[/THINK]` for Mistral 5,
+/// `</think>` for Qwen/DeepSeek).
 pub fn find_close_think_token_for_family(
     vocab_pieces: &[String],
     family: ParserFamily,
 ) -> Option<(i32, &'static str)> {
-    let candidates: &[&str] = match family {
-        ParserFamily::Inkling2 => &[
-            "<|end_message|>",
-            "<|/content_thinking|>",
-            "<|content_text|>",
-            "</think>",
-        ],
-        ParserFamily::Gemma4 => &["<channel|>", "</think>"],
-        ParserFamily::Qwen
-        | ParserFamily::Qwen4
-        | ParserFamily::DeepSeekV41
-        | ParserFamily::DeepSeekV32
-        | ParserFamily::Generic => &["</think>", "<|/content_thinking|>", "<channel|>"],
-    };
+    let candidates = crate::chat_template::mistral_chat::close_think_candidates(family);
     for &tag in candidates {
         if let Some(idx) = vocab_pieces.iter().position(|p| p == tag)
             && let Ok(id) = i32::try_from(idx)
@@ -506,15 +494,7 @@ pub fn find_open_think_token_for_family(
     vocab_pieces: &[String],
     family: ParserFamily,
 ) -> Option<i32> {
-    let candidates: &[&str] = match family {
-        ParserFamily::Inkling2 => &["<|content_thinking|>", "<|message_model|>", "<think>"],
-        ParserFamily::Gemma4 => &["<|channel>thought", "<|channel>", "<think>"],
-        ParserFamily::Qwen
-        | ParserFamily::Qwen4
-        | ParserFamily::DeepSeekV41
-        | ParserFamily::DeepSeekV32
-        | ParserFamily::Generic => &["<think>"],
-    };
+    let candidates = crate::chat_template::mistral_chat::open_think_candidates(family);
     for &tag in candidates {
         if let Some(idx) = vocab_pieces.iter().position(|p| p == tag)
             && let Ok(id) = i32::try_from(idx)
@@ -584,6 +564,7 @@ impl ThinkingBudgetMask {
         let trimmed = prefix.trim_start();
         self.implicit_thinking
             || trimmed.starts_with("<think>")
+            || trimmed.starts_with("[THINK]")
             || trimmed.starts_with("<|content_thinking|>")
             || trimmed.starts_with("<|message_model|><|content_thinking|>")
             || trimmed.starts_with("<|channel>thought")
@@ -719,7 +700,12 @@ impl TokenMaskProvider for ThinkingBudgetMask {
                 bits[idx >> 5] |= 1u32 << (idx & 31);
             }
             if draft_tokens.first().copied() == Some(open_id) {
-                let closed_prefix = format!("<think>{}", self.close_tag);
+                let open_tag = if self.close_tag == "[/THINK]" {
+                    "[THINK]"
+                } else {
+                    "<think>"
+                };
+                let closed_prefix = format!("{open_tag}{}", self.close_tag);
                 let tail = self.build_thinking_spec_masks(
                     &closed_prefix,
                     &draft_tokens[1..],

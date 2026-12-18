@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use onecat_kv::PrefixKey;
+#[cfg(test)]
 use tokenizers::Tokenizer;
 use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::request::{GenerateRequest, TokenLogprobInfo, VisionImageInput};
+use crate::tokenizer::TokenizerDecode;
 
 use super::detokenizer::{SeqDetokState, emit_deferred_token};
 use super::vision_prefix::{commit_kv_prefix, image_spans};
@@ -415,10 +417,10 @@ impl ContinuousScheduler {
     /// 3. Seeds `needs_engram_seed = true` and `needs_penalty_seed = has_penalties_or_bias()`.
     /// 4. Returns `Some((state_slot, decode_pos, first_token, initial_drafts))` when DSpark-5
     ///    initial drafts should be injected into `PpCoordinator` for immediate Step-1 verify!
-    pub fn pd_activate_decode(
+    pub fn pd_activate_decode<T: TokenizerDecode + ?Sized>(
         &mut self,
         spec: PdActivateDecodeSpec,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> Result<Option<PdDraftInject>> {
         let Some(reserved) = self.pd_reserved_decodes.remove(&spec.seq_id) else {
             bail!("missing PD Decode reservation for seq {}", spec.seq_id);

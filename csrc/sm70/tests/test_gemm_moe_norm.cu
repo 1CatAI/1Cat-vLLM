@@ -6279,6 +6279,492 @@ bool test_int4_qpn4_lm_head_last_tile_certify(OnecatSession sess,
   return true;
 }
 
+// ============================================================================
+// Test 27: Non-Gated Clamped-ReLU^2 LatentMoE (QPN MXFP4 & NVFP4)
+//   Verifies M=0, M=1, M=4 (MTP3), M=16, M=64 across E=32/I=256 and
+//   E=512/I=1024 (H=768, top_k=10, clamp_limit=16.0 and 0.0, FP16 & FP32 out,
+//   bit-exact M=1==M=4 decode parity, tight-workspace chunking, and NVFP4).
+// ============================================================================
+
+double clamped_relu2_host_f64(double x, double limit) {
+  const double c = (limit > 0.0) ? (limit * std::tanh(x / limit)) : x;
+  const double p = (c > 0.0) ? c : 0.0;
+  return p * p;
+}
+
+std::vector<double> cpu_latent_moe_ref(
+    const std::vector<half>& h_x, const std::vector<uint8_t>& w1_codes,
+    const std::vector<uint8_t>& w1_scales, const float* w1_gscales,
+    const std::vector<uint8_t>& w2_codes, const std::vector<uint8_t>& w2_scales,
+    const float* w2_gscales, const std::vector<int32_t>& eids,
+    const std::vector<float>& ews, int M, int E, int top_k, int H, int I,
+    double clamp_limit, int scale_mode) {
+  std::vector<double> out(static_cast<size_t>(M) * H, 0.0);
+  std::vector<double> x_row(H);
+  std::vector<double> act(I);
+  const int grp_sz = (scale_mode == 0) ? 32 : 16;
+  const int w1_gs_per_row = H / grp_sz;
+  const int w2_gs_per_row = I / grp_sz;
+  const int bytes_per_grp = grp_sz / 2;
+
+  for (int t = 0; t < M; ++t) {
+    for (int c = 0; c < H; ++c) {
+      x_row[c] = h_to_f64(h_x[static_cast<size_t>(t) * H + c]);
+    }
+    for (int k = 0; k < top_k; ++k) {
+      const int e = eids[static_cast<size_t>(t) * top_k + k];
+      if (e < 0 || e >= E) continue;
+      const double rw = static_cast<double>(ews[static_cast<size_t>(t) * top_k + k]);
+      const double g1 = (w1_gscales != nullptr) ? static_cast<double>(w1_gscales[e]) : 1.0;
+      const double g2 = (w2_gscales != nullptr) ? static_cast<double>(w2_gscales[e]) : 1.0;
+
+      // y = W1[e] @ x[t], a = clamped_relu2(y, clamp_limit)
+      const size_t w1c_e = static_cast<size_t>(e) * I * (H / 2);
+      const size_t w1s_e = static_cast<size_t>(e) * I * w1_gs_per_row;
+      for (int r = 0; r < I; ++r) {
+        const uint8_t* cr = w1_codes.data() + w1c_e + static_cast<size_t>(r) * (H / 2);
+        const uint8_t* sr = w1_scales.data() + w1s_e + static_cast<size_t>(r) * w1_gs_per_row;
+        double acc = 0.0;
+        for (int g = 0; g < w1_gs_per_row; ++g) {
+          const double sc = ((scale_mode == 0) ? e8m0_host_to_f64(sr[g])
+                                               : fp8_e4m3_host_to_f64(sr[g])) * g1;
+          double gdot = 0.0;
+          const int kbase = g * grp_sz;
+          const uint8_t* cb = cr + g * bytes_per_grp;
+          for (int b = 0; b < bytes_per_grp; ++b) {
+            const uint8_t byte = cb[b];
+            gdot += kE2M1Host[byte & 0x0Fu] * x_row[kbase + 2 * b + 0] +
+                    kE2M1Host[(byte >> 4) & 0x0Fu] * x_row[kbase + 2 * b + 1];
+          }
+          acc += gdot * sc;
+        }
+        act[r] = clamped_relu2_host_f64(acc, clamp_limit);
+      }
+
+      // out[t] += rw * (W2[e] @ act)
+      const size_t w2c_e = static_cast<size_t>(e) * H * (I / 2);
+      const size_t w2s_e = static_cast<size_t>(e) * H * w2_gs_per_row;
+      for (int r = 0; r < H; ++r) {
+        const uint8_t* cr = w2_codes.data() + w2c_e + static_cast<size_t>(r) * (I / 2);
+        const uint8_t* sr = w2_scales.data() + w2s_e + static_cast<size_t>(r) * w2_gs_per_row;
+        double acc = 0.0;
+        for (int g = 0; g < w2_gs_per_row; ++g) {
+          const double sc = ((scale_mode == 0) ? e8m0_host_to_f64(sr[g])
+                                               : fp8_e4m3_host_to_f64(sr[g])) * g2;
+          double gdot = 0.0;
+          const int kbase = g * grp_sz;
+          const uint8_t* cb = cr + g * bytes_per_grp;
+          for (int b = 0; b < bytes_per_grp; ++b) {
+            const uint8_t byte = cb[b];
+            gdot += kE2M1Host[byte & 0x0Fu] * act[kbase + 2 * b + 0] +
+                    kE2M1Host[(byte >> 4) & 0x0Fu] * act[kbase + 2 * b + 1];
+          }
+          acc += gdot * sc;
+        }
+        out[static_cast<size_t>(t) * H + r] += rw * acc;
+      }
+    }
+  }
+  return out;
+}
+
+bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
+  std::printf("\n=== Test 27: MXFP4/NVFP4 Non-Gated Clamped-ReLU^2 LatentMoE ===\n");
+
+  // 27a. M=0 early-return guard (null data pointers allowed when num_tokens == 0).
+  {
+    OnecatMoeMxfp4LatentDesc d0{};
+    d0.num_tokens = 0;
+    d0.num_experts = 512;
+    d0.top_k = 10;
+    d0.hidden_size = 768;
+    d0.intermediate_size = 1024;
+    d0.clamp_limit = 16.0f;
+    d0.scale_mode = 0;
+    d0.out_fp32 = false;
+    CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&d0, stream));
+  }
+
+  auto make_routing = [](int M, int E, int top_k, uint32_t seed,
+                         std::vector<int32_t>& eids, std::vector<float>& ews) {
+    eids.resize(static_cast<size_t>(M) * top_k);
+    ews.resize(static_cast<size_t>(M) * top_k);
+    uint32_t st = seed;
+    auto next_u32 = [&]() -> uint32_t {
+      st = st * 1664525u + 1013904223u;
+      return st;
+    };
+    for (int t = 0; t < M; ++t) {
+      float sum = 0.0f;
+      // Pick top_k distinct experts per token deterministically.
+      int base = static_cast<int>(next_u32() % static_cast<uint32_t>(E));
+      int step = static_cast<int>((next_u32() % static_cast<uint32_t>(E - 1)) + 1);
+      while (std::gcd(step, E) != 1) step = (step % (E - 1)) + 1;
+      for (int k = 0; k < top_k; ++k) {
+        eids[static_cast<size_t>(t) * top_k + k] = (base + k * step) % E;
+        float w = 0.1f + static_cast<float>((next_u32() >> 16) & 0xFFu) / 255.0f;
+        ews[static_cast<size_t>(t) * top_k + k] = w;
+        sum += w;
+      }
+      // Normalize and multiply by routed_scale = 1.5f.
+      const float inv = 1.5f / sum;
+      for (int k = 0; k < top_k; ++k) {
+        ews[static_cast<size_t>(t) * top_k + k] *= inv;
+      }
+    }
+  };
+
+  auto fill_mxfp4_fast = [](std::vector<uint8_t>& codes,
+                            std::vector<uint8_t>& scales, int lo_exp,
+                            int hi_exp, uint32_t seed) {
+    uint32_t st = seed;
+    const uint32_t span = static_cast<uint32_t>(hi_exp - lo_exp + 1);
+    for (size_t i = 0; i < codes.size(); ++i) {
+      st = st * 1664525u + 1013904223u;
+      codes[i] = static_cast<uint8_t>(st >> 24);
+    }
+    for (size_t i = 0; i < scales.size(); ++i) {
+      st = st * 1664525u + 1013904223u;
+      scales[i] = static_cast<uint8_t>(lo_exp + ((st >> 20) % span));
+    }
+  };
+
+  struct ShapeCfg {
+    int E;
+    int I;
+    const char* tag;
+    bool run_extra_checks;
+    bool run_perf;
+  };
+  const ShapeCfg cfgs[2] = {
+      {32, 256, "E32_I256", true, false},
+      {512, 1024, "E512_I1024", false, true},
+  };
+  constexpr int H = 768;
+  constexpr int top_k = 10;
+  const int ms[4] = {1, 4, 16, 64};
+
+  DevBuf d_ws(sess, 16u * 1024u * 1024u);
+
+  for (const auto& cfg : cfgs) {
+    const int E = cfg.E;
+    const int I = cfg.I;
+    std::vector<uint8_t> h_w1c(static_cast<size_t>(E) * I * (H / 2));
+    std::vector<uint8_t> h_w1s(static_cast<size_t>(E) * I * (H / 32));
+    std::vector<uint8_t> h_w2c(static_cast<size_t>(E) * H * (I / 2));
+    std::vector<uint8_t> h_w2s(static_cast<size_t>(E) * H * (I / 32));
+    // W1 scales in [123..126] (2^-4..2^-1) so W1@x spans [-20..+25] and
+    // exercises negative ReLU cutoff, quadratic growth, and clamp_limit=16.0.
+    // W2 scales in [119..122] (2^-8..2^-5) so outputs stay cleanly in FP16.
+    fill_mxfp4_fast(h_w1c, h_w1s, 123, 126, 0x20261218u ^ static_cast<uint32_t>(E));
+    fill_mxfp4_fast(h_w2c, h_w2s, 119, 122, 0x51A7E219u ^ static_cast<uint32_t>(I));
+
+    DevBuf d_w1c(sess, h_w1c.size()), d_w1s(sess, h_w1s.size());
+    DevBuf d_w1g(sess, static_cast<size_t>(E) * sizeof(float));
+    DevBuf d_w2c(sess, h_w2c.size()), d_w2s(sess, h_w2s.size());
+    DevBuf d_w2g(sess, static_cast<size_t>(E) * sizeof(float));
+    CHECK_OK(copy_h2d(d_w1c.ptr, h_w1c, stream));
+    CHECK_OK(copy_h2d(d_w1s.ptr, h_w1s, stream));
+    CHECK_OK(copy_h2d(d_w2c.ptr, h_w2c, stream));
+    CHECK_OK(copy_h2d(d_w2s.ptr, h_w2s, stream));
+
+    OnecatMoeMxfp4PrepackDesc pp1{};
+    pp1.codes_inout = d_w1c.ptr;
+    pp1.scales_inout = d_w1s.ptr;
+    pp1.gscales_out = static_cast<float*>(d_w1g.ptr);
+    pp1.workspace = d_ws.ptr;
+    pp1.workspace_bytes = d_ws.bytes;
+    pp1.num_experts = E;
+    pp1.n_rows = I;
+    pp1.k_cols = H;
+    CHECK_OK(onecat_moe_mxfp4_qpn_prepack(sess, &pp1, stream));
+
+    OnecatMoeMxfp4PrepackDesc pp2 = pp1;
+    pp2.codes_inout = d_w2c.ptr;
+    pp2.scales_inout = d_w2s.ptr;
+    pp2.gscales_out = static_cast<float*>(d_w2g.ptr);
+    pp2.n_rows = H;
+    pp2.k_cols = I;
+    CHECK_OK(onecat_moe_mxfp4_qpn_prepack(sess, &pp2, stream));
+
+    std::vector<half> saved_m1_tok0;
+    std::vector<half> saved_m4_in;
+    std::vector<int32_t> saved_m4_eids;
+    std::vector<float> saved_m4_ews;
+
+    for (int M : ms) {
+      std::vector<half> h_x(static_cast<size_t>(M) * H);
+      uint32_t xst = 0xCAFE0000u ^ static_cast<uint32_t>(M * 97 + E);
+      for (size_t i = 0; i < h_x.size(); ++i) {
+        xst = xst * 1664525u + 1013904223u;
+        const float v = (static_cast<float>((xst >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+        h_x[i] = f32_to_h(v);
+      }
+      std::vector<int32_t> eids;
+      std::vector<float> ews;
+      make_routing(M, E, top_k, 0xBEEF0000u ^ static_cast<uint32_t>(M * 31 + E),
+                   eids, ews);
+
+      // For bit-exact M=1 vs M=4 decode parity: copy token 0 of M=4 from M=1.
+      if (cfg.run_extra_checks && M == 1) {
+        saved_m4_in = h_x;
+        saved_m4_eids = eids;
+        saved_m4_ews = ews;
+      } else if (cfg.run_extra_checks && M == 4) {
+        std::copy(saved_m4_in.begin(), saved_m4_in.end(), h_x.begin());
+        std::copy(saved_m4_eids.begin(), saved_m4_eids.end(), eids.begin());
+        std::copy(saved_m4_ews.begin(), saved_m4_ews.end(), ews.begin());
+      }
+
+      DevBuf d_x(sess, h_x.size() * sizeof(half));
+      DevBuf d_eids(sess, eids.size() * sizeof(int32_t));
+      DevBuf d_ews(sess, ews.size() * sizeof(float));
+      DevBuf d_out_h(sess, static_cast<size_t>(M) * H * sizeof(half));
+      DevBuf d_out_f(sess, static_cast<size_t>(M) * H * sizeof(float));
+      CHECK_OK(copy_h2d(d_x.ptr, h_x, stream));
+      CHECK_OK(copy_h2d(d_eids.ptr, eids, stream));
+      CHECK_OK(copy_h2d(d_ews.ptr, ews, stream));
+
+      const float lim = 16.0f;
+      const auto ref = cpu_latent_moe_ref(h_x, h_w1c, h_w1s, nullptr, h_w2c,
+                                          h_w2s, nullptr, eids, ews, M, E,
+                                          top_k, H, I, lim, 0);
+      double ref_max = 1.0;
+      for (double v : ref) ref_max = std::max(ref_max, std::abs(v));
+
+      OnecatMoeMxfp4LatentDesc desc{};
+      desc.hidden_states = d_x.ptr;
+      desc.w1_qcodes = d_w1c.ptr;
+      desc.w1_qscales = d_w1s.ptr;
+      desc.w1_gscales = static_cast<const float*>(d_w1g.ptr);
+      desc.w2_qcodes = d_w2c.ptr;
+      desc.w2_qscales = d_w2s.ptr;
+      desc.w2_gscales = static_cast<const float*>(d_w2g.ptr);
+      desc.expert_ids = static_cast<const int32_t*>(d_eids.ptr);
+      desc.expert_weights = static_cast<const float*>(d_ews.ptr);
+      desc.output = d_out_h.ptr;
+      desc.workspace = d_ws.ptr;
+      desc.workspace_bytes = d_ws.bytes;
+      desc.num_tokens = M;
+      desc.num_experts = E;
+      desc.top_k = top_k;
+      desc.hidden_size = H;
+      desc.intermediate_size = I;
+      desc.clamp_limit = lim;
+      desc.scale_mode = 0;
+      desc.out_fp32 = false;
+
+      CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+      std::vector<half> got_h(static_cast<size_t>(M) * H);
+      CHECK_OK(copy_d2h(got_h, d_out_h.ptr, stream));
+      std::vector<double> got(got_h.size());
+      for (size_t i = 0; i < got_h.size(); ++i) got[i] = h_to_f64(got_h[i]);
+
+      char label[96];
+      std::snprintf(label, sizeof(label), "moe_latent MXFP4 %s M=%d fp16",
+                    cfg.tag, M);
+      check_metrics(label, compare_f64(ref, got), 5e-3 * ref_max + 2e-2, 0.9998);
+
+      if (cfg.run_extra_checks && M == 1) {
+        saved_m1_tok0 = got_h;
+      } else if (cfg.run_extra_checks && M == 4) {
+        int bit_diffs = 0;
+        for (int c = 0; c < H; ++c) {
+          if (h_to_u16(got_h[c]) != h_to_u16(saved_m1_tok0[c])) ++bit_diffs;
+        }
+        CHECK_COND(bit_diffs == 0,
+                   "moe_latent M=1 vs M=4 token0 must be bit-exact!");
+        std::printf("[PASS] moe_latent MXFP4 %s M=1 vs M=4 token0 bit-exact\n",
+                    cfg.tag);
+      }
+
+      // Verify out_fp32 == true on all M for E32_I256 and on M=4 for E512_I1024.
+      if (cfg.run_extra_checks || M == 4) {
+        desc.output = d_out_f.ptr;
+        desc.out_fp32 = true;
+        CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+        std::vector<float> got_f(static_cast<size_t>(M) * H);
+        CHECK_OK(copy_d2h(got_f, d_out_f.ptr, stream));
+        std::vector<double> got_fd(got_f.begin(), got_f.end());
+        std::snprintf(label, sizeof(label), "moe_latent MXFP4 %s M=%d fp32",
+                      cfg.tag, M);
+        check_metrics(label, compare_f64(ref, got_fd), 5e-3 * ref_max + 2e-2,
+                      0.9998);
+      }
+
+      // Plain ReLU^2 (clamp_limit == 0.0f) and tight-workspace chunking checks.
+      if (cfg.run_extra_checks && (M == 4 || M == 64)) {
+        const auto ref_unclamped = cpu_latent_moe_ref(
+            h_x, h_w1c, h_w1s, nullptr, h_w2c, h_w2s, nullptr, eids, ews, M, E,
+            top_k, H, I, 0.0, 0);
+        double umax = 1.0;
+        for (double v : ref_unclamped) umax = std::max(umax, std::abs(v));
+        desc.output = d_out_h.ptr;
+        desc.out_fp32 = false;
+        desc.clamp_limit = 0.0f;
+        CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+        CHECK_OK(copy_d2h(got_h, d_out_h.ptr, stream));
+        for (size_t i = 0; i < got_h.size(); ++i) got[i] = h_to_f64(got_h[i]);
+        std::snprintf(label, sizeof(label), "moe_latent MXFP4 %s M=%d relu2",
+                      cfg.tag, M);
+        check_metrics(label, compare_f64(ref_unclamped, got),
+                      5e-3 * umax + 2e-2, 0.9998);
+      }
+      if (cfg.run_extra_checks && M == 64) {
+        // Force multi-chunk execution (~20 tokens/chunk).
+        desc.output = d_out_h.ptr;
+        desc.out_fp32 = false;
+        desc.clamp_limit = lim;
+        desc.workspace_bytes = 512u * 1024u;
+        CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+        CHECK_OK(copy_d2h(got_h, d_out_h.ptr, stream));
+        for (size_t i = 0; i < got_h.size(); ++i) got[i] = h_to_f64(got_h[i]);
+        check_metrics("moe_latent MXFP4 E32_I256 M=64 chunked",
+                      compare_f64(ref, got), 5e-3 * ref_max + 2e-2, 0.9998);
+      }
+
+      // Roofline timing on target E=512, top_k=10, H=768, I=1024.
+      if (cfg.run_perf) {
+        desc.output = d_out_h.ptr;
+        desc.out_fp32 = false;
+        desc.clamp_limit = lim;
+        desc.workspace_bytes = d_ws.bytes;
+        OnecatEvent ev0 = nullptr, ev1 = nullptr;
+        CHECK_OK(onecat_event_create(sess, true, &ev0));
+        CHECK_OK(onecat_event_create(sess, true, &ev1));
+        for (int i = 0; i < 3; ++i)
+          CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+        const int iters = (M <= 16) ? 30 : 10;
+        CHECK_OK(onecat_event_record(ev0, stream));
+        for (int i = 0; i < iters; ++i)
+          CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+        CHECK_OK(onecat_event_record(ev1, stream));
+        CHECK_OK(onecat_event_sync(ev1));
+        float us = 0.0f;
+        CHECK_OK(onecat_event_elapsed_us(ev0, ev1, &us));
+        std::printf(
+            "[PERF] moe_mxfp4_latent E=%d K=%d H=%d I=%d M=%2d: %.1f us\n",
+            E, top_k, H, I, M, static_cast<double>(us) / iters);
+        onecat_event_destroy(ev0);
+        onecat_event_destroy(ev1);
+      }
+    }
+  }
+
+  // 27b. Optional NVFP4 scale_mode=1 (FP8 E4M3FN group-16) verification (M=4 & M=64).
+  {
+    constexpr int E = 32;
+    constexpr int I = 256;
+    std::mt19937 rng_nv(20261218u);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> act_dist(-0.5f, 0.5f);
+
+    std::vector<uint8_t> h_w1c(static_cast<size_t>(E) * I * (H / 2));
+    std::vector<uint8_t> h_w1s(static_cast<size_t>(E) * I * (H / 16));
+    std::vector<float> h_w1g(E);
+    std::vector<uint8_t> h_w2c(static_cast<size_t>(E) * H * (I / 2));
+    std::vector<uint8_t> h_w2s(static_cast<size_t>(E) * H * (I / 16));
+    std::vector<float> h_w2g(E);
+    for (auto& b : h_w1c) b = static_cast<uint8_t>(byte_dist(rng_nv));
+    for (auto& s : h_w1s) s = random_fp8_pos_scale(rng_nv);
+    for (auto& b : h_w2c) b = static_cast<uint8_t>(byte_dist(rng_nv));
+    for (auto& s : h_w2s) s = random_fp8_pos_scale(rng_nv);
+    for (int e = 0; e < E; ++e) {
+      h_w1g[e] = 0.08f + 0.002f * static_cast<float>(e);
+      h_w2g[e] = 0.015f + 0.0005f * static_cast<float>(e);
+    }
+
+    DevBuf d_w1c_raw(sess, h_w1c.size()), d_w1s_raw(sess, h_w1s.size());
+    DevBuf d_w1c(sess, h_w1c.size()), d_w1s(sess, h_w1s.size());
+    DevBuf d_w1g(sess, h_w1g.size() * sizeof(float));
+    DevBuf d_w2c_raw(sess, h_w2c.size()), d_w2s_raw(sess, h_w2s.size());
+    DevBuf d_w2c(sess, h_w2c.size()), d_w2s(sess, h_w2s.size());
+    DevBuf d_w2g(sess, h_w2g.size() * sizeof(float));
+    CHECK_OK(copy_h2d(d_w1c_raw.ptr, h_w1c, stream));
+    CHECK_OK(copy_h2d(d_w1s_raw.ptr, h_w1s, stream));
+    CHECK_OK(copy_h2d(d_w1g.ptr, h_w1g, stream));
+    CHECK_OK(copy_h2d(d_w2c_raw.ptr, h_w2c, stream));
+    CHECK_OK(copy_h2d(d_w2s_raw.ptr, h_w2s, stream));
+    CHECK_OK(copy_h2d(d_w2g.ptr, h_w2g, stream));
+
+    OnecatMoeNvfp4PrepackDesc np1{};
+    np1.raw_codes = d_w1c_raw.ptr;
+    np1.raw_scales = d_w1s_raw.ptr;
+    np1.dst_qcodes = d_w1c.ptr;
+    np1.dst_qscales = d_w1s.ptr;
+    np1.num_experts = E;
+    np1.n_rows = I;
+    np1.k_cols = H;
+    np1.vec4_interleaved = false;
+    np1.is_w13 = false;
+    CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&np1, stream));
+
+    OnecatMoeNvfp4PrepackDesc np2 = np1;
+    np2.raw_codes = d_w2c_raw.ptr;
+    np2.raw_scales = d_w2s_raw.ptr;
+    np2.dst_qcodes = d_w2c.ptr;
+    np2.dst_qscales = d_w2s.ptr;
+    np2.n_rows = H;
+    np2.k_cols = I;
+    CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&np2, stream));
+
+    for (int M : {4, 64}) {
+      std::vector<half> h_x(static_cast<size_t>(M) * H);
+      for (auto& v : h_x) v = f32_to_h(act_dist(rng_nv));
+      std::vector<int32_t> eids;
+      std::vector<float> ews;
+      make_routing(M, E, top_k, 0xFACE0000u ^ static_cast<uint32_t>(M), eids,
+                   ews);
+      DevBuf d_x(sess, h_x.size() * sizeof(half));
+      DevBuf d_eids(sess, eids.size() * sizeof(int32_t));
+      DevBuf d_ews(sess, ews.size() * sizeof(float));
+      DevBuf d_out(sess, static_cast<size_t>(M) * H * sizeof(half));
+      CHECK_OK(copy_h2d(d_x.ptr, h_x, stream));
+      CHECK_OK(copy_h2d(d_eids.ptr, eids, stream));
+      CHECK_OK(copy_h2d(d_ews.ptr, ews, stream));
+
+      const auto ref = cpu_latent_moe_ref(h_x, h_w1c, h_w1s, h_w1g.data(),
+                                          h_w2c, h_w2s, h_w2g.data(), eids, ews,
+                                          M, E, top_k, H, I, 16.0, 1);
+      double ref_max = 1.0;
+      for (double v : ref) ref_max = std::max(ref_max, std::abs(v));
+
+      OnecatMoeMxfp4LatentDesc desc{};
+      desc.hidden_states = d_x.ptr;
+      desc.w1_qcodes = d_w1c.ptr;
+      desc.w1_qscales = d_w1s.ptr;
+      desc.w1_gscales = static_cast<const float*>(d_w1g.ptr);
+      desc.w2_qcodes = d_w2c.ptr;
+      desc.w2_qscales = d_w2s.ptr;
+      desc.w2_gscales = static_cast<const float*>(d_w2g.ptr);
+      desc.expert_ids = static_cast<const int32_t*>(d_eids.ptr);
+      desc.expert_weights = static_cast<const float*>(d_ews.ptr);
+      desc.output = d_out.ptr;
+      desc.workspace = d_ws.ptr;
+      desc.workspace_bytes = d_ws.bytes;
+      desc.num_tokens = M;
+      desc.num_experts = E;
+      desc.top_k = top_k;
+      desc.hidden_size = H;
+      desc.intermediate_size = I;
+      desc.clamp_limit = 16.0f;
+      desc.scale_mode = 1;
+      desc.out_fp32 = false;
+
+      CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+      std::vector<half> got_h(static_cast<size_t>(M) * H);
+      CHECK_OK(copy_d2h(got_h, d_out.ptr, stream));
+      std::vector<double> got(got_h.size());
+      for (size_t i = 0; i < got_h.size(); ++i) got[i] = h_to_f64(got_h[i]);
+      char label[96];
+      std::snprintf(label, sizeof(label), "moe_latent NVFP4 E32_I256 M=%d fp16",
+                    M);
+      check_metrics(label, compare_f64(ref, got), 5e-3 * ref_max + 2e-2, 0.9998);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -6737,6 +7223,7 @@ int main() {
   }
 
   test_int4_qpn4_lm_head_last_tile_certify(sess, stream);
+  test_moe_mxfp4_qpn_latent(sess, stream);
 
   onecat_session_sync(sess);
   onecat_session_destroy(sess);

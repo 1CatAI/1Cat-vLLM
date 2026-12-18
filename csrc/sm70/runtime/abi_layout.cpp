@@ -1135,6 +1135,17 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatKvBlockTransferDesc, cache_bytes), ONECAT_ABI_FIELD(OnecatKvBlockTransferDesc, linear_bytes),
     ONECAT_ABI_FIELD(OnecatKvBlockTransferDesc, phys_blocks), ONECAT_ABI_FIELD(OnecatKvBlockTransferDesc, num_blocks),
     ONECAT_ABI_FIELD(OnecatKvBlockTransferDesc, bytes_per_block), ONECAT_ABI_FIELD(OnecatKvBlockTransferDesc, is_scatter),
+    ONECAT_ABI_SIZE(OnecatMoeMxfp4LatentDesc),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, hidden_states), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, w1_qcodes),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, w1_qscales), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, w1_gscales),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, w2_qcodes), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, w2_qscales),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, w2_gscales), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, expert_ids),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, expert_weights), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, output),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, workspace), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, workspace_bytes),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, num_tokens), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, num_experts),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, top_k), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, hidden_size),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, intermediate_size), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, clamp_limit),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, scale_mode), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, out_fp32),
 };
 
 }  // namespace
