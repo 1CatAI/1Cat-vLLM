@@ -16,7 +16,7 @@
 <p align="center"><strong>Make Volta Fast Again.</strong></p>
 
 <p align="center">
-  <a href="crates/Cargo.toml"><img src="https://img.shields.io/badge/source-v2.3.0-2ea44f?style=flat-square" alt="V2 source · 2.3.0"></a>
+  <a href="crates/Cargo.toml"><img src="https://img.shields.io/badge/version-v2.0.0-2ea44f?style=flat-square" alt="1CatRT · v2.0.0"></a>
   <a href="#qwen-on-four-gpus"><img src="https://img.shields.io/badge/benchmarks-V100-ff8c00?style=flat-square" alt="V100 benchmarks"></a>
   <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
   <img src="https://img.shields.io/badge/CUDA-12.8-76B900?style=flat-square" alt="CUDA 12.8">
@@ -217,9 +217,38 @@ A separate [preliminary V2 test](https://github.com/1CatAI/1CatRT/issues/1879#is
 
 The Bash examples below start Qwen on one four-GPU host. For the DeepSeek rack, see the [multi-node guide](https://github.com/1CatAI/1CatRT/blob/main/docs/sm70_deployment_guide.md?plain=1#L109-L138) for Engram files, DSpark-5 weights and per-stage commands.
 
-### 1. Build from source
+### 1. Install 1CatRT
 
-Use Linux x86_64, a compatible NVIDIA driver, CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 support and Rust 1.95.0. Build `onecat` and `lib1cat_sm70.so` from the same source revision.
+1CatRT ships as a native Linux x86_64 binary (`onecat`) paired with ahead-of-time SM70 CUDA kernels (`lib1cat_sm70.so`). No Python, PyTorch, or CUDA Toolkit installation is required for the bundled release packages—only a CUDA 12–compatible NVIDIA driver.
+
+**Prebuilt installer (recommended, Linux x86_64 + V100)**
+
+```bash
+# One-line install (portable bundle with CUDA 12 runtime; use `--user` for ~/.local or `--thin` for host CUDA):
+curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash
+onecat doctor
+```
+
+**Ubuntu / Debian `.deb` package** (download from [GitHub Releases](https://github.com/1CatAI/1CatRT/releases)):
+
+```bash
+sudo apt install ./1catrt_2.0.0_amd64.deb
+onecat doctor
+```
+
+**Docker (zero-Python runtime image)**
+
+```bash
+docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
+docker run --gpus all --ipc=host -p 18000:18000 \
+  -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
+  1catrt:2.0.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4
+```
+
+<details>
+<summary><strong>Build from source</strong> (CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC C++20, Rust 1.95.0)</summary>
+
+Build `onecat` and `lib1cat_sm70.so` from the same source revision:
 
 ```bash
 git clone --depth 1 https://github.com/1CatAI/1CatRT.git
@@ -235,9 +264,11 @@ export PATH="$PWD/crates/target/release:$PATH"
 onecat doctor
 ```
 
+</details>
+
 ### 2. Start Qwen
 
-Download the full [Qwen4-35B-A3B-NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and adjust the paths below in the same shell. The first run creates a `.1cw` cache in `~/.cache/1cat/packs`. Allow **the source weight size plus 2 GiB** of free space on that disk.
+`--model` expects a local checkpoint directory (Safetensors, GGUF, or pre-packed `.1cw`)—1CatRT does not auto-download Hugging Face repo IDs. Download the full [Qwen4-35B-A3B-NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) locally and adjust the paths below. The first run creates a `.1cw` cache in `~/.cache/1cat/packs`. Allow **the source weight size plus 2 GiB** of free space on that disk.
 
 **4 × 16 GB · Use the model’s built-in MTP**
 

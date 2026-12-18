@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# 1Cat-vLLM 2.3.0 — 20-Gate Zero-Torch / Zero-Python / Zero-Getenv / Anti-Rot Hygiene Gate.
+# 1CatRT 2.0.0 — 20-Gate Zero-Torch / Zero-Python / Zero-Getenv / Anti-Rot Hygiene Gate.
 set -euo pipefail
 export LC_ALL=C
 
@@ -547,7 +547,7 @@ check_source() {
     local p_dom_c="com"
     local p_port="516"
     local p_nas="/mnt/"
-    local leak_pat="${p_cluster}-cluster|${p_dom_a}\\.${p_dom_b}\\.${p_dom_c}|(^|[^0-9])${p_port}04([^0-9]|$)|${p_nas}nas/"
+    local leak_pat="${p_cluster}-cluster|${p_dom_a}\\.${p_dom_b}\\.${p_dom_c}|(^|[^0-9])${p_port}04([^0-9]|$)|${p_nas}(nas|shared)/"
     local leak_hits=""
     local scan_files=()
     if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

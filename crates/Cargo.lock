@@ -1263,7 +1263,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "onecat-cli"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-engine"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "onecat-kv",
@@ -1299,14 +1299,14 @@ dependencies = [
 
 [[package]]
 name = "onecat-kv"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "onecat-models"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "onecat-ops",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-ops"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-plan"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "onecat-ops",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-serve"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-sys"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "libc",
  "thiserror",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-vision"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-weights"
-version = "2.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "libc",

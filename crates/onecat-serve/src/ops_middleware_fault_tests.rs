@@ -192,3 +192,47 @@ async fn rsi_0011_engine_fault_fails_ready_and_rejects_all_inference_routes_fast
         .unwrap();
     assert_eq!(recovered.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn sleep_and_wake_require_configured_api_key() {
+    let ops = Arc::new(OpsState::new(
+        ServeOpsConfig::default(),
+        Arc::new(ServeMetrics::new()),
+    ));
+    let router = Router::new()
+        .route("/v1/sleep", post(|| async { StatusCode::OK }))
+        .route("/v1/wake", post(|| async { StatusCode::OK }))
+        .route("/v1/sleep_status", get(|| async { StatusCode::OK }));
+    let app = apply_ops_layers(router, Arc::clone(&ops));
+
+    for path in ["/v1/sleep", "/v1/wake"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "{path} must return 403 when --api-key is not configured"
+        );
+    }
+
+    let status_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/sleep_status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+}
