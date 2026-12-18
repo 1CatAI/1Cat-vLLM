@@ -741,3 +741,50 @@ fn pycompat_methods_handle_str_and_map_and_reject_unknown_methods() {
     );
     assert!(fb.text.contains("<|im_start|>user\nping<|im_end|>\n"));
 }
+
+#[test]
+fn mistral5_hf_template_maps_enable_thinking_false_to_reasoning_effort_none() {
+    let tpl = "{% if reasoning_effort %}EFF={{ reasoning_effort }}{% else %}EFF=unset{% endif %}|{% for m in messages %}{{ m.content }}{% endfor %}";
+    let renderer =
+        ChatTemplateRenderer::from_template_str(Some(tpl), "<s>", "</s>", TemplateFamily::Mistral5);
+    assert!(renderer.has_hf_template());
+
+    let msgs = vec![TemplateMessage::simple("user", "hello")];
+    let disabled = renderer.render(
+        &msgs,
+        &RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: Some(false),
+            reasoning_effort: None,
+            tools: None,
+            extra_kwargs: None,
+        },
+    );
+    assert_eq!(disabled.text, "EFF=none|hello");
+
+    // Also overrides an explicit effort when `enable_thinking: false` is set (matches Inkling2).
+    let overridden = renderer.render(
+        &msgs,
+        &RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: Some(false),
+            reasoning_effort: Some("high"),
+            tools: None,
+            extra_kwargs: None,
+        },
+    );
+    assert_eq!(overridden.text, "EFF=none|hello");
+
+    // Preserves explicit `reasoning_effort` when thinking is enabled or unset.
+    let enabled = renderer.render(
+        &msgs,
+        &RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: Some(true),
+            reasoning_effort: Some("low"),
+            tools: None,
+            extra_kwargs: None,
+        },
+    );
+    assert_eq!(enabled.text, "EFF=low|hello");
+}

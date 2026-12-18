@@ -40,6 +40,26 @@ pub(super) struct DsaLayerArgs<'a> {
     pub(super) defer_output_ar: bool,
 }
 
+/// Resolves a non-truncating 8-aligned `score_stride` and dynamic row `chunk` for Mode-A
+/// DCP INT8 indexer scoring so worst-case 100% single-rank block skew can never silently
+/// truncate tokens at any context length.
+#[inline]
+pub(super) fn resolve_idx_active_stride_and_chunk(
+    max_comp_len: usize,
+    block_size: usize,
+    score_buf_elems: usize,
+    max_chunk_rows: usize,
+) -> (usize, usize) {
+    let align = block_size.max(64).next_multiple_of(8);
+    let full_stride = max_comp_len.max(align).next_multiple_of(align);
+    let cap_aligned = (score_buf_elems / 8).saturating_mul(8).max(64);
+    let active_stride = full_stride.min(cap_aligned).max(64);
+    let chunk = max_chunk_rows
+        .min(score_buf_elems.checked_div(active_stride).unwrap_or(1))
+        .max(1);
+    (active_stride, chunk)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn gemm_fp16_nn(
@@ -271,6 +291,116 @@ impl Mistral5ExecView<'_> {
         Ok(())
     }
 
+    /// KV-only DSA pass for intermediate MTP prefill chunks (`!produces_output`) and the Mini-PD
+    /// prefill lane: projects ONLY `wkv` + `idx_wk` and populates the DCP-sharded KV cache + INT8
+    /// indexer K cache, skipping `wq`, `wq_b`, indexer scoring/TopK/AG/merge, sparse MQA, A2A,
+    /// `o_proj`, and TP AllReduce.
+    pub(super) fn forward_dsa_kv_only(
+        &self,
+        sess: &Session,
+        args: &DsaLayerArgs<'_>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if args.num_seqs <= 0 || args.num_tokens <= 0 {
+            return Ok(());
+        }
+        let (sh, sc, idx) = (self.shared, self.scratch, &args.dsa.indexer);
+        let dcp = sh.dcp_size.max(1);
+        ensure!(
+            dcp == 1 || dcp == sh.ctx.tp_size,
+            "Mistral5 DSA requires dcp_size ({dcp}) == 1 or tp_size ({})",
+            sh.ctx.tp_size
+        );
+        let (h, head_dim, local_q_heads) = (sh.ctx.hidden_size, sh.head_dim, sh.local_q_heads);
+        let (local_q_dim, kv_dim) = (local_q_heads * head_dim, 2 * head_dim);
+        let (idx_dim, num_tokens_u) = (sh.dsa_head_dim, args.num_tokens as usize);
+
+        // 1. Project only [wk; wv] (skipping wq) -> d_dsa_qkv [T, 2 * head_dim].
+        gemm_fp16_nn(
+            sess,
+            args.normed_attn,
+            DevicePtr::from_buf_offset(&args.dsa.wqkv, (local_q_dim as usize) * (h as usize) * 2),
+            DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
+            args.num_tokens,
+            kv_dim,
+            h,
+            stream,
+        )?;
+
+        // 2. DCP-filtered MQA-1 KV cache write.
+        let kv_desc = OnecatDcpMqaKvWriteDesc {
+            k_src_fp16: sc.d_dsa_qkv.as_ptr(),
+            v_src_fp16: DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
+            k_cache: args.kv_layer.k_cache.as_mut_ptr(),
+            v_cache: args.kv_layer.v_cache.as_mut_ptr(),
+            k_scales: DeviceMutPtr::from_opt_buf(args.kv_layer.k_scales.as_ref())
+                .as_typed_mut_ptr::<f32>(),
+            v_scales: DeviceMutPtr::from_opt_buf(args.kv_layer.v_scales.as_ref())
+                .as_typed_mut_ptr::<f32>(),
+            block_table: args.block_table.as_typed_ptr::<i32>(),
+            token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
+            positions: args.positions.as_typed_ptr::<i32>(),
+            num_tokens: args.num_tokens,
+            k_row_stride: kv_dim,
+            v_row_stride: kv_dim,
+            num_kv_heads: 1,
+            head_dim,
+            max_blocks_per_seq: args.max_blocks_per_seq,
+            block_size: sh.dsa_kv.block_size,
+            dcp_size: dcp as i32,
+            dcp_rank: sh.dcp_rank as i32,
+            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
+            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
+            kv_codec: args.kv_codec as i32,
+            fp8_amax_floor: 0.0,
+        };
+        ops_mla::dcp_mqa_kv_write(&kv_desc, stream)?;
+
+        // 3. Project only idx_wk (skipping wq_b & weights_proj) -> d_idx_kw [T, idx_dim].
+        let k_bytes = num_tokens_u * (idx_dim as usize) * 2;
+        ensure!(
+            k_bytes <= sc.d_idx_kw.len(),
+            "Mistral5 DSA d_idx_kw overflow: need {k_bytes} B > {} B",
+            sc.d_idx_kw.len()
+        );
+        gemm_fp16_nn(
+            sess,
+            args.normed_attn,
+            DevicePtr::from_buf(&idx.wk_weights_proj),
+            DeviceMutPtr::from_buf(&sc.d_idx_kw),
+            args.num_tokens,
+            idx_dim,
+            h,
+            stream,
+        )?;
+
+        // 4. Indexer K LayerNorm + DCP-filtered per-64-group symmetric INT8 write (no Q-weights).
+        let prep_desc = OnecatDsaIndexerPrepDesc {
+            k_raw_fp16: sc.d_idx_kw.as_ptr(),
+            k_norm_weight_fp16: idx.k_norm_w.as_ptr(),
+            k_norm_bias_fp16: idx.k_norm_b.as_ptr(),
+            weights_raw_fp16: ptr::null(),
+            k_cache_i8: args.kv_layer.idx_k_cache_i8.as_mut_ptr(),
+            k_scales_fp32: DeviceMutPtr::from_buf(&args.kv_layer.idx_k_scales_fp32)
+                .as_typed_mut_ptr::<f32>(),
+            q_weights_out_fp32: ptr::null_mut(),
+            block_table: args.block_table.as_typed_ptr::<i32>(),
+            token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
+            positions: args.positions.as_typed_ptr::<i32>(),
+            num_tokens: args.num_tokens,
+            idx_heads: 0,
+            max_blocks_per_seq: args.max_blocks_per_seq,
+            block_size: sh.dsa_kv.block_size,
+            dcp_size: dcp as i32,
+            dcp_rank: sh.dcp_rank as i32,
+            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
+            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
+            norm_eps: sh.dsa_norm_eps,
+            weights_scale: 0.0,
+        };
+        ops_mla::dsa_indexer_prep_int8(&prep_desc, stream)
+    }
+
     /// Runs the 4-head NoPE DSA lightning indexer and writes `[T, dsa_topk]` global token IDs
     /// into `self.scratch.d_idx_topk`. All indexer weights are replicated across TP/DCP.
     fn run_dsa_indexer(
@@ -410,24 +540,17 @@ impl Mistral5ExecView<'_> {
             .max_blocks_per_seq
             .min(sc.idx_max_owned_blocks.max(1) as i32)
             .max(1);
-        let mc = max_comp_len as usize;
-        let est_stride = if dcp == 1 || mc <= 16_384 {
-            mc
-        } else {
-            ((mc / dcp) + (mc / 4) + 2048).min(mc)
-        };
-        let active_stride = est_stride
-            .next_multiple_of(64)
-            .min(sc.idx_score_stride.max(64))
-            .max(64);
-        let mut chunk = sc
-            .idx_score_chunk_rows
-            .min(
-                (sc.d_idx_scores.len() / 2)
-                    .checked_div(active_stride)
-                    .unwrap_or(1),
-            )
-            .max(1);
+        let score_buf_elems = sc.d_idx_scores.len() / 2;
+        let (active_stride, mut chunk) = resolve_idx_active_stride_and_chunk(
+            max_comp_len as usize,
+            block_size as usize,
+            score_buf_elems,
+            sc.idx_score_chunk_rows,
+        );
+        ensure!(
+            chunk.saturating_mul(active_stride) <= score_buf_elems,
+            "Mistral5 DSA d_idx_scores under-sized: {chunk} * {active_stride} > {score_buf_elems}"
+        );
         if dcp > 1 {
             let by_pl = (sc.d_idx_pairs_local.len() / 8)
                 .checked_div(topk_u)

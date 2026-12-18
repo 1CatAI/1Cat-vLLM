@@ -30,7 +30,7 @@ __global__ __launch_bounds__(256) void moe_qpn_find_e8m0_shift_kernel(
   int hi = 0;
   for (size_t i = threadIdx.x; i < elems_per_expert; i += blockDim.x) {
     const int v = static_cast<int>(ptr[i]);
-    if (v >= 89 && v < 255) {
+    if (v > 0 && v < 255) {
       if (v < lo) lo = v;
       if (v > hi) hi = v;
     }
@@ -104,11 +104,13 @@ __global__ __launch_bounds__(128) void moe_qpn_prepack_batch_kernel(
         scales_in[(static_cast<size_t>(e) * N + row) * SG + sg];
     const int shift = shifts[e];
     uint8_t sr = 0u;
-    if (s >= 89u && s < 255u) {
-      int v = static_cast<int>(s) + shift;
-      if (v < 0) v = 0;
-      if (v > 254) v = 254;
-      sr = static_cast<uint8_t>(v);
+    if (s == 255u) {
+      sr = 255u;
+    } else if (s > 0u) {
+      const int v = static_cast<int>(s) + shift;
+      if (v >= 103) {
+        sr = static_cast<uint8_t>(v > 254 ? 254 : v);
+      }
     }
     const size_t dst_sc_idx =
         ((static_cast<size_t>(e_loc) * n_tiles + tile) * SG + sg) * 32 + lane;

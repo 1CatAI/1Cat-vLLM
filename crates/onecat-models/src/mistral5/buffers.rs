@@ -19,35 +19,16 @@ use crate::blocks::{
 };
 
 use super::types::{
-    Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5Scratch, Mistral5ScratchCfg,
-    Mistral5Weights,
+    Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
+    Mistral5ScratchCfg, Mistral5Weights,
 };
+use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
 
-const MIB: usize = 1024 * 1024;
+pub(super) const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * 1024 * 1024;
 const GIB_U64: u64 = 1024 * 1024 * 1024;
 const KV_SAFETY_MARGIN_BYTES: usize = 512 * MIB;
 const IDX_SCORE_CHUNK_ROWS: usize = 64;
-
-/// All rank-local runtime buffers, state pools, KV caches, and optional MTP3 state for Mistral 5.
-pub(super) struct Mistral5RuntimeAlloc {
-    pub(super) gdn_pool: HybridGdnPool,
-    pub(super) dsa_kv: Mistral5DsaKvPool,
-    pub(super) mtp_kv_layer: Option<Mistral5DsaKvLayer>,
-    pub(super) lm_head: UnifiedLmHead,
-    pub(super) step_io: StepDeviceStaging,
-    pub(super) scratch: Mistral5Scratch,
-    pub(super) mtp: Option<Mistral5MtpState>,
-    pub(super) local_kv_heads: usize,
-    pub(super) graph_max_kv_len: i32,
-    pub(super) max_blocks_per_seq_cap: usize,
-    pub(super) idx_score_stride: usize,
-    pub(super) max_step_tokens: usize,
-    pub(super) max_batch: usize,
-    pub(super) d_gdn_state_slots: DeviceBuffer,
-    pub(super) h_gdn_state_slots: PinnedBuf<i32>,
-    pub(super) d_verify_out_gdn_slots: DeviceBuffer,
-}
 
 /// Inputs for pure DCP-sharded DSA KV + INT8 indexer + MTP FP16 KV block sizing.
 #[derive(Debug, Clone, Copy)]
@@ -103,10 +84,13 @@ pub(super) fn resolve_dsa_kv_codec(kind: KvCodecKind) -> OnecatKvCodec {
 
 #[inline]
 pub(super) fn compute_idx_score_stride(graph_max_kv_len: usize, dcp_size: usize) -> usize {
-    let max_kv = graph_max_kv_len.max(64);
-    ((max_kv / dcp_size.max(1)) + (max_kv / 4) + 2048)
+    let max_kv = graph_max_kv_len.max(64).next_multiple_of(64);
+    if max_kv <= 262_144 || dcp_size <= 1 {
+        return max_kv;
+    }
+    ((max_kv / dcp_size) + (max_kv / 4) + 2048)
+        .max(262_144)
         .min(max_kv)
-        .max(64)
         .next_multiple_of(64)
 }
 
@@ -448,7 +432,6 @@ pub(super) fn alloc_mistral5_scratch(
         d_idx_pairs_local: opt(dm, IDX_SCORE_CHUNK_ROWS * topk * 8)?,
         d_idx_pairs_ag: opt(dm, tp * IDX_SCORE_CHUNK_ROWS * topk * 8)?,
         d_idx_topk: z(mt * topk * 4)?,
-        idx_score_stride: idx_stride,
         idx_score_chunk_rows: IDX_SCORE_CHUNK_ROWS,
         idx_max_owned_blocks: max_bt,
         d_ffn_inter: b(mt * ffn_inter * 2)?,
@@ -568,11 +551,12 @@ pub(super) fn alloc_mistral5_runtime(
         },
         stream,
     )?;
-    if lm_head.is_active() {
+    // TP=1 initializes QPN8/QPN4 immediately; TP>1 defers to `warmup_comm` with cross-rank VRAM sync.
+    if tp_size <= 1 && lm_head.is_active() {
         let lm_free = device_query(sess.device_id())?.free_vram_bytes as usize;
-        let qpn8 = (weights.vocab_local.max(0) as usize).saturating_mul(hidden);
-        if lm_free >= qpn8.saturating_add(2 * GIB) {
-            lm_head.init_qpn8_qpn4_heads(sess, lm_free >= qpn8 + qpn8 / 2 + 2 * GIB, stream)?;
+        let (qpn8, qpn4) = qpn8_qpn4_bytes(weights.vocab_local, hidden as i32);
+        if qpn8 > 0 && lm_free >= qpn8.saturating_add(2 * GIB) {
+            lm_head.init_qpn8_qpn4_heads(sess, lm_free >= qpn8 + qpn4 + 2 * GIB, stream)?;
         }
     }
 
@@ -635,9 +619,21 @@ pub(super) fn alloc_mistral5_runtime(
     );
     let min_kv_b = (plan.max_context.div_ceil(block_size).div_ceil(dcp_size) + 1)
         .saturating_mul(blk_b.bytes_per_phys_block);
+    // Reserve deferred `warmup_comm` allocations (`down_rep`, static M8, QPN8/QPN4) BEFORE both
+    // GDP prefix-slot sizing AND DSA KV sizing so neither steals warmup headroom.
+    let pre_kv_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+    let warmup_res = compute_warmup_vram_reserve(
+        weights,
+        model_cfg,
+        tp_size,
+        rank,
+        has_mtp,
+        lm_head.is_active(),
+        pre_kv_free,
+    );
     let base_gdn_b = num_gdp_layers * (usable_gdn + 1) * (conv_sb + ssm_sb);
-    let free_after = (device_query(sess.device_id())?.free_vram_bytes as usize).saturating_sub(
-        base_gdn_b + mtp_res + step_io_res + prefill_lane_res + KV_SAFETY_MARGIN_BYTES,
+    let free_after = pre_kv_free.saturating_sub(
+        base_gdn_b + mtp_res + step_io_res + prefill_lane_res + warmup_res + KV_SAFETY_MARGIN_BYTES,
     );
     let (_, prefix_budget_bytes) = compute_dynamic_prefix_gdn_slots_with_kv_floor(
         plan.enable_prefix_cache,
@@ -671,22 +667,12 @@ pub(super) fn alloc_mistral5_runtime(
     let h_gdn_state_slots = PinnedBuf::filled(max_batch, gdn_pool.phys_dummy_slot)?;
     let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
 
-    let num_moe_total =
-        weights.blocks.iter().filter(|b| b.spec.is_moe).count() + usize::from(has_mtp);
-    // Reserve VRAM for `down_proj_rep` + fused `down_gate_shared_m8` (`down + gate + shared_w1`).
-    let down_rep_res = if tp_size > 1 && num_moe_total > 0 {
-        let shared_loc = (model_cfg.shared_expert_intermediate_size / tp_size.max(1)).max(1);
-        let rows = 2 * model_cfg.moe_latent_dim.max(1) + model_cfg.num_experts.max(1) + shared_loc;
-        (num_moe_total * rows * hidden * 2).next_multiple_of(MIB)
-    } else {
-        0
-    };
     let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
         free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
         safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
             + step_io_res
             + mtp_res
-            + down_rep_res
+            + warmup_res
             + prefill_lane_res,
         kv_codec_kind: plan.kv_codec,
         num_dsa_layers,
@@ -786,5 +772,7 @@ pub(super) fn alloc_mistral5_runtime(
         d_gdn_state_slots,
         h_gdn_state_slots,
         d_verify_out_gdn_slots,
+        pre_kv_free_bytes: pre_kv_free,
+        warmup_floor_bytes: prefill_lane_res.saturating_add(256 * MIB),
     })
 }

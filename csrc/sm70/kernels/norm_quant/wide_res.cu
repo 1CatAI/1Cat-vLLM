@@ -737,98 +737,106 @@ __global__ __launch_bounds__(256, 3) void moe_gate_hmma_n8_fp32_kernel(
   const int split = (warp << 2) | quad;  // 0..31
 
   const int n_base = static_cast<int>(blockIdx.x) * 8;
-  const int m_base = static_cast<int>(blockIdx.y) * 8;
   const int h = args.hidden_size;
   const int k_u4 = h >> 3;
-
   const uint4* b_v = reinterpret_cast<const uint4*>(
       args.gate_weight + static_cast<size_t>(n_base + r) * h);
-  const int a_row = m_base + r;
-  const uint4* a_v =
-      (a_row < args.num_tokens)
-          ? reinterpret_cast<const uint4*>(
-                args.hidden + static_cast<size_t>(a_row) * h)
-          : nullptr;
   const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-
-  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-  float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
-  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-  float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-
-  int g = split;
-  for (; g + 96 < k_u4; g += 128) {
-    const uint4 b0 = __ldcs(b_v + g);
-    const uint4 b1 = __ldcs(b_v + g + 32);
-    const uint4 b2 = __ldcs(b_v + g + 64);
-    const uint4 b3 = __ldcs(b_v + g + 96);
-    const uint4 a0 = (a_v != nullptr) ? __ldg(a_v + g) : z4;
-    const uint4 a1 = (a_v != nullptr) ? __ldg(a_v + g + 32) : z4;
-    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a0.x, a0.y,
-                               b0.x, b0.y);
-    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a0.z, a0.w,
-                               b0.z, b0.w);
-    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a1.x, a1.y,
-                               b1.x, b1.y);
-    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a1.z, a1.w,
-                               b1.z, b1.w);
-    const uint4 a2 = (a_v != nullptr) ? __ldg(a_v + g + 64) : z4;
-    const uint4 a3 = (a_v != nullptr) ? __ldg(a_v + g + 96) : z4;
-    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a2.x, a2.y,
-                               b2.x, b2.y);
-    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a2.z, a2.w,
-                               b2.z, b2.w);
-    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a3.x, a3.y,
-                               b3.x, b3.y);
-    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a3.z, a3.w,
-                               b3.z, b3.w);
-  }
-  for (; g < k_u4; g += 32) {
-    const uint4 b0 = __ldcs(b_v + g);
-    const uint4 a0 = (a_v != nullptr) ? __ldg(a_v + g) : z4;
-    ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a0.x, a0.y,
-                               b0.x, b0.y);
-    ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a0.z, a0.w,
-                               b0.z, b0.w);
-  }
-  c0 += d0; c1 += d1; c2 += d2; c3 += d3;
-  c4 += d4; c5 += d5; c6 += d6; c7 += d7;
+  const int m_tiles = ceil_div(args.num_tokens, 8);
 
   auto red4 = [](float v) -> float {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
     return v;
   };
-  c0 = red4(c0); c1 = red4(c1); c2 = red4(c2); c3 = red4(c3);
-  c4 = red4(c4); c5 = red4(c5); c6 = red4(c6); c7 = red4(c7);
 
-  if (quad == 0) {
-    const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
-    const int r_o = r_e | 2;
-    const int col0 = lane & 2;
-    sred[warp][r_e][col0 + 0] = c0;
-    sred[warp][r_e][col0 + 1] = c1;
-    sred[warp][r_o][col0 + 0] = c2;
-    sred[warp][r_o][col0 + 1] = c3;
-    sred[warp][r_e][col0 + 4] = c4;
-    sred[warp][r_e][col0 + 5] = c5;
-    sred[warp][r_o][col0 + 4] = c6;
-    sred[warp][r_o][col0 + 5] = c7;
-  }
-  __syncthreads();
+  for (int m_tile = static_cast<int>(blockIdx.y); m_tile < m_tiles;
+       m_tile += static_cast<int>(gridDim.y)) {
+    const int m_base = m_tile * 8;
+    const int a_row = m_base + r;
+    const uint4* a_v =
+        (a_row < args.num_tokens)
+            ? reinterpret_cast<const uint4*>(
+                  args.hidden + static_cast<size_t>(a_row) * h)
+            : nullptr;
 
-  if (tid < 64) {
-    const int lr = tid >> 3;
-    const int lc = tid & 7;
-    const int rr = m_base + lr;
-    if (rr < args.num_tokens) {
-      const float tot =
-          ((sred[0][lr][lc] + sred[1][lr][lc]) +
-           (sred[2][lr][lc] + sred[3][lr][lc])) +
-          ((sred[4][lr][lc] + sred[5][lr][lc]) +
-           (sred[6][lr][lc] + sred[7][lr][lc]));
-      args.logits_scratch[static_cast<size_t>(rr) * args.num_experts + n_base +
-                          lc] = tot;
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+
+    int g = split;
+    for (; g + 96 < k_u4; g += 128) {
+      const uint4 b0 = __ldcs(b_v + g);
+      const uint4 b1 = __ldcs(b_v + g + 32);
+      const uint4 b2 = __ldcs(b_v + g + 64);
+      const uint4 b3 = __ldcs(b_v + g + 96);
+      const uint4 a0 = (a_v != nullptr) ? __ldg(a_v + g) : z4;
+      const uint4 a1 = (a_v != nullptr) ? __ldg(a_v + g + 32) : z4;
+      ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a0.x, a0.y,
+                                 b0.x, b0.y);
+      ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a0.z, a0.w,
+                                 b0.z, b0.w);
+      ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a1.x, a1.y,
+                                 b1.x, b1.y);
+      ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a1.z, a1.w,
+                                 b1.z, b1.w);
+      const uint4 a2 = (a_v != nullptr) ? __ldg(a_v + g + 64) : z4;
+      const uint4 a3 = (a_v != nullptr) ? __ldg(a_v + g + 96) : z4;
+      ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a2.x, a2.y,
+                                 b2.x, b2.y);
+      ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a2.z, a2.w,
+                                 b2.z, b2.w);
+      ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a3.x, a3.y,
+                                 b3.x, b3.y);
+      ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a3.z, a3.w,
+                                 b3.z, b3.w);
+    }
+    for (; g < k_u4; g += 32) {
+      const uint4 b0 = __ldcs(b_v + g);
+      const uint4 a0 = (a_v != nullptr) ? __ldg(a_v + g) : z4;
+      ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a0.x, a0.y,
+                                 b0.x, b0.y);
+      ONECAT_SM70_MMA_M8N8K4_F32(d0, d1, d2, d3, d4, d5, d6, d7, a0.z, a0.w,
+                                 b0.z, b0.w);
+    }
+    c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+    c4 += d4; c5 += d5; c6 += d6; c7 += d7;
+
+    c0 = red4(c0); c1 = red4(c1); c2 = red4(c2); c3 = red4(c3);
+    c4 = red4(c4); c5 = red4(c5); c6 = red4(c6); c7 = red4(c7);
+
+    if (quad == 0) {
+      const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
+      const int r_o = r_e | 2;
+      const int col0 = lane & 2;
+      sred[warp][r_e][col0 + 0] = c0;
+      sred[warp][r_e][col0 + 1] = c1;
+      sred[warp][r_o][col0 + 0] = c2;
+      sred[warp][r_o][col0 + 1] = c3;
+      sred[warp][r_e][col0 + 4] = c4;
+      sred[warp][r_e][col0 + 5] = c5;
+      sred[warp][r_o][col0 + 4] = c6;
+      sred[warp][r_o][col0 + 5] = c7;
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+      const int lr = tid >> 3;
+      const int lc = tid & 7;
+      const int rr = m_base + lr;
+      if (rr < args.num_tokens) {
+        const float tot =
+            ((sred[0][lr][lc] + sred[1][lr][lc]) +
+             (sred[2][lr][lc] + sred[3][lr][lc])) +
+            ((sred[4][lr][lc] + sred[5][lr][lc]) +
+             (sred[6][lr][lc] + sred[7][lr][lc]));
+        args.logits_scratch[static_cast<size_t>(rr) * args.num_experts + n_base +
+                            lc] = tot;
+      }
+    }
+    if (m_tile + static_cast<int>(gridDim.y) < m_tiles) {
+      __syncthreads();
     }
   }
 }
@@ -1301,9 +1309,11 @@ extern "C" OnecatStatus onecat_moe_gate_sigmoid_bias_topk_fp16(
   if (args.logits_scratch != nullptr) {
     if (vec8 && args.num_tokens >= 2 && (args.num_experts & 7) == 0 &&
         (args.hidden_size & 127) == 0 && args.hidden_size >= 256) {
-      const dim3 grid(static_cast<unsigned int>(args.num_experts >> 3),
-                      static_cast<unsigned int>(ceil_div(args.num_tokens, 8)),
-                      1u);
+      const dim3 grid(
+          static_cast<unsigned int>(args.num_experts >> 3),
+          static_cast<unsigned int>(
+              std::min<int32_t>(ceil_div(args.num_tokens, 8), 65535)),
+          1u);
       moe_gate_hmma_n8_fp32_kernel<<<grid, 256, 0, cu_stream>>>(args);
       const OnecatStatus st =
           check_kernel_launch("moe_gate_hmma_n8_fp32_kernel");

@@ -167,7 +167,7 @@ __device__ __forceinline__ float philox4x32_10_uniform(uint64_t seed,
 
 __device__ __forceinline__ float safe_exp_logit(float v, float max_logit,
                                                 float inv_temp) {
-  if (isnan(v)) {
+  if (isnan(v) || (isinf(v) && v < 0.0f)) {
     return 0.0f;
   }
   if (isinf(max_logit)) {
@@ -178,7 +178,7 @@ __device__ __forceinline__ float safe_exp_logit(float v, float max_logit,
     return 1.0f;
   }
   const float scaled = diff * inv_temp;
-  if (scaled <= -104.0f) {
+  if (isnan(scaled) || scaled <= -104.0f) {
     return 0.0f;
   }
   return expf(scaled);
@@ -700,10 +700,13 @@ __global__ __launch_bounds__(512, 1) void sample_tokens_kernel(
       (d.top_logprobs_n > 0 && d.out_top_logprob_vals != nullptr &&
        d.out_top_logprob_ids != nullptr);
   const bool want_any_lp = want_tok_lp || want_top_lp;
-  const float inv_temp_lp = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const float raw_inv_temp = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const bool temp_is_greedy =
+      isnan(temp) || (temp <= 0.0f) || !isfinite(raw_inv_temp);
+  const float inv_temp_lp = temp_is_greedy ? 1.0f : raw_inv_temp;
 
-  // 1. Greedy fast path (temp <= 0.0f or top_k == 1): vectorized exact argmax.
-  if (temp <= 0.0f || top_k == 1) {
+  // 1. Greedy fast path (temp <= 0 / NaN / subnormal overflow or top_k == 1):
+  if (temp_is_greedy || top_k == 1) {
     float w_val = -INFINITY;
     int32_t w_idx = -1;
     cta_argmax_512<kFp32>(row_ptr, vocab_size, tid, warp, lane, s_warp_f,
@@ -783,7 +786,7 @@ __global__ __launch_bounds__(512, 1) void sample_tokens_kernel(
     return;
   }
   const float max_logit = s_f32_state[0];
-  const float inv_temp = 1.0f / temp;
+  const float inv_temp = inv_temp_lp;
   const bool use_minp = (min_p > 0.0f);
 
   // 3. Optional Top-K exact radix-select (2 passes FP16 / 4 passes FP32).

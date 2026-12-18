@@ -154,6 +154,13 @@ impl SM70ExecutionPlan {
         if config.pp_size == 0 {
             bail!("pp_size must be >= 1");
         }
+        if config.pp_size > 1 && !model_cfg.family.supports_pipeline_parallel() {
+            bail!(
+                "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",
+                config.pp_size,
+                model_cfg.family.as_str()
+            );
+        }
         if !(0.1..=0.98).contains(&config.gpu_memory_util) {
             bail!(
                 "gpu_memory_util must be in [0.1, 0.98] (got {})",
@@ -346,20 +353,41 @@ impl SM70ExecutionPlan {
             QuantScheme::GgufNative => "sm70_gguf_dp4a_decode + cublaslt_fp16_prefill",
             QuantScheme::Fp16 => "cublas_fp16_fp32acc",
         };
-        if matches!(
-            model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
-        ) && !matches!(
-            config.kv_codec,
-            KvCodecKind::Fp16
-                | KvCodecKind::Fp8E4m3
-                | KvCodecKind::Int8PerTokenHead
-                | KvCodecKind::Tq4Nc
-        ) {
+        if model_cfg.family == ModelFamily::Qwen4Moe
+            && !matches!(
+                config.kv_codec,
+                KvCodecKind::Fp16
+                    | KvCodecKind::Fp8E4m3
+                    | KvCodecKind::Int8PerTokenHead
+                    | KvCodecKind::Tq4Nc
+            )
+        {
             bail!(
                 "{} supports kv_codec fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
                 model_cfg.family.as_str(),
                 config.kv_codec.as_str()
+            );
+        }
+        if model_cfg.family == ModelFamily::Mistral5
+            && !matches!(
+                config.kv_codec,
+                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+            )
+        {
+            bail!(
+                "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                model_cfg.family.as_str(),
+                config.kv_codec.as_str()
+            );
+        }
+        if model_cfg.family == ModelFamily::Mistral5
+            && (model_cfg.has_dflash2
+                || crate::accel::pack_has_dflash2(&config.pack_dir)
+                || crate::accel::pack_has_dflash2(&model_cfg.sources.pack_dir))
+        {
+            bail!(
+                "Mistral 5 uses built-in MTP3 and does not yet support external DFlash2 drafters \
+                 (repack without --dflash2-dir)"
             );
         }
         // A fixed-layout family reports the codec it really stores instead of echoing the flag.
@@ -390,8 +418,13 @@ impl SM70ExecutionPlan {
                 KvCodecKind::Fp16 => "flash_v100_paged_sm70 + dsa_sparse_nope_dcp",
                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + dsa_sparse_fp8_e4m3",
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + dsa_sparse_int8",
-                KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + dsa_sparse_nvfp4",
-                KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + dsa_sparse_tq4_nc",
+                KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
+                    bail!(
+                        "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                        model_cfg.family.as_str(),
+                        kv_codec.as_str()
+                    );
+                }
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",

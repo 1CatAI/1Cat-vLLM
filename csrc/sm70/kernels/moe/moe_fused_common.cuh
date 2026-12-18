@@ -17,6 +17,9 @@
 namespace onecat::sm70::moe_detail {
 
 static __device__ __forceinline__ half2 qpn_e8m0_to_half2(uint8_t b) {
+  if (b == 255u) {
+    return __half2half2(__ushort_as_half(0x7E00u));
+  }
   const unsigned bits =
       (b == 0u) ? (1u << 22) : (static_cast<unsigned>(b) << 23);
   return __float2half2_rn(__uint_as_float(bits));

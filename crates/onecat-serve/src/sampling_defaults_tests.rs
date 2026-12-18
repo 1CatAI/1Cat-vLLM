@@ -364,3 +364,43 @@ fn deepseek_v41_family_fallback_and_extended_defaults() {
     assert_eq!(greedy.min_p, 0.0);
     assert_eq!(greedy.frequency_penalty, 0.0);
 }
+
+#[test]
+fn mistral5_family_fallback_defaults_and_greedy_override() {
+    let missing = std::path::Path::new("/nonexistent/1cat-mistral5-model-dir");
+    for hint in [
+        "mistral5",
+        "Mistral5ForConditionalGeneration",
+        "Mistral5ForCausalLM",
+        "mistral-5",
+        "nemochonk",
+    ] {
+        let cfg = DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, hint, false);
+        assert_eq!(cfg.temperature, Some(1.0), "hint={hint}");
+        assert_eq!(cfg.top_p, Some(1.0), "hint={hint}");
+        assert_eq!(cfg.min_p, Some(0.005), "hint={hint}");
+        let params = build_sampling_params_with_defaults(&cfg, SamplingInput::default());
+        assert_eq!(params.temperature, 1.0, "hint={hint}");
+        assert_eq!(params.top_p, 1.0, "hint={hint}");
+        assert_eq!(params.min_p, 0.005, "hint={hint}");
+    }
+
+    // `--default-greedy` suppresses the Mistral 5 family fallback.
+    assert_eq!(
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "mistral5", true),
+        DefaultSamplingConfig::default()
+    );
+
+    // Explicit `temperature=0` stays pure greedy (`min_p == 0.0`).
+    let m5 = DefaultSamplingConfig::family_fallback("mistral5");
+    let greedy = build_sampling_params_with_defaults(
+        &m5,
+        SamplingInput {
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(greedy.temperature, 0.0);
+    assert_eq!(greedy.top_p, 1.0);
+    assert_eq!(greedy.min_p, 0.0);
+}

@@ -300,7 +300,6 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_idx_pairs_local: DeviceBuffer,
     pub(super) d_idx_pairs_ag: DeviceBuffer,
     pub(super) d_idx_topk: DeviceBuffer,
-    pub(super) idx_score_stride: usize,
     pub(super) idx_score_chunk_rows: usize,
     pub(super) idx_max_owned_blocks: usize,
     pub(super) d_ffn_inter: DeviceBuffer,
@@ -499,6 +498,55 @@ impl Mistral5Shared {
     }
 }
 
+/// Projection dimensions for estimating & packing static exact-FP16 M8 weights.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StaticM8Dims {
+    pub(super) tp: usize,
+    pub(super) rank: usize,
+    pub(super) hidden: i32,
+    pub(super) dsa_q_dim: i32,
+    pub(super) dsa_kv_dim: i32,
+    pub(super) idx_dim: i32,
+    pub(super) idx_heads: i32,
+    pub(super) num_experts: i32,
+    pub(super) latent_dim: i32,
+    pub(super) shared_loc: i32,
+}
+
+impl StaticM8Dims {
+    pub(super) fn from_model_cfg(cfg: &ModelConfig, tp_size: usize, rank: usize) -> Self {
+        let tp = tp_size.max(1);
+        let head_dim = cfg.head_dim.max(1) as i32;
+        Self {
+            tp,
+            rank,
+            hidden: cfg.hidden_size.max(1) as i32,
+            dsa_q_dim: ((cfg.num_attention_heads / tp).max(1) as i32) * head_dim,
+            dsa_kv_dim: 2 * head_dim,
+            idx_dim: cfg.dsa_head_dim.max(64) as i32,
+            idx_heads: cfg.dsa_num_heads.max(1) as i32,
+            num_experts: cfg.num_experts.max(1) as i32,
+            latent_dim: cfg.moe_latent_dim.max(1) as i32,
+            shared_loc: (cfg.shared_expert_intermediate_size / tp).max(1) as i32,
+        }
+    }
+
+    pub(super) fn from_shared(sh: &Mistral5Shared) -> Self {
+        Self {
+            tp: sh.ctx.tp_size.max(1),
+            rank: sh.ctx.rank,
+            hidden: sh.ctx.hidden_size.max(1),
+            dsa_q_dim: sh.local_q_heads.max(1) * sh.head_dim.max(1),
+            dsa_kv_dim: 2 * sh.head_dim.max(1),
+            idx_dim: sh.dsa_head_dim.max(64),
+            idx_heads: sh.dsa_heads.max(1),
+            num_experts: sh.num_experts.max(1),
+            latent_dim: sh.moe_latent_dim.max(1),
+            shared_loc: sh.shared_inter_local.max(1),
+        }
+    }
+}
+
 /// Zero-copy borrowed execution view uniting shared weights/arenas with per-lane private scratch
 /// (`Mistral5Rank` sets `allow_fused_1stage_ar = true`; `Mistral5PrefillLaneRunner` sets `false`).
 pub(super) struct Mistral5ExecView<'a> {
@@ -508,6 +556,28 @@ pub(super) struct Mistral5ExecView<'a> {
     pub(super) d_gdn_state_slots: &'a DeviceBuffer,
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
     pub(super) allow_fused_1stage_ar: bool,
+}
+
+/// All rank-local runtime buffers, state pools, KV caches, and optional MTP3 state for Mistral 5.
+pub(super) struct Mistral5RuntimeAlloc {
+    pub(super) gdn_pool: HybridGdnPool,
+    pub(super) dsa_kv: Mistral5DsaKvPool,
+    pub(super) mtp_kv_layer: Option<Mistral5DsaKvLayer>,
+    pub(super) lm_head: UnifiedLmHead,
+    pub(super) step_io: StepDeviceStaging,
+    pub(super) scratch: Mistral5Scratch,
+    pub(super) mtp: Option<Mistral5MtpState>,
+    pub(super) local_kv_heads: usize,
+    pub(super) graph_max_kv_len: i32,
+    pub(super) max_blocks_per_seq_cap: usize,
+    pub(super) idx_score_stride: usize,
+    pub(super) max_step_tokens: usize,
+    pub(super) max_batch: usize,
+    pub(super) d_gdn_state_slots: DeviceBuffer,
+    pub(super) h_gdn_state_slots: PinnedBuf<i32>,
+    pub(super) d_verify_out_gdn_slots: DeviceBuffer,
+    pub(super) pre_kv_free_bytes: usize,
+    pub(super) warmup_floor_bytes: usize,
 }
 
 /// Full rank-local Mistral 5 (`NemoChonk`) execution engine implementing `ModelRunner`.
@@ -524,6 +594,9 @@ pub struct Mistral5Rank {
     pub(super) d_gdn_state_slots: DeviceBuffer,
     pub(super) h_gdn_state_slots: PinnedBuf<i32>,
     pub(super) d_verify_out_gdn_slots: DeviceBuffer,
+    // Saved pre-KV free VRAM & post-warmup floor for TP-lockstep warmup_comm gates.
+    pub(super) pre_kv_free_bytes: usize,
+    pub(super) warmup_floor_bytes: usize,
 }
 
 impl Mistral5Rank {

@@ -19,11 +19,14 @@ use tracing::info;
 
 use crate::LinearWeight;
 
-use super::types::{Mistral5DsaWeights, Mistral5FfnWeights, Mistral5MixerWeights, Mistral5Weights};
+use super::types::{
+    Mistral5DsaWeights, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5MixerWeights,
+    Mistral5Weights, StaticM8Dims,
+};
 
 const GIB: usize = 1024 * 1024 * 1024;
 /// Minimum free VRAM headroom preserved for KV cache + scratch + GDP state after static M8 packing.
-const MIN_FREE_AFTER_STATIC_M8: usize = 5 * GIB;
+pub(super) const MIN_FREE_AFTER_STATIC_M8: usize = 5 * GIB;
 
 /// Pre-packed exact-FP16 `[N/tile, K/16, tile, 16]` decode weight for `1 <= M <= 8`.
 pub(super) struct PackedFp16M8 {
@@ -340,16 +343,14 @@ fn pack_dsa_fused(
     }))
 }
 
-/// Runs `onecat_gemm_fp16_m8_packed` (linear FP16) for `1 <= m <= 8`.
 #[inline]
-pub(super) fn forward_m8_packed(
+fn m8_base_desc(
     w: &PackedFp16M8,
     a: DevicePtr,
     c: DeviceMutPtr,
     m: i32,
-    stream: OnecatStream,
-) -> Result<()> {
-    let desc = OnecatGemmFp16M8PackedDesc {
+) -> OnecatGemmFp16M8PackedDesc {
+    OnecatGemmFp16M8PackedDesc {
         a: a.as_ptr(),
         w_packed: w.buf.as_ptr(),
         c: c.as_mut_ptr(),
@@ -360,8 +361,19 @@ pub(super) fn forward_m8_packed(
         warps: w.warps,
         alpha: 1.0,
         ..Default::default()
-    };
-    ops_linear::gemm_fp16_m8_packed(&desc, stream)
+    }
+}
+
+/// Runs `onecat_gemm_fp16_m8_packed` (linear FP16) for `1 <= m <= 8`.
+#[inline]
+pub(super) fn forward_m8_packed(
+    w: &PackedFp16M8,
+    a: DevicePtr,
+    c: DeviceMutPtr,
+    m: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    ops_linear::gemm_fp16_m8_packed(&m8_base_desc(w, a, c, m), stream)
 }
 
 /// Runs `onecat_gemm_fp16_m8_packed` with fused Clamped-ReLU^2 epilogue for `1 <= m <= 8`.
@@ -374,19 +386,8 @@ pub(super) fn forward_m8_packed_relu2(
     clamp_limit: f32,
     stream: OnecatStream,
 ) -> Result<()> {
-    let desc = OnecatGemmFp16M8PackedDesc {
-        a: a.as_ptr(),
-        w_packed: w.buf.as_ptr(),
-        c: c.as_mut_ptr(),
-        m,
-        n: w.n,
-        k: w.k,
-        tile: w.tile,
-        warps: w.warps,
-        alpha: 1.0,
-        clamp_limit: if clamp_limit > 0.0 { clamp_limit } else { -1.0 },
-        ..Default::default()
-    };
+    let mut desc = m8_base_desc(w, a, c, m);
+    desc.clamp_limit = if clamp_limit > 0.0 { clamp_limit } else { -1.0 };
     ops_linear::gemm_fp16_m8_packed(&desc, stream)
 }
 
@@ -399,19 +400,8 @@ pub(super) fn forward_m8_packed_fp32(
     m: i32,
     stream: OnecatStream,
 ) -> Result<()> {
-    let desc = OnecatGemmFp16M8PackedDesc {
-        a: a.as_ptr(),
-        w_packed: w.buf.as_ptr(),
-        c: c.as_mut_ptr(),
-        m,
-        n: w.n,
-        k: w.k,
-        tile: w.tile,
-        warps: w.warps,
-        alpha: 1.0,
-        out_fp32: 1,
-        ..Default::default()
-    };
+    let mut desc = m8_base_desc(w, a, c, m);
+    desc.out_fp32 = 1;
     ops_linear::gemm_fp16_m8_packed(&desc, stream)
 }
 
@@ -427,20 +417,9 @@ pub(super) fn forward_m8_packed_beta_strided(
     a_row_stride: i32,
     stream: OnecatStream,
 ) -> Result<()> {
-    let desc = OnecatGemmFp16M8PackedDesc {
-        a: a.as_ptr(),
-        w_packed: w.buf.as_ptr(),
-        c: c.as_mut_ptr(),
-        m,
-        n: w.n,
-        k: w.k,
-        tile: w.tile,
-        warps: w.warps,
-        alpha: 1.0,
-        beta,
-        a_row_stride,
-        ..Default::default()
-    };
+    let mut desc = m8_base_desc(w, a, c, m);
+    desc.beta = beta;
+    desc.a_row_stride = a_row_stride;
     ops_linear::gemm_fp16_m8_packed(&desc, stream)
 }
 
@@ -459,22 +438,11 @@ pub(super) fn forward_m8_packed_dual_a(
     m: i32,
     stream: OnecatStream,
 ) -> Result<()> {
-    let desc = OnecatGemmFp16M8PackedDesc {
-        a: a0.as_ptr(),
-        w_packed: w.buf.as_ptr(),
-        c: c.as_mut_ptr(),
-        m,
-        n: w.n,
-        k: w.k,
-        tile: w.tile,
-        warps: w.warps,
-        alpha: 1.0,
-        a1: a1.as_ptr(),
-        k0,
-        k1,
-        a1_row_stride,
-        ..Default::default()
-    };
+    let mut desc = m8_base_desc(w, a0, c, m);
+    desc.a1 = a1.as_ptr();
+    desc.k0 = k0;
+    desc.k1 = k1;
+    desc.a1_row_stride = a1_row_stride;
     ops_linear::gemm_fp16_m8_packed(&desc, stream)
 }
 
@@ -563,39 +531,27 @@ pub(super) fn forward_m8_packed_split_dual_a_relu2(
     ops_linear::gemm_fp16_m8_packed_split(&desc, stream)
 }
 
-/// Packs all static FP16 trunk + MTP + LM-Head projections into exact-FP16 M8 layout once at
-/// model load when GPU VRAM headroom exceeds `MIN_FREE_AFTER_STATIC_M8` (preserving multi-million
-/// KV capacity). All ranks decide deterministically from identical weight sizes & rank-0 floor.
-pub(super) fn pack_mistral5_static_m8(
-    sess: &Session,
-    weights: &mut Mistral5Weights,
-    model_cfg: &ModelConfig,
-    tp_size: usize,
-    rank: usize,
-    stream: OnecatStream,
-) -> Result<()> {
-    let tp = tp_size.max(1);
-    let hidden = model_cfg.hidden_size.max(1) as i32;
-    let head_dim = model_cfg.head_dim.max(1) as i32;
-    let dsa_q_dim = ((model_cfg.num_attention_heads / tp).max(1) as i32) * head_dim;
-    let dsa_kv_dim = 2 * head_dim;
-    let idx_dim = model_cfg.dsa_head_dim.max(64) as i32;
-    let idx_heads = model_cfg.dsa_num_heads.max(1) as i32;
-    let num_experts = model_cfg.num_experts.max(1) as i32;
-    let latent_dim = model_cfg.moe_latent_dim.max(1) as i32;
-    let shared_loc = (model_cfg.shared_expert_intermediate_size / tp).max(1) as i32;
-    let fused_dgs_later = tp > 1
-        && pick_m8_geom(latent_dim + num_experts + shared_loc, hidden)
-            .is_some_and(|(t, w)| (w == 8 || w == 16) && ((latent_dim + num_experts) % t) == 0);
-    let fused_dg_later = fused_dgs_later
-        || (tp > 1
-            && pick_m8_geom(latent_dim + num_experts, hidden)
+fn static_m8_flags(d: StaticM8Dims) -> (bool, bool, usize) {
+    let fused_dgs = d.tp > 1
+        && pick_m8_geom(d.latent_dim + d.num_experts + d.shared_loc, d.hidden)
+            .is_some_and(|(t, w)| (w == 8 || w == 16) && ((d.latent_dim + d.num_experts) % t) == 0);
+    let fused_dg = fused_dgs
+        || (d.tp > 1
+            && pick_m8_geom(d.latent_dim + d.num_experts, d.hidden)
                 .is_some_and(|(_, w)| w == 8 || w == 16));
-    let gate_ok = !fused_dg_later && pick_m8_geom(num_experts, hidden).is_some();
-    let sw1_static_ok = !fused_dgs_later;
-    let row_b = (hidden as usize) * 2;
-    let mut est_bytes = 0usize;
-    let linear_bytes = |w: &LinearWeight| -> usize {
+    let dsa_total_n =
+        ((d.dsa_q_dim + d.dsa_kv_dim + d.idx_dim + d.idx_heads) as usize).next_multiple_of(16);
+    (
+        !fused_dg && pick_m8_geom(d.num_experts, d.hidden).is_some(),
+        !fused_dgs,
+        dsa_total_n,
+    )
+}
+
+pub(super) fn estimate_static_m8_bytes(weights: &Mistral5Weights, d: StaticM8Dims) -> usize {
+    let (gate_ok, sw1_ok, dsa_total_n) = static_m8_flags(d);
+    let row_b = (d.hidden as usize) * 2;
+    let lin = |w: &LinearWeight| -> usize {
         if let LinearWeight::Fp16 { n, k, .. } = *w
             && pick_m8_geom(n, k).is_some()
         {
@@ -604,78 +560,110 @@ pub(super) fn pack_mistral5_static_m8(
             0
         }
     };
-    let dsa_total_n =
-        ((dsa_q_dim + dsa_kv_dim + idx_dim + idx_heads) as usize).next_multiple_of(16);
+    let dsa_b = |dsa: &Mistral5DsaWeights| -> usize {
+        let f = if pick_m8_geom(dsa_total_n as i32, d.hidden).is_some() {
+            dsa_total_n * row_b
+        } else {
+            0
+        };
+        f.saturating_add(lin(&dsa.indexer.wq_b))
+            .saturating_add(lin(&dsa.o_proj))
+    };
+    let moe_b = |m: &Mistral5LatentMoEWeights| -> usize {
+        let mut s = if gate_ok && !m.gate_weight.is_null() {
+            (d.num_experts as usize) * row_b
+        } else {
+            0
+        };
+        if sw1_ok {
+            s = s.saturating_add(lin(&m.shared_w1));
+        }
+        if let Some((n, _, _, k_pad)) = shared_up_k_pad(&m.shared_w2, &m.up_proj) {
+            s.saturating_add((n as usize) * (k_pad as usize) * 2)
+        } else {
+            s.saturating_add(lin(&m.up_proj))
+                .saturating_add(lin(&m.shared_w2))
+        }
+    };
+    let mut est = 0usize;
     for b in &weights.blocks {
-        match &b.mixer {
+        est = est.saturating_add(match &b.mixer {
             Mistral5MixerWeights::Gdp(g) => {
-                let gdp_n = (g.wqkv_gate.len() / row_b) as i32;
-                if pick_m8_geom(gdp_n, hidden).is_some() {
-                    est_bytes = est_bytes.saturating_add(g.wqkv_gate.len());
-                }
-                est_bytes = est_bytes.saturating_add(linear_bytes(&g.o_proj));
-            }
-            Mistral5MixerWeights::Dsa(d) => {
-                if pick_m8_geom(dsa_total_n as i32, hidden).is_some() {
-                    est_bytes = est_bytes.saturating_add(dsa_total_n * row_b);
-                }
-                est_bytes = est_bytes.saturating_add(linear_bytes(&d.indexer.wq_b));
-                est_bytes = est_bytes.saturating_add(linear_bytes(&d.o_proj));
-            }
-        }
-        match &b.ffn {
-            Mistral5FfnWeights::Dense(f) => {
-                est_bytes = est_bytes.saturating_add(linear_bytes(&f.w1));
-                est_bytes = est_bytes.saturating_add(linear_bytes(&f.w2));
-            }
-            Mistral5FfnWeights::LatentMoE(m) => {
-                if gate_ok && !m.gate_weight.is_null() {
-                    est_bytes = est_bytes.saturating_add((num_experts as usize) * row_b);
-                }
-                if sw1_static_ok {
-                    est_bytes = est_bytes.saturating_add(linear_bytes(&m.shared_w1));
-                }
-                if let Some((n, _, _, k_pad)) = shared_up_k_pad(&m.shared_w2, &m.up_proj) {
-                    est_bytes = est_bytes.saturating_add((n as usize) * (k_pad as usize) * 2);
+                let g_n = (g.wqkv_gate.len() / row_b) as i32;
+                let w = if pick_m8_geom(g_n, d.hidden).is_some() {
+                    g.wqkv_gate.len()
                 } else {
-                    est_bytes = est_bytes.saturating_add(linear_bytes(&m.up_proj));
-                    est_bytes = est_bytes.saturating_add(linear_bytes(&m.shared_w2));
-                }
+                    0
+                };
+                w.saturating_add(lin(&g.o_proj))
             }
-            Mistral5FfnWeights::None => {}
-        }
+            Mistral5MixerWeights::Dsa(dsa) => dsa_b(dsa),
+        });
+        est = est.saturating_add(match &b.ffn {
+            Mistral5FfnWeights::Dense(f) => lin(&f.w1).saturating_add(lin(&f.w2)),
+            Mistral5FfnWeights::LatentMoE(m) => moe_b(m),
+            Mistral5FfnWeights::None => 0,
+        });
     }
     if let Some(ref mtp) = weights.mtp {
-        est_bytes = est_bytes.saturating_add(linear_bytes(&mtp.eh_proj));
-        if pick_m8_geom(dsa_total_n as i32, hidden).is_some() {
-            est_bytes = est_bytes.saturating_add(dsa_total_n * row_b);
-        }
-        est_bytes = est_bytes.saturating_add(linear_bytes(&mtp.dsa.indexer.wq_b));
-        est_bytes = est_bytes.saturating_add(linear_bytes(&mtp.dsa.o_proj));
-        if gate_ok && !mtp.moe.gate_weight.is_null() {
-            est_bytes = est_bytes.saturating_add((num_experts as usize) * row_b);
-        }
-        if sw1_static_ok {
-            est_bytes = est_bytes.saturating_add(linear_bytes(&mtp.moe.shared_w1));
-        }
-        if let Some((n, _, _, k_pad)) = shared_up_k_pad(&mtp.moe.shared_w2, &mtp.moe.up_proj) {
-            est_bytes = est_bytes.saturating_add((n as usize) * (k_pad as usize) * 2);
-        } else {
-            est_bytes = est_bytes.saturating_add(linear_bytes(&mtp.moe.up_proj));
-            est_bytes = est_bytes.saturating_add(linear_bytes(&mtp.moe.shared_w2));
-        }
+        est = est
+            .saturating_add(lin(&mtp.eh_proj))
+            .saturating_add(dsa_b(&mtp.dsa))
+            .saturating_add(moe_b(&mtp.moe));
     }
-    let pack_lm = (weights.lm_head_sharded || rank == 0)
+    if (weights.lm_head_sharded || d.rank == 0)
         && weights.lm_head_weight.as_fp16_ptr().is_some()
-        && pick_m8_geom(weights.vocab_local, hidden).is_some();
-    if pack_lm {
-        est_bytes = est_bytes.saturating_add((weights.vocab_local as usize) * row_b);
+        && pick_m8_geom(weights.vocab_local, d.hidden).is_some()
+    {
+        est = est.saturating_add((weights.vocab_local as usize) * row_b);
     }
+    est
+}
 
+pub(super) fn has_static_m8(weights: &Mistral5Weights) -> bool {
+    weights.lm_head_m8.is_some()
+        || weights.blocks.iter().any(|b| match &b.mixer {
+            Mistral5MixerWeights::Gdp(g) => g.wqkv_gate_m8.is_some() || g.o_proj_m8.is_some(),
+            Mistral5MixerWeights::Dsa(d) => d.wqkv_idx_m8.is_some() || d.o_proj_m8.is_some(),
+        })
+}
+
+/// Packs static FP16 trunk + MTP + LM-Head projections into exact-FP16 M8 layout when GPU VRAM
+/// headroom exceeds `MIN_FREE_AFTER_STATIC_M8`. On `tp_size > 1`, defers to `warmup_comm` so all
+/// ranks synchronize `free_vram_bytes` via `comm` before deciding in 100% lockstep.
+pub(super) fn pack_mistral5_static_m8(
+    sess: &Session,
+    weights: &mut Mistral5Weights,
+    model_cfg: &ModelConfig,
+    tp_size: usize,
+    rank: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    if tp_size > 1 {
+        return Ok(());
+    }
+    let d = StaticM8Dims::from_model_cfg(model_cfg, tp_size, rank);
+    let est_bytes = estimate_static_m8_bytes(weights, d);
     let free_b = device_query(sess.device_id())?.free_vram_bytes as usize;
     if est_bytes == 0 || free_b < est_bytes.saturating_add(MIN_FREE_AFTER_STATIC_M8) {
         return Ok(());
     }
+    pack_mistral5_static_m8_unchecked(sess, weights, d, stream)
+}
+
+/// Unconditionally packs static FP16 M8 weights after the rank-local (TP=1) or TP-synchronized
+/// (`warmup_comm` `all_gather` min-VRAM) headroom gate has passed.
+pub(super) fn pack_mistral5_static_m8_unchecked(
+    sess: &Session,
+    weights: &mut Mistral5Weights,
+    d: StaticM8Dims,
+    stream: OnecatStream,
+) -> Result<()> {
+    let (gate_ok, sw1_static_ok, _) = static_m8_flags(d);
+    let row_b = (d.hidden as usize) * 2;
+    let pack_lm = (weights.lm_head_sharded || d.rank == 0)
+        && weights.lm_head_weight.as_fp16_ptr().is_some()
+        && pick_m8_geom(weights.vocab_local, d.hidden).is_some();
 
     let d_zero_pad = sess.alloc_zeroed(16 * row_b, stream)?;
     let mut d_kconcat_tmp: Option<DeviceBuffer> = None;
@@ -687,31 +675,31 @@ pub(super) fn pack_mistral5_static_m8(
             *pb += p.buf.len();
         }
     };
-    let pack_dsa = |d: &mut Mistral5DsaWeights, pc: &mut usize, pb: &mut usize| -> Result<()> {
-        d.wqkv_idx_m8 = pack_dsa_fused(
+    let pack_dsa = |dsa: &mut Mistral5DsaWeights, pc: &mut usize, pb: &mut usize| -> Result<()> {
+        dsa.wqkv_idx_m8 = pack_dsa_fused(
             sess,
-            d,
-            dsa_q_dim,
-            dsa_kv_dim,
-            idx_dim,
-            idx_heads,
-            hidden,
+            dsa,
+            d.dsa_q_dim,
+            d.dsa_kv_dim,
+            d.idx_dim,
+            d.idx_heads,
+            d.hidden,
             &d_zero_pad,
             stream,
         )?;
-        record(d.wqkv_idx_m8.as_ref().map(|f| &f.weight), pc, pb);
-        d.indexer.wq_b_m8 = pack_m8_linear(sess, &d.indexer.wq_b, stream)?;
-        d.o_proj_m8 = pack_m8_linear(sess, &d.o_proj, stream)?;
-        record(d.indexer.wq_b_m8.as_ref(), pc, pb);
-        record(d.o_proj_m8.as_ref(), pc, pb);
+        record(dsa.wqkv_idx_m8.as_ref().map(|f| &f.weight), pc, pb);
+        dsa.indexer.wq_b_m8 = pack_m8_linear(sess, &dsa.indexer.wq_b, stream)?;
+        dsa.o_proj_m8 = pack_m8_linear(sess, &dsa.o_proj, stream)?;
+        record(dsa.indexer.wq_b_m8.as_ref(), pc, pb);
+        record(dsa.o_proj_m8.as_ref(), pc, pb);
         Ok(())
     };
-    let mut pack_moe = |m: &mut super::types::Mistral5LatentMoEWeights,
+    let mut pack_moe = |m: &mut Mistral5LatentMoEWeights,
                         pc: &mut usize,
                         pb: &mut usize|
      -> Result<()> {
         if gate_ok && !m.gate_weight.is_null() {
-            m.gate_m8 = pack_m8_single(sess, m.gate_weight, num_experts, hidden, stream)?;
+            m.gate_m8 = pack_m8_single(sess, m.gate_weight, d.num_experts, d.hidden, stream)?;
         }
         if sw1_static_ok {
             m.shared_w1_m8 = pack_m8_linear(sess, &m.shared_w1, stream)?;
@@ -739,13 +727,13 @@ pub(super) fn pack_mistral5_static_m8(
             Mistral5MixerWeights::Gdp(g) => {
                 let gdp_n = (g.wqkv_gate.len() / row_b) as i32;
                 let wptr = DevicePtr::from_buf(&g.wqkv_gate);
-                g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, hidden, stream)?;
+                g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, d.hidden, stream)?;
                 g.o_proj_m8 = pack_m8_linear(sess, &g.o_proj, stream)?;
                 for p in [&g.wqkv_gate_m8, &g.o_proj_m8] {
                     record(p.as_ref(), &mut packed_count, &mut packed_bytes);
                 }
             }
-            Mistral5MixerWeights::Dsa(d) => pack_dsa(d, &mut packed_count, &mut packed_bytes)?,
+            Mistral5MixerWeights::Dsa(dsa) => pack_dsa(dsa, &mut packed_count, &mut packed_bytes)?,
         }
         match &mut b.ffn {
             Mistral5FfnWeights::Dense(f) => {
@@ -770,7 +758,7 @@ pub(super) fn pack_mistral5_static_m8(
         pack_moe(&mut mtp.moe, &mut packed_count, &mut packed_bytes)?;
     }
     if pack_lm && let Some(lm_ptr) = weights.lm_head_weight.as_fp16_ptr() {
-        weights.lm_head_m8 = pack_m8_single(sess, lm_ptr, weights.vocab_local, hidden, stream)?;
+        weights.lm_head_m8 = pack_m8_single(sess, lm_ptr, weights.vocab_local, d.hidden, stream)?;
         record(
             weights.lm_head_m8.as_ref(),
             &mut packed_count,
@@ -778,7 +766,7 @@ pub(super) fn pack_mistral5_static_m8(
         );
     }
     ops_mem::stream_sync(stream)?;
-    if rank == 0 && packed_count > 0 {
+    if d.rank == 0 && packed_count > 0 {
         info!(
             packed_count,
             packed_mb = format!("{:.1}", (packed_bytes as f64) / (1024.0 * 1024.0)),

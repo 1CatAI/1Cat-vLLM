@@ -22,9 +22,7 @@ use crate::pack_mistral5_layers::{
     prepare_sharded_linear_fp16,
 };
 use crate::pack_mistral5_moe::{detect_params_quant_tag, set_quant_config};
-use crate::pack_qwen4_aux::{
-    emit_dflash2_replicated, emit_dflash2_sharded, packer_threads, run_ordered_pipeline,
-};
+use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline};
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{StreamingOnecwWriter, copy_support_files_with_compat};
 
@@ -75,7 +73,6 @@ impl Mistral5ExpertQuant {
 
 pub(crate) struct Mistral5Spec {
     pub(crate) arch: String,
-    pub(crate) hidden_size: usize,
     pub(crate) num_layers: usize,
     pub(crate) num_heads: usize,
     pub(crate) tie_word_embeddings: bool,
@@ -172,6 +169,11 @@ pub fn pack_mistral5_to_onecw(
     if !matches!(tp, 1 | 2 | 4 | 8) {
         bail!("Mistral 5 packer supports tp_size in {{1, 2, 4, 8}} (got {tp})");
     }
+    if opts.dflash2_dir.is_some() {
+        bail!(
+            "Mistral 5 uses built-in MTP3 and does not yet support external --dflash2-dir drafts"
+        );
+    }
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create '{}'", out_dir.display()))?;
 
@@ -186,13 +188,12 @@ pub fn pack_mistral5_to_onecw(
         }
     }
 
-    let dflash = load_optional_dflash2(opts.dflash2_dir.as_deref(), spec.hidden_size)?;
     let (mtp_pref, mtp_layers) = detect_mtp_layers(&store);
     let has_embedded_mtp = store
         .resolve_key(&["mtp_linear.weight", "mtp.eh_proj.weight"])
         .is_some()
         || mtp_layers > 0;
-    let pack_embedded_mtp = !opts.skip_embedded_mtp && dflash.is_none() && has_embedded_mtp;
+    let pack_embedded_mtp = !opts.skip_embedded_mtp && has_embedded_mtp;
 
     let skipped_vision = count_skipped_vision_tensors(&store);
     if skipped_vision > 0 {
@@ -237,7 +238,7 @@ pub fn pack_mistral5_to_onecw(
     info!(
         model = %model_dir.display(), arch = %spec.arch, tp, layers = spec.num_layers,
         experts = spec.num_experts, expert_quant = expert_quant.as_str(), pack_embedded_mtp,
-        mtp_layers, has_dflash2 = dflash.is_some(), shard_embed,
+        mtp_layers, has_dflash2 = false, shard_embed,
         dedup_replicated = opts.dedup_replicated && tp > 1, workers = packer_threads(),
         "packing Mistral 5 (NemoChonk) to .1cw in parallel pure Rust"
     );
@@ -303,9 +304,6 @@ pub fn pack_mistral5_to_onecw(
     if pack_embedded_mtp {
         emit_embedded_mtp_replicated(&mut writers, &store, mtp_pref, mtp_layers, opts.checksum)?;
     }
-    if let Some((ref df_store, ref df_cfg)) = dflash {
-        emit_dflash2_replicated(&mut writers, df_store, df_cfg)?;
-    }
     for w in &mut writers {
         w.finish_replicated_phase()?;
     }
@@ -330,9 +328,6 @@ pub fn pack_mistral5_to_onecw(
             let _ = emit_mistral5_sharded_layer(&mut writers, &store, &s_lp, &d_lp, &spec, opts)?;
         }
     }
-    if let Some((ref df_store, ref df_cfg)) = dflash {
-        emit_dflash2_sharded(&mut writers, df_store, df_cfg)?;
-    }
     if let Some(ref hk) = lm_head_key
         && shard_lm_head
     {
@@ -352,7 +347,7 @@ pub fn pack_mistral5_to_onecw(
     let arena_bytes = stats.first().map_or(0, |s| s.arena_bytes);
     let replicated_bytes = stats.first().map_or(0, |s| s.replicated_bytes);
     let elapsed_s = t0.elapsed().as_secs_f64();
-    let has_dflash2 = dflash.is_some();
+    let has_dflash2 = false;
 
     let meta_json = json!({
         "source_model": model_dir.display().to_string(), "source_format": "safetensors",
@@ -472,22 +467,6 @@ fn read_json(path: &Path) -> Result<Value> {
     let raw =
         fs::read_to_string(path).with_context(|| format!("failed to read '{}'", path.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("failed to parse '{}'", path.display()))
-}
-
-fn load_optional_dflash2(
-    df_dir: Option<&Path>,
-    target_hidden: usize,
-) -> Result<Option<(RawSafetensorsStore, Value)>> {
-    let Some(dir) = df_dir else {
-        return Ok(None);
-    };
-    let cfg = read_json(&dir.join("config.json"))?;
-    if let Some(df_h) = opt_u(cfg.get("text_config").unwrap_or(&cfg), "hidden_size")
-        && df_h != target_hidden
-    {
-        bail!("DFlash2 hidden_size={df_h} does not match Mistral 5 hidden_size={target_hidden}");
-    }
-    Ok(Some((RawSafetensorsStore::open(dir)?, cfg)))
 }
 
 fn detect_mtp_layers(store: &RawSafetensorsStore) -> (&'static str, usize) {
@@ -696,7 +675,6 @@ pub(crate) fn parse_from_params_json(root: &Value) -> Result<Mistral5Spec> {
     }
     Ok(Mistral5Spec {
         arch,
-        hidden_size: h,
         num_layers: n_layers,
         num_heads: n_heads,
         tie_word_embeddings: tied,
@@ -731,7 +709,6 @@ fn parse_from_normalized_config(root: &Value) -> Result<Mistral5Spec> {
     let u_in = |k: &str, d: usize| sub(k).and_then(Value::as_u64).map_or(d, |x| x as usize);
     Ok(Mistral5Spec {
         arch,
-        hidden_size: h,
         num_layers: n_layers,
         num_heads: n_heads,
         tie_word_embeddings: sub("tie_word_embeddings")

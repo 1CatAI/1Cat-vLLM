@@ -879,9 +879,13 @@ __global__ __launch_bounds__(256, 4) void fp16_pack_m8_concat_kernel(
 }
 
 __device__ __forceinline__ float m8_clamped_relu2(float x, float lim) {
-  if (!(x > 0.0f)) return 0.0f;
-  const float c = (lim > 0.0f) ? (lim * tanhf(x / lim)) : x;
-  return c * c;
+  const float xf = __half2float(__float2half_rn(x));
+  if (isnan(xf)) return xf;
+  if (xf <= 0.0f) return 0.0f;
+  const float c = (lim > 0.0f) ? (lim * tanhf(xf / lim)) : xf;
+  if (isnan(c)) return c;
+  const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
+  return r * r;
 }
 
 template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi>
@@ -1256,7 +1260,8 @@ extern "C" OnecatStatus onecat_fp16_pack_m8_concat(
     void* dst_packed, int32_t k, int32_t tile, OnecatStream stream) {
   if (srcs == nullptr || n_list == nullptr || dst_packed == nullptr ||
       num_srcs <= 0 || num_srcs > 5 || k <= 0 || (k & 15) != 0 ||
-      (tile != 8 && tile != 16 && tile != 32)) {
+      (tile != 8 && tile != 16 && tile != 32) ||
+      (reinterpret_cast<uintptr_t>(dst_packed) & 15u) != 0u) {
     onecat::detail::set_last_error("onecat_fp16_pack_m8_concat: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1264,7 +1269,8 @@ extern "C" OnecatStatus onecat_fp16_pack_m8_concat(
   pod.num_srcs = num_srcs;
   int32_t total_n = 0;
   for (int i = 0; i < num_srcs; ++i) {
-    if (srcs[i] == nullptr || n_list[i] <= 0) {
+    if (srcs[i] == nullptr || n_list[i] <= 0 ||
+        (reinterpret_cast<uintptr_t>(srcs[i]) & 15u) != 0u) {
       onecat::detail::set_last_error(
           "onecat_fp16_pack_m8_concat: invalid source slice");
       return ONECAT_ERR_INVALID_ARG;
@@ -1323,7 +1329,11 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   if (m == 0 || n == 0) return ONECAT_OK;
   if (a == nullptr || w_packed == nullptr || c == nullptr || m < 0 || m > 8 ||
       n < 0 || k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
-      (warps != 4 && warps != 8 && warps != 16) || (warps == 4 && tile != 32)) {
+      (warps != 4 && warps != 8 && warps != 16) || (warps == 4 && tile != 32) ||
+      (out_fp32 != 0 && (beta != 0.0f || clamp_limit != 0.0f)) ||
+      ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(w_packed) |
+        (dual_a ? reinterpret_cast<uintptr_t>(a1) : 0u)) & 15u) != 0u ||
+      (reinterpret_cast<uintptr_t>(c) & (out_fp32 != 0 ? 3u : 1u)) != 0u) {
     onecat::detail::set_last_error("onecat_gemm_fp16_m8_packed: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1402,7 +1412,10 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
   if (a == nullptr || w_packed == nullptr || outputs == nullptr ||
       n_list == nullptr || num_outs <= 0 || num_outs > 5 || m < 0 || m > 8 ||
       k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
-      (warps != 8 && warps != 16) ||
+      (warps != 8 && warps != 16) || desc->beta != 0.0f ||
+      ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(w_packed) |
+        (desc->a1 != nullptr ? reinterpret_cast<uintptr_t>(desc->a1) : 0u)) &
+       15u) != 0u ||
       (desc->a_row_stride != 0 &&
        (desc->a_row_stride < k || (desc->a_row_stride & 7) != 0))) {
     onecat::detail::set_last_error(
@@ -1412,7 +1425,9 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
   SplitOutPod pod{};
   int32_t total_n = 0;
   for (int i = 0; i < num_outs; ++i) {
-    if (outputs[i] == nullptr || n_list[i] <= 0) {
+    const uintptr_t out_align = ((desc->out_fp32 & (1 << i)) != 0) ? 3u : 1u;
+    if (outputs[i] == nullptr || n_list[i] <= 0 ||
+        (reinterpret_cast<uintptr_t>(outputs[i]) & out_align) != 0u) {
       onecat::detail::set_last_error(
           "onecat_gemm_fp16_m8_packed_split: invalid output slice");
       return ONECAT_ERR_INVALID_ARG;

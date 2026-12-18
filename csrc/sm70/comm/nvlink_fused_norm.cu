@@ -852,7 +852,9 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
 
   // Fast path 1: Zero-barrier 1-stage sentinel-push fused AR+Residual+RMSNorm
   // for TP2/TP4 decode/MTP (M <= 64, total_elems <= 327,680, 16B aligned).
-  if (g.has_device_comm() && (W == 2 || W == 4) && can_vec16 &&
+  // Requires true full-mesh NVLink P2P (PCIe host_mapped falls through to
+  // system-fenced barrier path 2 to avoid non-atomic 16B sentinel races).
+  if (g.all_p2p && (W == 2 || W == 4) && can_vec16 &&
       num_tokens <= 64 && total_elems <= kPushMaxElems) {
     detail::ScopedDevice sd(comm->device_id);
     ONECAT_CUDA_CHECK(sd.err);

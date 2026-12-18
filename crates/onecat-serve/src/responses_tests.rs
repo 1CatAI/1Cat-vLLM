@@ -673,3 +673,49 @@ async fn test_rsi0011_responses_nonstream_eof_503_stop_ok_and_client_cancel() {
     assert_eq!(cancel_metrics.requests_err(), 1);
     assert_eq!(cancel_metrics.active_requests(), 0);
 }
+
+#[test]
+fn test_responses_mistral5_implicit_close_reasoning_fallback() {
+    // Implicit-close fallback activates for Mistral 5 when `[/THINK]` appears without `[THINK]`.
+    assert!(resolve_responses_implicit_thinking(
+        ParserFamily::Mistral5,
+        false,
+        true,
+        "step 1: compute[/THINK]\nFinal answer: 42"
+    ));
+    assert!(!resolve_responses_implicit_thinking(
+        ParserFamily::Mistral5,
+        false,
+        true,
+        "[THINK]step 1[/THINK]\nFinal answer: 42"
+    ));
+    assert!(!resolve_responses_implicit_thinking(
+        ParserFamily::Mistral5,
+        false,
+        false,
+        "step 1[/THINK]\nFinal answer: 42"
+    ));
+    // Verify end-to-end non-streaming Responses parsing separates reasoning and content.
+    let full_text = "step 1: compute[/THINK]\nFinal answer: 42";
+    let eff = resolve_responses_implicit_thinking(ParserFamily::Mistral5, false, true, full_text);
+    let mut parser =
+        OutputStreamParser::with_tool_schemas(ParserFamily::Mistral5, eff, true, true, None);
+    let mut events = parser.push(full_text);
+    events.extend(parser.finish_with_stop(FinishReason::Stop, None));
+    let parsed = collect_parsed_events(ParserFamily::Mistral5, events);
+    assert_eq!(parsed.reasoning.as_deref(), Some("step 1: compute"));
+    assert_eq!(parsed.content, "Final answer: 42");
+    let body = build_responses_body(
+        "resp_m5".to_string(),
+        "mistral5".to_string(),
+        1_700_000_000,
+        FinishReason::Stop,
+        parsed,
+        16,
+        12,
+    );
+    let v = serde_json::to_value(&body).unwrap();
+    assert_eq!(v["output_text"], "Final answer: 42");
+    assert_eq!(v["output"][0]["type"], "reasoning");
+    assert_eq!(v["output"][0]["content"][0]["text"], "step 1: compute");
+}

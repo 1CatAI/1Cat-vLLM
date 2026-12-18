@@ -81,6 +81,7 @@ impl StructuredConstraint {
     /// when `parse_reasoning && !implicit_thinking`.
     pub fn with_optional_thinking(mut self, family: ParserFamily) -> Self {
         self.optional_thinking_family = Some(family);
+        self.qwen4_tool_tokens |= matches!(family, ParserFamily::Qwen4 | ParserFamily::Mistral5);
         self.lazy_matcher = Arc::new(OnceLock::new());
         self
     }
@@ -330,5 +331,124 @@ impl JsonSchemaCompiler {
             return Err(format!("invalid structured output grammar: {err}"));
         }
         Ok(Some(StructuredConstraint::new(kind)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use serde_json::json;
+
+    use super::*;
+    use crate::grammar_tok::build_parser_factory_for_mask;
+
+    #[test]
+    fn with_optional_thinking_enables_special_delimiter_exposure_for_mistral5_and_qwen4() {
+        let fmt = ResponseFormat::JsonSchema {
+            json_schema: Some(Box::new(JsonSchemaSpec {
+                name: "ans".to_string(),
+                description: None,
+                schema: json!({
+                    "type": "object",
+                    "properties": {"answer": {"type": "integer"}},
+                    "required": ["answer"],
+                    "additionalProperties": false
+                }),
+                strict: true,
+            })),
+            name: None,
+            description: None,
+            schema: None,
+            strict: None,
+        };
+        let base = JsonSchemaCompiler::compile(&fmt).unwrap().unwrap();
+        assert!(!base.qwen4_tool_tokens);
+
+        let m5 = base.clone().with_optional_thinking(ParserFamily::Mistral5);
+        assert!(m5.qwen4_tool_tokens);
+        assert!(
+            base.clone()
+                .with_optional_thinking(ParserFamily::Qwen4)
+                .qwen4_tool_tokens
+        );
+        assert!(
+            !base
+                .clone()
+                .with_optional_thinking(ParserFamily::Qwen)
+                .qwen4_tool_tokens
+        );
+
+        let obj_m5 = JsonSchemaCompiler::compile(&ResponseFormat::JsonObject)
+            .unwrap()
+            .unwrap()
+            .with_optional_thinking(ParserFamily::Mistral5);
+        assert!(obj_m5.qwen4_tool_tokens);
+
+        // End-to-end Tekken v15 test: `[THINK]` (34) and `[/THINK]` (35) are marked special in
+        // Tekken and must be exposed to `llguidance` via `m5.qwen4_tool_tokens == true`.
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let vocab: Vec<Value> = (0u16..256)
+            .map(|b| json!({"rank": b, "token_bytes": b64(&[b as u8]), "token_str": null}))
+            .collect();
+        let total = 1000 + vocab.len();
+        let tekken_doc = json!({
+            "config": {
+                "pattern": r"[^\r\n\p{L}\p{N}]?[\p{L}]+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+",
+                "num_vocab_tokens": total,
+                "default_vocab_size": total,
+                "default_num_special_tokens": 1000,
+                "version": "v15"
+            },
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 34, "token_str": "[THINK]", "is_control": true},
+                {"rank": 35, "token_str": "[/THINK]", "is_control": true}
+            ],
+            "vocab": vocab
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "onecat_serve_m5_opt_think_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), tekken_doc.to_string()).unwrap();
+
+        let vocab_pieces: Vec<String> = (0..total).map(|i| format!("t{i}")).collect();
+        let factory_unexposed =
+            build_parser_factory_for_mask(&dir, &dir, &vocab_pieces, &[2], false).unwrap();
+        let unexposed_mask = m5
+            .instantiate(&factory_unexposed, total, true, false)
+            .unwrap();
+        let unexposed_bm = unexposed_mask.bitmask_for_prefix("", total).unwrap();
+        assert_eq!(
+            (unexposed_bm[34 >> 5] >> (34 & 31)) & 1,
+            0,
+            "without qwen4_tool_tokens, special [THINK] is masked out"
+        );
+
+        let factory =
+            build_parser_factory_for_mask(&dir, &dir, &vocab_pieces, &[2], m5.qwen4_tool_tokens)
+                .unwrap();
+        let mask = m5.instantiate(&factory, total, true, false).unwrap();
+        let bit_at = |prefix: &str, id: usize| -> bool {
+            let bm = mask.bitmask_for_prefix(prefix, total).unwrap();
+            ((bm[id >> 5] >> (id & 31)) & 1) != 0
+        };
+        assert!(bit_at("", 34), "[THINK] must be allowed at start");
+        assert!(
+            bit_at("", 1000 + b'{' as usize),
+            "direct JSON must also be allowed"
+        );
+        assert!(
+            mask.bitmask_for_prefix("[THINK]reasoning", total).is_none(),
+            "inside [THINK] block must remain unconstrained until [/THINK]"
+        );
+        assert!(
+            bit_at("[THINK]reasoning[/THINK]{\"answer\":42}", 2),
+            "EOS must be allowed after valid JSON"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

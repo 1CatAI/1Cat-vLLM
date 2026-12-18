@@ -10,7 +10,7 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatDtype,
-    OnecatStream, Session,
+    OnecatStream, Session, device_query,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -23,9 +23,15 @@ use crate::{
     StepInput,
 };
 
-use super::m8_pack::{pack_m8_pair, pack_m8_single, pack_m8_triple};
+use super::m8_pack::{
+    MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes, has_static_m8, pack_m8_pair,
+    pack_m8_single, pack_m8_triple, pack_mistral5_static_m8_unchecked,
+};
 use super::prefill_lane::Mistral5PrefillLaneRunner;
-use super::types::{DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank};
+use super::types::{
+    DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank, StaticM8Dims,
+};
+use super::{comm_sync_vram_bounds, qpn8_qpn4_bytes};
 
 impl ModelRunner for Mistral5Rank {
     fn prepare_step(
@@ -539,90 +545,154 @@ impl ModelRunner for Mistral5Rank {
             .filter(|b| matches!(b.ffn, Mistral5FfnWeights::LatentMoE(_)))
             .count()
             + usize::from(sh.weights.mtp.is_some());
-        if per_layer_bytes == 0 || moe_count == 0 {
-            return Ok(());
-        }
-        // Deterministic across all TP ranks (exact VRAM already reserved in `buffers.rs`).
-        let gather_one = |moe: &Mistral5LatentMoEWeights| -> Result<()> {
-            if moe.down_rep_cache.get().is_some() {
-                return Ok(());
-            }
-            if let LinearWeight::Fp16 { weight, n, k } = moe.down_proj
-                && (n as usize) == latent_local
-                && (k as usize) == hidden
-            {
-                let dst = sess.alloc_buffer(per_layer_bytes)?;
-                ops_comm::all_gather(
-                    comm_ref,
-                    weight,
-                    DeviceMutPtr::from_buf(&dst),
-                    latent_local * hidden,
-                    OnecatDtype::ONECAT_DTYPE_FP16,
-                    stream,
-                )?;
-                let down_gate_shared_m8 = if let LinearWeight::Fp16 {
-                    weight: sw1_w,
-                    n: sw1_n,
-                    k: sw1_k,
-                } = moe.shared_w1
-                    && sw1_k == (hidden as i32)
+        if per_layer_bytes > 0 && moe_count > 0 {
+            // Deterministic across all TP ranks (exact VRAM already reserved in `buffers.rs`).
+            let gather_one = |moe: &Mistral5LatentMoEWeights| -> Result<()> {
+                if moe.down_rep_cache.get().is_some() {
+                    return Ok(());
+                }
+                if let LinearWeight::Fp16 { weight, n, k } = moe.down_proj
+                    && (n as usize) == latent_local
+                    && (k as usize) == hidden
                 {
-                    pack_m8_triple(
-                        sess,
-                        DevicePtr::from_buf(&dst),
-                        latent_dim as i32,
-                        moe.gate_weight,
-                        sh.num_experts,
-                        sw1_w,
-                        sw1_n,
-                        hidden as i32,
+                    let dst = sess.alloc_buffer(per_layer_bytes)?;
+                    ops_comm::all_gather(
+                        comm_ref,
+                        weight,
+                        DeviceMutPtr::from_buf(&dst),
+                        latent_local * hidden,
+                        OnecatDtype::ONECAT_DTYPE_FP16,
                         stream,
-                    )?
-                } else {
-                    None
-                };
-                let down_gate_m8 = if down_gate_shared_m8.is_none() {
-                    pack_m8_pair(
-                        sess,
-                        DevicePtr::from_buf(&dst),
-                        latent_dim as i32,
-                        moe.gate_weight,
-                        sh.num_experts,
-                        hidden as i32,
-                        stream,
-                    )?
-                } else {
-                    None
-                };
-                let rep_m8 = if down_gate_shared_m8.is_none() && down_gate_m8.is_none() {
-                    pack_m8_single(
-                        sess,
-                        DevicePtr::from_buf(&dst),
-                        latent_dim as i32,
-                        hidden as i32,
-                        stream,
-                    )?
-                } else {
-                    None
-                };
-                let _ = moe.down_rep_cache.set(DownProjRepCache {
-                    rep: dst,
-                    rep_m8,
-                    down_gate_m8,
-                    down_gate_shared_m8,
-                });
+                    )?;
+                    let down_gate_shared_m8 = if let LinearWeight::Fp16 {
+                        weight: sw1_w,
+                        n: sw1_n,
+                        k: sw1_k,
+                    } = moe.shared_w1
+                        && sw1_k == (hidden as i32)
+                    {
+                        pack_m8_triple(
+                            sess,
+                            DevicePtr::from_buf(&dst),
+                            latent_dim as i32,
+                            moe.gate_weight,
+                            sh.num_experts,
+                            sw1_w,
+                            sw1_n,
+                            hidden as i32,
+                            stream,
+                        )?
+                    } else {
+                        None
+                    };
+                    let down_gate_m8 = if down_gate_shared_m8.is_none() {
+                        pack_m8_pair(
+                            sess,
+                            DevicePtr::from_buf(&dst),
+                            latent_dim as i32,
+                            moe.gate_weight,
+                            sh.num_experts,
+                            hidden as i32,
+                            stream,
+                        )?
+                    } else {
+                        None
+                    };
+                    let rep_m8 = if down_gate_shared_m8.is_none() && down_gate_m8.is_none() {
+                        pack_m8_single(
+                            sess,
+                            DevicePtr::from_buf(&dst),
+                            latent_dim as i32,
+                            hidden as i32,
+                            stream,
+                        )?
+                    } else {
+                        None
+                    };
+                    let _ = moe.down_rep_cache.set(DownProjRepCache {
+                        rep: dst,
+                        rep_m8,
+                        down_gate_m8,
+                        down_gate_shared_m8,
+                    });
+                }
+                Ok(())
+            };
+            for block in &sh.weights.blocks {
+                if let Mistral5FfnWeights::LatentMoE(ref moe) = block.ffn {
+                    gather_one(moe)?;
+                }
             }
-            Ok(())
+            if let Some(ref mtp_w) = sh.weights.mtp {
+                gather_one(&mtp_w.moe)?;
+            }
+            ops_mem::stream_sync(stream)?;
+        }
+
+        // Cross-rank lockstep QPN8/QPN4 LM-head init (all TP ranks sync global min free VRAM).
+        const TWO_GIB: usize = 2 * 1024 * 1024 * 1024;
+        let (qpn8_b, qpn4_b) = if self.lm_head.is_active()
+            && self.lm_head.qpn8_target().is_none()
+            && self.shared.weights.lm_head_weight.as_fp16_ptr().is_some()
+        {
+            qpn8_qpn4_bytes(self.shared.weights.vocab_local, self.shared.ctx.hidden_size)
+        } else {
+            (0, 0)
         };
-        for block in &sh.weights.blocks {
-            if let Mistral5FfnWeights::LatentMoE(ref moe) = block.ffn {
-                gather_one(moe)?;
-            }
+        let live_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+        let [min_pre, min_live, max_q8, max_q4_tot, max_floor] = comm_sync_vram_bounds(
+            sess,
+            Some(comm_ref),
+            tp,
+            [
+                self.pre_kv_free_bytes,
+                live_free,
+                qpn8_b,
+                qpn8_b.saturating_add(qpn4_b),
+                self.warmup_floor_bytes,
+            ],
+            stream,
+        )?;
+        if qpn8_b > 0
+            && min_pre >= max_q8.saturating_add(TWO_GIB)
+            && min_live >= max_q8.saturating_add(max_floor)
+        {
+            let enable_qpn4 = qpn4_b > 0
+                && min_pre >= max_q4_tot.saturating_add(TWO_GIB)
+                && min_live >= max_q4_tot.saturating_add(max_floor);
+            self.lm_head
+                .init_qpn8_qpn4_heads(sess, enable_qpn4, stream)?;
+            ops_mem::stream_sync(stream)?;
         }
-        if let Some(ref mtp_w) = sh.weights.mtp {
-            gather_one(&mtp_w.moe)?;
+
+        // Cross-rank lockstep static M8 weight packing (all TP ranks sync global min free VRAM).
+        let m8_dims = StaticM8Dims::from_shared(&self.shared);
+        let m8_est = if has_static_m8(&self.shared.weights) {
+            0
+        } else {
+            estimate_static_m8_bytes(&self.shared.weights, m8_dims)
+        };
+        let live_after_qpn = device_query(sess.device_id())?.free_vram_bytes as usize;
+        let [min_pre_m8, min_live_m8, max_est_m8, _, max_floor_m8] = comm_sync_vram_bounds(
+            sess,
+            Some(comm_ref),
+            tp,
+            [
+                self.pre_kv_free_bytes,
+                live_after_qpn,
+                m8_est,
+                0,
+                self.warmup_floor_bytes,
+            ],
+            stream,
+        )?;
+        if max_est_m8 > 0
+            && min_pre_m8 >= max_est_m8.saturating_add(MIN_FREE_AFTER_STATIC_M8)
+            && min_live_m8 >= max_est_m8.saturating_add(max_floor_m8)
+            && let Some(shared_mut) = Arc::get_mut(&mut self.shared)
+        {
+            pack_mistral5_static_m8_unchecked(sess, &mut shared_mut.weights, m8_dims, stream)?;
         }
-        ops_mem::stream_sync(stream)?;
         Ok(())
     }
 

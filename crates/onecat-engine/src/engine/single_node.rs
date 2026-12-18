@@ -585,10 +585,17 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     pending_emissions.extend(deferred);
                     (cs, sync)
                 };
-                if !cur.on_primary && commit_stats.finished_seqs > 0 && lane_pool.is_some() {
-                    // If a sequence finished on `main_restricted` while an overlapped MTP_SYNC_GRAPH
-                    // is still reading/writing its KV blocks on GPU, force a main-stream drain
-                    // before the Prefill Lane can allocate those freshly-freed blocks.
+                if !cur.on_primary
+                    && lane_pool.is_some()
+                    && (commit_stats.finished_seqs > 0
+                        || commit_stats.rolled_back_kv_blocks
+                        || commit_stats.freed_gdn_slots)
+                {
+                    // If a sequence finished, rolled back KV blocks, or recycled physical GDN/GDP
+                    // slots on `main_restricted` while an overlapped `MTP_SYNC_GRAPH` (or
+                    // stochastic `MtpSync`) may still be reading/writing them on GPU, force a
+                    // main-stream drain before the Prefill Lane can allocate those freshly-freed
+                    // resources onto `part_restricted`.
                     main_dirty.mark(true);
                 }
                 if let Some(sync_input) = maybe_sync {
