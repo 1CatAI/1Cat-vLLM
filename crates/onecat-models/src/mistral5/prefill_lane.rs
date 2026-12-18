@@ -17,14 +17,13 @@ use crate::blocks::{StepDeviceStaging, StepStagingConfig};
 use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
 
 use super::buffers::alloc_mistral5_scratch;
-use super::mtp::{MtpStepArgs, MtpStepScratch};
+use super::mtp::MtpStepArgs;
 use super::types::{Mistral5ExecView, Mistral5Scratch, Mistral5Shared};
 
 struct Mistral5LaneMtpScratch {
     d_tokens: DeviceBuffer,
     d_eh_cat: DeviceBuffer,
     d_x: DeviceBuffer,
-    d_res: DeviceBuffer,
 }
 
 impl Mistral5LaneMtpScratch {
@@ -38,7 +37,6 @@ impl Mistral5LaneMtpScratch {
             d_tokens: sess.alloc_zeroed(max_tokens * 4, stream)?,
             d_eh_cat: sess.alloc_buffer(max_tokens * 2 * hidden_size * 2)?,
             d_x: sess.alloc_buffer(max_tokens * hidden_size * 2)?,
-            d_res: sess.alloc_buffer(max_tokens * hidden_size * 2)?,
         })
     }
 }
@@ -228,13 +226,14 @@ impl PrefillLaneRunner for Mistral5PrefillLaneRunner {
                     dims.max_blocks_per_seq,
                 ),
             };
-            let sc_ref = MtpStepScratch {
-                d_eh_cat: &mtp_sc.d_eh_cat,
-                d_x: &mtp_sc.d_x,
-                d_res: &mtp_sc.d_res,
-            };
-            self.exec_view()
-                .forward_mtp_step(sess, comm, &step_args, &sc_ref, stream)?;
+            self.exec_view().forward_mtp_kv_only(
+                sess,
+                comm,
+                &step_args,
+                &mtp_sc.d_eh_cat,
+                &mtp_sc.d_x,
+                stream,
+            )?;
         }
 
         // 6. Save post-forward GDP prefix checkpoints into exclusive prefix slots on lane stream.

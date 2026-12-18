@@ -80,16 +80,19 @@ __device__ __forceinline__ float gdp_compute_decay_mul(
 // is 100% race-free and lmem == 0B.
 // ============================================================================
 
+// Omits __restrict__ and __ldg on qkv_raw/qkv_conv_scratch so in-place
+// aliasing (qkv_conv_scratch == qkv_raw when qkv_row_stride == conv_dim) is
+// 100% UB-free.
 template <int32_t kBlock>
 __global__ __launch_bounds__(kBlock, (kBlock == 32) ? 16 : ((kBlock == 64) ? 8 : 4))
 void gdp_conv1d_k4_seq_kernel(
-    const __half* __restrict__ qkv_raw,
+    const __half* qkv_raw,
     const __half* __restrict__ conv_weight,
     const __half* __restrict__ conv_bias, __half* __restrict__ conv_state,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ out_state_slots,
     const int32_t* __restrict__ query_start_loc,
-    __half* __restrict__ qkv_conv_scratch, int32_t num_seqs, int32_t conv_dim,
+    __half* qkv_conv_scratch, int32_t num_seqs, int32_t conv_dim,
     int32_t qkv_row_stride, int32_t num_c_blocks, bool cw_aligned8) {
   const int32_t linear_cta = static_cast<int32_t>(blockIdx.x);
   const int32_t c_block = linear_cta % num_c_blocks;
@@ -135,7 +138,7 @@ void gdp_conv1d_k4_seq_kernel(
 
   for (int32_t t = bos; t < eos; ++t) {
     const int64_t tok = static_cast<int64_t>(t);
-    const __half xh = __ldg(qkv_raw + tok * qkv_row_stride + c);
+    const __half xh = qkv_raw[tok * qkv_row_stride + c];
     const float x = __half2float(xh);
     const float acc = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(x, w3, cb))));
     const float y = silu_f32(acc);

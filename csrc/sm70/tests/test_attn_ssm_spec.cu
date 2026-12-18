@@ -6810,6 +6810,154 @@ bool test_dcp_token_sparse_mqa_d256(OnecatSession sess, OnecatStream st) {
   return true;
 }
 
+// ============================================================================
+// Test 18: Sampler Edge-Case Temperatures (+Inf with -Inf Grammar Mask, NaN,
+//          Subnormal 1e-42f) & Rejection Sampler Scalar draft_probs Guard
+// ============================================================================
+
+bool test_sampler_edge_temps_and_rejection_guard(OnecatSession sess,
+                                                 OnecatStream st) {
+  std::printf(
+      "[RUN ] Test 18: sampler edge temps (+Inf/-Inf mask, NaN, 1e-42f) & "
+      "rejection draft_probs guard\n");
+  constexpr int32_t kV = 256;
+  constexpr int32_t kTopLp = 4;
+  const int32_t allowed[4] = {17, 42, 99, 200};
+  const float inf_f = std::numeric_limits<float>::infinity();
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const uint16_t neg_inf_h_bits = 0xFC00u;
+  __half neg_inf_h{};
+  std::memcpy(&neg_inf_h, &neg_inf_h_bits, sizeof(neg_inf_h));
+
+  // Part A: temp = +Inf with -Inf grammar mask (both FP16 & FP32) never emits masked token 0.
+  for (bool is_fp32 : {false, true}) {
+    constexpr int32_t kB = 4;
+    std::vector<float> h_f32(static_cast<size_t>(kB) * kV, -inf_f);
+    std::vector<__half> h_f16(static_cast<size_t>(kB) * kV, neg_inf_h);
+    for (int32_t b = 0; b < kB; ++b) {
+      for (int i = 0; i < 4; ++i) {
+        const float lv = 1.0f + 0.5f * static_cast<float>(i);
+        h_f32[static_cast<size_t>(b) * kV + allowed[i]] = lv;
+        h_f16[static_cast<size_t>(b) * kV + allowed[i]] = __float2half_rn(lv);
+      }
+    }
+    std::vector<float> h_temps(kB, inf_f);
+    DevBuf<float> d_lf32(sess, h_f32.size());
+    DevBuf<__half> d_lf16(sess, h_f16.size());
+    DevBuf<float> d_t(sess, kB), d_lp(sess, kB), d_tlpv(sess, kB * kTopLp);
+    DevBuf<int32_t> d_out(sess, kB), d_tlpi(sess, kB * kTopLp);
+    CHECK_TRUE(d_lf32.upload(h_f32, st) && d_lf16.upload(h_f16, st) &&
+                   d_t.upload(h_temps, st),
+               "upload +Inf temp sampler inputs");
+
+    for (uint64_t step = 0; step < 16; ++step) {
+      OnecatSampleDesc sd{};
+      sd.logits = is_fp32 ? static_cast<const void*>(d_lf32.ptr)
+                          : static_cast<const void*>(d_lf16.ptr);
+      sd.out_token_ids = d_out.ptr;
+      sd.temperatures = d_t.ptr;
+      sd.out_token_logprobs = d_lp.ptr;
+      sd.out_top_logprob_vals = d_tlpv.ptr;
+      sd.out_top_logprob_ids = d_tlpi.ptr;
+      sd.seed = 0x51A5EEDULL;
+      sd.step_offset = step;
+      sd.batch_size = kB;
+      sd.vocab_size = kV;
+      sd.top_logprobs_n = kTopLp;
+      sd.logits_fp32 = is_fp32;
+      CHECK_OK(onecat_sample_tokens(&sd, st));
+
+      std::vector<int32_t> got_tok, got_tlpi;
+      std::vector<float> got_lp, got_tlpv;
+      CHECK_TRUE(d_out.download(got_tok, st) && d_lp.download(got_lp, st) &&
+                     d_tlpv.download(got_tlpv, st) &&
+                     d_tlpi.download(got_tlpi, st),
+                 "download +Inf temp sampler outputs");
+      const float exp_lp = -std::log(4.0f);
+      for (int32_t b = 0; b < kB; ++b) {
+        const bool in_allowed =
+            (got_tok[b] == allowed[0] || got_tok[b] == allowed[1] ||
+             got_tok[b] == allowed[2] || got_tok[b] == allowed[3]);
+        CHECK_TRUE(in_allowed,
+                   "temp=+Inf with -Inf grammar mask must never emit masked token 0");
+        CHECK_TRUE(std::isfinite(got_lp[b]) &&
+                       std::fabs(got_lp[b] - exp_lp) < 1e-3f,
+                   "temp=+Inf logprob must equal -log(N_unmasked)");
+      }
+      for (float v : got_tlpv) {
+        CHECK_TRUE(!std::isnan(v), "temp=+Inf top_logprobs must not contain NaN");
+      }
+    }
+
+    // Part B: temp = NaN and subnormal temp = 1e-42f cleanly use greedy path with finite logprobs.
+    constexpr int32_t kB2 = 2;
+    std::vector<float> h2_f32(static_cast<size_t>(kB2) * kV, -2.0f);
+    std::vector<__half> h2_f16(static_cast<size_t>(kB2) * kV,
+                               __float2half_rn(-2.0f));
+    h2_f32[0] = -inf_f;
+    h2_f16[0] = neg_inf_h;
+    h2_f32[73] = 6.0f;
+    h2_f16[73] = __float2half_rn(6.0f);
+    h2_f32[kV + 0] = -inf_f;
+    h2_f16[kV + 0] = neg_inf_h;
+    h2_f32[kV + 129] = 6.0f;
+    h2_f16[kV + 129] = __float2half_rn(6.0f);
+
+    std::vector<float> h2_t = {nan_f, 1e-42f};
+    DevBuf<float> d2_f32(sess, h2_f32.size()), d2_t(sess, kB2), d2_lp(sess, kB2);
+    DevBuf<__half> d2_f16(sess, h2_f16.size());
+    DevBuf<int32_t> d2_out(sess, kB2);
+    CHECK_TRUE(d2_f32.upload(h2_f32, st) && d2_f16.upload(h2_f16, st) &&
+                   d2_t.upload(h2_t, st),
+               "upload NaN/subnormal temp inputs");
+    OnecatSampleDesc sd2{};
+    sd2.logits = is_fp32 ? static_cast<const void*>(d2_f32.ptr)
+                         : static_cast<const void*>(d2_f16.ptr);
+    sd2.out_token_ids = d2_out.ptr;
+    sd2.temperatures = d2_t.ptr;
+    sd2.out_token_logprobs = d2_lp.ptr;
+    sd2.seed = 42ULL;
+    sd2.step_offset = 1ULL;
+    sd2.batch_size = kB2;
+    sd2.vocab_size = kV;
+    sd2.logits_fp32 = is_fp32;
+    CHECK_OK(onecat_sample_tokens(&sd2, st));
+
+    std::vector<int32_t> got_tok2;
+    std::vector<float> got_lp2;
+    CHECK_TRUE(d2_out.download(got_tok2, st) && d2_lp.download(got_lp2, st),
+               "download NaN/subnormal temp outputs");
+    CHECK_TRUE(got_tok2[0] == 73 && std::isfinite(got_lp2[0]),
+               "temp=NaN must fall back to greedy with finite logprob");
+    CHECK_TRUE(got_tok2[1] == 129 && std::isfinite(got_lp2[1]),
+               "subnormal temp=1e-42f must fall back to greedy with finite logprob");
+  }
+
+  // Part C: onecat_spec_rejection_sample_topk rejects biased scalar draft_probs != NULL.
+  {
+    DevBuf<uint32_t> d_pk(sess, 16);
+    DevBuf<int32_t> d_dr(sess, 1), d_ac(sess, 1), d_at(sess, 2);
+    DevBuf<float> d_dp(sess, 1);
+    OnecatSpecRejectionTopkDesc rd{};
+    rd.gathered_packed = d_pk.ptr;
+    rd.draft_tokens = d_dr.ptr;
+    rd.draft_probs = d_dp.ptr;
+    rd.out_accepted_counts = d_ac.ptr;
+    rd.out_accepted_tokens = d_at.ptr;
+    rd.tp_size = 1;
+    rd.num_seqs = 1;
+    rd.verify_k = 2;
+    rd.k = 4;
+    CHECK_TRUE(onecat_spec_rejection_sample_topk(&rd, st) ==
+                   ONECAT_ERR_UNSUPPORTED,
+               "spec_rejection_sample_topk must reject non-null scalar draft_probs");
+  }
+  std::printf(
+      "       [PASS] sampler edge temps (+Inf/-Inf mask, NaN, 1e-42f) & "
+      "rejection guard\n");
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6854,6 +7002,7 @@ int main(int argc, char** argv) {
     ok &= test_seeds_minp_and_full_vocab_logprobs(sess, st);
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
+    ok &= test_sampler_edge_temps_and_rejection_guard(sess, st);
   }
 
   onecat_session_destroy(sess);

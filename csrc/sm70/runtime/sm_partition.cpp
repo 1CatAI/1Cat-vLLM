@@ -165,6 +165,7 @@ struct OnecatSmPartitionImpl {
       return;
     }
     onecat::detail::ScopedDevice sd(info.device_id);
+    onecat::detail::free_mla_topk_mcta_scratch(stream_wrapper);
     if (info.green_ctx_active) {
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
       const DriverApi& drv = get_driver_api();
@@ -321,6 +322,11 @@ OnecatStatus onecat_sm_partition_create(OnecatSession sess,
                                                 cudaStreamNonBlocking));
     impl->stream_wrapper.device_id = device_id;
     impl->stream_wrapper.owned = false;
+    OnecatStatus scratch_st =
+        onecat::detail::alloc_mla_topk_mcta_scratch(impl->stream_wrapper);
+    if (scratch_st != ONECAT_OK) {
+      return scratch_st;
+    }
     impl->info.granted_sms = static_cast<int32_t>(total_sms);
     impl->info.green_ctx_active = false;
     *out_part = impl.release();
@@ -424,6 +430,11 @@ OnecatStatus onecat_sm_partition_create(OnecatSession sess,
   impl->stream_wrapper.stream = reinterpret_cast<cudaStream_t>(cu_stream);
   impl->stream_wrapper.device_id = device_id;
   impl->stream_wrapper.owned = false;
+  OnecatStatus scratch_st =
+      onecat::detail::alloc_mla_topk_mcta_scratch(impl->stream_wrapper);
+  if (scratch_st != ONECAT_OK) {
+    return scratch_st;
+  }
   impl->info.granted_sms = granted;
 
   *out_part = impl.release();
@@ -584,6 +595,11 @@ OnecatStatus onecat_sm_partition_create_pair(OnecatSession sess,
     out->stream_wrapper.stream = reinterpret_cast<cudaStream_t>(cu_stream);
     out->stream_wrapper.device_id = device_id;
     out->stream_wrapper.owned = false;
+    OnecatStatus scratch_st =
+        onecat::detail::alloc_mla_topk_mcta_scratch(out->stream_wrapper);
+    if (scratch_st != ONECAT_OK) {
+      return scratch_st;
+    }
     out->info.granted_sms = static_cast<int32_t>(res->sm.smCount);
     return ONECAT_OK;
   };

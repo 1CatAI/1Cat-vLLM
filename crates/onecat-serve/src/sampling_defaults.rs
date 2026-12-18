@@ -316,7 +316,8 @@ impl DefaultSamplingConfig {
         Self::family_fallback(arch_hint)
     }
 
-    /// Official defaults when a checkpoint omits `generation_config.json` (DeepSeek-V4.1: T=1.0, top_p=1.0).
+    /// Official defaults when a checkpoint omits `generation_config.json`
+    /// (DeepSeek-V4.1: T=1.0, top_p=1.0; Mistral 5: T=1.0, top_p=1.0, min_p=0.005).
     pub fn family_fallback(arch_hint: &str) -> Self {
         let low = arch_hint.to_ascii_lowercase();
         if low.contains("deepseek_v4") || low.contains("deepseek-v4") || low.contains("deepseekv4")
@@ -324,6 +325,17 @@ impl DefaultSamplingConfig {
             Self {
                 temperature: Some(1.0),
                 top_p: Some(1.0),
+                ..Self::default()
+            }
+        } else if low.contains("mistral5")
+            || low.contains("mistral-5")
+            || low.contains("mistral_5")
+            || low.contains("nemochonk")
+        {
+            Self {
+                temperature: Some(1.0),
+                top_p: Some(1.0),
+                min_p: Some(0.005),
                 ..Self::default()
             }
         } else {

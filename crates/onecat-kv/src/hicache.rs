@@ -81,6 +81,7 @@ impl PrefixL2Match {
 #[derive(Debug, Clone)]
 struct L2BlockEntry {
     slot_id: usize,
+    pub dcp_shard: u8,
     kv_bytes: usize,
     gdn_snapshot_slot: Option<usize>,
     gdn_payload: Option<Vec<u8>>,
@@ -108,6 +109,7 @@ pub struct L2HostHiCache {
     max_bytes: usize,
     bytes_per_block: usize,
     max_slots: usize,
+    dcp_size: usize,
     next_slot_id: usize,
     free_slots: VecDeque<usize>,
     entries: HashMap<u64, L2BlockEntry>,
@@ -134,6 +136,7 @@ impl L2HostHiCache {
             max_bytes,
             bytes_per_block: bpb,
             max_slots,
+            dcp_size: 1,
             next_slot_id: 0,
             free_slots: VecDeque::new(),
             entries: HashMap::new(),
@@ -152,6 +155,25 @@ impl L2HostHiCache {
     /// Creates an L2 host HiCache using the default 4 GiB CPU RAM budget.
     pub fn with_default_budget(bytes_per_block: usize) -> Self {
         Self::new(DEFAULT_HICACHE_MAX_BYTES, bytes_per_block)
+    }
+
+    /// Configures DCP shard parity tracking (`dcp_size > 1`) so evicted L2 entries record their
+    /// owning DCP rank (`src_block_id % dcp_size`).
+    #[inline]
+    pub fn with_dcp_size(mut self, dcp_size: usize) -> Self {
+        self.dcp_size = dcp_size.max(1);
+        self
+    }
+
+    /// Updates the DCP shard count used when recording newly evicted L2 blocks.
+    #[inline]
+    pub fn set_dcp_size(&mut self, dcp_size: usize) {
+        self.dcp_size = dcp_size.max(1);
+    }
+
+    #[inline]
+    pub fn dcp_size(&self) -> usize {
+        self.dcp_size
     }
 
     #[inline]
@@ -223,6 +245,11 @@ impl L2HostHiCache {
     }
 
     #[inline]
+    pub fn dcp_shard_of(&self, block_hash: u64) -> Option<u8> {
+        self.entries.get(&block_hash).map(|e| e.dcp_shard)
+    }
+
+    #[inline]
     pub fn has_gdn_snapshot(&self, block_hash: u64) -> bool {
         self.entries
             .get(&block_hash)
@@ -275,6 +302,12 @@ impl L2HostHiCache {
             return None;
         }
 
+        let dcp_shard = if self.dcp_size > 1 {
+            (l1_block_id % self.dcp_size) as u8
+        } else {
+            0
+        };
+
         if let Some((old_bytes, had_gdn_slot)) = self
             .entries
             .get(&block_hash)
@@ -300,6 +333,9 @@ impl L2HostHiCache {
                 entry.last_tick = tick;
                 if needs_gdn_dma {
                     entry.gdn_snapshot_slot = gdn_snapshot_slot;
+                    if l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK {
+                        entry.dcp_shard = dcp_shard;
+                    }
                 }
                 if gdn_payload.is_some() {
                     entry.gdn_payload = gdn_payload;
@@ -335,6 +371,7 @@ impl L2HostHiCache {
             block_hash,
             L2BlockEntry {
                 slot_id,
+                dcp_shard,
                 kv_bytes: self.bytes_per_block,
                 gdn_snapshot_slot,
                 gdn_payload,

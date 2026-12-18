@@ -406,8 +406,10 @@ impl ChatTemplateRenderer {
                 map.insert(k.clone(), v.clone());
             }
         }
-        if self.fallback_family == TemplateFamily::Inkling2
-            && map.get("enable_thinking") == Some(&Value::Bool(false))
+        if matches!(
+            self.fallback_family,
+            TemplateFamily::Inkling2 | TemplateFamily::Mistral5
+        ) && map.get("enable_thinking") == Some(&Value::Bool(false))
         {
             map.insert("reasoning_effort".to_string(), Value::String("none".into()));
         }

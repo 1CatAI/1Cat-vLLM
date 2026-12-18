@@ -120,6 +120,9 @@ impl PagedKvPool {
         }
         self.dcp_size = dcp_size;
         self.free_unhashed_shards = shards;
+        if let Some(ref mut l2) = self.hicache {
+            l2.set_dcp_size(dcp_size);
+        }
         self
     }
 
@@ -604,12 +607,12 @@ impl PagedKvPool {
     /// Rolls back `seq_id`'s committed KV length to `new_len` (for example after a partial
     /// MTP/DFlash2 speculative accept where trailing draft KV slots were rejected), releasing
     /// any unhashed trailing physical blocks past `div_ceil(new_len, block_size)` back to the
-    /// free list while keeping RadixTree invariants intact.
-    pub fn rollback_seq_len(&mut self, seq_id: u64, new_len: usize) {
+    /// free list while keeping RadixTree invariants intact. Returns the number of freed blocks.
+    pub fn rollback_seq_len(&mut self, seq_id: u64, new_len: usize) -> usize {
         let mut freed_blocks = Vec::new();
         if let Some(seq) = self.seqs.get_mut(&seq_id) {
             if new_len >= seq.committed_len {
-                return;
+                return 0;
             }
             let min_locked_len = seq.hashed_blocks * self.block_size;
             let clamped_len = new_len.max(min_locked_len);
@@ -619,9 +622,11 @@ impl PagedKvPool {
             }
             seq.committed_len = clamped_len;
         }
+        let freed = freed_blocks.len();
         for phys_id in freed_blocks {
             self.release_block(phys_id);
         }
+        freed
     }
 
     /// Registers newly completed full text blocks of `seq_id` into the compressed RadixTree.
@@ -795,6 +800,34 @@ impl PagedKvPool {
         debug_assert!(blk.ref_count == 0 && !blk.in_radix);
         blk.ref_count = 1;
         Some(id)
+    }
+
+    /// Allocates a physical KV block strictly on DCP shard `shard % dcp_size`.
+    ///
+    /// Never falls back to a different DCP shard: if `free_unhashed_shards[shard]` is empty,
+    /// verifies that at least one unpinned RadixCache block exists on `shard` before evicting LRU
+    /// leaf blocks until `shard` yields a block, returning `None` cleanly when `shard` is pinned.
+    pub(crate) fn alloc_block_for_dcp_shard(&mut self, shard: usize) -> Option<usize> {
+        let dcp = self.dcp_size.max(1);
+        let shard = shard % dcp;
+        if let Some(id) = self.take_from_unhashed_shard(shard) {
+            return Some(id as usize);
+        }
+        if self.radix.evictable_blocks() == 0 {
+            return None;
+        }
+        let has_evictable_on_shard = (shard..self.blocks.len())
+            .step_by(dcp)
+            .any(|id| self.blocks[id].in_radix && self.blocks[id].ref_count == 0);
+        if !has_evictable_on_shard {
+            return None;
+        }
+        while self.free_unhashed_shards[shard].is_empty() {
+            if !self.evict_one_radix_to_unhashed() {
+                break;
+            }
+        }
+        self.take_from_unhashed_shard(shard).map(|id| id as usize)
     }
 
     pub(crate) fn alloc_block_for_logical(&mut self, logical_block_idx: usize) -> Result<i32> {

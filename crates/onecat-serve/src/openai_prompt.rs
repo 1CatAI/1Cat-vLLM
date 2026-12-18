@@ -165,7 +165,10 @@ pub(crate) fn prepare_chat_prompt(
         input.chat_template_kwargs.as_ref(),
     );
     let parse_reasoning = enable_thinking != Some(false)
-        || matches!(parser_family, ParserFamily::Gemma4 | ParserFamily::Inkling2);
+        || matches!(
+            parser_family,
+            ParserFamily::Gemma4 | ParserFamily::Inkling2 | ParserFamily::Mistral5
+        );
     let rendered = chat_renderer.render(
         &tmpl_msgs,
         &RenderOptions {

@@ -402,29 +402,37 @@ OnecatStatus onecat_attn_dcp_lse_combine(const OnecatDcpLseCombineDesc* desc,
             : reinterpret_cast<const float*>(
                   reinterpret_cast<const uint8_t*>(desc->lse_partials) +
                   lse_stride);
-    if (use_1warp) {
-      if (has_gate) {
-        dcp_lse_combine2_vec8_kernel<true, 1><<<grid, block, 0, cu_stream>>>(
-            o0, l0, o1, l1, gate_ptr, dst_ptr, total_rows, desc->head_dim);
+    const bool vec2_ok =
+        ((reinterpret_cast<uintptr_t>(o0) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(o1) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_ptr) & 15u) == 0u) &&
+        (!has_gate || ((reinterpret_cast<uintptr_t>(gate_ptr) & 15u) == 0u));
+    if (vec2_ok) {
+      if (use_1warp) {
+        if (has_gate) {
+          dcp_lse_combine2_vec8_kernel<true, 1><<<grid, block, 0, cu_stream>>>(
+              o0, l0, o1, l1, gate_ptr, dst_ptr, total_rows, desc->head_dim);
+        } else {
+          dcp_lse_combine2_vec8_kernel<false, 1><<<grid, block, 0, cu_stream>>>(
+              o0, l0, o1, l1, nullptr, dst_ptr, total_rows, desc->head_dim);
+        }
       } else {
-        dcp_lse_combine2_vec8_kernel<false, 1><<<grid, block, 0, cu_stream>>>(
-            o0, l0, o1, l1, nullptr, dst_ptr, total_rows, desc->head_dim);
+        if (has_gate) {
+          dcp_lse_combine2_vec8_kernel<true, 4><<<grid, block, 0, cu_stream>>>(
+              o0, l0, o1, l1, gate_ptr, dst_ptr, total_rows, desc->head_dim);
+        } else {
+          dcp_lse_combine2_vec8_kernel<false, 4><<<grid, block, 0, cu_stream>>>(
+              o0, l0, o1, l1, nullptr, dst_ptr, total_rows, desc->head_dim);
+        }
       }
-    } else {
-      if (has_gate) {
-        dcp_lse_combine2_vec8_kernel<true, 4><<<grid, block, 0, cu_stream>>>(
-            o0, l0, o1, l1, gate_ptr, dst_ptr, total_rows, desc->head_dim);
-      } else {
-        dcp_lse_combine2_vec8_kernel<false, 4><<<grid, block, 0, cu_stream>>>(
-            o0, l0, o1, l1, nullptr, dst_ptr, total_rows, desc->head_dim);
-      }
+      return check_kernel_launch("onecat_attn_dcp_lse_combine(2-shard)");
     }
-    return check_kernel_launch("onecat_attn_dcp_lse_combine(2-shard)");
   }
 
   if (desc->peer_out_base != nullptr) {
     onecat::detail::set_last_error(
-        "onecat_attn_dcp_lse_combine: peer_out_base requires num_shards == 2 and head_dim % 8 == 0");
+        "onecat_attn_dcp_lse_combine: peer_out_base requires num_shards == 2, "
+        "head_dim % 8 == 0, and 16-byte alignment");
     return ONECAT_ERR_INVALID_ARG;
   }
 

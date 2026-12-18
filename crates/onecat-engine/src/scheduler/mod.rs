@@ -229,6 +229,10 @@ pub struct StepCommitStats {
     pub mtp_accepted_tokens: usize,
     /// Raw verified speculative tokens (`j + 1` per round) before end-of-sequence/budget truncation.
     pub mtp_verified_tokens: usize,
+    /// True when `rollback_seq_len` freed >= 1 physical KV block during an MTP round commit.
+    pub rolled_back_kv_blocks: bool,
+    /// True when >= 1 physical GDN/GDP slot was returned to `free_gdn_slots` during commit.
+    pub freed_gdn_slots: bool,
 }
 
 pub struct ContinuousScheduler {

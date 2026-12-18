@@ -510,15 +510,12 @@ pub(crate) fn resolve_spec(
         }
         ModelFamily::Mistral5 => {
             if drafter.has_dflash2 {
-                let mode = spec_mode_label(config, model_cfg, k);
                 (
-                    AccelDecision::active(
-                        SpecAccelPolicy::DFlash2Parallel,
-                        format!(
-                            "DFlash2-{k} ({mode}) parallel block draft + {n_layers}L Mistral5 verify"
-                        ),
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "Mistral 5 uses built-in MTP3 and does not yet support external DFlash2 drafters",
                     ),
-                    k,
+                    0,
                 )
             } else if drafter.has_mtp {
                 let max_depth = if model_cfg.mtp_depth > 0 {
@@ -541,7 +538,7 @@ pub(crate) fn resolve_spec(
                 (
                     AccelDecision::fallback(
                         SpecAccelPolicy::None,
-                        "no DFlash2 or MTP drafter weights present in model/pack",
+                        "no built-in MTP drafter weights present in model/pack",
                     ),
                     0,
                 )

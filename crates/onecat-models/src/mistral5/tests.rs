@@ -2,14 +2,17 @@
 // 1Cat-vLLM 2.3.0 — Unit tests for Mistral 5 (NemoChonk) block topology & DCP/KV sizing math.
 
 use onecat_ops::OnecatKvCodec;
-use onecat_plan::KvCodecKind;
+use onecat_plan::{KvCodecKind, ModelConfig};
+use serde_json::json;
 
 use super::buffers::{
     DsaKvLayoutArgs, compute_dsa_kv_block_layout, compute_idx_score_stride,
     dcp_virtual_to_phys_block, dsa_kv_per_block_bytes, resolve_dsa_kv_codec,
 };
+use super::dsa::resolve_idx_active_stride_and_chunk;
 use super::m8_pack::pick_m8_geom;
 use super::types::build_mistral5_blocks;
+use super::{qpn8_qpn4_bytes, validate_mistral5_config};
 
 const OFFICIAL_NEMOCHONK_PATTERN: &str =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
@@ -252,23 +255,91 @@ fn dcp_ownership_and_idx_score_stride_invariants() {
         assert_eq!(dcp_virtual_to_phys_block(usable + 7, usable, dcp, r), None);
     }
 
-    // `idx_score_stride` is 64-aligned, >= local share + skew headroom, and <= graph_max_kv_len.
+    // `idx_score_stride` is 64-aligned, full-width up to 256K, and `resolve_idx_active_stride_and_chunk`
+    // guarantees ZERO silent truncation (`active_stride >= max_comp_len`) under 100% DCP skew up to 1M.
+    const IDX_CHUNK_ROWS: usize = 64;
     for (max_kv, dcp_sz) in [
         (4096, 1),
         (4096, 4),
+        (16_384, 4),
+        (32_768, 4),
         (131_072, 4),
-        (1_048_576, 4),
+        (262_144, 4),
         (262_144, 8),
+        (524_288, 4),
+        (1_048_576, 4),
+        (1_048_576, 8),
     ] {
         let stride = compute_idx_score_stride(max_kv, dcp_sz);
         assert_eq!(stride % 64, 0);
         assert!(stride <= max_kv);
-        if dcp_sz == 1 {
+        if dcp_sz == 1 || max_kv <= 262_144 {
             assert_eq!(stride, max_kv);
         } else {
-            assert!(stride >= max_kv / dcp_sz);
+            assert!(stride >= 262_144 && stride >= max_kv / dcp_sz);
+        }
+        let buf_elems = IDX_CHUNK_ROWS * stride;
+        for probe_len in [1usize, 65, 16_385, max_kv / 2, max_kv] {
+            let (active, chunk) =
+                resolve_idx_active_stride_and_chunk(probe_len, 16, buf_elems, IDX_CHUNK_ROWS);
+            assert!(
+                active >= probe_len,
+                "truncation for max_kv={max_kv} dcp={dcp_sz} probe={probe_len}: active={active}"
+            );
+            assert_eq!(active % 8, 0, "mcta_vec_ok requires 8-aligned score_stride");
+            assert!((1..=IDX_CHUNK_ROWS).contains(&chunk));
+            assert!(chunk * active <= buf_elems);
         }
     }
+}
+
+#[test]
+fn validate_mistral5_config_requires_mqa1_kv_heads() {
+    let mut cfg = ModelConfig::from_json_value(&json!({
+        "architectures": ["Mistral5ForConditionalGeneration"],
+        "model_type": "mistral5",
+        "vocab_size": 262144,
+        "hidden_size": 3072,
+        "intermediate_size": 12288,
+        "num_hidden_layers": 72,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 1,
+        "head_dim": 256,
+        "max_position_embeddings": 1048576,
+        "partial_rotary_factor": 0.0,
+        "hybrid_layer_pattern": OFFICIAL_NEMOCHONK_PATTERN,
+        "linear_num_key_heads": 24,
+        "linear_num_value_heads": 24,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 64,
+        "linear_conv_kernel_dim": 4,
+        "gdp_householder_rank": 3,
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "moe_intermediate_size": 4096,
+        "shared_expert_intermediate_size": 4096,
+        "moe_latent_dim": 768
+    }))
+    .unwrap();
+
+    assert_eq!(validate_mistral5_config(&cfg, 4, 0).unwrap().len(), 40);
+    for bad_kv in [0usize, 2, 4, 8] {
+        cfg.num_key_value_heads = bad_kv;
+        let err = validate_mistral5_config(&cfg, 4, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("MQA-1"),
+            "expected MQA-1 error for kv={bad_kv}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn qpn8_qpn4_bytes_match_lm_head_quant_layout() {
+    assert_eq!(qpn8_qpn4_bytes(0, 3072), (0, 0));
+    assert_eq!(qpn8_qpn4_bytes(65_536, 100), (0, 0));
+    let (q8, q4) = qpn8_qpn4_bytes(65_536, 3072);
+    assert_eq!(q8, 65_536 * 3072 + (3072 / 128) * 65_536 * 2);
+    assert_eq!(q4, (65_536 * 3072) / 2 + (3072 / 64) * 65_536 * 2);
 }
 
 #[test]

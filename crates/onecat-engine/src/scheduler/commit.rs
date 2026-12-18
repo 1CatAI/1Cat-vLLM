@@ -870,6 +870,7 @@ impl ContinuousScheduler {
             else {
                 for &slot in cand_slice {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
                 continue;
             };
@@ -894,9 +895,11 @@ impl ContinuousScheduler {
 
             let chosen_gdn_slot = cand_slice[j];
             self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+            stats.freed_gdn_slots = true;
             for (t, &slot) in cand_slice.iter().enumerate() {
                 if t != j {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
             }
             seq.gdn_slot = chosen_gdn_slot;
@@ -931,8 +934,8 @@ impl ContinuousScheduler {
             stats.mtp_draft_delivered += emitted.min(j);
 
             seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 {
-                self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len);
+            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
+                stats.rolled_back_kv_blocks = true;
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,
@@ -1053,6 +1056,7 @@ impl ContinuousScheduler {
             else {
                 for &slot in cand_slice {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
                 continue;
             };
@@ -1077,9 +1081,11 @@ impl ContinuousScheduler {
 
             let chosen_gdn_slot = cand_slice[j];
             self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+            stats.freed_gdn_slots = true;
             for (t, &slot) in cand_slice.iter().enumerate() {
                 if t != j {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
             }
             seq.gdn_slot = chosen_gdn_slot;
@@ -1115,8 +1121,8 @@ impl ContinuousScheduler {
             stats.mtp_draft_delivered += emitted.min(j);
 
             seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 {
-                self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len);
+            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
+                stats.rolled_back_kv_blocks = true;
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,

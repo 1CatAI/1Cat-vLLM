@@ -30,15 +30,17 @@ using onecat::sm70::moe_detail::qpn_e8m0_to_half2;
 
 constexpr int kDecodeMaxTokens = 16;
 
-// Exact Clamped Squared-ReLU activation:
-//   limit > 0 -> max(limit * tanh(x / limit), 0)^2
-//   limit <= 0 -> max(x, 0)^2
-// Bit-exact short-circuit: since limit > 0 preserves sign, x <= 0 (or NaN)
-// always evaluates to +0.0f, skipping SFU tanhf on ~50% of elements.
+// Exact Clamped Squared-ReLU matching wide_res.cu::clamped_relu2_scalar
+// bit-for-bit: propagates NaN and rounds input & clamped value to FP16 before
+// squaring so M<=16 decode and M>16 prefill have 0 ULP drift.
 __device__ __forceinline__ float apply_clamped_relu2(float x, float limit) {
-  if (!(x > 0.0f)) return 0.0f;
-  const float c = (limit > 0.0f) ? (limit * tanhf(x / limit)) : x;
-  return c * c;
+  const float xf = __half2float(__float2half_rn(x));
+  if (isnan(xf)) return xf;
+  if (xf <= 0.0f) return 0.0f;
+  const float c = (limit > 0.0f) ? (limit * tanhf(xf / limit)) : xf;
+  if (isnan(c)) return c;
+  const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
+  return r * r;
 }
 
 __device__ __forceinline__ int fast_div_topk(int slot, int topk) {
@@ -1404,6 +1406,7 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens < 0 || desc->num_experts <= 0 || desc->top_k <= 0 ||
+      desc->top_k > desc->num_experts ||
       desc->hidden_size <= 0 || desc->intermediate_size <= 0 ||
       (desc->hidden_size % 64) != 0 || (desc->intermediate_size % 64) != 0) {
     onecat::detail::set_last_error(

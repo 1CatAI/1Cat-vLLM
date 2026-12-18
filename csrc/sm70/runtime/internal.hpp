@@ -19,6 +19,9 @@ struct OnecatStreamImpl {
   cudaStream_t stream = nullptr;
   int32_t device_id = -1;
   bool owned = true;
+  bool mla_topk_preallocated = false;
+  uint32_t* mla_topk_part_hist = nullptr;
+  uint32_t* mla_topk_meta = nullptr;
 };
 
 namespace onecat::detail {
@@ -30,6 +33,18 @@ inline constexpr size_t kCublasWorkspaceBytes = 32ull * 1024ull * 1024ull;
 // Eliminates process-global __device__ BSS contention across concurrent Mini-PD sessions.
 inline constexpr size_t kFp16TinyNPartialElems = 64ull * 8ull * 64ull;
 inline constexpr size_t kFp16TinyNDoneElems = 64ull;
+
+// Per-stream Multi-CTA MLA Indexer Top-K scratch (1.25 MiB + 1 KiB).
+// Eliminates process-global __device__ BSS contention across concurrent Mini-PD
+// streams while staying 100% CUDA-Graph safe (pre-allocated on session compute
+// and SM-partition streams).
+inline constexpr int32_t kMlaTopkMctaMaxRows = 32;
+inline constexpr int32_t kMlaTopkMctaSplits = 20;
+inline constexpr size_t kMlaTopkMctaPartHistElems =
+    2ull * static_cast<size_t>(kMlaTopkMctaMaxRows) *
+    static_cast<size_t>(kMlaTopkMctaSplits) * 256ull;
+inline constexpr size_t kMlaTopkMctaMetaElems =
+    static_cast<size_t>(kMlaTopkMctaMaxRows) * 8ull;
 
 void set_last_error(const char* fmt, ...);
 
@@ -44,6 +59,10 @@ cublasLtHandle_t unwrap_cublaslt(OnecatSession s);
 void* unwrap_cublas_ws(OnecatSession s, size_t* out_bytes);
 void unwrap_fp16_tiny_n_scratch(OnecatSession s, float** out_partial,
                                 unsigned int** out_done);
+OnecatStatus alloc_mla_topk_mcta_scratch(OnecatStreamImpl& s);
+void free_mla_topk_mcta_scratch(OnecatStreamImpl& s) noexcept;
+void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
+                                  uint32_t** out_meta);
 
 // One-time init check for ONECAT_DISABLE_NVLINK=1 (simulates PCIe-only topology
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).

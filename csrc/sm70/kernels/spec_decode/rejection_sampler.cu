@@ -976,7 +976,10 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
 
   const float max_v = s_val[0];
   const int32_t eff_k = (top_k_req > 0 && top_k_req < k) ? top_k_req : k;
-  const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const float raw_inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const bool temp_greedy =
+      isnan(temp) || (temp <= 0.0f) || !isfinite(raw_inv_t);
+  const float inv_t = temp_greedy ? 1.0f : raw_inv_t;
 
   if (has_lse && isfinite(global_lse)) {
     out_lse_eff = global_lse;
@@ -987,7 +990,7 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
     out_lse_eff = max_v * inv_t + logf(fmaxf(sum_all, 1e-38f));
   }
 
-  if (temp <= 0.0f || eff_k == 1) {
+  if (temp_greedy || eff_k == 1) {
     s_prob[0] = 1.0f;
     out_kept = 1;
     return;
@@ -1087,7 +1090,10 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
   // Filtering and top logprobs use descending score order. For the draw,
   // traverse the CDF in token ID order just like the full-vocabulary kernel.
   // Otherwise adding an unrestricted neighbor changes a seeded bounded row.
-  if (temp > 0.0f && limit > 1) {
+  const float raw_inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const bool temp_greedy =
+      isnan(temp) || (temp <= 0.0f) || !isfinite(raw_inv_t);
+  if (!temp_greedy && limit > 1) {
     if (tid < limit) {
       const int32_t id = s_id[tid];
       int32_t rank = 0;
@@ -1109,7 +1115,7 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
                               min_p, s_lse, s_has_lse, lse_eff, n_valid, kept);
     if (a.out_global_lse != nullptr) a.out_global_lse[row] = lse_eff;
 
-    const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+    const float inv_t = temp_greedy ? 1.0f : raw_inv_t;
     if (a.top_logprobs_n > 0 && a.out_top_logprob_vals != nullptr &&
         a.out_top_logprob_ids != nullptr) {
       const int64_t base = static_cast<int64_t>(row) * a.top_logprobs_n;
@@ -1176,7 +1182,9 @@ __global__ __launch_bounds__(128, 4) void spec_rejection_sample_topk_kernel(
   const float top_p = (a.top_ps != nullptr) ? __ldg(a.top_ps + seq) : 1.0f;
   const int32_t top_k = (a.top_ks != nullptr) ? __ldg(a.top_ks + seq) : 0;
   const float min_p = (a.min_ps != nullptr) ? __ldg(a.min_ps + seq) : 0.0f;
-  const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const float raw_inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const float inv_t =
+      (isnan(temp) || (temp <= 0.0f) || !isfinite(raw_inv_t)) ? 1.0f : raw_inv_t;
 
   if (tid == 0) s_stop = 0;
   __syncthreads();
@@ -1418,6 +1426,12 @@ OnecatStatus onecat_spec_rejection_sample_topk(
     onecat::detail::set_last_error(
         "onecat_spec_rejection_sample_topk: invalid desc/dims");
     return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->draft_probs != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_spec_rejection_sample_topk: scalar draft_probs cannot represent "
+        "unbiased stochastic residual (pass NULL for exact one-hot q=1.0)");
+    return ONECAT_ERR_UNSUPPORTED;
   }
   if (desc->num_seqs == 0) return ONECAT_OK;
   if (desc->out_accepted_counts == nullptr ||

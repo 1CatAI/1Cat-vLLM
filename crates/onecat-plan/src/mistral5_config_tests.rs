@@ -10,14 +10,17 @@ use onecat_ops::DeviceInfo;
 use serde_json::{Value, json};
 
 use super::{
-    from_mistral_params_value, mistral5_gdp_slot_bytes_per_rank, parse_hybrid_layer_pattern,
+    estimate_mistral5_down_rep_bytes, estimate_mistral5_lm_qpn_bytes,
+    estimate_mistral5_static_m8_bytes, from_mistral_params_value, mistral5_gdp_slot_bytes_per_rank,
+    parse_hybrid_layer_pattern,
 };
 use crate::{
-    CommAccelPolicy, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, GemmAccelPolicy, KvCodecKind,
-    LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, ModelFamily, MoeAccelPolicy,
-    QuantScheme, SM70ExecutionPlan, SpecAccelPolicy,
+    AccelerationRegistry, CommAccelPolicy, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig,
+    GemmAccelPolicy, KvCodecKind, LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig,
+    ModelFamily, MoeAccelPolicy, QuantScheme, SM70ExecutionPlan, SpecAccelPolicy,
 };
 
+const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
 const OFFICIAL_PATTERN: &str =
@@ -83,7 +86,7 @@ fn official_nemochonk_params() -> Value {
     })
 }
 
-fn v100_32gb_mesh(n: usize) -> Vec<DeviceInfo> {
+fn v100_mesh(n: usize, total_vram_bytes: u64, free_vram_bytes: u64, name: &str) -> Vec<DeviceInfo> {
     let all_bits = (1u32 << n) - 1;
     (0..n as i32)
         .map(|id| DeviceInfo {
@@ -93,13 +96,21 @@ fn v100_32gb_mesh(n: usize) -> Vec<DeviceInfo> {
             sm_count: 80,
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
-            total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
+            total_vram_bytes,
+            free_vram_bytes,
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
-            name: "Tesla V100-SXM2-32GB".to_string(),
+            name: name.to_string(),
         })
         .collect()
+}
+
+fn v100_32gb_mesh(n: usize) -> Vec<DeviceInfo> {
+    v100_mesh(n, 32 * GIB, 31 * GIB, "Tesla V100-SXM2-32GB")
+}
+
+fn v100_16gb_mesh(n: usize) -> Vec<DeviceInfo> {
+    v100_mesh(n, 16 * GIB, 15 * GIB + 512 * MIB, "Tesla V100-SXM2-16GB")
 }
 
 struct TempModelDir(PathBuf);
@@ -323,10 +334,10 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     assert_eq!(plan.prefill_lane.chunk_full, 4096);
     assert_eq!(plan.prefill_lane.restricted_sms, 48);
     assert_eq!(plan.prefill_lane.decode_reserved_sms(), 32);
-    assert_eq!(plan.vram.kv_block_bytes, 41_616);
+    assert_eq!(plan.vram.kv_block_bytes, 41_760);
     assert!(plan.manifest_string().contains("DCP=4"));
 
-    // Explicit DCP=1 yields exact 4x KV block bytes; KV codecs scale strictly.
+    // Explicit DCP=1 yields exact 4x KV block bytes; supported KV codecs scale strictly.
     let nodcp = SM70ExecutionPlan::resolve_with_dcp(&auto_cfg, &hw4, &mxfp4, false).unwrap();
     assert_eq!(nodcp.dcp_size, 1);
     assert_eq!(nodcp.vram.kv_block_bytes, 4 * plan.vram.kv_block_bytes);
@@ -340,30 +351,22 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         &mxfp4,
     )
     .unwrap();
-    let tq4_plan = SM70ExecutionPlan::resolve(
+    let int8_plan = SM70ExecutionPlan::resolve(
         &EngineConfig {
-            kv_codec: KvCodecKind::Tq4Nc,
+            kv_codec: KvCodecKind::Int8PerTokenHead,
             ..auto_cfg.clone()
         },
         &hw4,
         &mxfp4,
     )
     .unwrap();
-    assert_eq!(fp8_plan.vram.kv_block_bytes, 25_488);
-    assert_eq!(tq4_plan.vram.kv_block_bytes, 17_296);
-    assert!(fp8_plan.vram.num_kv_blocks > plan.vram.num_kv_blocks);
-    assert!(tq4_plan.vram.num_kv_blocks > fp8_plan.vram.num_kv_blocks);
-    assert!(
-        SM70ExecutionPlan::resolve(
-            &EngineConfig {
-                kv_codec: KvCodecKind::Nvfp4Planar,
-                ..auto_cfg.clone()
-            },
-            &hw4,
-            &mxfp4,
-        )
-        .is_err()
+    assert_eq!(fp8_plan.vram.kv_block_bytes, 25_632);
+    assert_eq!(int8_plan.vram.kv_block_bytes, 25_632);
+    assert_eq!(
+        int8_plan.kernels.attention,
+        "flash_v100_paged_sm70 + dsa_sparse_int8"
     );
+    assert!(fp8_plan.vram.num_kv_blocks > plan.vram.num_kv_blocks);
 
     // NVFP4 repack variant selects NVFP4 GEMM & MoE policies; MTP=0 disables draft cleanly.
     let mut nv_val = official_nemochonk_params();
@@ -385,5 +388,155 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     assert_eq!(nv_plan.accel.moe.policy, MoeAccelPolicy::FusedNvfp4);
     assert_eq!(nv_plan.mtp_steps, 0);
     assert!(!nv_plan.spec_dynamic);
-    assert_eq!(nv_plan.vram.kv_block_bytes, 36_992);
+    assert_eq!(nv_plan.vram.kv_block_bytes, 37_120);
+}
+
+#[test]
+fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
+    let hw32 = v100_32gb_mesh(4);
+    let hw16 = v100_16gb_mesh(4);
+    let mxfp4 = from_mistral_params_value(&official_nemochonk_params()).unwrap();
+    let cfg_c64 = EngineConfig {
+        tp_size: 4,
+        max_concurrency: 64,
+        mtp_steps: 3,
+        ..EngineConfig::default()
+    };
+
+    // 1. Exact per-rank component formulas matching runtime `buffers.rs`, `runner.rs`, `m8_pack.rs`.
+    assert_eq!(
+        estimate_mistral5_down_rep_bytes(&cfg_c64, &mxfp4, 1),
+        522 * MIB
+    );
+    assert_eq!(
+        estimate_mistral5_down_rep_bytes(&cfg_c64, &mxfp4, 0),
+        504 * MIB
+    );
+    assert_eq!(
+        estimate_mistral5_lm_qpn_bytes(&cfg_c64, &mxfp4, 10 * GIB),
+        297 * MIB
+    );
+    assert_eq!(
+        estimate_mistral5_lm_qpn_bytes(&cfg_c64, &mxfp4, 2 * GIB + 200 * MIB),
+        195 * MIB
+    );
+    assert_eq!(estimate_mistral5_lm_qpn_bytes(&cfg_c64, &mxfp4, GIB), 0);
+    assert_eq!(
+        estimate_mistral5_static_m8_bytes(&cfg_c64, &mxfp4, 1, 13 * GIB),
+        1_985_052_672
+    );
+    assert_eq!(
+        estimate_mistral5_static_m8_bytes(&cfg_c64, &mxfp4, 1, 6 * GIB),
+        0
+    );
+
+    // 2. 4x32GB C=64 MTP3 honestly budgets physical candidate GDP slots (spec_b * (mtp_steps + 1)),
+    //    down_rep_res, QPN8/QPN4 LM head, and static M8 packs.
+    let plan32_mtp3 = SM70ExecutionPlan::resolve(&cfg_c64, &hw32, &mxfp4).unwrap();
+    let plan32_mtp0 = SM70ExecutionPlan::resolve(
+        &EngineConfig {
+            mtp_steps: 0,
+            ..cfg_c64.clone()
+        },
+        &hw32,
+        &mxfp4,
+    )
+    .unwrap();
+    let gdp_slot = mistral5_gdp_slot_bytes_per_rank(&mxfp4, 4);
+    let min_base_gdp_c64_mtp3 = ((64 + 5 + 64 * 4) as u64) * gdp_slot;
+    assert!(plan32_mtp3.vram.gdn_state_bytes >= min_base_gdp_c64_mtp3);
+    assert!(plan32_mtp3.vram.gdn_state_bytes > plan32_mtp0.vram.gdn_state_bytes + 1_000 * MIB);
+    assert!(plan32_mtp3.vram.activation_workspace_bytes >= 522 * MIB + 297 * MIB + 1_985_052_672);
+    assert_eq!(plan32_mtp3.vram.kv_block_bytes / 16, 2_610);
+
+    // 3. Exact indexer scale bytes `(dsa_head_dim / 64) * 4` (= 8B at d=128, 16B at d=256).
+    let mut wide_idx_val = official_nemochonk_params();
+    wide_idx_val["dsa"]["head_dim"] = json!(256);
+    let wide_idx = from_mistral_params_value(&wide_idx_val).unwrap();
+    let wide_plan = SM70ExecutionPlan::resolve(&cfg_c64, &hw32, &wide_idx).unwrap();
+    assert_eq!(wide_plan.vram.kv_block_bytes, 46_656);
+    assert_eq!(
+        wide_plan.vram.kv_block_bytes - plan32_mtp3.vram.kv_block_bytes,
+        4_896
+    );
+
+    // 4. 4x16GB: full 95B checkpoint fails cleanly (insufficient VRAM); a 256-expert text-only
+    //    variant fits, clamps `spec_b` to 32 (< 24 GiB), skips static M8, and still budgets
+    //    down_rep_res + QPN8/QPN4 + 32*(3+1) physical candidate GDP slots.
+    assert!(SM70ExecutionPlan::resolve(&cfg_c64, &hw16, &mxfp4).is_err());
+    let mut small16_val = official_nemochonk_params();
+    small16_val["vision_encoder"] = Value::Null;
+    small16_val["moe"]["num_experts"] = json!(256);
+    let small16 = from_mistral_params_value(&small16_val).unwrap();
+    let plan16 = SM70ExecutionPlan::resolve(&cfg_c64, &hw16, &small16).unwrap();
+    let min_base_gdp_16 = ((64 + 5 + 32 * 4) as u64) * gdp_slot;
+    assert!(plan16.vram.gdn_state_bytes >= min_base_gdp_16);
+    assert!(plan16.vram.gdn_state_bytes < min_base_gdp_c64_mtp3);
+    assert!(plan16.vram.activation_workspace_bytes >= 479 * MIB + 297 * MIB);
+    assert!(
+        plan16.vram.activation_workspace_bytes + 1_500 * MIB
+            < plan32_mtp3.vram.activation_workspace_bytes
+    );
+    assert!(plan16.vram.num_kv_blocks >= 16);
+}
+
+#[test]
+fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
+    let hw4 = v100_32gb_mesh(4);
+    let mxfp4 = from_mistral_params_value(&official_nemochonk_params()).unwrap();
+    let base_cfg = EngineConfig {
+        tp_size: 4,
+        mtp_steps: 3,
+        ..EngineConfig::default()
+    };
+
+    // 1. Reject 4-bit KV codecs (`tq4_nc`, `nvfp4_planar`) instead of silently falling back to FP16.
+    for bad_codec in [KvCodecKind::Tq4Nc, KvCodecKind::Nvfp4Planar] {
+        let err = SM70ExecutionPlan::resolve(
+            &EngineConfig {
+                kv_codec: bad_codec,
+                ..base_cfg.clone()
+            },
+            &hw4,
+            &mxfp4,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("fp16"), "missing fp16 in: {err}");
+        assert!(err.contains("fp8"), "missing fp8 in: {err}");
+        assert!(err.contains("int8"), "missing int8 in: {err}");
+    }
+
+    // 2. Reject `pp_size > 1` when `!family.supports_pipeline_parallel()`.
+    let pp_err = SM70ExecutionPlan::resolve(
+        &EngineConfig {
+            tp_size: 4,
+            pp_size: 2,
+            ..base_cfg.clone()
+        },
+        &hw4,
+        &mxfp4,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        pp_err.contains("pipeline parallelism") && pp_err.contains("mistral5"),
+        "unexpected pp error: {pp_err}"
+    );
+
+    // 3. Reject external DFlash2 on Mistral 5 in both `SM70ExecutionPlan` and `AccelerationRegistry`.
+    let mut with_df = mxfp4.clone();
+    with_df.has_dflash2 = true;
+    let df_err = SM70ExecutionPlan::resolve(&base_cfg, &hw4, &with_df)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        df_err.contains("MTP3") && df_err.contains("DFlash2"),
+        "unexpected dflash2 plan error: {df_err}"
+    );
+    let accel = AccelerationRegistry::resolve(&base_cfg, &hw4, &with_df);
+    assert_eq!(accel.spec.policy, SpecAccelPolicy::None);
+    assert!(!accel.spec.active);
+    assert_eq!(accel.spec_draft_steps, 0);
+    assert!(accel.spec.reason.contains("MTP3"));
 }

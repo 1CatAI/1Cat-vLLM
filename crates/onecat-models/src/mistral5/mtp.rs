@@ -24,56 +24,6 @@ use super::layers::rms_norm_fp16;
 use super::m8_pack::forward_m8_packed;
 use super::types::{Mistral5ExecView, Mistral5MtpState, Mistral5Rank};
 
-/// C ABI element offsets inside `h_round_meta` / `d_round_meta` for `onecat_mtp_*`.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RoundMetaOffsets {
-    pub(super) vt: usize,
-    pub(super) v_tok: usize,
-    pub(super) v_pos: usize,
-    pub(super) v_slot: usize,
-    pub(super) v_out_ss: usize,
-    pub(super) v_seq: usize,
-    pub(super) v_qs: usize,
-    pub(super) v_ss: usize,
-    pub(super) seq_slots: usize,
-    pub(super) d_pos: usize,
-    pub(super) d_slot: usize,
-    pub(super) d_seq: usize,
-    pub(super) total_len: usize,
-}
-
-#[inline]
-pub(super) fn round_meta_offsets(eff_b: usize, k: usize) -> RoundMetaOffsets {
-    let vt = eff_b * (k + 1);
-    let (v_seq, v_qs, v_ss, seq_slots) = (
-        4 * vt,
-        4 * vt + eff_b,
-        4 * vt + 2 * eff_b + 1,
-        4 * vt + 3 * eff_b + 1,
-    );
-    let ds = if k > 1 { (k - 1) * eff_b } else { 0 };
-    let (d_pos, d_slot, d_seq) = (
-        seq_slots + eff_b,
-        seq_slots + eff_b + ds,
-        seq_slots + eff_b + 2 * ds,
-    );
-    RoundMetaOffsets {
-        vt,
-        v_tok: 0,
-        v_pos: vt,
-        v_slot: 2 * vt,
-        v_out_ss: 3 * vt,
-        v_seq,
-        v_qs,
-        v_ss,
-        seq_slots,
-        d_pos,
-        d_slot,
-        d_seq,
-        total_len: d_seq + ds,
-    }
-}
-
 /// Tiny 256B-aligned MTP control buffers carved from `self.scratch.d_streams` (idle during
 /// single-stream MTP Draft and MTP Sync). `d_q_start[0..eff_b]` == `[0..eff_b)` == `token_to_seq`.
 pub(super) struct MtpCtrlPtrs {
@@ -124,6 +74,129 @@ impl MtpStepArgs {
 }
 
 impl Mistral5ExecView<'_> {
+    /// Shared MTP3 prologue: `embed + norm_e/norm_h + [e, h] concat + eh_proj -> d_x + attn_norm -> d_norm1`.
+    fn forward_mtp_prologue(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        a: &MtpStepArgs,
+        d_eh_cat: &DeviceBuffer,
+        d_x: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let num_tokens = a.dims.1;
+        let sh = self.shared;
+        let mtp_w = sh
+            .weights
+            .mtp
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("MTP weights missing"))?;
+        let (sc, h, eps) = (self.scratch, sh.ctx.hidden_size, sh.ctx.rms_eps);
+        let norm = |inp, w, out| rms_norm_fp16(inp, w, out, num_tokens, h, eps, stream);
+        let (n1_p, n1_m) = (
+            DevicePtr::from_buf(&sc.d_norm1),
+            DeviceMutPtr::from_buf(&sc.d_norm1),
+        );
+        let (n2_p, n2_m) = (
+            DevicePtr::from_buf(&sc.d_norm2),
+            DeviceMutPtr::from_buf(&sc.d_norm2),
+        );
+
+        sh.weights.embed.lookup_with_scratch(
+            comm,
+            a.tok,
+            n1_m,
+            self.d_embed_local_ids,
+            num_tokens,
+            stream,
+        )?;
+        let e_ptr = if !mtp_w.norm_e.is_null() {
+            norm(n1_p, mtp_w.norm_e, DeviceMutPtr::from_buf(&sc.d_update_tmp))?;
+            DevicePtr::from_buf(&sc.d_update_tmp)
+        } else {
+            n1_p
+        };
+        let h_ptr = if !mtp_w.norm_h.is_null() {
+            norm(a.hid, mtp_w.norm_h, n2_m)?;
+            n2_p
+        } else {
+            a.hid
+        };
+        let eh_m = DeviceMutPtr::from_buf(d_eh_cat);
+        ops_tensor::concat_2way_fp16(e_ptr, h_ptr, eh_m, num_tokens, h, h, stream)?;
+        if (1..=8).contains(&num_tokens)
+            && let Some(ref m8) = mtp_w.eh_proj_m8
+        {
+            forward_m8_packed(
+                m8,
+                DevicePtr::from_buf(d_eh_cat),
+                DeviceMutPtr::from_buf(d_x),
+                num_tokens,
+                stream,
+            )?;
+        } else {
+            let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
+            mtp_w.eh_proj.forward(
+                sess,
+                d_eh_cat.as_ptr(),
+                d_x.as_mut_ptr(),
+                num_tokens,
+                ws,
+                ws_b,
+                stream,
+            )?;
+        }
+        norm(DevicePtr::from_buf(d_x), mtp_w.attn_norm, n1_m)
+    }
+
+    /// KV-only MTP3 pass for intermediate prefill chunks (`!produces_output`) and the Mini-PD
+    /// prefill lane: runs the exact prologue + DSA KV/indexer-K writes only, skipping `wq`,
+    /// indexer scoring/TopK, sparse MQA, `o_proj`, AR, and 512E MoE since `d_x` is discarded.
+    /// MTP has zero GDP recurrent state; only `mtp_kv_layer` persists across chunks.
+    pub(super) fn forward_mtp_kv_only(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        a: &MtpStepArgs,
+        d_eh_cat: &DeviceBuffer,
+        d_x: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (num_seqs, num_tokens, max_q_len, max_kv_len, max_blocks_per_seq) = a.dims;
+        if num_seqs <= 0 || num_tokens <= 0 {
+            return Ok(());
+        }
+        let sh = self.shared;
+        let mtp_w = sh
+            .weights
+            .mtp
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("MTP weights missing"))?;
+        let mtp_kv = sh
+            .mtp_kv_layer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("MTP KV layer missing"))?;
+        self.forward_mtp_prologue(sess, comm, a, d_eh_cat, d_x, stream)?;
+        let dsa_args = DsaLayerArgs {
+            dsa: &mtp_w.dsa,
+            kv_layer: mtp_kv,
+            kv_codec: OnecatKvCodec::ONECAT_KV_FP16,
+            normed_attn: DevicePtr::from_buf(&self.scratch.d_norm1),
+            block_table: a.bt,
+            token_to_seq: a.t2s,
+            positions: a.pos,
+            seq_lens: a.sl,
+            out_attn: DeviceMutPtr::null(),
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            defer_output_ar: false,
+        };
+        self.forward_dsa_kv_only(sess, &dsa_args, stream)
+    }
+
     /// Executes one single-stream 1-layer Mistral 5 MTP step (`[e, h]` -> `eh_proj` ->
     /// 4-head NoPE DSA with FP16 KV cache -> Shortcut LatentMoE -> `mtp.norm` -> `out`).
     /// Never modifies `self.scratch.d_hidden` or `self.scratch.d_streams`.
@@ -168,56 +241,12 @@ impl Mistral5ExecView<'_> {
             DeviceMutPtr::from_buf(&sc.d_update),
         );
 
-        // 1. Embed token IDs + optional Megatron-style (norm_e, norm_h) + exact [e, h] concat.
-        sh.weights.embed.lookup_with_scratch(
-            comm,
-            a.tok,
-            n1_m,
-            self.d_embed_local_ids,
-            num_tokens,
-            stream,
-        )?;
-        let e_ptr = if !mtp_w.norm_e.is_null() {
-            norm(n1_p, mtp_w.norm_e, DeviceMutPtr::from_buf(&sc.d_update_tmp))?;
-            DevicePtr::from_buf(&sc.d_update_tmp)
-        } else {
-            n1_p
-        };
-        let h_ptr = if !mtp_w.norm_h.is_null() {
-            norm(a.hid, mtp_w.norm_h, n2_m)?;
-            n2_p
-        } else {
-            a.hid
-        };
-        let eh_m = DeviceMutPtr::from_buf(mtp_sc.d_eh_cat);
-        ops_tensor::concat_2way_fp16(e_ptr, h_ptr, eh_m, num_tokens, h, h, stream)?;
-        if (1..=8).contains(&num_tokens)
-            && let Some(ref m8) = mtp_w.eh_proj_m8
-        {
-            forward_m8_packed(
-                m8,
-                DevicePtr::from_buf(mtp_sc.d_eh_cat),
-                DeviceMutPtr::from_buf(mtp_sc.d_x),
-                num_tokens,
-                stream,
-            )?;
-        } else {
-            let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
-            mtp_w.eh_proj.forward(
-                sess,
-                mtp_sc.d_eh_cat.as_ptr(),
-                mtp_sc.d_x.as_mut_ptr(),
-                num_tokens,
-                ws,
-                ws_b,
-                stream,
-            )?;
-        }
+        // 1. Prologue (`embed + norm_e/h + [e, h] concat + eh_proj -> d_x + attn_norm -> d_norm1`).
+        self.forward_mtp_prologue(sess, comm, a, mtp_sc.d_eh_cat, mtp_sc.d_x, stream)?;
 
         // 2. Single-stream residual: d_res = d_x (also pre-attention shortcut).
         let x_p = DevicePtr::from_buf(mtp_sc.d_x);
         ops_mem::memcpy_d2d_async(res_m, x_p, (num_tokens as usize) * (h as usize) * 2, stream)?;
-        norm(x_p, mtp_w.attn_norm, n1_m)?;
         let has_shortcut = !mtp_w.moe.shortcut_norm.is_null();
         if has_shortcut {
             norm(res_p, mtp_w.moe.shortcut_norm, n2_m)?;
@@ -504,8 +533,6 @@ impl Mistral5Rank {
             d_x_m,
             dims,
         );
-        self.forward_mtp_step(sess, comm, &step_args, stream)?;
-
         let mut finished = Vec::new();
         for s in 0..num_seqs {
             if !input.mtp_produces_output.get(s).copied().unwrap_or(false) {
@@ -519,9 +546,22 @@ impl Mistral5Rank {
                 finished.push((slot as usize, tok as usize));
             }
         }
+        // RadixCache prefix-hit boundary note: this chunk only carries `target_hidden[start..end)`
+        // and `positions[start..end)`, so MTP writes strictly to `[start..end)` and leaves cached
+        // prefix slot `start - 1` untouched (never mutating shared read-only prefix blocks; exact
+        // boundary recomputation would require storing `target_hidden[start - 1]` in RadixCache).
         if finished.is_empty() {
-            return Ok(());
+            let mtp_s = self.mtp_ref()?;
+            return self.exec_view().forward_mtp_kv_only(
+                sess,
+                comm,
+                &step_args,
+                &mtp_s.d_eh_cat,
+                &mtp_s.d_x,
+                stream,
+            );
         }
+        self.forward_mtp_step(sess, comm, &step_args, stream)?;
         let row_b = (self.shared.ctx.hidden_size as usize) * 2;
         {
             let mtp = self.mtp_ref()?;

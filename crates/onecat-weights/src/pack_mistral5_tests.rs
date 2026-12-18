@@ -575,3 +575,43 @@ fn mistral5_nvfp4_repack_skip_mtp_shard_embed_and_normalized_config() {
     assert_eq!(sum_norm.model_arch, "Mistral5ForCausalLM");
     assert!(sum_norm.has_mtp);
 }
+
+#[test]
+fn mistral5_packer_rejects_external_dflash2_dir_fail_fast() {
+    let tmp = TmpGuard::new("reject_dflash2");
+    let mdir = tmp.0.join("NemoChonk-Mini");
+    let df_dir = tmp.0.join("fake_dflash2");
+    build_synthetic_mistral5(&mdir, false, false);
+    fs::create_dir_all(&df_dir).unwrap();
+
+    // 1. Direct `pack_mistral5_to_onecw` with `dflash2_dir` fails fast with a clear MTP3 message.
+    let direct_out = tmp.0.join("out_direct");
+    let direct_opts = Mistral5PackOptions {
+        tp_size: 2,
+        dflash2_dir: Some(df_dir.clone()),
+        ..Mistral5PackOptions::default()
+    };
+    let direct_err = pack_mistral5_to_onecw(&mdir, &direct_out, &direct_opts)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        direct_err.contains("MTP3") && direct_err.contains("--dflash2-dir"),
+        "unexpected direct pack error: {direct_err}"
+    );
+    assert!(!direct_out.exists());
+
+    // 2. Auto-pack dispatch (`pack_hf_safetensors_with_options`) also rejects `--dflash2-dir`.
+    let auto_out = tmp.0.join("out_auto");
+    let auto_opts = HfPackOptions {
+        tp_size: 2,
+        dflash2_dir: Some(df_dir),
+        ..HfPackOptions::default()
+    };
+    let auto_err = pack_hf_safetensors_with_options(&mdir, &auto_out, &auto_opts)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        auto_err.contains("MTP3") && auto_err.contains("--dflash2-dir"),
+        "unexpected auto-pack error: {auto_err}"
+    );
+}

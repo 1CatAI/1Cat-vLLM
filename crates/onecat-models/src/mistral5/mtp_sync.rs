@@ -13,8 +13,57 @@ use crate::{
 };
 
 use super::m8_pack::forward_m8_packed;
-use super::mtp::{RoundMetaOffsets, round_meta_offsets};
 use super::types::{Mistral5MtpState, Mistral5Rank};
+
+/// C ABI element offsets inside `h_round_meta` / `d_round_meta` for `onecat_mtp_*`.
+#[derive(Debug, Clone, Copy)]
+struct RoundMetaOffsets {
+    vt: usize,
+    v_tok: usize,
+    v_pos: usize,
+    v_slot: usize,
+    v_out_ss: usize,
+    v_seq: usize,
+    v_qs: usize,
+    v_ss: usize,
+    seq_slots: usize,
+    d_pos: usize,
+    d_slot: usize,
+    d_seq: usize,
+    total_len: usize,
+}
+
+#[inline]
+fn round_meta_offsets(eff_b: usize, k: usize) -> RoundMetaOffsets {
+    let vt = eff_b * (k + 1);
+    let (v_seq, v_qs, v_ss, seq_slots) = (
+        4 * vt,
+        4 * vt + eff_b,
+        4 * vt + 2 * eff_b + 1,
+        4 * vt + 3 * eff_b + 1,
+    );
+    let ds = if k > 1 { (k - 1) * eff_b } else { 0 };
+    let (d_pos, d_slot, d_seq) = (
+        seq_slots + eff_b,
+        seq_slots + eff_b + ds,
+        seq_slots + eff_b + 2 * ds,
+    );
+    RoundMetaOffsets {
+        vt,
+        v_tok: 0,
+        v_pos: vt,
+        v_slot: 2 * vt,
+        v_out_ss: 3 * vt,
+        v_seq,
+        v_qs,
+        v_ss,
+        seq_slots,
+        d_pos,
+        d_slot,
+        d_seq,
+        total_len: d_seq + ds,
+    }
+}
 
 impl Mistral5Rank {
     #[allow(clippy::too_many_arguments)]
@@ -70,7 +119,9 @@ impl Mistral5Rank {
             .mtp_ref()
             .map(|m| (m.steps, m.max_batch, m.d_draft0_tokens.len() / 4))?;
         let k = (round.mtp_steps as usize).clamp(1, max_k);
-        let (k1, verify_max_kv) = (k + 1, round.max_kv_len + (k as i32) + 1);
+        // `commit.rs` already includes `+(k + 1)` in `round.max_kv_len`; avoid double-adding it.
+        let k1 = k + 1;
+        let verify_max_kv = round.max_kv_len.max(k1 as i32);
         let use_graph = self.lm_head.can_capture_argmax(comm)
             && verify_max_kv <= self.shared.graph_max_kv_len
             && bucket_size.is_some_and(|b| {
@@ -175,16 +226,14 @@ impl Mistral5Rank {
                 stream,
             )?;
         } else {
-            self.run_mtp_draft_steps(
-                sess,
-                comm,
-                eff_b,
-                k,
-                round.max_kv_len,
-                dst_stride,
-                false,
-                stream,
-            )?;
+            let base_max_kv = round
+                .base_kv_lens
+                .iter()
+                .take(actual_b)
+                .copied()
+                .max()
+                .unwrap_or(0);
+            self.run_mtp_draft_steps(sess, comm, eff_b, k, base_max_kv, dst_stride, false, stream)?;
         }
         self.spec_timer.mark_after_draft(stream)?;
 
@@ -218,7 +267,7 @@ impl Mistral5Rank {
                     self.scratch.d_workspace.len(),
                 );
                 self.lm_head
-                    .project_logits_only(sess, d_hid, rows, ws, ws_b, 8, 0, stream)?;
+                    .project_logits_only(sess, d_hid, rows, ws, ws_b, 32, 0, stream)?;
             }
             self.spec_timer.mark_after_verify(stream)?;
             let (n_drafts, mtp) = (actual_b * k, self.mtp_mut()?);

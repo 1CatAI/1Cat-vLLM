@@ -416,28 +416,20 @@ pub(crate) fn evaluate_mistral5_single(
         model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1)),
     );
     let gdp_slot = mistral5_gdp_slot_bytes_per_rank(model_cfg, tp);
-    let lv = (model_cfg.linear_num_value_heads / tp).max(1);
-    let replay_ok = mtp_steps > 0 && n_gdp > 0 && spec_b * lv <= 4096;
-    let replay_b = if replay_ok {
-        let r = model_cfg.gdp_householder_rank.max(1);
-        let kd = (model_cfg.linear_num_key_heads / tp).max(1) * model_cfg.linear_key_head_dim;
-        let vd = lv * model_cfg.linear_value_head_dim;
-        let rbuf = 2 * spec_b * (mtp_steps + 2) * (r * kd + r * vd + lv * (r + 1)) * 4;
-        let chist = 2 * spec_b * (mtp_steps + 2) * gdp_conv_channels(model_cfg, tp) * 2;
-        (n_gdp as u64).saturating_mul((rbuf + chist) as u64)
-    } else {
-        0
-    };
-    let extra_gdp = if replay_ok || mtp_steps == 0 {
-        0
-    } else {
+    // Compact GDP verify replay is not yet implemented in runtime (`replay_ok = false`);
+    // honestly budget the physical candidate GDP slots allocated by `buffers.rs`.
+    let extra_gdp = if mtp_steps > 0 && n_gdp > 0 {
         spec_b * (mtp_steps + 1)
+    } else {
+        0
     };
-    let base_gdp = ((max_batch + 5 + extra_gdp) as u64).saturating_mul(gdp_slot) + replay_b;
+    let base_gdp = ((max_batch + 5 + extra_gdp) as u64).saturating_mul(gdp_slot);
     let scratch = estimate_mistral5_scratch_bytes(
         config,
         model_cfg,
         (dcp_size, max_tokens, max_batch, mtp_steps),
+        mtp_kv_l,
+        free_vram.saturating_sub(weights),
     );
     let free_before = usable
         .saturating_sub(weights.saturating_add(base_gdp))
@@ -524,7 +516,12 @@ fn compute_mistral5_kv_block_bytes(
         0
     };
     let main_b = (main_l * 2 * (data + scale)).div_ceil(dcp);
-    let idx_w = c.dsa_head_dim.max(128) as u64 + 4;
+    let dsa_hd = if c.dsa_head_dim > 0 {
+        c.dsa_head_dim.max(64) as u64
+    } else {
+        128
+    };
+    let idx_w = dsa_hd + (dsa_hd / 64).max(1) * 4;
     let idx_b = ((main_l + mtp_l) * blk * idx_w).div_ceil(dcp);
     // Official `mtp.dsa.fp8_kv_cache == false`: budget MTP KV in FP16, sharded across DCP.
     let mtp_b = (mtp_l * 2 * blk * lkv * hd * 2).div_ceil(dcp);
@@ -544,10 +541,8 @@ fn estimate_mistral5_weights_bytes(
     let vocab_b = (c.vocab_size as f64) * h * 2.0;
     let lm_b = if c.tie_word_embeddings {
         0.0
-    } else if config.tp_size > 1 && c.vocab_size.is_multiple_of(config.tp_size) {
-        vocab_b / tp
     } else {
-        vocab_b
+        (local_vocab_size(c, config.tp_size.max(1)) as f64) * h * 2.0
     };
     let embed_lm = if config.pp_size > 1 {
         vocab_b.max(lm_b)
@@ -569,11 +564,7 @@ fn estimate_mistral5_weights_bytes(
         c.num_full_attention_layers() as f64,
         c.num_dense_ffn_layers() as f64,
     );
-    let n_moe = if c.num_moe_ffn_layers() == 0 && n_dense == 0.0 && c.num_experts > 0 {
-        c.num_hidden_layers as f64
-    } else {
-        c.num_moe_ffn_layers() as f64
-    };
+    let n_moe = mistral5_moe_layer_count(c) as f64;
     let r = c.gdp_householder_rank.max(1) as f64;
     let qk = (c.linear_num_key_heads * c.linear_key_head_dim) as f64;
     let vd = (c.linear_num_value_heads * c.linear_value_head_dim) as f64;
@@ -613,10 +604,153 @@ fn estimate_mistral5_weights_bytes(
     (total * 1.03).ceil() as u64
 }
 
+fn local_vocab_size(c: &ModelConfig, tp: usize) -> usize {
+    if tp > 1 && c.vocab_size.is_multiple_of(tp) {
+        c.vocab_size / tp
+    } else {
+        c.vocab_size
+    }
+}
+
+fn mistral5_moe_layer_count(c: &ModelConfig) -> usize {
+    if c.num_moe_ffn_layers() == 0 && c.num_dense_ffn_layers() == 0 && c.num_experts > 0 {
+        c.num_hidden_layers
+    } else {
+        c.num_moe_ffn_layers()
+    }
+}
+
+fn pick_m8_geom_ok(n: usize, k: usize) -> Option<(usize, usize)> {
+    const RULES: [(usize, usize, usize, usize, usize); 6] = [
+        (16_384, usize::MAX, 32, 128, 8),
+        (1025, usize::MAX, 16, 256, 8),
+        (1, 1024, 8, 512, 8),
+        (1, usize::MAX, 16, 256, 8),
+        (1, usize::MAX, 32, 128, 8),
+        (1, usize::MAX, 32, 64, 4),
+    ];
+    if n == 0 || k == 0 {
+        return None;
+    }
+    RULES
+        .into_iter()
+        .find(|&(lo, hi, nt, kt, _)| {
+            n >= lo && n <= hi && n.is_multiple_of(nt) && k.is_multiple_of(kt)
+        })
+        .map(|(_, _, nt, _, w)| (nt, w))
+}
+
+/// Exact per-rank VRAM reserved for replicated `down_proj_rep` + fused `down_gate_shared_m8`
+/// (`down + gate + shared_w1`), matching `buffers.rs` and `runner.rs`.
+pub(crate) fn estimate_mistral5_down_rep_bytes(
+    config: &EngineConfig,
+    c: &ModelConfig,
+    mtp_kv_l: usize,
+) -> u64 {
+    let tp = config.tp_size.max(1);
+    let n_moe = mistral5_moe_layer_count(c);
+    if tp <= 1 || n_moe == 0 || c.moe_latent_dim == 0 {
+        return 0;
+    }
+    let total = n_moe + usize::from(mtp_kv_l > 0);
+    let shared_loc = (c.shared_expert_intermediate_size / tp).max(1);
+    let rows = 2 * c.moe_latent_dim + c.num_experts.max(1) + shared_loc;
+    ((total * rows * c.hidden_size * 2) as u64).next_multiple_of(MIB)
+}
+
+/// Exact per-rank VRAM used by `pack_mistral5_static_m8` when `free_after_weights` clears
+/// `MIN_FREE_AFTER_STATIC_M8` (`5 GiB`), matching `m8_pack.rs`.
+pub(crate) fn estimate_mistral5_static_m8_bytes(
+    config: &EngineConfig,
+    c: &ModelConfig,
+    mtp_kv_l: usize,
+    free_after_weights: u64,
+) -> u64 {
+    const MIN_FREE_AFTER_STATIC_M8: u64 = 5 * GIB;
+    let (tp, h) = (config.tp_size.max(1), c.hidden_size.max(1));
+    let lin = |n, k| pick_m8_geom_ok(n, k).map_or(0, |_| (n as u64) * (k as u64) * 2);
+    let mut est = 0u64;
+    if c.num_gdn_layers() > 0 {
+        let (lv, vd, r) = (
+            (c.linear_num_value_heads / tp).max(1),
+            c.linear_value_head_dim.max(1),
+            c.gdp_householder_rank.max(1),
+        );
+        let gdp_n = (gdp_conv_channels(c, tp) + lv * vd + lv + r * lv).next_multiple_of(32);
+        est += (c.num_gdn_layers() as u64) * (lin(gdp_n, h) + lin(h, lv * vd));
+    }
+    let n_dsa = c.num_full_attention_layers() + mtp_kv_l;
+    if n_dsa > 0 {
+        let dsa_q = (c.num_attention_heads / tp).max(1) * c.head_dim.max(1);
+        let dsa_kv = 2 * ((c.num_key_value_heads / tp).max(1) * c.head_dim.max(1));
+        let (idx_d, idx_h) = (c.dsa_head_dim.max(64), c.dsa_num_heads.max(1));
+        let dsa_n = (dsa_q + dsa_kv + idx_d + idx_h).next_multiple_of(16);
+        est += (n_dsa as u64) * (lin(dsa_n, h) + lin(idx_h * idx_d, h) + lin(h, dsa_q));
+    }
+    if c.num_dense_ffn_layers() > 0 {
+        let il = (c.intermediate_size / tp).max(1);
+        est += (c.num_dense_ffn_layers() as u64) * (lin(il, h) + lin(h, il));
+    }
+    let n_moe = mistral5_moe_layer_count(c);
+    if n_moe > 0 {
+        let (lat, ne) = (c.moe_latent_dim.max(1), c.num_experts.max(1));
+        let ll = (c.moe_latent_dim / tp).max(1);
+        let sl = (c.shared_expert_intermediate_size / tp).max(1);
+        let fused_dgs = tp > 1
+            && pick_m8_geom_ok(lat + ne + sl, h)
+                .is_some_and(|(t, w)| (w == 8 || w == 16) && (lat + ne).is_multiple_of(t));
+        let fused_dg = fused_dgs
+            || (tp > 1 && pick_m8_geom_ok(lat + ne, h).is_some_and(|(_, w)| w == 8 || w == 16));
+        let k_pad = (sl + ll).next_multiple_of(256);
+        let up_b = if (sl & 15) == 0 && (ll & 15) == 0 && pick_m8_geom_ok(h, k_pad).is_some() {
+            (h as u64) * (k_pad as u64) * 2
+        } else {
+            lin(h, ll) + lin(h, sl)
+        };
+        let per = u64::from(!fused_dg) * lin(ne, h) + u64::from(!fused_dgs) * lin(sl, h) + up_b;
+        est += ((n_moe + usize::from(mtp_kv_l > 0)) as u64) * per;
+    }
+    if mtp_kv_l > 0 {
+        est += lin(h, 2 * h);
+    }
+    est += lin(local_vocab_size(c, tp), h);
+    if est > 0 && free_after_weights >= est.saturating_add(MIN_FREE_AFTER_STATIC_M8) {
+        est
+    } else {
+        0
+    }
+}
+
+/// Exact per-rank VRAM used by `UnifiedLmHead::init_qpn8_qpn4_heads` (INT8-QPN8 + INT4-QPN4
+/// codes and FP16 scales), matching `buffers.rs` and `lm_head_quant.rs`.
+pub(crate) fn estimate_mistral5_lm_qpn_bytes(
+    config: &EngineConfig,
+    c: &ModelConfig,
+    free_after_m8: u64,
+) -> u64 {
+    let (tp, h) = (config.tp_size.max(1), c.hidden_size);
+    let lv = local_vocab_size(c, tp);
+    if lv == 0 || !lv.is_multiple_of(32) || h == 0 || !h.is_multiple_of(128) {
+        return 0;
+    }
+    let (lv64, h64) = (lv as u64, h as u64);
+    let q8 = lv64 * h64 + (h64 / 128) * lv64 * 2;
+    let q4 = (lv64 * h64) / 2 + (h64 / 64) * lv64 * 2;
+    if free_after_m8 >= q8 + q4 + 2 * GIB {
+        q8 + q4
+    } else if free_after_m8 >= q8 + 2 * GIB {
+        q8
+    } else {
+        0
+    }
+}
+
 fn estimate_mistral5_scratch_bytes(
     config: &EngineConfig,
     c: &ModelConfig,
     dims: (usize, usize, usize, usize),
+    mtp_kv_l: usize,
+    free_after_weights: u64,
 ) -> u64 {
     let (dcp_size, max_step_tokens, max_batch, mtp_steps) = dims;
     let tp = config.tp_size.max(1);
@@ -624,31 +758,28 @@ fn estimate_mistral5_scratch_bytes(
     let runtime_ws = ((max_step_tokens * top_k * effective_latent(c) * 2) + 32 * (MIB as usize))
         .clamp(160 * (MIB as usize), 320 * (MIB as usize)) as u64;
     let act_b = (max_step_tokens as u64) * (mistral5_act_cols(c, tp, 6) as u64) * 2;
-    let lvocab = if tp > 1 && c.vocab_size.is_multiple_of(tp) {
-        c.vocab_size / tp
-    } else {
-        c.vocab_size
-    };
+    let lvocab = local_vocab_size(c, tp);
     let max_rows = max_batch.max(max_batch.min(64) * (mtp_steps + 1)).max(1);
     let logits_b = (max_rows as u64) * (lvocab as u64) * 4
         + (max_batch.max(16) as u64) * (c.vocab_size as u64) * 2;
     let local_q = (c.num_attention_heads / tp).max(1);
     let dcp_b = estimate_dcp_scratch_bytes(tp, dcp_size, max_step_tokens, local_q, c.head_dim);
-    runtime_ws + act_b + logits_b + dcp_b + if mtp_steps > 0 { 384 * MIB } else { 320 * MIB }
+    let m8_b = estimate_mistral5_static_m8_bytes(config, c, mtp_kv_l, free_after_weights);
+    let qpn_b = estimate_mistral5_lm_qpn_bytes(config, c, free_after_weights.saturating_sub(m8_b));
+    let down_b = estimate_mistral5_down_rep_bytes(config, c, mtp_kv_l);
+    let extra = if mtp_steps > 0 { 384 * MIB } else { 320 * MIB };
+    runtime_ws + act_b + logits_b + dcp_b + down_b + m8_b + qpn_b + extra
 }
 
 fn is_nope_value(v: Option<&Value>) -> bool {
     v.is_some_and(|x| x.as_bool() == Some(true) || x.as_str() == Some("nope"))
 }
-
 fn get_bool(v: &Value, key: &str, default: bool) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
-
 fn opt_usize(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
-
 fn opt_f64(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64)
 }

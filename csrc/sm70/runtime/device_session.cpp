@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
 
 struct OnecatEventImpl {
@@ -52,6 +53,9 @@ struct OnecatSessionImpl {
       (void)cublasDestroy(cublas);
       cublas = nullptr;
     }
+    onecat::detail::free_mla_topk_mcta_scratch(comm_stream);
+    onecat::detail::free_mla_topk_mcta_scratch(copy_stream);
+    onecat::detail::free_mla_topk_mcta_scratch(compute_stream);
     if (comm_stream.stream != nullptr) {
       (void)cudaStreamDestroy(comm_stream.stream);
       comm_stream.stream = nullptr;
@@ -103,6 +107,110 @@ void unwrap_fp16_tiny_n_scratch(OnecatSession s, float** out_partial,
   }
   if (out_done) {
     *out_done = s ? s->fp16_tiny_n_done : nullptr;
+  }
+}
+
+namespace {
+std::mutex g_mla_topk_mcta_lazy_mu;
+}  // namespace
+
+OnecatStatus alloc_mla_topk_mcta_scratch(OnecatStreamImpl& s) {
+  if (s.mla_topk_part_hist != nullptr && s.mla_topk_meta != nullptr) {
+    s.mla_topk_preallocated = true;
+    return ONECAT_OK;
+  }
+  ScopedDevice sd(s.device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  uint32_t* hist = nullptr;
+  uint32_t* meta = nullptr;
+  ONECAT_CUDA_CHECK(
+      cudaMalloc(&hist, kMlaTopkMctaPartHistElems * sizeof(uint32_t)));
+  cudaError_t meta_err =
+      cudaMalloc(&meta, kMlaTopkMctaMetaElems * sizeof(uint32_t));
+  if (meta_err != cudaSuccess) {
+    (void)cudaFree(hist);
+    return check_cuda(meta_err, __FILE__, __LINE__);
+  }
+  s.mla_topk_part_hist = hist;
+  s.mla_topk_meta = meta;
+  s.mla_topk_preallocated = true;
+  return ONECAT_OK;
+}
+
+void free_mla_topk_mcta_scratch(OnecatStreamImpl& s) noexcept {
+  if (s.mla_topk_part_hist == nullptr && s.mla_topk_meta == nullptr) {
+    s.mla_topk_preallocated = false;
+    return;
+  }
+  ScopedDevice sd(s.device_id);
+  if (s.mla_topk_meta != nullptr) {
+    (void)cudaFree(s.mla_topk_meta);
+    s.mla_topk_meta = nullptr;
+  }
+  if (s.mla_topk_part_hist != nullptr) {
+    (void)cudaFree(s.mla_topk_part_hist);
+    s.mla_topk_part_hist = nullptr;
+  }
+  s.mla_topk_preallocated = false;
+}
+
+void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
+                                  uint32_t** out_meta) {
+  if (out_hist) {
+    *out_hist = nullptr;
+  }
+  if (out_meta) {
+    *out_meta = nullptr;
+  }
+  if (s == nullptr) {
+    return;
+  }
+  if (s->mla_topk_preallocated) {
+    if (out_hist) {
+      *out_hist = s->mla_topk_part_hist;
+    }
+    if (out_meta) {
+      *out_meta = s->mla_topk_meta;
+    }
+    return;
+  }
+  std::lock_guard<std::mutex> lk(g_mla_topk_mcta_lazy_mu);
+  if (s->mla_topk_part_hist == nullptr || s->mla_topk_meta == nullptr) {
+    if (s->device_id < 0) {
+      return;
+    }
+    ScopedDevice sd(s->device_id);
+    if (sd.err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s->stream, &cap_status) != cudaSuccess ||
+        cap_status != cudaStreamCaptureStatusNone) {
+      (void)cudaGetLastError();
+      return;
+    }
+    uint32_t* hist = nullptr;
+    uint32_t* meta = nullptr;
+    if (cudaMalloc(&hist, kMlaTopkMctaPartHistElems * sizeof(uint32_t)) !=
+        cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (cudaMalloc(&meta, kMlaTopkMctaMetaElems * sizeof(uint32_t)) !=
+        cudaSuccess) {
+      (void)cudaFree(hist);
+      (void)cudaGetLastError();
+      return;
+    }
+    s->mla_topk_part_hist = hist;
+    s->mla_topk_meta = meta;
+  }
+  if (out_hist) {
+    *out_hist = s->mla_topk_part_hist;
+  }
+  if (out_meta) {
+    *out_meta = s->mla_topk_meta;
   }
 }
 
@@ -287,6 +395,13 @@ OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess) {
       impl->fp16_tiny_n_done, 0,
       onecat::detail::kFp16TinyNDoneElems * sizeof(unsigned int)));
 
+  // Pre-allocate private per-stream Multi-CTA MLA Top-K scratch on compute_stream
+  // before any CUDA Graph capture on primary / Mini-PD lanes.
+  st = onecat::detail::alloc_mla_topk_mcta_scratch(impl->compute_stream);
+  if (st != ONECAT_OK) {
+    return st;
+  }
+
   *out_sess = impl.release();
   return ONECAT_OK;
 }
@@ -370,6 +485,7 @@ void onecat_stream_destroy(OnecatStream stream) {
     return;
   }
   onecat::detail::ScopedDevice sd(stream->device_id);
+  onecat::detail::free_mla_topk_mcta_scratch(*stream);
   if (stream->stream != nullptr) {
     (void)cudaStreamDestroy(stream->stream);
   }
