@@ -173,6 +173,7 @@ pub enum FinishReason {
     Length,
     Cancelled,
     CapacityExceeded,
+    InternalError,
 }
 
 impl FinishReason {
@@ -181,13 +182,23 @@ impl FinishReason {
             Self::Stop => "stop",
             Self::Length => "length",
             Self::Cancelled => "stop",
-            Self::CapacityExceeded => "error",
+            Self::CapacityExceeded | Self::InternalError => "error",
         }
     }
 
     #[inline]
     pub fn is_capacity_error(self) -> bool {
         matches!(self, Self::CapacityExceeded)
+    }
+
+    #[inline]
+    pub fn is_internal_error(self) -> bool {
+        matches!(self, Self::InternalError)
+    }
+
+    #[inline]
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::CapacityExceeded | Self::InternalError)
     }
 }
 

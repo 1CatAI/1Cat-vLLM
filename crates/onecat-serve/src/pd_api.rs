@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use axum::extract::{Request, State};
-use axum::http::{HeaderName, StatusCode};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -22,6 +23,10 @@ use crate::json_extract::ApiJson;
 use crate::openai_types::openai_error;
 use crate::ops_middleware::ServeOpsConfig;
 use crate::pd_client::HttpPdPrefillTransport;
+use crate::pd_wire_bin::{
+    PD_INTERNAL_MIN_MAX_BODY_BYTES, PD_PREFILL_BIN_CONTENT_TYPE, PD_PREFILL_BIN_MAGIC,
+    decode_pd_prefill_bin,
+};
 
 /// Request/response header binding a Decode request to a specific Prefill cluster URL.
 pub static X_ONECAT_PD_PREFILL: HeaderName = HeaderName::from_static("x-onecat-pd-prefill");
@@ -30,9 +35,17 @@ pub static X_ONECAT_PD_DECODE: HeaderName = HeaderName::from_static("x-onecat-pd
 
 /// Mounts `/v1/internal/pd/{handshake,prefill,send,release,status}` onto the Axum app.
 pub(crate) fn pd_routes(state: ServeState) -> Router {
+    let prefill_limit = state
+        .ops
+        .config
+        .max_body_bytes
+        .max(PD_INTERNAL_MIN_MAX_BODY_BYTES);
+    let prefill_route = Router::new()
+        .route("/v1/internal/pd/prefill", post(pd_prefill_handler))
+        .layer(DefaultBodyLimit::max(prefill_limit));
     Router::new()
         .route("/v1/internal/pd/handshake", post(pd_handshake_handler))
-        .route("/v1/internal/pd/prefill", post(pd_prefill_handler))
+        .merge(prefill_route)
         .route("/v1/internal/pd/send", post(pd_send_handler))
         .route("/v1/internal/pd/release", post(pd_release_handler))
         .route("/v1/internal/pd/status", get(pd_status_handler))
@@ -94,8 +107,40 @@ async fn pd_handshake_handler(
 
 async fn pd_prefill_handler(
     State(state): State<ServeState>,
-    ApiJson(req): ApiJson<PdPrefillRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
+    let is_bin = body.starts_with(PD_PREFILL_BIN_MAGIC)
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                ct.starts_with(PD_PREFILL_BIN_CONTENT_TYPE)
+                    || ct.starts_with("application/octet-stream")
+            });
+    let req = if is_bin {
+        match decode_pd_prefill_bin(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("invalid binary PD prefill payload: {e}"),
+                );
+            }
+        }
+    } else {
+        match serde_json::from_slice::<PdPrefillRequest>(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("invalid JSON PD prefill payload: {e}"),
+                );
+            }
+        }
+    };
     match state.engine.pd_orchestrator().handle_prefill(req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => openai_error(
@@ -136,4 +181,73 @@ async fn pd_release_handler(
 
 async fn pd_status_handler(State(state): State<ServeState>) -> Response {
     (StatusCode::OK, Json(state.engine.pd_status())).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    use crate::metrics::ServeMetrics;
+    use crate::ops_middleware::{OpsState, apply_ops_layers};
+
+    #[tokio::test]
+    async fn pd_prefill_route_body_limit_overrides_smaller_public_limit() {
+        let public_limit = 64 * 1024;
+        let ops = Arc::new(OpsState::new(
+            ServeOpsConfig {
+                max_body_bytes: public_limit,
+                ..ServeOpsConfig::default()
+            },
+            Arc::new(ServeMetrics::new()),
+        ));
+        let prefill_limit = ops
+            .config
+            .max_body_bytes
+            .max(PD_INTERNAL_MIN_MAX_BODY_BYTES);
+        let prefill_route = Router::new()
+            .route(
+                "/v1/internal/pd/prefill",
+                post(|body: Bytes| async move { (StatusCode::OK, body.len().to_string()) }),
+            )
+            .layer(DefaultBodyLimit::max(prefill_limit));
+        let app = apply_ops_layers(
+            Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    post(|body: Bytes| async move { (StatusCode::OK, body.len().to_string()) }),
+                )
+                .merge(prefill_route),
+            ops,
+        );
+
+        let payload = vec![b'A'; 256 * 1024];
+
+        let public_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(public_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let pd_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/internal/pd/prefill")
+                    .header(header::CONTENT_TYPE, PD_PREFILL_BIN_CONTENT_TYPE)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pd_resp.status(), StatusCode::OK);
+    }
 }

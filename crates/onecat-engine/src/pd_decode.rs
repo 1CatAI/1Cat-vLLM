@@ -202,7 +202,7 @@ impl PdOrchestrator {
             Err(e) => {
                 warn!(seq_id = req.id, %peer_url, error = %e, "PD Decode handshake failed");
                 self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                 return;
             }
         };
@@ -241,7 +241,7 @@ impl PdOrchestrator {
                 Err(e) => {
                     warn!(seq_id = req.id, %peer_url, error = %e, "PD remote prefill failed");
                     self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                    send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                    send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                     return;
                 }
             },
@@ -278,7 +278,7 @@ impl PdOrchestrator {
                         )
                         .await;
                     self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                    send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                    send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                     return;
                 }
             }
@@ -396,7 +396,7 @@ impl PdOrchestrator {
                         )
                         .await;
                     self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                    send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                    send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                     return;
                 }
             }
@@ -414,7 +414,7 @@ impl PdOrchestrator {
                     },
                 )
                 .await;
-            send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+            send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
             return;
         };
         let include_dspark = prefill_resp.has_dspark_ctx && local_tr.has_dspark();
@@ -452,7 +452,7 @@ impl PdOrchestrator {
                 self.cmd_abort_decode_reserve(req.id).await;
                 *peer_conn.connected_prefill_instance_id.write() = None;
                 self.metrics.transfer_errors.fetch_add(1, Ordering::Relaxed);
-                send_terminal(&req.tx, prompt_len, 0, FinishReason::CapacityExceeded);
+                send_terminal(&req.tx, prompt_len, 0, FinishReason::InternalError);
                 return;
             }
         };

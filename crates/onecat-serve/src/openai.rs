@@ -18,7 +18,7 @@ pub(crate) mod openai_prompt;
 
 use self::openai_prompt::{
     ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_chat_prompt,
-    openai_kv_capacity_error, prepare_chat_prompt, validate_kv_capacity,
+    openai_finish_reason_error, prepare_chat_prompt, validate_kv_capacity,
 };
 use crate::ServeState;
 use crate::grammar::resolve_active_mask_constraint;
@@ -295,11 +295,12 @@ pub async fn chat_completions_handler(
     };
 
     let comp_tokens: usize = collected.iter().map(|i| i.completion_tokens).sum();
-    if collected
+    if let Some(err_reason) = collected
         .iter()
-        .any(|i| i.finish.is_some_and(FinishReason::is_capacity_error))
+        .filter_map(|i| i.finish)
+        .find(|fr| fr.is_error())
     {
-        return openai_kv_capacity_error(guard, &span, prompt_len, comp_tokens);
+        return openai_finish_reason_error(err_reason, guard, &span, prompt_len, comp_tokens);
     }
     if collected.iter().any(|i| i.finish.is_none()) {
         return openai_stream_eof_error(guard, &span, prompt_len, comp_tokens);
@@ -607,11 +608,12 @@ pub async fn completions_handler(
     };
 
     let comp_tokens: usize = collected.iter().map(|i| i.completion_tokens).sum();
-    if collected
+    if let Some(err_reason) = collected
         .iter()
-        .any(|i| i.finish.is_some_and(FinishReason::is_capacity_error))
+        .filter_map(|i| i.finish)
+        .find(|fr| fr.is_error())
     {
-        return openai_kv_capacity_error(guard, &span, prompt_len, comp_tokens);
+        return openai_finish_reason_error(err_reason, guard, &span, prompt_len, comp_tokens);
     }
     if collected.iter().any(|i| i.finish.is_none()) {
         return openai_stream_eof_error(guard, &span, prompt_len, comp_tokens);

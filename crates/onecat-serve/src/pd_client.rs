@@ -11,6 +11,8 @@ use onecat_engine::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::pd_wire_bin::{PD_PREFILL_BIN_CONTENT_TYPE, encode_pd_prefill_bin};
+
 /// HTTP client speaking `/v1/internal/pd/{handshake,prefill,send,release}` to Prefill clusters.
 pub struct HttpPdPrefillTransport {
     client: reqwest::Client,
@@ -139,13 +141,29 @@ impl PdPrefillTransport for HttpPdPrefillTransport {
         req: PdPrefillRequest,
     ) -> PdBoxFuture<'a, PdPrefillResponse> {
         Box::pin(async move {
-            self.post_json(
-                peer_url,
-                "/v1/internal/pd/prefill",
-                self.prefill_timeout,
-                &req,
-            )
-            .await
+            let url = format!("{}/v1/internal/pd/prefill", peer_url.trim_end_matches('/'));
+            let body = encode_pd_prefill_bin(&req)?;
+            let mut rb = self
+                .client
+                .post(&url)
+                .timeout(self.prefill_timeout)
+                .header(reqwest::header::CONTENT_TYPE, PD_PREFILL_BIN_CONTENT_TYPE)
+                .body(body);
+            if let Some(ref key) = self.api_key {
+                rb = rb.bearer_auth(key);
+            }
+            let resp = rb
+                .send()
+                .await
+                .with_context(|| format!("PD HTTP request POST {url} failed"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = resp.text().await.unwrap_or_default();
+                bail!("PD HTTP POST {url} returned {status}: {err_text}");
+            }
+            resp.json::<PdPrefillResponse>()
+                .await
+                .with_context(|| format!("PD HTTP POST {url} returned invalid JSON"))
         })
     }
 
