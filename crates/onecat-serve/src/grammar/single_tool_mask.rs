@@ -9,6 +9,7 @@ use onecat_engine::request::TokenMaskProvider;
 use crate::grammar_tok::{active_structured_prefix, unpack_bitmask_u32};
 use crate::parsers::{
     ParserFamily, find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag,
+    has_mistral_closed_call,
 };
 
 /// Lightweight, lock-free `TokenMaskProvider` enforcing `parallel_tool_calls: false` under
@@ -69,6 +70,9 @@ impl SingleToolStopMask {
             ParserFamily::Gemma4 => prefix
                 .find("<|tool_call>")
                 .is_some_and(|p| has_gemma4_close(&prefix[p + "<|tool_call>".len()..])),
+            ParserFamily::Mistral5 if self.implicit_thinking => prefix
+                .find("[TOOL_CALLS]")
+                .is_some_and(|p| has_mistral_closed_call(&prefix[p..])),
             _ => false,
         }
     }
@@ -201,6 +205,7 @@ fn family_has_closed_tool_call(family: ParserFamily, active: &str) -> bool {
         }
         ParserFamily::Gemma4 => has_gemma4_closed_call(active),
         ParserFamily::Inkling2 => has_inkling_closed_call(active),
+        ParserFamily::Mistral5 => has_mistral_closed_call(active),
     }
 }
 
@@ -255,9 +260,29 @@ mod tests {
             vec![0, 0, 0, 0, 1, 0]
         );
 
-        let imp = SingleToolStopMask::new(ParserFamily::Qwen4, vec![4], vocab, true);
+        let imp = SingleToolStopMask::new(ParserFamily::Qwen4, vec![4], Arc::clone(&vocab), true);
         assert!(imp.allowed_token_bitmask("plan </tool_call>", sz).is_none());
         let after = "plan</think>\n<tool_call>x</tool_call>";
         assert!(imp.allowed_token_bitmask(after, sz).is_some());
+
+        let m5 = SingleToolStopMask::new(ParserFamily::Mistral5, vec![4], vocab, false);
+        assert!(
+            m5.allowed_token_bitmask("[THINK]ignore [TOOL_CALLS]f[ARGS]{}", sz)
+                .is_none()
+        );
+        assert!(
+            m5.allowed_token_bitmask(
+                "[THINK]ok[/THINK][TOOL_CALLS]f[CALL_ID]c1[ARGS]{\"a\":1",
+                sz
+            )
+            .is_none()
+        );
+        let m5_bits = m5
+            .allowed_token_bitmask(
+                "[THINK]ok[/THINK][TOOL_CALLS]f[CALL_ID]c1[ARGS]{\"a\":1}",
+                sz,
+            )
+            .unwrap();
+        assert_eq!(unpack_bitmask_u32(&m5_bits, sz), vec![0, 0, 0, 0, 1, 0]);
     }
 }

@@ -109,6 +109,53 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
 OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
+// write + optional dual-read RMSNorm (FP16).
+typedef struct OnecatCommWideResDesc {
+  const void* streams_in;       // [num_tokens, num_streams, hidden_size] FP16
+  void* streams_out;            // [num_tokens, num_streams, hidden_size] FP16 (may alias streams_in)
+  const void* update_partial;   // [num_tokens, hidden_size] FP16 rank-local partial update
+  const float* write_logit;     // [num_streams] FP32
+  const float* retention_logit; // [num_streams] FP32
+  const float* read_logit1;     // [num_streams] FP32 (NULL to skip read1)
+  const void* norm_weight1;     // [hidden_size] FP16
+  void* out1;                   // [num_tokens, hidden_size] FP16
+  const float* read_logit2;     // [num_streams] FP32 (NULL to skip read2)
+  const void* norm_weight2;     // [hidden_size] FP16
+  void* out2;                   // [num_tokens, hidden_size] FP16
+  int32_t num_tokens;
+  int32_t num_streams;
+  int32_t hidden_size;
+  float max_forget;
+  float eps1;
+  float eps2;
+} OnecatCommWideResDesc;
+
+OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream);
+
+// 1-stage zero-barrier sentinel-push AllReduce + deterministic FP32 MoE
+// route-sum + RMSNorm (FP16 output, decode M <= 32, top_k <= 32).
+typedef struct OnecatCommMoeRouteSumRmsNormDesc {
+  const float* down_f32;        // [num_tokens, top_k, hidden_size] FP32
+  const int32_t* expert_ids;    // [num_tokens, top_k] INT32
+  const float* expert_weights;  // [num_tokens, top_k] FP32
+  const void* norm_weight;      // [hidden_size] FP16
+  void* output;                 // [num_tokens, hidden_size] FP16
+  int32_t num_tokens;
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t hidden_size;
+  float eps;
+} OnecatCommMoeRouteSumRmsNormDesc;
+
+OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommMoeRouteSumRmsNormDesc* desc,
+    OnecatStream stream);
+
 OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
                                       int32_t* out_ids, int32_t num_rows,
                                       OnecatStream stream);

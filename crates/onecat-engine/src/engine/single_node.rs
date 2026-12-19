@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use onecat_models::MtpSyncInput;
 use parking_lot::Mutex;
+#[cfg(test)]
 use tokenizers::Tokenizer;
 
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledWork};
+use crate::tokenizer::TokenizerDecode;
 
 use super::lane_boot::{
     CapturedGraphTracker, LanePumpCtx, LanePumpOpts, MainStreamDirty, prepare_main_dispatch_stream,
@@ -39,11 +41,11 @@ use super::types::{
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn coordinator_loop(
+pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     mut scheduler: ContinuousScheduler,
     sched_cfg: SchedulerRebuildConfig,
     shared: Arc<SharedState>,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<T>,
     worker_txs: Vec<std_mpsc::Sender<WorkerCmd>>,
     worker_done_rxs: Vec<std_mpsc::Receiver<Result<WorkerResult>>>,
     mut graph_buckets: Vec<usize>,
@@ -583,10 +585,17 @@ pub(super) fn coordinator_loop(
                     pending_emissions.extend(deferred);
                     (cs, sync)
                 };
-                if !cur.on_primary && commit_stats.finished_seqs > 0 && lane_pool.is_some() {
-                    // If a sequence finished on `main_restricted` while an overlapped MTP_SYNC_GRAPH
-                    // is still reading/writing its KV blocks on GPU, force a main-stream drain
-                    // before the Prefill Lane can allocate those freshly-freed blocks.
+                if !cur.on_primary
+                    && lane_pool.is_some()
+                    && (commit_stats.finished_seqs > 0
+                        || commit_stats.rolled_back_kv_blocks
+                        || commit_stats.freed_gdn_slots)
+                {
+                    // If a sequence finished, rolled back KV blocks, or recycled physical GDN/GDP
+                    // slots on `main_restricted` while an overlapped `MTP_SYNC_GRAPH` (or
+                    // stochastic `MtpSync`) may still be reading/writing them on GPU, force a
+                    // main-stream drain before the Prefill Lane can allocate those freshly-freed
+                    // resources onto `part_restricted`.
                     main_dirty.mark(true);
                 }
                 if let Some(sync_input) = maybe_sync {
@@ -614,6 +623,7 @@ pub(super) fn coordinator_loop(
                 }
                 let round_s = cur.started_at.elapsed().as_secs_f64();
                 let round_us = (round_s.max(0.0) * 1_000_000.0).round() as u64;
+                scheduler.observe_step_timing(true, round_us);
                 metrics.total_completion_tokens += commit_stats.decode_tokens as u64;
                 metrics.total_mtp_rounds += commit_stats.mtp_rounds as u64;
                 metrics.total_mtp_accepted += commit_stats.mtp_accepted_tokens as u64;

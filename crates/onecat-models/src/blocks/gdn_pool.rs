@@ -91,8 +91,22 @@ pub struct HybridGdnPool {
 
 impl HybridGdnPool {
     pub fn alloc(sess: &Session, cfg: &GdnPoolConfig, stream: OnecatStream) -> Result<Self> {
-        let qkv_dim_local =
-            2 * cfg.k_heads_local * cfg.k_head_dim + cfg.v_heads_local * cfg.v_head_dim;
+        Self::alloc_with_conv_dim(sess, cfg, 0, stream)
+    }
+
+    /// Allocates a hybrid linear-attention state pool with an optional explicit `conv_dim_local`
+    /// override (used by rank-R Householder GDP where `conv_dim = (1+R)*Hk*Dk + R*Hv*Dv`).
+    pub fn alloc_with_conv_dim(
+        sess: &Session,
+        cfg: &GdnPoolConfig,
+        conv_dim_override: i32,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let qkv_dim_local = if conv_dim_override > 0 {
+            conv_dim_override
+        } else {
+            2 * cfg.k_heads_local * cfg.k_head_dim + cfg.v_heads_local * cfg.v_head_dim
+        };
         let v_dim_local = cfg.v_heads_local * cfg.v_head_dim;
         let conv_slot_bytes =
             (qkv_dim_local as usize) * ((cfg.conv_kernel as usize).saturating_sub(1)) * 2;

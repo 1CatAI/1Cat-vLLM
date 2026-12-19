@@ -271,17 +271,17 @@ fn resolves_llama_qwen_wna16_gguf_and_inkling2_with_fallbacks() {
     assert_eq!(p_ink.spec.policy, SpecAccelPolicy::NgramLookup);
     assert!(p_ink.spec.active);
 
-    // Missing NVLink mesh falls back cleanly to NcclRing with explicit reason.
+    // Missing NVLink mesh on SM70 resolves cleanly to PcieHostMappedLl with explicit reason.
     let no_nvl = vec![make_v100(0, 0), make_v100(1, 0)];
     let cfg_tp2 = EngineConfig {
         tp_size: 2,
         strict_plan: false,
         ..EngineConfig::default()
     };
-    let p_nccl = AccelerationRegistry::resolve(&cfg_tp2, &no_nvl, &inkling);
-    assert_eq!(p_nccl.comm.policy, CommAccelPolicy::NcclRing);
-    assert!(!p_nccl.comm.active);
-    assert!(p_nccl.comm.reason.contains("NVLink"));
+    let p_pcie = AccelerationRegistry::resolve(&cfg_tp2, &no_nvl, &inkling);
+    assert_eq!(p_pcie.comm.policy, CommAccelPolicy::PcieHostMappedLl);
+    assert!(p_pcie.comm.active);
+    assert!(p_pcie.comm.reason.contains("NVLink"));
 
     // Non-SM70 GPU falls back cleanly to cuBLASLt + NCCL with explicit reasons.
     let mut sm80 = full_mesh_v100s(2);

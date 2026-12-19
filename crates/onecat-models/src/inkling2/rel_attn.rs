@@ -212,12 +212,28 @@ impl Inkling2Rank {
         }
 
         // 4. Fused per-head K L2-clip + param-free V RMSNorm + paged KV cache write (for pass `pass_idx`).
-        let kv = self.kv_arena.layer(rel.kv_layer_idx(pass_idx));
+        let (kv, slot_mapping_ptr, block_table_ptr) = if rel.is_local && rel.sliding_window > 0 {
+            let swa = self
+                .swa_ring
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Inkling2Rank missing SWA ring for local layer"))?;
+            (
+                swa.arena.layer(rel.kv_layer_idx(pass_idx)),
+                swa.d_slot_mapping_ptr(),
+                swa.d_block_table_ptr(),
+            )
+        } else {
+            (
+                self.kv_arena.layer(rel.kv_layer_idx(pass_idx)),
+                self.step_io.d_slot_mapping.as_ptr() as *const i32,
+                self.step_io.d_block_table.as_ptr() as *const i32,
+            )
+        };
         ops_attention::attn_kv_clip_norm_write(
             &OnecatKvClipNormWriteDesc {
                 k: self.d_k.as_ptr(),
                 v: self.d_v.as_ptr(),
-                slot_mapping: self.step_io.d_slot_mapping.as_ptr() as *const i32,
+                slot_mapping: slot_mapping_ptr,
                 k_cache: kv.k_cache.as_mut_ptr(),
                 v_cache: kv.v_cache.as_mut_ptr(),
                 k_scales: kv.k_scales_mut_ptr().cast::<f32>(),
@@ -250,7 +266,7 @@ impl Inkling2Rank {
                 v_cache: kv.v_cache.as_ptr(),
                 k_scales: kv.k_scales_ptr().cast::<f32>(),
                 v_scales: kv.v_scales_ptr().cast::<f32>(),
-                block_table: self.step_io.d_block_table.as_ptr() as *const i32,
+                block_table: block_table_ptr,
                 seq_lens: self.step_io.d_seq_lens.as_ptr() as *const i32,
                 query_start_loc: self.step_io.d_query_start_loc.as_ptr() as *const i32,
                 gate: if rel.gate_attn.is_some() && !self.d_gate.is_empty() {

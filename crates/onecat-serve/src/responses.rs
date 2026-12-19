@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -29,10 +30,10 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{openai_kv_capacity_error, validate_kv_capacity};
+use crate::openai::openai_prompt::{openai_finish_reason_error, validate_kv_capacity};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
-    validate_sampling_input,
+    resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
 };
 use crate::openai_types::{
     StopParam, inject_constraint_instruction, openai_error, openai_stream_eof_error,
@@ -44,6 +45,7 @@ use crate::parsers::{
     collect_parsed_events,
 };
 use crate::responses_stream::stream_responses_sse;
+use crate::sampling_defaults::hash_session_key;
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
 use crate::vision_input;
@@ -74,44 +76,32 @@ pub struct ResponseTextConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesRequest {
-    #[serde(default)]
     pub model: Option<String>,
     pub input: ResponseInput,
-    #[serde(default)]
     pub instructions: Option<String>,
-    #[serde(default)]
     pub previous_response_id: Option<String>,
-    #[serde(default)]
     pub store: Option<bool>,
-    #[serde(default)]
     pub user: Option<String>,
-    #[serde(default)]
     pub tools: Option<Vec<Value>>,
-    #[serde(default)]
     pub tool_choice: Option<Value>,
-    #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
-    #[serde(default)]
     pub max_output_tokens: Option<usize>,
-    #[serde(default)]
     pub temperature: Option<f32>,
-    #[serde(default)]
     pub top_p: Option<f32>,
-    #[serde(default)]
     pub top_k: Option<i32>,
-    #[serde(default)]
+    pub min_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
     pub seed: Option<u64>,
-    #[serde(default)]
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub stream: bool,
-    #[serde(default)]
     pub reasoning: Option<ResponseReasoningConfig>,
-    #[serde(default)]
+    #[serde(default, alias = "thinking_budget", alias = "max_thinking_tokens")]
+    pub thinking_token_budget: Option<usize>,
     pub text: Option<ResponseTextConfig>,
-    #[serde(default)]
     pub min_pixels: Option<usize>,
-    #[serde(default)]
     pub max_pixels: Option<usize>,
 }
 
@@ -310,11 +300,16 @@ pub(crate) fn finalize_responses_nonstream(
     Ok(body)
 }
 
+fn responses_bad_request(guard: ActiveRequestGuard, msg: impl Into<String>) -> Response {
+    guard.finish_err();
+    openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg.into())
+}
+
 pub async fn responses_handler(
     State(state): State<ServeState>,
     headers: HeaderMap,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<ResponsesRequest>,
+    ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::Responses);
@@ -327,30 +322,27 @@ pub async fn responses_handler(
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k,
+        min_p: req.min_p,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
         max_tokens: req.max_output_tokens,
         ..SamplingValidationInput::default()
     }) {
-        guard.finish_err();
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
+        return responses_bad_request(guard, err);
     }
 
     let constraint = match req.text.as_ref().and_then(|t| t.format.as_ref()) {
         Some(fmt) => match JsonSchemaCompiler::compile(fmt) {
             Ok(c) => c,
-            Err(err) => {
-                guard.finish_err();
-                return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-            }
+            Err(err) => return responses_bad_request(guard, err),
         },
         None => None,
     };
 
     let tool_choice = match parse_openai_tool_choice(req.tool_choice.as_ref()) {
         Ok(tc) => tc,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
     let parallel_tool_calls = req.parallel_tool_calls.unwrap_or(true);
     let normalized_tools = req.tools.as_deref().map(normalize_responses_tools);
@@ -380,14 +372,10 @@ pub async fn responses_handler(
         should_store,
     ) {
         Ok(res) => res,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
     if let Err(err) = validate_tool_result_references_with_mode(&msgs, resolved_prev_id.is_some()) {
-        guard.finish_err();
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
+        return responses_bad_request(guard, err);
     }
     if should_store
         && let Err(err) = global_responses_store()
@@ -406,12 +394,15 @@ pub async fn responses_handler(
     }
 
     let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let enable_thinking =
-        reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off"));
+    let (enable_thinking, thinking_budget) = resolve_openai_thinking_controls(
+        reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")),
+        req.thinking_token_budget,
+        None,
+    );
     let parse_reasoning = enable_thinking != Some(false)
         || matches!(
             state.parser_family,
-            ParserFamily::Gemma4 | ParserFamily::Inkling2
+            ParserFamily::Gemma4 | ParserFamily::Inkling2 | ParserFamily::Mistral5
         );
 
     let rendered = state.chat_renderer.render(
@@ -443,10 +434,7 @@ pub async fn responses_handler(
         },
     ) {
         Ok(c) => c,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
 
     let request_bounds = vision_input::VisionPixelBounds {
@@ -477,14 +465,7 @@ pub async fn responses_handler(
                         p.mrope_position_delta,
                     )
                 }
-                Err(e) => {
-                    guard.finish_err();
-                    return openai_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        e.to_string(),
-                    );
-                }
+                Err(e) => return responses_bad_request(guard, e.to_string()),
             }
         } else {
             let t_tok = Instant::now();
@@ -493,14 +474,7 @@ pub async fn responses_handler(
                     span.record_tokenize(t_tok.elapsed());
                     (toks, Vec::new(), None, 0)
                 }
-                Err(e) => {
-                    guard.finish_err();
-                    return openai_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        e.to_string(),
-                    );
-                }
+                Err(e) => return responses_bad_request(guard, e.to_string()),
             }
         };
     let prompt_len = prompt_tokens.len();
@@ -520,8 +494,7 @@ pub async fn responses_handler(
         }
     };
     if let Err(msg) = validate_kv_capacity(&state, prompt_len) {
-        guard.finish_err();
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        return responses_bad_request(guard, msg);
     }
     let sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
@@ -529,16 +502,21 @@ pub async fn responses_handler(
             temperature: req.temperature,
             top_p: req.top_p,
             top_k: req.top_k,
+            min_p: req.min_p,
+            repetition_penalty: req.repetition_penalty,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
             max_tokens,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
             seed: req.seed,
+            session_id: hash_session_key(req.user.as_deref()),
             ..Default::default()
         },
     );
 
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());
-    let token_mask = match state.prepare_request_token_mask(
+    let base_mask = match state.prepare_request_token_mask(
         active_mask_constraint,
         has_tools,
         &tool_choice,
@@ -546,11 +524,15 @@ pub async fn responses_handler(
         implicit_thinking,
     ) {
         Ok(m) => m,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
+    let token_mask = wrap_thinking_budget(
+        base_mask,
+        thinking_budget,
+        state.close_think_token,
+        state.open_think_token,
+        implicit_thinking,
+    );
 
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();
@@ -623,14 +605,12 @@ pub async fn responses_handler(
         completion_tokens,
         cached_tokens,
     } = collected;
-    let effective_implicit = implicit_thinking
-        || (parse_reasoning
-            && matches!(
-                parser_family.reasoning_style(),
-                ReasoningStyle::ThinkTag { .. }
-            )
-            && !full_text.contains("<think>")
-            && full_text.contains("</think>"));
+    let effective_implicit = resolve_responses_implicit_thinking(
+        parser_family,
+        implicit_thinking,
+        parse_reasoning,
+        &full_text,
+    );
     let mut parser = OutputStreamParser::with_tool_schemas(
         parser_family,
         effective_implicit,
@@ -753,8 +733,9 @@ pub(crate) async fn collect_responses_nonstream(
             completion_tokens,
         )));
     };
-    if finish.is_capacity_error() {
-        return Err(Box::new(openai_kv_capacity_error(
+    if finish.is_error() {
+        return Err(Box::new(openai_finish_reason_error(
+            finish,
             guard,
             span,
             prompt_len,
@@ -779,6 +760,25 @@ pub(crate) async fn collect_responses_nonstream(
             cached_tokens,
         },
     ))
+}
+
+pub(crate) fn resolve_responses_implicit_thinking(
+    family: ParserFamily,
+    implicit_thinking: bool,
+    parse_reasoning: bool,
+    text: &str,
+) -> bool {
+    implicit_thinking
+        || (parse_reasoning
+            && match family.reasoning_style() {
+                ReasoningStyle::ThinkTag { .. } => {
+                    !text.contains("<think>") && text.contains("</think>")
+                }
+                ReasoningStyle::MistralThink => {
+                    !text.contains("[THINK]") && text.contains("[/THINK]")
+                }
+                _ => false,
+            })
 }
 
 #[cfg(test)]

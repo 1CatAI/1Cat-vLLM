@@ -7,9 +7,7 @@ use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
-use super::hybrid_checkpoint::{
-    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, plan_multiscale_boundaries,
-};
+use super::prefix::{DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, plan_multiscale_boundaries};
 use super::{ContinuousScheduler, ScheduledWork};
 use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
@@ -719,4 +717,74 @@ fn rsi0060_and_rsi0012_suppress_single_block_split_stub_and_dangling_hybrid_kv_b
         "uncheckpointed cancelled chunk must leave 0 dangling blocks in hybrid RadixCache"
     );
     assert_eq!(sched_cancel.kv_blocks_free(), 512);
+}
+
+#[test]
+fn sglang_paused_long_session_survives_fast_multi_turn_agent_churn_on_64_slot_pool() {
+    let tok = dummy_tokenizer();
+    // Reproduces the exact ai1 production failure mode on a 64-slot pool:
+    // - 1 shared system prompt (1,936 tokens = 121 blocks)
+    // - 1 paused 131K long session (Session L)
+    // - 2 fast multi-turn Agents (A and B) running 40 turns each (80 total turns > 64 slots!)
+    // Before SGLang level=2 superseded-parent demotion + state_cost + Periodic reserve,
+    // Agents A & B thrashed all 64 slots in 32 turns each, evicting Session L down to 1,936 or 0!
+    let mut sched = new_hybrid_sched(40_000, 32, 64, false);
+    let sys_prompt = make_doc(777, 1_936);
+
+    let mut session_l = sys_prompt.clone();
+    session_l.extend(make_doc(801, 131_072 - 1_936));
+    let cold_l = run_hybrid_req(&mut sched, 1, session_l.clone(), false, &tok);
+    assert_eq!(cold_l.cached_tokens, 0);
+
+    let mut agent_a = sys_prompt.clone();
+    agent_a.extend(make_doc(802, 16_000 - 1_936));
+    let mut agent_b = sys_prompt.clone();
+    agent_b.extend(make_doc(803, 16_000 - 1_936));
+
+    let mut next_id = 10u64;
+    for turn in 0..40usize {
+        agent_a.extend(make_doc(1000 + turn, 256));
+        let ra = run_hybrid_req(&mut sched, next_id, agent_a.clone(), false, &tok);
+        next_id += 1;
+        if turn > 0 {
+            assert!(
+                ra.cached_tokens >= 16_000 + (turn - 1) * 256,
+                "Agent A turn {turn} lost warm prefix: got {}",
+                ra.cached_tokens
+            );
+        }
+
+        agent_b.extend(make_doc(2000 + turn, 256));
+        let rb = run_hybrid_req(&mut sched, next_id, agent_b.clone(), false, &tok);
+        next_id += 1;
+        if turn > 0 {
+            assert!(
+                rb.cached_tokens >= 16_000 + (turn - 1) * 256,
+                "Agent B turn {turn} lost warm prefix: got {}",
+                rb.cached_tokens
+            );
+        }
+    }
+
+    // After 80 intervening turns (> 64 slots!), Session L resumes with a 256-token follow-up:
+    // MUST hit full 131,056 replay instead of falling back to 1,936 or 0!
+    let mut session_l_next = session_l.clone();
+    session_l_next.extend(make_doc(999, 256));
+    let res_l = run_hybrid_req(&mut sched, next_id, session_l_next, false, &tok);
+    assert_eq!(
+        res_l.cached_tokens, 131_056,
+        "paused 131K Session L must survive 80 intervening agent turns on a 64-slot pool"
+    );
+
+    // Periodic mid-prompt checkpoints MUST NOT be starved to zero either!
+    let hc = sched.hybrid_cache.as_ref().unwrap();
+    assert!(
+        hc.periodic_count() >= 1,
+        "Periodic reserve must survive 80 agent turns (got {})",
+        hc.periodic_count()
+    );
+    assert_eq!(hc.len() + hc.free_gdn_slots(), 64);
+    let tiers = sched.hybrid_cache_tier_metrics().unwrap();
+    assert_eq!(tiers.capacity, 64);
+    assert!(tiers.endpoint_count >= 1 && tiers.periodic_count >= 1);
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "paged_attn_common.cuh"
+#include "tq4_nc_common.cuh"
 
 #include <atomic>
 #include <type_traits>
@@ -419,6 +420,50 @@ struct DcpKvPrefillBuf<ONECAT_KV_FP16> {
   }
 };
 
+template <>
+struct DcpKvPrefillBuf<ONECAT_KV_TQ4_NC> {
+  uint2 r0, r1;
+
+  __device__ __forceinline__ void load(const void* __restrict__ cache,
+                                       const int64_t* __restrict__ s_slot_head,
+                                       const uint8_t* __restrict__ s_valid,
+                                       int32_t wid, int32_t lane) {
+    const uint8_t* base = static_cast<const uint8_t*>(cache);
+    const int32_t row0 = (wid << 1) | (lane >> 4), row1 = row0 + 32;
+    const int32_t col = (lane & 15) << 3;
+    const uint2 z2 = make_uint2(0u, 0u);
+    r0 = s_valid[row0]
+             ? __ldg(reinterpret_cast<const uint2*>(
+                   base + (s_slot_head[row0] << 7) + col))
+             : z2;
+    r1 = s_valid[row1]
+             ? __ldg(reinterpret_cast<const uint2*>(
+                   base + (s_slot_head[row1] << 7) + col))
+             : z2;
+  }
+
+  static __device__ __forceinline__ void unpack_store_row(
+      __half* __restrict__ s_kv, int32_t row, uint2 raw, int32_t c4_base) {
+    __half* dst = s_kv + (row << 8);
+    const int32_t m = swizzle_c4(row, 0);
+    uint2 lo0, hi0, lo1, hi1;
+    onecat::tq4::decode8_h8_unit_half2(raw.x, lo0, hi0);
+    onecat::tq4::decode8_h8_unit_half2(raw.y, lo1, hi1);
+    *reinterpret_cast<uint2*>(dst + (((c4_base | 0) ^ m) << 2)) = lo0;
+    *reinterpret_cast<uint2*>(dst + (((c4_base | 1) ^ m) << 2)) = hi0;
+    *reinterpret_cast<uint2*>(dst + (((c4_base | 2) ^ m) << 2)) = lo1;
+    *reinterpret_cast<uint2*>(dst + (((c4_base | 3) ^ m) << 2)) = hi1;
+  }
+
+  __device__ __forceinline__ void store_swizzled(__half* __restrict__ s_kv,
+                                                 int32_t wid,
+                                                 int32_t lane) const {
+    const int32_t row0 = (wid << 1) | (lane >> 4), c4_base = (lane & 15) << 2;
+    unpack_store_row(s_kv, row0, r0, c4_base);
+    unpack_store_row(s_kv, row0 + 32, r1, c4_base);
+  }
+};
+
 template <OnecatKvCodec kCodec, int32_t kBN>
 __device__ __forceinline__ void dcp_prefetch_kv_tile_l2(
     const void* __restrict__ cache, const int64_t* __restrict__ s_slot_head,
@@ -430,6 +475,13 @@ __device__ __forceinline__ void dcp_prefetch_kv_tile_l2(
       if (s_valid[r] != 0u) {
         attn_prefetch_l2(static_cast<const __half*>(cache) +
                          (s_slot_head[r] << 8) + (l << 6));
+      }
+    }
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    if (tid < kBN) {
+      if (s_valid[tid] != 0u) {
+        attn_prefetch_l2(static_cast<const uint8_t*>(cache) +
+                         (s_slot_head[tid] << 7));
       }
     }
   } else {
@@ -465,6 +517,27 @@ __device__ __forceinline__ void dcp_load_kv_tile_32x256_256t(
           make_uint2(raw.x, raw.y);
       *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, (c8 << 1) + 1) << 2)) =
           make_uint2(raw.z, raw.w);
+    }
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
+    const uint2 z2 = make_uint2(0u, 0u);
+#pragma unroll 1
+    for (int32_t g = tid; g < 512; g += 256) {
+      const int32_t r = g >> 4;
+      const int32_t c16 = g & 15;
+      const uint2 raw = (s_valid[r] != 0u)
+                            ? __ldg(reinterpret_cast<const uint2*>(
+                                  base_u8 + (s_slot_head[r] << 7) + (c16 << 3)))
+                            : z2;
+      __half* dst = s_kv + (r << 8);
+      const int32_t c4_base = c16 << 2;
+      uint2 lo0, hi0, lo1, hi1;
+      onecat::tq4::decode8_h8_unit_half2(raw.x, lo0, hi0);
+      onecat::tq4::decode8_h8_unit_half2(raw.y, lo1, hi1);
+      *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 0) << 2)) = lo0;
+      *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 1) << 2)) = hi0;
+      *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 2) << 2)) = lo1;
+      *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 3) << 2)) = hi1;
     }
   } else {
     const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
@@ -536,6 +609,23 @@ __device__ __forceinline__ void dcp_load_kv_tile_32x256_512t(
       *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, (c8 << 1) + 1) << 2)) =
           make_uint2(raw.z, raw.w);
     }
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
+    const int32_t r = tid >> 4;
+    const int32_t c16 = tid & 15;
+    const uint2 raw = (s_valid[r] != 0u)
+                          ? __ldg(reinterpret_cast<const uint2*>(
+                                base_u8 + (s_slot_head[r] << 7) + (c16 << 3)))
+                          : make_uint2(0u, 0u);
+    __half* dst = s_kv + (r << 8);
+    const int32_t c4_base = c16 << 2;
+    uint2 lo0, hi0, lo1, hi1;
+    onecat::tq4::decode8_h8_unit_half2(raw.x, lo0, hi0);
+    onecat::tq4::decode8_h8_unit_half2(raw.y, lo1, hi1);
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 0) << 2)) = lo0;
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 1) << 2)) = hi0;
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 2) << 2)) = lo1;
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 3) << 2)) = hi1;
   } else {
     const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
     const int32_t r = tid >> 4;    // 0..31
@@ -603,6 +693,23 @@ __device__ __forceinline__ void dcp_load_kv_tile_16x256_256t(
       *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, (c8 << 1) + 1) << 2)) =
           make_uint2(raw.z, raw.w);
     }
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
+    const int32_t r = tid >> 4;
+    const int32_t c16 = tid & 15;
+    const uint2 raw = (s_valid[r] != 0u)
+                          ? __ldg(reinterpret_cast<const uint2*>(
+                                base_u8 + (s_slot_head[r] << 7) + (c16 << 3)))
+                          : make_uint2(0u, 0u);
+    __half* dst = s_kv + (r << 8);
+    const int32_t c4_base = c16 << 2;
+    uint2 lo0, hi0, lo1, hi1;
+    onecat::tq4::decode8_h8_unit_half2(raw.x, lo0, hi0);
+    onecat::tq4::decode8_h8_unit_half2(raw.y, lo1, hi1);
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 0) << 2)) = lo0;
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 1) << 2)) = hi0;
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 2) << 2)) = lo1;
+    *reinterpret_cast<uint2*>(dst + (swizzle_c4(r, c4_base + 3) << 2)) = hi1;
   } else {
     const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
     const int32_t r = tid >> 4;    // 0..15

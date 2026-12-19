@@ -7,35 +7,13 @@ use std::time::Instant;
 use onecat_models::{StepInput, VisionStepInput};
 use tracing::warn;
 
-use crate::request::{FinishReason, SamplingParams, TokenMaskProvider, TokenOutput};
+use crate::request::{FinishReason, SamplingParams, TokenOutput};
 
+use super::pd_handoff::{ForcedSingleTokenMask, take_pd_decode_engram_seed};
 use super::{
     ContinuousScheduler, ScheduledSeqMeta, ScheduledStep, WaitingRequest, pack_block_tables,
     vision_prefix,
 };
-
-/// Single-token deterministic bitmask used during Jump-Forward multi-token ingest so the GPU
-/// samples exact `forced.last()` at the final position (keeping MTP/DFlash2 sync bit-exact).
-struct ForcedSingleTokenMask(i32);
-
-impl TokenMaskProvider for ForcedSingleTokenMask {
-    fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
-        let mut mask = vec![0u8; vocab_size];
-        if self.0 >= 0 && (self.0 as usize) < vocab_size {
-            mask[self.0 as usize] = 1;
-        }
-        Some(mask)
-    }
-
-    fn allowed_token_bitmask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u32>> {
-        let mut bits = vec![0u32; vocab_size.div_ceil(32)];
-        if self.0 >= 0 && (self.0 as usize) < vocab_size {
-            let idx = self.0 as usize;
-            bits[idx >> 5] |= 1u32 << (idx & 31);
-        }
-        Some(bits)
-    }
-}
 
 impl ContinuousScheduler {
     pub(super) fn build_prefill_step(&mut self, budget: usize) -> Option<ScheduledStep> {
@@ -69,8 +47,26 @@ impl ContinuousScheduler {
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
         let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
+        if hold_tails {
+            let any_parked = self.running.iter().any(|s| {
+                s.is_prefilling()
+                    && s.req.prompt_tokens.len().saturating_sub(s.prompt_processed) <= tail_reserve
+            });
+            if any_parked {
+                self.policy.note_pp_tail_hold();
+            }
+        } else {
+            self.policy.clear_pp_tail_hold();
+        }
 
-        for idx in 0..self.running.len() {
+        let prefill_order = super::policy::order_prefill_indices(
+            &self.running,
+            std::time::Instant::now(),
+            hold_tails
+                || self.policy.pp_stages() <= 1
+                || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
+        );
+        for idx in prefill_order {
             if !self.running[idx].is_prefilling() || remaining_budget == 0 {
                 continue;
             }
@@ -219,6 +215,7 @@ impl ContinuousScheduler {
                     generated_prefix,
                     jump_forward_tokens: Vec::new(),
                     cancel: seq.req.cancel.clone(),
+                    needs_penalty_seed: false,
                 });
             }
 
@@ -232,9 +229,7 @@ impl ContinuousScheduler {
             return None;
         }
 
-        // Intermediate prefill chunks where no sequence finishes its prompt never emit a token;
-        // leaving `logit_token_indices` empty lets rank workers skip the FP16 LM head, argmax /
-        // sampling, D2H readback, and the redundant mid-chunk `stream_sync`.
+        // Intermediate prefill chunks emit no token; skip LM head, sampling, and mid-chunk sync.
         if seqs.iter().all(|s| !s.produces_output) {
             logit_token_indices.clear();
         }
@@ -468,6 +463,7 @@ impl ContinuousScheduler {
                     generated_prefix: String::new(),
                     jump_forward_tokens: forced,
                     cancel: seq.req.cancel.clone(),
+                    needs_penalty_seed: false,
                 });
             }
 
@@ -538,6 +534,7 @@ impl ContinuousScheduler {
             return;
         }
         let victim = self.running.remove(idx);
+        self.policy.record_preemption();
         warn!(
             seq_id = victim.req.id,
             "KV pressure: preempting sequence back to waiting queue"
@@ -640,6 +637,8 @@ impl ContinuousScheduler {
         let mut query_start_loc = Vec::with_capacity(num_seqs + 1);
         let mut state_slots = Vec::with_capacity(num_seqs);
         let mut logit_token_indices = Vec::with_capacity(num_seqs);
+        let mut engram_prefix_seeds = Vec::with_capacity(num_seqs);
+        let mut has_engram_seed = false;
         let mut rope_pos_deltas = Vec::with_capacity(num_seqs);
         let mut has_rope_delta = false;
         let mut seqs = Vec::with_capacity(num_seqs);
@@ -695,6 +694,12 @@ impl ContinuousScheduler {
                 state_slots.push(seq.gdn_slot);
                 max_kv_len = max_kv_len.max(total_kv);
 
+                let (seed3, seed_active) = take_pd_decode_engram_seed(seq, pos);
+                has_engram_seed |= seed_active;
+                engram_prefix_seeds.push(seed3);
+                let needs_penalty_seed = seq.needs_penalty_seed;
+                seq.needs_penalty_seed = false;
+
                 seqs.push(ScheduledSeqMeta {
                     seq_id,
                     seed: crate::engine::sampler::derive_seq_seed(
@@ -709,6 +714,7 @@ impl ContinuousScheduler {
                     generated_prefix,
                     jump_forward_tokens: Vec::new(),
                     cancel: seq.req.cancel.clone(),
+                    needs_penalty_seed,
                 });
             }
 
@@ -753,7 +759,11 @@ impl ContinuousScheduler {
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),
-                engram_prefix_seeds: Vec::new(),
+                engram_prefix_seeds: if has_engram_seed {
+                    engram_prefix_seeds
+                } else {
+                    Vec::new()
+                },
                 vision_inputs: Vec::new(),
                 mrope_positions: None,
                 rope_pos_deltas: if has_rope_delta {

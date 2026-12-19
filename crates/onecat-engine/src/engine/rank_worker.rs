@@ -10,7 +10,7 @@ use onecat_models::blocks::step_io;
 use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::info;
 
 use crate::request::TokenLogprobInfo;
@@ -23,10 +23,13 @@ use super::sampler::{
     execute_sampled_topk_rejection, execute_sparse_spec_rejection,
     execute_sparse_spec_rejection_masked, sample_standard_step,
 };
-use super::submit::build_ngram_seed_step;
 use super::types::{
     MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
 };
+
+#[path = "rank_worker_aux.rs"]
+mod rank_worker_aux;
+use rank_worker_aux::run_mtp_prefill_sync;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rank_worker_main(
@@ -411,6 +414,7 @@ fn execute_rank_mtp_round(
             sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
         });
     }
+    let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
     let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
     let mut sampled = None;
@@ -448,6 +452,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             n_seqs,
@@ -466,6 +471,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             &dispatch.token_masks,
@@ -490,34 +496,6 @@ fn execute_rank_mtp_round(
         gpu_timing,
         sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
     })
-}
-
-fn run_mtp_prefill_sync(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    step: &StepDispatch,
-    sampled_tokens: &[i32],
-    stream: OnecatStream,
-) -> Result<()> {
-    if !step.ngram_prefix_seeds.is_empty()
-        && st
-            .runner
-            .accel_profile()
-            .is_some_and(|a| a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active)
-    {
-        let seed_step = build_ngram_seed_step(&step.ngram_prefix_seeds);
-        if seed_step.num_seqs > 0 {
-            st.runner
-                .mtp_prefill_sync(&ctx.sess, ctx.comm.as_ref(), &seed_step, &[], stream)?;
-        }
-    }
-    st.runner.mtp_prefill_sync(
-        &ctx.sess,
-        ctx.comm.as_ref(),
-        &step.input,
-        sampled_tokens,
-        stream,
-    )
 }
 
 fn execute_rank_step(

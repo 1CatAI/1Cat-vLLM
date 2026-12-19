@@ -108,6 +108,8 @@ pub(super) fn resolve_weights(
     let mut layers = Vec::with_capacity(model_cfg.num_hidden_layers);
     let mut sconv_specs: Vec<(i32, i32)> = Vec::new();
     let mut num_kv_layers = 0usize;
+    let mut num_swa_kv_layers = 0usize;
+    let mut max_swa_window = 0usize;
     let mut max_sconv_channels = 0usize;
     let mut max_moe_experts = 0i32;
     let mut max_moe_top_k = 0i32;
@@ -224,12 +226,7 @@ pub(super) fn resolve_weights(
                 || !has_gqa);
 
         let mixer = if has_rel {
-            let mut kv_layer_indices = Vec::with_capacity(layer_passes);
-            for _ in 0..layer_passes {
-                kv_layer_indices.push(num_kv_layers);
-                num_kv_layers += 1;
-            }
-            let rel = resolve_rel_attn_layer(
+            let mut rel = resolve_rel_attn_layer(
                 sess,
                 arena,
                 model_cfg,
@@ -247,12 +244,25 @@ pub(super) fn resolve_weights(
                 v_in_norm,
                 in_norm,
                 has_sep_norms,
-                kv_layer_indices,
+                Vec::with_capacity(layer_passes),
                 &mut sconv_specs,
                 &mut max_sconv_channels,
                 &mut has_dynamic_sconv,
                 stream,
             )?;
+            let uses_swa_ring = rel.is_local && rel.sliding_window > 0;
+            for _ in 0..layer_passes {
+                if uses_swa_ring {
+                    rel.kv_layer_indices.push(num_swa_kv_layers);
+                    num_swa_kv_layers += 1;
+                } else {
+                    rel.kv_layer_indices.push(num_kv_layers);
+                    num_kv_layers += 1;
+                }
+            }
+            if uses_swa_ring {
+                max_swa_window = max_swa_window.max(rel.sliding_window as usize);
+            }
             has_rel_attn = true;
             has_separate_qkv_norms |= rel.has_separate_qkv_norms;
             has_output_gate |= rel.gate_attn.is_some();
@@ -444,6 +454,8 @@ pub(super) fn resolve_weights(
         loop_cfg,
         layers,
         num_kv_layers,
+        num_swa_kv_layers,
+        max_swa_window,
         num_layer_visits,
         sconv_specs,
         inter_local,

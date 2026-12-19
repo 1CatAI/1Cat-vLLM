@@ -26,6 +26,7 @@ mod mla;
 mod mla_dcp;
 mod mla_proj;
 mod moe;
+mod pd_kv;
 mod pp_io;
 pub(crate) mod types;
 mod verify;
@@ -37,12 +38,13 @@ mod tests;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, Stream};
+use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, PinnedBuf, Stream};
 use onecat_plan::AccelerationProfile;
 use onecat_weights::WeightArena;
 
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
+pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
     PipelineStageConfig,
@@ -142,6 +144,8 @@ pub struct DeepseekV41Rank {
     c2_slot_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots * DSPARK_VERIFY_K, 2, 512] FP32
     d_kv_copy_src: DeviceBuffer,      // [max_batch * 2] i32
     d_kv_copy_dst: DeviceBuffer,      // [max_batch * 2] i32
+    h_kv_copy_src: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
+    h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     verify_save_c2: bool,
     dspark: Option<DsparkDrafter>,
 

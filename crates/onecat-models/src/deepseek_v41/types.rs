@@ -24,7 +24,114 @@ pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
 pub(super) const DSV41_WIN_RING_LEN: i32 = 144;
 pub(super) const DSV41_CAND_SOURCE_LAYER: usize = 20;
 pub(super) const DSV41_CAND_TOPK_BLOCKS: i32 = 2048;
-pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS: usize = 64;
+/// Dynamic VRAM-proportional prefix-snapshot bounds for DeepSeek-V4.1 (SGLang
+/// `--swa-full-tokens-ratio` style). Scales up to the balanced 2,048-slot tier on PP4 V100-32GB
+/// so heavy multi-turn Agent workloads retain hundreds of active endpoints + forks without
+/// premature state-slot thrashing while leaving ~12M-19M INT8 KV tokens free.
+pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS_MIN: usize = 64;
+pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS_MAX: usize = 2048;
+/// Default share of post-headroom free VRAM allocated to prefix snapshot rings (50%, capped at
+/// `DSV41_PREFIX_SNAPSHOT_SLOTS_MAX = 2048`). On PP4 V100-32GB (~1.41-1.55 MiB/slot), 2,048 slots
+/// consume ~2.86-3.15 GiB while leaving ~12M-19M INT8+DCP KV tokens (~11-18x 1M context).
+pub(super) const DSV41_PREFIX_SNAPSHOT_VRAM_NUM: usize = 50;
+pub(super) const DSV41_PREFIX_SNAPSHOT_VRAM_DEN: usize = 100;
+/// Hard ceiling on prefix-snapshot VRAM share even when explicitly overridden via env var or CLI.
+const DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT: usize = 55;
+
+/// Computes dedicated DeepSeek-V4.1 prefix-snapshot slot count from post-load free VRAM
+/// (after reserving active sequence slots and stage headroom) using the default 25% VRAM ratio.
+#[cfg(test)]
+pub(super) fn compute_dsv41_prefix_snapshot_slots(
+    enable_prefix_cache: bool,
+    avail_vram_bytes: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+    env_override: Option<usize>,
+) -> usize {
+    let default_ratio =
+        DSV41_PREFIX_SNAPSHOT_VRAM_NUM as f32 / DSV41_PREFIX_SNAPSHOT_VRAM_DEN as f32;
+    compute_dsv41_prefix_snapshot_slots_with_ratio(
+        enable_prefix_cache,
+        avail_vram_bytes,
+        num_layers,
+        num_c2_states,
+        default_ratio,
+        env_override,
+    )
+}
+
+/// Computes dedicated DeepSeek-V4.1 prefix-snapshot slot count from post-load free VRAM
+/// using an explicit `--prefix-state-vram-ratio` (`[0.05, 0.55]`).
+pub(super) fn compute_dsv41_prefix_snapshot_slots_with_ratio(
+    enable_prefix_cache: bool,
+    avail_vram_bytes: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+    vram_ratio: f32,
+    env_override: Option<usize>,
+) -> usize {
+    if !enable_prefix_cache || num_layers == 0 || avail_vram_bytes == 0 {
+        return 0;
+    }
+    let per_slot_bytes = num_layers
+        .saturating_mul((DSV41_WIN_RING_LEN as usize) * 512 * 2)
+        .saturating_add(num_c2_states.saturating_mul(2 * 512 * 4));
+    if per_slot_bytes == 0 {
+        return 0;
+    }
+    let hard_max_slots = (avail_vram_bytes / 100)
+        .saturating_mul(DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT)
+        / per_slot_bytes;
+    if hard_max_slots == 0 {
+        return 0;
+    }
+    if let Some(requested) = env_override {
+        return requested
+            .min(hard_max_slots)
+            .min(DSV41_PREFIX_SNAPSHOT_SLOTS_MAX);
+    }
+    let eff_ratio = if vram_ratio.is_finite() {
+        vram_ratio.clamp(0.05, (DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT as f32) / 100.0) as f64
+    } else {
+        DSV41_PREFIX_SNAPSHOT_VRAM_NUM as f64 / DSV41_PREFIX_SNAPSHOT_VRAM_DEN as f64
+    };
+    let target_bytes = ((avail_vram_bytes as f64) * eff_ratio) as usize;
+    let proportional = target_bytes / per_slot_bytes;
+    let safe_floor = DSV41_PREFIX_SNAPSHOT_SLOTS_MIN.min(hard_max_slots);
+    proportional.clamp(
+        safe_floor,
+        DSV41_PREFIX_SNAPSHOT_SLOTS_MAX.min(hard_max_slots),
+    )
+}
+
+/// Resolves prefix snapshot slot count from post-load `free_vram_bytes`, active slot reserve,
+/// configured `--prefix-state-vram-ratio`, and optional `ONECAT_PREFIX_SNAPSHOT_SLOTS` override.
+pub(super) fn resolve_dsv41_prefix_snapshot_slots(
+    enable_prefix_cache: bool,
+    free_vram_bytes: u64,
+    headroom_bytes: u64,
+    active_state_slots: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+    vram_ratio: f32,
+) -> usize {
+    let active_bytes = active_state_slots
+        .saturating_mul(num_layers * (DSV41_WIN_RING_LEN as usize) * 512 * 2)
+        .saturating_add(active_state_slots.saturating_mul(num_c2_states * 2 * 512 * 4));
+    let avail =
+        (free_vram_bytes.saturating_sub(headroom_bytes) as usize).saturating_sub(active_bytes);
+    let env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    compute_dsv41_prefix_snapshot_slots_with_ratio(
+        enable_prefix_cache,
+        avail,
+        num_layers,
+        num_c2_states,
+        vram_ratio,
+        env_override,
+    )
+}
 pub(super) const DSV41_DCP_CHUNK_ROWS: usize = 240;
 pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
@@ -385,6 +492,7 @@ pub(super) struct DsparkDrafter {
     pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
     pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
+    pub(super) h_aux_src_idx: PinnedBuf<i32>,
     pub(super) h_ctx_slots: PinnedBuf<i32>,
     pub(super) h_ctx_positions: PinnedBuf<i32>,
     /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
@@ -432,5 +540,69 @@ impl DsparkDrafter {
     #[inline]
     pub(super) fn markov_prev_mut_ptr(&self) -> DeviceMutPtr {
         DeviceMutPtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_MARKOV_PREV * 4)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_slot_tests {
+    use super::*;
+
+    const GIB: usize = 1024 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn dynamic_dsv41_prefix_slots_scale_proportionally_on_pp4_v100() {
+        // Disabled prefix caching -> 0 slots.
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(false, 16 * GIB, 10, 3, None),
+            0
+        );
+
+        // Typical V100-32GB PP4 Stage-0 (~6.6 GiB avail after 2 GiB headroom, 11 layers, 2 C2):
+        // 50% budget (~3.3 GiB) / ~1.55 MiB per slot -> capped cleanly at 2,048 slots!
+        let stage0_v100 = compute_dsv41_prefix_snapshot_slots(true, 6_750 * MIB, 11, 2, None);
+        assert_eq!(
+            stage0_v100, 2048,
+            "PP4 Stage-0 V100-32GB must reach full 2048-slot balanced pool (got {stage0_v100})"
+        );
+
+        // Typical V100-32GB PP4 Stage-3 (~5.83 GiB avail after 5 GiB headroom, 10 layers, 0 C2):
+        // 50% budget (~2.92 GiB) / ~1.41 MiB per slot -> 2,048 slots (~2.81 GiB), leaving ~19M KV tokens.
+        let stage3_v100 = compute_dsv41_prefix_snapshot_slots(true, 5_970 * MIB, 10, 0, None);
+        assert_eq!(
+            stage3_v100, 2048,
+            "PP4 Stage-3 V100-32GB must reach full 2048-slot balanced pool (got {stage3_v100})"
+        );
+
+        // Tighter VRAM (~2 GiB avail): scales proportionally (~720 slots, keeping 50% for KV).
+        let mid = compute_dsv41_prefix_snapshot_slots(true, 2 * GIB, 10, 3, None);
+        assert!(
+            (650..=780).contains(&mid),
+            "2 GiB VRAM must scale proportionally (~720 slots, got {mid})"
+        );
+
+        // Very tight VRAM (~150 MiB avail): degrades gracefully under 55% VRAM ceiling.
+        let tiny = compute_dsv41_prefix_snapshot_slots(true, 150 * MIB, 10, 3, None);
+        assert!(tiny > 0 && tiny < 64);
+
+        // Explicit env override is respected and safely clamped to hard VRAM ceiling & 2048 max.
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(512)),
+            512
+        );
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(9999)),
+            2048
+        );
+
+        // Explicit --prefix-state-vram-ratio scales proportionally on 2 GiB VRAM.
+        let low_ratio =
+            compute_dsv41_prefix_snapshot_slots_with_ratio(true, 2 * GIB, 10, 3, 0.25, None);
+        let high_ratio =
+            compute_dsv41_prefix_snapshot_slots_with_ratio(true, 2 * GIB, 10, 3, 0.55, None);
+        assert!(
+            low_ratio < mid && mid < high_ratio,
+            "vram_ratio must scale snapshot slots monotonically (low={low_ratio}, mid={mid}, high={high_ratio})"
+        );
     }
 }

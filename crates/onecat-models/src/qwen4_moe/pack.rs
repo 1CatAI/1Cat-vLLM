@@ -401,6 +401,7 @@ pub(super) fn pack_hc_and_attn_weights(
     final_hc: &mut Option<HcWeights>,
     use_hc: bool,
     tp_size: usize,
+    nvlink_full_mesh: bool,
     rank: usize,
     hidden_size: i32,
     hc_count: i32,
@@ -512,8 +513,9 @@ pub(super) fn pack_hc_and_attn_weights(
         Ok(())
     };
 
+    let use_hc_1hop = tp_size == 4 && nvlink_full_mesh;
     if use_hc && let Some(ref mut fhc) = *final_hc {
-        if tp_size == 4 {
+        if use_hc_1hop {
             pack_hc_1hop(fhc)?;
         } else {
             pack_hc_m8(fhc)?;
@@ -523,14 +525,14 @@ pub(super) fn pack_hc_and_attn_weights(
     for layer in layers {
         if use_hc {
             if let Some(ref mut ahc) = layer.attn_hc {
-                if tp_size == 4 {
+                if use_hc_1hop {
                     pack_hc_1hop(ahc)?;
                 } else {
                     pack_hc_m8(ahc)?;
                 }
             }
             if let Some(ref mut mhc) = layer.mlp_hc {
-                if tp_size == 4 {
+                if use_hc_1hop {
                     pack_hc_1hop(mhc)?;
                 } else {
                     pack_hc_m8(mhc)?;

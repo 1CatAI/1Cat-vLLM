@@ -198,10 +198,7 @@ impl UnifiedLmHead {
     ) -> Result<()> {
         if self.tp_size > 1 {
             let comm_ref = require_comm(comm, "packed greedy argmax")?;
-            if (self.tp_size == 2 || self.tp_size == 4)
-                && num_rows <= 512
-                && comm_ref.has_nvlink_p2p()
-            {
+            if (self.tp_size == 2 || self.tp_size == 4) && num_rows <= 512 {
                 match ops_comm::top1x_argmax(
                     comm_ref,
                     DevicePtr::from_buf(&self.d_local_argmax_packed),
@@ -258,7 +255,8 @@ impl UnifiedLmHead {
         if self.vocab_owned()
             && num_rows > 0
             && num_rows <= 64
-            && matches!(self.hidden_size, 2048 | 2560)
+            && self.hidden_size >= 1024
+            && (self.hidden_size % 128) == 0
             && let (Some(pw4), Some(fp16_ptr)) =
                 (self.qpn4_draft.as_ref(), self.weight.as_fp16_ptr())
         {
@@ -354,10 +352,11 @@ impl UnifiedLmHead {
         if self.vocab_owned()
             && num_rows > 0
             && num_rows <= 64
-            && matches!(self.hidden_size, 2048 | 2560)
+            && self.hidden_size >= 1024
+            && (self.hidden_size % 128) == 0
         {
             if let Some(ref hot) = self.hot_qpn_draft {
-                if num_rows <= 16 || self.hidden_size == 2560 {
+                if num_rows <= 16 || self.hidden_size >= 2560 {
                     ops_lm_head::lm_head_int4_qpn4_hot_argmax_sm70(
                         &OnecatLmHeadQpnDesc {
                             input: lm_input.as_ptr(),
@@ -405,7 +404,7 @@ impl UnifiedLmHead {
                     stream,
                 );
             }
-            if (num_rows <= 16 || self.hidden_size == 2560)
+            if (num_rows <= 16 || self.hidden_size >= 2560)
                 && let Some(ref pw4) = self.qpn4_draft
             {
                 ops_lm_head::lm_head_int4_qpn4_argmax_sm70(

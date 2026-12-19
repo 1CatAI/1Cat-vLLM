@@ -7,6 +7,7 @@ mod hermes;
 #[cfg(test)]
 mod hermes_tests;
 mod hermes_xml;
+mod mistral_tools;
 pub mod reasoning;
 #[cfg(test)]
 mod stream_regression_tests;
@@ -19,10 +20,12 @@ use std::sync::Arc;
 
 use onecat_engine::FinishReason;
 
+use crate::chat_template::mistral_chat::is_mistral_ident;
 use crate::chat_templates_deepseek::is_deepseek_v41_ident;
 
 pub(crate) use gemma4::find_gemma4_close_tag;
 pub(crate) use hermes::{find_hermes_close_tag, find_json_close_tag};
+pub(crate) use mistral_tools::has_mistral_closed_call;
 pub use reasoning::{ReasoningDelta, ReasoningStreamParser, ReasoningStyle, partial_tag_overlap};
 pub use tool_schema::{ParamTypeHint, ToolParamSchemaIndex};
 pub use tools::{ToolCallStreamParser, ToolDelta, ToolParserKind};
@@ -36,6 +39,7 @@ pub enum ParserFamily {
     DeepSeekV32,
     Inkling2,
     Gemma4,
+    Mistral5,
     Generic,
 }
 
@@ -53,6 +57,8 @@ impl ParserFamily {
             Some(Self::Gemma4)
         } else if s.contains("inkling") {
             Some(Self::Inkling2)
+        } else if is_mistral_ident(&s) {
+            Some(Self::Mistral5)
         } else if s.contains("qwen4") {
             Some(Self::Qwen4)
         } else if s.contains("qwen") {
@@ -82,6 +88,7 @@ impl ParserFamily {
             "deepseek" | "deepseek_v32" | "deepseek_v4" => Some(Self::DeepSeekV32),
             "inkling" | "inkling2" => Some(Self::Inkling2),
             "gemma" | "gemma4" => Some(Self::Gemma4),
+            "mistral" | "mistral5" | "nemochonk" | "tekken" => Some(Self::Mistral5),
             "generic" | "default" => Some(Self::Generic),
             _ => None,
         }
@@ -97,6 +104,7 @@ impl ParserFamily {
             },
             Self::Inkling2 => ReasoningStyle::Inkling,
             Self::Gemma4 => ReasoningStyle::Gemma4,
+            Self::Mistral5 => ReasoningStyle::MistralThink,
         }
     }
 
@@ -107,6 +115,7 @@ impl ParserFamily {
             Self::DeepSeekV32 => ToolParserKind::DeepSeekV32V4,
             Self::Inkling2 => ToolParserKind::Inkling2,
             Self::Gemma4 => ToolParserKind::Gemma4,
+            Self::Mistral5 => ToolParserKind::Mistral,
         }
     }
 
@@ -118,6 +127,7 @@ impl ParserFamily {
             Self::DeepSeekV32 => "deepseek_v32",
             Self::Inkling2 => "inkling2",
             Self::Gemma4 => "gemma4",
+            Self::Mistral5 => "mistral5",
             Self::Generic => "generic",
         }
     }
@@ -197,6 +207,8 @@ impl OutputStreamParser {
             ReasoningStreamParser::with_style(family.reasoning_style(), implicit_thinking)
         } else if matches!(family.reasoning_style(), ReasoningStyle::ThinkTag { .. }) {
             ReasoningStreamParser::new_disabled_strip_leading_close()
+        } else if family.reasoning_style() == ReasoningStyle::MistralThink {
+            ReasoningStreamParser::new_disabled_strip_mistral_close()
         } else {
             ReasoningStreamParser::with_style(ReasoningStyle::Disabled, false)
         };
@@ -450,7 +462,11 @@ pub fn parse_complete_with_finish_stop_and_tools(
         || (parse_reasoning
             && matches!(family.reasoning_style(), ReasoningStyle::ThinkTag { .. })
             && !text.contains("<think>")
-            && text.contains("</think>"));
+            && text.contains("</think>"))
+        || (parse_reasoning
+            && family.reasoning_style() == ReasoningStyle::MistralThink
+            && !text.contains("[THINK]")
+            && text.contains("[/THINK]"));
     let mut parser = OutputStreamParser::with_tool_schemas(
         family,
         effective_implicit,

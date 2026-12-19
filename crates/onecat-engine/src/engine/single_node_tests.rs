@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Unit tests for Single-Node TP async overlap coordinator loop & Sleep/Wake.
+// SPDX-License-Identifier: Apache-2.0 — 1Cat-vLLM 2.0.0: unit tests for the Single-Node TP async overlap coordinator loop & Sleep/Wake.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread;
@@ -40,6 +39,7 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
         dcp_size: 1,
         eos_token_ids: vec![63],
         prefill_lane: None,
+        scheduler_policy: Default::default(),
     }
 }
 
@@ -65,6 +65,7 @@ pub(in crate::engine) fn mock_wake_report(rank: usize) -> RankInitReport {
         gdn_host_bytes_per_slot: 0,
         supports_embeddings: true,
         accepts_external_drafts: false,
+        has_vision_tower: false,
     }
 }
 
@@ -252,8 +253,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
         );
     });
 
-    // Submit request expecting 6 tokens total: 1 prefill (11) + MtpRound #1 (20,21,22) +
-    // pipelined MtpSync #1 + MtpRound #2 (20,21 -> Length), exercising full TP2 overlap!
+    // Submit request expecting 6 tokens total: 1 prefill (11) + MtpRound #1 (20,21,22) + pipelined MtpSync #1 + MtpRound #2 (20,21 -> Length), exercising full TP2 overlap!
     let mut rx = push_test_req(&shared, 1, vec![1, 2, 3, 4, 5], 6);
     let received = collect_tokens(&mut rx, 6);
     assert_eq!(

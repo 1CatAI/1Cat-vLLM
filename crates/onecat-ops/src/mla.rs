@@ -3,11 +3,12 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatC2PoolNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc,
-    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
+    OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
+    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
+    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
+    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -245,6 +246,15 @@ pub fn kv_block_copy_bytes(args: &KvBlockCopyBytesArgs, stream: OnecatStream) ->
 }
 
 #[inline]
+pub fn kv_block_transfer_bytes(
+    desc: &OnecatKvBlockTransferDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_kv_block_transfer_bytes(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
 pub fn attn_mla_index_score_int8_dcp(
     sess: &Session,
     desc: &OnecatMlaIndexInt8Desc,
@@ -299,5 +309,23 @@ pub fn attn_mla_dcp_combine_invrope(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_dcp_combine_invrope(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn layernorm_fp16(desc: &OnecatLayerNormDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_layernorm_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dsa_indexer_prep_int8(desc: &OnecatDsaIndexerPrepDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dsa_indexer_prep_int8(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dcp_mqa_kv_write(desc: &OnecatDcpMqaKvWriteDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dcp_mqa_kv_write(desc, stream) })?;
     Ok(())
 }

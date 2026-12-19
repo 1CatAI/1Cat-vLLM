@@ -120,6 +120,11 @@ OnecatStatus onecat_vision_scatter_embed_fp16(
     void* text_embeds_inout, int32_t num_vision_tokens, int32_t num_text_tokens,
     int32_t hidden_size, OnecatStream stream);
 
+// Fused LayerScale + residual add: `residual_inout[t, d] += gamma[d] * x[t, d]` (FP32 acc).
+OnecatStatus onecat_vision_layerscale_add_fp16(
+    void* residual_inout, const void* x, const void* gamma, int32_t num_tokens,
+    int32_t hidden_size, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

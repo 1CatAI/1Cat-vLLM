@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to **1Cat-vLLM V2** (Pure-Rust 2024 + AOT SM70 CUDA 12.8) are documented in this file.
+All notable changes to **1CatRT** (Pure-Rust 2024 + AOT SM70 CUDA 12.8, formerly 1Cat-vLLM V2) are documented in this file.
 
-> Legacy V1 (`v1.6.1`, Python/PyTorch) is archived read-only on branch `release/v1.6` and tag `v1.6.1`.
+> Legacy Python/PyTorch V1 (`v1.6.1`) is archived read-only on branch `release/v1.6` and tag `v1.6.1`.
 
 ---
 
@@ -31,6 +31,9 @@ All notable changes to **1Cat-vLLM V2** (Pure-Rust 2024 + AOT SM70 CUDA 12.8) ar
 - `HybridPrefixCache` reserves 1/8 of pools of 64+ slots for periodic checkpoints, which a pool full of endpoints refused.
 - TP2 on V100-PCIE, one shared context and distinct short tails: 4x16K 14.1 -> 3.5 s, 4x5K 3.7 -> 1.2 s, 3x64K 40.8 -> 13.6 s.
 
+#### PLE RAM mode (`ONECAT_PLE_RAM_MODE`)
+- `ONECAT_PLE_RAM_MODE=ram` (or `anon`) loads the Qwen4 PLE sidecar table into shared anonymous RAM instead of a file-backed page-cache `mmap`, and skips the page-cache warm-up prefetch that only applies to the file-backed path.
+
 #### 16-row packed mHC kernels
 - `hc_{down_silu_inj,up_mix}_m16_packed_kernel` (`hc_pack.cu`) read each packed weight once for 9..16 rows instead of once per 8 rows; bit-identical to the M8 kernels (`test_hc_packed_rows_match_m8`), `lmem == 0`. The C ABI is unchanged. Whole step at M=16 38.7 -> 26.7 us, M=32 74.8 -> 50.7 us; greedy code round p50 C=2 14.39 -> 13.32 ms (698.0 tok/s), C=4 24.67 -> 22.46 ms (845.4 tok/s).
 
@@ -45,42 +48,33 @@ All notable changes to **1Cat-vLLM V2** (Pure-Rust 2024 + AOT SM70 CUDA 12.8) ar
 
 ---
 
-## [2.3.0] — Pure-Rust + AOT SM70 Full-Parity Release (C ABI `20300`)
+## [2.0.0] — 2026-12-18 · 1CatRT Native SM70 Release (C ABI `20302`)
+
+First official release of the pure-Rust 2024 + ahead-of-time SM70 CUDA 12.8 engine (`onecat` + `lib1cat_sm70.so`, 335 C ABI symbols, 130 checked struct layouts, zero Python/PyTorch runtime).
 
 ### Added
 
 #### SM70 Kernels & Quantization (`csrc/sm70/`)
-- **Gemma 4 FP8 / NVFP4 / WNA16 Native GeGLU MoE**: Added native GeGLU (`OnecatMoeActivation::GeluApprox`) fused MoE dispatch across FP8, NVFP4, and WNA16 quantization formats alongside zero-spill GPU `logit_softcap_mask_fp16`.
-- **Inkling-2-Mini TensorCore Prefill**: Accelerated `rel_paged_attention` and `moe_softcap_swiglu` prefill with grouped cuBLAS and Volta HMMA884 TensorCore paths (`lmem == 0B`).
-- **Native Dynamic Multi-Tenant LoRA Kernel**: Added `onecat_lora_bgmv_add_fp16` (`csrc/sm70/kernels/gemm/lora_bgmv.cu`) with 3-way C ABI layout verification and zero local memory spills.
-- **GPU Sampler Parity**: Added true per-sequence independent `seeds` in batched decode/spec-verify and `top_k > 64` support with `min_p` filtering and exact `logprobs`/`top_logprobs`.
-- **Multi-Architecture Backend Query C ABI**: Added `onecat_query_backend_info()` and `OnecatBackendCaps` bitmask reporting (`wmma_fp16`, `nvlink_p2p_ll`, `fp8_emulated`, `lora_bgmv`, `moe_geglu`, plus future `sm80`/`sm89`/`sm90` capability flags).
+- **AOT Volta Kernel Suite (`lmem == 0B`)**: Eight capability families (`common`, `gemm`, `attention`, `moe`, `norm_quant`, `ssm`, `spec_decode`, `vision`) compiled strictly AOT for `sm_70` and verified with `onecat audit-ptx --strict`.
+- **Qwen4 / Qwen3.5 / Inkling-2 Kernels**: Fused GDN verify & chunk prefill, QSA sparse attention with TQ4-NC 4-bit KV + DCP=2, bounded 2048-token DFlash2 sliding ring, Inkling-2 fused SConv+TQ8, bounded SWA modulo-ring KV cache, TensorCore grouped cuBLAS / Volta HMMA884 prefill, and ViT-23L Vision kernels.
+- **DeepSeek-V4.1 `PP4×TP4×DCP4` & Communication**: Wave-6 MXFP4 MoE + MLA + 4-stream mHC + Engram + DSpark-5 kernels, 1-RTT zero-barrier NVLink P2P-LL all-reduce/argmax, host-mapped PCIe LL comm, and dynamic-`dlopen` multi-node IB NCCL transport.
+- **Gemma 4 & Dynamic LoRA**: Native GeGLU MoE across FP8/NVFP4/WNA16, zero-spill GPU `logit_softcap_mask_fp16`, and native `onecat_lora_bgmv_add_fp16` multi-tenant LoRA kernel.
+- **GPU Sampler & Backend Discovery**: Per-sequence independent seeds, `top_k > 64` with `min_p` and exact `logprobs`/`top_logprobs`, plus `onecat_query_backend_info()` (`v3.0`-ready multi-architecture plugin boundary).
 
-#### Engine, Recurrent L2 HiCache & Multi-Node PP4 (`crates/onecat-{engine,kv,models,plan}/`)
-- **Dynamic Multi-Tenant LoRA Lifecycle & RadixCache Tenant Isolation**: Added `LoraAdapterInfo`, runtime `load_lora_adapter` / `unload_lora_adapter` / `list_lora_adapters` / `has_lora_adapter`, `submit_with_lora`, and per-adapter RadixCache tenant isolation so concurrent adapters never cross-contaminate cached prefixes.
-- **Full Recurrent L2 HiCache (Qwen4 & Inkling-2)**: Added CPU pinned-RAM L2 HiCache state snapshot and restore for Qwen4 (`QSA+PLE` + GDN) and Inkling-2 (`SConv`) synchronized with paged KV blocks.
-- **Multi-Node `PP4×TP4` Sampling & Grammar Parity**: Extended the PP4 coordinator and stage wire protocol with full `token_mask` (llguidance structured output), `logit_bias`, and `logprobs`/`top_logprobs` parity.
-- **`v3.0`-Ready `ArchBackend` Plugin Boundary**: Added `onecat_plan::backend::{ArchBackend, BackendCapabilities, resolve_backend_library}` mapping compute capabilities to `lib1cat_sm70.so`, `lib1cat_sm80.so`, `lib1cat_sm89.so`, and `lib1cat_sm90.so`.
+#### Engine, Prefix Caching & Multi-Node Disaggregation (`crates/onecat-{engine,kv,models,plan,weights}/`)
+- **6 Modular `0 unsafe` Model Families**: `qwen35_dense`, `qwen4_moe`, `deepseek_v41`, `gemma4`, `llama_qwen`, and `inkling2` backed by shared `blocks/*` primitives.
+- **UnifiedRadixCache & SGLang-Aligned Scheduler**: FlashStates Unit Eviction, LPM/FCFS waiting policies, `AdmissionWatermark`, session protection, bounded-quantum PP4 scheduling, Aging-SRPT, small-prefill coalescing, ITL telemetry, and CPU pinned-RAM L2 HiCache offload/restore.
+- **Cross-Cluster PP4 IB RDMA PD Disaggregation**: Disaggregated `--pd-role prefill|decode`, binary PD prefill wire framing, pre-flight liveness probing with warm-handshake retry, and dual-pool PD routing.
+- **Pure-Rust Streaming `.1cw` Packer & `onecat engram`**: Direct Safetensors / WNA16 / GGUF auto-packing into `~/.cache/1cat/packs` (`onecat pack`, `onecat cache ls|clear`, `onecat rebalance-pp`) and GPU-free DeepSeek-V4.1 Engram sidecar generation with read-back CRC32 verification.
+- **Dynamic Multi-Tenant LoRA Lifecycle**: Runtime load/unload/list APIs with per-adapter RadixCache tenant isolation.
 
-#### Serving, Multimodal & Elastic DP Router (`crates/onecat-{serve,vision}/`)
-- **vLLM-Compatible Dynamic LoRA HTTP API**: Added `POST /v1/load_lora_adapter` and `POST /v1/unload_lora_adapter` (`crates/onecat-serve/src/lora_api.rs`), dynamic LoRA adapter cards on `GET /v1/models`, and per-request adapter routing across `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, and `/v1/responses`.
-- **Pure-Rust Audio WAV / Log-Mel Frontend**: Added `#![forbid(unsafe_code)]` WAV decoding, resampling, and Log-Mel spectrogram extraction (`onecat-vision/src/audio*.rs`, `onecat-serve/src/audio_input.rs`) with SSRF and payload size hardening.
-- **Elastic DP Router (`onecat router`)**: Added live KV-pressure telemetry scoring from `/v1/1cat/status` and hot worker administration endpoints (`GET /v1/router/workers`, `POST /v1/router/workers`, `DELETE /v1/router/workers` with graceful drain).
+#### Serving, CLI & Release Distribution (`crates/onecat-{serve,vision,cli}/`, `docker/`, `tools/v2/`)
+- **OpenAI & Anthropic HTTP/SSE Server**: `/v1/chat/completions`, `/v1/completions` (token-ID prompts, `echo`, raw byte `logprobs`), `/v1/responses` (`previous_response_id`, `item_reference`), `/v1/embeddings`, `/v1/messages`, `thinking_token_budget`, Hermes/Qwen/DSML/Gemma4/Inkling2 tool & reasoning parsers, `llguidance` structured output grammar, Prometheus `/metrics` (with speculative decode counters), `/v1/1cat/status`, and `onecat router`.
+- **Single-Binary CLI (`onecat`)**: `doctor`, `plan`, `pack`, `engram`, `rebalance-pp`, `audit-ptx`, `verify`, `cache`, `bench`, `serve`, and `router`.
+- **Zero-`LD_LIBRARY_PATH` Installers & Docker**: Prebuilt portable (`--bundle-cuda`) and pure Apache-2.0 (`--thin`) `.tar.gz` archives, Ubuntu/Debian `.deb` installer support (`package_release.sh --deb`), one-line installer (`tools/v2/install.sh`), and lean multi-stage `docker/Dockerfile.v2`.
 
-#### CLI, Docker & Nightly V100 CI (`crates/onecat-cli/`, `docker/`, `.github/workflows/`)
-- **CLI `--lora name=path` Preloading**: Added repeatable `--lora NAME=PATH` flag to `onecat serve` (without expanding `EngineConfig`, which remains within its `<= 25` field cap).
-- **Enhanced `onecat doctor` Backend Diagnostics**: Displays active native backend plugin identity, ABI version, SM range, capability flag list, resolved library path, and matching `v3.0` backend plugin target names for non-SM70 GPUs in both human-readable and `--json` outputs.
-- **Nightly V100 CI Workflow**: Added `.github/workflows/v2-nightly-v100.yml` (`schedule` + `workflow_dispatch` on `[self-hosted, linux, v100]`) running AOT SM70 build, full CTests, `cargo fmt`/`clippy`/`test`/`build`, 20/20 hygiene + ELF audit, `shellcheck`, `onecat audit-ptx --strict`, and `onecat doctor --json`.
-- **Hardened Lean Docker Runtime (`docker/Dockerfile.v2`)**: Multi-stage CUDA 12.8 + `rust-toolchain.toml` pinned Rust build with `test_abi_layout`, `audit-ptx --strict`, `/health` `HEALTHCHECK`, non-root `onecat` runtime user, and zero Python / zero `libtorch`.
-
-### Changed & Hardened
-- Upgraded C ABI lockstep to `20300` with 294/294 1:1 C ABI header ↔ Rust FFI symbol parity and automated `sizeof`/`offsetof` layout verification.
-- Fenced Qwen4 Layer-1 PLE async `copy_stream` writes behind `compute_stream` via `d_emb_safe` to eliminate multi-chunk long-context races with zero decode overhead.
-- Hardened 20/20 source, FFI, ELF, and internal leak hygiene gates in `tools/v2/check_v2_hygiene.sh`.
-
----
-
-## [2.0.0 – 2.2.x] — Pure-Rust + AOT SM70 Rewrite
-
-- Replaced legacy Python/PyTorch V1 runtime with the 6-layer acyclic Rust 2024 + AOT `sm_70` CUDA 12.8 architecture (`onecat` + `lib1cat_sm70.so`).
-- Delivered 6 zero-`unsafe` modular model families (`qwen35_dense`, `qwen4_moe`, `deepseek_v41`, `gemma4`, `llama_qwen`, `inkling2`), pure-Rust `.1cw` streaming packer & cache, RadixCache prefix caching, adaptive speculative decoding (`MTP` / `DFlash2` / `DSpark5`), SM70 Vision Tower, OpenAI/Anthropic/Responses APIs, and Prefix-Aware DP Router.
+### Security & Hardening
+- Restricted `X-Onecat-Pd-Prefill` peer routing on Decode nodes strictly to the configured `--pd-prefill` allowlist (preventing SSRF and `--api-key` credential forwarding to untrusted hosts).
+- Required `--api-key` (fail-closed HTTP 403 when unset) on mutating `/v1/sleep` and `/v1/wake` control endpoints, matching `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, and router `/v1/router/workers`.
+- Added `ONECAT_RELEASE_BUILD=1` and `package_release.sh` RUNPATH verification so distributed binaries embed only `$ORIGIN` and `$ORIGIN/../lib` (zero build-host paths).
+- Enforced 20/20 source, FFI, ELF, and internal path leak hygiene gates in `tools/v2/check_v2_hygiene.sh`.

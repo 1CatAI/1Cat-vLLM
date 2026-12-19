@@ -40,6 +40,10 @@ impl Qwen4MoeRank {
         let df = self.dflash2_ref()?;
         let s = &df.shared;
         let sh = &self.shared;
+        let table = df
+            .ring
+            .as_ref()
+            .map_or(&self.step_io.d_block_table, |r| &r.table);
         let k = active_k.clamp(1, s.steps);
         let k1 = k + 1;
         let num_seqs = eff_b as i32;
@@ -86,10 +90,10 @@ impl Qwen4MoeRank {
         )?;
 
         // 2. Execute 5 DFlash2 layers (exact dflash_sm70 BF16-RNE + causal SWA=2048 attn + grouped conv + SwiGLU)
-        let kv_codec_kind = sh.kv_arena.kv_codec_kind;
-        let kv_codec = sh.kv_arena.kv_codec;
+        let kv_codec_kind = super::buffers::effective_df_kv_codec(sh.kv_arena.kv_codec_kind);
+        let kv_codec = kv_codec_kind.to_ffi();
         let (df_kv_bytes, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
-            sh.kv_arena.total_blocks,
+            s.kv_blocks,
             sh.kv_arena.block_size as usize,
             s.local_kv_heads as usize,
             s.head_dim as usize,
@@ -337,8 +341,7 @@ impl Qwen4MoeRank {
                         q: df.d_draft_q.as_ptr(),
                         k_cache: s.k_caches[d].as_ptr(),
                         v_cache: s.v_caches[d].as_ptr(),
-                        block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
-                            .as_typed_ptr::<i32>(),
+                        block_table: DevicePtr::from_buf(table).as_typed_ptr::<i32>(),
                         seq_lens: df.df_slot_ptr(3).as_typed_ptr::<i32>(),
                         output: df.d_draft_attn_out.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
@@ -361,8 +364,7 @@ impl Qwen4MoeRank {
                     v_cache: s.v_caches[d].as_ptr(),
                     k_scales: df_ks.as_ptr(),
                     v_scales: df_vs.as_ptr(),
-                    block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
-                        .as_typed_ptr::<i32>(),
+                    block_table: DevicePtr::from_buf(table).as_typed_ptr::<i32>(),
                     seq_lens: df.df_slot_ptr(3).as_typed_ptr::<i32>(),
                     query_start_loc: df.df_slot_ptr(4).as_typed_ptr::<i32>(),
                     output: df.d_draft_attn_out.as_mut_ptr(),

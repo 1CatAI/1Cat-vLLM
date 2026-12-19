@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20301u
+#define ONECAT_ABI_VERSION 20303u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -70,7 +70,8 @@ typedef enum OnecatKvCodec {
   ONECAT_KV_FP16 = 0,
   ONECAT_KV_INT8_PER_TOKEN_HEAD = 1,
   ONECAT_KV_FP8_E4M3 = 2,
-  ONECAT_KV_NVFP4_PLANAR = 3
+  ONECAT_KV_NVFP4_PLANAR = 3,
+  ONECAT_KV_TQ4_NC = 4
 } OnecatKvCodec;
 
 typedef enum OnecatQuantLayout {
@@ -90,7 +91,8 @@ typedef enum OnecatQuantLayout {
 
 typedef enum OnecatMoeActivation {
   ONECAT_MOE_ACT_SWIGLU = 0,
-  ONECAT_MOE_ACT_GEGLU = 1
+  ONECAT_MOE_ACT_GEGLU = 1,
+  ONECAT_MOE_ACT_CLAMPED_RELU2 = 2
 } OnecatMoeActivation;
 
 typedef struct OnecatDeviceInfo {

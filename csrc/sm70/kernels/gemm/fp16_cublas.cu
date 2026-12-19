@@ -272,8 +272,10 @@ struct Fp16LtAlgoKey {
   int m_bucket;
   int k;
   int n;
+  int has_beta;
   bool operator==(const Fp16LtAlgoKey& o) const {
-    return dev == o.dev && m_bucket == o.m_bucket && k == o.k && n == o.n;
+    return dev == o.dev && m_bucket == o.m_bucket && k == o.k && n == o.n &&
+           has_beta == o.has_beta;
   }
 };
 struct Fp16LtAlgoKeyHash {
@@ -282,6 +284,7 @@ struct Fp16LtAlgoKeyHash {
     h = h * 1315423911ULL ^ static_cast<size_t>(s.m_bucket);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.k);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.n);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.has_beta);
     return h;
   }
 };
@@ -428,7 +431,7 @@ static bool try_init_batch_invariant_lt_algo(
   } else if (m <= 64 && n < 16384) {
     cands = kMidM;
     num_cands = 4;
-  } else if (m <= 128 || (n < 512 && m <= 512)) {
+  } else if (m <= 128 || n <= 512) {
     cands = kMedM;
     num_cands = 3;
   }
@@ -471,9 +474,9 @@ static bool try_init_batch_invariant_lt_algo(
 }
 
 static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
-                                 int k, float alpha, const void* b_ptr,
-                                 const void* a_ptr, void* c_ptr,
-                                 cudaStream_t stream) {
+                                 int k, float alpha, float beta,
+                                 const void* b_ptr, const void* a_ptr,
+                                 void* c_ptr, cudaStream_t stream) {
   cublasLtHandle_t lt = onecat::detail::unwrap_cublaslt(sess);
   size_t raw_ws_bytes = 0;
   void* ws = onecat::detail::unwrap_cublas_ws(sess, &raw_ws_bytes);
@@ -486,12 +489,14 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
   Fp16LtCachedDescs d{};
   bool transient_descs = false;
   Fp16LtCachedAlgo cached{};
+  bool from_cache = false;
+  const int has_beta = (beta != 0.0f) ? 1 : 0;
   const int m_bucket = (m <= 16)    ? 16
                        : (m <= 64)  ? 64
                        : (m <= 128) ? 128
                        : (m <= 512) ? 512
                                     : 1024;
-  const Fp16LtAlgoKey algo_key{dev, m_bucket, k, n};
+  const Fp16LtAlgoKey algo_key{dev, m_bucket, k, n, has_beta};
   {
     std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
     if (!get_fp16_lt_descs_locked(dev, m, k, n, d, transient_descs)) {
@@ -500,20 +505,15 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
     auto it = g_fp16_lt_algo_cache.find(algo_key);
     if (it != g_fp16_lt_algo_cache.end()) {
       cached = it->second;
+      from_cache = cached.valid;
     }
   }
   Fp16LtTransientDescGuard desc_guard{&d, transient_descs};
-
-  const float beta = 0.0f;
 
   if (!cached.valid &&
       try_init_batch_invariant_lt_algo(lt, d, n, m, k, ws_bytes,
                                        &cached.algo)) {
     cached.valid = true;
-    std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
-    if (g_fp16_lt_algo_cache.size() < 512) {
-      g_fp16_lt_algo_cache[algo_key] = cached;
-    }
   }
 
   if (!cached.valid) {
@@ -532,10 +532,11 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
     constexpr int kMax = 64;
     cublasLtMatmulHeuristicResult_t res[kMax];
     int nFound = 0;
-    if (cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC,
-                                       d.layC, pref, kMax, res, &nFound) !=
-            CUBLAS_STATUS_SUCCESS ||
-        nFound <= 0) {
+    if ((cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC,
+                                        d.layC, pref, kMax, res, &nFound) !=
+             CUBLAS_STATUS_SUCCESS ||
+         nFound <= 0) &&
+        has_beta == 0) {
       const uint32_t all_red = CUBLASLT_REDUCTION_SCHEME_MASK;
       cublasLtMatmulPreferenceSetAttribute(
           pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &all_red,
@@ -559,6 +560,16 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
         if (res[i].state != CUBLAS_STATUS_SUCCESS ||
             res[i].workspaceSize > ws_bytes) {
           continue;
+        }
+        if (has_beta != 0) {
+          uint32_t rscheme = CUBLASLT_REDUCTION_SCHEME_NONE;
+          size_t rsz = 0;
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &res[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &rscheme,
+              sizeof(rscheme), &rsz);
+          if (rscheme == CUBLASLT_REDUCTION_SCHEME_INPLACE) {
+            continue;
+          }
         }
         if (first_valid < 0) first_valid = i;
         if (m > 128 && n >= 512) {
@@ -603,51 +614,59 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
           }
         }
       }
-      if (picked < 0) picked = (picked_alt >= 0) ? picked_alt : ((first_valid >= 0) ? first_valid : 0);
-      cached.algo = res[picked].algo;
-      // If heuristic returned split_k=1 for tall-K skinny-N, promote split_k=4 when supported.
-      if (m >= 256 && n >= 256 && n < 512 && k >= 4096 && ws != nullptr &&
-          ws_bytes >= static_cast<size_t>(m) * n * 4u) {
-        int cur_sk = 1;
-        size_t sz = 0;
-        cublasLtMatmulAlgoConfigGetAttribute(
-            &cached.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &cur_sk,
-            sizeof(cur_sk), &sz);
-        if (cur_sk < 2) {
-          for (int try_sk : {4, 3, 2}) {
-            cublasLtMatmulAlgo_t cand = cached.algo;
-            uint32_t red_scheme = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (cublasLtMatmulAlgoConfigSetAttribute(
-                    &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &try_sk,
-                    sizeof(try_sk)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulAlgoConfigSetAttribute(
-                    &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
-                    sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulAlgoCheck(lt, d.opDesc, d.layA, d.layB, d.layC,
-                                        d.layC, &cand, &chk) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                chk.state == CUBLAS_STATUS_SUCCESS &&
-                chk.workspaceSize <= ws_bytes) {
-              cached.algo = cand;
-              break;
+      if (picked < 0) picked = (picked_alt >= 0) ? picked_alt : first_valid;
+      if (picked >= 0) {
+        cached.algo = res[picked].algo;
+        // If heuristic returned split_k=1 for tall-K skinny-N, promote split_k=4 when supported.
+        if (m >= 256 && n >= 256 && n < 512 && k >= 4096 && ws != nullptr &&
+            ws_bytes >= static_cast<size_t>(m) * n * 4u) {
+          int cur_sk = 1;
+          size_t sz = 0;
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &cached.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &cur_sk,
+              sizeof(cur_sk), &sz);
+          if (cur_sk < 2) {
+            for (int try_sk : {4, 3, 2}) {
+              cublasLtMatmulAlgo_t cand = cached.algo;
+              uint32_t red_scheme = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+              cublasLtMatmulHeuristicResult_t chk{};
+              if (cublasLtMatmulAlgoConfigSetAttribute(
+                      &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &try_sk,
+                      sizeof(try_sk)) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulAlgoConfigSetAttribute(
+                      &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
+                      sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulAlgoCheck(lt, d.opDesc, d.layA, d.layB, d.layC,
+                                          d.layC, &cand, &chk) ==
+                      CUBLAS_STATUS_SUCCESS &&
+                  chk.state == CUBLAS_STATUS_SUCCESS &&
+                  chk.workspaceSize <= ws_bytes) {
+                cached.algo = cand;
+                break;
+              }
             }
           }
         }
-      }
-      cached.valid = true;
-      std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
-      if (g_fp16_lt_algo_cache.size() < 512) {
-        g_fp16_lt_algo_cache[algo_key] = cached;
+        cached.valid = true;
       }
     }
+  }
+
+  if (has_beta != 0 && !cached.valid) {
+    return false;
   }
 
   cublasStatus_t status = cublasLtMatmul(
       lt, d.opDesc, &alpha, b_ptr, d.layA, a_ptr, d.layB, &beta, c_ptr, d.layC,
       c_ptr, d.layC, cached.valid ? &cached.algo : nullptr, ws, ws_bytes,
       stream);
-  if (status != CUBLAS_STATUS_SUCCESS && cached.valid) {
+  if (status == CUBLAS_STATUS_SUCCESS && cached.valid && !from_cache) {
+    std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
+    if (g_fp16_lt_algo_cache.size() < 512) {
+      g_fp16_lt_algo_cache[algo_key] = cached;
+    }
+  }
+  if (status != CUBLAS_STATUS_SUCCESS && cached.valid && has_beta == 0) {
     status = cublasLtMatmul(lt, d.opDesc, &alpha, b_ptr, d.layA, a_ptr, d.layB,
                             &beta, c_ptr, d.layC, c_ptr, d.layC, nullptr, ws,
                             ws_bytes, stream);
@@ -730,12 +749,12 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     const float alpha = desc->alpha;
     const float beta = desc->beta;
     const int cur_dev = onecat::sm70::resolve_device(sess, stream);
-    const bool use_lt = !desc->out_fp32 && beta == 0.0f && desc->m >= 9 &&
-                        desc->n >= 8 && desc->k >= 64 &&
+    const bool use_lt = !desc->out_fp32 && (beta == 0.0f || beta == 1.0f) &&
+                        desc->m >= 9 && desc->n >= 8 && desc->k >= 64 &&
                         (desc->n & 7) == 0 && (desc->k & 7) == 0;
     if (!(use_lt &&
           try_fp16_cublaslt_tn(sess, cur_dev, desc->n, desc->m, desc->k, alpha,
-                               desc->b, desc->a, desc->c, cu_stream))) {
+                               beta, desc->b, desc->a, desc->c, cu_stream))) {
       cublasStatus_t cb_st =
           cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m,
                        desc->k, &alpha, desc->b, CUDA_R_16F, desc->k, desc->a,
@@ -1267,7 +1286,7 @@ extern "C" OnecatStatus onecat_mtp_advance_draft(
   if (desc == nullptr || desc->meta == nullptr ||
       desc->mtp_d_draft_next_tok == nullptr || desc->actual_b < 0 ||
       desc->eff_b <= 0 || desc->actual_b > desc->eff_b || desc->k <= 0 ||
-      desc->step_s < 1 || desc->step_s >= desc->k) {
+      desc->step_s < 0 || desc->step_s >= desc->k) {
     onecat::detail::set_last_error(
         "onecat_mtp_advance_draft: invalid arguments");
     return ONECAT_ERR_INVALID_ARG;

@@ -74,7 +74,7 @@ Read and follow the relevant guide **before** editing code in its scope. If a gu
   — Token budget (`AGENTS.md` < 200 lines, domain guides < 300 lines) and lean-doc rules.
 - **V2 architecture, SM70 kernels & Rust engine (`csrc/sm70/`, `crates/`, `tools/v2/`)**:
   [`docs/contributing/1cat-v2-architecture.md`](docs/contributing/1cat-v2-architecture.md)
-  — 6-layer acyclic stack, capability-family kernel taxonomy, 3-way ABI lockstep, LOC caps, zero-`unsafe` / zero-panic bounds, PTX `lmem == 0B`, and Track A/B verification.
+  — 6-layer acyclic stack, capability-family kernel taxonomy, 3-way ABI lockstep, tiered LOC caps (800 default / 1,600 allowlisted), zero-`unsafe` / zero-panic bounds, PTX `lmem == 0B`, and Track A/B verification.
 - **Runtime acceptance & numerical/performance evidence**:
   [`docs/contributing/1cat-development.md`](docs/contributing/1cat-development.md#runtime-acceptance-contract)
   — Root-cause-driven experiments, bounded numerical error with task-quality evidence, coverage separation, and family reuse.

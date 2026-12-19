@@ -5,18 +5,22 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use tokenizers::Tokenizer;
 use tracing::error;
 
 use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
+use crate::tokenizer::OnecatTokenizer;
 
+use super::pd_api::{flush_newly_held_prefills, handle_pp_control_cmd};
+use super::types::take_control_cmd;
 use super::{SharedState, update_stats};
+
+const PD_HOLD_TTL: Duration = Duration::from_secs(120);
 
 pub(super) fn pp_coordinator_loop(
     mut scheduler: ContinuousScheduler,
     shared: Arc<SharedState>,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<OnecatTokenizer>,
     mut pp_coord: PpCoordinator,
     captured_buckets: Vec<usize>,
     graph_max_kv_len: i32,
@@ -32,11 +36,26 @@ pub(super) fn pp_coordinator_loop(
     let mut mtp_accepted_tokens = 0u64;
     let mut step_counter = 0u64;
     let mut spec_telemetry = super::telemetry::SpecTelemetryStats::default();
+    let mut last_pd_sweep = Instant::now();
 
     loop {
+        while let Some(cmd) = take_control_cmd(&shared) {
+            handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
+        }
+        if last_pd_sweep.elapsed() >= Duration::from_secs(1) {
+            last_pd_sweep = Instant::now();
+            if scheduler.pd_expire_stale_holds(PD_HOLD_TTL) > 0 {
+                for slot in scheduler.take_released_gdn_slots() {
+                    pp_coord.release_finished_slot(slot);
+                }
+            }
+        }
         {
             let mut inc = shared.incoming.lock();
-            if inc.is_empty() && !scheduler.has_work() {
+            if inc.is_empty()
+                && !scheduler.has_work()
+                && !shared.has_control.load(Ordering::Acquire)
+            {
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
@@ -51,13 +70,23 @@ pub(super) fn pp_coordinator_loop(
             shared.incoming_reqs.store(0, Ordering::Release);
         }
 
+        while let Some(cmd) = take_control_cmd(&shared) {
+            handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
+        }
+
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
 
         let Some(work) = scheduler.schedule_next() else {
+            for slot in scheduler.take_released_gdn_slots() {
+                pp_coord.release_finished_slot(slot);
+            }
             if scheduler.running_count() == 0 && scheduler.waiting_count() > 0 {
                 let _ = scheduler.reject_unadmittable_waiting();
+                for slot in scheduler.take_released_gdn_slots() {
+                    pp_coord.release_finished_slot(slot);
+                }
             }
             update_stats(
                 &shared,
@@ -79,6 +108,12 @@ pub(super) fn pp_coordinator_loop(
             error!("MTP round scheduled unexpectedly on PP coordinator");
             break;
         };
+        // Release any slots freed by client cancellations or preemptions before dispatching the step
+        // so in-flight verify micro-batches, staging blocks, radix state, and Stage-3 penalty
+        // histories are flushed before a newly admitted sequence reuses the same slot.
+        for slot in scheduled.released_gdn_slots.drain(..) {
+            pp_coord.release_finished_slot(slot);
+        }
 
         let graph_bucket =
             if scheduled.input.is_pure_decode && scheduled.input.max_kv_len <= graph_max_kv_len {
@@ -181,8 +216,59 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
+        // Seed Stage 3's per-slot penalty history from the scheduler's ground-truth `penalty_csr`:
+        // - On prefill output steps: when cached prefix tokens were skipped (`start_pos > 0`) or
+        //   preempted output counts exist (`cnt > 0`).
+        // - On disaggregated PD Decode Round 1 (`meta.needs_penalty_seed`): seeds all prompt tokens
+        //   (`cnt == 0`) + first generated token (`cnt == 1`) onto Decode Stage 3!
+        let mut penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)> = Vec::new();
+        if let Some(ref csr) = scheduled.penalty_csr {
+            for (s, meta) in scheduled.seqs.iter().enumerate() {
+                if !meta.produces_output {
+                    continue;
+                }
+                let slot = scheduled.input.state_slots.get(s).copied().unwrap_or(-1);
+                if slot < 0 {
+                    continue;
+                }
+                let rep = meta.sampling.repetition_penalty;
+                let uses_rep = rep != 1.0 && rep > 0.0;
+                let h_beg = csr.offsets.get(s).copied().unwrap_or(0).max(0) as usize;
+                let h_end = csr
+                    .offsets
+                    .get(s + 1)
+                    .copied()
+                    .unwrap_or(h_beg as i32)
+                    .max(h_beg as i32) as usize;
+                let h_end = h_end.min(csr.ids.len()).min(csr.counts.len());
+                let should_seed = if scheduled.input.is_pure_decode {
+                    meta.needs_penalty_seed
+                } else {
+                    let beg = scheduled.input.query_start_loc.get(s).copied().unwrap_or(0) as usize;
+                    let start_pos = scheduled.input.positions.get(beg).copied().unwrap_or(0);
+                    let restored_slot = scheduled
+                        .restore_gdn_copies
+                        .iter()
+                        .any(|&(_, dst)| dst == slot);
+                    let has_preempted = csr.counts[h_beg..h_end].iter().any(|&c| c > 0);
+                    (uses_rep && (start_pos > 0 || restored_slot)) || has_preempted
+                };
+                if should_seed {
+                    let entries: Vec<(i32, i32)> = csr.ids[h_beg..h_end]
+                        .iter()
+                        .copied()
+                        .zip(csr.counts[h_beg..h_end].iter().copied())
+                        .filter(|&(_, cnt)| uses_rep || cnt > 0)
+                        .collect();
+                    if !entries.is_empty() {
+                        penalty_history_seeds.push((slot, entries));
+                    }
+                }
+            }
+        }
+
         // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
-        // individual masked / logprobs / top_k>64 sequences per-seq without stalling other seqs.
+        // individual masked / logprobs sequences per-seq without stalling other seqs.
         let allow_dspark = true;
         let step_offset = step_counter;
         step_counter = step_counter.wrapping_add(1);
@@ -233,6 +319,7 @@ pub(super) fn pp_coordinator_loop(
             top_logprobs,
             restore_state_copies: scheduled.restore_gdn_copies.clone(),
             save_state_copies: scheduled.save_gdn_copies.clone(),
+            penalty_history_seeds,
             all_greedy,
             seeds,
             step_offset,
@@ -307,17 +394,26 @@ pub(super) fn pp_coordinator_loop(
             }
             cs
         };
+        flush_newly_held_prefills(&mut scheduler, &pp_coord);
+        let mut released_slots = scheduler.take_released_gdn_slots();
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             if scheduler.active_generated_len(meta.seq_id).is_none()
                 && let Some(&slot) = scheduled.input.state_slots.get(i)
                 && slot >= 0
+                && !scheduler.is_pd_protected_slot(slot)
+                && !released_slots.contains(&slot)
             {
-                pp_coord.release_finished_slot(slot);
+                released_slots.push(slot);
             }
+        }
+        for slot in released_slots {
+            pp_coord.release_finished_slot(slot);
         }
         total_prompt_tokens += commit_stats.prefill_tokens as u64;
         total_completion_tokens += commit_stats.decode_tokens as u64;
         if step_s > 0.0 {
+            let step_us = (step_s.max(0.0) * 1_000_000.0).round() as u64;
+            scheduler.observe_step_timing(scheduled.input.is_pure_decode, step_us);
             if commit_stats.prefill_tokens > 0 {
                 scheduler.observe_prefill(commit_stats.prefill_tokens, step_s);
                 last_prefill_tps = commit_stats.prefill_tokens as f64 / step_s;

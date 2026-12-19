@@ -7,25 +7,28 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, PagedKvPool, SparseCheckpointPolicy};
+use onecat_kv::{
+    HiCacheEvictOp, HiCachePrefetchOp, HybridCacheTierMetrics, PagedKvPool, SparseCheckpointPolicy,
+    UnitEvictionStats,
+};
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
     ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate, StepInput,
 };
-use onecat_ops::comm as ops_comm;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
-    Session, SmPartition, Stream, stream_sync,
+    Session, SmPartition, Stream, comm as ops_comm, mem as ops_mem, stream_sync,
 };
-use onecat_plan::{ModelFamily, PrefillLanePlan};
+use onecat_plan::{ModelFamily, PrefillLanePlan, SchedulerPolicyConfig};
 use onecat_weights::LoadTimings;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
-use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
-use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr};
+use crate::scheduler::{
+    ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, PenaltyHistoryCsr,
+    SchedulerMetricsSnapshot,
+};
 
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
@@ -78,6 +81,8 @@ pub struct EngineStats {
     pub prefix_cache_total_prompt_tokens: u64,
     pub prefix_cache_hits: u64,
     pub prefix_cache_lookups: u64,
+    pub prefix_state_tiers: Option<HybridCacheTierMetrics>,
+    pub prefix_unit_eviction: UnitEvictionStats,
     pub hicache_l2_blocks: usize,
     pub hicache_hits: u64,
     pub hicache_misses: u64,
@@ -89,34 +94,29 @@ pub struct EngineStats {
     pub prefill_lane_tokens_prefilled: u64,
     /// Tokens in the currently executing Prefill Lane GPU chunk (`0` when lane is idle).
     pub prefill_lane_step_tokens: usize,
-    /// `true` while rank workers (Main Path or Prefill Lane) are executing a GPU forward step.
     pub gpu_step_in_flight: bool,
-    /// Total tokens in the currently active GPU forward step(s) across Main Path + Prefill Lane.
     pub gpu_step_tokens: usize,
     /// Per-tier monotonic speculative & regular-decode accounting counters (RSI-0049).
     pub spec: SpecTelemetryStats,
+    /// SGLang-aligned scheduler phase, policy, preemption, queue-wait & ITL telemetry snapshot.
+    pub scheduler: SchedulerMetricsSnapshot,
 }
 
-/// Computes per-rank pinned host HiCache byte budget from total node GiB and TP world size.
 #[inline]
 pub(super) fn hicache_per_rank_bytes(hicache_cpu_gb: f32, tp_size: usize) -> usize {
     if !hicache_cpu_gb.is_finite() || hicache_cpu_gb <= 0.0 {
         return 0;
     }
-    let total_bytes = (hicache_cpu_gb as f64) * 1024.0 * 1024.0 * 1024.0;
-    (total_bytes / (tp_size.max(1) as f64)) as usize
+    ((hicache_cpu_gb as f64) * (1024.0 * 1024.0 * 1024.0) / (tp_size.max(1) as f64)) as usize
 }
 
-/// Effective per-block byte accounting shared by `L2HostHiCache` & `RankHiCacheHost`.
 #[inline]
-pub(super) fn hicache_effective_block_bytes(
-    kv_host_bytes_per_block: usize,
-    gdn_host_bytes_per_slot: usize,
-) -> usize {
-    if kv_host_bytes_per_block == 0 {
-        return 0;
+pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> usize {
+    if kv_bpb == 0 {
+        0
+    } else {
+        kv_bpb.saturating_add(gdn_bps / 16)
     }
-    kv_host_bytes_per_block.saturating_add(gdn_host_bytes_per_slot / 16)
 }
 
 #[derive(Clone)]
@@ -137,6 +137,7 @@ pub(super) struct SchedulerRebuildConfig {
     pub(super) dcp_size: usize,
     pub(super) eos_token_ids: Vec<i32>,
     pub(super) prefill_lane: Option<PrefillLanePlan>,
+    pub(super) scheduler_policy: SchedulerPolicyConfig,
 }
 
 impl SchedulerRebuildConfig {
@@ -178,6 +179,7 @@ impl SchedulerRebuildConfig {
                 .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
                 .with_sparse_checkpoint_policy(policy);
         }
+        scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
         let per_rank_bytes = hicache_per_rank_bytes(self.hicache_cpu_gb, self.tp_size);
         let eff_bpb =
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
@@ -473,7 +475,7 @@ impl Drop for OverlapRankState {
 
 pub(super) type EmbedReplyTx = std_mpsc::Sender<Result<Vec<(Vec<f32>, usize)>>>;
 
-pub(super) enum ControlCmd {
+pub(crate) enum ControlCmd {
     Sleep {
         drain_timeout: Duration,
         reply_tx: std_mpsc::Sender<Result<SleepReport>>,
@@ -487,6 +489,7 @@ pub(super) enum ControlCmd {
         dimensions: Option<usize>,
         reply_tx: EmbedReplyTx,
     },
+    Pd(Box<crate::pd_wire::PdControlCmd>),
 }
 
 pub(super) struct RankInitReport {
@@ -510,43 +513,7 @@ pub(super) struct RankInitReport {
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) supports_embeddings: bool,
     pub(super) accepts_external_drafts: bool,
-}
-
-/// Intersects per-bucket captured speculative widths across all TP ranks (sorted ascending by
-/// bucket, descending by `k`; up to the Stage 2 wide-suffix ceiling). Empty without MTP graphs.
-pub(super) fn intersect_captured_spec_ks(
-    reports: &[RankInitReport],
-    active_mtp_steps: usize,
-) -> Vec<(usize, Vec<usize>)> {
-    if active_mtp_steps == 0 || reports.is_empty() {
-        return Vec::new();
-    }
-    let Some(first) = reports.first() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (bucket, ks0) in &first.captured_spec_ks {
-        let mut common: Vec<usize> = ks0
-            .iter()
-            .copied()
-            .filter(|&k| {
-                (1..=active_mtp_steps.max(onecat_plan::SPEC_VERIFY_K_CEIL)).contains(&k)
-                    && reports[1..].iter().all(|rep| {
-                        rep.captured_spec_ks
-                            .iter()
-                            .find(|(b, _)| b == bucket)
-                            .is_some_and(|(_, ks)| ks.contains(&k))
-                    })
-            })
-            .collect();
-        common.sort_unstable_by(|a, b| b.cmp(a));
-        common.dedup();
-        if !common.is_empty() {
-            out.push((*bucket, common));
-        }
-    }
-    out.sort_unstable_by_key(|(b, _)| *b);
-    out
+    pub(super) has_vision_tower: bool,
 }
 
 pub(crate) struct SharedState {
@@ -556,7 +523,7 @@ pub(crate) struct SharedState {
     pub(super) gpu_step_tokens: AtomicUsize,
     pub(super) lane_step_tokens: AtomicUsize,
     pub(super) wake: Condvar,
-    pub(super) shutdown: AtomicBool,
+    pub(crate) shutdown: AtomicBool,
     pub(super) coordinator_exited: AtomicBool,
     pub(super) sleeping: AtomicBool,
     pub(super) sleep_state: RwLock<SleepState>,
@@ -564,18 +531,18 @@ pub(crate) struct SharedState {
     pub(super) control_cmd: Mutex<VecDeque<ControlCmd>>,
     pub(super) has_control: AtomicBool,
     pub(super) lifecycle_lock: Mutex<()>,
-    pub(super) next_req_id: AtomicU64,
+    pub(crate) next_req_id: AtomicU64,
+    pub(crate) pd_held_prefills: AtomicUsize,
+    pub(crate) pd_reserved_decodes: AtomicUsize,
     pub(super) stats: RwLock<EngineStats>,
     pub(super) spec_gpu_timing_enabled: AtomicBool,
     pub(super) spec_gpu_samples: Mutex<Vec<SpecGpuTimingSample>>,
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
     pub(super) suffix: super::suffix_control::SuffixSwitch,
-    /// Live RadixCache block-hash digest snapshot shared across runtime & serving layers.
     #[allow(dead_code)]
     pub radix_digest_hashes: Arc<RwLock<Vec<u64>>>,
 }
 
-/// Alias for `SharedState` exposed for cross-track live radix digest inspection.
 #[allow(dead_code)]
 pub(crate) type EngineShared = SharedState;
 
@@ -597,6 +564,8 @@ impl SharedState {
             has_control: AtomicBool::new(false),
             lifecycle_lock: Mutex::new(()),
             next_req_id: AtomicU64::new(1),
+            pd_held_prefills: AtomicUsize::new(0),
+            pd_reserved_decodes: AtomicUsize::new(0),
             stats: RwLock::new(stats),
             spec_gpu_timing_enabled: AtomicBool::new(false),
             spec_gpu_samples: Mutex::new(Vec::new()),
@@ -616,8 +585,9 @@ impl SharedState {
 
     pub(crate) fn snapshot_stats(&self) -> EngineStats {
         let mut st = self.stats.read().clone();
-        let inc = self.incoming_reqs.load(Ordering::Acquire);
-        st.waiting_reqs = st.waiting_reqs.saturating_add(inc);
+        st.waiting_reqs = st
+            .waiting_reqs
+            .saturating_add(self.incoming_reqs.load(Ordering::Acquire));
         let lane_toks = self.lane_step_tokens.load(Ordering::Acquire);
         let gpu_toks = self
             .gpu_step_tokens
@@ -629,7 +599,7 @@ impl SharedState {
         st
     }
 
-    pub(super) fn push_control_cmd(&self, cmd: ControlCmd) -> Result<()> {
+    pub(crate) fn push_control_cmd(&self, cmd: ControlCmd) -> Result<()> {
         {
             let mut q = self.control_cmd.lock();
             if self.coordinator_exited.load(Ordering::Acquire) {
@@ -689,7 +659,7 @@ impl LoopMetrics {
             scheduler.prefix_cache_hits(),
             scheduler.prefix_cache_lookups(),
         );
-        let refresh_digest = digest_key != self.last_digest_key;
+        let refresh = digest_key != self.last_digest_key;
         update_stats(
             shared,
             scheduler,
@@ -701,9 +671,9 @@ impl LoopMetrics {
             self.total_mtp_rounds,
             self.total_mtp_accepted,
             &self.spec,
-            refresh_digest,
+            refresh,
         );
-        if refresh_digest {
+        if refresh {
             self.last_digest_key = digest_key;
         }
         self.last_published_running = scheduler
@@ -714,20 +684,20 @@ impl LoopMetrics {
     }
 }
 
+pub(super) use super::pd_api::intersect_captured_spec_ks;
 pub(super) use super::submit::{drain_incoming_fast, reject_incoming_fast};
 
 #[inline]
 pub(super) fn take_control_cmd(shared: &SharedState) -> Option<ControlCmd> {
-    if shared.has_control.load(Ordering::Acquire) {
-        let mut ctrl = shared.control_cmd.lock();
-        let next = ctrl.pop_front();
-        if ctrl.is_empty() {
-            shared.has_control.store(false, Ordering::Release);
-        }
-        next
-    } else {
-        None
+    if !shared.has_control.load(Ordering::Acquire) {
+        return None;
     }
+    let mut ctrl = shared.control_cmd.lock();
+    let next = ctrl.pop_front();
+    if ctrl.is_empty() {
+        shared.has_control.store(false, Ordering::Release);
+    }
+    next
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,6 +718,12 @@ pub(super) fn update_stats(
     let main_toks = shared.gpu_step_tokens.load(Ordering::Acquire);
     let lane_toks = shared.lane_step_tokens.load(Ordering::Acquire);
     let gpu_toks = main_toks.saturating_add(lane_toks);
+    shared
+        .pd_held_prefills
+        .store(scheduler.pd_held_count(), Ordering::Release);
+    shared
+        .pd_reserved_decodes
+        .store(scheduler.pd_reserved_count(), Ordering::Release);
     let mut st = shared.stats.write();
     st.running_reqs = scheduler.running_count().saturating_add(lane_active);
     st.waiting_reqs = scheduler.waiting_count();
@@ -778,6 +754,8 @@ pub(super) fn update_stats(
     st.prefix_cache_total_prompt_tokens = scheduler.prefix_cache_total_prompt_tokens();
     st.prefix_cache_hits = scheduler.prefix_cache_hits();
     st.prefix_cache_lookups = scheduler.prefix_cache_lookups();
+    st.prefix_state_tiers = scheduler.hybrid_cache_tier_metrics();
+    st.prefix_unit_eviction = scheduler.unit_eviction_stats();
     let hm = scheduler.hicache_metrics();
     st.hicache_l2_blocks = hm.l2_blocks_stored;
     st.hicache_hits = hm.l2_prefetch_hits;
@@ -791,6 +769,7 @@ pub(super) fn update_stats(
     st.prefill_lane_step_tokens = lane_toks;
     st.gpu_step_tokens = gpu_toks;
     st.gpu_step_in_flight = gpu_toks > 0;
+    st.scheduler = scheduler.scheduler_telemetry();
     drop(st);
     if refresh_digest {
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(64);

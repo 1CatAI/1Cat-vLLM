@@ -318,3 +318,161 @@ fn verify_prefix_contract_flags_parse_with_defaults_and_overrides() {
         } if u == "http://127.0.0.1:29701" && (max_prefix_logprob_delta - 0.015).abs() < 1e-12
     ));
 }
+
+#[test]
+fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
+    for sub in ["plan", "bench", "serve"] {
+        let def = Cli::try_parse_from(["onecat", sub, "--model", "/m"]).unwrap();
+        let sched = match def.command {
+            Commands::Plan { scheduler, .. }
+            | Commands::Bench { scheduler, .. }
+            | Commands::Serve { scheduler, .. } => scheduler.into_policy_config().unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(sched.schedule_policy, onecat_plan::SchedulePolicyKind::Lpm);
+        assert_eq!(
+            sched.radix_eviction_policy,
+            onecat_plan::RadixEvictionPolicyKind::StateCost
+        );
+        assert_eq!(
+            sched.hybrid_checkpoints_level,
+            onecat_plan::HybridCheckpointLevelKind::ForkEndpoint
+        );
+        assert!((sched.schedule_conservativeness - 1.0).abs() < 1e-6);
+        assert!((sched.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
+
+        let custom = Cli::try_parse_from([
+            "onecat",
+            sub,
+            "--model",
+            "/m",
+            "--schedule-policy",
+            "fcfs",
+            "--radix-eviction-policy",
+            "lru",
+            "--hybrid-checkpoints-level",
+            "minimal",
+            "--schedule-conservativeness",
+            "1.5",
+            "--prefix-state-vram-ratio",
+            "0.30",
+        ])
+        .unwrap();
+        let sched2 = match custom.command {
+            Commands::Plan { scheduler, .. }
+            | Commands::Bench { scheduler, .. }
+            | Commands::Serve { scheduler, .. } => scheduler.into_policy_config().unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            sched2.schedule_policy,
+            onecat_plan::SchedulePolicyKind::Fcfs
+        );
+        assert_eq!(
+            sched2.radix_eviction_policy,
+            onecat_plan::RadixEvictionPolicyKind::Lru
+        );
+        assert_eq!(
+            sched2.hybrid_checkpoints_level,
+            onecat_plan::HybridCheckpointLevelKind::Minimal
+        );
+        assert!((sched2.schedule_conservativeness - 1.5).abs() < 1e-6);
+        assert!((sched2.prefix_state_vram_ratio - 0.30).abs() < 1e-6);
+    }
+
+    let bad = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/m",
+        "--prefix-state-vram-ratio",
+        "0.90",
+    ])
+    .unwrap();
+    let Commands::Serve { scheduler, .. } = bad.command else {
+        unreachable!()
+    };
+    assert!(scheduler.into_policy_config().is_err());
+}
+
+#[test]
+fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
+    let prefill_cli =
+        Cli::try_parse_from(["onecat", "serve", "--model", "/m", "--pd-role", "prefill"]).unwrap();
+    let Commands::Serve {
+        scheduler,
+        pd_prefill,
+        pd_min_prompt,
+        ..
+    } = prefill_cli.command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        scheduler.into_policy_config().unwrap().pd_role,
+        onecat_plan::PdRole::Prefill
+    );
+    assert!(pd_prefill.is_empty());
+    assert_eq!(pd_min_prompt, 0);
+
+    let decode_cli = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/m",
+        "--pd-role",
+        "decode",
+        "--pd-prefill",
+        "http://127.0.0.1:18001,http://127.0.0.1:18002",
+        "--pd-min-prompt",
+        "64",
+    ])
+    .unwrap();
+    let Commands::Serve {
+        scheduler,
+        pd_prefill,
+        pd_min_prompt,
+        ..
+    } = decode_cli.command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        scheduler.into_policy_config().unwrap().pd_role,
+        onecat_plan::PdRole::Decode
+    );
+    assert_eq!(
+        pd_prefill,
+        vec![
+            "http://127.0.0.1:18001".to_string(),
+            "http://127.0.0.1:18002".to_string()
+        ]
+    );
+    assert_eq!(pd_min_prompt, 64);
+
+    let pd_router = Cli::try_parse_from([
+        "onecat",
+        "router",
+        "--prefill",
+        "http://127.0.0.1:18001",
+        "--decode",
+        "http://127.0.0.1:18002",
+        "--port",
+        "18000",
+    ])
+    .unwrap();
+    let Commands::Router {
+        workers,
+        prefill,
+        decode,
+        port,
+        ..
+    } = pd_router.command
+    else {
+        unreachable!()
+    };
+    assert!(workers.is_empty());
+    assert_eq!(prefill, vec!["http://127.0.0.1:18001".to_string()]);
+    assert_eq!(decode, vec!["http://127.0.0.1:18002".to_string()]);
+    assert_eq!(port, 18000);
+}

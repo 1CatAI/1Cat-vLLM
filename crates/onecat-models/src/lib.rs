@@ -7,6 +7,7 @@ pub mod gemma4;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+pub mod mistral5;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 
@@ -31,6 +32,7 @@ pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
+pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 
@@ -124,6 +126,32 @@ impl StepInput {
     }
 }
 
+/// Per-sequence sampling parameters passed into speculative draft rounds for lossless
+/// Leviathan stochastic drafting (`d_s ~ q_s` with zero output distribution shift).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DraftSamplingSpec {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub min_p: f32,
+    pub seed: u64,
+}
+
+/// Sparse Top-K normalized draft distribution `q(v)` returned alongside stochastic draft tokens
+/// for exact Leviathan rejection sampling (`accept w.p. min(1, p(d)/q(d))`, residual
+/// `norm(max(0, p - q))`).
+#[derive(Debug, Clone)]
+pub struct DraftTopKDist {
+    /// Draft token IDs `[num_seqs * k]`.
+    pub draft_tokens: Vec<i32>,
+    /// Candidate token IDs `[num_seqs * k * top_k]` (`-1` for unused slots).
+    pub ids: Vec<i32>,
+    /// Normalized draft probabilities `[num_seqs * k * top_k]` (`sum == 1.0` per row).
+    pub probs: Vec<f32>,
+    /// Number of candidate slots per `(seq, step)` row.
+    pub top_k: usize,
+}
+
 /// Host-side descriptor for one MTP k-step speculative draft + target verify round.
 #[derive(Debug, Clone)]
 pub struct MtpRoundInput {
@@ -155,6 +183,9 @@ pub struct MtpRoundInput {
     /// Optional per-sequence 1D M-RoPE position delta (`rope_pos = base_kv_len + delta + offset`)
     /// for multimodal speculative draft & verify rounds. Empty when all deltas are 0.
     pub rope_pos_deltas: Vec<i32>,
+    /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
+    /// Empty for pure-greedy rounds (zero overhead).
+    pub draft_sampling: Vec<DraftSamplingSpec>,
     /// Optional host-proposed drafts (`[num_seqs * K]`, row-major) from a model-free proposer
     /// (suffix matcher). Empty: the runner's own drafter proposes. Only honored by runners whose
     /// `accepts_external_drafts()` is `true`; the round's returned drafts always state which
@@ -372,6 +403,11 @@ pub trait ModelRunner: Send {
         false
     }
 
+    /// Whether this runner actually loaded an executable vision tower / multimodal embedder.
+    fn has_vision_tower(&self) -> bool {
+        false
+    }
+
     /// Number of speculative MTP draft tokens per round (0 when disabled).
     fn mtp_steps(&self) -> usize {
         0
@@ -456,6 +492,17 @@ pub trait ModelRunner: Send {
         bail!("MTP sync forward not supported by this model runner")
     }
 
+    /// Restore before and snapshot after the draft consumes the target's prefill taps.
+    fn draft_prefix_sync(
+        &self,
+        _input: &StepInput,
+        _copies: &[(i32, i32)],
+        _restore: bool,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Populates MTP KV cache after a target prefill chunk and saves `m_{L-1}` + `draft_0`
     /// for every sequence that finished prefill on this step.
     fn mtp_prefill_sync(
@@ -501,6 +548,12 @@ pub trait ModelRunner: Send {
     /// acceptance commit and can be piggybacked onto the next `WorkerCmd::MtpRound`.
     fn mtp_sync_launched_in_round(&self) -> bool {
         false
+    }
+
+    /// Consumes the sparse draft distribution `q` recorded during the immediately preceding
+    /// stochastic `execute_mtp_round` call (if any) for exact Leviathan rejection sampling.
+    fn take_last_draft_dist(&mut self) -> Option<DraftTopKDist> {
+        None
     }
 
     /// Enables or disables optional zero-extra-sync CUDA Event stage timing for speculative rounds.
@@ -715,6 +768,10 @@ pub fn build_model_runner(
         }
         ModelFamily::Gemma4 => {
             let runner = Gemma4Rank::new(sess, arena, model_cfg, plan, rank)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::Mistral5 => {
+            let runner = Mistral5Rank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
     }

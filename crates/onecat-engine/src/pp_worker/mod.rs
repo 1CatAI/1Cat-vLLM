@@ -10,6 +10,8 @@ mod block_table_sync;
 mod coordinator;
 mod dspark;
 mod ib_ring;
+pub(crate) mod pd_ctrl;
+mod pd_xfer;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
@@ -36,6 +38,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
+pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta};
 
@@ -52,6 +55,14 @@ use self::wire::{
 
 /// Entrypoint for non-zero PP stage worker nodes (`--pp > 1 --pp-stage <1..PP-1> --pp-master <ip:port>`).
 pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
+    run_pp_worker_with_scheduler_config(config, onecat_plan::SchedulerPolicyConfig::default())
+}
+
+/// Entrypoint for non-zero PP stage worker nodes with explicit [`onecat_plan::SchedulerPolicyConfig`].
+pub fn run_pp_worker_with_scheduler_config(
+    config: EngineConfig,
+    scheduler_policy: onecat_plan::SchedulerPolicyConfig,
+) -> Result<()> {
     let t_total = Instant::now();
     let t_boot = Instant::now();
 
@@ -70,7 +81,13 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     let abi = verify_abi_version()?;
     let hw_infos = probe_all_devices()?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
-    let plan = SM70ExecutionPlan::resolve(&config, &hw_infos, &model_cfg)?;
+    let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
+        &config,
+        &hw_infos,
+        &model_cfg,
+        model_cfg.dcp_enabled,
+        scheduler_policy,
+    )?;
     plan.print_manifest();
     info!(
         abi_version = abi,
@@ -108,6 +125,23 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     if ctag != TAG_CLUSTER_READY {
         bail!("expected TAG_CLUSTER_READY from master, got tag {ctag}");
     }
+
+    let pd_ctrl_handle = if plan.scheduler.pd_role.is_disaggregated() {
+        let xfer_pool = pool.pd_xfer_pool().ok_or_else(|| {
+            anyhow::anyhow!(
+                "PP stage {} missing PdStageXferPool in {:?} mode",
+                config.pp_stage,
+                plan.scheduler.pd_role
+            )
+        })?;
+        Some(pd_ctrl::spawn_stage_pd_ctrl_worker(
+            config.pp_stage,
+            master_str,
+            xfer_pool,
+        )?)
+    } else {
+        None
+    };
 
     let pp_stage = config.pp_stage;
     let is_last_stage = pp_stage + 1 == config.pp_size;
@@ -252,11 +286,30 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
         }
     }
 
+    let abnormal_exit =
+        reader_aborted || loop_err.is_some() || worker_failed.load(Ordering::Acquire);
+    // Bound teardown on BOTH abnormal exit (5s) and TAG_SHUTDOWN (10s) so an in-flight
+    // peer IB send (`ncclSend` -> dead downstream stage) can never hang `pool.shutdown()`.
+    let exit_code = i32::from(abnormal_exit);
+    let timeout_secs = if abnormal_exit { 5 } else { 10 };
+    let _ = std::thread::Builder::new()
+        .name(format!("onecat-pp{pp_stage}-exit-wd"))
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(timeout_secs));
+            error!(
+                pp_stage,
+                timeout_secs, "PP stage teardown timed out; forcing process exit to release VRAM"
+            );
+            std::process::exit(exit_code);
+        });
     if reader_aborted {
         pool.abort_ib_recv("PP worker reader stopped");
     }
     drop(pending_tx);
     let _ = reply_handle.join();
+    if let Some(h) = pd_ctrl_handle {
+        let _ = h.join();
+    }
     pool.shutdown();
     if let Some(e) = loop_err {
         return Err(e);

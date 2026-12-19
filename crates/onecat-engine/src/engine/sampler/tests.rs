@@ -3,6 +3,17 @@
 
 use super::*;
 
+#[test]
+fn full_vocab_chunks_keep_absolute_row_offsets_and_skip_sparse_gaps() {
+    let chunks =
+        |runs: &[std::ops::Range<usize>]| spec::full_vocab_chunks(runs, 32).collect::<Vec<_>>();
+    assert!(chunks(&[]).is_empty());
+    assert_eq!(
+        chunks(&[2..4, 6..71, 73..105]),
+        [(2, 2), (6, 32), (38, 32), (70, 1), (73, 32)]
+    );
+}
+
 struct TestBitmask(Vec<u32>);
 
 impl TokenMaskProvider for TestBitmask {
@@ -205,30 +216,29 @@ fn per_sequence_seeds_are_independent_of_batch_position_and_step0_exact() {
     assert_ne!(seeds_order1[0], seeds_order1[1]);
     assert_ne!(seeds_order1[1], seeds_order1[2]);
 
-    let expanded = spec::expand_row_seeds(&seeds_order1, 3);
+    let params = [1001, 2002, 3003].map(|seed| SamplingParams {
+        seed,
+        ..SamplingParams::default()
+    });
+    let expanded = spec::expand_spec_row_seeds(&params, &seeds_order1, 3);
     assert_eq!(
         expanded,
         vec![
             seeds_order1[0],
-            seeds_order1[0],
-            seeds_order1[0],
+            derive_seq_seed(1001, 6),
+            derive_seq_seed(1001, 7),
             seeds_order1[1],
-            seeds_order1[1],
-            seeds_order1[1],
+            derive_seq_seed(2002, 1),
+            derive_seq_seed(2002, 2),
             seeds_order1[2],
-            seeds_order1[2],
-            seeds_order1[2],
+            derive_seq_seed(3003, 13),
+            derive_seq_seed(3003, 14),
         ]
     );
 }
 
 #[test]
 fn topk_gt_64_routes_to_full_vocab_with_min_p_seeds_and_logprobs_parity() {
-    assert!(should_use_sparse_topk(4, 64, &[-1, 0, 1, 64]));
-    assert!(!should_use_sparse_topk(4, 64, &[40, 65, 10, 20]));
-    assert!(!should_use_sparse_topk(1, 64, &[128]));
-    assert!(!should_use_sparse_topk(65, 64, &[16]));
-
     let sampling = vec![
         SamplingParams {
             temperature: 0.8,
@@ -295,22 +305,27 @@ fn topk_gt_64_routes_to_full_vocab_with_min_p_seeds_and_logprobs_parity() {
 }
 
 #[test]
-fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
+fn spec_rejection_matching_and_per_position_seeds_exact() {
     // 3 sequences, K=3 (verify_k=4):
     //   seq 0: all 3 drafts match [10, 20, 30] -> bonus token 40 -> count 4
     //   seq 1: draft 0 matches (50), draft 1 mismatches (99 != 60) -> count 2
     //   seq 2: draft 0 mismatches (88 != 70) -> count 1
     let drafts = [10, 20, 30, 50, 60, 70, 70, 71, 72];
     let sampled = [10, 20, 30, 40, 50, 99, 70, 71, 88, 71, 72, 73];
-    let (counts, out) = spec::match_full_vocab_spec_samples(&drafts, &sampled, 3, 4);
+    let (counts, out) = spec::match_spec_samples(&drafts, &sampled, 3, 4);
     assert_eq!(counts, vec![4, 2, 1]);
     assert_eq!(&out[0..4], &[10, 20, 30, 40]);
     assert_eq!(&out[4..6], &[50, 99]);
     assert_eq!(out[8], 88);
 
     // Per-position seeds: j=0 preserves exact seq seed, all positions distinct & batch-invariant.
-    let s1 = spec::expand_full_vocab_spec_row_seeds(&[1001, 2002], 4);
-    let s2 = spec::expand_full_vocab_spec_row_seeds(&[2002, 1001], 4);
+    let params = [1001, 2002].map(|seed| SamplingParams {
+        seed,
+        ..SamplingParams::default()
+    });
+    let s1 = spec::expand_spec_row_seeds(&params, &[1001, 2002], 4);
+    let reversed = [params[1].clone(), params[0].clone()];
+    let s2 = spec::expand_spec_row_seeds(&reversed, &[2002, 1001], 4);
     assert_eq!(s1[0], 1001);
     assert_eq!(s1[4], 2002);
     assert_eq!(&s1[0..4], &s2[4..8]);
@@ -318,6 +333,18 @@ fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
     assert_ne!(s1[0], s1[1]);
     assert_ne!(s1[1], s1[2]);
     assert_ne!(s1[2], s1[3]);
+
+    // Decode starts after the first sampled token. Varying the draft width
+    // or splitting a round must give the same draws at absolute positions.
+    for start in [1, 2, 4, 65535] {
+        let seeds = params.each_ref().map(|p| derive_seq_seed(p.seed, start));
+        let rows = spec::expand_spec_row_seeds(&params, &seeds, 8);
+        for (p, chunk) in params.iter().zip(rows.chunks_exact(8)) {
+            for (j, &seed) in chunk.iter().enumerate() {
+                assert_eq!(seed, derive_seq_seed(p.seed, start + j as u64));
+            }
+        }
+    }
 
     let sampling = [
         SamplingParams {
@@ -343,4 +370,69 @@ fn full_vocab_spec_rejection_matching_and_per_position_seeds_exact() {
         spec::expand_row_f32(&sampling, 2, |p| p.min_p),
         vec![0.05, 0.05, 0.0, 0.0]
     );
+}
+
+#[test]
+fn pack_staged_row_params_matches_expanded_arrays_and_alignments() {
+    let sampling = [
+        SamplingParams {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: -1,
+            min_p: 0.005,
+            seed: 0xDEAD_BEEF_CAFE_BABE,
+            ..SamplingParams::default()
+        },
+        SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 40,
+            min_p: 0.0,
+            seed: 0x0123_4567_89AB_CDEF,
+            ..SamplingParams::default()
+        },
+    ];
+    let seq_seeds = [
+        derive_seq_seed(sampling[0].seed, 7),
+        derive_seq_seed(sampling[1].seed, 0),
+    ];
+
+    for vk in [1usize, 4] {
+        let rows = sampling.len() * vk;
+        let mut buf = vec![0u32; rows * 6];
+        let off = spec::pack_staged_row_params(&sampling, &seq_seeds, vk, &mut buf).unwrap();
+        assert_eq!(off.seeds, 0);
+        assert_eq!(off.temps, rows * 8);
+        assert_eq!(off.top_ps, rows * 12);
+        assert_eq!(off.top_ks, rows * 16);
+        assert_eq!(off.min_ps, rows * 20);
+        assert_eq!(off.total_u32s, rows * 6);
+        assert!(off.seeds.is_multiple_of(8));
+        assert!(off.temps.is_multiple_of(4));
+        assert!(off.top_ps.is_multiple_of(4));
+        assert!(off.top_ks.is_multiple_of(4));
+        assert!(off.min_ps.is_multiple_of(4));
+
+        let exp_seeds = spec::expand_spec_row_seeds(&sampling, &seq_seeds, vk);
+        let exp_temps = spec::expand_row_temperatures(&sampling, vk);
+        let exp_top_ps = spec::expand_row_f32(&sampling, vk, |p| p.top_p);
+        let exp_top_ks = spec::expand_row_i32(&sampling, vk, |p| p.top_k);
+        let exp_min_ps = spec::expand_row_f32(&sampling, vk, |p| p.min_p);
+
+        for r in 0..rows {
+            let b0 = buf[2 * r].to_ne_bytes();
+            let b1 = buf[2 * r + 1].to_ne_bytes();
+            let bytes = [b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3]];
+            assert_eq!(u64::from_ne_bytes(bytes), exp_seeds[r]);
+            assert_eq!(f32::from_bits(buf[off.temps / 4 + r]), exp_temps[r]);
+            assert_eq!(f32::from_bits(buf[off.top_ps / 4 + r]), exp_top_ps[r]);
+            assert_eq!(buf[off.top_ks / 4 + r] as i32, exp_top_ks[r]);
+            assert_eq!(f32::from_bits(buf[off.min_ps / 4 + r]), exp_min_ps[r]);
+        }
+    }
+
+    let mut tiny = vec![0u32; 5];
+    let mut ok = vec![0u32; 24];
+    assert!(spec::pack_staged_row_params(&sampling, &seq_seeds, 1, &mut tiny).is_err());
+    assert!(spec::pack_staged_row_params(&sampling, &seq_seeds[..1], 1, &mut ok).is_err());
 }

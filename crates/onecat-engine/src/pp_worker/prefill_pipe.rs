@@ -30,6 +30,7 @@ impl PpCoordinator {
     /// across prefill -> decode / reset / slot-release / shutdown transitions.
     pub(super) fn drain_in_flight_prefill(&mut self) -> Result<()> {
         if self.in_flight_prefill_replies == 0 {
+            self.in_flight_prefill_slots.clear();
             return Ok(());
         }
         let last_sock = self
@@ -45,6 +46,7 @@ impl PpCoordinator {
             let _ = StageStepReply::decode(&reply)?;
             self.in_flight_prefill_replies -= 1;
         }
+        self.in_flight_prefill_slots.clear();
         Ok(())
     }
 
@@ -124,6 +126,11 @@ impl PpCoordinator {
             let _ = self.stage0_pool.execute_local_step(frame)?;
             if !is_output_step {
                 self.in_flight_prefill_replies += 1;
+                for &slot in &step.input.state_slots {
+                    if !self.in_flight_prefill_slots.contains(&slot) {
+                        self.in_flight_prefill_slots.push(slot);
+                    }
+                }
                 return Ok(StageStepReply::Standard {
                     tokens: vec![0i32; num_seqs],
                     logprobs: Vec::new(),
@@ -307,6 +314,11 @@ impl PpCoordinator {
         if !is_output_step {
             // Keep all `CTX_ONLY` micro-chunks flowing continuously into the next scheduler chunk!
             self.in_flight_prefill_replies = pending.len();
+            for &slot in &step.input.state_slots {
+                if !self.in_flight_prefill_slots.contains(&slot) {
+                    self.in_flight_prefill_slots.push(slot);
+                }
+            }
             return Ok(StageStepReply::Standard {
                 tokens: vec![0i32; num_seqs],
                 logprobs: Vec::new(),
@@ -323,6 +335,7 @@ impl PpCoordinator {
                 &mut has_any_drafts,
             )?;
         }
+        self.in_flight_prefill_slots.clear();
 
         if use_dspark && has_any_drafts {
             Ok(StageStepReply::PrefillDspark {
@@ -428,6 +441,15 @@ fn build_prefill_sub_step(
     } else {
         Vec::new()
     };
+    let penalty_history_seeds = if item.emits_output && !step.penalty_history_seeds.is_empty() {
+        step.penalty_history_seeds
+            .iter()
+            .filter(|(s_slot, _)| *s_slot == slot)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let pick_f32 = |v: &[f32], def: f32| -> Vec<f32> {
         if v.is_empty() {
@@ -527,6 +549,7 @@ fn build_prefill_sub_step(
         top_logprobs,
         restore_state_copies,
         save_state_copies,
+        penalty_history_seeds,
         all_greedy: sub_greedy,
         seeds: vec![step.seeds.get(s).copied().unwrap_or(0)],
         step_offset: step.step_offset,

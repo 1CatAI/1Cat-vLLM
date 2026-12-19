@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpSyncInput, SpecGpuTiming, StepCancelGate};
+#[cfg(test)]
 use tokenizers::Tokenizer;
 use tracing::error;
 
 use crate::request::TokenLogprobInfo;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledStep, ScheduledWork};
+use crate::tokenizer::TokenizerDecode;
 
 use super::single_node_control::{Rank0TokenReply, recv_rank0_tokens};
 use super::types::{
@@ -103,12 +105,12 @@ pub(super) fn plan_lookahead(
     Some(LookaheadPlan { bucket })
 }
 
-pub(super) fn commit_standard_step(
+pub(super) fn commit_standard_step<T: TokenizerDecode + ?Sized>(
     scheduler: &mut ContinuousScheduler,
     scheduled: &ScheduledStep,
     sampled_tokens: &[i32],
     step_logprobs: Option<&[Option<TokenLogprobInfo>]>,
-    tokenizer: &Tokenizer,
+    tokenizer: &T,
     state: (
         &mut Vec<DeferredToken>,
         &mut HashMap<u64, usize>,
@@ -166,6 +168,8 @@ pub(super) fn commit_standard_step(
         );
     }
     if step_s > 0.0 {
+        let step_us = (step_s.max(0.0) * 1_000_000.0).round() as u64;
+        scheduler.observe_step_timing(scheduled.input.is_pure_decode, step_us);
         if commit_stats.prefill_tokens > 0 {
             metrics.last_prefill_tps = commit_stats.prefill_tokens as f64 / step_s;
             scheduler.observe_prefill(commit_stats.prefill_tokens, step_s);
@@ -387,6 +391,22 @@ pub(super) fn dispatch_work(
             // Move worker-only Vecs (especially 32 KiB-512 KiB `block_table` at 128K-256K ctx)
             // directly into `MtpRoundDispatch` with zero heap clone while keeping coordinator-side
             // commit & cost-model fields intact on `scheduled_mtp`.
+            let draft_sampling = if scheduled_mtp.all_pure_greedy {
+                Vec::new()
+            } else {
+                scheduled_mtp
+                    .sampling
+                    .iter()
+                    .zip(&scheduled_mtp.seeds)
+                    .map(|(sp, &seed)| onecat_models::DraftSamplingSpec {
+                        temperature: sp.temperature,
+                        top_p: sp.top_p,
+                        top_k: sp.top_k,
+                        min_p: sp.min_p,
+                        seed,
+                    })
+                    .collect()
+            };
             let round_for_workers = onecat_models::MtpRoundInput {
                 num_seqs: scheduled_mtp.round.num_seqs,
                 mtp_steps: scheduled_mtp.round.mtp_steps,
@@ -404,6 +424,7 @@ pub(super) fn dispatch_work(
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
                 // Cloned (<= 64 x 7 ids): commit compares it with the drafts the workers verified.
                 external_drafts: scheduled_mtp.round.external_drafts.clone(),
+                draft_sampling,
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,

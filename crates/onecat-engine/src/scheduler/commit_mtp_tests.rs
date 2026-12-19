@@ -445,4 +445,90 @@ fn rsi_0049_draft_proposed_accepted_delivered_and_cancelled_seq_accounting() {
     assert_eq!(cs_cancel.mtp_rounds, 0);
     assert_eq!(cs_cancel.mtp_draft_proposed, 0);
     assert_eq!(cs_cancel.mtp_draft_accepted, 0);
+    assert!(!cs_cancel.rolled_back_kv_blocks);
+    assert!(cs_cancel.freed_gdn_slots);
+}
+
+#[test]
+fn mtp_commit_tracks_rolled_back_kv_blocks_and_freed_gdn_slots() {
+    let tok = mtp_test_tokenizer();
+    let kv = PagedKvPool::new(32, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 32, 4, 32, 128, false, 3, 3, vec![127])
+        .with_model_family(ModelFamily::Mistral5)
+        .with_spec_dynamic(false);
+
+    // 1. Fast path rejection crossing a block boundary (kv_len 3 -> 7 allocated -> rolled back to 4).
+    let (req1, _rx1) = make_mtp_req(100, vec![1, 2, 3], 32);
+    let cancel1 = req1.cancel.clone();
+    sched.enqueue(req1);
+    let ScheduledWork::Standard(p1) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    sched.commit_step(&p1, &[10], &tok);
+
+    let ScheduledWork::MtpRound(r1) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 1");
+    };
+    let (cs1, sync1, def1) =
+        sched.commit_mtp_round_fast(&r1, &[20, 21, 22], &[99, 21, 22, 23], Some(1));
+    sched.flush_emissions(def1, &tok);
+    assert!(sync1.is_some());
+    assert_eq!(cs1.finished_seqs, 0);
+    assert!(cs1.rolled_back_kv_blocks);
+    assert!(cs1.freed_gdn_slots);
+
+    // 2. Full accept K=3 (kv_len 4 -> 8): zero KV blocks rolled back, physical GDN slots still freed.
+    let ScheduledWork::MtpRound(r2) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 2");
+    };
+    let (cs2, sync2, def2) =
+        sched.commit_mtp_round_fast(&r2, &[20, 21, 22], &[20, 21, 22, 23], Some(1));
+    sched.flush_emissions(def2, &tok);
+    assert!(sync2.is_some());
+    assert_eq!(cs2.finished_seqs, 0);
+    assert!(!cs2.rolled_back_kv_blocks);
+    assert!(cs2.freed_gdn_slots);
+
+    // 3. Rejection within the same block (kv_len 8 -> 12 -> 9 stays on 3 blocks): no KV block freed.
+    let ScheduledWork::MtpRound(r3) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 3");
+    };
+    let (cs3, sync3, def3) =
+        sched.commit_mtp_round_fast(&r3, &[20, 21, 22], &[99, 21, 22, 23], Some(1));
+    sched.flush_emissions(def3, &tok);
+    assert!(sync3.is_some());
+    assert_eq!(cs3.finished_seqs, 0);
+    assert!(!cs3.rolled_back_kv_blocks);
+    assert!(cs3.freed_gdn_slots);
+
+    // 4. Cancelled sequence in flight still flags recycled candidate GDN slots.
+    let ScheduledWork::MtpRound(r4) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 4");
+    };
+    cancel1.cancel();
+    sched.evict_cancelled();
+    let (cs4, sync4, _def4) =
+        sched.commit_mtp_round_fast(&r4, &[20, 21, 22], &[20, 21, 22, 23], Some(1));
+    assert!(sync4.is_none());
+    assert_eq!(cs4.mtp_rounds, 0);
+    assert!(!cs4.rolled_back_kv_blocks);
+    assert!(cs4.freed_gdn_slots);
+
+    // 5. Synchronous stop_strings commit path also flags KV block rollback and freed GDN slots.
+    let (mut req2, _rx2) = make_mtp_req(101, vec![1, 2, 3], 32);
+    req2.sampling.stop_strings = vec!["STOP".to_string()];
+    sched.enqueue(req2);
+    let ScheduledWork::Standard(p2) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill 2");
+    };
+    sched.commit_step(&p2, &[10], &tok);
+    let ScheduledWork::MtpRound(r5) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 5");
+    };
+    assert!(r5.has_stop_strings);
+    let (cs5, sync5) = sched.commit_mtp_round(&r5, &[20, 21, 23], &[30, 21, 23, 24], Some(1), &tok);
+    assert!(sync5.is_some());
+    assert_eq!(cs5.finished_seqs, 0);
+    assert!(cs5.rolled_back_kv_blocks);
+    assert!(cs5.freed_gdn_slots);
 }

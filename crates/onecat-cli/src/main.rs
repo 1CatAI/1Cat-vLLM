@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
+// 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | engram | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
 
 mod audit_ptx;
 mod bench;
@@ -7,6 +7,7 @@ mod bench_report;
 mod cache_cmd;
 mod cli_args;
 mod doctor;
+mod engram_cmd;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -33,7 +34,10 @@ use crate::cli_args::{
     resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
 };
 use crate::doctor::run_doctor;
-use crate::preflight::{PreflightInput, preflight_model_and_overlays, resolve_preflight_plan};
+use crate::engram_cmd::run_engram;
+use crate::preflight::{
+    PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
+};
 use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
@@ -55,6 +59,12 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
+        Commands::Engram {
+            model,
+            out,
+            layers,
+            no_verify,
+        } => run_engram(&model, &out, &layers, no_verify),
         Commands::Pack {
             model,
             out,
@@ -175,7 +185,9 @@ async fn main() -> Result<()> {
             no_spec_dynamic,
             no_strict,
             json,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -209,7 +221,8 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             let hw = probe_all_devices()?;
-            let plan = resolve_preflight_plan(&pre, cfg, mtp_steps, &hw)?;
+            let plan =
+                resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -253,7 +266,9 @@ async fn main() -> Result<()> {
             seed,
             prefix_mode,
             spec_gpu_timing,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -295,7 +310,7 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
+                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -331,7 +346,10 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
+                    cfg,
+                    sched_policy,
+                );
             }
             let bench_sampling = onecat_engine::SamplingParams {
                 temperature,
@@ -355,6 +373,7 @@ async fn main() -> Result<()> {
                     prefix_mode,
                     spec_gpu_timing,
                     spec_suffix,
+                    scheduler_policy: sched_policy,
                 },
             )
             .await
@@ -400,7 +419,11 @@ async fn main() -> Result<()> {
             max_queue_depth,
             request_timeout_s,
             lora,
+            pd_prefill,
+            pd_min_prompt,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             if foreign_engram_dir.is_some() || foreign_engram_adapter.is_some() {
                 onecat_models::qwen4_moe::set_foreign_engram_config(
                     foreign_engram_dir,
@@ -450,7 +473,7 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
+                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -490,7 +513,10 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
+                    cfg,
+                    sched_policy,
+                );
             }
             let resolved_otel_endpoint =
                 otel_endpoint.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -507,7 +533,10 @@ async fn main() -> Result<()> {
                 allowed_local_media_path,
                 allow_private_media_urls,
             );
-            let engine = Arc::new(OnecatEngine::start(cfg)?);
+            let engine = Arc::new(OnecatEngine::start_with_scheduler_config(
+                cfg,
+                sched_policy,
+            )?);
             if spec_suffix {
                 engine.set_suffix_drafts(true)?;
                 tracing::info!("model-free suffix drafts enabled for speculative rounds");
@@ -541,12 +570,16 @@ async fn main() -> Result<()> {
                 default_greedy,
                 cors_allow_origin: cors_origin,
                 media_policy,
+                pd_prefill_peers: pd_prefill,
+                pd_min_prompt_tokens: pd_min_prompt,
                 ..onecat_serve::ServeOpsConfig::default()
             };
             onecat_serve::serve_with_ops(engine, &host, port, ops_cfg).await
         }
         Commands::Router {
             workers,
+            prefill,
+            decode,
             host,
             port,
             api_key,
@@ -558,6 +591,8 @@ async fn main() -> Result<()> {
         } => {
             let router_cfg = onecat_serve::RouterConfig {
                 workers,
+                prefill_workers: prefill,
+                decode_workers: decode,
                 host,
                 port,
                 api_key: api_key.filter(|s| !s.trim().is_empty()),

@@ -9,7 +9,7 @@ use onecat_engine::{
     FinishReason, GenerationHandle, OnecatEngine, SamplingParams, SpecGpuTimingSummary,
     SpecSteadySummary, TokenOutput,
 };
-use onecat_plan::EngineConfig;
+use onecat_plan::{EngineConfig, SchedulerPolicyConfig};
 
 use crate::bench_report::{
     compute_stream_overlap, format_bench_concurrency_line, format_bench_spec_line,
@@ -29,6 +29,7 @@ pub(crate) struct BenchOptions<'a> {
     pub(crate) prefix_mode: BenchPrefixMode,
     pub(crate) spec_gpu_timing: bool,
     pub(crate) spec_suffix: bool,
+    pub(crate) scheduler_policy: SchedulerPolicyConfig,
 }
 
 /// Derives a deterministic per-stream sampling seed from the configured benchmark seed.
@@ -44,7 +45,7 @@ fn check_token(phase: &str, stream_idx: usize, tok: &TokenOutput) -> Result<()> 
     ensure!(
         tok.token_id >= 0
             && tok.finish_reason != Some(FinishReason::Cancelled)
-            && tok.finish_reason != Some(FinishReason::CapacityExceeded),
+            && !tok.finish_reason.is_some_and(FinishReason::is_error),
         "benchmark {phase} stream[{stream_idx}] interrupted after {} tokens (prompt={}, finish={:?}). Check KV capacity, context and concurrency",
         tok.completion_tokens,
         tok.prompt_tokens,
@@ -406,8 +407,12 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         prefix_mode,
         spec_gpu_timing,
         spec_suffix,
+        scheduler_policy,
     } = opts;
-    let engine = Arc::new(OnecatEngine::start(cfg)?);
+    let engine = Arc::new(OnecatEngine::start_with_scheduler_config(
+        cfg,
+        scheduler_policy,
+    )?);
     let plan = engine.plan();
     let st = engine.startup();
     let spec_tag = format_bench_spec_tag(plan, st.mtp_steps);

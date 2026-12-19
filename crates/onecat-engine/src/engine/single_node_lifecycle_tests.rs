@@ -43,6 +43,7 @@ fn lifecycle_sched_cfg(tp_size: usize, max_concurrency: usize) -> SchedulerRebui
         dcp_size: 1,
         eos_token_ids: vec![63],
         prefill_lane: None,
+        scheduler_policy: Default::default(),
     }
 }
 

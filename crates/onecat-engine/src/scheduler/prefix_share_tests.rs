@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0031 (`n > 1` `prefix_leader_id` read-only co-prefill).
 
-use onecat_kv::PagedKvPool;
+use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -427,4 +427,156 @@ fn cold_n4_on_prefill_lane_excludes_gated_followers_from_burst_and_fails_over_on
     assert_eq!(sched.try_admit_to_lane(), 1);
     assert_eq!(sched.lane_active_jobs(), 1);
     assert_eq!(sched.waiting_count(), 2);
+}
+
+fn run_budget_prompt(
+    sched: &mut ContinuousScheduler,
+    id: u64,
+    prompt: Vec<i32>,
+    session_id: Option<u64>,
+    tok: &Tokenizer,
+) -> usize {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    sched.enqueue(GenerateRequest {
+        lora_adapter: None,
+        id,
+        prompt_tokens: prompt,
+        vision_images: Vec::new(),
+        mrope_positions: None,
+        mrope_position_delta: 0,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 1,
+            session_id,
+            ..SamplingParams::default()
+        },
+        token_mask: None,
+        prefix_leader_id: None,
+        cancel: CancellationToken::new(),
+        tx,
+    });
+    while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+        let sampled = vec![7i32; step.seqs.len()];
+        sched.commit_step(&step, &sampled, tok);
+    }
+    let mut cached = 0usize;
+    while let Ok(out) = rx.try_recv() {
+        cached = out.cached_tokens;
+    }
+    cached
+}
+
+fn make_budget_sched(max_concurrency: usize, prefix_gdn_slots: usize) -> ContinuousScheduler {
+    let kv = PagedKvPool::new(8192, 16, true);
+    ContinuousScheduler::new(kv, 16, max_concurrency, 1024, 33_280, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache(16, prefix_gdn_slots)
+        .with_sparse_checkpoint_policy(
+            SparseCheckpointPolicy::sparse_default()
+                .with_retention_interval(super::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
+        )
+}
+
+fn make_doc(seed: usize, len: usize) -> Vec<i32> {
+    (0..len)
+        .map(|i| (((i.wrapping_mul(31) ^ seed.wrapping_mul(997)) % 59) + 1) as i32)
+        .collect()
+}
+
+#[test]
+fn rsi0081_low_concurrency_tight_pool_retains_8192_mid_edit_and_multi_doc_endpoints() {
+    let tok = dummy_tokenizer();
+    let ledger_orig = make_doc(11, 15_638);
+    let mut ledger_upd = ledger_orig.clone();
+    for tok_val in &mut ledger_upd[9199..] {
+        *tok_val = ((*tok_val + 7) % 59) + 1;
+    }
+    let ctrl_full = make_doc(29, 15_638);
+    let ctrl_prefix = ctrl_full[..8193].to_vec();
+
+    for (max_conc, cap) in [(1, 5), (2, 5), (3, 4), (4, 4), (3, 5), (4, 5)] {
+        let mut sched = make_budget_sched(max_conc, cap);
+        assert_eq!(
+            run_budget_prompt(&mut sched, 1, ledger_orig.clone(), None, &tok),
+            0
+        );
+        assert_eq!(
+            run_budget_prompt(&mut sched, 2, ledger_upd.clone(), None, &tok),
+            8192,
+            "max_conc={max_conc} cap={cap} must hit 8192 on mid-edit at 9199"
+        );
+        assert_eq!(
+            run_budget_prompt(&mut sched, 3, ledger_upd.clone(), None, &tok),
+            15_632,
+            "max_conc={max_conc} cap={cap} must hit full 15632 replay"
+        );
+        assert_eq!(
+            run_budget_prompt(&mut sched, 4, ctrl_prefix.clone(), None, &tok),
+            0
+        );
+        assert_eq!(
+            run_budget_prompt(&mut sched, 5, ctrl_full.clone(), None, &tok),
+            8192,
+            "max_conc={max_conc} cap={cap} explicit endpoint must still hit 8192"
+        );
+        let hc = sched.hybrid_cache.as_ref().unwrap();
+        assert_eq!(hc.len() + hc.free_gdn_slots(), cap);
+    }
+
+    let mut sched = make_budget_sched(1, 5);
+    let docs: Vec<Vec<i32>> = (1..=5).map(|s| make_doc(100 + s, 15_638)).collect();
+    for (i, d) in docs.iter().enumerate() {
+        assert_eq!(
+            run_budget_prompt(&mut sched, (i + 1) as u64, d.clone(), None, &tok),
+            0
+        );
+    }
+    {
+        let hc = sched.hybrid_cache.as_ref().unwrap();
+        assert_eq!(hc.endpoint_count(), 5);
+        assert_eq!(hc.periodic_count(), 0);
+        assert_eq!(hc.len() + hc.free_gdn_slots(), 5);
+    }
+    assert_eq!(
+        run_budget_prompt(&mut sched, 10, docs[0].clone(), None, &tok),
+        15_632
+    );
+}
+
+#[test]
+fn rsi0081_single_idle_document_always_plans_periodic_checkpoint_when_cap_ge_2() {
+    for cap in [2usize, 3, 4, 5, 6, 7, 8, 12, 16, 17, 44, 64] {
+        for max_conc in [1usize, 2, 3, 4, 8, 16] {
+            let sched = make_budget_sched(max_conc, cap);
+            let (targets, periodic, _) = sched.plan_hybrid_checkpoints(15_638, 16, 0, &[]);
+            assert!(
+                periodic.contains(&8192) && targets.contains(&15_632),
+                "single idle doc cap={cap} max_conc={max_conc} lost periodic 8192: targets={targets:?} periodic={periodic:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_id_soft_protection_demotes_stale_session_turns_and_preserves_latest_two() {
+    let tok = dummy_tokenizer();
+    let kv = PagedKvPool::new(4096, 16, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 2, 1024, 16_384, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache(8, 6)
+        .with_sparse_checkpoint_policy(SparseCheckpointPolicy::sparse_default());
+
+    let sid = Some(0xCAFE_BABE_u64);
+    // Three independent turns under the same `session_id`: turns 2 and 3 stay active endpoints
+    // while turn 1 (>2 turns old) is automatically demoted to Superseded for first eviction.
+    let t1 = make_doc(1, 64);
+    let t2 = make_doc(2, 64);
+    let t3 = make_doc(3, 64);
+    assert_eq!(run_budget_prompt(&mut sched, 1, t1.clone(), sid, &tok), 0);
+    assert_eq!(run_budget_prompt(&mut sched, 2, t2.clone(), sid, &tok), 0);
+    assert_eq!(run_budget_prompt(&mut sched, 3, t3.clone(), sid, &tok), 0);
+    let tiers = sched.hybrid_cache_tier_metrics().unwrap();
+    assert_eq!(
+        tiers.superseded_count, 1,
+        "oldest turn beyond 2-turn session window must be demoted to Superseded (tiers={tiers:?})"
+    );
+    assert_eq!(tiers.endpoint_count, 2);
 }

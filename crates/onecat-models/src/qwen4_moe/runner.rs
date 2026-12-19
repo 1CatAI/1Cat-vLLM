@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — ModelRunner trait implementation for Qwen4MoeRank (safe Rust).
+// onecat-loc-exempt: cohesive Qwen4-MoE runner state machine (DFlash2 capture, wide-suffix verify)
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -576,6 +577,28 @@ impl ModelRunner for Qwen4MoeRank {
         self.forward_mtp_sync_prepared_impl(sess, comm, bucket_size, stream)
     }
 
+    fn draft_prefix_sync(
+        &self,
+        input: &StepInput,
+        copies: &[(i32, i32)],
+        restore: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(df) = &self.dflash2
+            && let Some(ring) = &df.ring
+        {
+            ring.sync_prefix(
+                &df.shared,
+                &self.shared.gdn_pool,
+                input,
+                copies,
+                restore,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     fn mtp_prefill_sync(
         &mut self,
         sess: &Session,
@@ -745,6 +768,10 @@ impl ModelRunner for Qwen4MoeRank {
             pooling,
             dimensions,
         )))
+    }
+
+    fn has_vision_tower(&self) -> bool {
+        self.vision.has_vision()
     }
 
     fn warmup_comm(

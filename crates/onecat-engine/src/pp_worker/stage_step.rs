@@ -59,11 +59,11 @@ use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, 
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
-    run_standard_sample, run_verify6_sparse_rejection,
+    run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
 };
 use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageRankReply, StageSamplerBufs};
 use super::wire::{
-    PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
+    PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
     STEP_MODE_VERIFY6_DSPARK, StageStepReply, pack_verify_accepts,
 };
 
@@ -94,16 +94,32 @@ pub(super) fn execute_pp_rank_step(
     // `h_token_to_seq`, `h_ctx_*`, `h_draft_meta`, Engram rows) finished reading host memory
     // before CPU overwrites them. Recorded right after prep/draft-meta H2D, so this returns
     // immediately while GPU executes the previous micro-batch and bounds queued depth to <= 2.
+    let had_async_pending = async_state.prep_pending;
     if async_state.prep_pending {
         async_state.ev_prep_done.sync()?;
         async_state.prep_pending = false;
     }
 
     // 0. Apply any piggybacked Distributed RadixCache deltas (zero extra RTT) & post-verify commits!
-    if rank == 0 && !frame.prefix_deltas.is_empty() {
-        async_state
-            .radix_replica
-            .apply_deltas(&frame.prefix_deltas)?;
+    if !frame.prefix_deltas.is_empty() {
+        if rank == 0 {
+            async_state
+                .radix_replica
+                .apply_deltas(&frame.prefix_deltas)?;
+        }
+        if runner.is_last_stage() {
+            let released: Vec<i32> = frame
+                .prefix_deltas
+                .iter()
+                .filter_map(|d| match *d {
+                    PrefixControlDelta::ReleaseSlot { slot } => Some(slot),
+                    _ => None,
+                })
+                .collect();
+            if !released.is_empty() {
+                reset_sparse_slots_tls(&released);
+            }
+        }
     }
     if !frame.commit_slots.is_empty() {
         runner.commit_verify_accept(
@@ -140,6 +156,12 @@ pub(super) fn execute_pp_rank_step(
 
     // 1. Prepare step metadata, CPU Engram pread + H2D, & Stage-3 pre-staged verify ctx metadata
     //    (overlaps 100% with upstream stage compute and IB transfer!).
+    //    On eager steps (`use_graph_key.is_none()`), `prepare_step` issues pageable metadata H2D;
+    //    drain any prior async GPU compute first so pageable copies never race with in-flight
+    //    TP4 P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
+    if had_async_pending && use_graph_key.is_none() {
+        stream_sync(stream)?;
+    }
     let mut prefill_ctx_meta: Option<(Vec<i32>, Vec<i32>)> = None;
     let mut staged_ctx_count = 0usize;
     if is_verify {
@@ -370,6 +392,23 @@ pub(super) fn execute_pp_rank_step(
     if !step.input.reset_state_slots.is_empty() {
         reset_sparse_slots_tls(&step.input.reset_state_slots);
     }
+    if !step.restore_state_copies.is_empty() {
+        let restored_dst: Vec<i32> = step
+            .restore_state_copies
+            .iter()
+            .map(|&(_, dst)| dst)
+            .collect();
+        reset_sparse_slots_tls(&restored_dst);
+    }
+    if !step.penalty_history_seeds.is_empty() {
+        seed_penalty_slots_tls(
+            sess,
+            world_size,
+            &step.penalty_history_seeds,
+            tp_barrier,
+            stream,
+        )?;
+    }
 
     let b = step.input.num_seqs as usize;
     if is_verify {
@@ -480,7 +519,8 @@ pub(super) fn execute_pp_rank_step(
         } else {
             runner.materialize_verify_logits_fp16(sess, total_verify as i32, stream)?;
             let (counts, tokens, logprobs) = run_verify6_sparse_rejection(
-                rank, world_size, sess, tp_comm, runner, step, verify_k, vocab_size, stream,
+                rank, world_size, sess, tp_comm, tp_barrier, runner, step, verify_k, vocab_size,
+                stream,
             )?;
             (counts, tokens, logprobs, false)
         };
@@ -546,7 +586,7 @@ pub(super) fn execute_pp_rank_step(
 
     if is_prefill_dspark_ctx {
         if step.has_penalties() {
-            record_prompt_tokens_tls(sess, world_size, step)?;
+            record_prompt_tokens_tls(sess, world_size, step, tp_barrier, stream)?;
         }
         if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
             runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_positions, stream)?;
@@ -587,13 +627,14 @@ pub(super) fn execute_pp_rank_step(
         Vec::new()
     } else {
         if !step.input.is_pure_decode && has_pen {
-            record_prompt_tokens_tls(sess, world_size, step)?;
+            record_prompt_tokens_tls(sess, world_size, step, tp_barrier, stream)?;
         }
         run_standard_sample(
             rank,
             world_size,
             sess,
             tp_comm,
+            tp_barrier,
             runner,
             sb,
             step,
@@ -635,6 +676,9 @@ pub(super) fn execute_pp_rank_step(
                 stream,
             )?;
             drafts.extend(sub);
+            if chunk_end < b {
+                tp_barrier.wait();
+            }
         }
         runner.dspark_clear_aux_capture();
         log_pp_prof(

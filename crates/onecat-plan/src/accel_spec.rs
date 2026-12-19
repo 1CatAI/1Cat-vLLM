@@ -62,6 +62,8 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) has_fp8_block_moe: bool,
     /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
+    /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
+    pub(crate) df_sliding_window: Option<i32>,
 }
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
@@ -135,14 +137,20 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             | "mtp.fc_embedding.qweight"
             | "mtp.pre_projection.weight"
             | "mtp.pre_projection.weight_packed"
-            | "mtp.pre_projection.qweight" => {
+            | "mtp.pre_projection.qweight"
+            | "mtp.eh_proj.weight"
+            | "mtp.eh_proj.weight_packed"
+            | "mtp.eh_proj.qweight" => {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
-        if name.contains(".indexer.index_qk_proj.") {
+        if name.contains(".indexer.index_qk_proj.")
+            || name.contains(".indexer.k_proj.")
+            || name.contains(".indexer.wk.")
+        {
             has_qsa_indexer = true;
         }
         if let Some(rest) = name.strip_prefix("mtp.layers.")
@@ -171,24 +179,30 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
-    let df_kv_geom = if has_dflash2
-        && let Some((off, _)) = df_meta_span
+    let (df_kv_geom, df_sliding_window) = if has_dflash2
+        && let Some((off, nbytes)) = df_meta_span
         && let Some(pos) = data_offset.checked_add(off)
     {
-        let mut raw = [0u8; 24];
-        if file.seek(SeekFrom::Start(pos)).is_ok() && file.read_exact(&mut raw).is_ok() {
+        let read_len = (nbytes as usize).min(44);
+        let mut raw = [0u8; 44];
+        if read_len >= 24
+            && file.seek(SeekFrom::Start(pos)).is_ok()
+            && file.read_exact(&mut raw[..read_len]).is_ok()
+        {
             let r = |i: usize| i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
             let (layers, kv_heads, head_dim) = (r(0), r(16), r(20));
-            if layers > 0 && kv_heads > 0 && head_dim > 0 {
+            let geom = if layers > 0 && kv_heads > 0 && head_dim > 0 {
                 Some((layers as usize, kv_heads as usize, head_dim as usize))
             } else {
                 None
-            }
+            };
+            let win = (read_len >= 44).then(|| r(40)).filter(|&w| w > 0);
+            (geom, win)
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
     Some(OnecwPackProbe {
@@ -205,6 +219,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
         df_kv_geom,
+        df_sliding_window,
     })
 }
 
@@ -492,6 +507,42 @@ pub(crate) fn resolve_spec(
                 ),
                 k,
             )
+        }
+        ModelFamily::Mistral5 => {
+            if drafter.has_dflash2 {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "Mistral 5 uses built-in MTP3 and does not yet support external DFlash2 drafters",
+                    ),
+                    0,
+                )
+            } else if drafter.has_mtp {
+                let max_depth = if model_cfg.mtp_depth > 0 {
+                    model_cfg.mtp_depth
+                } else {
+                    3
+                };
+                let mk = k.min(max_depth).min(5);
+                let mode = spec_mode_label(config, model_cfg, mk);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::MtpAutoregressive,
+                        format!(
+                            "Mistral5 MTP-{mk} ({mode}, 1L depth={max_depth}) autoregressive draft + {n_layers}L verify"
+                        ),
+                    ),
+                    mk,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no built-in MTP drafter weights present in model/pack",
+                    ),
+                    0,
+                )
+            }
         }
         ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
             let mode = spec_mode_label(config, model_cfg, k);

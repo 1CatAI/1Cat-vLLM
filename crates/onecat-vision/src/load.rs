@@ -153,6 +153,7 @@ fn linspace_f32(max_val: usize, count: usize) -> Vec<f32> {
 /// Returns `true` when `arena` contains a Vision Transformer tower (`visual.*` or `model.visual.*`).
 pub fn has_vision_weights(arena: &WeightArena) -> bool {
     detect_vision_prefix(arena).is_some()
+        || crate::inkling2_vit::detect_inkling2_vision_prefix(arena).is_some()
 }
 
 fn detect_vision_prefix(arena: &WeightArena) -> Option<&'static str> {
@@ -446,9 +447,11 @@ pub struct VisionModelMetadata {
     pub min_pixels: usize,
     pub max_pixels: usize,
     pub max_image_tokens: usize,
+    pub max_image_edge: usize,
     pub vision_start_token_id: i32,
     pub vision_end_token_id: i32,
     pub image_token_id: i32,
+    pub image_break_token_id: i32,
 }
 
 impl Default for VisionModelMetadata {
@@ -461,9 +464,11 @@ impl Default for VisionModelMetadata {
             min_pixels: DEFAULT_MIN_PIXELS,
             max_pixels: DEFAULT_MAX_PIXELS,
             max_image_tokens: 0,
+            max_image_edge: 0,
             vision_start_token_id: DEFAULT_VISION_START_TOKEN_ID,
             vision_end_token_id: DEFAULT_VISION_END_TOKEN_ID,
             image_token_id: DEFAULT_IMAGE_TOKEN_ID,
+            image_break_token_id: -1,
         }
     }
 }
@@ -474,14 +479,27 @@ impl VisionModelMetadata {
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
             meta.arch = VisionArch::from_config_json(&root);
             let vc = root.get("vision_config");
-            if let Some(p) = vc.and_then(|v| v.get("patch_size")).and_then(Value::as_u64)
+            let is_inkling2 = crate::arch::VisionArch::from_config_json(&root)
+                == crate::arch::VisionArch::Inkling2;
+            if is_inkling2 {
+                meta.patch_size = crate::inkling2_vit::INKLING2_PATCH_SIZE;
+                meta.merge_size = crate::inkling2_vit::INKLING2_MERGE_SIZE;
+                meta.temporal_patch_size = 1;
+                meta.vision_start_token_id = crate::inkling2_vit::INKLING2_CONTENT_IMAGE_TOKEN_ID;
+                meta.vision_end_token_id = crate::inkling2_vit::INKLING2_CONTENT_TEXT_TOKEN_ID;
+                meta.image_token_id = crate::inkling2_vit::INKLING2_IMAGE_TOKEN_ID;
+            }
+            if let Some(p) = vc
+                .and_then(|v| v.get("patch_size").or_else(|| v.get("native_patch_size")))
+                .and_then(Value::as_u64)
                 && p > 0
             {
                 meta.patch_size = p as usize;
             }
-            if let Some(t) = vc
-                .and_then(|v| v.get("temporal_patch_size"))
-                .and_then(Value::as_u64)
+            if !is_inkling2
+                && let Some(t) = vc
+                    .and_then(|v| v.get("temporal_patch_size"))
+                    .and_then(Value::as_u64)
                 && t > 0
             {
                 meta.temporal_patch_size = t as usize;
@@ -490,6 +508,7 @@ impl VisionModelMetadata {
                 .and_then(|v| {
                     v.get("spatial_merge_size")
                         .or_else(|| v.get("downsample_ratio"))
+                        .or_else(|| v.get("adapter_merge_size"))
                 })
                 .and_then(Value::as_u64)
                 && m > 0
@@ -509,6 +528,56 @@ impl VisionModelMetadata {
                     .and_then(Value::as_i64)
                     .map(|v| v as i32)
             };
+            if meta.arch == VisionArch::MistralPixtral {
+                let ve = root.get("vision_encoder").or(vc);
+                meta.patch_size = ve
+                    .and_then(|v| v.get("patch_size"))
+                    .and_then(Value::as_u64)
+                    .filter(|&p| p > 0)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_PATCH_SIZE, |p| {
+                        p as usize
+                    });
+                meta.merge_size = ve
+                    .and_then(|v| v.get("spatial_merge_size"))
+                    .and_then(Value::as_u64)
+                    .filter(|&m| m > 0)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_MERGE_SIZE, |m| {
+                        m as usize
+                    });
+                meta.temporal_patch_size = 1;
+                meta.max_image_edge = ve
+                    .and_then(|v| v.get("max_image_size").or_else(|| v.get("image_size")))
+                    .and_then(Value::as_u64)
+                    .filter(|&e| e > 0)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, |e| {
+                        e as usize
+                    });
+                meta.image_token_id = ve
+                    .and_then(|v| v.get("image_token_id"))
+                    .and_then(Value::as_i64)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_IMAGE_TOKEN_ID, |id| {
+                        id as i32
+                    });
+                meta.image_break_token_id = ve
+                    .and_then(|v| v.get("image_break_token_id"))
+                    .and_then(Value::as_i64)
+                    .map_or(
+                        crate::pixtral_vit::PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,
+                        |id| id as i32,
+                    );
+                meta.vision_start_token_id = -1;
+                meta.vision_end_token_id = ve
+                    .and_then(|v| v.get("image_end_token_id"))
+                    .and_then(Value::as_i64)
+                    .map_or(
+                        crate::pixtral_vit::PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
+                        |id| id as i32,
+                    );
+                let cell = meta.patch_size * meta.merge_size;
+                meta.min_pixels = cell * cell;
+                meta.max_pixels = meta.max_image_edge.saturating_mul(meta.max_image_edge);
+                return meta;
+            }
             if meta.arch == VisionArch::DeepSeekVl {
                 meta.temporal_patch_size = 1;
                 meta.vision_start_token_id = tok_id("vision_start_token_id").unwrap_or(-1);

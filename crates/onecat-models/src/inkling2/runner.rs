@@ -71,6 +71,9 @@ impl Inkling2Rank {
             self.graph_max_kv_len,
             stream,
         )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            let _ = swa.stage_mtp_verify(round, eff_b, dst_stride, stream)?;
+        }
 
         if use_graph {
             graph_cache.launch(MTP_VERIFY_GRAPH_BASE + eff_b as u64, stream)?;
@@ -114,6 +117,11 @@ impl Inkling2Rank {
     pub(super) fn execute_ngram_sync_impl(&mut self, sync: &MtpSyncInput) -> Result<()> {
         if let Some(drafter) = self.ngram_drafter.as_mut() {
             drafter.observe_sync(sync);
+        }
+        if self.dspark.is_none()
+            && let Some(ref mut swa) = self.swa_ring
+        {
+            swa.commit_mtp_sync(&sync.accept_indices);
         }
         Ok(())
     }
@@ -192,6 +200,10 @@ impl ModelRunner for Inkling2Rank {
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
         self.zero_sconv_slots(&input.reset_state_slots, stream)?;
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.reset_slots(&input.reset_state_slots);
+            swa.stage_step(input, stream)?;
+        }
         self.vision
             .prepare_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
@@ -203,14 +215,18 @@ impl ModelRunner for Inkling2Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
-        self.step_io.prepare_decode_graph_capture(
+        let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.kv_arena.dummy_block,
             self.kv_arena.block_size,
             self.dummy_state_slot,
             self.graph_max_kv_len,
             stream,
-        )
+        )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.stage_graph_capture(bucket_size, dims.max_blocks_per_seq as usize, stream)?;
+        }
+        Ok(dims)
     }
 
     fn prepare_graph_replay(
@@ -230,7 +246,20 @@ impl ModelRunner for Inkling2Rank {
             self.dummy_state_slot,
             |s| s,
             stream,
-        )
+        )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            // Unregister GPU-only OverlapScheduler v2 ring chaining so every decode step
+            // refreshes `d_swa_slot_mapping` cleanly via `prepare_graph_replay`.
+            self.step_io.unregister_decode_ring();
+            swa.reset_slots(&input.reset_state_slots);
+            swa.stage_graph_replay(
+                input,
+                bucket_size,
+                self.step_io.max_blocks_per_seq_cap,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     fn forward_prepared(
@@ -340,11 +369,36 @@ impl ModelRunner for Inkling2Rank {
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_sconv_state_slots(copies, stream)
+        if let Some(ref swa) = self.swa_ring {
+            swa.validate_prefix_restores(copies)?;
+        }
+        self.copy_sconv_state_slots(copies, stream)?;
+        if let Some(ref mut swa) = self.swa_ring {
+            let dspark_arenas = self
+                .dspark
+                .as_ref()
+                .and_then(|ds| Some((ds.prefix_swa_kv_arena.as_ref()?, ds.swa_kv_arena.as_ref()?)));
+            swa.restore_prefix_tails(copies, dspark_arenas, stream)?;
+        }
+        Ok(())
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_sconv_state_slots(copies, stream)
+        self.copy_sconv_state_slots(copies, stream)?;
+        if let Some(ref mut swa) = self.swa_ring {
+            let defer_dspark = self
+                .dspark
+                .as_ref()
+                .is_some_and(|ds| ds.prefix_swa_kv_arena.is_some());
+            swa.save_prefix_tails(copies, defer_dspark, stream)?;
+        }
+        Ok(())
+    }
+
+    fn release_gdn_slots(&mut self, slots: &[i32]) {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.release_slots(slots);
+        }
     }
 
     #[inline]
@@ -366,6 +420,11 @@ impl ModelRunner for Inkling2Rank {
                 .as_ref()
                 .map_or(0, NgramLookupDrafter::steps)
         }
+    }
+
+    #[inline]
+    fn has_vision_tower(&self) -> bool {
+        self.vision.has_vision()
     }
 
     #[inline]

@@ -2,6 +2,8 @@
 // 1Cat-vLLM 2.1.0 — Unit tests for L2 Pinned CPU RAM HiCache, 8x capacity extension,
 // L1->L2 offload, L2->L1 prefetch restore, and hybrid GDN snapshot consistency.
 
+use std::collections::HashMap;
+
 use crate::block_pool::PagedKvPool;
 use crate::hicache::{
     HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCachePrefetchOp, L2HostHiCache,
@@ -335,4 +337,144 @@ fn attach_evicted_gdn_emits_gdn_only_op_when_kv_already_resident_in_l2() {
     // A second attach on the same hash (already GDN-backed in L2) must NOT emit a duplicate op.
     assert!(pool.attach_evicted_gdn_snapshot(hash_a, 13, None));
     assert!(pool.take_evict_ops().is_empty());
+}
+
+#[test]
+fn hicache_dcp4_eviction_records_shard_and_prefetch_preserves_exact_parity() {
+    let bpb = 1024usize;
+    let mut pool = PagedKvPool::new(8, 4, true).with_dcp_size(4);
+    pool.enable_hicache(32 * bpb, bpb);
+    assert_eq!(pool.hicache().unwrap().dcp_size(), 4);
+
+    // Seed 4 full blocks (shards 0, 1, 2, 3) into L1 RadixCache, then evict them all to L2.
+    let prompt_a: Vec<i32> = (1..=17).collect();
+    pool.register_sequence(1, &prompt_a, true).unwrap();
+    pool.append_slots(1, prompt_a.len()).unwrap();
+    pool.commit_prefix_blocks(1, &prompt_a);
+    let hashes_a = pool.compute_block_hashes(&prompt_a[..16]);
+    assert_eq!(hashes_a.len(), 4);
+    pool.free_sequence(1);
+
+    let prompt_b: Vec<i32> = (500..532).collect();
+    pool.register_sequence(2, &prompt_b, true).unwrap();
+    pool.append_slots(2, prompt_b.len()).unwrap();
+    let evict_ops = pool.take_evict_ops();
+    assert_eq!(evict_ops.len(), 4);
+    let src_by_hash: HashMap<u64, usize> = evict_ops
+        .iter()
+        .map(|op| (op.block_hash, op.l1_block_id))
+        .collect();
+    for &h in &hashes_a {
+        let src_id = src_by_hash[&h];
+        assert_eq!(
+            pool.hicache().unwrap().dcp_shard_of(h),
+            Some((src_id % 4) as u8)
+        );
+    }
+    pool.free_sequence(2);
+
+    // Pin one block on shard 0 and one on shard 1 so free lists have uneven occupancy before
+    // restoring Prompt A from L2; every prefetched block must keep exact `dst_l1 % 4 == src % 4`.
+    let prompt_c: Vec<i32> = vec![900, 901, 902, 903, 904];
+    pool.register_sequence(3, &prompt_c, true).unwrap();
+    pool.append_slots(3, prompt_c.len()).unwrap();
+
+    let (pm, prefetch_ops) = pool
+        .register_sequence_with_l2(10, &prompt_a, usize::MAX)
+        .unwrap();
+    assert_eq!(pm.cached_blocks, 4);
+    assert_eq!(pm.cached_tokens, 16);
+    assert_eq!(prefetch_ops.len(), 4);
+    for op in &prefetch_ops {
+        let src_id = src_by_hash[&op.block_hash];
+        assert_eq!(
+            op.dst_l1_block_id % 4,
+            src_id % 4,
+            "DCP=4 prefetch shard mismatch for hash {:#x}: src={src_id}, dst={}",
+            op.block_hash,
+            op.dst_l1_block_id
+        );
+    }
+    pool.free_sequence(10);
+    pool.free_sequence(3);
+    assert_eq!(pool.free_blocks(), 8);
+    assert_eq!(pool.free_blocks(), scan_free_blocks(&pool));
+    pool.radix.assert_invariants();
+
+    // When DCP is disabled (`dcp_size <= 1`), `dcp_shard` is always recorded as 0.
+    let mut l2_single = L2HostHiCache::new(4 * bpb, bpb);
+    l2_single.record_evict(0x55, 7, None, None).unwrap();
+    assert_eq!(l2_single.dcp_shard_of(0x55), Some(0));
+}
+
+#[test]
+fn hicache_dcp4_prefetch_aborts_cleanly_when_required_shard_exhausted() {
+    let bpb = 1024usize;
+    let mut pool = PagedKvPool::new(8, 4, true).with_dcp_size(4);
+    pool.enable_hicache(32 * bpb, bpb);
+
+    // Seed Prompt A (4 blocks on shards 0, 1, 2, 3) and evict all 4 into L2.
+    let prompt_a: Vec<i32> = (1..=17).collect();
+    pool.register_sequence(1, &prompt_a, true).unwrap();
+    pool.append_slots(1, prompt_a.len()).unwrap();
+    pool.commit_prefix_blocks(1, &prompt_a);
+    pool.free_sequence(1);
+
+    let prompt_b: Vec<i32> = (500..532).collect();
+    pool.register_sequence(2, &prompt_b, true).unwrap();
+    pool.append_slots(2, prompt_b.len()).unwrap();
+    let _ = pool.take_evict_ops();
+    pool.free_sequence(2);
+
+    // 1. Exhaust ONLY shard 0 (blocks 0 and 4) while shards 1, 2, 3 still have 6 free blocks.
+    //    Prefetching block 0 (requires shard 0) must cleanly abort with 0 wrong-parity allocations.
+    pool.register_sequence(3, &[800, 801, 802], false).unwrap();
+    pool.append_slots(3, 3).unwrap();
+    pool.register_sequence(4, &[810, 811, 812], false).unwrap();
+    pool.append_slots(4, 3).unwrap();
+    assert_eq!(pool.free_blocks(), 6);
+
+    let (pm0, ops0) = pool
+        .register_sequence_with_l2(10, &prompt_a, usize::MAX)
+        .unwrap();
+    assert_eq!(pm0.cached_blocks, 0);
+    assert_eq!(pm0.cached_tokens, 0);
+    assert!(ops0.is_empty());
+    assert_eq!(pool.free_blocks(), 6);
+    assert_eq!(pool.free_blocks(), scan_free_blocks(&pool));
+    pool.free_sequence(10);
+    pool.free_sequence(3);
+    pool.free_sequence(4);
+
+    // 2. Exhaust ONLY shard 1 while shard 0 is free: block 0 (shard 0) restores cleanly, then
+    //    block 1 (shard 1) aborts cleanly without allocating a mismatched shard.
+    let s1_a = pool.alloc_block_for_dcp_shard(1).unwrap();
+    let s1_b = pool.alloc_block_for_dcp_shard(1).unwrap();
+    assert_eq!((s1_a % 4, s1_b % 4), (1, 1));
+    assert!(pool.alloc_block_for_dcp_shard(1).is_none());
+
+    let (pm1, ops1) = pool
+        .register_sequence_with_l2(11, &prompt_a, usize::MAX)
+        .unwrap();
+    assert_eq!(pm1.cached_blocks, 1);
+    assert_eq!(pm1.cached_tokens, 4);
+    assert_eq!(ops1.len(), 1);
+    assert_eq!(ops1[0].dst_l1_block_id % 4, 0);
+    pool.free_sequence(11);
+    pool.release_block(s1_a as i32);
+    pool.release_block(s1_b as i32);
+    assert_eq!(pool.free_blocks(), 8);
+
+    // 3. With block 0 resident in L1 RadixCache (shard 0) and shard 1 fully pinned,
+    //    `alloc_block_for_dcp_shard(1)` returns `None` without evicting shard 0's RadixCache block.
+    assert_eq!(pool.radix_cached_blocks(), 1);
+    let p1_a = pool.alloc_block_for_dcp_shard(1).unwrap();
+    let p1_b = pool.alloc_block_for_dcp_shard(1).unwrap();
+    assert!(pool.alloc_block_for_dcp_shard(1).is_none());
+    assert_eq!(pool.radix_cached_blocks(), 1);
+    pool.release_block(p1_a as i32);
+    pool.release_block(p1_b as i32);
+    assert_eq!(pool.free_blocks(), 8);
+    assert_eq!(pool.free_blocks(), scan_free_blocks(&pool));
+    pool.radix.assert_invariants();
 }

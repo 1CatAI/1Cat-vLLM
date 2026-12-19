@@ -704,7 +704,7 @@ mod tests {
 
     #[test]
     fn rsi_0072_partial_deficit_preserves_majority_of_35b_weights_and_ple() {
-        // Exact Node02 35B FP8 geometry from RSI-0072:
+        // Exact 4x V100-32GB 35B FP8 geometry from RSI-0072:
         // MemTotal=67,095,113,728 B, MemAvailable=61,167,554,560 B,
         // 4x .1cw = 38,714,481,408 B, PLE = 20,480,458,752 B.
         let mem = HostMemSnapshot {

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Event, Session, Stream, device_query};
+use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_query};
 use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -21,8 +21,8 @@ use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
-    DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
-    dsv41_engram_channel,
+    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
+    dsv41_engram_channel, resolve_dsv41_prefix_snapshot_slots,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -167,18 +167,19 @@ impl DeepseekV41Rank {
 
         let max_batch = resolve_max_batch(plan);
         let dummy_state_slot = max_batch as i32;
-        let num_prefix_slots = if plan.enable_prefix_cache {
-            DSV41_PREFIX_SNAPSHOT_SLOTS
-        } else {
-            0
-        };
+        let active_state_slots = max_batch + 1;
         let prefix_slot_start = dummy_state_slot + 1;
-        let total_state_slots = max_batch + 1 + num_prefix_slots;
+        let max_engram_host_slots =
+            if plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode {
+                active_state_slots + DSV41_PREFIX_SNAPSHOT_SLOTS_MAX
+            } else {
+                active_state_slots
+            };
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
+        let graph_max_kv_len = plan.max_context as i32;
         let max_comp_cap = plan.max_context.max(32768);
-        let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 16) + 1024)
+        let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 4) + 2048)
             .min(max_comp_cap)
             .max((DSV41_CAND_TOPK_BLOCKS as usize) * 8)
             .next_multiple_of(64);
@@ -209,7 +210,7 @@ impl DeepseekV41Rank {
             if let Some(ch) = dsv41_engram_channel(layer) {
                 engram_channels.push(EngramChannel {
                     layer,
-                    host: load_shared_engram_host(&model_cfg.sources, ch, total_state_slots)?,
+                    host: load_shared_engram_host(&model_cfg.sources, ch, max_engram_host_slots)?,
                     raw: sess.alloc_zeroed(
                         max_step_tokens * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES,
                         stream,
@@ -289,19 +290,20 @@ impl DeepseekV41Rank {
         };
         let max_verify_tokens =
             (max_batch * DSPARK_VERIFY_K).max(DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE);
-        let mut c2_partial_states = Vec::with_capacity(num_c2_states);
         let mut c2_verify_hists = Vec::with_capacity(num_c2_states);
         let mut c2_slot_hists = Vec::with_capacity(num_c2_states);
         for _ in 0..num_c2_states {
-            c2_partial_states.push(sess.alloc_zeroed(total_state_slots * 2 * 512 * 4, stream)?);
             c2_verify_hists.push(sess.alloc_zeroed(max_verify_tokens * 2 * 512 * 4, stream)?);
+            // Only active sequence slots `[0..=dummy_state_slot]` use verify rollback history.
             c2_slot_hists.push(
-                sess.alloc_zeroed(total_state_slots * DSPARK_VERIFY_K * 2 * 512 * 4, stream)?,
+                sess.alloc_zeroed(active_state_slots * DSPARK_VERIFY_K * 2 * 512 * 4, stream)?,
             );
         }
         let max_kv_copy_pairs = (max_batch * 2).max(16);
         let d_kv_copy_src = sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?;
         let d_kv_copy_dst = sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?;
+        let h_kv_copy_src = PinnedBuf::zeroed(max_kv_copy_pairs)?;
+        let h_kv_copy_dst = PinnedBuf::zeroed(max_kv_copy_pairs)?;
 
         let d_attn_out = sess.alloc_buffer(max_step_tokens * (q_flat_dim as usize) * 2)?;
         let d_o_mid = sess.alloc_buffer(max_step_tokens * (wo_a_out_dim as usize) * 2)?;
@@ -534,8 +536,27 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
-        // Allocate fixed 144-token FP16 Sliding Window Rings (~181 MiB/GPU total across 10 layers
-        // incl. 64 prefix snapshots) FIRST, then size DCP-sharded INT8 compressed KV to free VRAM!
+        // Size prefix snapshot slots dynamically from post-load free VRAM before INT8 KV.
+        let headroom_bytes: u64 = if has_lm_head {
+            5_368_709_120
+        } else {
+            2_147_483_648
+        };
+        let pre_ring_info = device_query(sess.device_id())?;
+        let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
+            plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
+            pre_ring_info.free_vram_bytes,
+            headroom_bytes,
+            active_state_slots,
+            layers.len(),
+            num_c2_states,
+            plan.scheduler.prefix_state_vram_ratio,
+        );
+        let total_state_slots = active_state_slots + num_prefix_slots;
+        let mut c2_partial_states = Vec::with_capacity(num_c2_states);
+        for _ in 0..num_c2_states {
+            c2_partial_states.push(sess.alloc_zeroed(total_state_slots * 2 * 512 * 4, stream)?);
+        }
         let win_ring_bytes_per_layer = total_state_slots * (DSV41_WIN_RING_LEN as usize) * 512 * 2;
         let mut win_ring_caches = Vec::with_capacity(layers.len());
         for _ in 0..layers.len() {
@@ -550,12 +571,6 @@ impl DeepseekV41Rank {
             bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
         }
         let dev_info = device_query(sess.device_id())?;
-        // Reserve >=5.0 GiB on the final stage for DSpark5 sidecar weights + context rings + graphs.
-        let headroom_bytes: u64 = if has_lm_head {
-            5_368_709_120u64 // 5.0 GiB
-        } else {
-            2_147_483_648u64 // 2.0 GiB
-        };
         let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
         let max_safe_phys = (avail_for_kv as usize)
             .checked_div(bytes_per_phys_block)
@@ -718,6 +733,8 @@ impl DeepseekV41Rank {
             c2_slot_hists,
             d_kv_copy_src,
             d_kv_copy_dst,
+            h_kv_copy_src,
+            h_kv_copy_dst,
             verify_save_c2: false,
             dspark: None,
             d_hidden_fp32,

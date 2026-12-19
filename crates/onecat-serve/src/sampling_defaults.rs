@@ -193,6 +193,22 @@ pub(crate) struct SamplingInput<'a> {
     pub logprobs: Option<bool>,
     pub top_logprobs: Option<usize>,
     pub n: Option<usize>,
+    pub session_id: Option<u64>,
+}
+
+/// Deterministically hashes an optional caller session identifier (`user`, `session_id`, or
+/// Anthropic `metadata.user_id`) into a non-zero 64-bit FNV-1a session key.
+pub(crate) fn hash_session_key(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut h: u64 = 14695981039346656037;
+    for &b in trimmed.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    Some(h)
 }
 
 /// Generates a fresh 64-bit random seed for requests that omit `seed`.
@@ -238,27 +254,17 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         logprobs: want_logprobs,
         top_logprobs: inp.top_logprobs.unwrap_or(0).min(MAX_TOP_LOGPROBS),
         n: inp.n.unwrap_or(1).clamp(1, MAX_CHOICES_N),
+        session_id: inp.session_id,
     }
 }
 
-/// Builds engine `SamplingParams` applying `generation_config.json` defaults for omitted fields
-/// while keeping explicit `temperature=0` pure greedy.
+/// Builds engine `SamplingParams` applying `generation_config.json` (or model-family fallback)
+/// defaults for omitted fields while keeping explicit `temperature=0` pure greedy.
 pub(crate) fn build_sampling_params_with_defaults(
     defaults: &DefaultSamplingConfig,
     mut inp: SamplingInput<'_>,
 ) -> SamplingParams {
-    let (t, p, k, rp, pp) = defaults.apply(
-        inp.temperature,
-        inp.top_p,
-        inp.top_k,
-        inp.repetition_penalty,
-        inp.presence_penalty,
-    );
-    inp.temperature = t;
-    inp.top_p = p;
-    inp.top_k = k;
-    inp.repetition_penalty = rp;
-    inp.presence_penalty = pp;
+    defaults.apply_input(&mut inp);
     build_sampling_params(inp)
 }
 
@@ -271,36 +277,70 @@ pub type AppliedSamplingDefaults = (
     Option<f32>,
 );
 
-/// Model-provided default sampling parameters loaded once from `generation_config.json`.
+/// Model-provided default sampling parameters loaded once from `generation_config.json`
+/// (with official model-family fallbacks when a checkpoint omits `generation_config.json`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DefaultSamplingConfig {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
+    pub min_p: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
 }
 
 impl DefaultSamplingConfig {
-    /// Loads default sampling values from `model_dir/generation_config.json` (falling back to
-    /// `pack_dir/generation_config.json`). Returns empty defaults when `default_greedy` is set,
-    /// the file does not exist, or `do_sample` is explicitly `false`.
+    /// Loads `generation_config.json` from `model_dir` or `pack_dir` (empty when `default_greedy`).
     pub fn from_model_dirs(model_dir: &Path, pack_dir: &Path, default_greedy: bool) -> Self {
+        Self::from_model_dirs_for_family(model_dir, pack_dir, "", default_greedy)
+    }
+
+    /// Loads `generation_config.json` when present, falling back to official model-family defaults.
+    pub fn from_model_dirs_for_family(
+        model_dir: &Path,
+        pack_dir: &Path,
+        arch_hint: &str,
+        default_greedy: bool,
+    ) -> Self {
         if default_greedy {
             return Self::default();
         }
-        let candidates = [
-            model_dir.join("generation_config.json"),
-            pack_dir.join("generation_config.json"),
-        ];
-        for path in candidates {
-            if let Ok(raw) = fs::read_to_string(&path)
+        for dir in [model_dir, pack_dir] {
+            if let Ok(raw) = fs::read_to_string(dir.join("generation_config.json"))
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
                 return Self::from_json(&val);
             }
         }
-        Self::default()
+        Self::family_fallback(arch_hint)
+    }
+
+    /// Official defaults when a checkpoint omits `generation_config.json`
+    /// (DeepSeek-V4.1: T=1.0, top_p=1.0; Mistral 5: T=1.0, top_p=1.0, min_p=0.005).
+    pub fn family_fallback(arch_hint: &str) -> Self {
+        let low = arch_hint.to_ascii_lowercase();
+        if low.contains("deepseek_v4") || low.contains("deepseek-v4") || low.contains("deepseekv4")
+        {
+            Self {
+                temperature: Some(1.0),
+                top_p: Some(1.0),
+                ..Self::default()
+            }
+        } else if low.contains("mistral5")
+            || low.contains("mistral-5")
+            || low.contains("mistral_5")
+            || low.contains("nemochonk")
+        {
+            Self {
+                temperature: Some(1.0),
+                top_p: Some(1.0),
+                min_p: Some(0.005),
+                ..Self::default()
+            }
+        } else {
+            Self::default()
+        }
     }
 
     pub fn from_json(val: &Value) -> Self {
@@ -317,25 +357,39 @@ impl DefaultSamplingConfig {
         if temperature.is_none() {
             return Self::default();
         }
-        let top_p = f32_field("top_p").filter(|&p| p > 0.0 && p <= 1.0);
         let top_k = val
             .get("top_k")
             .and_then(Value::as_i64)
             .and_then(|v| i32::try_from(v).ok())
             .filter(|&k| k > 0);
-        let repetition_penalty = f32_field("repetition_penalty").filter(|&r| r > 0.0 && r != 1.0);
-        let presence_penalty = f32_field("presence_penalty").filter(|&p| p != 0.0);
         Self {
             temperature,
-            top_p,
+            top_p: f32_field("top_p").filter(|&p| p > 0.0 && p <= 1.0),
             top_k,
-            repetition_penalty,
-            presence_penalty,
+            min_p: f32_field("min_p").filter(|&m| m > 0.0 && m <= 1.0),
+            repetition_penalty: f32_field("repetition_penalty").filter(|&r| r > 0.0 && r != 1.0),
+            presence_penalty: f32_field("presence_penalty").filter(|&p| p != 0.0),
+            frequency_penalty: f32_field("frequency_penalty").filter(|&f| f != 0.0),
         }
     }
 
-    /// Resolves effective `(temperature, top_p, top_k, repetition_penalty, presence_penalty)`
-    /// honoring explicit per-request overrides while keeping explicit `temperature=0` pure greedy.
+    /// Applies defaults to a full `SamplingInput` while keeping explicit `temperature=0` greedy.
+    pub(crate) fn apply_input(&self, inp: &mut SamplingInput<'_>) {
+        let eff_temp = inp.temperature.or(self.temperature);
+        let explicit_greedy = inp.temperature.is_some_and(|t| t <= 0.0);
+        inp.temperature = eff_temp;
+        if explicit_greedy || eff_temp.is_none_or(|t| t <= 0.0) {
+            return;
+        }
+        inp.top_p = inp.top_p.or(self.top_p);
+        inp.top_k = inp.top_k.or(self.top_k);
+        inp.min_p = inp.min_p.or(self.min_p);
+        inp.repetition_penalty = inp.repetition_penalty.or(self.repetition_penalty);
+        inp.presence_penalty = inp.presence_penalty.or(self.presence_penalty);
+        inp.frequency_penalty = inp.frequency_penalty.or(self.frequency_penalty);
+    }
+
+    /// Resolves effective `(temperature, top_p, top_k, repetition_penalty, presence_penalty)`.
     pub fn apply(
         &self,
         temperature: Option<f32>,
@@ -344,17 +398,21 @@ impl DefaultSamplingConfig {
         repetition_penalty: Option<f32>,
         presence_penalty: Option<f32>,
     ) -> AppliedSamplingDefaults {
-        let eff_temp = temperature.or(self.temperature);
-        let is_explicit_greedy = temperature.is_some_and(|t| t <= 0.0);
-        if is_explicit_greedy || eff_temp.is_none_or(|t| t <= 0.0) {
-            return (eff_temp, top_p, top_k, repetition_penalty, presence_penalty);
-        }
+        let mut inp = SamplingInput {
+            temperature,
+            top_p,
+            top_k,
+            repetition_penalty,
+            presence_penalty,
+            ..Default::default()
+        };
+        self.apply_input(&mut inp);
         (
-            eff_temp,
-            top_p.or(self.top_p),
-            top_k.or(self.top_k),
-            repetition_penalty.or(self.repetition_penalty),
-            presence_penalty.or(self.presence_penalty),
+            inp.temperature,
+            inp.top_p,
+            inp.top_k,
+            inp.repetition_penalty,
+            inp.presence_penalty,
         )
     }
 }
@@ -425,25 +483,13 @@ pub fn extract_anthropic_document_text(
 }
 
 /// Finds the model's closing reasoning tag token ID tailored to `family`
-/// (`<|end_message|>` for Inkling-2, `<channel|>` for Gemma 4, `</think>` for Qwen/DeepSeek).
+/// (`<|end_message|>` for Inkling-2, `<channel|>` for Gemma 4, `[/THINK]` for Mistral 5,
+/// `</think>` for Qwen/DeepSeek).
 pub fn find_close_think_token_for_family(
     vocab_pieces: &[String],
     family: ParserFamily,
 ) -> Option<(i32, &'static str)> {
-    let candidates: &[&str] = match family {
-        ParserFamily::Inkling2 => &[
-            "<|end_message|>",
-            "<|/content_thinking|>",
-            "<|content_text|>",
-            "</think>",
-        ],
-        ParserFamily::Gemma4 => &["<channel|>", "</think>"],
-        ParserFamily::Qwen
-        | ParserFamily::Qwen4
-        | ParserFamily::DeepSeekV41
-        | ParserFamily::DeepSeekV32
-        | ParserFamily::Generic => &["</think>", "<|/content_thinking|>", "<channel|>"],
-    };
+    let candidates = crate::chat_template::mistral_chat::close_think_candidates(family);
     for &tag in candidates {
         if let Some(idx) = vocab_pieces.iter().position(|p| p == tag)
             && let Ok(id) = i32::try_from(idx)
@@ -460,15 +506,7 @@ pub fn find_open_think_token_for_family(
     vocab_pieces: &[String],
     family: ParserFamily,
 ) -> Option<i32> {
-    let candidates: &[&str] = match family {
-        ParserFamily::Inkling2 => &["<|content_thinking|>", "<|message_model|>", "<think>"],
-        ParserFamily::Gemma4 => &["<|channel>thought", "<|channel>", "<think>"],
-        ParserFamily::Qwen
-        | ParserFamily::Qwen4
-        | ParserFamily::DeepSeekV41
-        | ParserFamily::DeepSeekV32
-        | ParserFamily::Generic => &["<think>"],
-    };
+    let candidates = crate::chat_template::mistral_chat::open_think_candidates(family);
     for &tag in candidates {
         if let Some(idx) = vocab_pieces.iter().position(|p| p == tag)
             && let Ok(id) = i32::try_from(idx)
@@ -538,6 +576,7 @@ impl ThinkingBudgetMask {
         let trimmed = prefix.trim_start();
         self.implicit_thinking
             || trimmed.starts_with("<think>")
+            || trimmed.starts_with("[THINK]")
             || trimmed.starts_with("<|content_thinking|>")
             || trimmed.starts_with("<|message_model|><|content_thinking|>")
             || trimmed.starts_with("<|channel>thought")
@@ -673,7 +712,12 @@ impl TokenMaskProvider for ThinkingBudgetMask {
                 bits[idx >> 5] |= 1u32 << (idx & 31);
             }
             if draft_tokens.first().copied() == Some(open_id) {
-                let closed_prefix = format!("<think>{}", self.close_tag);
+                let open_tag = if self.close_tag == "[/THINK]" {
+                    "[THINK]"
+                } else {
+                    "<think>"
+                };
+                let closed_prefix = format!("{open_tag}{}", self.close_tag);
                 let tail = self.build_thinking_spec_masks(
                     &closed_prefix,
                     &draft_tokens[1..],
@@ -697,6 +741,48 @@ impl TokenMaskProvider for ThinkingBudgetMask {
         self.inner
             .as_ref()
             .is_none_or(|m| m.supports_spec_verify(prefix))
+    }
+}
+
+/// Resolves `(enable_thinking, thinking_budget)` for OpenAI `/v1/chat/completions`, honoring
+/// `enable_thinking`, `thinking_token_budget` (aliases `thinking_budget` / `max_thinking_tokens`),
+/// and optional Anthropic-style `thinking: { type, budget_tokens }` (#1862).
+pub fn resolve_openai_thinking_controls(
+    enable_thinking: Option<bool>,
+    thinking_token_budget: Option<usize>,
+    thinking: Option<&crate::anthropic_types::AnthropicThinkingConfig>,
+) -> (Option<bool>, Option<usize>) {
+    let eff_enable = enable_thinking
+        .or_else(|| thinking.map(|th| !th.kind.eq_ignore_ascii_case("disabled")))
+        .or_else(|| (thinking_token_budget == Some(0)).then_some(false));
+    if eff_enable == Some(false) {
+        return (Some(false), None);
+    }
+    let budget = thinking_token_budget.filter(|&b| b > 0).or_else(|| {
+        thinking
+            .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
+            .and_then(|th| th.budget_tokens)
+            .filter(|&b| b > 0)
+    });
+    (eff_enable, budget)
+}
+
+/// Wraps an optional base token mask with [`ThinkingBudgetMask`] when a positive budget and
+/// model closing-reasoning token are both present.
+pub fn wrap_thinking_budget(
+    base_mask: Option<Arc<dyn TokenMaskProvider>>,
+    budget: Option<usize>,
+    close_think_token: Option<(i32, &'static str)>,
+    open_think_token: Option<i32>,
+    implicit_thinking: bool,
+) -> Option<Arc<dyn TokenMaskProvider>> {
+    if let (Some(b), Some((close_id, close_tag))) = (budget.filter(|&n| n > 0), close_think_token) {
+        Some(Arc::new(
+            ThinkingBudgetMask::new(b, close_id, close_tag, implicit_thinking, base_mask)
+                .with_open_think_token(open_think_token),
+        ))
+    } else {
+        base_mask
     }
 }
 

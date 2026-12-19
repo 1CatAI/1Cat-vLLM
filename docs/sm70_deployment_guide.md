@@ -1,6 +1,6 @@
-# 1Cat-vLLM 2.3.0 SM70 (Tesla V100) 部署指南
+# 1CatRT 2.0.0 SM70 (Tesla V100) 部署指南
 
-本文档面向 **1Cat-vLLM V2（2.3.0，ABI `20300`）**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
+本文档面向 **1CatRT 2.0.0（ABI `20302`）**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
 
 > 旧版 Python/PyTorch V1（`vllm serve`）已只读归档至 `release/v1.6` 分支与 `v1.6.1` Tag。V2 无需 Python 运行时、无需 PyTorch、无需配置 `VLLM_SM70_*` 环境变量。
 
@@ -10,7 +10,7 @@
 
 - **GPU**：NVIDIA Tesla V100（SM70，16GB / 32GB，SXM2 NVLink 或 PCIe），驱动支持 CUDA 12.x
 - **构建依赖**（仅源码编译需要）：CUDA Toolkit 12.8（最低 12.0）、CMake >= 3.20、Ninja、Rust `1.95.0`（见 `rust-toolchain.toml`）
-- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署（2.3.0 强制校验 ABI `20300`）
+- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署（2.0.0 强制校验 ABI `20302`）
 
 启动服务前先运行硬件体检（检查 SM70 型号、显存、ECC、时钟频率与 NVLink 拓扑）：
 
@@ -111,6 +111,9 @@ onecat cache clear
 跨 4 台 4×V100 节点部署 `DeepSeek-V4.1-Flash` 时：
 
 1. **Engram 侧车文件**：将 `engram_hash.safetensors`、`engram_small.safetensors` 以及对应 stage 的 `engram-01.rows` / `engram-14.rows`（及同名 `.json` 元数据）放在模型目录、权重包目录或其 `engram/` 子目录下，或通过环境变量 `ONECAT_ENGRAM_DIR=/path/to/engram` 指定。
+   - **生成方法**：侧车集可以直接从 HuggingFace checkpoint 生成（无需 GPU）——
+     `onecat engram --model /path/to/DeepSeek-V4.1-Flash --out /path/to/engram`。
+     该命令会原样抽取 `engram_hash.safetensors`（`model.engram_token_map` / `engram_primes` / `engram_offsets` / `engram_multipliers` 四张量）与 `engram_small.safetensors`（各 Engram 层的 `q_weight` / `k_weight` / `wkv.weight` / `wkv.scale`），并按层把 `layers.<L>.engram.embed.weight` + `.scale` 重排为 264 字节/行的 `engram-<L>.rows`（E4M3 码 + E8M0 scale，逐行交错）与 `.json` 元数据；层号默认读 `config.json` 的 `engram_layer_ids`，亦可用 `--layers 1,14` 覆盖。写入完成后默认会把 `.rows` 文件完整读回并校验 CRC32（曾在 C4140 节点上出现 SATA 链路错位页导致 NaN 嵌入），加 `--no-verify` 可跳过。若 checkpoint 缺少上述张量，命令会逐一列出缺失项。
 2. **DSpark5 草稿侧车**：将 DSpark `.1cw` 权重放在 `<pack_dir>/dspark`、`<pack_dir>/dsv41_dspark` 或同级 `../dspark` / `../dsv41_dspark` 目录，或在末级 stage 节点通过 `ONECAT_DSPARK_DIR=/path/to/dspark_pack` 显式指定。
 3. **启动 Stage 0（Master）与 Stage 1..3（Workers）**：
 
@@ -155,13 +158,13 @@ onecat router \
 `docker/Dockerfile.v2` 构建零 PyTorch、零 Python 的极简 CUDA 12.8 运行时镜像：
 
 ```bash
-docker build -f docker/Dockerfile.v2 -t onecat:2.3.0 .
+docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
 
 docker run --gpus all --ipc=host \
   -p 18000:18000 \
   -v /path/to/models:/models:ro \
   -v /path/to/onecat-cache:/var/cache/onecat \
-  onecat:2.3.0 \
+  1catrt:2.0.0 \
   serve --model /models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --mtp-steps 4 --port 18000
 ```
 

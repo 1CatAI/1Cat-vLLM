@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Fast Integer Commit, Overlapped Detok Flush, PP Spec & MTP Commit Paths.
+// onecat-loc-exempt: Cohesive standard, Jump-Forward, PP-Spec, and MTP/DFlash2 step commit & ITL telemetry
+// 1Cat-vLLM 2.3.1 — Fast Integer Commit, Overlapped Detok Flush, PP Spec & MTP/DFlash2 Commit Paths.
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpRoundInput};
-use tokenizers::Tokenizer;
+use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpRoundInput, MtpSyncInput};
 use tracing::warn;
 
 use crate::request::{
     FinishReason, GenerateRequest, TokenLogprobInfo, TokenMaskProvider, TokenOutput,
 };
+use crate::tokenizer::TokenizerDecode;
 
 use super::detokenizer::{DeferredToken, emit_deferred_token};
 use super::{
@@ -115,7 +117,6 @@ impl ContinuousScheduler {
             }
             if let Some(ref mask) = seq.req.token_mask {
                 all_pure_greedy = false;
-                // Grammar masks require synchronous detok so `decoded_text` stays exact next round.
                 has_stop_strings = true;
                 if token_masks.is_empty() {
                     token_masks.reserve(num_seqs);
@@ -245,6 +246,7 @@ impl ContinuousScheduler {
                     && sampling.iter().all(|s| s.candidate_rank().is_some()),
                 rope_pos_deltas,
                 external_drafts: Vec::new(),
+                draft_sampling: Vec::new(),
             },
             seq_ids,
             old_gdn_slots,
@@ -262,9 +264,7 @@ impl ContinuousScheduler {
     }
 
     /// Cleanly rolls back a prefill step that cooperatively aborted mid-layer because every
-    /// scheduled sequence was cancelled. Never commits partially computed KV blocks into
-    /// `RadixCache`, recycles any planned GDN checkpoint slots, unpins L2 prefetch/restore handles,
-    /// and immediately reclaims every sequence's KV blocks & recurrent/MTP slots.
+    /// scheduled sequence was cancelled.
     pub fn commit_aborted_step(&mut self, scheduled: &ScheduledStep) -> Vec<u64> {
         if !scheduled.hicache_prefetch_ops.is_empty() {
             self.kv_pool
@@ -299,13 +299,7 @@ impl ContinuousScheduler {
     }
 
     /// Classifies live waiting requests (in `self.waiting` and `incoming`) relative to an in-flight
-    /// prefill `scheduled` step, returning `(has_reusable_target, has_adopter, has_unrelated)`:
-    /// - `has_reusable_target`: finishing `scheduled` commits reusable full RadixCache blocks
-    ///   (and a planned GDN checkpoint on hybrid models).
-    /// - `has_adopter`: at least one live waiting/incoming request matches a substantial reusable
-    ///   prefix of an in-flight chunk so completing it avoids recomputation on immediate retries.
-    /// - `has_unrelated`: at least one live waiting/incoming request does not match any in-flight
-    ///   reusable chunk (so unrelated short requests abort immediately with zero grace delay).
+    /// prefill `scheduled` step, returning `(has_reusable_target, has_adopter, has_unrelated)`.
     pub fn classify_inflight_prefill_waiters(
         &self,
         scheduled: &ScheduledStep,
@@ -416,11 +410,16 @@ impl ContinuousScheduler {
         for &fid in finished_ids {
             if let Some(pos) = self.running.iter().position(|s| s.req.id == fid) {
                 let seq = self.running.remove(pos);
+                let Some(seq) = self.try_hold_finished_prefill(seq) else {
+                    continue;
+                };
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
                 self.release_gdn_slot(seq.gdn_slot);
                 self.release_mtp_slot(seq.mtp_slot);
+            } else {
+                self.fail_pending_pd_hold(fid, "sequence finished without active state");
             }
             self.adaptive_spec.remove_seq(fid);
             self.kv_pool.free_sequence(fid);
@@ -440,6 +439,9 @@ impl ContinuousScheduler {
             || seq.req.sampling.stop_token_ids.contains(&next_tok);
         seq.generated_tokens.push(next_tok);
         seq.all_tokens.push(next_tok);
+        if logprob_info.is_some() {
+            seq.last_logprob = logprob_info.clone();
+        }
         if next_tok >= 0 && seq.req.sampling.has_penalties_or_bias() {
             *seq.penalty_counts.entry(next_tok).or_insert(0) += 1;
         }
@@ -448,6 +450,18 @@ impl ContinuousScheduler {
         } else if seq.generated_tokens.len() >= seq.req.sampling.max_tokens
             || seq.all_tokens.len() >= max_context
         {
+            Some(FinishReason::Length)
+        } else if seq.req.token_mask.is_none()
+            && let Some((period, repeats)) =
+                super::loop_guard::check_verbatim_loop(&seq.generated_tokens)
+        {
+            warn!(
+                seq_id = seq.req.id,
+                generated = seq.generated_tokens.len(),
+                period,
+                repeats,
+                "degenerate verbatim repetition loop detected; stopping sequence cleanly"
+            );
             Some(FinishReason::Length)
         } else {
             None
@@ -484,6 +498,7 @@ impl ContinuousScheduler {
         let mtp_active = self.mtp_steps > 0;
         let hybrid_active = self.hybrid_cache.is_some();
         let max_ctx = self.max_context;
+        let now = Instant::now();
 
         if !scheduled.hicache_prefetch_ops.is_empty() {
             self.kv_pool
@@ -499,6 +514,11 @@ impl ContinuousScheduler {
             };
 
             if !meta.jump_forward_tokens.is_empty() {
+                if let Some(prev) = seq.last_token_at {
+                    self.policy
+                        .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+                }
+                seq.last_token_at = Some(now);
                 let jf_len = meta.jump_forward_tokens.len();
                 let mut seq_finished = false;
                 for (jf_idx, &ftok) in meta.jump_forward_tokens.iter().enumerate() {
@@ -546,7 +566,6 @@ impl ContinuousScheduler {
                     continue;
                 }
                 if meta.produces_output && mtp_active && seq.mtp_slot >= 0 {
-                    // mtp_prefill_sync just populated MTP KV up to prompt_len and saved (m_{L-1}, draft_0).
                     seq.mtp_ready = true;
                 }
             } else {
@@ -556,6 +575,12 @@ impl ContinuousScheduler {
             if !meta.produces_output {
                 continue;
             }
+
+            if let Some(prev) = seq.last_token_at {
+                self.policy
+                    .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            seq.last_token_at = Some(now);
 
             let next_tok = sampled_tokens[i];
             let lp = logprobs.and_then(|arr| arr.get(i).cloned().flatten());
@@ -574,9 +599,12 @@ impl ContinuousScheduler {
         (stats, deferred)
     }
 
-    /// Detokenizes and emits previously staged tokens to client SSE channels (designed to run
-    /// concurrently on the coordinator CPU while TP rank workers execute Step `N+1` on GPU).
-    pub fn flush_emissions(&mut self, emissions: Vec<DeferredToken>, tokenizer: &Tokenizer) {
+    /// Detokenizes and emits previously staged tokens to client SSE channels.
+    pub fn flush_emissions<T: TokenizerDecode + ?Sized>(
+        &mut self,
+        emissions: Vec<DeferredToken>,
+        tokenizer: &T,
+    ) {
         for item in emissions {
             let finished = match self.detok_states.get_mut(&item.seq_id) {
                 Some(detok) => emit_deferred_token(detok, &item, tokenizer),
@@ -588,24 +616,23 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Commits sampled tokens synchronously (detokenizing & enforcing `stop_strings`/`token_mask`
-    /// before returning) and frees finished sequences.
-    pub fn commit_step(
+    /// Commits sampled tokens synchronously and frees finished sequences.
+    pub fn commit_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         sampled_tokens: &[i32],
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         self.commit_step_with_logprobs(scheduled, sampled_tokens, None, tokenizer)
     }
 
     /// Synchronous standard commit with optional per-sequence GPU logprob metadata.
-    pub fn commit_step_with_logprobs(
+    pub fn commit_step_with_logprobs<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         sampled_tokens: &[i32],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         let (mut stats, deferred) =
             self.commit_step_fast_with_logprobs(scheduled, sampled_tokens, logprobs);
@@ -632,19 +659,19 @@ impl ContinuousScheduler {
     }
 
     /// Commits synchronized multi-token speculative outputs (e.g. PP4 DSpark5 returning 1..=6
-    /// accepted tokens per sequence in one batched round), allocating KV blocks for extra
-    /// accepted tokens and emitting every token in exact order.
-    pub fn commit_pp_spec_step(
+    /// accepted tokens per sequence in one batched round).
+    pub fn commit_pp_spec_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
         is_dspark_round: bool,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
         let mut finished_ids = Vec::new();
         let max_ctx = self.max_context;
+        let now = Instant::now();
 
         if !scheduled.hicache_prefetch_ops.is_empty() {
             self.kv_pool
@@ -659,6 +686,12 @@ impl ContinuousScheduler {
             if toks.is_empty() {
                 continue;
             }
+            if let Some(prev) = self.running[idx].last_token_at {
+                self.policy
+                    .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            self.running[idx].last_token_at = Some(now);
+
             let k_pp = self.mtp_steps;
             let j_pp = toks.len().saturating_sub(1).min(k_pp);
             if is_dspark_round {
@@ -788,4 +821,386 @@ impl ContinuousScheduler {
         self.free_finished_seqs(&finished_ids);
         stats
     }
+
+    // =========================================================================
+    // Fast & Synchronous MTP/DFlash2 Speculative Round Commit Paths
+    // =========================================================================
+
+    /// Fast integer-only MTP speculative round commit (zero detokenization on the hot path).
+    pub fn commit_mtp_round_fast(
+        &mut self,
+        scheduled: &ScheduledMtpRound,
+        drafts: &[i32],
+        verify: &[i32],
+        bucket_size: Option<usize>,
+    ) -> (StepCommitStats, Option<MtpSyncInput>, Vec<DeferredToken>) {
+        self.commit_mtp_round_fast_with_counts(scheduled, drafts, verify, None, None, bucket_size)
+    }
+
+    /// Fast integer-only MTP/DFlash2 commit supporting both greedy draft matching and GPU
+    /// stochastic rejection sampling.
+    pub fn commit_mtp_round_fast_with_counts(
+        &mut self,
+        scheduled: &ScheduledMtpRound,
+        drafts: &[i32],
+        verify: &[i32],
+        accepted_counts: Option<&[i32]>,
+        logprobs: Option<&[Option<TokenLogprobInfo>]>,
+        bucket_size: Option<usize>,
+    ) -> (StepCommitStats, Option<MtpSyncInput>, Vec<DeferredToken>) {
+        let mut stats = StepCommitStats::default();
+        let k = scheduled.round.mtp_steps as usize;
+        let k1 = k + 1;
+        let b = scheduled.seq_ids.len();
+        // Suffix-drafted rounds feed the suffix drafter, not the model drafter's acceptance
+        // statistics; the worker's returned drafts say which tokens were actually verified.
+        let suffix_used =
+            scheduled.suffix_round && drafts == scheduled.round.external_drafts.as_slice();
+
+        let mut sync_tokens = vec![0i32; b * k1];
+        let mut accept_indices = vec![0i32; b];
+        let mut mtp_seq_slots = vec![-1i32; b];
+        let mut any_alive = false;
+        let mut finished_ids = Vec::new();
+        let mut deferred = Vec::with_capacity(b * k1);
+        let max_ctx = self.max_context;
+        let now = Instant::now();
+
+        if !scheduled.hicache_prefetch_ops.is_empty() {
+            self.kv_pool
+                .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
+        }
+
+        for i in 0..b {
+            let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
+            let Some(seq) = self
+                .running
+                .iter_mut()
+                .find(|s| s.req.id == scheduled.seq_ids[i])
+            else {
+                for &slot in cand_slice {
+                    self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
+                }
+                continue;
+            };
+
+            if let Some(prev) = seq.last_token_at {
+                self.policy
+                    .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            seq.last_token_at = Some(now);
+
+            let seq_verify = &verify[i * k1..(i + 1) * k1];
+            let j = if let Some(counts) = accepted_counts {
+                (counts[i] - 1).clamp(0, k as i32) as usize
+            } else {
+                let seq_drafts = &drafts[i * k..(i + 1) * k];
+                let mut m = 0usize;
+                while m < k && seq_drafts[m] == seq_verify[m] {
+                    m += 1;
+                }
+                m
+            };
+
+            let chosen_gdn_slot = cand_slice[j];
+            self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+            stats.freed_gdn_slots = true;
+            for (t, &slot) in cand_slice.iter().enumerate() {
+                if t != j {
+                    self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
+                }
+            }
+            seq.gdn_slot = chosen_gdn_slot;
+
+            let old_kv_len = seq.kv_len;
+            if suffix_used {
+                self.suffix.observe(seq.req.id, j, k);
+                stats.suffix_rounds += 1;
+                stats.suffix_draft_proposed += k;
+                stats.suffix_draft_accepted += j;
+            } else {
+                self.adaptive_spec.observe_round(seq.req.id, j, k);
+            }
+            stats.mtp_rounds += 1;
+            stats.mtp_draft_proposed += k;
+            stats.mtp_draft_accepted += j;
+            stats.mtp_verified_tokens += j + 1;
+
+            for t in 0..=j {
+                sync_tokens[i * k1 + t] = seq_verify[t];
+            }
+            accept_indices[i] = j as i32;
+
+            let mut finished = false;
+            let mut emitted = 0usize;
+            for (t, &tok) in seq_verify[..=j].iter().enumerate() {
+                stats.decode_tokens += 1;
+                emitted += 1;
+                let lp = logprobs.and_then(|arr| arr.get(i * k1 + t).cloned().flatten());
+                let item = Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
+                let done = item.finish_reason.is_some();
+                deferred.push(item);
+                if done {
+                    finished = true;
+                    break;
+                }
+            }
+            stats.mtp_accepted_tokens += emitted;
+            stats.mtp_draft_delivered += emitted.min(j);
+
+            seq.kv_len = old_kv_len + emitted;
+            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
+                stats.rolled_back_kv_blocks = true;
+            }
+            super::vision_prefix::commit_decode_kv_prefix(
+                &mut self.kv_pool,
+                self.hybrid_cache.is_some(),
+                seq,
+            );
+
+            if finished {
+                finished_ids.push(seq.req.id);
+                stats.finished_seqs += 1;
+            } else {
+                seq.mtp_ready = true;
+                mtp_seq_slots[i] = seq.mtp_slot;
+                any_alive = true;
+            }
+        }
+
+        self.free_finished_seqs(&finished_ids);
+        if tracing::enabled!(target: "onecat_engine::step_batch", tracing::Level::DEBUG) {
+            tracing::debug!(
+                target: "onecat_engine::step_batch",
+                phase = "mtp_commit",
+                batch_width = b,
+                k,
+                seq_ids = ?scheduled.seq_ids,
+                accept_indices = ?accept_indices,
+                trimmed = stats.mtp_verified_tokens.saturating_sub(stats.mtp_accepted_tokens),
+                finished = ?finished_ids,
+                materialize_logits = scheduled.round.materialize_logits,
+                "committed mtp round"
+            );
+        }
+
+        let sync_input = if any_alive {
+            Some(MtpSyncInput {
+                num_seqs: b as i32,
+                mtp_steps: k as i32,
+                sync_tokens,
+                accept_indices,
+                mtp_seq_slots,
+                bucket_size,
+            })
+        } else {
+            None
+        };
+        (stats, sync_input, deferred)
+    }
+
+    /// Synchronous MTP round commit.
+    pub fn commit_mtp_round<T: TokenizerDecode + ?Sized>(
+        &mut self,
+        scheduled: &ScheduledMtpRound,
+        drafts: &[i32],
+        verify: &[i32],
+        bucket_size: Option<usize>,
+        tokenizer: &T,
+    ) -> (StepCommitStats, Option<MtpSyncInput>) {
+        self.commit_mtp_round_with_counts(
+            scheduled,
+            drafts,
+            verify,
+            None,
+            None,
+            bucket_size,
+            tokenizer,
+        )
+    }
+
+    /// Synchronous MTP/DFlash2 commit supporting GPU stochastic rejection counts + logprobs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_mtp_round_with_counts<T: TokenizerDecode + ?Sized>(
+        &mut self,
+        scheduled: &ScheduledMtpRound,
+        drafts: &[i32],
+        verify: &[i32],
+        accepted_counts: Option<&[i32]>,
+        logprobs: Option<&[Option<TokenLogprobInfo>]>,
+        bucket_size: Option<usize>,
+        tokenizer: &T,
+    ) -> (StepCommitStats, Option<MtpSyncInput>) {
+        if !scheduled.has_stop_strings {
+            let (stats, sync_input, deferred) = self.commit_mtp_round_fast_with_counts(
+                scheduled,
+                drafts,
+                verify,
+                accepted_counts,
+                logprobs,
+                bucket_size,
+            );
+            self.flush_emissions(deferred, tokenizer);
+            return (stats, sync_input);
+        }
+
+        let mut stats = StepCommitStats::default();
+        let k = scheduled.round.mtp_steps as usize;
+        let k1 = k + 1;
+        let b = scheduled.seq_ids.len();
+        // Suffix-drafted rounds feed the suffix drafter, not the model drafter's acceptance
+        // statistics; the worker's returned drafts say which tokens were actually verified.
+        let suffix_used =
+            scheduled.suffix_round && drafts == scheduled.round.external_drafts.as_slice();
+
+        let mut sync_tokens = vec![0i32; b * k1];
+        let mut accept_indices = vec![0i32; b];
+        let mut mtp_seq_slots = vec![-1i32; b];
+        let mut any_alive = false;
+        let mut finished_ids = Vec::new();
+        let max_ctx = self.max_context;
+        let now = Instant::now();
+
+        if !scheduled.hicache_prefetch_ops.is_empty() {
+            self.kv_pool
+                .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
+        }
+
+        for i in 0..b {
+            let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
+            let Some(seq) = self
+                .running
+                .iter_mut()
+                .find(|s| s.req.id == scheduled.seq_ids[i])
+            else {
+                for &slot in cand_slice {
+                    self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
+                }
+                continue;
+            };
+
+            if let Some(prev) = seq.last_token_at {
+                self.policy
+                    .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            seq.last_token_at = Some(now);
+
+            let seq_verify = &verify[i * k1..(i + 1) * k1];
+            let j = if let Some(counts) = accepted_counts {
+                (counts[i] - 1).clamp(0, k as i32) as usize
+            } else {
+                let seq_drafts = &drafts[i * k..(i + 1) * k];
+                let mut m = 0usize;
+                while m < k && seq_drafts[m] == seq_verify[m] {
+                    m += 1;
+                }
+                m
+            };
+
+            let chosen_gdn_slot = cand_slice[j];
+            self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+            stats.freed_gdn_slots = true;
+            for (t, &slot) in cand_slice.iter().enumerate() {
+                if t != j {
+                    self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
+                }
+            }
+            seq.gdn_slot = chosen_gdn_slot;
+
+            let old_kv_len = seq.kv_len;
+            if suffix_used {
+                self.suffix.observe(seq.req.id, j, k);
+                stats.suffix_rounds += 1;
+                stats.suffix_draft_proposed += k;
+                stats.suffix_draft_accepted += j;
+            } else {
+                self.adaptive_spec.observe_round(seq.req.id, j, k);
+            }
+            stats.mtp_rounds += 1;
+            stats.mtp_draft_proposed += k;
+            stats.mtp_draft_accepted += j;
+            stats.mtp_verified_tokens += j + 1;
+
+            for t in 0..=j {
+                sync_tokens[i * k1 + t] = seq_verify[t];
+            }
+            accept_indices[i] = j as i32;
+
+            let mut finished = false;
+            let mut emitted = 0usize;
+            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
+                for (t, &tok) in seq_verify[..=j].iter().enumerate() {
+                    stats.decode_tokens += 1;
+                    emitted += 1;
+                    let lp = logprobs.and_then(|arr| arr.get(i * k1 + t).cloned().flatten());
+                    let item =
+                        Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
+                    if emit_deferred_token(detok, &item, tokenizer) {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            stats.mtp_accepted_tokens += emitted;
+            stats.mtp_draft_delivered += emitted.min(j);
+
+            seq.kv_len = old_kv_len + emitted;
+            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
+                stats.rolled_back_kv_blocks = true;
+            }
+            super::vision_prefix::commit_decode_kv_prefix(
+                &mut self.kv_pool,
+                self.hybrid_cache.is_some(),
+                seq,
+            );
+
+            if finished {
+                self.detok_states.remove(&seq.req.id);
+                finished_ids.push(seq.req.id);
+                stats.finished_seqs += 1;
+            } else {
+                seq.mtp_ready = true;
+                mtp_seq_slots[i] = seq.mtp_slot;
+                any_alive = true;
+            }
+        }
+
+        self.free_finished_seqs(&finished_ids);
+        if tracing::enabled!(target: "onecat_engine::step_batch", tracing::Level::DEBUG) {
+            tracing::debug!(
+                target: "onecat_engine::step_batch",
+                phase = "mtp_commit",
+                batch_width = b,
+                k,
+                seq_ids = ?scheduled.seq_ids,
+                accept_indices = ?accept_indices,
+                trimmed = stats.mtp_verified_tokens.saturating_sub(stats.mtp_accepted_tokens),
+                finished = ?finished_ids,
+                materialize_logits = scheduled.round.materialize_logits,
+                "committed mtp round"
+            );
+        }
+
+        let sync_input = if any_alive {
+            Some(MtpSyncInput {
+                num_seqs: b as i32,
+                mtp_steps: k as i32,
+                sync_tokens,
+                accept_indices,
+                mtp_seq_slots,
+                bucket_size,
+            })
+        } else {
+            None
+        };
+        (stats, sync_input)
+    }
 }
+
+#[cfg(test)]
+#[path = "commit_mtp_tests.rs"]
+mod mtp_commit_tests;

@@ -12,9 +12,10 @@ use crate::accel::{
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 
@@ -57,12 +58,14 @@ pub struct SM70ExecutionPlan {
     pub vram: VramBudget,
     pub accel: AccelerationProfile,
     pub prefill_lane: PrefillLanePlan,
+    #[serde(default)]
+    pub scheduler: SchedulerPolicyConfig,
 }
 
 impl SM70ExecutionPlan {
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA with 1 shared compressed KV latent on TP=4 -> `dcp_size = 4`).
+    /// DeepSeek-V4.1 MLA or Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
         if model_cfg.family == ModelFamily::DeepseekV41
             && tp_size > 1
@@ -71,8 +74,18 @@ impl SM70ExecutionPlan {
         {
             return tp_size;
         }
-        if model_cfg.family == ModelFamily::Qwen4Moe
-            && model_cfg.num_experts > 0
+        if model_cfg.family == ModelFamily::Mistral5
+            && model_cfg.num_key_value_heads == 1
+            && tp_size > 1
+            && tp_size.is_power_of_two()
+            && tp_size <= 8
+        {
+            return tp_size;
+        }
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
+        ) && model_cfg.num_experts > 0
             && model_cfg.num_key_value_heads > 0
             && model_cfg.num_key_value_heads < tp_size
             && tp_size.is_multiple_of(model_cfg.num_key_value_heads)
@@ -117,11 +130,36 @@ impl SM70ExecutionPlan {
         model_cfg: &ModelConfig,
         enable_dcp: bool,
     ) -> Result<Self> {
+        Self::resolve_with_scheduler_config(
+            config,
+            hw_infos,
+            model_cfg,
+            enable_dcp,
+            SchedulerPolicyConfig::default(),
+        )
+    }
+
+    /// Resolves an execution plan with explicit DCP override and SGLang-aligned scheduler/cache policy.
+    pub fn resolve_with_scheduler_config(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+    ) -> Result<Self> {
+        scheduler.validate()?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
         }
         if config.pp_size == 0 {
             bail!("pp_size must be >= 1");
+        }
+        if config.pp_size > 1 && !model_cfg.family.supports_pipeline_parallel() {
+            bail!(
+                "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",
+                config.pp_size,
+                model_cfg.family.as_str()
+            );
         }
         if !(0.1..=0.98).contains(&config.gpu_memory_util) {
             bail!(
@@ -233,13 +271,10 @@ impl SM70ExecutionPlan {
                 }
             }
             if !nvlink_full_mesh {
-                strict_check(
-                    format!(
-                        "NVLink full-mesh not detected across TP{} devices {:?}",
-                        config.tp_size, selected_ids
-                    ),
-                    "strict_plan=true forbids PCIe fallback",
-                )?;
+                warn!(
+                    "NVLink full-mesh not detected across TP{} devices {:?}; using SM70 host-mapped zero-copy PCIe LL collectives (CUDA Graphs supported)",
+                    config.tp_size, selected_ids
+                );
             }
         }
 
@@ -321,20 +356,75 @@ impl SM70ExecutionPlan {
         if model_cfg.family == ModelFamily::Qwen4Moe
             && !matches!(
                 config.kv_codec,
+                KvCodecKind::Fp16
+                    | KvCodecKind::Fp8E4m3
+                    | KvCodecKind::Int8PerTokenHead
+                    | KvCodecKind::Tq4Nc
+            )
+        {
+            bail!(
+                "{} supports kv_codec fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
+                model_cfg.family.as_str(),
+                config.kv_codec.as_str()
+            );
+        }
+        if model_cfg.family == ModelFamily::Mistral5
+            && !matches!(
+                config.kv_codec,
                 KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
             )
         {
             bail!(
-                "Qwen4Moe supports kv_codec fp16, fp8_e4m3, or int8_per_token_head (got {})",
+                "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                model_cfg.family.as_str(),
                 config.kv_codec.as_str()
             );
         }
+        if model_cfg.family == ModelFamily::Mistral5
+            && (model_cfg.has_dflash2
+                || crate::accel::pack_has_dflash2(&config.pack_dir)
+                || crate::accel::pack_has_dflash2(&model_cfg.sources.pack_dir))
+        {
+            bail!(
+                "Mistral 5 uses built-in MTP3 and does not yet support external DFlash2 drafters \
+                 (repack without --dflash2-dir)"
+            );
+        }
+        // A fixed-layout family reports the codec it really stores instead of echoing the flag.
+        let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
+        // Rank init drops a requested L2 HiCache budget for a family without host offload, so
+        // surface that here and plan with the budget that can actually be used.
+        let (hicache_cpu_gb, hicache_note) = model_cfg
+            .family
+            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+        if let Some(note) = hicache_note {
+            warn!("{note}");
+        }
+        // VRAM sizing and the remaining diagnostics must see the effective flags, not the raw ones.
+        let effective = EngineConfig {
+            kv_codec,
+            hicache_cpu_gb,
+            ..config.clone()
+        };
         let attn_kernel = match model_cfg.family {
             ModelFamily::Qwen4Moe => match config.kv_codec {
                 KvCodecKind::Fp16 => "flash_v100_paged_sm70 + qsa_4warp_zerospill",
                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + qsa_sparse_fp8_e4m3",
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + qsa_sparse_int8",
                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
+                KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + qsa_sparse_tq4_nc_qo",
+            },
+            ModelFamily::Mistral5 => match kv_codec {
+                KvCodecKind::Fp16 => "flash_v100_paged_sm70 + dsa_sparse_nope_dcp",
+                KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + dsa_sparse_fp8_e4m3",
+                KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + dsa_sparse_int8",
+                KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
+                    bail!(
+                        "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                        model_cfg.family.as_str(),
+                        kv_codec.as_str()
+                    );
+                }
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",
@@ -354,7 +444,11 @@ impl SM70ExecutionPlan {
             "none (dense)"
         };
         let ssm_kernel = if model_cfg.num_gdn_layers() > 0 {
-            "sm70_gdn_aot_fused"
+            if model_cfg.family == ModelFamily::Mistral5 {
+                "sm70_gdp_householder_fused"
+            } else {
+                "sm70_gdn_aot_fused"
+            }
         } else {
             "none"
         };
@@ -363,7 +457,7 @@ impl SM70ExecutionPlan {
         } else if nvlink_full_mesh {
             "nvlink_p2p_fused_ar_rmsnorm"
         } else {
-            "nccl_allreduce_fallback"
+            "pcie_host_mapped_ll_sm70"
         };
 
         let kernels = KernelSelection {
@@ -371,7 +465,7 @@ impl SM70ExecutionPlan {
             attention: attn_kernel.to_string(),
             moe: moe_kernel.to_string(),
             ssm: ssm_kernel.to_string(),
-            kv_codec: config.kv_codec.as_str().to_string(),
+            kv_codec: kv_codec.as_str().to_string(),
             comm: comm_kernel.to_string(),
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
@@ -401,7 +495,7 @@ impl SM70ExecutionPlan {
         let first = selected_hw[0];
         let spec_budget = (accel.spec.policy, mtp_steps);
         let budget = resolve_budget_and_concurrency(
-            config,
+            &effective,
             model_cfg,
             first,
             nvlink_full_mesh,
@@ -422,7 +516,7 @@ impl SM70ExecutionPlan {
                 vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
-        vram.validate_requested_max_context(config, model_cfg, dcp_size)?;
+        vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
 
         let graph_buckets = if config.enable_cudagraph {
             DEFAULT_GRAPH_BUCKETS
@@ -455,7 +549,7 @@ impl SM70ExecutionPlan {
             native_ctx,
             resolved_max_context,
             budget.prefix_gdn_slots_est,
-            config.kv_codec,
+            effective.kv_codec,
         ) {
             warn!("{msg}");
         }
@@ -474,14 +568,14 @@ impl SM70ExecutionPlan {
             sm_version: format!("SM{}{}", first.sm_major, first.sm_minor),
             min_observed_sm_clock_mhz: min_clock,
             nvlink_full_mesh,
-            kv_codec: config.kv_codec,
+            kv_codec,
             block_size: config.block_size,
             max_context: resolved_max_context,
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
             enable_prefix_cache: config.enable_prefix_cache,
-            hicache_cpu_gb: config.hicache_cpu_gb,
+            hicache_cpu_gb,
             spec_dynamic,
             mtp_steps,
             graph_buckets,
@@ -489,6 +583,7 @@ impl SM70ExecutionPlan {
             vram,
             accel,
             prefill_lane,
+            scheduler,
         })
     }
 }
@@ -496,3 +591,7 @@ impl SM70ExecutionPlan {
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plan_flags_tests.rs"]
+mod flag_tests;

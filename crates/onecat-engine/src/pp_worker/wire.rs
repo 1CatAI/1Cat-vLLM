@@ -149,10 +149,30 @@ impl SlotPenaltyHistory {
         &mut self.slots[slot]
     }
 
+    pub(super) fn seed_slots(&mut self, seeds: &[(i32, Vec<(i32, i32)>)]) {
+        for (slot, entries) in seeds {
+            if *slot < 0 {
+                continue;
+            }
+            let map = self.slot_map(*slot as usize);
+            map.clear();
+            for &(tok, cnt) in entries {
+                if tok >= 0 {
+                    map.insert(tok, cnt);
+                }
+            }
+        }
+    }
+
     pub(super) fn record_prompt(&mut self, step: &PpStepWire) {
         for s in 0..(step.input.num_seqs as usize) {
             let slot = step.input.state_slots[s];
-            if slot < 0 {
+            if slot < 0
+                || step
+                    .penalty_history_seeds
+                    .iter()
+                    .any(|(seeded_slot, _)| *seeded_slot == slot)
+            {
                 continue;
             }
             let beg = step.input.query_start_loc.get(s).copied().unwrap_or(0) as usize;
@@ -313,6 +333,7 @@ mod tests {
                 top_logprobs: Vec::new(),
                 restore_state_copies: Vec::new(),
                 save_state_copies: Vec::new(),
+                penalty_history_seeds: Vec::new(),
                 all_greedy: false,
                 seeds: vec![99],
                 step_offset: 7,
@@ -378,6 +399,7 @@ mod tests {
                 top_logprobs: top_logprobs.clone(),
                 restore_state_copies: vec![(65, 0), (66, 2)],
                 save_state_copies: vec![(0, 67)],
+                penalty_history_seeds: vec![(0, vec![(11, 0), (22, 2)])],
                 all_greedy: true,
                 seeds: vec![1234, u64::MAX, 987],
                 step_offset: 88,
@@ -406,6 +428,10 @@ mod tests {
         assert_eq!(dec.step.top_logprobs, top_logprobs);
         assert_eq!(dec.step.restore_state_copies, vec![(65, 0), (66, 2)]);
         assert_eq!(dec.step.save_state_copies, vec![(0, 67)]);
+        assert_eq!(
+            dec.step.penalty_history_seeds,
+            vec![(0, vec![(11, 0), (22, 2)])]
+        );
         assert_eq!(dec.step.logit_bias.len(), logit_bias.len());
         for (got_seq, exp_seq) in dec.step.logit_bias.iter().zip(logit_bias.iter()) {
             assert_eq!(got_seq.len(), exp_seq.len());
@@ -441,6 +467,7 @@ mod tests {
                 top_logprobs: Vec::new(),
                 restore_state_copies: Vec::new(),
                 save_state_copies: Vec::new(),
+                penalty_history_seeds: Vec::new(),
                 all_greedy: true,
                 seeds: vec![42],
                 step_offset: 1,

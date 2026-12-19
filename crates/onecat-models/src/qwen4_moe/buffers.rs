@@ -105,6 +105,18 @@ pub(super) fn detect_moe_prepack_workspace_bytes(
     )
 }
 
+/// Maps the main QSA KV codec to the codec used by DFlash2's 5-layer context KV cache.
+/// When main QSA KV uses 4-bit `Tq4Nc`, DFlash2 keeps `Int8PerTokenHead` (~180 MB) so draft
+/// acceptance stays lossless without duplicating TQ4 kernels in DFlash2.
+#[inline]
+pub(super) fn effective_df_kv_codec(kv_codec: KvCodecKind) -> KvCodecKind {
+    if kv_codec == KvCodecKind::Tq4Nc {
+        KvCodecKind::Int8PerTokenHead
+    } else {
+        kv_codec
+    }
+}
+
 /// Computes `(total_bytes, scale_byte_offset, scale_bytes)` for one DFlash2 K or V layer buffer.
 /// For `Fp8E4m3` / `Int8PerTokenHead`, quantized KV elements occupy `[0..data_bytes)` and
 /// 256B-aligned per-token-head FP32 scales occupy `[scale_offset..total_bytes)` inside the buffer.
@@ -129,6 +141,7 @@ pub(super) fn df_kv_buffer_layout(
 }
 
 pub(super) struct KvAndGdnCaches {
+    pub df_ring: Option<super::dflash2_ring::Layout>,
     pub(super) workspace_bytes: usize,
     pub(super) qsa_ring_slot_bytes: usize,
     pub(super) kv_arena: PagedKvArena,
@@ -421,25 +434,41 @@ pub(super) fn alloc_kv_and_gdn_caches(
 ) -> Result<KvAndGdnCaches> {
     if !matches!(
         plan.kv_codec,
-        KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+        KvCodecKind::Fp16
+            | KvCodecKind::Fp8E4m3
+            | KvCodecKind::Int8PerTokenHead
+            | KvCodecKind::Tq4Nc
     ) {
         bail!(
-            "Qwen4Moe KV cache supports fp16, fp8_e4m3, or int8_per_token_head (got {})",
+            "Qwen4Moe KV cache supports fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
             plan.kv_codec.as_str()
         );
+    }
+    if plan.kv_codec == KvCodecKind::Tq4Nc {
+        let info = onecat_ops::runtime::query_backend_info()?;
+        let caps = onecat_plan::BackendCapabilities::from_backend_info(&info);
+        if !caps.contains(onecat_plan::BackendCapabilities::KV_TQ4_QSA_D256) {
+            bail!(
+                "loaded backend library ({}, abi={}) does not advertise ONECAT_CAP_KV_TQ4_QSA_D256; \
+                 rebuild or update lib1cat_sm70.so before using --kv-codec tq4_nc",
+                info.backend_lib,
+                info.abi_version
+            );
+        }
     }
 
     let dcp_size = plan.dcp_size.max(1);
     let dcp_rank = plan.dcp_rank(rank);
+    let df_kv_codec = effective_df_kv_codec(plan.kv_codec);
     let df_kv_per_block = if let Some(meta) = df_meta_early {
         let df_num_layers = meta[0] as usize;
         let df_kv_heads_total = meta[4] as usize;
         let df_head_dim = meta[5] as usize;
         let df_local_kv = (df_kv_heads_total / tp_size).max(1);
         let df_data_per_block =
-            ((block_size as usize) * df_local_kv * df_head_dim * plan.kv_codec.bytes_per_elem_x2())
+            ((block_size as usize) * df_local_kv * df_head_dim * df_kv_codec.bytes_per_elem_x2())
                 / 2;
-        let df_scale_per_block = if plan.kv_codec.has_scales() {
+        let df_scale_per_block = if df_kv_codec.has_scales() {
             (block_size as usize) * df_local_kv * std::mem::size_of::<f32>()
         } else {
             0
@@ -459,7 +488,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         0
     }
     .saturating_add(foreign_engram_reserve_bytes);
-    let budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+    let mut budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
         arena_bytes: arena.manifest.arena_bytes as usize,
         tp_size,
@@ -496,6 +525,41 @@ pub(super) fn alloc_kv_and_gdn_caches(
         prefill_lane_reserve_bytes,
         min_kv_tokens_for_ctx: plan.max_context,
     });
+    // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
+    // with context when a rank owns an independent per-sequence draft window.
+    let df_ring = df_meta_early
+        .and_then(|m| {
+            if plan.prefill_lane.enabled
+                || plan.pp_size != 1
+                || !has_qsa_indexer
+                || num_gdn_layers == 0
+            {
+                return None;
+            }
+            super::dflash2_ring::Layout::new(
+                *m.get(10)?,
+                block_size as usize,
+                spec_rbuf_nmax + phys_gdn_slots + 1 + budget.prefix_gdn_slots,
+                spec_steps,
+            )
+        })
+        .filter(|r| r.blocks() < budget.total_kv_blocks);
+    if let Some(r) = df_ring {
+        let table_bytes = spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
+        let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
+        budget.avail_kv_bytes = budget.avail_kv_bytes.saturating_sub(reserved);
+        budget.total_per_block -= df_kv_per_block;
+        budget.total_kv_blocks = (budget.avail_kv_bytes / budget.total_per_block)
+            .min(i32::MAX as usize / block_size as usize - 1);
+        if rank == 0 {
+            info!(
+                window = r.window,
+                draft_blocks = r.blocks(),
+                reserved,
+                "DFlash2 sliding KV ring"
+            );
+        }
+    }
     let workspace_bytes = budget.workspace_bytes;
     let total_kv_blocks = onecat_plan::VramBudget::require_blocks(budget.total_kv_blocks, 64)?;
     if rank == 0 {
@@ -567,6 +631,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     }
 
     Ok(KvAndGdnCaches {
+        df_ring,
         workspace_bytes,
         qsa_ring_slot_bytes,
         kv_arena,

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — Same-GPU Mini-PD `WaitingForLane` Prefill Lane State Machine.
+// onecat-loc-exempt: Cohesive Mini-PD Prefill Lane admission, chunk slicing, checkpoint commit, and symmetric demotion
+// 1Cat-vLLM 2.3.1 — Same-GPU Mini-PD `WaitingForLane` Prefill Lane & Symmetric Demotion State Machine.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use onecat_kv::{CheckpointTier, HybridStateKind};
+use onecat_kv::CheckpointTier;
 use onecat_models::{PrefillLaneChunkInput, StepInput};
 use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 use tracing::warn;
@@ -29,10 +30,12 @@ pub(super) struct LaneJob {
     pub(super) mtp_slot: i32,
     pub(super) needs_gdn_reset: bool,
     pub(super) pending_gdn_restore: Option<(i32, u64)>,
+    pub(super) restored_prefix_hash: Option<u64>,
     pub(super) in_flight_pin_hash: Option<u64>,
     pub(super) in_flight_gdn_save: Option<(usize, i32, u64, CheckpointTier)>,
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
+    pub(super) split_checkpoints: Vec<usize>,
     pub(super) computed_tokens: usize,
     pub(super) target_lane_tokens: usize,
     pub(super) preempted_generated_tokens: Vec<i32>,
@@ -217,6 +220,10 @@ impl ContinuousScheduler {
                         peer.checkpoint_targets.push(aligned);
                         peer.checkpoint_targets.sort_unstable();
                     }
+                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
+                        peer.split_checkpoints.push(aligned);
+                        peer.split_checkpoints.sort_unstable();
+                    }
                 }
             }
         }
@@ -225,30 +232,41 @@ impl ContinuousScheduler {
     pub(super) fn promote_lane_job_to_running(&mut self, job: LaneJob) {
         let penalty_counts = build_penalty_counts(&job.req, &job.preempted_generated_tokens);
         let all_tokens = job.req.prompt_tokens.clone();
+        let initial_uncached_tokens = job
+            .req
+            .prompt_tokens
+            .len()
+            .saturating_sub(job.computed_tokens);
         self.running.push(ActiveSequence {
             req: job.req,
             gdn_slot: job.gdn_slot,
             mtp_slot: job.mtp_slot,
             needs_gdn_reset: job.needs_gdn_reset,
+            needs_engram_seed: false,
+            needs_penalty_seed: false,
             needs_ngram_prefix_seed: self.uses_ngram_prefix_seed
                 && job.mtp_slot >= 0
                 && job.computed_tokens > 0,
             pending_gdn_restore: job.pending_gdn_restore,
+            restored_prefix_hash: job.restored_prefix_hash,
             checkpoint_targets: job.checkpoint_targets,
             periodic_checkpoints: job.periodic_checkpoints,
+            split_checkpoints: job.split_checkpoints,
             prompt_processed: job.computed_tokens,
+            initial_uncached_tokens,
+            admitted_at: Instant::now(),
+            last_token_at: None,
             kv_len: job.computed_tokens,
             mtp_ready: false,
             generated_tokens: job.preempted_generated_tokens,
             all_tokens,
             penalty_counts,
+            last_logprob: None,
         });
     }
 
     /// Drains all idle (`!job.in_flight`) Prefill Lane jobs and promotes each directly into
-    /// `self.running`, preserving `computed_tokens`, pre-allocated KV blocks, `gdn_slot`,
-    /// `mtp_slot`, `checkpoint_targets`, `pending_gdn_restore`, and `needs_gdn_reset` with zero
-    /// wasted compute.
+    /// `self.running` with zero wasted compute.
     pub(crate) fn coalesce_lane_burst_to_main(&mut self) -> usize {
         let mut promoted = 0usize;
         let mut idx = 0usize;
@@ -350,8 +368,7 @@ impl ContinuousScheduler {
                 || new_blocks <= free.saturating_sub(self.kv_pool.radix_evictable_blocks()))
     }
 
-    /// Scans `waiting` for eligible long pure-text prompts and admits them into `WaitingForLane`,
-    /// pre-allocating disjoint KV blocks and a logical GDN slot while reserving Main Path headroom.
+    /// Scans `waiting` for eligible long pure-text prompts and admits them into `WaitingForLane`.
     pub fn try_admit_to_lane(&mut self) -> usize {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
             return 0;
@@ -398,12 +415,7 @@ impl ContinuousScheduler {
             let w = &self.waiting[idx];
             let req = &w.req;
             let eligible = !self.is_waiting_on_prefix_leader(w)
-                && !req.cancel.is_cancelled()
-                && !req.tx.is_closed()
-                && req.sampling.max_tokens > 0
-                && req.vision_images.is_empty()
-                && req.mrope_positions.is_none()
-                && req.lora_adapter.as_ref().is_none_or(|a| a.slot_id() < 0)
+                && Self::is_pure_text_lane_candidate(req)
                 && self.lane_prefix_fits(req, &plan, headroom_blocks);
             if !eligible {
                 idx += 1;
@@ -470,16 +482,19 @@ impl ContinuousScheduler {
                 &pfx.checkpoint_targets,
                 &pfx.periodic_checkpoints,
             );
+            let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
                 gdn_slot,
                 mtp_slot,
                 needs_gdn_reset: pfx.needs_gdn_reset,
                 pending_gdn_restore: pfx.pending_gdn_restore,
+                restored_prefix_hash,
                 in_flight_pin_hash: None,
                 in_flight_gdn_save: None,
                 checkpoint_targets: pfx.checkpoint_targets,
                 periodic_checkpoints: pfx.periodic_checkpoints,
+                split_checkpoints: pfx.split_checkpoints,
                 computed_tokens: pfx.cached_tokens,
                 target_lane_tokens,
                 preempted_generated_tokens: entry.preempted_generated_tokens,
@@ -491,8 +506,7 @@ impl ContinuousScheduler {
         admitted
     }
 
-    /// Picks the next idle `LaneJob` in round-robin order and slices one chunk sized for `tier`,
-    /// always stopping at `prompt_len - 1` (leaving the final 1 token for Main Path handoff).
+    /// Picks the next idle `LaneJob` in round-robin order and slices one chunk sized for `tier`.
     pub fn next_lane_chunk(&mut self, tier: PrefillLaneTier) -> Option<LaneChunkTask> {
         let chunk_budget = self
             .lane
@@ -612,6 +626,7 @@ impl ContinuousScheduler {
                         planned_gdn_save = Some((end, dst_prefix_slot, bh, tier));
                     }
                 }
+                self.sync_state_unit_evictions(false);
             }
         }
 
@@ -672,8 +687,7 @@ impl ContinuousScheduler {
     }
 
     /// Commits a synced lane chunk, registering completed KV prefix blocks and any post-forward
-    /// GDN checkpoint snapshot, aborting immediately (recycling snapshot slots) if cancelled, or
-    /// promoting into `running` once `[0 .. target_lane_tokens)` finish.
+    /// state checkpoint snapshot, or promoting into `running` once `[0 .. target_lane_tokens)` finish.
     pub fn complete_lane_chunk(&mut self, req_id: u64, next_computed_tokens: usize) -> bool {
         let Some(pos) = self.lane.jobs.iter().position(|j| j.req.id == req_id) else {
             return false;
@@ -698,9 +712,6 @@ impl ContinuousScheduler {
             return false;
         }
 
-        // Pure-attention models seal every completed full KV block immediately. Hybrid GDN models
-        // ONLY commit KV blocks up to an actually planned GDN checkpoint so uncheckpointed chunks
-        // never leave dangling RadixCache leaves if cancelled or before reaching a checkpoint.
         if self.hybrid_cache.is_none() {
             commit_kv_prefix(
                 &mut self.kv_pool,
@@ -717,19 +728,25 @@ impl ContinuousScheduler {
                 token_count,
                 &self.lane.jobs[pos].req.vision_images,
             );
-            let resident = self.kv_pool.contains_prefix_hash(boundary_hash);
-            if let Some(ref mut hc) = self.hybrid_cache {
-                if resident && !hc.contains(boundary_hash) {
-                    hc.insert_checkpoint_with_tier(
-                        boundary_hash,
-                        token_count,
-                        HybridStateKind::GdnSlot(dst_prefix_slot),
-                        tier,
-                    );
-                } else {
-                    hc.recycle_gdn_slot(dst_prefix_slot);
-                }
-            }
+            let (splits, targets, parent_hash, session_id) = {
+                let job = &self.lane.jobs[pos];
+                (
+                    job.split_checkpoints.clone(),
+                    job.checkpoint_targets.clone(),
+                    job.restored_prefix_hash,
+                    job.req.sampling.session_id,
+                )
+            };
+            self.commit_lane_gdn_checkpoint(
+                boundary_hash,
+                token_count,
+                dst_prefix_slot,
+                tier,
+                &splits,
+                &targets,
+                parent_hash,
+                session_id,
+            );
         }
 
         let reached_target =
@@ -772,8 +789,334 @@ impl ContinuousScheduler {
         }
         cancelled
     }
+
+    // =========================================================================
+    // Symmetric Main-Path -> Mini-PD Prefill Lane Demotion & Wave Coalescing
+    // =========================================================================
+
+    /// Where the lane hands a prompt over to the Main Path: the replay boundary, or a shared-prefix
+    /// fork less than one lane chunk before it. The lane cannot run the short piece between both,
+    /// so it would skip the fork checkpoint; the Main Path has no minimum and finishes the rest.
+    pub(super) fn target_lane_tokens_for(
+        &self,
+        prompt_len: usize,
+        computed: usize,
+        targets: &[usize],
+        periodic: &[usize],
+    ) -> usize {
+        let bs = self.kv_pool.block_size().max(1);
+        let replay_end = ((prompt_len.saturating_sub(1)) / bs) * bs;
+        if self.hybrid_cache.is_none() || replay_end <= computed {
+            return prompt_len.saturating_sub(1);
+        }
+        targets
+            .iter()
+            .copied()
+            .find(|&t| {
+                t < replay_end
+                    && replay_end - t < MIN_LANE_CHUNK_TOKENS
+                    && t >= computed.saturating_add(MIN_LANE_CHUNK_TOKENS)
+                    && periodic.binary_search(&t).is_err()
+            })
+            .unwrap_or(replay_end)
+    }
+
+    #[inline]
+    fn is_pure_text_lane_candidate(req: &GenerateRequest) -> bool {
+        !req.cancel.is_cancelled()
+            && !req.tx.is_closed()
+            && req.sampling.max_tokens > 0
+            && req.vision_images.is_empty()
+            && req.mrope_positions.is_none()
+            && req.lora_adapter.as_ref().is_none_or(|a| a.slot_id() < 0)
+    }
+
+    #[inline]
+    fn seq_is_lane_demotable(&self, seq: &ActiveSequence, plan: &PrefillLanePlan) -> bool {
+        if !seq.is_prefilling() || !Self::is_pure_text_lane_candidate(&seq.req) {
+            return false;
+        }
+        let prompt_len = seq.req.prompt_tokens.len();
+        if prompt_len < 2 || !plan.should_offload(prompt_len) {
+            return false;
+        }
+        let target = self.target_lane_tokens_for(
+            prompt_len,
+            seq.prompt_processed,
+            &seq.checkpoint_targets,
+            &seq.periodic_checkpoints,
+        );
+        let remaining_lane = target.saturating_sub(seq.prompt_processed);
+        remaining_lane >= plan.min_prompt_tokens
+    }
+
+    /// Returns `true` when at least one non-cancelled short prompt (`< plan.min_prompt_tokens`)
+    /// is queued in `waiting` and needs immediate Main Path execution.
+    pub fn has_waiting_short_prompt(&self) -> bool {
+        let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled) else {
+            return false;
+        };
+        self.waiting.iter().any(|w| {
+            !w.req.cancel.is_cancelled()
+                && !w.req.tx.is_closed()
+                && w.req.sampling.max_tokens > 0
+                && w.req.prompt_tokens.len() < plan.min_prompt_tokens
+                && !self.is_waiting_on_prefix_leader(w)
+        })
+    }
+
+    /// Fast O(`running.len()`) check so `pump_prefill_lane` wakes immediately when an active
+    /// decoder or waiting short prompt can offload long prefillers from `self.running`.
+    pub fn has_demotable_long_prefill(&self) -> bool {
+        let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled) else {
+            return false;
+        };
+        if !self.pending_hicache_prefetch.is_empty() {
+            return false;
+        }
+        let has_decoders = self.running.iter().any(|s| !s.is_prefilling());
+        let has_short = self.has_waiting_short_prompt();
+        if !has_decoders && !has_short {
+            return false;
+        }
+        let lane_has_room = self.lane.jobs.len() < plan.max_concurrent_jobs;
+        self.running.iter().any(|seq| {
+            self.seq_is_lane_demotable(seq, plan)
+                && (lane_has_room || (has_decoders && seq.prompt_processed == 0))
+        })
+    }
+
+    /// Prevents `admit_waiting()` from pulling queued multi-chunk pure-text cold prompts back
+    /// onto the Main Path while active decoders are decoding alongside an active Mini-PD lane.
+    pub(super) fn should_hold_long_waiting_for_lane(&self, req: &GenerateRequest) -> bool {
+        let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled) else {
+            return false;
+        };
+        if !self.has_active_lane_jobs() || !self.running.iter().any(|s| !s.is_prefilling()) {
+            return false;
+        }
+        let prompt_len = req.prompt_tokens.len();
+        if prompt_len < 2
+            || !plan.should_offload(prompt_len)
+            || !Self::is_pure_text_lane_candidate(req)
+        {
+            return false;
+        }
+        let bs = self.kv_pool.block_size().max(1);
+        let cached_toks = if !self.allow_prefix_reuse {
+            0
+        } else if self.kv_pool.has_hicache() {
+            let m =
+                self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
+            if m.l2_blocks > 0 {
+                return false;
+            }
+            self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks])
+                .saturating_mul(bs)
+        } else {
+            let res =
+                self.peek_resident_hashes(&req.prompt_tokens, &req.vision_images, req.lora_hash());
+            self.peek_matched_prefix_blocks(&res).saturating_mul(bs)
+        };
+        let remaining = prompt_len.saturating_sub(cached_toks);
+        remaining >= plan.min_prompt_tokens
+    }
+
+    /// Symmetrically demotes long pure-text prefilling sequences (`>= min_prompt_tokens`) from
+    /// `self.running` into `self.lane.jobs` whenever active decoders or waiting short prompts need
+    /// a stall-free Main Path (`RSI-0071`, `RSI-0021`).
+    pub fn demote_running_long_prefills_to_lane(&mut self) -> usize {
+        let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
+            return 0;
+        };
+        if !self.pending_hicache_prefetch.is_empty() {
+            return 0;
+        }
+        let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
+        let has_short = self.has_waiting_short_prompt();
+        if active_decoders == 0 && !has_short {
+            return 0;
+        }
+
+        let bs = self.kv_pool.block_size().max(1);
+        let short_headroom = if has_short {
+            self.waiting
+                .iter()
+                .filter(|w| {
+                    !w.req.cancel.is_cancelled()
+                        && !w.req.tx.is_closed()
+                        && w.req.prompt_tokens.len() < plan.min_prompt_tokens
+                })
+                .map(|w| {
+                    w.req
+                        .prompt_tokens
+                        .len()
+                        .min(self.prefill_chunk)
+                        .div_ceil(bs)
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let headroom_blocks = active_decoders.saturating_add(short_headroom);
+
+        let mut moved_to_lane = 0usize;
+        let mut idx = 0usize;
+        while idx < self.running.len() {
+            if !self.seq_is_lane_demotable(&self.running[idx], &plan) {
+                idx += 1;
+                continue;
+            }
+            if self.lane.jobs.len() < plan.max_concurrent_jobs {
+                let seq_id = self.running[idx].req.id;
+                let start = self.running[idx].prompt_processed;
+                let prompt_len = self.running[idx].req.prompt_tokens.len();
+                let need_tokens = prompt_len.saturating_sub(start);
+                let extra_blocks = self.extra_kv_blocks_needed(seq_id, start, need_tokens);
+                let pending_other = self
+                    .pending_running_prefill_blocks()
+                    .saturating_sub(extra_blocks);
+                let raw_free = self.kv_pool.free_blocks();
+                let free_after_others = raw_free.saturating_sub(pending_other);
+                let non_evictable_free = raw_free
+                    .saturating_sub(self.kv_pool.radix_evictable_blocks())
+                    .saturating_sub(pending_other);
+                let kv_ok = extra_blocks.saturating_add(headroom_blocks) <= free_after_others
+                    && (!self.kv_pool.has_hicache() || extra_blocks <= non_evictable_free);
+                if kv_ok && self.ensure_kv_slots(seq_id, start, need_tokens).is_ok() {
+                    let seq = self.running.remove(idx);
+                    let target_lane_tokens = self.target_lane_tokens_for(
+                        prompt_len,
+                        seq.prompt_processed,
+                        &seq.checkpoint_targets,
+                        &seq.periodic_checkpoints,
+                    );
+                    self.lane.jobs.push(LaneJob {
+                        req: seq.req,
+                        gdn_slot: seq.gdn_slot,
+                        mtp_slot: seq.mtp_slot,
+                        needs_gdn_reset: seq.needs_gdn_reset,
+                        pending_gdn_restore: seq.pending_gdn_restore,
+                        restored_prefix_hash: seq.restored_prefix_hash,
+                        in_flight_pin_hash: None,
+                        in_flight_gdn_save: None,
+                        checkpoint_targets: seq.checkpoint_targets,
+                        periodic_checkpoints: seq.periodic_checkpoints,
+                        split_checkpoints: seq.split_checkpoints,
+                        computed_tokens: seq.prompt_processed,
+                        target_lane_tokens,
+                        preempted_generated_tokens: seq.generated_tokens,
+                        in_flight: false,
+                    });
+                    moved_to_lane += 1;
+                    continue;
+                }
+            }
+            if active_decoders > 0
+                && self.lane.jobs.len() >= plan.max_concurrent_jobs
+                && self.running[idx].prompt_processed == 0
+            {
+                self.preempt_running_at(idx);
+                continue;
+            }
+            idx += 1;
+        }
+        moved_to_lane
+    }
+
+    #[inline]
+    pub(super) fn pick_next_lane_job_idx(&mut self) -> Option<usize> {
+        let n = self.lane.jobs.len();
+        if n == 0 {
+            return None;
+        }
+        let all_single_chunk = self
+            .lane
+            .jobs
+            .iter()
+            .all(|j| j.target_lane_tokens <= self.prefill_chunk);
+        if all_single_chunk {
+            (0..n).find(|&i| {
+                let j = &self.lane.jobs[i];
+                !j.in_flight && j.computed_tokens < j.target_lane_tokens
+            })
+        } else {
+            let idx = (0..n)
+                .map(|off| (self.lane.rr_cursor + off) % n)
+                .find(|&i| {
+                    let j = &self.lane.jobs[i];
+                    !j.in_flight && j.computed_tokens < j.target_lane_tokens
+                })?;
+            self.lane.rr_cursor = (idx + 1) % n;
+            Some(idx)
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_held_ready_lane_job(&self) -> bool {
+        self.lane
+            .jobs
+            .iter()
+            .any(|j| !j.in_flight && j.computed_tokens >= j.target_lane_tokens)
+    }
+
+    #[inline]
+    fn has_unfinished_single_chunk_lane_job(&self, exclude: Option<usize>) -> bool {
+        self.lane.jobs.iter().enumerate().any(|(i, j)| {
+            exclude != Some(i)
+                && !j.req.cancel.is_cancelled()
+                && !j.req.tx.is_closed()
+                && j.computed_tokens < j.target_lane_tokens
+                && j.target_lane_tokens <= self.prefill_chunk
+        })
+    }
+
+    pub(super) fn should_hold_ready_lane_wave(&self, pos: usize) -> bool {
+        self.running.is_empty()
+            && !self.has_waiting_short_prompt()
+            && self.lane.jobs[pos].target_lane_tokens <= self.prefill_chunk
+            && self.has_unfinished_single_chunk_lane_job(Some(pos))
+    }
+
+    pub(super) fn promote_all_ready_lane_jobs(&mut self) -> usize {
+        let mut promoted = 0usize;
+        let mut idx = 0usize;
+        while idx < self.lane.jobs.len() {
+            let ready = !self.lane.jobs[idx].in_flight
+                && self.lane.jobs[idx].computed_tokens >= self.lane.jobs[idx].target_lane_tokens;
+            if ready {
+                let job = self.remove_lane_job_at(idx);
+                self.promote_lane_job_to_running(job);
+                promoted += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        promoted
+    }
+
+    /// Zero-strand guarantee: immediately promotes all held ready single-chunk lane jobs into
+    /// `self.running` whenever Main Path becomes active, a short prompt arrives, or the final
+    /// unfinished sibling completes or cancels.
+    pub fn flush_ready_lane_jobs_if_needed(&mut self) -> usize {
+        if !self.has_held_ready_lane_job() {
+            return 0;
+        }
+        let can_keep_holding = self.running.is_empty()
+            && !self.has_waiting_short_prompt()
+            && self.has_unfinished_single_chunk_lane_job(None);
+        if can_keep_holding {
+            return 0;
+        }
+        self.promote_all_ready_lane_jobs()
+    }
 }
 
 #[cfg(test)]
 #[path = "lane_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lane_demote_tests.rs"]
+mod demote_tests;

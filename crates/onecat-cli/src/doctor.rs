@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 pub(crate) fn capability_flag_names(caps: BackendCapabilities) -> Vec<&'static str> {
-    const FLAGS: [(u32, &str); 9] = [
+    const FLAGS: [(u32, &str); 10] = [
         (BackendCapabilities::WMMA_FP16, "wmma_fp16"),
         (BackendCapabilities::NVLINK_P2P_LL, "nvlink_p2p_ll"),
         (BackendCapabilities::FP8_EMULATED, "fp8_emulated"),
@@ -23,6 +23,7 @@ pub(crate) fn capability_flag_names(caps: BackendCapabilities) -> Vec<&'static s
         (BackendCapabilities::LORA_BGMV, "lora_bgmv"),
         (BackendCapabilities::MOE_GEGLU, "moe_geglu"),
         (BackendCapabilities::GREEN_CTX_LANE, "green_ctx_lane"),
+        (BackendCapabilities::KV_TQ4_QSA_D256, "kv_tq4_qsa_d256"),
     ];
     FLAGS
         .iter()
@@ -134,11 +135,11 @@ fn build_doctor_report(
     if has_non_sm70 {
         if v3_plugin_targets.is_empty() {
             hints.push(
-                "1Cat-vLLM V2 native AOT kernels target SM70 (Tesla V100). Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.".to_string()
+                "1CatRT native AOT kernels target SM70 (Tesla V100). Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.".to_string()
             );
         } else {
             hints.push(format!(
-                "1Cat-vLLM V2 ships native SM70 ({}) kernels; non-SM70 GPU(s) map to v3.0 backend plugin target(s): {}. Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.",
+                "1CatRT ships native SM70 ({}) kernels; non-SM70 GPU(s) map to v3.0 backend plugin target(s): {}. Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.",
                 backend.backend_lib,
                 v3_plugin_targets.join(", ")
             ));
@@ -192,7 +193,7 @@ pub(crate) fn run_doctor(min_sm_clock: i32, json_out: bool) -> Result<()> {
     }
 
     println!(
-        "=== 1Cat-vLLM {} Hardware & Backend Doctor ===",
+        "=== 1CatRT {} Hardware & Backend Doctor ===",
         env!("CARGO_PKG_VERSION")
     );
     println!(
@@ -262,7 +263,7 @@ pub(crate) fn run_doctor(min_sm_clock: i32, json_out: bool) -> Result<()> {
 
     if report.warnings.is_empty() {
         println!(
-            "\n[DOCTOR PASS] All {} GPUs healthy and ready for 1Cat {}.",
+            "\n[DOCTOR PASS] All {} GPUs healthy and ready for 1CatRT {}.",
             gpus.len(),
             env!("CARGO_PKG_VERSION")
         );

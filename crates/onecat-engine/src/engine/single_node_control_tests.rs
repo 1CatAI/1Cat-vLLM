@@ -40,6 +40,7 @@ fn control_test_sched_cfg() -> SchedulerRebuildConfig {
         dcp_size: 1,
         eos_token_ids: vec![63],
         prefill_lane: None,
+        scheduler_policy: Default::default(),
     }
 }
 

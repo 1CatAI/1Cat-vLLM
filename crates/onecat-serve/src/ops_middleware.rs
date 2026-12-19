@@ -58,6 +58,10 @@ pub struct ServeOpsConfig {
     pub cors_allow_origin: Option<String>,
     /// SSRF & `file://` allowlist policy for multimodal media inputs.
     pub media_policy: MediaSecurityPolicy,
+    /// Disaggregated PD Prefill peer base URLs used when serving with `--pd-role decode`.
+    pub pd_prefill_peers: Vec<String>,
+    /// Minimum prompt length (in tokens) to offload to remote Prefill in Decode mode (`0` = all).
+    pub pd_min_prompt_tokens: usize,
 }
 
 impl Default for ServeOpsConfig {
@@ -73,6 +77,8 @@ impl Default for ServeOpsConfig {
             default_greedy: false,
             cors_allow_origin: Some("*".to_string()),
             media_policy: MediaSecurityPolicy::default(),
+            pd_prefill_peers: Vec::new(),
+            pd_min_prompt_tokens: 0,
         }
     }
 }
@@ -241,6 +247,17 @@ pub fn apply_ops_layers(router: Router, ops: Arc<OpsState>) -> Router {
             ops_guard_middleware,
         ))
         .layer(DefaultBodyLimit::max(max_body))
+}
+
+/// Resolves the HTTP status code and status label for `/health`:
+/// returns `(200, "ok")` while the engine loop is alive, or `(503, "unavailable")`
+/// once the inference worker has exited or been marked unavailable.
+pub fn health_status(ops: &OpsState) -> (StatusCode, &'static str) {
+    if ops.is_engine_alive() {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    }
 }
 
 /// Builds the `/ready` readiness probe response (`200 OK` normally, `503` while draining, unavailable, or sleeping).
@@ -553,6 +570,22 @@ async fn ops_guard_middleware(
 
     let exempt = is_ops_exempt_path(&path);
 
+    // 1a. Mutating sleep/wake control endpoints require a configured `--api-key` (fail-closed).
+    if matches!(path.as_str(), "/v1/sleep" | "/v1/wake")
+        && method == Method::POST
+        && ops.config.api_key.is_none()
+    {
+        let mut resp = openai_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "Sleep/wake control endpoints require a configured --api-key",
+        );
+        attach_cors_headers(&mut resp, cors_origin);
+        attach_trace_headers(&mut resp, &req_id, &trace_ctx);
+        finish_span(active_span, resp.status().as_u16());
+        return resp;
+    }
+
     // 1. Auth gate (skips /health, /ready, /metrics, /v1/radix_digest)
     if !exempt
         && let Some(ref expected) = ops.config.api_key
@@ -584,7 +617,15 @@ async fn ops_guard_middleware(
 
     // 2. Graceful drain, sleep gate & atomic queue backpressure (skips exempt paths)
     // Authenticated Studio probes must observe the queue without occupying a slot.
-    let status_probe = matches!(path.as_str(), "/v1/1cat/status" | "/v1/sm70/acceleration");
+    let status_probe = matches!(
+        path.as_str(),
+        "/v1/1cat/status"
+            | "/v1/sm70/acceleration"
+            | "/v1/internal/pd/handshake"
+            | "/v1/internal/pd/send"
+            | "/v1/internal/pd/release"
+            | "/v1/internal/pd/status"
+    );
     let inflight_guard = if exempt {
         None
     } else if ops.is_draining() {

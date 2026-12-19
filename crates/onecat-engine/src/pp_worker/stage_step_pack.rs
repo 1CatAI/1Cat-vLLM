@@ -240,6 +240,7 @@ mod tests {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
+            penalty_history_seeds: Vec::new(),
             all_greedy: true,
             seeds: vec![42; num_seqs],
             step_offset: 1,
@@ -313,5 +314,44 @@ mod tests {
         assert!(ver_lps[1].is_none());
         assert!(ver_lps[2].is_none());
         assert_eq!(ver_lps[3].as_ref().unwrap().top_logprobs, vec![(30, -0.5)]);
+    }
+
+    #[test]
+    fn shortlist_classification_and_slot_penalty_history_isolation() {
+        use crate::engine::sampler::{Shortlist, shortlist_for};
+        use crate::pp_worker::wire::SlotPenaltyHistory;
+
+        // Official DeepSeek-V4.1 default (T=1.0, top_p=1.0, top_k=-1) MUST use Full vocab!
+        assert_eq!(shortlist_for(1.0, 1.0, -1, 0.0), Shortlist::Full);
+        assert_eq!(shortlist_for(1.0, 0.95, -1, 0.0), Shortlist::CheckNucleus);
+        assert_eq!(shortlist_for(1.0, 1.0, -1, 0.005), Shortlist::CheckNucleus);
+        assert_eq!(shortlist_for(1.0, 0.95, -1, 0.05), Shortlist::CheckNucleus);
+        assert_eq!(shortlist_for(1.0, 0.95, -1, 1.0), Shortlist::Full);
+        assert_eq!(shortlist_for(1.0, 1.0, 100, 0.0), Shortlist::Full);
+        assert_eq!(shortlist_for(1.0, 1.0, 64, 0.0), Shortlist::Bounded);
+        assert_eq!(shortlist_for(0.0, 1.0, -1, 0.0), Shortlist::Bounded);
+
+        // SlotPenaltyHistory: seed replaces stale history, reset clears cleanly.
+        let mut hist = SlotPenaltyHistory::default();
+        hist.record_outputs(&[0], &[999]);
+        hist.seed_slots(&[(0, vec![(11, 0), (22, 3)])]);
+        let (off, ids, cnts) = hist.build_csr(&[0]);
+        assert_eq!(off, vec![0, 2]);
+        let mut pairs: Vec<(i32, i32)> = ids.into_iter().zip(cnts).collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(11, 0), (22, 3)]);
+
+        // `record_prompt` must not duplicate/overwrite already-seeded slot 0.
+        let mut step = dummy_step_for_pack(1);
+        step.input.token_ids = vec![77];
+        step.penalty_history_seeds = vec![(0, vec![(11, 0), (22, 3)])];
+        hist.record_prompt(&step);
+        let (_, ids_after, _) = hist.build_csr(&[0]);
+        assert!(!ids_after.contains(&77));
+
+        hist.reset_slots(&[0]);
+        let (off2, ids2, _) = hist.build_csr(&[0]);
+        assert_eq!(off2, vec![0, 0]);
+        assert!(ids2.is_empty());
     }
 }

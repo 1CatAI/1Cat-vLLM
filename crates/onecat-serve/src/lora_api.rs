@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::json_extract::ApiJson;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -88,7 +89,7 @@ pub(crate) fn resolve_requested_lora(
 /// `POST /v1/load_lora_adapter` — Dynamically loads a LoRA adapter directory onto active GPUs.
 pub async fn load_lora_adapter_handler(
     State(state): State<ServeState>,
-    Json(req): Json<LoadLoraAdapterRequest>,
+    ApiJson(req): ApiJson<LoadLoraAdapterRequest>,
 ) -> Response {
     if state.ops.config.api_key.is_none() {
         return openai_error(
@@ -139,7 +140,7 @@ pub async fn load_lora_adapter_handler(
 /// `POST /v1/unload_lora_adapter` — Dynamically unloads a resident LoRA adapter by name.
 pub async fn unload_lora_adapter_handler(
     State(state): State<ServeState>,
-    Json(req): Json<UnloadLoraAdapterRequest>,
+    ApiJson(req): ApiJson<UnloadLoraAdapterRequest>,
 ) -> Response {
     if state.ops.config.api_key.is_none() {
         return openai_error(

@@ -17,6 +17,7 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
+use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
@@ -50,6 +51,8 @@ pub(crate) struct PpClusterGeometry {
     pub(crate) num_prefix_slots: usize,
     pub(crate) captured_buckets: Vec<usize>,
     pub(crate) graph_max_kv_len: i32,
+    pub(crate) has_vision_tower: bool,
+    pub(crate) pd_transport: Option<Arc<PdClusterTransport>>,
 }
 
 pub(crate) struct PpCoordinator {
@@ -69,6 +72,7 @@ pub(crate) struct PpCoordinator {
     pub(super) spec_slots: Vec<SpecSlotState>,
     pub(super) in_flight: VecDeque<InFlightMb>,
     pub(super) in_flight_prefill_replies: usize,
+    pub(super) in_flight_prefill_slots: Vec<i32>,
     pub(super) pending_commit_slots: Vec<i32>,
     pub(super) pending_commit_accept_idx: Vec<i32>,
     pub(super) pending_kv_copy_src: Vec<i32>,
@@ -102,6 +106,13 @@ impl PpCoordinator {
         let bind_addr = format!("0.0.0.0:{bind_port}");
         let listener = TcpListener::bind(&bind_addr)
             .with_context(|| format!("Stage 0 failed to bind PP master TCP socket {bind_addr}"))?;
+        let pd_listener = if plan.scheduler.pd_role.is_disaggregated() {
+            Some(PdClusterTransport::bind_listener(
+                config.pp_master.as_deref(),
+            )?)
+        } else {
+            None
+        };
         info!(
             bind_addr = %bind_addr,
             pp_size,
@@ -274,6 +285,26 @@ impl PpCoordinator {
             let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
         }
 
+        let pd_transport = if let Some(pd_lis) = pd_listener {
+            let stage0_xfer = stage0_pool.pd_xfer_pool().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Stage 0 missing PdStageXferPool in {:?} mode",
+                    plan.scheduler.pd_role
+                )
+            })?;
+            Some(PdClusterTransport::accept_stages(
+                pd_lis,
+                stage0_xfer,
+                pp_size,
+                config.tp_size,
+                dcp_size,
+                plan.block_size.max(1),
+                dspark_enabled,
+            )?)
+        } else {
+            None
+        };
+
         let boot_s = all_reports.iter().map(|r| r.boot_s).fold(0.0_f64, f64::max);
         let pread_h2d_s = all_reports
             .iter()
@@ -327,6 +358,7 @@ impl PpCoordinator {
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };
 
+        let stage0_has_vision_tower = stage0_pool.has_vision_tower;
         Ok((
             Self {
                 stage0_pool,
@@ -345,6 +377,7 @@ impl PpCoordinator {
                 spec_slots: vec![SpecSlotState::default(); num_spec_slots],
                 in_flight: VecDeque::new(),
                 in_flight_prefill_replies: 0,
+                in_flight_prefill_slots: Vec::new(),
                 pending_commit_slots: Vec::new(),
                 pending_commit_accept_idx: Vec::new(),
                 pending_kv_copy_src: Vec::new(),
@@ -363,6 +396,8 @@ impl PpCoordinator {
                 num_prefix_slots,
                 captured_buckets,
                 graph_max_kv_len,
+                has_vision_tower: stage0_has_vision_tower,
+                pd_transport,
             },
         ))
     }
@@ -372,6 +407,35 @@ impl PpCoordinator {
         self.vocab_size
     }
 
+    /// Reads the pending DSpark-5 initial draft tokens generated for `slot` at the end of prefill
+    /// (used by disaggregated Prefill clusters to ship initial drafts alongside the first token).
+    pub(crate) fn slot_pending_drafts(&self, slot: i32) -> Option<[i32; DSPARK_BLOCK_SIZE]> {
+        if slot < 0 || (slot as usize) >= self.spec_slots.len() {
+            return None;
+        }
+        self.spec_slots[slot as usize]
+            .pending_drafts
+            .map(|(_, _, d)| d)
+    }
+
+    /// Injects DSpark-5 initial drafts received from a remote Prefill cluster into Decode `slot`
+    /// so Decode immediately enters Step-1 6-token CUDA-Graph verify with zero warmup step.
+    pub(crate) fn inject_pd_initial_drafts(
+        &mut self,
+        slot: i32,
+        pos: i32,
+        first_token: i32,
+        drafts: [i32; DSPARK_BLOCK_SIZE],
+    ) {
+        if !self.dspark_enabled || slot < 0 || (slot as usize) >= self.spec_slots.len() {
+            return;
+        }
+        self.bt_tx_sync.release_slot(slot);
+        let st = &mut self.spec_slots[slot as usize];
+        st.clear();
+        st.pending_drafts = Some((pos, first_token, drafts));
+    }
+
     pub(super) fn record_radix_step(&mut self, step: &PpStepWire) {
         let deltas = self.radix_tracker.observe_step(step);
         if !deltas.is_empty() {
@@ -379,13 +443,32 @@ impl PpCoordinator {
         }
     }
 
-    /// Queues a `ReleaseSeq` delta for a finished PP sequence slot so `StageRadixReplica`
-    /// across Stages `0..P-1` promptly evicts finished sequence metadata (zero unbounded growth).
+    /// Queues `ReleaseSeq` + `ReleaseSlot` deltas for a finished/cancelled/preempted PP slot,
+    /// draining any in-flight micro-batch referencing `slot` and clearing its speculative state
+    /// so `StageRadixReplica` and Stage-3 `SlotPenaltyHistory` stay strictly isolated.
     pub fn release_finished_slot(&mut self, slot: i32) {
         let _ = self.drain_in_flight_prefill();
+        if self
+            .in_flight
+            .iter()
+            .any(|mb| mb.seqs.iter().any(|s| s.slot == slot))
+        {
+            let _ = self.drain_in_flight();
+        }
+        if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+            self.spec_slots[slot as usize].clear();
+        }
         self.bt_tx_sync.release_slot(slot);
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
             self.pending_prefix_deltas.push(delta);
+        }
+        if slot >= 0
+            && !self
+                .pending_prefix_deltas
+                .contains(&PrefixControlDelta::ReleaseSlot { slot })
+        {
+            self.pending_prefix_deltas
+                .push(PrefixControlDelta::ReleaseSlot { slot });
         }
     }
 

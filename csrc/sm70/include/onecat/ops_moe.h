@@ -485,6 +485,41 @@ OnecatStatus onecat_moe_dense_softcap_forward(
     OnecatSession sess, const OnecatMoeDenseSoftcapDesc* desc,
     OnecatStream stream);
 
+// ---- Non-Gated 2-Matrix Clamped-ReLU^2 Latent MoE (QPN MXFP4 / NVFP4) ----
+// Exact activation: a = max(limit > 0 ? limit * tanh(y / limit) : y, 0)^2.
+// Computes out[t] = sum_k expert_weights[t, k] * (W2[e] @ a(W1[e] @ x[t])).
+typedef struct OnecatMoeMxfp4LatentDesc {
+  const void* hidden_states;    // [num_tokens, hidden_size] FP16
+  const void* w1_qcodes;        // QPN [E, I/32, H/16, 32] uint2 (non-gated)
+  const void* w1_qscales;       // QPN [E, I/32, H/32 (MXFP4) or H/16 (NVFP4), 32] uint8
+  const float* w1_gscales;      // [E] FP32 per-expert global scales (NULL => 1.0f in NVFP4)
+  const void* w2_qcodes;        // QPN [E, H/32, I/16, 32] uint2
+  const void* w2_qscales;       // QPN [E, H/32, I/32 (MXFP4) or I/16 (NVFP4), 32] uint8
+  const float* w2_gscales;      // [E] FP32 per-expert global scales (NULL => 1.0f in NVFP4)
+  const int32_t* expert_ids;    // [num_tokens, top_k]
+  const float* expert_weights;  // [num_tokens, top_k] (normalized * routed_scale)
+  void* output;                 // [num_tokens, hidden_size] FP16 (or FP32 if out_fp32)
+  void* workspace;              // Scratch workspace (CUDA-Graph safe, 0 allocs)
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t hidden_size;          // Latent dim (H % 64 == 0)
+  int32_t intermediate_size;    // Per-rank expert intermediate dim (I % 64 == 0)
+  float clamp_limit;            // > 0: limit * tanh(x / limit) before ReLU^2; <= 0: ReLU^2
+  int32_t scale_mode;           // 0 = MXFP4_E8M0_32, 1 = NVFP4_FP8_16
+  bool out_fp32;                // false = FP16 output, true = FP32 output
+  bool defer_route_sum;         // Decode (M<=16) only: write FP32 [M*top_k, H] to output, skip sum
+  const float* router_logits_fp32;  // Optional [M, E] FP32: fuse sigmoid-bias topk + route plan
+  const float* router_biases;       // Optional [E] FP32 score-space biases
+  int32_t* out_expert_ids;          // Required [M, top_k] when router_logits_fp32 != NULL
+  float* out_expert_weights;        // Required [M, top_k] when router_logits_fp32 != NULL
+  float routed_scale;               // Applied when router_logits_fp32 != NULL
+} OnecatMoeMxfp4LatentDesc;
+
+OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
+    const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

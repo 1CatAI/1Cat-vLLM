@@ -75,6 +75,15 @@ impl Qwen4MoeRank {
             }
         }
         df.h_df_meta_slab[4 * s + bucket_size] = total as i32;
+        if let Some(r) = &mut df.ring {
+            r.draft(
+                None,
+                stride,
+                k1,
+                &mut df.h_df_meta_slab[2 * s..2 * s + total],
+                stream,
+            )?;
+        }
         df.d_df_meta_slab
             .copy_from_host_slice(&df.h_df_meta_slab[..5 * s], stream)?;
         self.step_io.d_block_table.copy_from_host_slice(
@@ -161,11 +170,12 @@ impl Qwen4MoeRank {
             )?;
             ple_scratch.pending_async_wait.set(false);
         }
+        df.h_ver_meta_slab[13 * s..13 * s + total].fill(-1);
         if let Some(ref fe_scratch) = self.foreign_engram_scratch {
             fe_scratch.zero_for_capture(total, stream)?;
         }
         df.d_ver_meta_slab
-            .copy_from_host_slice(&df.h_ver_meta_slab[..12 * s], stream)?;
+            .copy_from_host_slice(&df.h_ver_meta_slab[..df.verify_slots(false) * s], stream)?;
         self.step_io
             .d_block_table
             .copy_from_host_slice(&df.h_ver_block_table[..bucket_size * stride], stream)?;

@@ -3,9 +3,13 @@
 
 use std::borrow::Cow;
 
+use anyhow::{Result, bail};
+
+use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
+const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
 
 /// Declarative execution capabilities and policy invariants for a [`ModelFamily`].
 ///
@@ -35,6 +39,12 @@ pub struct ModelCapabilities {
     /// Optional literal BOS token string that must prefix raw completion/bench prompts
     /// when not already present (e.g. `"<bos>"` for Gemma 4).
     pub bos_prefix: Option<&'static str>,
+    /// KV codec this family always stores because its rank runner has a fixed KV layout, so
+    /// `--kv-codec` cannot select another one (`None` when the requested codec is honored).
+    pub fixed_kv_codec: Option<KvCodecKind>,
+    /// Whether the family's rank runner implements the L2 pinned-host HiCache KV block (and
+    /// recurrent-state) DMA paths that `--hicache-gb` budgets.
+    pub supports_l2_hicache: bool,
 }
 
 impl ModelFamily {
@@ -52,6 +62,8 @@ impl ModelFamily {
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -63,6 +75,8 @@ impl ModelFamily {
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: Some("<bos>"),
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -74,6 +88,8 @@ impl ModelFamily {
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -85,6 +101,9 @@ impl ModelFamily {
                 extra_eos_token_ids: DEEPSEEK_EXTRA_EOS,
                 uses_deepseek_prompt_format: true,
                 bos_prefix: None,
+                // MLA compressed KV is always stored INT8 (`flash_v100_mla_dcp_int8_sm70`).
+                fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
+                supports_l2_hicache: false,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -96,6 +115,21 @@ impl ModelFamily {
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
+            },
+            Self::Mistral5 => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: true,
+                uses_physical_kv_positions: false,
+                supports_decode_graph_with_rope_deltas: true,
+                supports_pipeline_parallel: false,
+                has_non_gdn_recurrent_prefix_state: false,
+                extra_eos_token_ids: MISTRAL5_EXTRA_EOS,
+                uses_deepseek_prompt_format: false,
+                bos_prefix: Some("<s>"),
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
             },
         }
     }
@@ -133,6 +167,57 @@ impl ModelFamily {
     #[inline]
     pub const fn extra_eos_token_ids(self) -> &'static [i32] {
         self.capabilities().extra_eos_token_ids
+    }
+
+    /// KV codec this family always stores, when `--kv-codec` cannot change its KV layout.
+    #[inline]
+    pub const fn fixed_kv_codec(self) -> Option<KvCodecKind> {
+        self.capabilities().fixed_kv_codec
+    }
+
+    /// Whether a requested `--hicache-gb` budget can take effect for this family.
+    #[inline]
+    pub const fn supports_l2_hicache(self) -> bool {
+        self.capabilities().supports_l2_hicache
+    }
+
+    /// Resolves the KV codec this family will actually store for a requested `--kv-codec`.
+    ///
+    /// A family with a fixed KV layout rejects every codec it cannot store instead of silently
+    /// ignoring the flag. The CLI default `fp16` cannot be told apart from an explicit
+    /// `--kv-codec fp16`, so it is accepted as "no preference" and reported as the fixed layout.
+    /// Every other family keeps the request as-is; its codec support is checked by the planner.
+    pub fn resolve_kv_codec(self, requested: KvCodecKind) -> Result<KvCodecKind> {
+        match self.fixed_kv_codec() {
+            Some(fixed) if requested != KvCodecKind::Fp16 && requested != fixed => bail!(
+                "{} stores a fixed {} KV cache, so it does not support --kv-codec {} \
+                 (omit --kv-codec or pass --kv-codec {})",
+                self.as_str(),
+                fixed.as_str(),
+                requested.as_str(),
+                fixed.as_str()
+            ),
+            Some(fixed) => Ok(fixed),
+            None => Ok(requested),
+        }
+    }
+
+    /// Resolves the L2 pinned-host HiCache budget (`--hicache-gb`) this family can actually use.
+    ///
+    /// Returns the effective budget plus the diagnostic to surface when a positive request is
+    /// dropped because the family's rank runner has no host KV/GDN offload path.
+    pub fn resolve_hicache_cpu_gb(self, requested_gb: f32) -> (f32, Option<String>) {
+        if self.supports_l2_hicache() || requested_gb <= 0.0 {
+            return (requested_gb, None);
+        }
+        (
+            0.0,
+            Some(format!(
+                "L2 HiCache is not supported by {}, so --hicache-gb {requested_gb} is ignored \
+                 (this family has no host KV offload path)",
+                self.as_str()
+            )),
+        )
     }
 
     /// Applies family-specific prompt formatting prior to tokenization when required.
@@ -262,6 +347,8 @@ mod tests {
         assert!(dsv.supports_pipeline_parallel);
         assert_eq!(dsv.extra_eos_token_ids, &[1, 128805]);
         assert!(dsv.uses_deepseek_prompt_format);
+        assert_eq!(dsv.fixed_kv_codec, Some(KvCodecKind::Int8PerTokenHead));
+        assert!(!dsv.supports_l2_hicache);
 
         let ink = ModelFamily::Inkling2.capabilities();
         assert!(ink.supports_decode_lookahead);
@@ -271,6 +358,104 @@ mod tests {
         assert!(g4.supports_decode_lookahead);
         assert!(!g4.uses_physical_kv_positions);
         assert!(g4.supports_decode_graph_with_rope_deltas);
+
+        let m5 = ModelFamily::Mistral5.capabilities();
+        assert!(m5.supports_dynamic_k);
+        assert!(m5.supports_decode_lookahead);
+        assert!(!m5.uses_physical_kv_positions);
+        assert!(m5.supports_decode_graph_with_rope_deltas);
+        assert!(!m5.supports_pipeline_parallel);
+        assert_eq!(m5.extra_eos_token_ids, &[2]);
+        assert_eq!(m5.bos_prefix, Some("<s>"));
+        assert!(m5.supports_l2_hicache);
+
+        // Only the fixed-layout MLA family cannot select its KV codec or offload KV to host L2.
+        for family in [
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Gemma4,
+            ModelFamily::Qwen4Moe,
+            ModelFamily::Inkling2,
+            ModelFamily::Mistral5,
+        ] {
+            assert_eq!(family.fixed_kv_codec(), None);
+            assert!(family.supports_l2_hicache());
+        }
+    }
+
+    #[test]
+    fn fixed_kv_codec_family_rejects_unstorable_codecs_and_reports_the_fixed_one() {
+        let dsv = ModelFamily::DeepseekV41;
+        // The CLI default is a no-op on a fixed-layout family and is reported as what it stores.
+        assert_eq!(
+            dsv.resolve_kv_codec(KvCodecKind::Fp16).unwrap(),
+            KvCodecKind::Int8PerTokenHead
+        );
+        assert_eq!(
+            dsv.resolve_kv_codec(KvCodecKind::Int8PerTokenHead).unwrap(),
+            KvCodecKind::Int8PerTokenHead
+        );
+
+        let fp8_err = dsv
+            .resolve_kv_codec(KvCodecKind::Fp8E4m3)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fp8_err.contains("deepseek_v41 stores a fixed int8_per_token_head KV cache"),
+            "got: {fp8_err}"
+        );
+        assert!(fp8_err.contains("--kv-codec fp8_e4m3"), "got: {fp8_err}");
+        assert!(fp8_err.contains("omit --kv-codec"), "got: {fp8_err}");
+        assert!(dsv.resolve_kv_codec(KvCodecKind::Nvfp4Planar).is_err());
+
+        // Every other family passes the request through untouched; the planner validates
+        // its own codec support (e.g. Qwen4Moe rejecting nvfp4).
+        let selectable = [
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Qwen4Moe,
+            ModelFamily::Inkling2,
+            ModelFamily::Gemma4,
+            ModelFamily::Mistral5,
+        ];
+        let codecs = [
+            KvCodecKind::Fp16,
+            KvCodecKind::Int8PerTokenHead,
+            KvCodecKind::Fp8E4m3,
+            KvCodecKind::Nvfp4Planar,
+        ];
+        for family in selectable {
+            for codec in codecs {
+                assert_eq!(family.resolve_kv_codec(codec).unwrap(), codec);
+            }
+        }
+    }
+
+    #[test]
+    fn hicache_budget_is_dropped_with_a_diagnostic_only_without_host_offload() {
+        let (gb, note) = ModelFamily::DeepseekV41.resolve_hicache_cpu_gb(64.0);
+        assert_eq!(gb, 0.0);
+        let note = note.expect("a dropped --hicache-gb budget must be diagnosed");
+        assert!(
+            note.contains("L2 HiCache is not supported by deepseek_v41"),
+            "got: {note}"
+        );
+        assert!(note.contains("--hicache-gb 64 is ignored"), "got: {note}");
+
+        // A disabled request is not a dropped one.
+        assert_eq!(
+            ModelFamily::DeepseekV41.resolve_hicache_cpu_gb(0.0),
+            (0.0, None)
+        );
+
+        // Families with a host offload path keep the requested budget untouched.
+        for family in [
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Qwen4Moe,
+            ModelFamily::Inkling2,
+            ModelFamily::Gemma4,
+            ModelFamily::Mistral5,
+        ] {
+            assert_eq!(family.resolve_hicache_cpu_gb(2.5), (2.5, None));
+        }
     }
 
     #[test]
@@ -295,6 +480,13 @@ mod tests {
         assert!(matches!(
             ModelFamily::Gemma4.format_prompt("<bos>Hello world"),
             Cow::Borrowed("<bos>Hello world")
+        ));
+
+        let m5_raw = ModelFamily::Mistral5.format_prompt(raw);
+        assert_eq!(m5_raw.as_ref(), "<s>Hello world");
+        assert!(matches!(
+            ModelFamily::Mistral5.format_prompt("<s>Hello world"),
+            Cow::Borrowed("<s>Hello world")
         ));
     }
 }

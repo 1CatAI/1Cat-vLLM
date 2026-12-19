@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,7 +18,7 @@ pub(crate) mod openai_prompt;
 
 use self::openai_prompt::{
     ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_chat_prompt,
-    openai_kv_capacity_error, prepare_chat_prompt, validate_kv_capacity,
+    openai_finish_reason_error, prepare_chat_prompt, validate_kv_capacity,
 };
 use crate::ServeState;
 use crate::grammar::resolve_active_mask_constraint;
@@ -35,8 +36,9 @@ use crate::parsers::{
     OutputStreamParser, ToolParamSchemaIndex, parse_complete_with_finish_stop_and_tools,
 };
 pub(crate) use crate::sampling_defaults::{
-    SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
-    validate_completion_compat, validate_sampling_input,
+    SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults, hash_session_key,
+    resolve_openai_thinking_controls, validate_completion_compat, validate_sampling_input,
+    wrap_thinking_budget,
 };
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
@@ -48,7 +50,7 @@ pub use crate::openai_types::*;
 pub async fn chat_completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<ChatCompletionRequest>,
+    ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::ChatCompletions);
@@ -81,6 +83,11 @@ pub async fn chat_completions_handler(
         return bad_request(guard, err);
     }
 
+    let (enable_thinking, thinking_budget) = resolve_openai_thinking_controls(
+        req.enable_thinking,
+        req.thinking_token_budget,
+        req.thinking.as_ref(),
+    );
     let prepared = match prepare_chat_prompt(
         &state.chat_renderer,
         state.parser_family,
@@ -90,7 +97,7 @@ pub async fn chat_completions_handler(
             tool_choice: req.tool_choice,
             parallel_tool_calls: req.parallel_tool_calls,
             response_format: req.response_format,
-            enable_thinking: req.enable_thinking,
+            enable_thinking,
             reasoning_effort: req.reasoning_effort,
             chat_template_kwargs: req.chat_template_kwargs,
             add_generation_prompt: true,
@@ -164,6 +171,7 @@ pub async fn chat_completions_handler(
             logprobs: req.logprobs,
             top_logprobs: req.top_logprobs,
             n: req.n,
+            session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
     let seeds = derive_choice_seeds(req.seed, sampling.n);
@@ -178,7 +186,7 @@ pub async fn chat_completions_handler(
         let mut choice_sampling = sampling.clone();
         choice_sampling.n = 1;
         choice_sampling.seed = seed;
-        let token_mask = match state.prepare_request_token_mask(
+        let base_mask = match state.prepare_request_token_mask(
             active_mask_constraint,
             has_tools,
             &tool_choice,
@@ -188,6 +196,13 @@ pub async fn chat_completions_handler(
             Ok(m) => m,
             Err(err) => return bad_request(guard, err),
         };
+        let token_mask = wrap_thinking_budget(
+            base_mask,
+            thinking_budget,
+            state.close_think_token,
+            state.open_think_token,
+            implicit_thinking,
+        );
         choice_specs.push((choice_sampling, token_mask));
     }
     let mut handles = state.engine.submit_choices_with_lora(
@@ -280,11 +295,12 @@ pub async fn chat_completions_handler(
     };
 
     let comp_tokens: usize = collected.iter().map(|i| i.completion_tokens).sum();
-    if collected
+    if let Some(err_reason) = collected
         .iter()
-        .any(|i| i.finish.is_some_and(FinishReason::is_capacity_error))
+        .filter_map(|i| i.finish)
+        .find(|fr| fr.is_error())
     {
-        return openai_kv_capacity_error(guard, &span, prompt_len, comp_tokens);
+        return openai_finish_reason_error(err_reason, guard, &span, prompt_len, comp_tokens);
     }
     if collected.iter().any(|i| i.finish.is_none()) {
         return openai_stream_eof_error(guard, &span, prompt_len, comp_tokens);
@@ -370,7 +386,7 @@ pub async fn chat_completions_handler(
 pub async fn completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<CompletionRequest>,
+    ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::Completions);
@@ -494,6 +510,7 @@ pub async fn completions_handler(
             logprobs: req_logprobs,
             top_logprobs: req_top_logprobs,
             n: req.n,
+            session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
     let n_per_prompt = sampling.n.max(1);
@@ -591,11 +608,12 @@ pub async fn completions_handler(
     };
 
     let comp_tokens: usize = collected.iter().map(|i| i.completion_tokens).sum();
-    if collected
+    if let Some(err_reason) = collected
         .iter()
-        .any(|i| i.finish.is_some_and(FinishReason::is_capacity_error))
+        .filter_map(|i| i.finish)
+        .find(|fr| fr.is_error())
     {
-        return openai_kv_capacity_error(guard, &span, prompt_len, comp_tokens);
+        return openai_finish_reason_error(err_reason, guard, &span, prompt_len, comp_tokens);
     }
     if collected.iter().any(|i| i.finish.is_none()) {
         return openai_stream_eof_error(guard, &span, prompt_len, comp_tokens);

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig};
 use onecat_weights::{
     ExternalDraftKind, SourceFormat, WeightArena, synthesize_gguf_config_json,
     validate_onecw_pack_for_plan, validate_overlays_for_source,
@@ -176,11 +176,29 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
 }
 
 /// Resolves an `SM70ExecutionPlan` against preflighted model metadata without packing or loading GPU weights.
+#[cfg(test)]
 pub(crate) fn resolve_preflight_plan(
+    pre: &PreflightModel,
+    cfg: EngineConfig,
+    requested_mtp_steps: Option<usize>,
+    hw: &[DeviceInfo],
+) -> Result<SM70ExecutionPlan> {
+    resolve_preflight_plan_with_scheduler(
+        pre,
+        cfg,
+        requested_mtp_steps,
+        hw,
+        SchedulerPolicyConfig::default(),
+    )
+}
+
+/// Resolves an `SM70ExecutionPlan` with an explicit SGLang-aligned [`SchedulerPolicyConfig`].
+pub(crate) fn resolve_preflight_plan_with_scheduler(
     pre: &PreflightModel,
     mut cfg: EngineConfig,
     requested_mtp_steps: Option<usize>,
     hw: &[DeviceInfo],
+    scheduler_policy: SchedulerPolicyConfig,
 ) -> Result<SM70ExecutionPlan> {
     let default_k = if pre.external_dflash2 {
         7
@@ -190,7 +208,13 @@ pub(crate) fn resolve_preflight_plan(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
-    SM70ExecutionPlan::resolve(&cfg, hw, &pre.model_cfg)
+    SM70ExecutionPlan::resolve_with_scheduler_config(
+        &cfg,
+        hw,
+        &pre.model_cfg,
+        pre.model_cfg.dcp_enabled,
+        scheduler_policy,
+    )
 }
 
 fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<()> {

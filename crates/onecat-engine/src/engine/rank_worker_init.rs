@@ -29,7 +29,7 @@ use super::types::{
 
 /// Batch sizes with their own speculative-round graphs. A round's time grows with its rows: padding
 /// three sequences to four makes their K=7 round 17% longer (22.4 ms instead of 19.1 on V100-PCIE).
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 8] = [1, 2, 3, 4, 8, 16, 32, 64];
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 11] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64];
 const MAX_RECYCLED_GDN_HOST_BUFS: usize = 32;
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.
@@ -749,6 +749,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),
         supports_embeddings: runner.supports_embeddings(),
         accepts_external_drafts: runner.accepts_external_drafts(),
+        has_vision_tower: runner.has_vision_tower(),
     };
     let state = ActiveRankState {
         graph_cache,

@@ -254,6 +254,7 @@ fn omitted_seed_varies_across_requests_while_explicit_seed_stays_deterministic()
         logprobs: None,
         top_logprobs: None,
         n: Some(1),
+        session_id: None,
     };
 
     let fixed_a = build_sampling_params(make_input(Some(12345)));
@@ -268,4 +269,138 @@ fn omitted_seed_varies_across_requests_while_explicit_seed_stays_deterministic()
         seeds.len() >= 2,
         "omitted seed must not collapse to a constant default across requests"
     );
+}
+
+#[test]
+fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
+    use crate::anthropic_types::AnthropicThinkingConfig;
+    use crate::openai_types::ChatCompletionRequest;
+
+    for field in [
+        "thinking_token_budget",
+        "thinking_budget",
+        "max_thinking_tokens",
+    ] {
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"{field}":64}}"#);
+        let req: ChatCompletionRequest = serde_json::from_str(&body).unwrap();
+        assert_eq!(req.thinking_token_budget, Some(64), "field={field}");
+        assert_eq!(
+            resolve_openai_thinking_controls(req.enable_thinking, req.thinking_token_budget, None),
+            (None, Some(64))
+        );
+    }
+
+    // Zero budget without explicit enable_thinking disables thinking cleanly.
+    assert_eq!(
+        resolve_openai_thinking_controls(None, Some(0), None),
+        (Some(false), None)
+    );
+    // Explicit enable_thinking=false suppresses any budget.
+    assert_eq!(
+        resolve_openai_thinking_controls(Some(false), Some(128), None),
+        (Some(false), None)
+    );
+    // Anthropic-style `thinking` object also works on OpenAI chat completions.
+    let th = AnthropicThinkingConfig {
+        kind: "enabled".to_string(),
+        budget_tokens: Some(48),
+    };
+    assert_eq!(
+        resolve_openai_thinking_controls(None, None, Some(&th)),
+        (Some(true), Some(48))
+    );
+    // `wrap_thinking_budget` forces close tag at the budget boundary.
+    let wrapped = wrap_thinking_budget(None, Some(2), Some((9, "</think>")), None, true)
+        .expect("budget mask must wrap when close token exists");
+    assert!(wrapped.allowed_token_bitmask("step0", 16).is_none());
+    assert!(wrapped.allowed_token_bitmask("step1", 16).is_none());
+    assert_eq!(
+        wrapped.allowed_token_bitmask("step2", 16).as_deref(),
+        Some(&[1u32 << 9][..])
+    );
+}
+
+#[test]
+fn deepseek_v41_family_fallback_and_extended_defaults() {
+    let missing = std::path::Path::new("/nonexistent/1cat-dsv41-model-dir");
+    let dsv41 =
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "deepseek_v41", false);
+    assert_eq!(dsv41.temperature, Some(1.0));
+    assert_eq!(dsv41.top_p, Some(1.0));
+
+    // `--default-greedy` always suppresses family fallbacks.
+    let forced_greedy =
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "deepseek_v41", true);
+    assert_eq!(forced_greedy, DefaultSamplingConfig::default());
+
+    // Unrelated families without generation_config.json remain untouched.
+    assert_eq!(
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "qwen3", false),
+        DefaultSamplingConfig::default()
+    );
+
+    // `from_json` parses `min_p` and `frequency_penalty`, and `apply_input` respects explicit T=0.
+    let cfg = DefaultSamplingConfig::from_json(&json!({
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "frequency_penalty": 0.25
+    }));
+    let sampled = build_sampling_params_with_defaults(&cfg, SamplingInput::default());
+    assert_eq!(sampled.temperature, 1.0);
+    assert_eq!(sampled.top_p, 0.95);
+    assert_eq!(sampled.min_p, 0.05);
+    assert_eq!(sampled.frequency_penalty, 0.25);
+
+    let greedy = build_sampling_params_with_defaults(
+        &cfg,
+        SamplingInput {
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(greedy.temperature, 0.0);
+    assert_eq!(greedy.top_p, 1.0);
+    assert_eq!(greedy.min_p, 0.0);
+    assert_eq!(greedy.frequency_penalty, 0.0);
+}
+
+#[test]
+fn mistral5_family_fallback_defaults_and_greedy_override() {
+    let missing = std::path::Path::new("/nonexistent/1cat-mistral5-model-dir");
+    for hint in [
+        "mistral5",
+        "Mistral5ForConditionalGeneration",
+        "Mistral5ForCausalLM",
+        "mistral-5",
+        "nemochonk",
+    ] {
+        let cfg = DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, hint, false);
+        assert_eq!(cfg.temperature, Some(1.0), "hint={hint}");
+        assert_eq!(cfg.top_p, Some(1.0), "hint={hint}");
+        assert_eq!(cfg.min_p, Some(0.005), "hint={hint}");
+        let params = build_sampling_params_with_defaults(&cfg, SamplingInput::default());
+        assert_eq!(params.temperature, 1.0, "hint={hint}");
+        assert_eq!(params.top_p, 1.0, "hint={hint}");
+        assert_eq!(params.min_p, 0.005, "hint={hint}");
+    }
+
+    // `--default-greedy` suppresses the Mistral 5 family fallback.
+    assert_eq!(
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "mistral5", true),
+        DefaultSamplingConfig::default()
+    );
+
+    // Explicit `temperature=0` stays pure greedy (`min_p == 0.0`).
+    let m5 = DefaultSamplingConfig::family_fallback("mistral5");
+    let greedy = build_sampling_params_with_defaults(
+        &m5,
+        SamplingInput {
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(greedy.temperature, 0.0);
+    assert_eq!(greedy.top_p, 1.0);
+    assert_eq!(greedy.min_p, 0.0);
 }

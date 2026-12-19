@@ -442,6 +442,22 @@ impl DeepseekV41Rank {
             stream,
         )?))
     }
+
+    #[inline]
+    pub fn lm_head_max_full_logit_rows(&self) -> usize {
+        self.lm_head.max_full_logit_rows()
+    }
+
+    pub fn gather_full_logits_range(
+        &self,
+        comm: Option<&Comm>,
+        row_start: usize,
+        num_rows: usize,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        self.lm_head
+            .gather_full_logits_range(comm, row_start, num_rows, stream)
+    }
 }
 
 impl ModelRunner for DeepseekV41Rank {
@@ -638,6 +654,10 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         Some(&self.accel)
+    }
+
+    fn has_vision_tower(&self) -> bool {
+        self.dsv41_vision.is_some() || self.step_io.vision_bridge.is_some()
     }
 
     fn warmup_comm(

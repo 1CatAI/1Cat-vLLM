@@ -76,6 +76,9 @@ pub struct SamplingParams {
     pub logprobs: bool,
     pub top_logprobs: usize,
     pub n: usize,
+    /// Optional stable caller/session fingerprint (hashed from OpenAI `user` / `session_id` or
+    /// Anthropic `metadata.user_id`) for SGLang-style per-session 2-turn soft radix protection.
+    pub session_id: Option<u64>,
 }
 
 impl Default for SamplingParams {
@@ -96,6 +99,7 @@ impl Default for SamplingParams {
             logprobs: false,
             top_logprobs: 0,
             n: 1,
+            session_id: None,
         }
     }
 }
@@ -183,6 +187,7 @@ pub enum FinishReason {
     Length,
     Cancelled,
     CapacityExceeded,
+    InternalError,
 }
 
 impl FinishReason {
@@ -191,13 +196,23 @@ impl FinishReason {
             Self::Stop => "stop",
             Self::Length => "length",
             Self::Cancelled => "stop",
-            Self::CapacityExceeded => "error",
+            Self::CapacityExceeded | Self::InternalError => "error",
         }
     }
 
     #[inline]
     pub fn is_capacity_error(self) -> bool {
         matches!(self, Self::CapacityExceeded)
+    }
+
+    #[inline]
+    pub fn is_internal_error(self) -> bool {
+        matches!(self, Self::InternalError)
+    }
+
+    #[inline]
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::CapacityExceeded | Self::InternalError)
     }
 }
 

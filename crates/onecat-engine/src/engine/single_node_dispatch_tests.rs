@@ -42,6 +42,7 @@ fn test_mtp_sched_cfg() -> SchedulerRebuildConfig {
         dcp_size: 1,
         eos_token_ids: vec![63],
         prefill_lane: None,
+        scheduler_policy: Default::default(),
     }
 }
 
@@ -135,6 +136,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
             sampled_topk_only: false,
             rope_pos_deltas: Vec::new(),
             external_drafts: Vec::new(),
+            draft_sampling: Vec::new(),
         },
         bucket: Some(1),
         sampling: Vec::new(),

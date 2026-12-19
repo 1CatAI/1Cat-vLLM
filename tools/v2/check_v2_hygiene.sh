@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# 1Cat-vLLM 2.3.0 — 20-Gate Zero-Torch / Zero-Python / Zero-Getenv / Anti-Rot Hygiene Gate.
+# 1CatRT 2.0.0 — 20-Gate Zero-Torch / Zero-Python / Zero-Getenv / Anti-Rot Hygiene Gate.
 set -euo pipefail
 export LC_ALL=C
 
@@ -190,14 +190,137 @@ check_source() {
     ok "Zero unsafe blocks in crates/onecat-models/, onecat-engine/, onecat-serve/, and onecat-vision/"
   fi
 
-  # 9. Anti-monolith hard file LOC caps (Rust <= 800, CUDA <= 1500, C ABI headers <= 800).
-  local big_rs
-  big_rs="$(find "$root/crates" -name '*.rs' ! -path "$root/crates/onecat-sys/*" -exec wc -l {} + 2>/dev/null | awk '$2 != "total" && $1 > 800 {print $2 ":" $1}' || true)"
-  if [ -n "$big_rs" ]; then
-    err "Rust monolith files exceeding 800 LOC cap:"
-    echo "$big_rs" >&2
+  # 9. Cohesive-first anti-monolith Rust LOC caps:
+  #    - Default cap: <= 800 LOC for all non-onecat-sys .rs files.
+  #    - Explicitly allowlisted cohesive core modules (tools/v2/loc_allowlist.txt):
+  #      <= listed cap (801..=1600) and must carry `// onecat-loc-exempt:` in first 10 lines when > 800 LOC.
+  local loc_allowlist="$root/tools/v2/loc_allowlist.txt"
+  local allow_file_arg=""
+  local loc_issues=""
+  local allowlist_count=0
+  if [ -f "$loc_allowlist" ]; then
+    allow_file_arg="$loc_allowlist"
+    local allow_errs
+    allow_errs="$(awk '
+      /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
+      {
+        raw = $0
+        hash_pos = index(raw, "#")
+        if (hash_pos == 0) {
+          printf "loc_allowlist.txt:%d: missing # <reason> comment\n", NR
+          next
+        }
+        reason = substr(raw, hash_pos + 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", reason)
+        if (reason == "") {
+          printf "loc_allowlist.txt:%d: empty # <reason> comment\n", NR
+          next
+        }
+        head = substr(raw, 1, hash_pos - 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", head)
+        n = split(head, f, /[[:space:]]+/)
+        if (n != 2) {
+          printf "loc_allowlist.txt:%d: expected `<rel_path> <max_loc> # <reason>`\n", NR
+          next
+        }
+        rel = f[1]
+        cap = f[2]
+        if (rel in seen) {
+          printf "loc_allowlist.txt:%d: duplicate entry for %s\n", NR, rel
+          next
+        }
+        seen[rel] = 1
+        if (cap !~ /^[0-9]+$/ || cap + 0 <= 800 || cap + 0 > 1600) {
+          printf "loc_allowlist.txt:%d: invalid cap %s for %s (must be 801..=1600)\n", NR, cap, rel
+          next
+        }
+      }
+    ' "$loc_allowlist")"
+    if [ -n "$allow_errs" ]; then
+      loc_issues="${loc_issues}${allow_errs}"$'\n'
+    fi
+    while IFS= read -r entry_path; do
+      [ -n "$entry_path" ] || continue
+      allowlist_count=$((allowlist_count + 1))
+      if [ ! -f "$root/$entry_path" ]; then
+        loc_issues="${loc_issues}loc_allowlist.txt: stale entry (file not found): ${entry_path}"$'\n'
+      fi
+    done < <(awk '!/^[[:space:]]*$/ && !/^[[:space:]]*#/ { print $1 }' "$loc_allowlist")
+  fi
+
+  local rs_loc_table
+  rs_loc_table="$(find "$root/crates" \
+    \( -path "$root/crates/target" -o -path "$root/crates/onecat-sys" \) -prune -o \
+    -type f -name '*.rs' -exec wc -l {} + 2>/dev/null \
+    | awk '$2 != "total" && NF >= 2 { print $1 " " $2 }' || true)"
+
+  if [ -n "$rs_loc_table" ]; then
+    local rs_over_800
+    rs_over_800="$(printf '%s\n' "$rs_loc_table" | awk -v root="$root" -v allow_file="$allow_file_arg" '
+      BEGIN {
+        prefix = root
+        sub(/\/+$/, "", prefix)
+        prefix = prefix "/"
+        if (allow_file != "") {
+          while ((getline line < allow_file) > 0) {
+            if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) continue
+            sub(/#.*$/, "", line)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            n = split(line, f, /[[:space:]]+/)
+            if (n >= 2 && f[2] ~ /^[0-9]+$/) {
+              allow[f[1]] = f[2] + 0
+            }
+          }
+          close(allow_file)
+        }
+      }
+      {
+        loc = $1 + 0
+        path = $2
+        rel = path
+        if (substr(rel, 1, length(prefix)) == prefix) {
+          rel = substr(rel, length(prefix) + 1)
+        } else if (substr(rel, 1, 2) == "./") {
+          rel = substr(rel, 3)
+        }
+        if (loc <= 800) next
+        if (!(rel in allow)) {
+          printf "FAIL:%s:%d (exceeds 800 LOC default cap; not in tools/v2/loc_allowlist.txt)\n", rel, loc
+        } else if (loc > allow[rel]) {
+          printf "FAIL:%s:%d (exceeds allowlisted cap %d)\n", rel, loc, allow[rel]
+        } else {
+          printf "CHECK_HEADER:%s:%s:%d\n", path, rel, loc
+        }
+      }
+    ')"
+    if [ -n "$rs_over_800" ]; then
+      local rec rest fpath frel floc
+      while IFS= read -r rec; do
+        [ -n "$rec" ] || continue
+        case "$rec" in
+          FAIL:*)
+            loc_issues="${loc_issues}${rec#FAIL:}"$'\n'
+            ;;
+          CHECK_HEADER:*)
+            rest="${rec#CHECK_HEADER:}"
+            fpath="${rest%%:*}"
+            rest="${rest#*:}"
+            frel="${rest%%:*}"
+            floc="${rest#*:}"
+            if ! head -n 10 "$fpath" | grep -q '// onecat-loc-exempt:'; then
+              loc_issues="${loc_issues}${frel}:${floc} (allowlisted >800 LOC file missing '// onecat-loc-exempt:' marker in first 10 lines)"$'\n'
+            fi
+            ;;
+        esac
+      done <<< "$rs_over_800"
+    fi
+  fi
+
+  if [ -n "$loc_issues" ]; then
+    err "Rust LOC governance violation(s) (800 default / 1600 allowlisted ceiling):"
+    printf '%s' "$loc_issues" >&2
   else
-    ok "Anti-monolith Rust cap clean (all non-sys .rs <= 800 LOC)"
+    ok "Cohesive-first Rust LOC gate clean (800 default / 1600 allowlisted ceiling; ${allowlist_count} allowlisted)"
   fi
 
   # 10. Anti-monolith CUDA kernel/comm file LOC cap (<= 1500 LOC).
@@ -424,7 +547,7 @@ check_source() {
     local p_dom_c="com"
     local p_port="516"
     local p_nas="/mnt/"
-    local leak_pat="${p_cluster}-cluster|${p_dom_a}\\.${p_dom_b}\\.${p_dom_c}|(^|[^0-9])${p_port}04([^0-9]|$)|${p_nas}nas/"
+    local leak_pat="${p_cluster}-cluster|${p_dom_a}\\.${p_dom_b}\\.${p_dom_c}|(^|[^0-9])${p_port}04([^0-9]|$)|${p_nas}(nas|shared)/"
     local leak_hits=""
     local scan_files=()
     if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

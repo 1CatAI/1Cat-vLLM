@@ -163,9 +163,8 @@ pub(super) fn try_boot_prefill_lane(
         plan.prefill_lane.chunk_restricted = plan.prefill_lane.chunk_restricted.min(min_c);
     }
 
-    // Split each GPU ONCE into a hardware-disjoint SM pair:
-    //   lane_part (e.g. 48/80 SMs) for Prefill Lane Restricted tier
-    //   main_part (e.g. 32/80 SMs) for Main Decode while Prefill Lane is active.
+    // Split each GPU ONCE into a hardware-disjoint SM pair: lane_part (e.g. 48/80 SMs) for
+    // Prefill Lane Restricted tier, main_part (e.g. 32/80 SMs) for Main Decode while active.
     // Because {lane_part} ∩ {main_part} = ∅, concurrent TP4 P2P collectives never starve.
     let mut lane_parts = Vec::with_capacity(lane_sessions.len());
     let mut main_parts = Vec::with_capacity(lane_sessions.len());
@@ -714,6 +713,7 @@ mod tests {
                 sampled_topk_only: false,
                 rope_pos_deltas: Vec::new(),
                 external_drafts: Vec::new(),
+                draft_sampling: Vec::new(),
             },
             seq_ids: vec![1; num_seqs as usize],
             sampling: Vec::new(),

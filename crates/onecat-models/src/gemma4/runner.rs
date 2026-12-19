@@ -517,6 +517,10 @@ impl ModelRunner for Gemma4Rank {
         )))
     }
 
+    fn has_vision_tower(&self) -> bool {
+        self.vision_bridge.is_some() || self.unified_vision.is_some()
+    }
+
     fn warmup_comm(
         &mut self,
         _sess: &Session,

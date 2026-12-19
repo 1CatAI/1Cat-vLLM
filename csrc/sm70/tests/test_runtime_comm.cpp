@@ -166,7 +166,8 @@ bool test_abi_and_error() {
       static_cast<uint32_t>(ONECAT_CAP_FP8_EMULATED) |
       static_cast<uint32_t>(ONECAT_CAP_LORA_BGMV) |
       static_cast<uint32_t>(ONECAT_CAP_MOE_GEGLU) |
-      static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE);
+      static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE) |
+      static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_QSA_D256);
   CHECK_TRUE((bi.caps_mask & expected_caps) == expected_caps,
              "expected SM70 backend capability bits missing");
   std::printf("[PASS] test_abi_and_error (ABI=%u, arch=%s, lib=%s, caps=0x%x)\n",
@@ -676,6 +677,77 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
         "| agg P2P %.2f GB/s\n",
         W, dt * 1e6, eff_gbps, agg_gbps);
 
+    // Verify 4-byte (<16B) single-token broadcast & top1x_argmax are CUDA-Graph safe
+    // on BOTH NVLink P2P and host-mapped zero-copy PCIe LL comm!
+    if (W == 2 || W == 4) {
+      std::vector<void*> d_tok(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_pk(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_out(static_cast<size_t>(W), nullptr);
+      std::vector<OnecatGraphCache> gc(static_cast<size_t>(W), nullptr);
+      constexpr int32_t kRows = 8;
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_vram_alloc(sessions[r], 4, &d_tok[r]));
+        CHECK_OK(onecat_vram_alloc(sessions[r], kRows * 8, &d_pk[r]));
+        CHECK_OK(onecat_vram_alloc(sessions[r], kRows * 4, &d_out[r]));
+        CHECK_OK(onecat_graph_cache_create(sessions[r], &gc[r]));
+      }
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   if (onecat_graph_begin_capture(gc[r], streams[r]) != ONECAT_OK)
+                     return false;
+                   if (onecat_comm_broadcast(comms[r], d_tok[r], 4, 0, streams[r]) !=
+                       ONECAT_OK)
+                     return false;
+                   if (onecat_comm_top1x_argmax(
+                           comms[r], d_pk[r], static_cast<int32_t*>(d_out[r]),
+                           kRows, streams[r]) != ONECAT_OK)
+                     return false;
+                   return onecat_graph_end_capture(gc[r], 77u, streams[r]) ==
+                          ONECAT_OK;
+                 }),
+                 "4B broadcast + top1x_argmax CUDA Graph capture failed");
+      for (int iter = 0; iter < 16; ++iter) {
+        const int32_t exp_tok = 42000 + iter;
+        for (int32_t r = 0; r < W; ++r) {
+          const int32_t init_tok = (r == 0) ? exp_tok : -1;
+          CHECK_OK(onecat_memcpy_h2d_async(d_tok[r], &init_tok, 4, streams[r]));
+          uint32_t pk[kRows * 2];
+          for (int32_t row = 0; row < kRows; ++row) {
+            const float val = (r == (row + iter) % W) ? 10.0f : static_cast<float>(r);
+            uint32_t vbits = 0;
+            std::memcpy(&vbits, &val, sizeof(vbits));
+            pk[row * 2] = vbits;
+            pk[row * 2 + 1] = static_cast<uint32_t>(r * 1000 + row);
+          }
+          CHECK_OK(onecat_memcpy_h2d_async(d_pk[r], pk, sizeof(pk), streams[r]));
+        }
+        CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                     return onecat_graph_launch(gc[r], 77u, streams[r]) ==
+                            ONECAT_OK;
+                   }),
+                   "4B broadcast + top1x_argmax CUDA Graph replay failed");
+        for (int32_t r = 0; r < W; ++r) {
+          int32_t got_tok = 0;
+          int32_t got_ids[kRows] = {};
+          CHECK_OK(onecat_memcpy_d2h_async(&got_tok, d_tok[r], 4, streams[r]));
+          CHECK_OK(
+              onecat_memcpy_d2h_async(got_ids, d_out[r], sizeof(got_ids), streams[r]));
+          CHECK_OK(onecat_stream_sync(streams[r]));
+          CHECK_TRUE(got_tok == exp_tok, "4B graph broadcast token mismatch");
+          for (int32_t row = 0; row < kRows; ++row) {
+            const int32_t win_r = (row + iter) % W;
+            CHECK_TRUE(got_ids[row] == win_r * 1000 + row,
+                       "graph top1x_argmax winner mismatch");
+          }
+        }
+      }
+      for (int32_t r = 0; r < W; ++r) {
+        onecat_graph_cache_destroy(gc[r]);
+        onecat_vram_free(sessions[r], d_out[r]);
+        onecat_vram_free(sessions[r], d_pk[r]);
+        onecat_vram_free(sessions[r], d_tok[r]);
+      }
+    }
+
     for (int32_t r = 0; r < W; ++r) {
       onecat_vram_free(sessions[static_cast<size_t>(r)],
                        bufs[static_cast<size_t>(r)]);
@@ -751,8 +823,8 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                  "P2P AllReduce FP16 exceeded FP64 reference tolerance");
 
       // Also verify in-place single-host-thread sequential launch (proves
-      // host-free device barrier!).
-      if (onecat_comm_has_nvlink_p2p(comms[0]) || W == 1) {
+      // host-free device barrier on BOTH NVLink P2P and host-mapped PCIe!).
+      {
         for (int32_t r = 0; r < W; ++r) {
           CHECK_OK(onecat_memcpy_h2d_async(d_out[static_cast<size_t>(r)],
                                            h_in[static_cast<size_t>(r)].data(),
@@ -1723,37 +1795,47 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
         CHECK_OK(onecat_stream_sync(main_st[r]));
         CHECK_OK(onecat_stream_sync(lane_st[r]));
       }
-      // Eagerly create BOTH main_hc and lane_hc in lockstep before concurrent run.
-      std::atomic<bool> hc_init_ok{true};
-      {
-        std::vector<std::thread> ith;
-        for (int32_t r = 0; r < 4; ++r) {
-          ith.emplace_back([&, r]() {
-            if (onecat_hc_prefill_peer_create(
-                    main_s[r], main_c[r], 1024, 2048,
-                    onecat_session_compute_stream(main_s[r]),
-                    &main_hc[r]) != ONECAT_OK) {
-              hc_init_ok.store(false);
-            }
-          });
+      // Eagerly create BOTH main_hc and lane_hc in lockstep before concurrent run
+      // on full-mesh NVLink; on PCIe/host-mapped comm verify it cleanly returns
+      // ONECAT_ERR_UNSUPPORTED so remote VRAM BAR writes are never attempted.
+      if (onecat_comm_has_nvlink_p2p(main_c[0])) {
+        std::atomic<bool> hc_init_ok{true};
+        {
+          std::vector<std::thread> ith;
+          for (int32_t r = 0; r < 4; ++r) {
+            ith.emplace_back([&, r]() {
+              if (onecat_hc_prefill_peer_create(
+                      main_s[r], main_c[r], 1024, 2048,
+                      onecat_session_compute_stream(main_s[r]),
+                      &main_hc[r]) != ONECAT_OK) {
+                hc_init_ok.store(false);
+              }
+            });
+          }
+          for (auto& t : ith) t.join();
         }
-        for (auto& t : ith) t.join();
-      }
-      {
-        std::vector<std::thread> ith;
-        for (int32_t r = 0; r < 4; ++r) {
-          ith.emplace_back([&, r]() {
-            if (onecat_hc_prefill_peer_create(
-                    lane_s[r], lane_c[r], 1024, 2048,
-                    onecat_session_compute_stream(lane_s[r]),
-                    &lane_hc[r]) != ONECAT_OK) {
-              hc_init_ok.store(false);
-            }
-          });
+        {
+          std::vector<std::thread> ith;
+          for (int32_t r = 0; r < 4; ++r) {
+            ith.emplace_back([&, r]() {
+              if (onecat_hc_prefill_peer_create(
+                      lane_s[r], lane_c[r], 1024, 2048,
+                      onecat_session_compute_stream(lane_s[r]),
+                      &lane_hc[r]) != ONECAT_OK) {
+                hc_init_ok.store(false);
+              }
+            });
+          }
+          for (auto& t : ith) t.join();
         }
-        for (auto& t : ith) t.join();
+        CHECK_TRUE(hc_init_ok.load(), "eager dual HcPeerPool creation failed");
+      } else {
+        CHECK_TRUE(onecat_hc_prefill_peer_create(
+                       main_s[0], main_c[0], 1024, 2048,
+                       onecat_session_compute_stream(main_s[0]),
+                       &main_hc[0]) == ONECAT_ERR_UNSUPPORTED,
+                   "HcPeerPool must return UNSUPPORTED without full-mesh NVLink");
       }
-      CHECK_TRUE(hc_init_ok.load(), "eager dual HcPeerPool creation failed");
 
       std::atomic<bool> dual_gemm_ok{true};
       std::vector<std::thread> gth;

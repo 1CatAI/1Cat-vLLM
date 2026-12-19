@@ -212,8 +212,10 @@ impl PrefillLanePlan {
                 3_584 * 1024 * 1024
             };
         let spacious_vram = post_weights_free_vram_bytes >= SPACIOUS_LANE_MIN_FREE_VRAM_BYTES
-            || (model_cfg.family == ModelFamily::Qwen4Moe
-                && model_cfg.num_experts >= 512
+            || (matches!(
+                model_cfg.family,
+                ModelFamily::Qwen4Moe | ModelFamily::Mistral5
+            ) && model_cfg.num_experts >= 512
                 && first_gpu.total_vram_bytes >= 28 * 1024 * 1024 * 1024
                 && post_weights_free_vram_bytes >= flash_spacious_min_bytes);
         let target_chunk_full = if spacious_vram {
@@ -227,7 +229,7 @@ impl PrefillLanePlan {
             plan.disable("PP > 1 pipeline parallelism disables Same-GPU Mini-PD");
         } else if !matches!(
             model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense
+            ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense | ModelFamily::Mistral5
         ) || (model_cfg.family == ModelFamily::Qwen35Dense
             && model_cfg.num_gdn_layers() == 0)
         {
@@ -315,6 +317,25 @@ impl PrefillLanePlan {
                         plan.chunk_restricted = plan.chunk_restricted.min(512);
                     }
                 }
+            }
+        } else if plan.enabled && model_cfg.family == ModelFamily::Mistral5 {
+            let tp = config.tp_size.max(1);
+            plan.estimated_vram_reserve_bytes =
+                crate::mistral5_config::estimate_mistral5_lane_reserve_bytes(
+                    config,
+                    model_cfg,
+                    plan.chunk_full,
+                );
+            let min_required = (plan.estimated_vram_reserve_bytes as u64)
+                .saturating_add(MIN_KV_HEADROOM_BYTES as u64);
+            if post_weights_free_vram_bytes < min_required {
+                plan.disable(format!(
+                    "free VRAM ({post_weights_free_vram_bytes} B) below Mistral5 TP={tp} lane min ({min_required} B)"
+                ));
+            } else if first_gpu.total_vram_bytes >= 28 * 1024 * 1024 * 1024 {
+                // On 32 GiB+ GPUs, halve the inter-chunk lane idle bubble while staying
+                // within `estimated_vram_reserve_bytes` (already sized for `chunk_full`).
+                plan.chunk_restricted = 2048.min(plan.chunk_full);
             }
         }
         plan

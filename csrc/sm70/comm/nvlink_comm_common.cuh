@@ -121,7 +121,10 @@ struct PairMailbox {
 struct P2PGroup {
   int32_t world_size = 0;
   bool all_p2p = false;
+  bool host_mapped = false;
   int32_t device_ids[kMaxP2PRanks] = {};
+
+  bool has_device_comm() const noexcept { return all_p2p || host_mapped; }
 
   // Per-rank on-device NVLink P2P buffers & synchronization flags.
   void* stage_in[2][kMaxP2PRanks] = {};
@@ -184,17 +187,25 @@ struct P2PGroup {
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
 
   ~P2PGroup() {
+    auto free_shared = [&](void* p) {
+      if (!p) return;
+      if (host_mapped) {
+        (void)cudaFreeHost(p);
+      } else {
+        (void)cudaFree(p);
+      }
+    };
     for (int32_t r = 0; r < world_size; ++r) {
       detail::ScopedDevice sd(device_ids[r]);
       for (int s = 0; s < 2; ++s) {
-        if (stage_in[s][r]) (void)cudaFree(stage_in[s][r]);
-        if (stage_out[s][r]) (void)cudaFree(stage_out[s][r]);
-        if (push_buf[s][r]) (void)cudaFree(push_buf[s][r]);
-        if (pair_buf[s][r]) (void)cudaFree(pair_buf[s][r]);
-        if (ll_ar_buf[s][r]) (void)cudaFree(ll_ar_buf[s][r]);
-        if (ready_flags[s][r]) (void)cudaFree(ready_flags[s][r]);
-        if (gather_flags[s][r]) (void)cudaFree(gather_flags[s][r]);
-        if (pair_flags[s][r]) (void)cudaFree(pair_flags[s][r]);
+        free_shared(stage_in[s][r]);
+        free_shared(stage_out[s][r]);
+        free_shared(push_buf[s][r]);
+        free_shared(pair_buf[s][r]);
+        free_shared(ll_ar_buf[s][r]);
+        free_shared(ready_flags[s][r]);
+        free_shared(gather_flags[s][r]);
+        free_shared(pair_flags[s][r]);
         if (bcast_ready_ev[s][r]) (void)cudaEventDestroy(bcast_ready_ev[s][r]);
         if (bcast_done_ev[s][r]) (void)cudaEventDestroy(bcast_done_ev[s][r]);
         if (gather_ready_ev[s][r])
@@ -212,7 +223,7 @@ struct P2PGroup {
       if (pair_gen[r]) (void)cudaFree(pair_gen[r]);
       if (pair_done_counter[r]) (void)cudaFree(pair_done_counter[r]);
       if (ll_ar_counter[r]) (void)cudaFree(ll_ar_counter[r]);
-      if (top1x_buf[r]) (void)cudaFree(top1x_buf[r]);
+      free_shared(top1x_buf[r]);
       if (top1x_seq[r]) (void)cudaFree(top1x_seq[r]);
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
@@ -715,6 +726,7 @@ template <int WORLD_SIZE>
 static __device__ __forceinline__ void p2p_block_barrier(uint32_t* const* flags_slot,
                                                   int self, int world_size,
                                                   uint32_t gen) {
+  __threadfence_system();
   __syncthreads();
   const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
   const int p = static_cast<int>(threadIdx.x);

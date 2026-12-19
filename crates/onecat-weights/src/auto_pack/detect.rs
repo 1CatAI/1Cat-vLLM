@@ -13,6 +13,7 @@ use crate::pack_dsv41::{
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
+use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw};
 use crate::safetensors::SafetensorsSource;
 use crate::source::WeightSource;
@@ -254,6 +255,20 @@ fn opt_usize(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
 
+fn dispatch_mistral5(cfg_dir: &Path, out_dir: &Path, opts: &HfPackOptions) -> Result<PackSummary> {
+    if opts.pp_size != 1 {
+        bail!("Mistral 5 packer requires pp_size=1 (got {})", opts.pp_size);
+    }
+    let m5_opts = Mistral5PackOptions {
+        tp_size: opts.tp_size,
+        dflash2_dir: opts.dflash2_dir.clone(),
+        dedup_replicated: opts.dedup_replicated,
+        skip_embedded_mtp: opts.dflash2_dir.is_some(),
+        ..Mistral5PackOptions::default()
+    };
+    pack_mistral5_to_onecw(cfg_dir, out_dir, &m5_opts)
+}
+
 pub(super) fn dispatch_specialized_family(
     cfg_dir: &Path,
     out_dir: &Path,
@@ -261,6 +276,13 @@ pub(super) fn dispatch_specialized_family(
 ) -> Result<Option<PackSummary>> {
     let cfg_path = cfg_dir.join("config.json");
     if !cfg_path.is_file() {
+        let params_path = cfg_dir.join("params.json");
+        if params_path.is_file() {
+            let root: Value = serde_json::from_str(&fs::read_to_string(&params_path)?)?;
+            if is_mistral5_params_json(&root) {
+                return Ok(Some(dispatch_mistral5(cfg_dir, out_dir, opts)?));
+            }
+        }
         return Ok(None);
     }
     let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
@@ -278,6 +300,13 @@ pub(super) fn dispatch_specialized_family(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    if arch.contains("mistral5")
+        || mt.contains("mistral5")
+        || arch.contains("nemochonk")
+        || mt.contains("nemochonk")
+    {
+        return Ok(Some(dispatch_mistral5(cfg_dir, out_dir, opts)?));
+    }
     let num_experts = opt_usize(text, "num_experts")
         .or_else(|| opt_usize(text, "n_routed_experts"))
         .unwrap_or(0);

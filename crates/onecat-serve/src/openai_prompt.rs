@@ -3,11 +3,12 @@
 
 use std::time::Instant;
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use onecat_engine::VisionImageInput;
+use onecat_engine::{FinishReason, VisionImageInput};
 use serde_json::{Map, Value};
 
 use crate::ServeState;
@@ -32,6 +33,26 @@ use super::bad_request;
 pub(crate) const KV_CAPACITY_ERR_TYPE: &str = "kv_capacity_exceeded";
 pub(crate) const KV_CAPACITY_ERR_MSG: &str =
     "request could not complete due to insufficient GPU KV cache capacity";
+pub(crate) const INTERNAL_ERR_TYPE: &str = "server_error";
+pub(crate) const INTERNAL_ERR_MSG: &str =
+    "request could not complete due to an internal disaggregated inference error";
+
+/// Maps terminal error `FinishReason` variants to `(HTTP status, error.type, error.message)`.
+pub(crate) fn finish_reason_error_spec(
+    reason: FinishReason,
+) -> Option<(StatusCode, &'static str, &'static str)> {
+    match reason {
+        FinishReason::CapacityExceeded => Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            KV_CAPACITY_ERR_TYPE,
+            KV_CAPACITY_ERR_MSG,
+        )),
+        FinishReason::InternalError => {
+            Some((StatusCode::BAD_GATEWAY, INTERNAL_ERR_TYPE, INTERNAL_ERR_MSG))
+        }
+        _ => None,
+    }
+}
 
 /// Rejects prompts that exceed the server's total resident GPU KV cache capacity BEFORE scheduler
 /// admission (returns HTTP 400 error text rather than letting the scheduler fail silently).
@@ -51,22 +72,24 @@ pub(crate) fn validate_kv_capacity(state: &ServeState, prompt_len: usize) -> Res
     Ok(())
 }
 
-pub(crate) fn openai_kv_capacity_error(
+pub(crate) fn openai_finish_reason_error(
+    reason: FinishReason,
     guard: ActiveRequestGuard,
     span: &ActiveRequestSpan,
     prompt_tokens: usize,
     completion_tokens: usize,
 ) -> Response {
+    let (status, err_type, err_msg) = finish_reason_error_spec(reason).unwrap_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        KV_CAPACITY_ERR_TYPE,
+        KV_CAPACITY_ERR_MSG,
+    ));
     span.record_tokens(prompt_tokens, completion_tokens);
     guard
         .metrics()
         .record_tokens(prompt_tokens, completion_tokens);
     guard.finish_err();
-    openai_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        KV_CAPACITY_ERR_TYPE,
-        KV_CAPACITY_ERR_MSG,
-    )
+    openai_error(status, err_type, err_msg)
 }
 
 /// Prompt-affecting fields shared verbatim between `/v1/chat/completions` and `/tokenize`
@@ -142,7 +165,10 @@ pub(crate) fn prepare_chat_prompt(
         input.chat_template_kwargs.as_ref(),
     );
     let parse_reasoning = enable_thinking != Some(false)
-        || matches!(parser_family, ParserFamily::Gemma4 | ParserFamily::Inkling2);
+        || matches!(
+            parser_family,
+            ParserFamily::Gemma4 | ParserFamily::Inkling2 | ParserFamily::Mistral5
+        );
     let rendered = chat_renderer.render(
         &tmpl_msgs,
         &RenderOptions {
@@ -238,7 +264,7 @@ pub(super) async fn encode_chat_prompt(
 pub async fn tokenize_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<TokenizeRequest>,
+    ApiJson(req): ApiJson<TokenizeRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::Tokenize);

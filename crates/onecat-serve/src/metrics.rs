@@ -498,7 +498,16 @@ pub fn render_prometheus_with_serve(
          onecat_prefix_cache_hits_total{{model=\"{escaped}\"}} {}\n\
          # HELP onecat_prefix_cache_lookups_total Cumulative engine prefix cache lookups.\n\
          # TYPE onecat_prefix_cache_lookups_total counter\n\
-         onecat_prefix_cache_lookups_total{{model=\"{escaped}\"}} {}",
+         onecat_prefix_cache_lookups_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_cache_unit_evictions_total Cumulative FlashStates Unit Evictions reclaiming state+KV pairs.\n\
+         # TYPE onecat_prefix_cache_unit_evictions_total counter\n\
+         onecat_prefix_cache_unit_evictions_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_cache_unit_kv_blocks_reclaimed_total Cumulative KV blocks immediately reclaimed by FlashStates Unit Eviction.\n\
+         # TYPE onecat_prefix_cache_unit_kv_blocks_reclaimed_total counter\n\
+         onecat_prefix_cache_unit_kv_blocks_reclaimed_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_cache_orphan_kv_blocks_reclaimed_total Cumulative orphan KV blocks reclaimed before live state leaves.\n\
+         # TYPE onecat_prefix_cache_orphan_kv_blocks_reclaimed_total counter\n\
+         onecat_prefix_cache_orphan_kv_blocks_reclaimed_total{{model=\"{escaped}\"}} {}",
         stats.ready_secs,
         stats.running_reqs,
         stats.waiting_reqs,
@@ -519,6 +528,9 @@ pub fn render_prometheus_with_serve(
         stats.prefix_cache_hit_tokens,
         stats.prefix_cache_hits,
         stats.prefix_cache_lookups,
+        stats.prefix_unit_eviction.unit_evictions,
+        stats.prefix_unit_eviction.unit_kv_blocks_reclaimed,
+        stats.prefix_unit_eviction.orphan_kv_blocks_reclaimed,
     );
     let sx = &stats.spec.suffix;
     let _ = writeln!(
@@ -534,6 +546,29 @@ pub fn render_prometheus_with_serve(
          onecat_spec_suffix_draft_accepted_total{{model=\"{escaped}\"}} {}",
         sx.seq_rounds, sx.draft_proposed, sx.draft_accepted,
     );
+    if let Some(tiers) = stats.prefix_state_tiers {
+        let _ = writeln!(
+            out,
+            "# HELP onecat_prefix_state_slots_capacity Total dedicated hybrid/SWA prefix state snapshot slots.\n\
+             # TYPE onecat_prefix_state_slots_capacity gauge\n\
+             onecat_prefix_state_slots_capacity{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_prefix_state_slots_free Free hybrid/SWA prefix state snapshot slots.\n\
+             # TYPE onecat_prefix_state_slots_free gauge\n\
+             onecat_prefix_state_slots_free{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_prefix_state_slots_tier Occupied prefix state snapshot slots by FlashStates tier.\n\
+             # TYPE onecat_prefix_state_slots_tier gauge\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"endpoint\"}} {}\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"fork\"}} {}\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"periodic\"}} {}\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"superseded\"}} {}",
+            tiers.capacity,
+            tiers.free_slots,
+            tiers.endpoint_count,
+            tiers.fork_count,
+            tiers.periodic_count,
+            tiers.superseded_count,
+        );
+    }
 
     let (serve_l2_hits, serve_l2_evicts, hicache_l2_bytes) = serve.map_or((0, 0, 0), |m| {
         (
@@ -572,6 +607,8 @@ pub fn render_prometheus_with_serve(
         stats.hicache_prefetches,
         hicache_l2_bytes,
     );
+
+    super::metrics_spec::append_spec_telemetry(&mut out, &escaped, &stats.spec);
 
     if let Some(m) = serve {
         let ttft_cnt = m.ttft_count.load(Ordering::Relaxed);
@@ -725,6 +762,7 @@ pub fn render_prometheus_with_serve(
             stats.prefix_cache_total_prompt_tokens,
         );
     }
+    super::metrics_spec::append_scheduler_telemetry(&mut out, &escaped, &stats.scheduler);
 
     out
 }

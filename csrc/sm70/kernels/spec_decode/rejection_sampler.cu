@@ -977,7 +977,10 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
 
   const float max_v = s_val[0];
   const int32_t eff_k = (top_k_req > 0 && top_k_req < k) ? top_k_req : k;
-  const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const float raw_inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const bool temp_greedy =
+      isnan(temp) || (temp <= 0.0f) || !isfinite(raw_inv_t);
+  const float inv_t = temp_greedy ? 1.0f : raw_inv_t;
 
   if (has_lse && isfinite(global_lse)) {
     out_lse_eff = global_lse;
@@ -988,7 +991,7 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
     out_lse_eff = max_v * inv_t + logf(fmaxf(sum_all, 1e-38f));
   }
 
-  if (temp <= 0.0f || eff_k == 1) {
+  if (temp_greedy || eff_k == 1) {
     s_prob[0] = 1.0f;
     out_kept = 1;
     return;
@@ -1010,7 +1013,10 @@ __device__ __forceinline__ void compute_filtered_probs_t0(
     float cum = 0.0f;
     for (int32_t i = 0; i < n_cand; ++i) {
       if (s_prob[i] <= 0.0f) continue;
-      const bool keep = (i == 0) || (cum < top_p);
+      // The dense radix selector keeps every top-k candidate tied at the
+      // nucleus pivot. Cutting through an FP16 tie changes the distribution.
+      const bool keep = (i == 0) || (cum < top_p) ||
+                        (s_val[i] == s_val[i - 1] && s_prob[i - 1] > 0.0f);
       cum += use_full_basis ? expf(s_val[i] * inv_t - global_lse)
                             : (s_prob[i] * inv_sum_w);
       if (!keep) s_prob[i] = 0.0f;
@@ -1060,6 +1066,7 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
   __shared__ float s_val[128];
   __shared__ int32_t s_id[128];
   __shared__ float s_prob[64];
+  __shared__ int32_t s_by_id[kMaxTopK];
   __shared__ float s_lse, s_probe;
   __shared__ bool s_has_lse;
 
@@ -1077,11 +1084,30 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
       a.out_merged_ids[static_cast<int64_t>(row) * a.k + tid] = s_id[tid];
   }
 
+  const float temp =
+      (a.temperatures != nullptr) ? __ldg(a.temperatures + row) : 0.0f;
+  const int32_t top_k = (a.top_ks != nullptr) ? __ldg(a.top_ks + row) : 0;
+  const int32_t limit = (top_k > 0 && top_k < a.k) ? top_k : a.k;
+  // Filtering and top logprobs use descending score order. For the draw,
+  // traverse the CDF in token ID order just like the full-vocabulary kernel.
+  // Otherwise adding an unrestricted neighbor changes a seeded bounded row.
+  const float raw_inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const bool temp_greedy =
+      isnan(temp) || (temp <= 0.0f) || !isfinite(raw_inv_t);
+  if (!temp_greedy && limit > 1) {
+    if (tid < limit) {
+      const int32_t id = s_id[tid];
+      int32_t rank = 0;
+      for (int32_t i = 0; i < limit; ++i) {
+        rank += s_id[i] < id || (s_id[i] == id && i < tid);
+      }
+      s_by_id[rank] = tid;
+    }
+    __syncthreads();
+  }
+
   if (tid == 0) {
-    const float temp =
-        (a.temperatures != nullptr) ? __ldg(a.temperatures + row) : 0.0f;
     const float top_p = (a.top_ps != nullptr) ? __ldg(a.top_ps + row) : 1.0f;
-    const int32_t top_k = (a.top_ks != nullptr) ? __ldg(a.top_ks + row) : 0;
     const float min_p = (a.min_ps != nullptr) ? __ldg(a.min_ps + row) : 0.0f;
 
     float lse_eff = -INFINITY;
@@ -1090,7 +1116,7 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
                               min_p, s_lse, s_has_lse, lse_eff, n_valid, kept);
     if (a.out_global_lse != nullptr) a.out_global_lse[row] = lse_eff;
 
-    const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+    const float inv_t = temp_greedy ? 1.0f : raw_inv_t;
     if (a.top_logprobs_n > 0 && a.out_top_logprob_vals != nullptr &&
         a.out_top_logprob_ids != nullptr) {
       const int64_t base = static_cast<int64_t>(row) * a.top_logprobs_n;
@@ -1118,7 +1144,14 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
       const uint32_t rng_idx =
           (a.seeds != nullptr) ? 0u : static_cast<uint32_t>(row);
       const float2 u = philox4x32_10_pair(row_seed, a.step_offset, rng_idx);
-      chosen_idx = sample_categorical_t0(s_prob, kept, u.x);
+      float cdf = 0.0f;
+      for (int32_t i = 0; i < limit; ++i) {
+        const int32_t idx = s_by_id[i];
+        if (idx >= kept || s_prob[idx] <= 0.0f) continue;
+        chosen_idx = idx;
+        cdf += s_prob[idx];
+        if (cdf >= u.x) break;
+      }
     }
     a.out_token_ids[row] = s_id[chosen_idx];
     if (a.out_token_logprobs != nullptr) {
@@ -1150,7 +1183,9 @@ __global__ __launch_bounds__(128, 4) void spec_rejection_sample_topk_kernel(
   const float top_p = (a.top_ps != nullptr) ? __ldg(a.top_ps + seq) : 1.0f;
   const int32_t top_k = (a.top_ks != nullptr) ? __ldg(a.top_ks + seq) : 0;
   const float min_p = (a.min_ps != nullptr) ? __ldg(a.min_ps + seq) : 0.0f;
-  const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const float raw_inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+  const float inv_t =
+      (isnan(temp) || (temp <= 0.0f) || !isfinite(raw_inv_t)) ? 1.0f : raw_inv_t;
 
   if (tid == 0) s_stop = 0;
   __syncthreads();
@@ -1396,6 +1431,12 @@ OnecatStatus onecat_spec_rejection_sample_topk(
     onecat::detail::set_last_error(
         "onecat_spec_rejection_sample_topk: invalid desc/dims");
     return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->draft_probs != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_spec_rejection_sample_topk: scalar draft_probs cannot represent "
+        "unbiased stochastic residual (pass NULL for exact one-hot q=1.0)");
+    return ONECAT_ERR_UNSUPPORTED;
   }
   if (desc->num_seqs == 0) return ONECAT_OK;
   if (desc->out_accepted_counts == nullptr ||

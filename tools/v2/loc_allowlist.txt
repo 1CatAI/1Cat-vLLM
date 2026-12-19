@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# 1Cat-vLLM V2 Cohesive-Module LOC Allowlist
+#
+# Default hard cap for non-onecat-sys Rust files is 800 LOC.
+# Only genuinely cohesive core engine state machines or data structures may be
+# allowlisted here, up to the hard ceiling of 1600 LOC. Do NOT use exemptions
+# for miscellaneous helper bags or duplicated code.
+#
+# Format: <repo-relative-path> <max-loc> # <cohesion rationale>
+# Any listed file exceeding 800 LOC must also carry `// onecat-loc-exempt: <reason>`
+# within its first 10 lines so reviewers see the rationale inline.
+
+crates/onecat-kv/src/unified_radix.rs 1500 # Cohesive UnifiedRadixCache tree topology, pin/split, and FlashStates Unit Eviction
+crates/onecat-kv/src/block_pool.rs 950 # Cohesive PagedKvPool physical block allocator, DCP parity shards, and Unit Eviction reclaim
+crates/onecat-kv/src/prefix_state.rs 1050 # Cohesive HybridPrefixCache FlashStates cost model, session protection, and state-slot lifecycle
+crates/onecat-engine/src/scheduler/mod.rs 1450 # Cohesive ContinuousScheduler core state machine, request admission, and cancellation lifecycle
+crates/onecat-engine/src/scheduler/policy.rs 1150 # Cohesive SGLang-aligned scheduling policy, AdmissionWatermark, unified StepBudgetController, and ITL telemetry
+crates/onecat-engine/src/scheduler/prefix.rs 1450 # Cohesive LPM/FCFS prefix admission, sparse multi-scale checkpoint planner, and FlashStates Unit Eviction sync
+crates/onecat-engine/src/scheduler/commit.rs 1350 # Cohesive standard, Jump-Forward, PP-Spec, and MTP/DFlash2 step commit & ITL telemetry
+crates/onecat-engine/src/scheduler/lane.rs 1300 # Cohesive Mini-PD Prefill Lane admission, chunk slicing, checkpoint commit, and symmetric demotion
+crates/onecat-engine/src/engine/sampler/spec.rs 950 # Cohesive sparse/shortlist/full-vocab spec-rejection sampler incl. sampled top-k suffix-draft path
+crates/onecat-models/src/qwen4_moe/runner.rs 900 # Cohesive Qwen4-MoE runner: DFlash2 capture, wide-suffix verify, and suffix-draft sampling state machine
