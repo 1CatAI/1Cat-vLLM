@@ -710,5 +710,9 @@ fn bad_request(guard: ActiveRequestGuard, msg: impl Into<String>) -> Response {
 mod tests;
 
 #[cfg(test)]
+#[path = "openai_reasoning_tests.rs"]
+mod reasoning_tests;
+
+#[cfg(test)]
 #[path = "openai_protocol_compat_tests.rs"]
 mod protocol_compat_tests;
