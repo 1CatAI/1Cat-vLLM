@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run 1Cat V2 source hygiene gate (20/20)
         run: bash tools/v2/check_v2_hygiene.sh --check-source .
@@ -72,7 +72,7 @@ jobs:
           && rm -rf /var/lib/apt/lists/*
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust 2024 toolchain
         run: |
