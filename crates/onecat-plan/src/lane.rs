@@ -18,6 +18,8 @@ pub const SPACIOUS_CHUNK_FULL: usize = 4096;
 pub const SPACIOUS_LANE_MIN_FREE_VRAM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 4;
 pub const DEFAULT_RESTRICTED_SM_PCT: i32 = 60;
+/// Smallest Qwen4 lane partition worth running beside the 64-SM HC Main Decode partition.
+pub const MIN_QWEN4_LANE_SMS: i32 = 32;
 pub const MIN_KV_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const LANE_ACTIVATION_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 pub const LANE_COMM_STAGING_BYTES: usize = 96 * 1024 * 1024;
@@ -311,11 +313,22 @@ impl PrefillLanePlan {
                         "insufficient SMs ({}) for 64-SM Qwen4 HC Main Decode + Prefill Lane split",
                         plan.full_sms
                     ));
+                } else if max_lane_aligned < MIN_QWEN4_LANE_SMS {
+                    // V100-80SM leaves 16 SMs for the lane. 4x V100-SXM2-32GB, Qwen4-35B-A3B +
+                    // DFlash2, replayed agent traffic: a cold long prompt's first token went from
+                    // p50 7.9 s / p95 21 s (16-SM lane, 512-token chunks) to p50 3.1 s / p95 7.5 s
+                    // on the main stream (4096-token chunks, decode yields); streams 380-418 ->
+                    // 401-457 tok/s (decode cells -5%..+2%); KV pool 1.64M -> 2.25M tokens (lane
+                    // reserve returned, DFlash2 2048 ring on). Prompts under the lane threshold
+                    // wait longer (p95 0.2 s -> 2.3 s).
+                    // Flash-Next (H=2560) the same way: first token p95 over all requests
+                    // 60-103 s -> 16.5-17.3 s, and the pool 299K -> 358K tokens.
+                    plan.disable(format!(
+                        "{max_lane_aligned} SMs left beside the 64-SM Qwen4 HC Main Decode partition \
+                         (< {MIN_QWEN4_LANE_SMS}): main-stream chunked prefill is faster"
+                    ));
                 } else if plan.restricted_sms > max_lane_aligned {
                     plan.restricted_sms = max_lane_aligned;
-                    if plan.restricted_sms < 32 {
-                        plan.chunk_restricted = plan.chunk_restricted.min(512);
-                    }
                 }
             }
         } else if plan.enabled && model_cfg.family == ModelFamily::Mistral5 {
@@ -600,11 +613,26 @@ mod tests {
             "num_experts_per_tok": 8
         }))
         .expect("qwen4 config");
-        let plan = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 12 * GIB);
+        // V100-80SM: 64 SMs for HC Main Decode leave 16 for the lane, below the useful minimum.
+        let v100 = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 12 * GIB);
+        assert!(!v100.enabled);
+        let reason = v100.disabled_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("main-stream chunked prefill"));
+        assert_eq!(v100.estimated_vram_reserve_bytes, 0);
+
+        // A100-108SM keeps the lane (44 SMs) beside the 64-SM Main Decode partition.
+        let a100 = DeviceInfo {
+            sm_major: 8,
+            sm_count: 108,
+            total_vram_bytes: 40 * GIB,
+            name: "A100-SXM4-40GB".into(),
+            ..gpu
+        };
+        let plan = PrefillLanePlan::resolve_for_plan(&cfg, &a100, &qwen4_cfg, true, 12 * GIB);
         assert!(plan.enabled);
-        assert_eq!(plan.restricted_sms, 16);
+        assert_eq!(plan.restricted_sms, 44);
         assert_eq!(plan.decode_reserved_sms(), 64);
-        assert_eq!(plan.chunk_restricted, 512);
+        assert_eq!(plan.chunk_restricted, 1024);
         assert_eq!(plan.chunk_full, 4096);
         assert!(
             plan.estimated_vram_reserve_bytes > 750 * 1024 * 1024,
@@ -613,10 +641,10 @@ mod tests {
         );
 
         // Tighter VRAM (< 12 GiB) stays at chunk_full = 2048 with lower reserve.
-        let tight = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 8 * GIB);
+        let tight = PrefillLanePlan::resolve_for_plan(&cfg, &a100, &qwen4_cfg, true, 8 * GIB);
         assert!(tight.enabled);
         assert_eq!(tight.chunk_full, 2048);
-        assert_eq!(tight.chunk_restricted, 512);
+        assert_eq!(tight.chunk_restricted, 1024);
         assert!(tight.estimated_vram_reserve_bytes < plan.estimated_vram_reserve_bytes);
         assert!(tight.estimated_vram_reserve_bytes > 400 * 1024 * 1024);
 
@@ -625,7 +653,7 @@ mod tests {
             prefill_chunk: 2048,
             ..cfg
         };
-        let capped = PrefillLanePlan::resolve_for_plan(&cfg_cap, &gpu, &qwen4_cfg, true, 20 * GIB);
+        let capped = PrefillLanePlan::resolve_for_plan(&cfg_cap, &a100, &qwen4_cfg, true, 20 * GIB);
         assert!(capped.enabled);
         assert_eq!(capped.chunk_full, 2048);
     }
@@ -728,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn flash_next_48l_32gb_unlocks_chunk4096_and_reserves_64_main_sms() {
+    fn flash_next_48l_32gb_v100_prefills_on_the_main_stream() {
         let cfg = EngineConfig {
             tp_size: 4,
             max_concurrency: 16,
@@ -763,9 +791,10 @@ mod tests {
         }))
         .expect("flash-next config");
         let plan = PrefillLanePlan::resolve_for_plan(&cfg, &gpu_32gb, &flash_cfg, true, 6 * GIB);
-        assert!(plan.enabled);
-        assert_eq!(plan.chunk_full, 4096);
-        assert_eq!(plan.decode_reserved_sms(), 64);
-        assert_eq!(plan.restricted_sms, 16);
+        // V100-80SM leaves 16 SMs beside the 64-SM HC Main Decode partition: no lane.
+        assert!(!plan.enabled);
+        let reason = plan.disabled_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("main-stream chunked prefill"));
+        assert_eq!(plan.estimated_vram_reserve_bytes, 0);
     }
 }

@@ -240,8 +240,10 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     let hw = v100_ecc_on_32gb(4);
     let model = flash_next_model_cfg();
 
-    // 1. Default auto (`max_concurrency = 0`): resolves to 16 (NOT 64 and NOT downgraded to 4),
-    //    preserves FP16 KV, full 262,144 context, Mini-PD chunk_full=4096, and exact ~300K KV!
+    // 1. Default auto (`max_concurrency = 0`): resolves to 32 (NOT 64 and NOT downgraded to 4),
+    //    preserves FP16 KV and the full 262,144 context. V100 leaves 16 SMs beside the 64-SM HC
+    //    Main Decode partition, so there is no Mini-PD lane and its reserve goes to KV: ~358K
+    //    (358,048 measured on 4x V100-SXM2-32GB; ~299K with the lane).
     let auto_cfg = EngineConfig {
         pack_dir: tmp.clone(),
         tp_size: 4,
@@ -252,19 +254,18 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
         ..EngineConfig::default()
     };
     let auto_plan = SM70ExecutionPlan::resolve(&auto_cfg, &hw, &model).unwrap();
-    assert_eq!(auto_plan.max_concurrency, 16);
+    assert_eq!(auto_plan.max_concurrency, 32);
     assert_eq!(auto_plan.kv_codec, KvCodecKind::Fp16);
     assert_eq!(auto_plan.max_context, 262_144);
     assert_eq!(auto_plan.vram.estimated_weights_bytes, arena_bytes);
-    assert!(auto_plan.prefill_lane.enabled);
-    assert_eq!(auto_plan.prefill_lane.chunk_full, 4096);
+    assert!(!auto_plan.prefill_lane.enabled);
     assert!(
-        (285_000..=320_000).contains(&auto_plan.vram.kv_capacity_tokens),
-        "expected tight pre-load KV match around ~299K, got {}",
+        (345_000..=370_000).contains(&auto_plan.vram.kv_capacity_tokens),
+        "expected tight pre-load KV match around ~358K, got {}",
         auto_plan.vram.kv_capacity_tokens
     );
 
-    // 2. Explicit `--max-concurrency 4`: matches measured 4x V100-32GB 405,344 within ~1%!
+    // 2. Explicit `--max-concurrency 4`: ~600K without the lane (4x V100-32GB measured 405,344 with it).
     let c4_plan = SM70ExecutionPlan::resolve(
         &EngineConfig {
             max_concurrency: 4,
@@ -278,8 +279,8 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     assert_eq!(c4_plan.max_context, 262_144);
     assert_eq!(c4_plan.kv_codec, KvCodecKind::Fp16);
     assert!(
-        (395_000..=415_000).contains(&c4_plan.vram.kv_capacity_tokens),
-        "expected C=4 KV close to 405,344, got {}",
+        (590_000..=610_000).contains(&c4_plan.vram.kv_capacity_tokens),
+        "expected C=4 KV close to 600K, got {}",
         c4_plan.vram.kv_capacity_tokens
     );
 
@@ -301,7 +302,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     assert_eq!(c64_plan.max_context, 262_144);
     assert!(c64_plan.vram.kv_capacity_tokens >= 262_144);
 
-    // 4. Raw pre-pack (no rank0.1cw): analytic estimate still auto-sizes cleanly to <= 16.
+    // 4. Raw pre-pack (no rank0.1cw): analytic estimate still auto-sizes cleanly to <= 32.
     let raw_plan = SM70ExecutionPlan::resolve(
         &EngineConfig {
             pack_dir: Default::default(),
@@ -312,8 +313,8 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     )
     .unwrap();
     assert!(
-        (8..=16).contains(&raw_plan.max_concurrency),
-        "expected raw Flash-Next auto concurrency in 8..=16, got {}",
+        (8..=32).contains(&raw_plan.max_concurrency),
+        "expected raw Flash-Next auto concurrency in 8..=32, got {}",
         raw_plan.max_concurrency
     );
     assert_eq!(raw_plan.max_context, 262_144);
@@ -507,7 +508,9 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
     };
     let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
     assert_eq!(plan.vram.kv_block_bytes, 188 * 1024);
-    assert_eq!(plan.max_concurrency, 8);
+    // No Mini-PD lane on V100-80SM (16 SMs beside the HC partition): 32, where the lane's
+    // reserve held it to 8.
+    assert_eq!(plan.max_concurrency, 32);
     assert_eq!(plan.max_context, 262_144);
     assert!(plan.vram.kv_capacity_tokens >= 262_144);
     let _ = fs::remove_dir_all(&tmp);
@@ -565,10 +568,15 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     let mut model = flash_next_model_cfg();
     model.has_dflash2 = true;
 
-    // 1. NVLink + Mini-PD enabled -> DFlash2 stays full-context at INT8 under TQ4-NC:
+    // 1. NVLink + Mini-PD enabled -> DFlash2 stays full-context at INT8 under TQ4-NC. V100's 80
+    //    SMs leave 16 beside the 64-SM HC partition, too few for a lane, so this case uses a card
+    //    with 108 SMs (44 left for the lane):
     //    main TQ4-NC (12L / DCP2 * 2 * (2048+64) = 25,344 B) + QSA idx (12,288 B) +
     //    DFlash2 INT8 (5L * 2 * (4096+128) = 42,240 B) = 79,872 B = 78 KiB/block.
-    let hw_nv = v100_ecc_on_32gb(4);
+    let mut hw_nv = v100_ecc_on_32gb(4);
+    for d in &mut hw_nv {
+        d.sm_count = 108;
+    }
     let cfg_nv = EngineConfig {
         pack_dir: tmp.clone(),
         tp_size: 4,
