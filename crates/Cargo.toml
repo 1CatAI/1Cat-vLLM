@@ -31,7 +31,7 @@ futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 libc = "0.2"
-tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"
 minijinja = { version = "2", features = ["builtins", "json", "loop_controls"] }
