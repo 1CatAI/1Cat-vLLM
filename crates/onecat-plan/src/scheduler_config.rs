@@ -7,6 +7,8 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::short_prompt_chunking::ShortPromptChunking;
+
 /// Waiting-queue request ordering strategy (SGLang `--schedule-policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +168,9 @@ pub struct SchedulerPolicyConfig {
     pub prefix_state_vram_ratio: f32,
     #[serde(default)]
     pub pd_role: PdRole,
+    /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
+    #[serde(default)]
+    pub short_prompt_chunking: Option<ShortPromptChunking>,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -185,6 +190,7 @@ impl Default for SchedulerPolicyConfig {
             schedule_conservativeness: DEFAULT_SCHEDULE_CONSERVATIVENESS,
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
+            short_prompt_chunking: None,
         }
     }
 }

@@ -13,6 +13,7 @@ pub mod model_config;
 pub mod plan;
 mod qwen4_budget;
 pub mod scheduler_config;
+mod short_prompt_chunking;
 mod vram_budget;
 
 pub use accel::{
@@ -35,4 +36,5 @@ pub use scheduler_config::{
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
     PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
+pub use short_prompt_chunking::ShortPromptChunking;
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

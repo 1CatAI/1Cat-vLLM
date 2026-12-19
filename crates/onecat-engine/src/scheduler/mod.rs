@@ -27,6 +27,7 @@ use onecat_kv::{
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
     HybridCheckpointLevelKind, ModelFamily, RadixEvictionPolicyKind, SchedulerPolicyConfig,
+    ShortPromptChunking,
 };
 use tracing::warn;
 
@@ -247,6 +248,7 @@ pub struct ContinuousScheduler {
     pub(super) free_mtp_slots: VecDeque<i32>,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    short_prompt_chunking: Option<ShortPromptChunking>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -317,6 +319,7 @@ impl ContinuousScheduler {
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
+            short_prompt_chunking: None,
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -404,10 +407,19 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::ForkEndpoint => HybridCheckpointLevel::ForkEndpoint,
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
+        self.short_prompt_chunking = cfg.short_prompt_chunking;
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);
         self
+    }
+
+    /// Largest prefill chunk a prompt of `prompt_len` tokens may use in one step.
+    pub(super) fn prefill_chunk_limit(&self, prompt_len: usize) -> usize {
+        self.short_prompt_chunking
+            .map_or(self.prefill_chunk, |short| {
+                short.chunk_limit(prompt_len, self.prefill_chunk)
+            })
     }
 
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
@@ -1302,3 +1314,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+#[path = "short_prompt_chunking_tests.rs"]
+mod short_prompt_chunking_tests;
