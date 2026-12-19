@@ -83,6 +83,7 @@ _SUPPORTED_CONTRACTS: Final = {
     (4096, 2048, 288, 8),  # GLM-5.3-Flash
     (2816, 704, 128, 8),  # Gemma-4-26B-A4B
     (2304, 1152, 128, 8),  # Inkling-2-Mini (softcapped SwiGLU, sm70_moe_activation)
+    (6144, 2048, 256, 8),  # GLM-5.3-NVFP4 (TP4 local intermediate 512)
 }
 _SUPPORTED_TP_SIZES: Final = (1, 2, 4)
 _GRAPH_SAFE_MAX_TOKENS: Final = 18
