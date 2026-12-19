@@ -376,6 +376,7 @@ pub(super) fn apply_wake_reports(
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
     });
+    let (suffix_on, suffix_ok) = scheduler.suffix_switch();
     *scheduler = sched_cfg
         .build(
             kv_blocks,
@@ -388,7 +389,8 @@ pub(super) fn apply_wake_reports(
             gdn_host_bps,
         )
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
-        .with_captured_spec_ks(captured_spec_ks);
+        .with_captured_spec_ks(captured_spec_ks)
+        .with_suffix_drafts(suffix_on, suffix_ok);
 }
 
 /// Runs real GPU last-layer hidden-state extraction for one batched `ControlCmd::Embed` using

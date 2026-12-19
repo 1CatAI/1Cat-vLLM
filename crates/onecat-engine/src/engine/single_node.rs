@@ -628,6 +628,11 @@ pub(super) fn coordinator_loop(
                     commit_stats.mtp_accepted_tokens,
                     round_us,
                 );
+                metrics.spec.suffix.record(
+                    commit_stats.suffix_rounds,
+                    commit_stats.suffix_draft_proposed,
+                    commit_stats.suffix_draft_accepted,
+                );
                 let had_trim = commit_stats.mtp_verified_tokens > commit_stats.mtp_accepted_tokens;
                 shared.push_spec_round_sample(super::telemetry::SpecRoundSample {
                     wall_us: round_us as f32,
@@ -719,7 +724,7 @@ pub(super) fn coordinator_loop(
 
 #[cfg(test)]
 #[path = "single_node_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "single_node_control_tests.rs"]

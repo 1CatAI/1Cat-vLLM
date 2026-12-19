@@ -240,7 +240,11 @@ impl ContinuousScheduler {
                 out_state_slots,
                 mtp_seq_slots,
                 materialize_logits: !all_pure_greedy,
+                sampled_topk_only: !all_pure_greedy
+                    && token_masks.iter().all(Option::is_none)
+                    && sampling.iter().all(|s| s.candidate_rank().is_some()),
                 rope_pos_deltas,
+                external_drafts: Vec::new(),
             },
             seq_ids,
             old_gdn_slots,
@@ -253,6 +257,7 @@ impl ContinuousScheduler {
             released_gdn_slots: self.take_released_gdn_slots(),
             hicache_evict_ops,
             hicache_prefetch_ops,
+            suffix_round: false,
         })
     }
 

@@ -365,7 +365,7 @@ fn rsi_0048_and_0049_status_kv_and_speculative_json_contract() {
         verified_tokens: 66,
         delivered_tokens: 63,
         trimmed_tokens: 3,
-        rounds_by_k: [0, 0, 0, 0, 0, 0, 10, 0],
+        rounds_by_k: [0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0],
         regular_decode_steps: 2,
         regular_decode_tokens: 2,
         ..SpecTelemetryStats::default()
@@ -379,7 +379,10 @@ fn rsi_0048_and_0049_status_kv_and_speculative_json_contract() {
     assert_eq!(active_spec["trimmed_tokens"], 3);
     assert!((active_spec["draft_accept_rate"].as_f64().unwrap() - 0.8).abs() < 1e-12);
     assert!((active_spec["draft_delivered_rate"].as_f64().unwrap() - (53.0 / 70.0)).abs() < 1e-12);
-    assert_eq!(active_spec["rounds_by_k"], json!([0, 0, 0, 0, 0, 0, 10, 0]));
+    assert_eq!(
+        active_spec["rounds_by_k"],
+        json!([0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
     assert_eq!(active_spec["regular_decode_steps"], 2);
     assert_eq!(active_spec["regular_decode_tokens"], 2);
 

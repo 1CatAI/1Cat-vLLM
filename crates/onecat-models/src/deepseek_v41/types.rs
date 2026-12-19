@@ -29,11 +29,11 @@ pub(super) const DSV41_DCP_CHUNK_ROWS: usize = 240;
 pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
 pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
-pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
-pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
-pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
-pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
-pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
+pub(crate) const DSV41_ENGRAM_HEADS: usize = 24;
+pub(crate) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
+pub(crate) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
+pub(crate) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
+pub(crate) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;

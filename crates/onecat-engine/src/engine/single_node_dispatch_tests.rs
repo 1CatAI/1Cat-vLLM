@@ -132,7 +132,9 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
             out_state_slots: vec![1; 5],
             mtp_seq_slots: vec![0],
             materialize_logits: false,
+            sampled_topk_only: false,
             rope_pos_deltas: Vec::new(),
+            external_drafts: Vec::new(),
         },
         bucket: Some(1),
         sampling: Vec::new(),
@@ -345,4 +347,19 @@ fn deferred_mtp_sync_flushes_before_standard_prefill_on_mid_decode_arrival() {
     coord.join().unwrap();
     let _ = cmd_tx.send(WorkerCmd::Shutdown);
     worker.join().unwrap();
+}
+
+#[test]
+fn intersect_captured_spec_ks_keeps_the_wide_suffix_tier_only_when_every_rank_has_it() {
+    use super::super::types::intersect_captured_spec_ks;
+
+    let mut r0 = super::super::single_node::tests::mock_wake_report(0);
+    let mut r1 = super::super::single_node::tests::mock_wake_report(1);
+    r0.captured_spec_ks = vec![(1, vec![15, 7, 3]), (2, vec![15, 7]), (4, vec![16, 7])];
+    r1.captured_spec_ks = vec![(1, vec![15, 7, 3]), (2, vec![7]), (4, vec![16, 7])];
+    // 15 (the Stage 2 ceiling) survives where both ranks captured it; 16 exceeds the ceiling.
+    assert_eq!(
+        intersect_captured_spec_ks(&[r0, r1], 7),
+        vec![(1, vec![15, 7, 3]), (2, vec![7]), (4, vec![7])]
+    );
 }

@@ -13,19 +13,35 @@ use onecat_plan::PrefillLanePlan;
 
 use crate::request::GenerateRequest;
 
-use super::lane::LaneJob;
+use super::lane::{LaneJob, MIN_LANE_CHUNK_TOKENS};
 use super::{ActiveSequence, ContinuousScheduler};
 
 impl ContinuousScheduler {
-    #[inline]
-    fn target_lane_tokens_for(&self, prompt_len: usize, computed: usize) -> usize {
+    /// Where the lane hands a prompt over to the Main Path: the replay boundary, or a shared-prefix
+    /// fork less than one lane chunk before it. The lane cannot run the short piece between both,
+    /// so it would skip the fork checkpoint; the Main Path has no minimum and finishes the rest.
+    pub(super) fn target_lane_tokens_for(
+        &self,
+        prompt_len: usize,
+        computed: usize,
+        targets: &[usize],
+        periodic: &[usize],
+    ) -> usize {
         let bs = self.kv_pool.block_size().max(1);
         let replay_end = ((prompt_len.saturating_sub(1)) / bs) * bs;
-        if self.hybrid_cache.is_some() && replay_end > computed {
-            replay_end
-        } else {
-            prompt_len.saturating_sub(1)
+        if self.hybrid_cache.is_none() || replay_end <= computed {
+            return prompt_len.saturating_sub(1);
         }
+        targets
+            .iter()
+            .copied()
+            .find(|&t| {
+                t < replay_end
+                    && replay_end - t < MIN_LANE_CHUNK_TOKENS
+                    && t >= computed.saturating_add(MIN_LANE_CHUNK_TOKENS)
+                    && periodic.binary_search(&t).is_err()
+            })
+            .unwrap_or(replay_end)
     }
 
     #[inline]
@@ -47,7 +63,12 @@ impl ContinuousScheduler {
         if prompt_len < 2 || !plan.should_offload(prompt_len) {
             return false;
         }
-        let target = self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
+        let target = self.target_lane_tokens_for(
+            prompt_len,
+            seq.prompt_processed,
+            &seq.checkpoint_targets,
+            &seq.periodic_checkpoints,
+        );
         let remaining_lane = target.saturating_sub(seq.prompt_processed);
         remaining_lane >= plan.min_prompt_tokens
     }
@@ -195,8 +216,12 @@ impl ContinuousScheduler {
                     && (!self.kv_pool.has_hicache() || extra_blocks <= non_evictable_free);
                 if kv_ok && self.ensure_kv_slots(seq_id, start, need_tokens).is_ok() {
                     let seq = self.running.remove(idx);
-                    let target_lane_tokens =
-                        self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
+                    let target_lane_tokens = self.target_lane_tokens_for(
+                        prompt_len,
+                        seq.prompt_processed,
+                        &seq.checkpoint_targets,
+                        &seq.periodic_checkpoints,
+                    );
                     self.lane.jobs.push(LaneJob {
                         req: seq.req,
                         gdn_slot: seq.gdn_slot,

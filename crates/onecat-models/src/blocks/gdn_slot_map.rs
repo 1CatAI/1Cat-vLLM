@@ -8,6 +8,12 @@
 use anyhow::{Result, bail};
 use tracing::warn;
 
+/// Widest round token count (1 base + drafts) the 3-in-1 fused GDN verify path supports.
+/// Must mirror `kGdnVerifyTMax` in `csrc/sm70/kernels/ssm/gdn_verify_common.cuh` and
+/// `onecat_plan::SPEC_VERIFY_K_CEIL + 1`; rollback-buffer strides, conv-history strides,
+/// eligibility, and VRAM budgeting are all keyed off it (Stage 2: wide verification).
+pub const GDN_VERIFY_TMAX: usize = onecat_plan::SPEC_VERIFY_K_CEIL + 1;
+
 /// Computes dedicated GDN prefix-cache snapshot slot count within `budget_bytes`.
 pub fn compute_prefix_gdn_slots(
     enable_prefix_cache: bool,
@@ -105,6 +111,7 @@ pub fn compute_dynamic_prefix_gdn_slots(
 
 /// Returns true iff GDN layer dimensions support 3-in-1 fused verify replay (`gdn_verify_3in1`),
 /// allowing physical GPU slots to be decoupled from speculative candidate logical slots.
+/// `k1` is the widest round token count (1 base + drafts) this build must support.
 #[inline]
 pub const fn verify_replay_dims_eligible(
     num_layers: usize,
@@ -119,7 +126,7 @@ pub const fn verify_replay_dims_eligible(
         && k_head_dim == 128
         && v_head_dim == 128
         && conv_kernel == 4
-        && k1 <= 8
+        && k1 <= GDN_VERIFY_TMAX
         && spec_max_batch > 0
         && spec_max_batch * (v_heads_local as usize) <= 4096
 }

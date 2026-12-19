@@ -13,8 +13,7 @@ use onecat_ops::spec::{
     SPARSE_TOPK_MAX_K, sparse_topk_packed_u32_stride,
 };
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSampleDesc, OnecatStream,
-    Session, stream_sync,
+    Comm, DeviceBuffer, DeviceMutPtr, OnecatSampleDesc, OnecatStream, Session, stream_sync,
 };
 
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
@@ -23,11 +22,14 @@ use crate::scheduler::PenaltyHistoryCsr;
 mod spec;
 #[cfg(test)]
 mod tests;
+mod topk_only;
 
 #[allow(unused_imports)]
 pub(in crate::engine) use self::spec::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
 };
+pub(in crate::engine) use self::topk_only::execute_sampled_topk_rejection;
+use self::topk_only::gather_packed_topk;
 
 pub(in crate::engine) const SPARSE_TOPK_K: usize = SPARSE_TOPK_MAX_K;
 pub(in crate::engine) const SPARSE_TOPK_PACK_STRIDE: usize =
@@ -510,24 +512,7 @@ pub(super) fn run_local_topk_and_gather(
         };
         ops_spec::local_topk_fp16(&topk_desc, stream)?;
     }
-    if sharded && world_size > 1 {
-        let d_gather = sb
-            .d_gather_packed
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("TP > 1 missing SamplerBuffers::d_gather_packed"))?;
-        let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
-        ops_comm::all_gather(
-            c,
-            DevicePtr::from_buf(&sb.d_local_packed),
-            DeviceMutPtr::from_buf(d_gather),
-            (num_rows as usize) * SPARSE_TOPK_PACK_STRIDE,
-            OnecatDtype::ONECAT_DTYPE_INT32,
-            stream,
-        )?;
-        Ok(d_gather.as_ptr() as *const u32)
-    } else {
-        Ok(sb.d_local_packed.as_ptr() as *const u32)
-    }
+    gather_packed_topk(world_size, comm, sharded, sb, num_rows, stream)
 }
 
 fn read_standard_logprobs(

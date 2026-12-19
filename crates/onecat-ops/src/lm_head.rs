@@ -253,6 +253,26 @@ pub fn lm_head_int4_qpn4_topk_sm70(
     Ok(())
 }
 
+/// Packed top-64 per row for sampling: INT4 logits (left in `coarse_logits`) choose up to 256
+/// candidates and exact FP16 products rank them. The probe slot bounds every token left out.
+#[inline]
+pub fn lm_head_int4_qpn4_sampled_topk_sm70(
+    desc: &OnecatLmHeadQpnDesc,
+    coarse_logits: DeviceMutPtr,
+    out_packed: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_lm_head_int4_qpn4_sampled_topk_sm70(
+            desc,
+            coarse_logits.as_mut_ptr(),
+            out_packed.as_mut_ptr(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn lm_head_int8_qpn8_topk_sm70(
     desc: &OnecatLmHeadQpnDesc,

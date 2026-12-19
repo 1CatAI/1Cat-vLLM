@@ -461,7 +461,10 @@ impl MmapReadOnly {
     /// or non-Linux targets.
     pub fn sampled_residency(&self, samples: usize) -> (usize, usize) {
         const PAGE_SZ: usize = 4096;
-        if self.inner.anon_ram || samples == 0 || self.inner.len < PAGE_SZ || self.inner.ptr.is_null()
+        if self.inner.anon_ram
+            || samples == 0
+            || self.inner.len < PAGE_SZ
+            || self.inner.ptr.is_null()
         {
             return (samples, samples);
         }

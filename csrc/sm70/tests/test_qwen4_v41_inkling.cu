@@ -2454,6 +2454,69 @@ bool test_hc_up_mix_h2048_single_gpu(OnecatSession sess, OnecatStream stream) {
   return ok;
 }
 
+// The packed mHC step on 9..32 rows (one weight pass per 16 rows) must equal, bit for bit, the same
+// rows run 8 at a time, and the rows past `M` must stay untouched.
+bool test_hc_packed_rows_match_m8(OnecatSession sess, OnecatStream stream) {
+  constexpr int32_t kH = 2048, kHyper = 8192, kLora = 256, kMaxRows = 32;
+  std::mt19937 rng(6100u);
+  const auto random = [&](size_t n, float a) {
+    std::uniform_real_distribution<float> dist(-a, a);
+    std::vector<half> v(n);
+    for (half& x : v) x = f32_to_h(dist(rng));
+    return v;
+  };
+  const std::vector<half> h_down = random(size_t{kLora} * kHyper, 0.05f);
+  const std::vector<half> h_inj = random(size_t{4} * kHyper, 0.02f);
+  const std::vector<half> h_up = random(size_t{kHyper} * kLora, 0.15f);
+  const std::vector<half> h_x = random(size_t{kMaxRows} * kHyper, 0.5f);
+  DevBuf d_down(sess, h_down.size() * 2), d_inj(sess, h_inj.size() * 2);
+  DevBuf d_up(sess, h_up.size() * 2), d_x(sess, h_x.size() * 2);
+  DevBuf d_down_packed(sess, size_t{33} * 512 * 8 * 16 * 2);
+  DevBuf d_up_packed(sess, size_t{128} * 4 * 16 * 16 * 16 * 2);
+  CHECK_OK(copy_h2d(d_down.ptr, h_down, stream));
+  CHECK_OK(copy_h2d(d_inj.ptr, h_inj, stream));
+  CHECK_OK(copy_h2d(d_up.ptr, h_up, stream));
+  CHECK_OK(copy_h2d(d_x.ptr, h_x, stream));
+  CHECK_OK(onecat_hc_pack_m8_weights(d_down.ptr, d_inj.ptr, d_down_packed.ptr,
+                                     d_up.ptr, d_up_packed.ptr, stream));
+  DevBuf d_lora(sess, size_t{kMaxRows} * kLora * 2);
+  DevBuf d_gate(sess, size_t{kMaxRows} * 4 * 2);
+  DevBuf d_out(sess, size_t{kMaxRows} * kH * 2);
+
+  // Runs `rows` rows in calls of at most `step` rows and returns lora + inject + hidden.
+  const auto run = [&](int32_t rows, int32_t step, std::vector<half>& all) {
+    for (const DevBuf* b : {&d_lora, &d_gate, &d_out}) {
+      CHECK_OK(onecat_memset_async(b->ptr, 0, b->bytes, stream));
+    }
+    for (int32_t off = 0; off < rows; off += step) {
+      const int32_t m = std::min(step, rows - off);
+      const half* x = static_cast<const half*>(d_x.ptr) + size_t(off) * kHyper;
+      half* lora = static_cast<half*>(d_lora.ptr) + size_t(off) * kLora;
+      half* gate = static_cast<half*>(d_gate.ptr) + size_t(off) * 4;
+      half* out = static_cast<half*>(d_out.ptr) + size_t(off) * kH;
+      CHECK_OK(onecat_hc_down_silu_inj_m8_packed(x, d_down_packed.ptr, lora,
+                                                 gate, m, true, stream));
+      CHECK_OK(onecat_hc_up_mix_m8_packed(lora, d_up_packed.ptr, x, out, m,
+                                          stream));
+    }
+    all.clear();
+    for (const DevBuf* b : {&d_lora, &d_gate, &d_out}) {
+      std::vector<half> part(b->bytes / 2);
+      CHECK_OK(copy_d2h(part, b->ptr, stream));
+      all.insert(all.end(), part.begin(), part.end());
+    }
+    return true;
+  };
+  for (int32_t rows : {1, 8, 9, 12, 15, 16, 17, 24, 25, 32}) {
+    std::vector<half> whole, by_eight;
+    if (!run(rows, kMaxRows, whole) || !run(rows, 8, by_eight)) return false;
+    CHECK_COND(std::memcmp(whole.data(), by_eight.data(), whole.size() * 2) == 0,
+               "packed mHC rows differ from 8-row calls");
+  }
+  std::printf("  hc packed step, 1..32 rows == 8-row calls (bit-exact): OK\n");
+  return true;
+}
+
 bool test_hc_h2560_and_generic(OnecatSession sess, OnecatStream stream) {
   std::printf("\n=== Test 5: HyperConnection H=2560 (Flash-Next 48L), H=2048 & Generic ===\n");
   bool ok = true;
@@ -2464,6 +2527,7 @@ bool test_hc_h2560_and_generic(OnecatSession sess, OnecatStream stream) {
   ok &= run_hc_shape_case(sess, stream, 9, 4, 1536, false, 5005u);
   ok &= run_hc_shape_case(sess, stream, 9, 4, 1536, true, 5006u);
   ok &= test_hc_up_mix_h2048_single_gpu(sess, stream);
+  ok &= test_hc_packed_rows_match_m8(sess, stream);
   return ok;
 }
 

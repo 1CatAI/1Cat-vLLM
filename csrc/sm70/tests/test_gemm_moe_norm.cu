@@ -6200,6 +6200,140 @@ bool test_qpn4_lm_head_k2560_parity(OnecatSession sess, OnecatStream stream) {
   return true;
 }
 
+// The sampled Top-64 (INT4 shortlist, exact FP16 values) must list every token above the ceiling it
+// reports, and the vocabulary-split Top-64 must match a plain sort, ties and masked rows included.
+bool test_lm_head_sampled_topk_ceiling(OnecatSession sess, OnecatStream stream) {
+  constexpr int N = 124160, K = 512, kOff = 124160, kTop = 64, kStride = 2 * kTop + 2;
+  std::mt19937 rng(20261218);
+  std::normal_distribution<float> dist(0.0f, 0.12f);
+  std::vector<float> w(static_cast<size_t>(N) * K);
+  std::vector<half> h_w(w.size());
+  for (size_t i = 0; i < w.size(); ++i) {
+    h_w[i] = __float2half_rn(dist(rng));
+    w[i] = __half2float(h_w[i]);
+  }
+  DevBuf d_w(sess, h_w.size() * sizeof(half)), d_codes(sess, h_w.size() / 2),
+      d_scales(sess, static_cast<size_t>(K / 64) * N * sizeof(half));
+  CHECK_OK(onecat_memcpy_h2d_async(d_w.ptr, h_w.data(), h_w.size() * sizeof(half), stream));
+  CHECK_OK(onecat_int4_qpn4_quant_pack_fp16(d_w.ptr, d_codes.ptr, d_scales.ptr, N, K, stream));
+  int bad = 0;
+  for (int M : {1, 8, 9, 32}) {
+    // Rows lean on a few neighbouring tokens, as common words do, so one slice holds most winners.
+    std::vector<float> x(static_cast<size_t>(M) * K);
+    std::vector<half> h_x(x.size());
+    for (int r = 0; r < M; ++r) {
+      for (int c = 0; c < K; ++c) {
+        float v = 4.0f * dist(rng);
+        for (int j = 0; j < 40; ++j)
+          v += 0.12f * w[static_cast<size_t>((r * 3881 + j * 7) % N) * K + c];
+        h_x[static_cast<size_t>(r) * K + c] = __float2half_rn(v);
+        x[static_cast<size_t>(r) * K + c] = __half2float(h_x[static_cast<size_t>(r) * K + c]);
+      }
+    }
+    DevBuf d_x(sess, h_x.size() * sizeof(half)),
+        d_logits(sess, static_cast<size_t>(M) * N * sizeof(half)),
+        d_out(sess, static_cast<size_t>(M) * kStride * sizeof(uint32_t)),
+        d_temps(sess, M * sizeof(float));
+    CHECK_OK(onecat_memcpy_h2d_async(d_x.ptr, h_x.data(), h_x.size() * sizeof(half), stream));
+    OnecatLmHeadQpnDesc desc{};
+    desc.input = d_x.ptr;
+    desc.codes = d_codes.ptr;
+    desc.scales_f16 = d_scales.ptr;
+    desc.fp16_weight = d_w.ptr;
+    desc.m = M;
+    desc.n = N;
+    desc.k = K;
+    desc.vocab_offset = kOff;
+    CHECK_OK(onecat_lm_head_int4_qpn4_sampled_topk_sm70(&desc, d_logits.ptr, d_out.ptr, stream));
+    std::vector<uint32_t> got(static_cast<size_t>(M) * kStride);
+    CHECK_OK(onecat_memcpy_d2h_async(got.data(), d_out.ptr, got.size() * 4, stream));
+    CHECK_OK(onecat_session_sync(sess));
+    auto as_f32 = [](uint32_t u) {
+      float f;
+      std::memcpy(&f, &u, sizeof(f));
+      return f;
+    };
+    for (int r = 0; r < M; ++r) {
+      const uint32_t* row = got.data() + static_cast<size_t>(r) * kStride;
+      const float ceiling = as_f32(row[2 * kTop + 1]);
+      std::vector<char> listed(N, 0);
+      std::vector<float> ref(N);
+      for (int n = 0; n < N; ++n) {
+        const float *a = x.data() + static_cast<size_t>(r) * K,
+                    *b = w.data() + static_cast<size_t>(n) * K;
+        float lanes[8] = {};
+        for (int c = 0; c < K; c += 8)
+          for (int l = 0; l < 8; ++l) lanes[l] += a[c + l] * b[c + l];
+        for (float l : lanes) ref[n] += l;
+      }
+      for (int i = 0; i < kTop; ++i) {
+        const float v = as_f32(row[i]);
+        const int n = static_cast<int>(row[kTop + i]) - kOff;
+        if (n < 0 || n >= N || listed[n] || std::fabs(v - ref[n]) > 0.02f ||
+            (i > 0 && v > as_f32(row[i - 1]))) {
+          ++bad;
+          continue;
+        }
+        listed[n] = 1;
+      }
+      if (!std::isfinite(ceiling) || !(as_f32(row[0]) > ceiling)) ++bad;
+      for (int n = 0; n < N; ++n)
+        if (!listed[n] && ref[n] > std::max(ceiling, as_f32(row[kTop - 1])) + 0.02f) ++bad;
+    }
+
+    // Plain Top-64 over logits full of ties; the last row keeps only five tokens.
+    std::vector<half> h_l(static_cast<size_t>(M) * N);
+    for (auto& v : h_l) v = __float2half_rn(std::round(dist(rng) * 64.0f) * 0.25f);
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    if (M > 1)
+      for (int n = 0; n < N; ++n)
+        if (n % 24832 != 11) h_l[static_cast<size_t>(M - 1) * N + n] = __float2half_rn(neg_inf);
+    const std::vector<float> temps(M, 1.0f);
+    CHECK_OK(onecat_memcpy_h2d_async(d_logits.ptr, h_l.data(), h_l.size() * sizeof(half), stream));
+    CHECK_OK(onecat_memcpy_h2d_async(d_temps.ptr, temps.data(), M * sizeof(float), stream));
+    OnecatLocalTopkDesc ld{};
+    ld.logits = d_logits.ptr;
+    ld.temperatures = static_cast<float*>(d_temps.ptr);
+    ld.out_packed = static_cast<uint32_t*>(d_out.ptr);
+    ld.num_rows = M;
+    ld.local_vocab_size = N;
+    ld.vocab_offset = kOff;
+    ld.k = kTop;
+    ld.rows_per_seq = 1;
+    CHECK_OK(onecat_local_topk_fp16(&ld, stream));
+    CHECK_OK(onecat_memcpy_d2h_async(got.data(), d_out.ptr, got.size() * 4, stream));
+    CHECK_OK(onecat_session_sync(sess));
+    for (int r = 0; r < M; ++r) {
+      std::vector<std::pair<float, int>> all;
+      double sum = 0.0;
+      for (int n = 0; n < N; ++n) {
+        const float v = __half2float(h_l[static_cast<size_t>(r) * N + n]);
+        if (!std::isfinite(v)) continue;
+        all.push_back({-v, n + kOff});
+        sum += std::exp(static_cast<double>(v));
+      }
+      std::sort(all.begin(), all.end());
+      const uint32_t* row = got.data() + static_cast<size_t>(r) * kStride;
+      for (int i = 0; i < kTop; ++i) {
+        if (i >= static_cast<int>(all.size())) {
+          if (std::isfinite(as_f32(row[i]))) ++bad;
+        } else if (as_f32(row[i]) != -all[i].first ||
+                   static_cast<int>(row[kTop + i]) != all[i].second) {
+          ++bad;
+        }
+      }
+      if (std::fabs(as_f32(row[2 * kTop]) - std::log(sum)) > 1e-3) ++bad;
+    }
+  }
+  if (bad != 0) {
+    std::fprintf(stderr, "  [FAIL] sampled Top-64 / split Top-64: %d mismatches\n", bad);
+    ++g_failures;
+    return false;
+  }
+  std::printf("  [PASS] sampled Top-64 ceiling and split Top-64 (M=1/8/9/32, N=%d)\n", N);
+  return true;
+}
+
 bool test_int4_qpn4_lm_head_last_tile_certify(OnecatSession sess,
                                               OnecatStream stream) {
   // Regression test for RowGroups=2 (9 <= M <= 16) last-tile SMEM race in
@@ -6321,6 +6455,7 @@ int main() {
   test_moe_geglu_and_lora_bgmv(sess, stream);
   test_mini_pd_concurrent_bss_isolation(sess, stream);
   test_qpn4_lm_head_k2560_parity(sess, stream);
+  test_lm_head_sampled_topk_ceiling(sess, stream);
   {
     // Verify onecat_hc_stream_mean_fp16 on both vec8 (hc=4, H=2560) & generic (hc=3, H=257).
     std::mt19937 rng(737);

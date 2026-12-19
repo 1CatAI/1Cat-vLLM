@@ -4,6 +4,7 @@
 
 use onecat_ops::DeviceInfo;
 
+use crate::SPEC_VERIFY_K_CEIL;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::config::EngineConfig;
@@ -65,9 +66,21 @@ pub(crate) fn evaluate_qwen4_single(
         0
     };
     let spec_rbuf_nmax = spec_max_batch.max(1);
+    // Stage 2 (wide verification): the 16-token verify ceiling only applies when the wide
+    // suffix tier can actually run — CUDA Graphs on, Track B dynamic-K, and a DFlash2-style
+    // spec engine (the only family that accepts host-proposed drafts). Otherwise step capacity
+    // and the coupled GDN slot pool reserve exactly the model drafter's own width. (The
+    // 3-in-1 replay buffers below are the exception: the kernel's rollback-buffer stride is a
+    // fixed `kGdnVerifyTMax` layout constant, so they are always sized for the ceiling.)
+    let wide_verify = config.enable_cudagraph && config.spec_dynamic && has_dflash2;
+    let verify_width = if wide_verify {
+        mtp_steps.max(SPEC_VERIFY_K_CEIL) + 1
+    } else {
+        mtp_steps + 1
+    };
     let max_step_tokens = prefill_chunk
         .max(max_batch)
-        .max(spec_max_batch * (mtp_steps + 1))
+        .max(spec_max_batch * verify_width)
         .max(256);
 
     let gdn_k_local = model_cfg.linear_num_key_heads / tp;
@@ -83,12 +96,15 @@ pub(crate) fn evaluate_qwen4_single(
         && model_cfg.linear_key_head_dim == 128
         && model_cfg.linear_value_head_dim == 128
         && model_cfg.linear_conv_kernel_dim == 4
-        && mtp_steps < 8
+        && mtp_steps < SPEC_VERIFY_K_CEIL + 1
         && spec_rbuf_nmax * gdn_v_local <= 4096;
     let replay_bytes: u64 = if replay_eligible {
-        let rbuf_layer =
-            2 * spec_rbuf_nmax * 8 * (gdn_k_local * 128 + gdn_v_local * 128 + gdn_v_local * 2) * 4;
-        let chist_layer = 2 * spec_rbuf_nmax * 8 * gdn_qkv_local * 2;
+        let rbuf_layer = 2
+            * spec_rbuf_nmax
+            * (SPEC_VERIFY_K_CEIL + 1)
+            * (gdn_k_local * 128 + gdn_v_local * 128 + gdn_v_local * 2)
+            * 4;
+        let chist_layer = 2 * spec_rbuf_nmax * (SPEC_VERIFY_K_CEIL + 1) * gdn_qkv_local * 2;
         (num_gdn_layers as u64).saturating_mul((rbuf_layer + chist_layer) as u64)
     } else {
         0
@@ -96,7 +112,7 @@ pub(crate) fn evaluate_qwen4_single(
     let phys_gdn_no_lane = if replay_eligible || mtp_steps == 0 {
         max_batch + 4
     } else {
-        max_batch + 4 + spec_max_batch * (mtp_steps + 1)
+        max_batch + 4 + spec_max_batch * verify_width
     };
     let base_gdn_no_lane =
         ((phys_gdn_no_lane + 1) as u64).saturating_mul(gdn_slot_bytes) + replay_bytes;

@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use onecat_plan::SPEC_VERIFY_K_CEIL;
+
 use super::spec_cost::{MAX_K, RoundCosts, Shape};
 
 const INIT_ACCEPT_EMA: f32 = 0.80;
@@ -115,7 +117,9 @@ impl AdaptiveSpecController {
             }
             let mut clean: Vec<usize> = ks
                 .into_iter()
-                .filter(|&k| (1..=self.max_k).contains(&k))
+                // Stage 2 (wide verification): captured tiers may include widths beyond the
+                // model drafter's `max_k` (suffix-drafted rounds verify up to the ceiling).
+                .filter(|&k| (1..=self.max_k.max(SPEC_VERIFY_K_CEIL)).contains(&k))
                 .collect();
             clean.sort_unstable_by(|a, b| b.cmp(a));
             clean.dedup();

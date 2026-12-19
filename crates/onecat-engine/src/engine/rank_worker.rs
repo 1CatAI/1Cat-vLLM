@@ -7,10 +7,7 @@ use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use anyhow::Result;
 use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{
-    ForwardOutcome, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
-    StepCancelContext, StepInput, spec_graph_key,
-};
+use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
@@ -19,11 +16,12 @@ use tracing::info;
 use crate::request::TokenLogprobInfo;
 
 use super::rank_worker_init::{
-    ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
-    query_used_vram, rank_worker_init,
+    ActiveRankState, RankCtx, capture_decode_bucket_lockstep, query_used_vram, rank_worker_init,
 };
+use super::rank_worker_spec::ensure_spec_graphs;
 use super::sampler::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
+    execute_sampled_topk_rejection, execute_sparse_spec_rejection,
+    execute_sparse_spec_rejection_masked, sample_standard_step,
 };
 use super::submit::build_ngram_seed_step;
 use super::types::{
@@ -382,42 +380,8 @@ fn execute_rank_mtp_round(
 
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
-    let k_graph_eligible = (1..=max_k).contains(&k) && st.spec_capture_widths.contains(&k);
-    if k_graph_eligible
-        && let Some(bucket) = dispatch.bucket
-        && ctx.plan.enable_cudagraph
-        && !st.captured_mtp_tiers.contains(&(bucket, k))
-        && !st.failed_mtp_tiers.contains(&(bucket, k))
-    {
-        let ok = capture_mtp_bucket_lockstep(
-            ctx,
-            st.runner.as_mut(),
-            &st.graph_cache,
-            bucket,
-            k,
-            max_k,
-            false,
-            stream,
-        )?;
-        if ok {
-            st.captured_mtp_tiers.insert((bucket, k));
-        } else {
-            st.failed_mtp_tiers.insert((bucket, k));
-        }
-    }
-    let effective_bucket = dispatch.bucket.filter(|&bucket| {
-        k_graph_eligible
-            && st.captured_mtp_tiers.contains(&(bucket, k))
-            && st
-                .graph_cache
-                .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k))
-            && st
-                .graph_cache
-                .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k))
-            && st
-                .graph_cache
-                .has(spec_graph_key(MTP_SYNC_GRAPH_BASE, bucket, k, max_k))
-    });
+    let is_ext = !dispatch.round.external_drafts.is_empty();
+    let effective_bucket = ensure_spec_graphs(ctx, st, k, is_ext, dispatch.bucket, max_k, stream)?;
     let want_timing = ctx.rank == 0 && dispatch.record_gpu_timing;
     st.runner.set_spec_gpu_timing(want_timing);
     if want_timing {
@@ -449,7 +413,32 @@ fn execute_rank_mtp_round(
     }
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
     let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
-    let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
+    let mut sampled = None;
+    if dispatch.round.sampled_topk_only {
+        let packed = st.sampler_bufs.local_packed();
+        if st.runner.sampled_topk(n_seqs * k1, packed, stream)? {
+            sampled = execute_sampled_topk_rejection(
+                ctx.rank,
+                ctx.world_size,
+                ctx.comm.as_ref(),
+                sharded,
+                &st.sampler_bufs,
+                &drafts,
+                &dispatch.sampling,
+                n_seqs,
+                k1,
+                &dispatch.seeds,
+                stream,
+            )?;
+        }
+        if sampled.is_none() {
+            st.runner
+                .materialize_round_logits(&ctx.sess, n_seqs * k1, stream)?;
+        }
+    }
+    let (counts, accepted_tokens, logprobs) = if let Some(out) = sampled {
+        out
+    } else if dispatch.token_masks.is_empty() {
         execute_sparse_spec_rejection(
             &ctx.sess,
             ctx.rank,

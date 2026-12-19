@@ -57,6 +57,14 @@ pub(super) fn init_ple_state(
     total_gdn_slots: usize,
     stream: OnecatStream,
 ) -> Result<Option<(Arc<PleShared>, PleScratch)>> {
+    if std::env::var("ONECAT_DISABLE_NATIVE_PLE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        if rank == 0 {
+            info!("native Qwen4 Layer-1 PLE disabled via ONECAT_DISABLE_NATIVE_PLE=1 (0 RAM PLE)");
+        }
+        return Ok(None);
+    }
     // Dynamic PLE discovery across all layers (RAM-mmappable ple_ngram_fp8.bin -> zero VRAM!)
     let mut found_meta = None;
     for li in 0..num_layers.max(2) {

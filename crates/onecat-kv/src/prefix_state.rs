@@ -267,27 +267,42 @@ impl HybridPrefixCache {
     }
 
     /// Allocates a free GDN checkpoint slot with tier-aware eviction priority:
-    /// - `Endpoint`: uses free slots, then evicts LRU unpinned `Periodic` GDN slots, then LRU
-    ///   unpinned `Endpoint` GDN slots.
-    /// - `Periodic`: uses free slots, or evicts an older unpinned `Periodic` GDN slot, and
-    ///   never evicts an `Endpoint` slot.
+    /// - `Endpoint`: uses free slots, then evicts LRU unpinned `Periodic` GDN slots above
+    ///   [`Self::periodic_reserve`], then LRU unpinned `Endpoint` GDN slots, then any unpinned one.
+    /// - `Periodic`: uses free slots, or evicts an older unpinned `Periodic` GDN slot; it evicts an
+    ///   LRU `Endpoint` only while fewer than `periodic_reserve` periodic checkpoints exist.
     pub fn alloc_checkpoint_slot_with_tier(&mut self, tier: CheckpointTier) -> Option<i32> {
         if let Some(slot) = self.free_gdn_slots.pop_front() {
             return Some(slot);
         }
-        if self
-            .evict_one_lru(|_, e| {
-                e.tier == CheckpointTier::Periodic && matches!(e.state, HybridStateKind::GdnSlot(_))
+        let (periodic, reserve) = (self.periodic_count(), self.periodic_reserve());
+        let victims: &[CheckpointTier] = match tier {
+            CheckpointTier::Endpoint if periodic > reserve || reserve == 0 => {
+                &[CheckpointTier::Periodic, CheckpointTier::Endpoint]
+            }
+            CheckpointTier::Endpoint => &[CheckpointTier::Endpoint, CheckpointTier::Periodic],
+            CheckpointTier::Periodic if periodic < reserve => {
+                &[CheckpointTier::Endpoint, CheckpointTier::Periodic]
+            }
+            CheckpointTier::Periodic => &[CheckpointTier::Periodic],
+        };
+        victims.iter().find_map(|&victim| {
+            self.evict_one_lru(|_, e| {
+                e.tier == victim && matches!(e.state, HybridStateKind::GdnSlot(_))
             })
-            .is_some()
-        {
-            return self.free_gdn_slots.pop_front();
-        }
-        if tier == CheckpointTier::Periodic {
-            return None;
-        }
-        self.evict_one_lru(|_, e| matches!(e.state, HybridStateKind::GdnSlot(_)))?;
+        })?;
         self.free_gdn_slots.pop_front()
+    }
+
+    /// Slots that stay available to interior periodic checkpoints once the pool is full of prompt
+    /// endpoints; without them a busy pool never keeps a mid-prompt state. Small pools reserve none.
+    #[inline]
+    pub fn periodic_reserve(&self) -> usize {
+        if self.gdn_slot_capacity < 64 {
+            0
+        } else {
+            (self.gdn_slot_capacity / 8).min(128)
+        }
     }
 
     /// Returns an unused GDN checkpoint slot back to the checkpoint free-list.

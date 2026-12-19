@@ -69,7 +69,7 @@ pub struct EngineStats {
     pub avg_queue_wait_ms: f64,
     pub mtp_steps: usize,
     pub mtp_rounds: u64,
-    pub spec_cost_samples_by_k: [u64; 7],
+    pub spec_cost_samples_by_k: [u64; 15], // must equal scheduler MAX_K (SPEC_VERIFY_K_CEIL); tuple-assigned from policy_counts()
     pub spec_cost_overrides: u64,
     pub prefill_yields: u64,
     pub mtp_accepted_tokens: u64,
@@ -509,10 +509,11 @@ pub(super) struct RankInitReport {
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) supports_embeddings: bool,
+    pub(super) accepts_external_drafts: bool,
 }
 
 /// Intersects per-bucket captured speculative widths across all TP ranks (sorted ascending by
-/// bucket, descending by `k`). Returns empty when MTP is inactive or no rank captured graphs.
+/// bucket, descending by `k`; up to the Stage 2 wide-suffix ceiling). Empty without MTP graphs.
 pub(super) fn intersect_captured_spec_ks(
     reports: &[RankInitReport],
     active_mtp_steps: usize,
@@ -529,7 +530,7 @@ pub(super) fn intersect_captured_spec_ks(
             .iter()
             .copied()
             .filter(|&k| {
-                (1..=active_mtp_steps).contains(&k)
+                (1..=active_mtp_steps.max(onecat_plan::SPEC_VERIFY_K_CEIL)).contains(&k)
                     && reports[1..].iter().all(|rep| {
                         rep.captured_spec_ks
                             .iter()
@@ -568,6 +569,7 @@ pub(crate) struct SharedState {
     pub(super) spec_gpu_timing_enabled: AtomicBool,
     pub(super) spec_gpu_samples: Mutex<Vec<SpecGpuTimingSample>>,
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
+    pub(super) suffix: super::suffix_control::SuffixSwitch,
     /// Live RadixCache block-hash digest snapshot shared across runtime & serving layers.
     #[allow(dead_code)]
     pub radix_digest_hashes: Arc<RwLock<Vec<u64>>>,
@@ -599,6 +601,7 @@ impl SharedState {
             spec_gpu_timing_enabled: AtomicBool::new(false),
             spec_gpu_samples: Mutex::new(Vec::new()),
             spec_round_samples: Mutex::new(Vec::new()),
+            suffix: Default::default(),
             radix_digest_hashes: Arc::new(RwLock::new(Vec::new())),
         }
     }

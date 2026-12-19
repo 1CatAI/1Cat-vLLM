@@ -273,6 +273,11 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Opt-in model-free suffix drafts: when every greedy sequence in a speculative round
+        /// repeats an earlier span (its own context or recent outputs), verify that span's
+        /// continuation instead of running the DFlash2 drafter. Output is unchanged.
+        #[arg(long)]
+        spec_suffix: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]
@@ -309,6 +314,12 @@ pub(crate) enum Commands {
         dflash2_dir: Option<PathBuf>,
         #[arg(long)]
         dspark_dir: Option<PathBuf>,
+        /// Optional foreign DeepSeek-V4.1 Engram sidecar dir (engram_hash.safetensors + engram-{01,14}.rows + tokenizer.json).
+        #[arg(long)]
+        foreign_engram_dir: Option<PathBuf>,
+        /// Optional trained foreign Engram adapter safetensors for Qwen4-MoE (Layer 1 / Layer 14).
+        #[arg(long)]
+        foreign_engram_adapter: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
         #[arg(long)]
@@ -357,6 +368,11 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Opt-in model-free suffix drafts: when every greedy sequence in a speculative round
+        /// repeats an earlier span (its own context or recent outputs), verify that span's
+        /// continuation instead of running the DFlash2 drafter. Output is unchanged.
+        #[arg(long)]
+        spec_suffix: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]

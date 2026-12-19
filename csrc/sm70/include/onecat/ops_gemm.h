@@ -398,6 +398,14 @@ OnecatStatus onecat_lm_head_int4_qpn4_topk_sm70(
 OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
     const OnecatLmHeadQpnDesc* desc, int32_t top_k, OnecatStream stream);
 
+// Top-64 of each row for sampling, packed as onecat_local_topk_fp16 packs k = 64: INT4 logits (left
+// in `coarse_logits`, [m, n] FP16) choose up to 256 candidates and exact FP16-weight products rank them.
+// The probe slot holds a ceiling for the logits of all tokens left out: a sampler that only uses
+// tokens above every shard's ceiling sees exactly what full FP16 logits would give it. m <= 32.
+OnecatStatus onecat_lm_head_int4_qpn4_sampled_topk_sm70(
+    const OnecatLmHeadQpnDesc* desc, void* coarse_logits, void* out_packed,
+    OnecatStream stream);
+
 // ---- Wave-F1 Unified WNA16 (AWQ / GPTQ / W4A16 / W8A16) ----
 typedef struct OnecatGemmWna16Desc {
   const void* input;    // [M, K] FP16

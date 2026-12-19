@@ -2222,7 +2222,8 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
                               const std::vector<int32_t>& tc_lens,
                               float v_scale, float s_scale, float rms_eps,
                               bool check_out_k16,
-                              bool compare_null_f16_degrades, uint32_t seed) {
+                              bool compare_null_f16_degrades, uint32_t seed,
+                              int32_t r1_per_seq = 6) {
   const int32_t num_seqs = static_cast<int32_t>(r0_lens.size());
   const int32_t num_k_heads = 2;
   const int32_t num_v_heads = 8;
@@ -2235,8 +2236,9 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
   const int32_t qkv_dim = 2 * q_dim + total_v;
   const int32_t num_slots = num_seqs + 2;
   const int32_t rbuf_nmax = num_seqs;
-  constexpr int32_t kTMax = 8;
-  constexpr int32_t kR1PerSeq = 6;
+  // Rollback/conv-history stride: mirrors `kGdnVerifyTMax` in gdn_verify.cu (Stage 2: 16).
+  constexpr int32_t kTMax = 16;
+  const int32_t kR1PerSeq = r1_per_seq;
 
   bool any_r0 = false;
   for (int32_t r : r0_lens) {
@@ -2687,6 +2689,35 @@ bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
                                 {0, 1, 2, 3, 5, 1, 2, 3},
                                 {4, 5, 3, 4, 5, 2, 3, 4}, 1e-4f, 5e-5f, 1e-13f,
                                 false, true, 9703u)) {
+    return false;
+  }
+
+  // 5. Stage 2 wide verification: 16-token rounds, replaying up to 15 accepted tokens.
+  if (!run_gdn_verify_3in1_case(sess, st, "wide VStrips=2 seq=4 R0={0,7,12,15} Tc<=16",
+                                {0, 7, 12, 15}, {16, 9, 16, 13}, 0.4f, 0.15f, 1e-6f,
+                                true, false, 9801u, 16)) {
+    return false;
+  }
+  if (!run_gdn_verify_3in1_case(sess, st, "wide VStrips=4 seq=8 R0={1,16,3,8,..}",
+                                {1, 16, 3, 8, 0, 11, 15, 5},
+                                {16, 16, 7, 12, 16, 1, 16, 9}, 0.4f, 0.15f, 1e-6f,
+                                false, false, 9802u, 16)) {
+    return false;
+  }
+  // 1-wave kernel variants (total_heads 8 -> 416t 32-lane, 16 -> 512t 16-lane).
+  if (!run_gdn_verify_3in1_case(sess, st, "wide 1wave-416 seq=1 R0=12 Tc=16",
+                                {12}, {16}, 0.4f, 0.15f, 1e-6f, true, false,
+                                9803u, 16)) {
+    return false;
+  }
+  if (!run_gdn_verify_3in1_case(sess, st, "wide 1wave-512 seq=2 R0={15,9}",
+                                {15, 9}, {16, 14}, 0.4f, 0.15f, -1e-6f, true,
+                                false, 9804u, 16)) {
+    return false;
+  }
+  if (!run_gdn_verify_3in1_case(sess, st, "wide 1wave-512 seq=2 R0={16,0}",
+                                {16, 0}, {11, 16}, 0.4f, 0.15f, 1e-6f, false,
+                                false, 9805u, 16)) {
     return false;
   }
   return true;

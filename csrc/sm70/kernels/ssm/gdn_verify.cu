@@ -2,7 +2,7 @@
 // 1Cat-vLLM 2.0.0 — L2 SSM/GDN: 3-in-1 Fused Verify + Deferred Replay + RMSNorm.
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
-#include "gdn_common.cuh"
+#include "gdn_verify_common.cuh"
 
 namespace {
 
@@ -14,229 +14,6 @@ namespace {
 //  recurrence, strided QKVZ/BA direct read, deferred rbuf+conv_hist writes,
 //  and inline out_k16 twin for out_proj. Zero Torch, zero getenv, lmem == 0.)
 // ============================================================================
-
-constexpr int32_t kGdnVerifyTMax = 8;
-constexpr int32_t kGdnVerifyMaxHeads = 4096;
-
-__device__ unsigned g_gdn_verify_norm_done[kGdnVerifyMaxHeads];
-__device__ unsigned g_gdn_verify_conv_done[kGdnVerifyMaxHeads];
-
-__device__ __forceinline__ void gdn_prefetch_l2(const void* addr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("prefetch.global.L2 [%0];" ::"l"(addr));
-#else
-  (void)addr;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_half2(__half* ptr, half2 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  const uint32_t bits = *reinterpret_cast<const uint32_t*>(&val);
-  asm volatile("st.global.cg.u32 [%0], %1;" ::"l"(ptr), "r"(bits) : "memory");
-#else
-  *reinterpret_cast<half2*>(ptr) = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_half(__half* ptr, __half val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  const uint16_t bits = __half_as_ushort(val);
-  asm volatile("st.global.cg.u16 [%0], %1;" ::"l"(ptr), "h"(bits) : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_f32(float* ptr, float val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cg.f32 [%0], %1;" ::"l"(ptr), "f"(val) : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_f2(float2* ptr, float2 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cg.v2.f32 [%0], {%1, %2};" ::"l"(ptr), "f"(val.x),
-               "f"(val.y)
-               : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcs_f4(float4* ptr, float4 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(ptr),
-               "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w)
-               : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcs_f2(float2* ptr, float2 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};" ::"l"(ptr), "f"(val.x),
-               "f"(val.y)
-               : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ unsigned gdn_atomic_add_acq_rel_gpu(unsigned* addr,
-                                                               unsigned val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  unsigned prev;
-  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-               : "=r"(prev)
-               : "l"(addr), "r"(val)
-               : "memory");
-  return prev;
-#else
-  return atomicAdd(addr, val);
-#endif
-}
-
-__device__ __forceinline__ int64_t gdn_verify_rbuf_seq_floats(int32_t H,
-                                                              int32_t HV) {
-  return static_cast<int64_t>(kGdnVerifyTMax) * (H * 128 + HV * 128 + HV * 2);
-}
-
-struct GdnVerify2StepSmem {
-  alignas(16) float q[kGdnVerifyTMax][128];
-  alignas(16) float k[kGdnVerifyTMax][128];
-  alignas(16) float rk[kGdnVerifyTMax][128];
-  alignas(16) float v[kGdnVerifyTMax][16];
-  alignas(16) float rv[kGdnVerifyTMax][16];
-  alignas(16) __half vseq[3 + kGdnVerifyTMax][16];
-  alignas(16) __half vw[4][16];
-  float vb[16];
-  float2 gb[kGdnVerifyTMax];
-  float2 rgb[kGdnVerifyTMax];
-  float kq[kGdnVerifyTMax];
-  float* cur_rb;
-  const float* prv_rb;
-  __half* cur_ch;
-  const __half* prv_ch;
-  __half* cs_base;
-};
-
-struct GdnVerify512Smem {
-  alignas(16) float q[kGdnVerifyTMax][128];
-  alignas(16) float k[kGdnVerifyTMax][128];
-  alignas(16) float rk[kGdnVerifyTMax][128];
-  alignas(16) float v[kGdnVerifyTMax][32];
-  alignas(16) float rv[kGdnVerifyTMax][32];
-  alignas(16) float o[kGdnVerifyTMax][32];
-  float2 gb[kGdnVerifyTMax];
-  float2 rgb[kGdnVerifyTMax];
-  float kq[kGdnVerifyTMax];
-  float rc10[4];
-  float* cur_rb;
-};
-
-__device__ __forceinline__ float gdn_dot8(float4 a0, float4 a1, float4 b0,
-                                          float4 b1) {
-  return fmaf(a0.x, b0.x,
-              fmaf(a0.y, b0.y, fmaf(a0.z, b0.z, a0.w * b0.w))) +
-         fmaf(a1.x, b1.x,
-              fmaf(a1.y, b1.y, fmaf(a1.z, b1.z, a1.w * b1.w)));
-}
-
-__device__ __forceinline__ void gdn_upd_f4_2step(float4& s, float g01, float w0,
-                                                 float4 k0, float u1,
-                                                 float4 k1) {
-  s.x = fmaf(u1, k1.x, fmaf(w0, k0.x, g01 * s.x));
-  s.y = fmaf(u1, k1.y, fmaf(w0, k0.y, g01 * s.y));
-  s.z = fmaf(u1, k1.z, fmaf(w0, k0.z, g01 * s.z));
-  s.w = fmaf(u1, k1.w, fmaf(w0, k0.w, g01 * s.w));
-}
-
-__device__ __forceinline__ void gdn_upd_f4_1step(float4& s, float g, float u,
-                                                 float4 k) {
-  s.x = fmaf(u, k.x, g * s.x);
-  s.y = fmaf(u, k.y, g * s.y);
-  s.z = fmaf(u, k.z, g * s.z);
-  s.w = fmaf(u, k.w, g * s.w);
-}
-
-__device__ __forceinline__ void gdn_verify_fused_norm_epilogue(
-    __half* __restrict__ output, __half* __restrict__ out_k16,
-    const float* __restrict__ o_f32_scratch,
-    const __half* __restrict__ z_ptr, const __half* __restrict__ norm_weight,
-    int32_t bos, int32_t Tc, int32_t hv, int32_t num_v_heads,
-    int32_t total_tokens, int32_t z_row_stride, float rms_eps, bool gemma_norm,
-    int32_t warp, int32_t lane) {
-  if (warp >= Tc) {
-    return;
-  }
-  const uint2 wv =
-      __ldg(reinterpret_cast<const uint2*>(norm_weight + lane * 4));
-  const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
-  const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
-  const float bias = gemma_norm ? 1.0f : 0.0f;
-  const float nw0 = w01.x + bias;
-  const float nw1 = w01.y + bias;
-  const float nw2 = w23.x + bias;
-  const float nw3 = w23.y + bias;
-
-  const int32_t tok = bos + warp;
-  const int64_t o_off =
-      (static_cast<int64_t>(tok) * num_v_heads + hv) * 128 + lane * 4;
-  const int64_t z_off = static_cast<int64_t>(tok) * z_row_stride +
-                        static_cast<int64_t>(hv) * 128 + lane * 4;
-  float2 x01, x23;
-  if (o_f32_scratch != nullptr) {
-    const float4 xf =
-        __ldcg(reinterpret_cast<const float4*>(o_f32_scratch + o_off));
-    x01 = make_float2(xf.x, xf.y);
-    x23 = make_float2(xf.z, xf.w);
-  } else {
-    const uint2 xv = __ldcg(reinterpret_cast<const uint2*>(output + o_off));
-    x01 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
-    x23 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
-  }
-  const uint2 zv = __ldg(reinterpret_cast<const uint2*>(z_ptr + z_off));
-  const float2 z01 = __half22float2(*reinterpret_cast<const half2*>(&zv.x));
-  const float2 z23 = __half22float2(*reinterpret_cast<const half2*>(&zv.y));
-
-  float sq = fmaf(x01.x, x01.x,
-                  fmaf(x01.y, x01.y, fmaf(x23.x, x23.x, x23.y * x23.y)));
-  sq = warp_reduce_sum(sq);
-  const bool is_sigmoid = (rms_eps < 0.0f);
-  const float eps_abs = is_sigmoid ? -rms_eps : rms_eps;
-  const float rstd = rsqrtf(fmaf(sq, 1.0f / 128.0f, eps_abs));
-
-  const float g0 =
-      is_sigmoid ? (1.0f / (1.0f + __expf(-z01.x))) : silu_f32(z01.x);
-  const float g1 =
-      is_sigmoid ? (1.0f / (1.0f + __expf(-z01.y))) : silu_f32(z01.y);
-  const float g2 =
-      is_sigmoid ? (1.0f / (1.0f + __expf(-z23.x))) : silu_f32(z23.x);
-  const float g3 =
-      is_sigmoid ? (1.0f / (1.0f + __expf(-z23.y))) : silu_f32(z23.y);
-  const float y0 = (x01.x * rstd) * nw0 * g0;
-  const float y1 = (x01.y * rstd) * nw1 * g1;
-  const float y2 = (x23.x * rstd) * nw2 * g2;
-  const float y3 = (x23.y * rstd) * nw3 * g3;
-
-  const half2 o01 = __floats2half2_rn(y0, y1);
-  const half2 o23 = __floats2half2_rn(y2, y3);
-  const uint2 ov = make_uint2(*reinterpret_cast<const uint32_t*>(&o01),
-                              *reinterpret_cast<const uint32_t*>(&o23));
-  *reinterpret_cast<uint2*>(output + o_off) = ov;
-
-  if (out_k16 != nullptr) {
-    // [K/16, total_tokens, 16]: col = hv*128 + lane*4 -> grp = hv*8 + (lane>>2)
-    const int64_t grp = static_cast<int64_t>(hv) * 8 + (lane >> 2);
-    const int64_t k16_off =
-        (grp * static_cast<int64_t>(total_tokens) + tok) * 16 +
-        ((lane & 3) * 4);
-    *reinterpret_cast<uint2*>(out_k16 + k16_off) = ov;
-  }
-}
 
 // 3-in-1 Fused GDN Verify Kernel (Volta SM70 [V=128, K=128], 2-Step 16-Lane):
 //   Absorbs v1.6.1 gdn_verify_sm70.cu USE_2STEP_16LANE + V-strip batching:
@@ -274,6 +51,9 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
   const int32_t hw = lane >> 4;
   const int32_t l16 = lane & 15;
   const int32_t v_base0 = static_cast<int32_t>(blockIdx.x) * (VStrips * 16);
+  // 256 threads = 8 warps; per-token work strides over warps so Tc/R0 may reach
+  // kGdnVerifyTMax (Stage 2 wide verification: 16).
+  constexpr int32_t kNumWarps = 8;
   const int32_t my_v_local = warp * 2 + hw;
 
   const int32_t n = static_cast<int32_t>(blockIdx.y) / num_v_heads;
@@ -295,20 +75,22 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
   const int32_t rmap_n = __ldg(rmap + n);
   const int32_t rs = rmap_n >> 1;
   if (slot0 < 0 || slot0 >= num_slots || rmap_n < 0 || rs >= rbuf_nmax) {
-    if (Tc > 0 && output != nullptr && warp < Tc && lane < 16) {
-      const int32_t tok = bos + warp;
-      const __half zh = __float2half_rn(0.0f);
+    if (Tc > 0 && output != nullptr && lane < 16) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const int32_t tok = bos + tw;
+        const __half zh = __float2half_rn(0.0f);
 #pragma unroll
-      for (int32_t s = 0; s < VStrips; ++s) {
-        const int32_t vb = v_base0 + s * 16;
-        output[(static_cast<int64_t>(tok) * num_v_heads + hv) * 128 + vb +
-               lane] = zh;
-        if (out_k16 != nullptr) {
-          const int64_t grp =
-              static_cast<int64_t>(hv) * 8 +
-              static_cast<int64_t>(blockIdx.x) * VStrips + s;
-          out_k16[(grp * static_cast<int64_t>(num_tokens) + tok) * 16 + lane] =
-              zh;
+        for (int32_t s = 0; s < VStrips; ++s) {
+          const int32_t vb = v_base0 + s * 16;
+          output[(static_cast<int64_t>(tok) * num_v_heads + hv) * 128 + vb +
+                 lane] = zh;
+          if (out_k16 != nullptr) {
+            const int64_t grp =
+                static_cast<int64_t>(hv) * 8 +
+                static_cast<int64_t>(blockIdx.x) * VStrips + s;
+            out_k16[(grp * static_cast<int64_t>(num_tokens) + tok) * 16 + lane] =
+                zh;
+          }
         }
       }
     }
@@ -325,9 +107,11 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
   float4 st1 = __ldcs(reinterpret_cast<const float4*>(st_row) + 16 + l16);
 
   if (blockIdx.x == 0 && Tc > 0 && z_ptr != nullptr) {
-    if (warp < Tc && (lane & 3) == 0) {
-      gdn_prefetch_l2(z_ptr + static_cast<int64_t>(bos + warp) * z_row_stride +
-                      static_cast<int64_t>(hv) * 128 + lane * 4);
+    if ((lane & 3) == 0) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        gdn_prefetch_l2(z_ptr + static_cast<int64_t>(bos + tw) * z_row_stride +
+                        static_cast<int64_t>(hv) * 128 + lane * 4);
+      }
     }
     if (blockIdx.y == 0 && warp == 0 && (lane & 3) == 0) {
       gdn_prefetch_l2(norm_weight + lane * 4);
@@ -365,9 +149,11 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
     const int32_t q_d = num_k_heads * 128;
     const int32_t qkv_d = (2 * num_k_heads + num_v_heads) * 128;
     const int32_t v_ch_b = 2 * q_d + hv * 128;
-    if (warp < R0 && lane < 16) {
-      smem.rv[warp][lane] = __ldg(prv_rb_p + kGdnVerifyTMax * q_d +
-                                  (warp * num_v_heads + hv) * 128 + vb + lane);
+    if (lane < 16) {
+      for (int32_t tw = warp; tw < R0; tw += kNumWarps) {
+        smem.rv[tw][lane] = __ldg(prv_rb_p + kGdnVerifyTMax * q_d +
+                                    (tw * num_v_heads + hv) * 128 + vb + lane);
+      }
     }
     if (tid < 16) {
       const int32_t v_ch = v_ch_b + vb + tid;
@@ -396,26 +182,30 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
                            : 0.0f;
       }
     }
-    if (Tc > 0 && warp < Tc && lane < 16) {
-      const int32_t v_ch = v_ch_b + vb + lane;
-      smem.vseq[3 + warp][lane] = __ldg(
-          qkv_ptr + static_cast<int64_t>(bos + warp) * qkv_row_stride + v_ch);
+    if (Tc > 0 && lane < 16) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const int32_t v_ch = v_ch_b + vb + lane;
+        smem.vseq[3 + tw][lane] = __ldg(
+            qkv_ptr + static_cast<int64_t>(bos + tw) * qkv_row_stride + v_ch);
+      }
     }
   };
 
   auto compute_v_strip_conv = [&]() {
-    if (Tc > 0 && warp < Tc && lane < 16) {
-      const float v0 = __half2float(smem.vseq[warp + 0][lane]);
-      const float v1 = __half2float(smem.vseq[warp + 1][lane]);
-      const float v2 = __half2float(smem.vseq[warp + 2][lane]);
-      const float v3 = __half2float(smem.vseq[warp + 3][lane]);
-      const float w0 = __half2float(smem.vw[0][lane]);
-      const float w1 = __half2float(smem.vw[1][lane]);
-      const float w2 = __half2float(smem.vw[2][lane]);
-      const float w3 = __half2float(smem.vw[3][lane]);
-      const float cv =
-          fmaf(v0, w0, fmaf(v1, w1, fmaf(v2, w2, fmaf(v3, w3, smem.vb[lane]))));
-      smem.v[warp][lane] = silu_f32(cv);
+    if (Tc > 0 && lane < 16) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const float v0 = __half2float(smem.vseq[tw + 0][lane]);
+        const float v1 = __half2float(smem.vseq[tw + 1][lane]);
+        const float v2 = __half2float(smem.vseq[tw + 2][lane]);
+        const float v3 = __half2float(smem.vseq[tw + 3][lane]);
+        const float w0 = __half2float(smem.vw[0][lane]);
+        const float w1 = __half2float(smem.vw[1][lane]);
+        const float w2 = __half2float(smem.vw[2][lane]);
+        const float w3 = __half2float(smem.vw[3][lane]);
+        const float cv =
+            fmaf(v0, w0, fmaf(v1, w1, fmaf(v2, w2, fmaf(v3, w3, smem.vb[lane]))));
+        smem.v[tw][lane] = silu_f32(cv);
+      }
     }
   };
 
@@ -450,16 +240,16 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
       smem.cs_base = cs_base;
     }
 
-    if (warp < R0) {
-      *reinterpret_cast<float4*>(&smem.rk[warp][lane * 4]) = __ldg(
+    for (int32_t tw = warp; tw < R0; tw += kNumWarps) {
+      *reinterpret_cast<float4*>(&smem.rk[tw][lane * 4]) = __ldg(
           reinterpret_cast<const float4*>(prv_rb +
-                                          (warp * num_k_heads + kh) * 128) +
+                                          (tw * num_k_heads + kh) * 128) +
           lane);
       if (lane == 0) {
-        smem.rgb[warp] =
+        smem.rgb[tw] =
             __ldg(reinterpret_cast<const float2*>(prv_rb +
                                                   kGdnVerifyTMax * (q_d + v_d)) +
-                  warp * num_v_heads + hv);
+                  tw * num_v_heads + hv);
       }
     }
     stage_v_strip_inputs(v_base0, prv_rb, cs_base, prv_ch);
@@ -536,30 +326,32 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
     }
 
     compute_v_strip_conv();
-    if (Tc > 0 && warp < Tc) {
-      const float4 q4 =
-          *reinterpret_cast<const float4*>(&smem.q[warp][lane * 4]);
-      const float4 k4 =
-          *reinterpret_cast<const float4*>(&smem.k[warp][lane * 4]);
-      float sq =
-          fmaf(q4.x, q4.x, fmaf(q4.y, q4.y, fmaf(q4.z, q4.z, q4.w * q4.w)));
-      float sk =
-          fmaf(k4.x, k4.x, fmaf(k4.y, k4.y, fmaf(k4.z, k4.z, k4.w * k4.w)));
-      float skq =
-          fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
-      sq = warp_reduce_sum(sq);
-      sk = warp_reduce_sum(sk);
-      skq = warp_reduce_sum(skq);
-      constexpr float kInvSqrt128 = 0.08838834764831844f;
-      const float rq = rsqrtf(sq + 1e-6f) * kInvSqrt128;
-      const float rk = rsqrtf(sk + 1e-6f);
-      if (lane == 0) {
-        smem.kq[warp] = skq * rq * rk;
+    if (Tc > 0) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const float4 q4 =
+            *reinterpret_cast<const float4*>(&smem.q[tw][lane * 4]);
+        const float4 k4 =
+            *reinterpret_cast<const float4*>(&smem.k[tw][lane * 4]);
+        float sq =
+            fmaf(q4.x, q4.x, fmaf(q4.y, q4.y, fmaf(q4.z, q4.z, q4.w * q4.w)));
+        float sk =
+            fmaf(k4.x, k4.x, fmaf(k4.y, k4.y, fmaf(k4.z, k4.z, k4.w * k4.w)));
+        float skq =
+            fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
+        sq = warp_reduce_sum(sq);
+        sk = warp_reduce_sum(sk);
+        skq = warp_reduce_sum(skq);
+        constexpr float kInvSqrt128 = 0.08838834764831844f;
+        const float rq = rsqrtf(sq + 1e-6f) * kInvSqrt128;
+        const float rk = rsqrtf(sk + 1e-6f);
+        if (lane == 0) {
+          smem.kq[tw] = skq * rq * rk;
+        }
+        *reinterpret_cast<float4*>(&smem.q[tw][lane * 4]) =
+            make_float4(q4.x * rq, q4.y * rq, q4.z * rq, q4.w * rq);
+        *reinterpret_cast<float4*>(&smem.k[tw][lane * 4]) =
+            make_float4(k4.x * rk, k4.y * rk, k4.z * rk, k4.w * rk);
       }
-      *reinterpret_cast<float4*>(&smem.q[warp][lane * 4]) =
-          make_float4(q4.x * rq, q4.y * rq, q4.z * rq, q4.w * rq);
-      *reinterpret_cast<float4*>(&smem.k[warp][lane * 4]) =
-          make_float4(k4.x * rk, k4.y * rk, k4.z * rk, k4.w * rk);
     }
     __syncthreads();
 
@@ -753,9 +545,11 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
                                         vc4),
               *reinterpret_cast<const float4*>(&smem.v[vt][vc4]));
         }
-        if (warp < Tc && lane < 16) {
-          smem.cur_ch[static_cast<int64_t>(warp) * qkv_d + v_ch_b + v_base +
-                      lane] = smem.vseq[3 + warp][lane];
+        if (lane < 16) {
+          for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+            smem.cur_ch[static_cast<int64_t>(tw) * qkv_d + v_ch_b + v_base +
+                        lane] = smem.vseq[3 + tw][lane];
+          }
         }
       }
     }
@@ -781,7 +575,7 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
       gdn_verify_fused_norm_epilogue(
           output, out_k16, o_f32_scratch, z_ptr, norm_weight, bos, Tc, hv,
           num_v_heads, num_tokens, z_row_stride, rms_eps, gemma_norm, warp,
-          lane);
+          lane, kNumWarps);
     }
 
     // 7. Deferred non-critical streaming stores into rbuf + V conv_hist.
@@ -800,25 +594,29 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
                                       vc4),
             *reinterpret_cast<const float4*>(&smem.v[vt][vc4]));
       }
-      if (warp < Tc && lane < 16) {
-        smem.cur_ch[static_cast<int64_t>(warp) * qkv_d + v_ch_b + v_base0 +
-                    lane] = smem.vseq[3 + warp][lane];
+      if (lane < 16) {
+        for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+          smem.cur_ch[static_cast<int64_t>(tw) * qkv_d + v_ch_b + v_base0 +
+                      lane] = smem.vseq[3 + tw][lane];
+        }
       }
     }
-    if (blockIdx.x == 0 && warp < Tc) {
-      const int32_t gqa_ratio = num_v_heads / num_k_heads;
-      const int32_t kh = hv / gqa_ratio;
-      if (hv == kh * gqa_ratio) {
-        gdn_stcs_f4(reinterpret_cast<float4*>(cur_rb +
-                                              (warp * num_k_heads + kh) * 128) +
-                        lane,
-                    *reinterpret_cast<const float4*>(&smem.k[warp][lane * 4]));
-      }
-      if (lane == 0) {
-        gdn_stcs_f2(reinterpret_cast<float2*>(cur_rb +
-                                              kGdnVerifyTMax * (q_d + v_d)) +
-                        warp * num_v_heads + hv,
-                    smem.gb[warp]);
+    if (blockIdx.x == 0) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const int32_t gqa_ratio = num_v_heads / num_k_heads;
+        const int32_t kh = hv / gqa_ratio;
+        if (hv == kh * gqa_ratio) {
+          gdn_stcs_f4(reinterpret_cast<float4*>(cur_rb +
+                                                (tw * num_k_heads + kh) * 128) +
+                          lane,
+                      *reinterpret_cast<const float4*>(&smem.k[tw][lane * 4]));
+        }
+        if (lane == 0) {
+          gdn_stcs_f2(reinterpret_cast<float2*>(cur_rb +
+                                                kGdnVerifyTMax * (q_d + v_d)) +
+                          tw * num_v_heads + hv,
+                      smem.gb[tw]);
+        }
       }
     }
   }
@@ -890,15 +688,17 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
   const int32_t rmap_n = __ldg(rmap + n);
   const int32_t rs = rmap_n >> 1;
   if (slot0 < 0 || slot0 >= num_slots || rmap_n < 0 || rs >= rbuf_nmax) {
-    if (Tc > 0 && output != nullptr && warp < Tc && lane < v_cnt) {
-      const int32_t tok = bos + warp;
-      const int32_t v_col = v_base0 + lane;
-      const __half zh = __float2half_rn(0.0f);
-      output[(static_cast<int64_t>(tok) * num_v_heads + hv) * 128 + v_col] = zh;
-      if (out_k16 != nullptr) {
-        const int64_t grp = static_cast<int64_t>(hv) * 8 + (v_col >> 4);
-        out_k16[(grp * static_cast<int64_t>(num_tokens) + tok) * 16 +
-                (v_col & 15)] = zh;
+    if (Tc > 0 && output != nullptr && lane < v_cnt) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const int32_t tok = bos + tw;
+        const int32_t v_col = v_base0 + lane;
+        const __half zh = __float2half_rn(0.0f);
+        output[(static_cast<int64_t>(tok) * num_v_heads + hv) * 128 + v_col] = zh;
+        if (out_k16 != nullptr) {
+          const int64_t grp = static_cast<int64_t>(hv) * 8 + (v_col >> 4);
+          out_k16[(grp * static_cast<int64_t>(num_tokens) + tok) * 16 +
+                  (v_col & 15)] = zh;
+        }
       }
     }
     return;
@@ -922,9 +722,11 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
   }
 
   if (bx == 0 && Tc > 0 && z_ptr != nullptr) {
-    if (warp < Tc && (lane & 3) == 0) {
-      gdn_prefetch_l2(z_ptr + static_cast<int64_t>(bos + warp) * z_row_stride +
-                      static_cast<int64_t>(hv) * 128 + lane * 4);
+    if ((lane & 3) == 0) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        gdn_prefetch_l2(z_ptr + static_cast<int64_t>(bos + tw) * z_row_stride +
+                        static_cast<int64_t>(hv) * 128 + lane * 4);
+      }
     }
     if (blockIdx.y == 0 && warp == 0 && (lane & 3) == 0) {
       gdn_prefetch_l2(norm_weight + lane * 4);
@@ -1042,6 +844,24 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
           if (Tc > 7) __stcs(cur_ch + static_cast<int64_t>(7) * qkv_d + ch, x7);
         }
       }
+      // Stage 2 (wide verification): tokens 8..Tc-1 continue the same sliding window
+      // (identical fmaf order to the unrolled 0..7 path above).
+      if (Tc > 8) {
+        float p0 = __half2float(x5), p1 = __half2float(x6), p2 = __half2float(x7);
+#pragma unroll 1
+        for (int32_t t = 8; t < Tc; ++t) {
+          const __half xt_h =
+              __ldg(xp + static_cast<int64_t>(t) * qkv_row_stride);
+          const float xt = __half2float(xt_h);
+          dst_col[t * dst_stride] = conv4(p0, p1, p2, xt);
+          if (write_hist) {
+            __stcs(cur_ch + static_cast<int64_t>(t) * qkv_d + ch, xt_h);
+          }
+          p0 = p1;
+          p1 = p2;
+          p2 = xt;
+        }
+      }
     };
 
     int32_t qk_ch = 0;
@@ -1130,31 +950,35 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       }
     }
 
-    // Phase 1b: Warps 0..Tc-1 normalize Q/K; Warps 8..11 precompute rc10.
-    if (Tc > 0 && warp < Tc) {
-      const float4 q4 =
-          *reinterpret_cast<const float4*>(&smem.q[warp][lane * 4]);
-      const float4 k4 =
-          *reinterpret_cast<const float4*>(&smem.k[warp][lane * 4]);
-      float sq = warp_reduce_sum(
-          fmaf(q4.x, q4.x, fmaf(q4.y, q4.y, fmaf(q4.z, q4.z, q4.w * q4.w))));
-      float sk = warp_reduce_sum(
-          fmaf(k4.x, k4.x, fmaf(k4.y, k4.y, fmaf(k4.z, k4.z, k4.w * k4.w))));
-      float skq = warp_reduce_sum(
-          fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w))));
-      constexpr float kInvSqrt128 = 0.08838834764831844f;
-      const float rq = rsqrtf(sq + 1e-6f) * kInvSqrt128;
-      const float rk = rsqrtf(sk + 1e-6f);
-      if (lane == 0) {
-        smem.kq[warp] = skq * rq * rk;
-      }
-      *reinterpret_cast<float4*>(&smem.q[warp][lane * 4]) =
-          make_float4(q4.x * rq, q4.y * rq, q4.z * rq, q4.w * rq);
-      *reinterpret_cast<float4*>(&smem.k[warp][lane * 4]) =
-          make_float4(k4.x * rk, k4.y * rk, k4.z * rk, k4.w * rk);
-    } else if (warp >= 8 && warp < 12) {
-      const int32_t p = warp - 8;
-      if (2 * p + 1 < R0) {
+    // Phase 1b: tasks [0, Tc) normalize Q/K per token; tasks [Tc, Tc + R0/2) precompute
+    // the replay cross-terms rc10. Stage 2 (wide verification): Tc and R0 may reach 16,
+    // so tasks stride over all warps instead of fixed warp roles (same math per task).
+    const int32_t n_rc10 = R0 >> 1;
+    for (int32_t task = warp; task < Tc + n_rc10; task += kNumWarps) {
+      if (task < Tc) {
+        const int32_t tw = task;
+        const float4 q4 =
+            *reinterpret_cast<const float4*>(&smem.q[tw][lane * 4]);
+        const float4 k4 =
+            *reinterpret_cast<const float4*>(&smem.k[tw][lane * 4]);
+        float sq = warp_reduce_sum(
+            fmaf(q4.x, q4.x, fmaf(q4.y, q4.y, fmaf(q4.z, q4.z, q4.w * q4.w))));
+        float sk = warp_reduce_sum(
+            fmaf(k4.x, k4.x, fmaf(k4.y, k4.y, fmaf(k4.z, k4.z, k4.w * k4.w))));
+        float skq = warp_reduce_sum(
+            fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w))));
+        constexpr float kInvSqrt128 = 0.08838834764831844f;
+        const float rq = rsqrtf(sq + 1e-6f) * kInvSqrt128;
+        const float rk = rsqrtf(sk + 1e-6f);
+        if (lane == 0) {
+          smem.kq[tw] = skq * rq * rk;
+        }
+        *reinterpret_cast<float4*>(&smem.q[tw][lane * 4]) =
+            make_float4(q4.x * rq, q4.y * rq, q4.z * rq, q4.w * rq);
+        *reinterpret_cast<float4*>(&smem.k[tw][lane * 4]) =
+            make_float4(k4.x * rk, k4.y * rk, k4.z * rk, k4.w * rk);
+      } else {
+        const int32_t p = task - Tc;
         const float4 a =
             *reinterpret_cast<const float4*>(&smem.rk[2 * p][lane * 4]);
         const float4 b =
@@ -1305,13 +1129,15 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
 
     // 6. L2-coherent o flush + last-CTA Fused Gated RMSNorm.
     __syncthreads();
-    if (warp < Tc && lane < v_cnt) {
-      const int64_t o_off =
-          (static_cast<int64_t>(bos + warp) * num_v_heads + hv) * 128 + v_base0;
-      if (o_f32_scratch != nullptr) {
-        gdn_stcg_f32(o_f32_scratch + o_off + lane, smem.o[warp][lane]);
-      } else {
-        gdn_stcg_half(output + o_off + lane, __float2half_rn(smem.o[warp][lane]));
+    if (lane < v_cnt) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const int64_t o_off =
+            (static_cast<int64_t>(bos + tw) * num_v_heads + hv) * 128 + v_base0;
+        if (o_f32_scratch != nullptr) {
+          gdn_stcg_f32(o_f32_scratch + o_off + lane, smem.o[tw][lane]);
+        } else {
+          gdn_stcg_half(output + o_off + lane, __float2half_rn(smem.o[tw][lane]));
+        }
       }
     }
     __threadfence();
@@ -1333,32 +1159,36 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       gdn_verify_fused_norm_epilogue(
           output, out_k16, o_f32_scratch, z_ptr, norm_weight, bos, Tc, hv,
           num_v_heads, num_tokens, z_row_stride, rms_eps, gemma_norm, warp,
-          lane);
+          lane, kNumWarps);
     }
 
     // 7. Deferred non-critical streaming stores into rbuf (V, K, gb).
     const int32_t q_d = num_k_heads * 128;
     const int32_t v_d = num_v_heads * 128;
     float* cur_rb = smem.cur_rb;
-    if (warp < Tc && lane < v_cnt) {
-      __stcs(cur_rb + kGdnVerifyTMax * q_d +
-                 (warp * num_v_heads + hv) * 128 + v_base0 + lane,
-             smem.v[warp][lane]);
-    }
-    if (bx == 0 && warp < Tc) {
-      const int32_t gqa_ratio = num_v_heads / num_k_heads;
-      const int32_t kh = hv / gqa_ratio;
-      if (hv == kh * gqa_ratio) {
-        gdn_stcs_f4(reinterpret_cast<float4*>(cur_rb +
-                                              (warp * num_k_heads + kh) * 128) +
-                        lane,
-                    *reinterpret_cast<const float4*>(&smem.k[warp][lane * 4]));
+    if (lane < v_cnt) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        __stcs(cur_rb + kGdnVerifyTMax * q_d +
+                   (tw * num_v_heads + hv) * 128 + v_base0 + lane,
+               smem.v[tw][lane]);
       }
-      if (lane == 0) {
-        gdn_stcs_f2(reinterpret_cast<float2*>(cur_rb +
-                                              kGdnVerifyTMax * (q_d + v_d)) +
-                        warp * num_v_heads + hv,
-                    smem.gb[warp]);
+    }
+    if (bx == 0) {
+      for (int32_t tw = warp; tw < Tc; tw += kNumWarps) {
+        const int32_t gqa_ratio = num_v_heads / num_k_heads;
+        const int32_t kh = hv / gqa_ratio;
+        if (hv == kh * gqa_ratio) {
+          gdn_stcs_f4(reinterpret_cast<float4*>(cur_rb +
+                                                (tw * num_k_heads + kh) * 128) +
+                          lane,
+                      *reinterpret_cast<const float4*>(&smem.k[tw][lane * 4]));
+        }
+        if (lane == 0) {
+          gdn_stcs_f2(reinterpret_cast<float2*>(cur_rb +
+                                                kGdnVerifyTMax * (q_d + v_d)) +
+                          tw * num_v_heads + hv,
+                      smem.gb[tw]);
+        }
       }
     }
   }

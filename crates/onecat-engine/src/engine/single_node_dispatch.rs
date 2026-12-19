@@ -400,7 +400,10 @@ pub(super) fn dispatch_work(
                 out_state_slots: scheduled_mtp.round.out_state_slots.clone(),
                 mtp_seq_slots: std::mem::take(&mut scheduled_mtp.round.mtp_seq_slots),
                 materialize_logits: scheduled_mtp.round.materialize_logits,
+                sampled_topk_only: scheduled_mtp.round.sampled_topk_only,
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
+                // Cloned (<= 64 x 7 ids): commit compares it with the drafts the workers verified.
+                external_drafts: scheduled_mtp.round.external_drafts.clone(),
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,

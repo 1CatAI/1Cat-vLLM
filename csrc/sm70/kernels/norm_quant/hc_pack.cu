@@ -269,6 +269,207 @@ __global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
   }
 }
 
+// Packed mHC step for 9..16 rows: each packed weight is read once and multiplied by both 8-row
+// halves, instead of one full weight pass per 8 rows. Same arithmetic per row as the M8 kernels
+// (bit-identical). Fewer CTAs per SM than M8 leave enough registers for lmem == 0; down + up on a
+// V100-PCIE inside a CUDA Graph: 2 x M8 33.4 us -> 23.3 us.
+__device__ float g_hc_down16_part[4][33][16][8];
+__device__ unsigned g_hc_down16_cnt[33];
+
+__global__ __launch_bounds__(256, 3) void hc_down_silu_inj_m16_packed_kernel(
+    const __half* __restrict__ x_normed,
+    const __half* __restrict__ w_down_packed, __half* __restrict__ out_lora,
+    __half* __restrict__ out_inj, int m) {
+  constexpr int kK = 8192;
+  constexpr int kGroups = 512;
+  constexpr int kLora = 256;
+  constexpr int kSplitZ = 4;
+  constexpr int kSplit = 32;  // 8 warps * 4 splits/warp (Tile=8)
+
+  __shared__ float partials[kSplit][16 * 8];
+  __shared__ int s_is_last;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int quad = (lane >> 2) & 3;
+  const int split = warp * 4 + quad;
+  const int slot = (lane & 3) | ((lane & 16) >> 2);
+  const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int tile = static_cast<int>(blockIdx.x);
+  const int sz = static_cast<int>(blockIdx.y);
+  const bool is_inj = (tile == 32);
+
+  const int begin = sz * 128 + split * 4;
+  const __half* x_base = x_normed;
+  constexpr int kXK = kK;
+
+  float accum[2][2][8] = {};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int group = begin + i;
+    const __half* wp =
+        w_down_packed +
+        ((static_cast<size_t>(tile) * kGroups + group) * 8 + slot) * 16;
+    const uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(wp));
+    const uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+      if (row + h * 8 < m) {
+        const __half* x = x_base + static_cast<size_t>(row + h * 8) * kXK + group * 16;
+        a0 = __ldg(reinterpret_cast<const uint4*>(x));
+        a1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
+      }
+      HC_MMA_8N8K4(accum[h][0], a0.x, a0.y, w0.x, w0.y);
+      HC_MMA_8N8K4(accum[h][1], a0.z, a0.w, w0.z, w0.w);
+      HC_MMA_8N8K4(accum[h][0], a1.x, a1.y, w1.x, w1.y);
+      HC_MMA_8N8K4(accum[h][1], a1.z, a1.w, w1.z, w1.w);
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int out_row = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+    const int out_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+    partials[split][out_row * 8 + out_col] = accum[0][0][i] + accum[0][1][i];
+    partials[split][(out_row + 8) * 8 + out_col] = accum[1][0][i] + accum[1][1][i];
+  }
+  __syncthreads();
+
+  if (tid < m * 8) {
+    const int rr = tid >> 3;
+    const int cc = tid & 7;
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplit; ++s) {
+      sum += partials[s][tid];
+    }
+    asm volatile("st.global.cg.f32 [%0], %1;"
+                 :
+                 : "l"(&g_hc_down16_part[sz][tile][rr][cc]), "f"(sum)
+                 : "memory");
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const unsigned prev = atomicAdd(&g_hc_down16_cnt[tile], 1u);
+    const bool last = (prev == static_cast<unsigned>(kSplitZ - 1));
+    if (last) {
+      asm volatile("st.global.cg.u32 [%0], %1;"
+                   :
+                   : "l"(&g_hc_down16_cnt[tile]), "r"(0u)
+                   : "memory");
+    }
+    s_is_last = last ? 1 : 0;
+  }
+  __syncthreads();
+  if (!s_is_last) return;
+
+  if (tid < m * 8) {
+    const int rr = tid >> 3;
+    const int cc = tid & 7;
+    float tot = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplitZ; ++s) {
+      float pv;
+      asm volatile("ld.global.cg.f32 %0, [%1];"
+                   : "=f"(pv)
+                   : "l"(&g_hc_down16_part[s][tile][rr][cc]));
+      tot += pv;
+    }
+    if (is_inj) {
+      if (cc < 4) {
+        out_inj[static_cast<size_t>(rr) * 4 + cc] = __float2half_rn(tot);
+      }
+    } else {
+      const float scaled = __half2float(__float2half_rn(tot)) * 0.25f;
+      out_lora[static_cast<size_t>(rr) * kLora + tile * 8 + cc] =
+          __float2half_rn(silu_f32(scaled));
+    }
+  }
+}
+
+__global__ __launch_bounds__(256, 2) void hc_up_mix_m16_packed_kernel(
+    const __half* __restrict__ lora, const __half* __restrict__ w_up_packed,
+    const __half* __restrict__ x_normed, __half* __restrict__ out_hidden,
+    int m) {
+  constexpr int kHidden = 2048;
+  constexpr int kLora = 256;
+
+  __shared__ float s_part[4][4][16 * 16];  // 16,384 B
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int b = warp >> 1;      // branch 0..3
+  const int w_b = warp & 1;     // 0..1 within branch
+  const int quad = (lane >> 2) & 3;
+  const int split = w_b * 2 + (quad >> 1);  // 0..3
+  const int slot = (lane & 7) | ((lane & 16) >> 1);
+  const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int tile_idx = static_cast<int>(blockIdx.x);  // 0..127
+  const int begin = split * 4;
+
+  const __half* x_base = lora;
+  constexpr int kXK = kLora;
+  const size_t wb_base =
+      (static_cast<size_t>(tile_idx) * 4 + b) * 16;
+
+  float accum[2][2][8] = {};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int group = begin + i;
+    const __half* wp =
+        w_up_packed + ((wb_base + group) * 16 + slot) * 16;
+    const uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(wp));
+    const uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+      if (row + h * 8 < m) {
+        const __half* x = x_base + static_cast<size_t>(row + h * 8) * kXK + group * 16;
+        a0 = __ldg(reinterpret_cast<const uint4*>(x));
+        a1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
+      }
+      HC_MMA_8N8K4(accum[h][0], a0.x, a0.y, w0.x, w0.y);
+      HC_MMA_8N8K4(accum[h][1], a0.z, a0.w, w0.z, w0.w);
+      HC_MMA_8N8K4(accum[h][0], a1.x, a1.y, w1.x, w1.y);
+      HC_MMA_8N8K4(accum[h][1], a1.z, a1.w, w1.z, w1.w);
+    }
+  }
+
+  const int tile_quad = quad & 1;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int out_row = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+    const int out_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+    s_part[b][split][out_row * 16 + tile_quad * 8 + out_col] =
+        accum[0][0][i] + accum[0][1][i];
+    s_part[b][split][(out_row + 8) * 16 + tile_quad * 8 + out_col] =
+        accum[1][0][i] + accum[1][1][i];
+  }
+  __syncthreads();
+
+  if (tid < m * 16) {
+    const int rr = tid >> 4;
+    const int cc = tid & 15;
+    const int gcol = tile_idx * 16 + cc;
+    float sum = 0.0f;
+#pragma unroll
+    for (int br = 0; br < 4; ++br) {
+      const float gb = s_part[br][0][tid] + s_part[br][1][tid] +
+                       s_part[br][2][tid] + s_part[br][3][tid];
+      const float xb = __half2float(__ldg(
+          x_normed + (static_cast<size_t>(rr) * 4 + br) * kHidden + gcol));
+      sum = fmaf(fast_sigmoid_f32(__half2float(__float2half_rn(gb))), xb, sum);
+    }
+    out_hidden[static_cast<size_t>(rr) * kHidden + gcol] =
+        __float2half_rn(sum * 0.25f);
+  }
+}
 
 __global__ __launch_bounds__(256, 4) void hc_pack_1hop_down_fp16_kernel(
     const __half* __restrict__ w_down, uint4* __restrict__ dst_wd_fp16,
@@ -523,12 +724,19 @@ OnecatStatus onecat_hc_down_silu_inj_m8_packed(
   const auto* w_base = static_cast<const __half*>(w_down_packed);
   auto* lora_base = static_cast<__half*>(out_lora);
   auto* inj_base = static_cast<__half*>(out_inj);
-  for (int32_t off = 0; off < num_tokens; off += 8) {
-    const int32_t chunk = (num_tokens - off > 8) ? 8 : (num_tokens - off);
-    hc_down_silu_inj_m8_packed_kernel<<<dim3(gx, 4u), 256, 0, cu_stream>>>(
-        x_base + static_cast<size_t>(off) * 8192, w_base,
-        lora_base + static_cast<size_t>(off) * 256,
-        has_inj ? (inj_base + static_cast<size_t>(off) * 4) : nullptr, chunk);
+  for (int32_t off = 0; off < num_tokens; off += 16) {
+    const int32_t chunk = std::min<int32_t>(num_tokens - off, 16);
+    const __half* x = x_base + static_cast<size_t>(off) * 8192;
+    __half* lora = lora_base + static_cast<size_t>(off) * 256;
+    __half* inj =
+        has_inj ? (inj_base + static_cast<size_t>(off) * 4) : nullptr;
+    if (chunk > 8) {
+      hc_down_silu_inj_m16_packed_kernel<<<dim3(gx, 4u), 256, 0, cu_stream>>>(
+          x, w_base, lora, inj, chunk);
+    } else {
+      hc_down_silu_inj_m8_packed_kernel<<<dim3(gx, 4u), 256, 0, cu_stream>>>(
+          x, w_base, lora, inj, chunk);
+    }
     OnecatStatus st = onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_hc_down_silu_inj_m8_packed");
     if (st != ONECAT_OK) return st;
@@ -563,12 +771,18 @@ OnecatStatus onecat_hc_up_mix_m8_packed(const void* lora,
   const auto* w_base = static_cast<const __half*>(w_up_packed);
   const auto* x_base = static_cast<const __half*>(x_normed);
   auto* out_base = static_cast<__half*>(out_hidden);
-  for (int32_t off = 0; off < num_tokens; off += 8) {
-    const int32_t chunk = (num_tokens - off > 8) ? 8 : (num_tokens - off);
-    hc_up_mix_m8_packed_kernel<<<128u, 256, 0, cu_stream>>>(
-        lora_base + static_cast<size_t>(off) * 256, w_base,
-        x_base + static_cast<size_t>(off) * 8192,
-        out_base + static_cast<size_t>(off) * 2048, chunk);
+  for (int32_t off = 0; off < num_tokens; off += 16) {
+    const int32_t chunk = std::min<int32_t>(num_tokens - off, 16);
+    const __half* lora_in = lora_base + static_cast<size_t>(off) * 256;
+    const __half* x = x_base + static_cast<size_t>(off) * 8192;
+    __half* out = out_base + static_cast<size_t>(off) * 2048;
+    if (chunk > 8) {
+      hc_up_mix_m16_packed_kernel<<<128u, 256, 0, cu_stream>>>(
+          lora_in, w_base, x, out, chunk);
+    } else {
+      hc_up_mix_m8_packed_kernel<<<128u, 256, 0, cu_stream>>>(
+          lora_in, w_base, x, out, chunk);
+    }
     OnecatStatus st = onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_hc_up_mix_m8_packed");
     if (st != ONECAT_OK) return st;

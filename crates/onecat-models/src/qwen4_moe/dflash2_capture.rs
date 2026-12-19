@@ -122,7 +122,9 @@ impl Qwen4MoeRank {
         let Some(ref mut df) = self.dflash2 else {
             bail!("DFlash2 not enabled");
         };
-        let k1 = active_k.clamp(1, df.shared.steps) + 1;
+        // Stage 2 (wide verification): verify/sync graphs may be captured wider than the
+        // drafter (suffix rounds); the draft graph stays clamped to `steps`.
+        let k1 = active_k.clamp(1, df.shared.steps.max(crate::blocks::GDN_VERIFY_TMAX - 1)) + 1;
         let total = bucket_size * k1;
         let dummy_kv = self.shared.kv_arena.dummy_block;
         let block_size = self.shared.kv_arena.block_size;
@@ -159,6 +161,9 @@ impl Qwen4MoeRank {
             )?;
             ple_scratch.pending_async_wait.set(false);
         }
+        if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+            fe_scratch.zero_for_capture(total, stream)?;
+        }
         df.d_ver_meta_slab
             .copy_from_host_slice(&df.h_ver_meta_slab[..12 * s], stream)?;
         self.step_io
@@ -186,7 +191,7 @@ impl Qwen4MoeRank {
         let active_k = self.active_capture_k();
         let (k_eff, k1, sub_key, out_slots_ptr, need_split_capture, need_short_capture) = {
             let df = self.dflash2_ref()?;
-            let k_eff = active_k.clamp(1, df.shared.steps);
+            let k_eff = active_k.clamp(1, df.shared.steps.max(crate::blocks::GDN_VERIFY_TMAX - 1));
             let sub_key = spec_graph_key(0, bucket_size, k_eff, df.shared.steps) as usize;
             let in_batch_cap = bucket_size > 0 && bucket_size <= df.shared.max_batch;
             let need_split = can_split_verify
@@ -228,7 +233,8 @@ impl Qwen4MoeRank {
         // monolithic MTP_VERIFY_GRAPH), pre-capture our split Zero-Bubble Verify graphs:
         //   - `verify_l0_graphs`: scatter draft tokens + embed + Layer 0
         //   - `short/long_verify_l1_39_graphs`: PLE + L1..39 + captured greedy QPN8-certify LM head
-        //   - `short/long_verify_l1_39_logit_graphs`: PLE + L1..39 + captured FP16 logits LM head (T>0)
+        //   - `short/long_verify_l1_39_logit_graphs`: PLE + L1..39 without LM head (T>0): each round
+        //     queues full FP16 logits or the sampled top-k behind it while the GPU still works
         // Capturing LM head directly inside verify_l1_39_graphs eliminates the inter-graph host gap!
         let capture_greedy_lm = self.lm_head.can_capture_argmax(comm);
         if need_split_capture {
@@ -353,16 +359,6 @@ impl Qwen4MoeRank {
                     true,
                     stream,
                 )?;
-                self.lm_head.project_logits_only(
-                    sess,
-                    DevicePtr::from_buf(&self.scratch.d_hidden),
-                    num_tokens,
-                    ws_ptr,
-                    ws_bytes,
-                    8,
-                    0,
-                    stream,
-                )?;
                 self.dflash2_ref()?
                     .short_verify_l1_39_logit_graphs
                     .end_capture_bucket(sub_key, stream)?;
@@ -424,16 +420,6 @@ impl Qwen4MoeRank {
                 max_bt,
                 out_slots_ptr,
                 true,
-                stream,
-            )?;
-            self.lm_head.project_logits_only(
-                sess,
-                DevicePtr::from_buf(&self.scratch.d_hidden),
-                num_tokens,
-                ws_ptr,
-                ws_bytes,
-                8,
-                0,
                 stream,
             )?;
             self.dflash2_ref()?

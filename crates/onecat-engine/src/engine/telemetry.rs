@@ -5,11 +5,16 @@
 use anyhow::Result;
 use onecat_models::{ModelRunner, SpecGpuTiming};
 use onecat_ops::{Event, OnecatStream, Session};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, format_tight_capacity_warning};
+use onecat_plan::{
+    EngineConfig, ModelConfig, SM70ExecutionPlan, SPEC_VERIFY_K_CEIL, format_tight_capacity_warning,
+};
 use serde::Serialize;
 use tracing::{info, warn};
 
 use super::types::RankInitReport;
+
+mod suffix;
+pub use suffix::SuffixTelemetry;
 
 /// Summary of RadixCache / HiCache block residency exposed on `GET /v1/radix_digest`.
 #[derive(Debug, Clone, Serialize)]
@@ -304,8 +309,8 @@ pub struct SpecTelemetryStats {
     pub verified_tokens: u64,
     pub delivered_tokens: u64,
     pub trimmed_tokens: u64,
-    pub rounds_by_k: [u64; 8],
-    pub batch_rounds_by_k: [u64; 8],
+    pub rounds_by_k: [u64; SPEC_VERIFY_K_CEIL],
+    pub batch_rounds_by_k: [u64; SPEC_VERIFY_K_CEIL],
     pub spec_active_batch_hist: [u64; 65],
     pub spec_round_wall_us: u64,
     pub regular_decode_steps: u64,
@@ -313,6 +318,7 @@ pub struct SpecTelemetryStats {
     pub regular_decode_wall_us: u64,
     /// Active sequence-count histogram for pure regular decode GPU steps (`1..=64`; `0` = `>64`).
     pub regular_decode_batch_hist: [u64; 65],
+    pub suffix: SuffixTelemetry,
 }
 
 impl Default for SpecTelemetryStats {
@@ -326,14 +332,15 @@ impl Default for SpecTelemetryStats {
             verified_tokens: 0,
             delivered_tokens: 0,
             trimmed_tokens: 0,
-            rounds_by_k: [0; 8],
-            batch_rounds_by_k: [0; 8],
+            rounds_by_k: [0; SPEC_VERIFY_K_CEIL],
+            batch_rounds_by_k: [0; SPEC_VERIFY_K_CEIL],
             spec_active_batch_hist: [0; 65],
             spec_round_wall_us: 0,
             regular_decode_steps: 0,
             regular_decode_tokens: 0,
             regular_decode_wall_us: 0,
             regular_decode_batch_hist: [0; 65],
+            suffix: SuffixTelemetry::default(),
         }
     }
 }
@@ -361,7 +368,7 @@ impl SpecTelemetryStats {
             self.spec_batch_rounds += 1;
             self.spec_active_batch_hist[batch_hist_bin(active_seqs)] += 1;
             self.spec_round_wall_us = self.spec_round_wall_us.saturating_add(wall_us);
-            if (1..=8).contains(&active_k) {
+            if (1..=SPEC_VERIFY_K_CEIL).contains(&active_k) {
                 self.batch_rounds_by_k[active_k - 1] += 1;
                 self.rounds_by_k[active_k - 1] += seq_rounds as u64;
             }
@@ -405,8 +412,8 @@ impl SpecTelemetryStats {
                 .delivered_tokens
                 .saturating_sub(before.delivered_tokens),
             trimmed_tokens: self.trimmed_tokens.saturating_sub(before.trimmed_tokens),
-            rounds_by_k: [0; 8],
-            batch_rounds_by_k: [0; 8],
+            rounds_by_k: [0; SPEC_VERIFY_K_CEIL],
+            batch_rounds_by_k: [0; SPEC_VERIFY_K_CEIL],
             spec_active_batch_hist: [0; 65],
             spec_round_wall_us: self
                 .spec_round_wall_us
@@ -421,6 +428,7 @@ impl SpecTelemetryStats {
                 .regular_decode_wall_us
                 .saturating_sub(before.regular_decode_wall_us),
             regular_decode_batch_hist: [0; 65],
+            suffix: self.suffix.delta(&before.suffix),
         };
         for i in 0..8 {
             out.rounds_by_k[i] = self.rounds_by_k[i].saturating_sub(before.rounds_by_k[i]);

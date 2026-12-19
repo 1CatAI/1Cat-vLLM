@@ -711,7 +711,9 @@ mod tests {
                 out_state_slots: vec![0; (num_seqs * (mtp_steps + 1)) as usize],
                 mtp_seq_slots: vec![0; num_seqs as usize],
                 materialize_logits: false,
+                sampled_topk_only: false,
                 rope_pos_deltas: Vec::new(),
+                external_drafts: Vec::new(),
             },
             seq_ids: vec![1; num_seqs as usize],
             sampling: Vec::new(),
@@ -724,6 +726,7 @@ mod tests {
             released_gdn_slots: Vec::new(),
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
+            suffix_round: false,
         })
     }
 

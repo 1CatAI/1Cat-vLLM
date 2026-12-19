@@ -13,11 +13,15 @@ mod lane;
 mod lane_demote;
 mod policy;
 mod prefix;
+mod shared_prefill;
 mod spec_cost;
+mod suffix_draft;
+mod suffix_round;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -54,6 +58,8 @@ pub(super) struct WaitingRequest {
     pub(super) enqueued_at: Instant,
     pub(super) wait_steps: u64,
     pub(super) bypassed_by_long: bool,
+    /// Set while an in-flight prompt is prefilling a long prefix this request shares.
+    pub(super) shared_hold: Option<shared_prefill::SharedPrefillHold>,
     /// Preserves already-generated tokens across KV OOM preemption so `max_tokens` stays exact.
     pub(super) preempted_generated_tokens: Vec<i32>,
 }
@@ -175,6 +181,8 @@ pub struct ScheduledMtpRound {
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops pending from earlier L2 admissions before this round.
     pub hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    /// Drafts came from the suffix drafter (`round.external_drafts`), not the model drafter.
+    pub suffix_round: bool,
 }
 
 // Hot-path per-step enum; kept inline to avoid per-step heap allocation.
@@ -200,6 +208,10 @@ pub struct StepCommitStats {
     pub mtp_accepted_tokens: usize,
     /// Raw verified speculative tokens (`j + 1` per round) before end-of-sequence/budget truncation.
     pub mtp_verified_tokens: usize,
+    /// Sequence-rounds verified from suffix drafts, and their proposed/accepted draft tokens.
+    pub suffix_rounds: usize,
+    pub suffix_draft_proposed: usize,
+    pub suffix_draft_accepted: usize,
 }
 
 pub struct ContinuousScheduler {
@@ -220,6 +232,7 @@ pub struct ContinuousScheduler {
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
+    pub(super) suffix: suffix_draft::SuffixDrafter,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepPolicy,
     pub(super) uses_physical_kv_positions: bool,
@@ -285,6 +298,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
+            suffix: suffix_draft::SuffixDrafter::default(),
             pending_cost: None,
             policy: policy::StepPolicy::default(),
             uses_physical_kv_positions: false,
@@ -336,6 +350,13 @@ impl ContinuousScheduler {
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
     pub fn with_spec_dynamic(mut self, enabled: bool) -> Self {
         self.adaptive_spec.set_enabled(enabled);
+        self
+    }
+
+    /// Opt-in suffix drafts (`OnecatEngine::set_suffix_drafts`): `enabled` is the runtime switch,
+    /// `supported` that every runner verifies host drafts and the engine is single-node.
+    pub fn with_suffix_drafts(mut self, enabled: Arc<AtomicBool>, supported: bool) -> Self {
+        self.suffix = suffix_draft::SuffixDrafter::new(enabled, supported);
         self
     }
 
@@ -709,3 +730,7 @@ mod ngram_seed_tests;
 #[cfg(test)]
 #[path = "hybrid_checkpoint_tests.rs"]
 mod hybrid_checkpoint_tests;
+
+#[cfg(test)]
+#[path = "shared_prefill_tests.rs"]
+mod shared_prefill_tests;

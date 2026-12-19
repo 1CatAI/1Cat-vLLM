@@ -17,6 +17,7 @@
 // regs on Volta SM70.
 
 #include "../common/sm70_common.cuh"
+#include "topk_candidates.hpp"
 
 #include <cfloat>
 #include <cmath>
@@ -1338,6 +1339,10 @@ OnecatStatus onecat_local_topk_fp16(const OnecatLocalTopkDesc* desc,
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_local_topk_fp16(dev)");
+  }
+  OnecatStatus split_status = ONECAT_OK;
+  if (onecat::sm70::split_local_topk_fp16(d, stream, &split_status)) {
+    return split_status;
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (d.logits_fp32) {

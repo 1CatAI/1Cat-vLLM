@@ -37,6 +37,10 @@ impl ContinuousScheduler {
         let k = scheduled.round.mtp_steps as usize;
         let k1 = k + 1;
         let b = scheduled.seq_ids.len();
+        // Suffix-drafted rounds feed the suffix drafter, not the model drafter's acceptance
+        // statistics; the worker's returned drafts say which tokens were actually verified.
+        let suffix_used =
+            scheduled.suffix_round && drafts == scheduled.round.external_drafts.as_slice();
 
         let mut sync_tokens = vec![0i32; b * k1];
         let mut accept_indices = vec![0i32; b];
@@ -86,7 +90,14 @@ impl ContinuousScheduler {
             seq.gdn_slot = chosen_gdn_slot;
 
             let old_kv_len = seq.kv_len;
-            self.adaptive_spec.observe_round(seq.req.id, j, k);
+            if suffix_used {
+                self.suffix.observe(seq.req.id, j, k);
+                stats.suffix_rounds += 1;
+                stats.suffix_draft_proposed += k;
+                stats.suffix_draft_accepted += j;
+            } else {
+                self.adaptive_spec.observe_round(seq.req.id, j, k);
+            }
             stats.mtp_rounds += 1;
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
@@ -215,6 +226,10 @@ impl ContinuousScheduler {
         let k = scheduled.round.mtp_steps as usize;
         let k1 = k + 1;
         let b = scheduled.seq_ids.len();
+        // Suffix-drafted rounds feed the suffix drafter, not the model drafter's acceptance
+        // statistics; the worker's returned drafts say which tokens were actually verified.
+        let suffix_used =
+            scheduled.suffix_round && drafts == scheduled.round.external_drafts.as_slice();
 
         let mut sync_tokens = vec![0i32; b * k1];
         let mut accept_indices = vec![0i32; b];
@@ -263,7 +278,14 @@ impl ContinuousScheduler {
             seq.gdn_slot = chosen_gdn_slot;
 
             let old_kv_len = seq.kv_len;
-            self.adaptive_spec.observe_round(seq.req.id, j, k);
+            if suffix_used {
+                self.suffix.observe(seq.req.id, j, k);
+                stats.suffix_rounds += 1;
+                stats.suffix_draft_proposed += k;
+                stats.suffix_draft_accepted += j;
+            } else {
+                self.adaptive_spec.observe_round(seq.req.id, j, k);
+            }
             stats.mtp_rounds += 1;
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;

@@ -28,6 +28,7 @@ pub(crate) struct BenchOptions<'a> {
     pub(crate) bench_sampling: SamplingParams,
     pub(crate) prefix_mode: BenchPrefixMode,
     pub(crate) spec_gpu_timing: bool,
+    pub(crate) spec_suffix: bool,
 }
 
 /// Derives a deterministic per-stream sampling seed from the configured benchmark seed.
@@ -404,6 +405,7 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         bench_sampling,
         prefix_mode,
         spec_gpu_timing,
+        spec_suffix,
     } = opts;
     let engine = Arc::new(OnecatEngine::start(cfg)?);
     let plan = engine.plan();
@@ -574,6 +576,9 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
     }
     if spec_gpu_timing && st.mtp_steps > 0 {
         engine.set_spec_gpu_timing(true);
+    }
+    if spec_suffix {
+        engine.set_suffix_drafts(true)?;
     }
     for (tier_idx, &plen) in prefill_lens.iter().enumerate() {
         let mut inputs = Vec::with_capacity(concurrency);

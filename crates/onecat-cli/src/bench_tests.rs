@@ -363,7 +363,7 @@ fn rsi_0048_and_0049_full_formatted_bench_report_preserves_verify_ci_parser() {
         verified_tokens: 100,
         delivered_tokens: 98,
         trimmed_tokens: 2,
-        rounds_by_k: [0, 0, 0, 0, 0, 0, 16, 0],
+        rounds_by_k: [0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0],
         spec_round_wall_us: 80_000,
         regular_decode_steps: 1,
         regular_decode_tokens: 1,

@@ -520,6 +520,20 @@ pub fn render_prometheus_with_serve(
         stats.prefix_cache_hits,
         stats.prefix_cache_lookups,
     );
+    let sx = &stats.spec.suffix;
+    let _ = writeln!(
+        out,
+        "# HELP onecat_spec_suffix_rounds_total Cumulative sequence-rounds verified from model-free suffix drafts (--spec-suffix; included in the speculative totals).\n\
+         # TYPE onecat_spec_suffix_rounds_total counter\n\
+         onecat_spec_suffix_rounds_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_spec_suffix_draft_proposed_total Cumulative suffix draft tokens proposed.\n\
+         # TYPE onecat_spec_suffix_draft_proposed_total counter\n\
+         onecat_spec_suffix_draft_proposed_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_spec_suffix_draft_accepted_total Cumulative suffix draft tokens accepted by the target.\n\
+         # TYPE onecat_spec_suffix_draft_accepted_total counter\n\
+         onecat_spec_suffix_draft_accepted_total{{model=\"{escaped}\"}} {}",
+        sx.seq_rounds, sx.draft_proposed, sx.draft_accepted,
+    );
 
     let (serve_l2_hits, serve_l2_evicts, hicache_l2_bytes) = serve.map_or((0, 0, 0), |m| {
         (

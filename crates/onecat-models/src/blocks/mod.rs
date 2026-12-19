@@ -38,7 +38,7 @@ pub use embed_pool::{
 };
 
 pub use gdn_pool::{
-    GdnLayerStorage, GdnPoolConfig, GdnReplayState, GdnSlotMapper, HybridGdnPool,
+    GDN_VERIFY_TMAX, GdnLayerStorage, GdnPoolConfig, GdnReplayState, GdnSlotMapper, HybridGdnPool,
     compute_prefix_gdn_slots, verify_replay_dims_eligible,
 };
 pub use graph_runner::{BucketedGraphRunner, DEFAULT_PRIORITY_BUCKETS, GraphBucketPolicy};

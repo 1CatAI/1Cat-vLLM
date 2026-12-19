@@ -12,7 +12,8 @@ use onecat_ops::{GraphCache, OnecatStream, Session};
 use tracing::warn;
 
 /// High-frequency latency-critical buckets captured eagerly at boot to cut startup capture >60%.
-pub const DEFAULT_PRIORITY_BUCKETS: [usize; 3] = [1, 2, 4];
+/// Only those a caller also lists as candidates: decode lists skip 3, speculative rounds have it.
+pub const DEFAULT_PRIORITY_BUCKETS: [usize; 4] = [1, 2, 3, 4];
 
 /// Deterministic capture/replay decision returned by `GraphBucketPolicy::decide_capture`.
 /// Every TP rank reaches the exact same decision when given identical `(bucket, already_captured)`.
@@ -35,7 +36,7 @@ pub struct GraphBucketPolicy {
 }
 
 impl GraphBucketPolicy {
-    /// Priority-eager `[1, 2, 4]` at boot with deterministic lazy on-demand capture up to `max_bucket`.
+    /// Priority-eager `[1, 2, 3, 4]` at boot with deterministic lazy on-demand capture up to `max_bucket`.
     pub fn priority_eager_with_lazy(max_bucket: usize) -> Self {
         let eager_buckets = DEFAULT_PRIORITY_BUCKETS
             .into_iter()
@@ -345,11 +346,15 @@ mod tests {
 
     #[test]
     fn priority_eager_policy_captures_only_1_2_4_at_boot_and_lazy_captures_larger_buckets() {
-        assert_eq!(DEFAULT_PRIORITY_BUCKETS, [1, 2, 4]);
+        assert_eq!(DEFAULT_PRIORITY_BUCKETS, [1, 2, 3, 4]);
 
         let all_decode = [1, 2, 4, 8, 16, 32, 64];
         let policy = GraphBucketPolicy::priority_eager_with_lazy(64);
         assert_eq!(policy.select_eager_buckets(&all_decode), vec![1, 2, 4]);
+        // Speculative rounds list 3, so three sequences do not pay for four.
+        let all_mtp = [1, 2, 3, 4, 8, 16, 32, 64];
+        assert_eq!(policy.select_eager_buckets(&all_mtp), vec![1, 2, 3, 4]);
+        assert_eq!(policy.resolve_bucket(3, &all_mtp), Some(3));
 
         // Small max_bucket clamps priority eager set cleanly.
         let small = GraphBucketPolicy::priority_eager_with_lazy(2);

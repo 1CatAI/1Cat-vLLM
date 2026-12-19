@@ -12,7 +12,7 @@ use onecat_ops::{
     DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
     OnecatGemmInt8Qpn8Desc, OnecatStream, PinnedBuf, Session,
 };
-use onecat_plan::KvCodecKind;
+use onecat_plan::{KvCodecKind, SPEC_VERIFY_K_CEIL};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -314,7 +314,7 @@ impl SharedDFlash2Engine {
         )?;
         let d_ctx_hidden = sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?;
 
-        let k1 = df_steps + 1;
+        let k1 = df_steps.max(SPEC_VERIFY_K_CEIL) + 1;
         let max_df_toks = df_max_batch * k1;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
         let df_kv_dim = (df_local_kv * df_head_dim) as usize;
@@ -483,7 +483,7 @@ impl SharedDFlash2Engine {
             last_uploaded_bt_row_lens: vec![0usize; df_max_batch],
             last_uploaded_bt_stride: 0,
             scratch_row_active_lens: vec![1usize; df_max_batch.max(64)],
-            h_draft_ids: PinnedBuf::filled(df_max_batch * df_steps, 0i32)?,
+            h_draft_ids: PinnedBuf::filled(df_max_batch * df_steps.max(SPEC_VERIFY_K_CEIL), 0i32)?,
             h_verify_ids: PinnedBuf::filled(df_max_batch * k1, 0i32)?,
             verify_ids_done: Event::new(sess, false)?,
             sync_launched_in_round: false,

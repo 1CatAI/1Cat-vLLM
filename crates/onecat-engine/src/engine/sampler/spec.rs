@@ -156,6 +156,36 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         stream,
     )?;
 
+    sample_gathered_rows(
+        rank,
+        world_size,
+        sharded,
+        sb,
+        gathered_ptr,
+        draft_tokens,
+        sampling,
+        num_seqs,
+        verify_k,
+        seq_seeds,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_gathered_rows(
+    rank: usize,
+    world_size: usize,
+    sharded: bool,
+    sb: &SamplerBuffers,
+    gathered_ptr: *const u32,
+    draft_tokens: &[i32],
+    sampling: &[SamplingParams],
+    num_seqs: i32,
+    verify_k: i32,
+    seq_seeds: &[u64],
+    stream: OnecatStream,
+) -> Result<SpecRejectionOutput> {
+    let total_rows = (num_seqs as usize) * (verify_k as usize);
     if rank == 0 {
         let top_ps: Vec<f32> = sampling.iter().map(|s| s.top_p).collect();
         let top_ks: Vec<i32> = sampling.iter().map(|s| s.top_k).collect();

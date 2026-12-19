@@ -43,7 +43,7 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
     }
 }
 
-fn mock_wake_report(rank: usize) -> RankInitReport {
+pub(in crate::engine) fn mock_wake_report(rank: usize) -> RankInitReport {
     RankInitReport {
         accel: None,
         rank,
@@ -64,6 +64,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         kv_host_bytes_per_block: 0,
         gdn_host_bytes_per_slot: 0,
         supports_embeddings: true,
+        accepts_external_drafts: false,
     }
 }
 

@@ -241,6 +241,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            spec_suffix,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -353,6 +354,7 @@ async fn main() -> Result<()> {
                     bench_sampling,
                     prefix_mode,
                     spec_gpu_timing,
+                    spec_suffix,
                 },
             )
             .await
@@ -362,6 +364,8 @@ async fn main() -> Result<()> {
             cache_dir,
             dflash2_dir,
             dspark_dir,
+            foreign_engram_dir,
+            foreign_engram_adapter,
             embed_from,
             model,
             served_name,
@@ -382,6 +386,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            spec_suffix,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -396,6 +401,12 @@ async fn main() -> Result<()> {
             request_timeout_s,
             lora,
         } => {
+            if foreign_engram_dir.is_some() || foreign_engram_adapter.is_some() {
+                onecat_models::qwen4_moe::set_foreign_engram_config(
+                    foreign_engram_dir,
+                    foreign_engram_adapter,
+                );
+            }
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
@@ -497,6 +508,10 @@ async fn main() -> Result<()> {
                 allow_private_media_urls,
             );
             let engine = Arc::new(OnecatEngine::start(cfg)?);
+            if spec_suffix {
+                engine.set_suffix_drafts(true)?;
+                tracing::info!("model-free suffix drafts enabled for greedy speculative rounds");
+            }
             for (lora_name, lora_path) in &startup_loras {
                 let info = engine.load_lora_adapter(lora_name, lora_path)?;
                 tracing::info!(

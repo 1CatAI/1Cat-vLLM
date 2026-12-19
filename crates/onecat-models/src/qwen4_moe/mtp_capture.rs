@@ -377,6 +377,9 @@ impl Qwen4MoeRank {
                 )?;
                 ple_scratch.pending_async_wait.set(false);
             }
+            if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+                fe_scratch.zero_for_capture(total, stream)?;
+            }
 
             self.step_io
                 .d_token_ids

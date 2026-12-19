@@ -257,10 +257,10 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     let replay_bytes = if replay_eligible {
         let rbuf_layer = 2
             * a.spec_rbuf_nmax
-            * 8
+            * crate::blocks::GDN_VERIFY_TMAX
             * (a.gdn_k_heads_local * 128 + a.gdn_v_heads_local * 128 + a.gdn_v_heads_local * 2)
             * 4;
-        let chist_layer = 2 * a.spec_rbuf_nmax * 8 * gdn_qkv_local * 2;
+        let chist_layer = 2 * a.spec_rbuf_nmax * crate::blocks::GDN_VERIFY_TMAX * gdn_qkv_local * 2;
         a.num_gdn_layers * (rbuf_layer + chist_layer)
     } else {
         0
@@ -449,11 +449,16 @@ pub(super) fn alloc_kv_and_gdn_caches(
         0
     };
 
+    let foreign_engram_reserve_bytes = super::foreign_engram::foreign_engram_vram_reserve_bytes(
+        max_step_tokens,
+        plan.prefill_lane.enabled,
+    );
     let prefill_lane_reserve_bytes = if plan.prefill_lane.enabled {
         plan.prefill_lane.estimated_vram_reserve_bytes
     } else {
         0
-    };
+    }
+    .saturating_add(foreign_engram_reserve_bytes);
     let budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
         arena_bytes: arena.manifest.arena_bytes as usize,

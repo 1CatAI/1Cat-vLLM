@@ -19,5 +19,6 @@ tracing-subscriber.workspace = true
 onecat-ops.workspace = true
 onecat-plan.workspace = true
 onecat-weights.workspace = true
+onecat-models.workspace = true
 onecat-engine.workspace = true
 onecat-serve.workspace = true

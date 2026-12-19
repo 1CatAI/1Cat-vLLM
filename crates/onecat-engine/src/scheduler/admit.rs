@@ -72,6 +72,7 @@ impl ContinuousScheduler {
             enqueued_at: Instant::now(),
             wait_steps: 0,
             bypassed_by_long: false,
+            shared_hold: None,
             preempted_generated_tokens: Vec::new(),
         });
     }
@@ -131,6 +132,9 @@ impl ContinuousScheduler {
     /// Warm prefixes return `false` immediately (zero wait); disabled prefix reuse or prompts
     /// `<= block_size` also return `false`.
     pub(super) fn is_waiting_on_prefix_leader(&self, w: &WaitingRequest) -> bool {
+        if self.is_waiting_on_shared_prefill(w) {
+            return true;
+        }
         let Some(leader_id) = w.req.prefix_leader_id else {
             return false;
         };
@@ -377,6 +381,7 @@ impl ContinuousScheduler {
             && !self.free_gdn_slots.is_empty()
             && !self.waiting.is_empty()
         {
+            self.refresh_shared_prefill_holds();
             let Some(best_idx) = self.select_next_waiting_idx() else {
                 break;
             };

@@ -8,7 +8,7 @@ use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Event, OnecatStream, PinnedBuf, Session};
-use onecat_plan::{KvCodecKind, ModelConfig};
+use onecat_plan::{KvCodecKind, ModelConfig, SPEC_VERIFY_K_CEIL};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -214,7 +214,9 @@ pub(super) fn init_dflash2_state(
         df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
     }
 
-    let k1 = df_steps + 1;
+    // Stage 2 (wide verification): verify-side slabs and the external-draft upload target are
+    // sized for the widest legal round (SPEC_VERIFY_K_CEIL + 1 tokens), not just df_steps + 1.
+    let k1 = df_steps.max(SPEC_VERIFY_K_CEIL) + 1;
     let max_df_toks = df_max_batch * k1;
     let ctx_chunk_cap = max_step_tokens.min(1024).max(max_df_toks).max(1);
     let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
@@ -429,14 +431,15 @@ pub(super) fn init_dflash2_state(
             .alloc_buffer(df_max_batch * df_steps * (df_hidden as usize) * 2)?,
         d_draft_mask_row_ids,
         draft_mask_stride,
-        d_draft_out_ids: sess.alloc_zeroed(df_max_batch * df_steps * 4, stream)?,
+        d_draft_out_ids: sess
+            .alloc_zeroed(df_max_batch * df_steps.max(SPEC_VERIFY_K_CEIL) * 4, stream)?,
         d_verify_out_ids: sess.alloc_zeroed(df_max_batch * k1 * 4, stream)?,
         candidate_selector,
         h_ver_block_table: PinnedBuf::filled(bt_cap, dummy_kv_block)?,
         last_uploaded_bt: vec![0i32; bt_cap],
         last_uploaded_bt_row_lens: vec![0usize; df_max_batch],
         last_uploaded_bt_stride: 0,
-        h_draft_ids: PinnedBuf::filled(df_max_batch * df_steps, 0i32)?,
+        h_draft_ids: PinnedBuf::filled(df_max_batch * df_steps.max(SPEC_VERIFY_K_CEIL), 0i32)?,
         h_verify_ids: PinnedBuf::filled(df_max_batch * k1, 0i32)?,
         verify_ids_done: Event::new(sess, false)?,
         sync_launched_in_round: false,

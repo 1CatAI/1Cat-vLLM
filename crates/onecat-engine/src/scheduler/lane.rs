@@ -17,6 +17,10 @@ use super::vision_prefix::{
 };
 use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
 
+/// Smallest production lane chunk: keeps lane chunks away from decode-only global `__device__` BSS
+/// kernels and aligned to 4/block_size for TP4 SP-HC & checkpoints.
+pub(super) const MIN_LANE_CHUNK_TOKENS: usize = 129;
+
 /// One long-prompt request admitted into `WaitingForLane` with disjoint pre-allocated KV blocks,
 /// a logical GDN slot, and an optional MTP slot until `[0 .. target_lane_tokens)` finish on lane.
 pub(super) struct LaneJob {
@@ -100,6 +104,7 @@ impl ContinuousScheduler {
             enqueued_at: Instant::now(),
             wait_steps: self.lpm_max_wait_steps,
             bypassed_by_long: false,
+            shared_hold: None,
             preempted_generated_tokens: job.preempted_generated_tokens,
         });
     }
@@ -351,6 +356,7 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
             return 0;
         };
+        self.refresh_shared_prefill_holds();
         // Multi-long burst coalescing (both simultaneous and staggered >= 4 long prompts with no
         // active decoders and no waiting short prompts to protect): drain idle lane jobs into
         // `running` and keep the burst on the 80-SM Main Path instead of splitting 4+4 across
@@ -458,13 +464,12 @@ impl ContinuousScheduler {
             // that checkpoint target (saving the full recurrent prefix snapshot while keeping
             // every lane chunk >= MIN_LANE_CHUNK_TOKENS), leaving only 1..=bs tail tokens for
             // Main Path handoff. Pure-attention models keep `prompt_len - 1`.
-            let replay_end = ((prompt_len - 1) / bs) * bs;
-            let target_lane_tokens =
-                if self.hybrid_cache.is_some() && replay_end > pfx.cached_tokens {
-                    replay_end
-                } else {
-                    prompt_len - 1
-                };
+            let target_lane_tokens = self.target_lane_tokens_for(
+                prompt_len,
+                pfx.cached_tokens,
+                &pfx.checkpoint_targets,
+                &pfx.periodic_checkpoints,
+            );
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
                 gdn_slot,
@@ -481,6 +486,7 @@ impl ContinuousScheduler {
                 in_flight: false,
             });
             admitted += 1;
+            self.refresh_shared_prefill_holds();
         }
         admitted
     }
@@ -503,10 +509,7 @@ impl ContinuousScheduler {
                 let j = &self.lane.jobs[chosen_idx];
                 let start = j.computed_tokens;
                 // Balance the penultimate lane chunk when a tiny tail (`< 129` tokens) would
-                // remain, keeping every production lane chunk `>= 129` tokens (away from
-                // decode-only global `__device__` BSS kernels and aligned to 4/block_size for
-                // TP4 SP-HC & checkpoints).
-                const MIN_LANE_CHUNK_TOKENS: usize = 129;
+                // remain (see `MIN_LANE_CHUNK_TOKENS`).
                 let mut cap = j.target_lane_tokens;
                 if let Some(ref hc) = self.hybrid_cache {
                     for &target in &j.checkpoint_targets {

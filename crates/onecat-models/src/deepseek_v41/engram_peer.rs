@@ -333,13 +333,13 @@ impl EngramPeerClient {
 }
 
 /// Combined local RAM slab + remote IB peer pool attached to `SharedEngramHost`.
-pub(super) struct EngramRamPool {
+pub(crate) struct EngramRamPool {
     pub(super) local_slab: Option<Arc<ChunkedRowSlab>>,
     pub(super) peer: Option<Arc<EngramPeerClient>>,
 }
 
 impl EngramRamPool {
-    pub(super) fn from_env(layer: usize, row_path: &Path, total_rows: u64) -> Self {
+    pub(crate) fn from_env(layer: usize, row_path: &Path, total_rows: u64) -> Self {
         let local_rows = std::env::var("ONECAT_ENGRAM_LOCAL_ROWS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
