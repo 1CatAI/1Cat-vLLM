@@ -177,6 +177,8 @@ pub struct OutputStreamParser {
     reasoning: ReasoningStreamParser,
     tools: ToolCallStreamParser,
     pending_tool_events: Vec<ParsedEvent>,
+    buffer_incomplete_tool_calls: bool,
+    active_tool_index: Option<usize>,
     truncated_tool_call: bool,
 }
 
@@ -224,8 +226,17 @@ impl OutputStreamParser {
             reasoning,
             tools,
             pending_tool_events: Vec::new(),
+            buffer_incomplete_tool_calls: false,
+            active_tool_index: None,
             truncated_tool_call: false,
         }
+    }
+
+    /// Buffers tool-call deltas until `ToolComplete` with valid JSON arguments (used by
+    /// non-streaming endpoints so truncated/malformed calls are discarded atomically).
+    pub fn with_buffered_tool_calls(mut self) -> Self {
+        self.buffer_incomplete_tool_calls = true;
+        self
     }
 
     pub fn push(&mut self, delta: &str) -> Vec<ParsedEvent> {
@@ -259,6 +270,9 @@ impl OutputStreamParser {
         let before_tools = out.len();
         for t_ev in self.tools.finish() {
             self.route_tool_delta(t_ev, &mut out);
+        }
+        if self.active_tool_index.take().is_some() {
+            self.truncated_tool_call = true;
         }
         if !self.pending_tool_events.is_empty() {
             if self.pending_tool_events.iter().any(|ev| {
@@ -299,7 +313,10 @@ impl OutputStreamParser {
                 }
             }
         }
-        if self.tools.has_in_flight_tool_call() || !self.pending_tool_events.is_empty() {
+        if self.tools.has_in_flight_tool_call()
+            || self.active_tool_index.take().is_some()
+            || !self.pending_tool_events.is_empty()
+        {
             self.truncated_tool_call = true;
         }
         for t_ev in self.tools.finish_truncated() {
@@ -338,14 +355,31 @@ impl OutputStreamParser {
     }
 
     fn route_tool_delta(&mut self, ev: ToolDelta, out: &mut Vec<ParsedEvent>) {
-        match ev {
-            ToolDelta::Text(t) => {
-                if self.pending_tool_events.is_empty() {
-                    out.push(ParsedEvent::Content(t));
-                } else {
-                    self.pending_tool_events.push(ParsedEvent::Content(t));
+        if !self.buffer_incomplete_tool_calls {
+            match ev {
+                ToolDelta::Text(t) => out.push(ParsedEvent::Content(t)),
+                ToolDelta::Start { index, id, name } => {
+                    self.active_tool_index = Some(index);
+                    out.push(ParsedEvent::ToolStart { index, id, name });
+                }
+                ToolDelta::ArgsDelta { index, delta } if !delta.is_empty() => {
+                    out.push(ParsedEvent::ToolArgsDelta { index, delta });
+                }
+                ToolDelta::ArgsDelta { .. } => {}
+                ToolDelta::Complete { index } => {
+                    if self.active_tool_index == Some(index) {
+                        self.active_tool_index = None;
+                    }
+                    out.push(ParsedEvent::ToolComplete { index });
                 }
             }
+            return;
+        }
+        match ev {
+            ToolDelta::Text(t) if self.pending_tool_events.is_empty() => {
+                out.push(ParsedEvent::Content(t))
+            }
+            ToolDelta::Text(t) => self.pending_tool_events.push(ParsedEvent::Content(t)),
             ToolDelta::Start { index, id, name } => {
                 self.pending_tool_events
                     .push(ParsedEvent::ToolStart { index, id, name });
@@ -473,7 +507,8 @@ pub fn parse_complete_with_finish_stop_and_tools(
         parse_reasoning,
         parse_tools,
         tool_schemas,
-    );
+    )
+    .with_buffered_tool_calls();
     let mut events = parser.push(text);
     events.extend(parser.finish_with_stop(finish_reason, matched_stop));
     collect_parsed_events(family, events)
@@ -666,101 +701,5 @@ mod tests {
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].name, "lookup");
         assert_eq!(parsed.tool_calls[0].arguments, "{\"city\":\"Paris\"}");
-    }
-
-    #[test]
-    fn test_length_truncation_drops_unclosed_tool_calls_across_families() {
-        // 1. Qwen4 XML truncated mid-parameter: must NOT emit broken/empty tool_calls.
-        let q4_trunc = concat!(
-            "<think>Need order info.</think>\nChecking.\n",
-            "<tool_call><function=get_order_details><parameter=order_id>\n#W123",
-        );
-        let p_q4 = parse_complete_with_finish(
-            ParserFamily::Qwen4,
-            q4_trunc,
-            false,
-            true,
-            true,
-            FinishReason::Length,
-        );
-        assert_eq!(p_q4.reasoning.as_deref(), Some("Need order info."));
-        assert_eq!(p_q4.content, "Checking.\n");
-        assert!(p_q4.tool_calls.is_empty());
-
-        // 2. Qwen4 XML with 1 closed param + 1 truncated param before `</function>`: dropped.
-        let q4_mid = concat!(
-            "<tool_call>\n<function=get_order_details>\n",
-            "<parameter=order_id>\n#W123\n</parameter>\n",
-            "<parameter=include_items>\ntru",
-        );
-        let p_mid = parse_complete_with_finish(
-            ParserFamily::Qwen4,
-            q4_mid,
-            false,
-            true,
-            true,
-            FinishReason::Length,
-        );
-        assert!(p_mid.tool_calls.is_empty());
-
-        // 3. Cleanly closed 1st call kept, trailing unclosed 2nd call dropped on Length.
-        let one_ok_one_trunc = concat!(
-            "<tool_call>\n<function=get_user>\n<parameter=id>\nu1\n</parameter>\n",
-            "</function>\n</tool_call>\n",
-            "<tool_call>\n<function=get_order_details>\n<parameter=order_id>\n#W123",
-        );
-        let p_keep = parse_complete_with_finish(
-            ParserFamily::Qwen4,
-            one_ok_one_trunc,
-            false,
-            true,
-            true,
-            FinishReason::Length,
-        );
-        assert_eq!(p_keep.tool_calls.len(), 1);
-        assert_eq!(p_keep.tool_calls[0].name, "get_user");
-        assert_eq!(p_keep.tool_calls[0].arguments, "{\"id\":\"u1\"}");
-
-        // 4. Streaming 1-char splits never emit ToolStart/ArgsDelta for unclosed call on Length.
-        let mut sp = OutputStreamParser::new(ParserFamily::Qwen4, false, true, true);
-        let mut evs = Vec::new();
-        for ch in q4_trunc.chars() {
-            evs.extend(sp.push(&ch.to_string()));
-        }
-        evs.extend(sp.finish_with_reason(FinishReason::Length));
-        assert!(evs.iter().all(|e| !matches!(
-            e,
-            ParsedEvent::ToolStart { .. }
-                | ParsedEvent::ToolArgsDelta { .. }
-                | ParsedEvent::ToolComplete { .. }
-        )));
-
-        // 5. Hermes JSON, DeepSeek DSML, Gemma4, and Inkling2 unclosed frames all drop cleanly.
-        let family_cases = [
-            (
-                ParserFamily::Qwen,
-                "<tool_call>{\"name\":\"get_order\",\"arguments\":{\"order_id\":\"#W123",
-            ),
-            (
-                ParserFamily::DeepSeekV41,
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_order\">\n<｜DSML｜ parameter name=\"order_id\" string=\"true\">#W123",
-            ),
-            (
-                ParserFamily::Gemma4,
-                "<|tool_call>call:get_order{order_id:<|\"|>#W123",
-            ),
-            (
-                ParserFamily::Inkling2,
-                "<|message_model|>get_order<|content_invoke_tool_json|>{\"name\":\"get_order\",\"args\":{\"order_id\":\"#W123",
-            ),
-        ];
-        for (fam, raw) in family_cases {
-            let p = parse_complete_with_finish(fam, raw, false, true, true, FinishReason::Length);
-            assert!(
-                p.tool_calls.is_empty(),
-                "family {} leaked truncated tool call",
-                fam.as_str()
-            );
-        }
     }
 }

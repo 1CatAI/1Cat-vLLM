@@ -6,8 +6,30 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    PdRole, PleResidencyPolicy, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
+
+/// Opt-in host page-cache residency controls for RAM-mapped Qwen4 PLE tables (#1932).
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct PleResidencyCliArgs {
+    /// Pin the single shared file-backed PLE mmap in host RAM via `mlock(2)` on rank 0 (requires sufficient `RLIMIT_MEMLOCK` / `LimitMEMLOCK=infinity`).
+    #[arg(long)]
+    pub(crate) ple_pin: bool,
+    /// Periodically monitor PLE `mincore(2)` residency and trigger yielding background re-warm when it drops below `PCT` (default: 95 when flag is passed without `=PCT`).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "95", value_name = "PCT")]
+    pub(crate) ple_rewarm: Option<u8>,
+}
+
+impl PleResidencyCliArgs {
+    pub(crate) fn into_policy(self) -> anyhow::Result<PleResidencyPolicy> {
+        let policy = PleResidencyPolicy {
+            pin: self.ple_pin,
+            rewarm_threshold_pct: self.ple_rewarm,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+}
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
@@ -360,6 +382,8 @@ pub(crate) enum Commands {
         spec_gpu_timing: bool,
         #[command(flatten)]
         scheduler: SchedulerCliArgs,
+        #[command(flatten)]
+        ple: PleResidencyCliArgs,
     },
 
     /// Launch OpenAI/Anthropic/Responses HTTP/SSE serving endpoint (/health, /ready, /v1/*, /metrics).
@@ -411,6 +435,9 @@ pub(crate) enum Commands {
         /// Force greedy sampling (temperature=0.0) when clients omit sampling params, ignoring generation_config.json.
         #[arg(long)]
         default_greedy: bool,
+        /// Optional default JSON object merged under per-request `chat_template_kwargs` (request wins), e.g. `{"enable_thinking":true,"reasoning_effort":"medium"}`.
+        #[arg(long, value_name = "JSON")]
+        default_chat_template_kwargs: Option<String>,
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
@@ -464,6 +491,8 @@ pub(crate) enum Commands {
         pd_min_prompt: usize,
         #[command(flatten)]
         scheduler: SchedulerCliArgs,
+        #[command(flatten)]
+        ple: PleResidencyCliArgs,
     },
 
     /// Launch SGLang-style Prefix-Aware DP or Disaggregated PD Load Balancer (`--workers` or `--prefill` + `--decode`).
@@ -500,6 +529,23 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = 600)]
         request_timeout_s: u64,
     },
+}
+
+/// Parse a `--default-chat-template-kwargs <JSON>` CLI flag into a JSON object map.
+pub(crate) fn parse_default_chat_template_kwargs(
+    raw: &str,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid --default-chat-template-kwargs JSON '{raw}': {err} (expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}')"
+        )
+    })?;
+    match val {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => anyhow::bail!(
+            "invalid --default-chat-template-kwargs '{raw}': expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}'"
+        ),
+    }
 }
 
 /// Parse a `--lora NAME=PATH` CLI specification into `(adapter_name, adapter_dir)`.

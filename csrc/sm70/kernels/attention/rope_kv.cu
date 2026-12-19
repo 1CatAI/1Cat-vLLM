@@ -1113,15 +1113,15 @@ OnecatStatus launch_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
 
 extern "C" {
 
-OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
-                                         int32_t max_position,
-                                         int32_t rotary_dim, double rope_theta,
-                                         double yarn_factor,
-                                         OnecatStream stream) {
+OnecatStatus onecat_rope_init_fp64_cache_ex(
+    void* cos_sin_cache_fp32, int32_t max_position, int32_t rotary_dim,
+    double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
+    OnecatStream stream) {
   if (cos_sin_cache_fp32 == nullptr || max_position <= 0 || rotary_dim <= 0 ||
-      (rotary_dim & 1) != 0 || rope_theta <= 0.0) {
+      (rotary_dim & 1) != 0 || rope_theta <= 0.0 ||
+      yarn_original_max_position < 0) {
     onecat::detail::set_last_error(
-        "onecat_rope_init_fp64_cache: invalid arguments");
+        "onecat_rope_init_fp64_cache_ex: invalid arguments");
     return ONECAT_ERR_INVALID_ARG;
   }
 
@@ -1138,7 +1138,9 @@ OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
     constexpr double kBetaFast = 32.0;
     constexpr double kBetaSlow = 1.0;
     const double orig_max_pos =
-        std::fmax(1.0, static_cast<double>(max_position) / yarn_factor);
+        (yarn_original_max_position > 0)
+            ? static_cast<double>(yarn_original_max_position)
+            : std::fmax(1.0, static_cast<double>(max_position) / yarn_factor);
     const double denom = 2.0 * log_theta;
     double low = std::floor((static_cast<double>(rotary_dim) *
                              std::log(orig_max_pos / (kBetaFast * 2.0 * kPi))) /
@@ -1170,7 +1172,17 @@ OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
       neg_log_theta_over_dim, yarn_factor, yarn_low, yarn_inv_span, mscale);
 
   return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_rope_init_fp64_cache");
+                                    "onecat_rope_init_fp64_cache_ex");
+}
+
+OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
+                                         int32_t max_position,
+                                         int32_t rotary_dim, double rope_theta,
+                                         double yarn_factor,
+                                         OnecatStream stream) {
+  return onecat_rope_init_fp64_cache_ex(cos_sin_cache_fp32, max_position,
+                                        rotary_dim, rope_theta, yarn_factor, 0,
+                                        stream);
 }
 
 OnecatStatus onecat_qk_norm_rope_kv_write(const OnecatQkNormRopeKvDesc* desc,

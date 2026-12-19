@@ -532,3 +532,47 @@ fn mtp_commit_tracks_rolled_back_kv_blocks_and_freed_gdn_slots() {
     assert!(cs5.rolled_back_kv_blocks);
     assert!(cs5.freed_gdn_slots);
 }
+
+#[test]
+fn issue_1944_scheduler_attaches_per_request_spec_and_timing_telemetry_on_eos() {
+    let tok = mtp_test_tokenizer();
+    let kv = PagedKvPool::new(32, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 32, 4, 32, 128, false, 3, 3, vec![127])
+        .with_model_family(ModelFamily::Qwen4Moe)
+        .with_spec_dynamic(false);
+
+    let (req, mut rx) = make_mtp_req(202, vec![1, 2, 3], 32);
+    sched.enqueue(req);
+    let ScheduledWork::Standard(p1) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    sched.commit_step(&p1, &[10], &tok);
+    let t0 = rx.try_recv().unwrap();
+    assert!(t0.telemetry.is_none());
+
+    // Round 1: propose 3 drafts, accept 2 (tokens [20, 21] + bonus 22).
+    let ScheduledWork::MtpRound(r1) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 1");
+    };
+    let (_, _, def1) = sched.commit_mtp_round_fast(&r1, &[20, 21, 23], &[20, 21, 22, 24], Some(1));
+    sched.flush_emissions(def1, &tok);
+    for _ in 0..3 {
+        assert!(rx.try_recv().unwrap().telemetry.is_none());
+    }
+
+    // Round 2: propose 3 drafts ([25, 127, 26]), accept 2 drafts ([25, 127]) hitting EOS at pos 1.
+    let ScheduledWork::MtpRound(r2) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 2");
+    };
+    let (_, _, def2) =
+        sched.commit_mtp_round_fast(&r2, &[25, 127, 26], &[25, 127, 27, 28], Some(1));
+    sched.flush_emissions(def2, &tok);
+    assert!(rx.try_recv().unwrap().telemetry.is_none());
+    let last = rx.try_recv().unwrap();
+    assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+    let tel = last.telemetry.expect("terminal token must carry telemetry");
+    assert_eq!(tel.num_spec_steps, 2);
+    assert_eq!(tel.num_draft_tokens, 6);
+    assert_eq!(tel.num_accepted_draft_tokens, 4);
+    assert!(tel.prefill_s >= 0.0 && tel.decode_s >= 0.0 && tel.ttft_s >= tel.prefill_s);
+}

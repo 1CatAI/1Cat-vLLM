@@ -314,6 +314,7 @@ impl PdOrchestrator {
                 completion_tokens: 1,
                 logprob_info: prefill_resp.first_logprob.map(TokenLogprobInfo::from),
                 matched_stop: None,
+                telemetry: None,
             });
             self.metrics
                 .zero_xfer_completions
@@ -555,6 +556,7 @@ fn send_terminal(
         completion_tokens: 0,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     });
 }
 

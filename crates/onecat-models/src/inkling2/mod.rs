@@ -178,12 +178,13 @@ impl Inkling2Rank {
         let cos_sin_cache = if needs_rope_cache {
             let buf =
                 sess.alloc_buffer(max_pos * (rotary_dim as usize) * std::mem::size_of::<f32>())?;
-            ops_attention::rope_init_fp64_cache(
+            ops_attention::rope_init_fp64_cache_ex(
                 DeviceMutPtr::from_buf(&buf),
                 max_pos as i32,
                 rotary_dim,
                 model_cfg.rope_theta,
                 model_cfg.yarn_factor,
+                model_cfg.yarn_original_max_position_embeddings as i32,
                 stream,
             )?;
             buf

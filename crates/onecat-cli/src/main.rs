@@ -266,8 +266,10 @@ async fn main() -> Result<()> {
             prefix_mode,
             spec_gpu_timing,
             scheduler,
+            ple,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
+            onecat_engine::configure_ple_residency(ple.into_policy()?);
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -398,6 +400,7 @@ async fn main() -> Result<()> {
             gpu_memory_util,
             min_sm_clock,
             default_greedy,
+            default_chat_template_kwargs,
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
@@ -417,8 +420,14 @@ async fn main() -> Result<()> {
             pd_prefill,
             pd_min_prompt,
             scheduler,
+            ple,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
+            onecat_engine::configure_ple_residency(ple.into_policy()?);
+            let default_chat_template_kwargs = default_chat_template_kwargs
+                .as_deref()
+                .map(cli_args::parse_default_chat_template_kwargs)
+                .transpose()?;
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
@@ -553,6 +562,7 @@ async fn main() -> Result<()> {
                 otel_endpoint: resolved_otel_endpoint,
                 default_max_tokens: default_max_tokens.filter(|&n| n > 0),
                 default_greedy,
+                default_chat_template_kwargs,
                 cors_allow_origin: cors_origin,
                 media_policy,
                 pd_prefill_peers: pd_prefill,

@@ -44,23 +44,32 @@ fn collect_stream(
     events.extend(parser.finish_with_stop(finish, matched_stop));
 
     let mut content = String::new();
-    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut calls: Vec<(String, String, bool)> = Vec::new();
     for ev in events {
         match ev {
             ParsedEvent::Content(c) => content.push_str(&c),
             ParsedEvent::ToolStart { index, name, .. } => {
                 while calls.len() <= index {
-                    calls.push((String::new(), String::new()));
+                    calls.push((String::new(), String::new(), false));
                 }
                 calls[index].0 = name;
             }
             ParsedEvent::ToolArgsDelta { index, delta } => {
                 calls[index].1.push_str(&delta);
             }
-            ParsedEvent::Reasoning(_) | ParsedEvent::ToolComplete { .. } => {}
+            ParsedEvent::ToolComplete { index } => {
+                if let Some(slot) = calls.get_mut(index) {
+                    slot.2 = true;
+                }
+            }
+            ParsedEvent::Reasoning(_) => {}
         }
     }
-    (content, calls, parser.had_truncated_tool_call())
+    let completed = calls
+        .into_iter()
+        .filter_map(|(n, a, done)| done.then_some((n, a)))
+        .collect();
+    (content, completed, parser.had_truncated_tool_call())
 }
 
 #[test]

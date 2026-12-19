@@ -603,3 +603,35 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     assert!(plan_ring.vram.num_kv_blocks > 100_000);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown() {
+    let mut hw_pcie16 = v100_16gb(4);
+    for d in &mut hw_pcie16 {
+        d.nvlink_peers_mask = 0;
+    }
+    let cfg = EngineConfig {
+        tp_size: 4,
+        max_context: 32_768,
+        max_concurrency: 4,
+        kv_codec: KvCodecKind::Fp8E4m3,
+        mtp_steps: 4,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw_pcie16, &qwen4_35b_cfg(true)).unwrap();
+    assert!(plan.vram.num_kv_blocks >= 4096);
+    assert!(plan.vram.kv_capacity_tokens >= 32_768);
+
+    // When another process occupies most of a 16GB GPU, the OOM error must report total/free VRAM
+    // and warn about external occupancy rather than blaming weights alone.
+    let mut hw_busy = hw_pcie16;
+    for d in &mut hw_busy {
+        d.free_vram_bytes = 6 * GIB;
+    }
+    let err = SM70ExecutionPlan::resolve(&cfg, &hw_busy, &qwen4_35b_cfg(true))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("insufficient VRAM for KV cache"), "{err}");
+    assert!(err.contains("free"), "{err}");
+    assert!(err.contains("another process"), "{err}");
+}

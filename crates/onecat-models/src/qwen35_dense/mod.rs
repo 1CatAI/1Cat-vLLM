@@ -210,12 +210,13 @@ impl Qwen35DenseRank {
         let max_pos = plan.max_context.max(1024);
         let cos_sin_cache =
             sess.alloc_buffer(max_pos * (rotary_dim as usize) * std::mem::size_of::<f32>())?;
-        ops_attention::rope_init_fp64_cache(
+        ops_attention::rope_init_fp64_cache_ex(
             DeviceMutPtr::from_buf(&cos_sin_cache),
             max_pos as i32,
             rotary_dim,
             model_cfg.rope_theta,
             model_cfg.yarn_factor,
+            model_cfg.yarn_original_max_position_embeddings as i32,
             stream,
         )?;
 

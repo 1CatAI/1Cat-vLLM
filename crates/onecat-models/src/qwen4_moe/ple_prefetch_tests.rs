@@ -264,6 +264,7 @@ fn start_ple_prefetch_if_cold_skips_respawn_after_eviction_capped_pass() {
         key.clone(),
         PrefetchEntry::Finished {
             eviction_capped: true,
+            finished_at: Instant::now(),
         },
     );
     // Even if OS pages were dropped on Linux, Phase-2 init_ple_state must NOT respawn.
@@ -371,4 +372,65 @@ fn rsi_0066_prefetch_resolves_local_sidecar_and_never_falls_back_externally() {
     assert_eq!(resolve_ple_bin_path(&new_dir), None);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue_1932_ple_residency_policy_validation_mlock_and_eviction_cooldown() {
+    use onecat_plan::PleResidencyPolicy;
+
+    assert!(PleResidencyPolicy::default().validate().is_ok());
+    assert!(
+        PleResidencyPolicy {
+            pin: true,
+            rewarm_threshold_pct: Some(95),
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        PleResidencyPolicy {
+            pin: false,
+            rewarm_threshold_pct: Some(0),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        PleResidencyPolicy {
+            pin: false,
+            rewarm_threshold_pct: Some(100),
+        }
+        .validate()
+        .is_err()
+    );
+
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_global_state();
+
+    // Small 8 KiB file pins cleanly with `mlock(2)` under default RLIMIT_MEMLOCK.
+    let tmp = TempFile::new("ple_pin_ok", &vec![0x5Au8; 8192]);
+    let mmap = Arc::new(MmapReadOnly::open_random(&tmp.0).unwrap());
+    configure_ple_residency(PleResidencyPolicy {
+        pin: true,
+        rewarm_threshold_pct: None,
+    });
+    apply_ple_residency_policy(&tmp.0, &mmap).expect("small mlock should succeed");
+    assert!(ple_warmup_status().unwrap().completed_once);
+
+    // Expired `eviction_capped` entry must NOT permanently lock out re-warm.
+    let key = fs::canonicalize(&tmp.0).unwrap();
+    let lock = PLE_PREFETCH_HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
+    lock.lock().unwrap().insert(
+        key.clone(),
+        PrefetchEntry::Finished {
+            eviction_capped: true,
+            finished_at: Instant::now() - PLE_EVICT_COOLDOWN - Duration::from_secs(1),
+        },
+    );
+    assert_eq!(check_or_reap(&key), PrefetchCheck::FinishedClean);
+
+    configure_ple_residency(PleResidencyPolicy::default());
+    reset_global_state();
 }

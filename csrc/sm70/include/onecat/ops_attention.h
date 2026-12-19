@@ -22,6 +22,15 @@ OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
                                          double yarn_factor,
                                          OnecatStream stream);
 
+// Extended FP64 RoPE cache initializer honoring explicit YaRN
+// `original_max_position_embeddings` (`yarn_original_max_position > 0`) so
+// `--max-context` only sizes table rows without shifting the YaRN correction
+// range (#1935). Pass 0 to fall back to `max_position / yarn_factor`.
+OnecatStatus onecat_rope_init_fp64_cache_ex(
+    void* cos_sin_cache_fp32, int32_t max_position, int32_t rotary_dim,
+    double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
+    OnecatStream stream);
+
 typedef struct OnecatQkNormRopeKvDesc {
   void* q;  // [num_tokens, num_q_heads, head_dim] FP16 (in-place norm+rope)
   void* k;  // [num_tokens, num_kv_heads, head_dim] FP16

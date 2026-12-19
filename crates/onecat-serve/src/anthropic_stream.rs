@@ -393,7 +393,6 @@ impl AnthropicStreamDriver {
             }
             ParsedEvent::ToolStart { id, name, .. } => {
                 self.close_active_block(out);
-                self.saw_tool_use = true;
                 let idx = self.next_block_index;
                 self.next_block_index += 1;
                 let start = json!({
@@ -423,6 +422,7 @@ impl AnthropicStreamDriver {
                 }
             }
             ParsedEvent::ToolComplete { .. } => {
+                self.saw_tool_use = true;
                 if matches!(self.active, ActiveBlock::ToolUse { .. }) {
                     self.close_active_block(out);
                 }
@@ -696,8 +696,10 @@ mod tests {
             10,
             4,
         );
+        // Incremental streaming (#1926) may open the tool_use block, but truncation MUST report
+        // `stop_reason = "max_tokens"` (never `"tool_use"`) and never leak raw XML into text.
         assert!(events.iter().all(|(name, data)| {
-            *name != "content_block_start" || !data.contains("\"tool_use\"")
+            *name != "content_block_delta" || !data.contains("\"text_delta\"")
         }));
         let delta_ev = events.iter().find(|(k, _)| *k == "message_delta").unwrap();
         let delta: Value = serde_json::from_str(&delta_ev.1).unwrap();

@@ -282,3 +282,51 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         "got: {int8_err}"
     );
 }
+
+#[test]
+fn yarn_parses_original_max_position_embeddings_independently_of_max_context() {
+    let flash_next = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "vocab_size": 248320,
+            "hidden_size": 2560,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "max_position_embeddings": 1048576,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 262144,
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25
+            }
+        }
+    }))
+    .unwrap();
+    assert!((flash_next.yarn_factor - 4.0).abs() < 1e-9);
+    assert_eq!(flash_next.yarn_original_max_position_embeddings, 262_144);
+    assert_eq!(flash_next.rotary_dim, 64);
+
+    let rope_scaling = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen2ForCausalLM"],
+        "model_type": "qwen2",
+        "vocab_size": 152064,
+        "hidden_size": 3584,
+        "intermediate_size": 18944,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 28,
+        "num_key_value_heads": 4,
+        "max_position_embeddings": 131072,
+        "rope_scaling": {
+            "type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 32768
+        }
+    }))
+    .unwrap();
+    assert!((rope_scaling.yarn_factor - 4.0).abs() < 1e-9);
+    assert_eq!(rope_scaling.yarn_original_max_position_embeddings, 32_768);
+}

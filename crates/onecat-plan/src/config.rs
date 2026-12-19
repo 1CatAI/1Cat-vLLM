@@ -73,6 +73,29 @@ fn default_true() -> bool {
     true
 }
 
+/// Opt-in host page-cache residency policy for the RAM-mapped Qwen4 PLE table (#1932).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PleResidencyPolicy {
+    /// Pin the single shared file-backed PLE mmap in RAM via `mlock(2)` on rank 0.
+    #[serde(default)]
+    pub pin: bool,
+    /// Periodically probe `mincore(2)` residency and trigger yielding background re-warm
+    /// whenever resident percentage drops below this threshold (`1..=99`).
+    #[serde(default)]
+    pub rewarm_threshold_pct: Option<u8>,
+}
+
+impl PleResidencyPolicy {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(pct) = self.rewarm_threshold_pct
+            && !(1..=99).contains(&pct)
+        {
+            anyhow::bail!("--ple-rewarm threshold must be in 1..=99 (got {pct})");
+        }
+        Ok(())
+    }
+}
+
 /// Strongly-typed 1Cat 2.0 Engine Configuration (25 fields; strictly <= 25).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {

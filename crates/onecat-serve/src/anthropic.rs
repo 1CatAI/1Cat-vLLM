@@ -151,13 +151,20 @@ pub(crate) fn prepare_anthropic_prompt(
         inject_constraint_instruction(&mut tmpl_msgs, &inst);
     }
 
-    let (enable_thinking, reasoning_effort) = resolve_anthropic_thinking(
+    let (mut enable_thinking, reasoning_effort) = resolve_anthropic_thinking(
         input.thinking.as_ref(),
         input
             .output_config
             .as_ref()
             .and_then(|c| c.effort.as_deref()),
     );
+    if enable_thinking.is_none() {
+        enable_thinking = input
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(Value::as_bool);
+    }
     let parse_reasoning = enable_thinking != Some(false)
         || matches!(
             parser_family,
@@ -245,6 +252,12 @@ pub async fn anthropic_messages_handler(
         .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
         .and_then(|th| th.budget_tokens)
         .filter(|&b| b > 0);
+    let has_thinking = req.thinking.is_some();
+    let has_effort = req
+        .output_config
+        .as_ref()
+        .and_then(|c| c.effort.as_deref())
+        .is_some();
     let prepared = match prepare_anthropic_prompt(
         &state.chat_renderer,
         state.parser_family,
@@ -256,7 +269,12 @@ pub async fn anthropic_messages_handler(
             parallel_tool_calls: req.parallel_tool_calls,
             thinking: req.thinking,
             output_config: req.output_config,
-            chat_template_kwargs: req.chat_template_kwargs,
+            chat_template_kwargs: crate::openai::openai_prompt::merge_chat_template_kwargs(
+                state.ops.config.default_chat_template_kwargs.as_ref(),
+                req.chat_template_kwargs,
+                has_thinking,
+                has_effort,
+            ),
             min_pixels: req.min_pixels,
             max_pixels: req.max_pixels,
         },

@@ -444,14 +444,14 @@ mod tests {
         assert_eq!(t_det, "<tool_call>   ");
         assert!(c_det.is_empty());
 
-        // 3. Truncated unclosed stringified arguments MUST be discarded (RSI-0014),
+        // 3. Truncated unclosed stringified arguments MUST never complete (RSI-0014),
         //    while complete valid stringified JSON arguments decode and complete cleanly.
         let (t_trunc, c_trunc) = run_tool_stream(
             ToolParserKind::HermesQwen,
             &["<tool_call>{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\""],
         );
         assert!(t_trunc.is_empty());
-        assert!(c_trunc.is_empty());
+        assert!(c_trunc.iter().all(|c| !c.completed));
 
         let (t_str_ok, c_str_ok) = run_tool_stream(
             ToolParserKind::HermesQwen,

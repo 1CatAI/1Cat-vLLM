@@ -9,20 +9,92 @@ namespace onecat::comm {
 
 namespace {
 
-__global__ void p2p_silicon_probe_write_kernel(uint4* dst, uint4 val) {
-  if (threadIdx.x == 0 && blockIdx.x == 0) {
-    st_volatile_v4_u32(dst, val);
-    __threadfence_system();
+// Live bidirectional full-mesh P2P silicon probe exercising the exact PTX
+// primitives used by our comm kernels (st_cg_v4_u32 + __threadfence_system +
+// st_release_sys_u32 -> ld_acquire_sys_u32 + ld_global_cv_v4_u32) with a
+// bounded clock64() timeout so broken ACS/eGPU fabrics fail fast without hang.
+// Uses device-resident pointer tables (no dynamically-indexed .param arrays ->
+// guaranteed 0B local memory spill on SM70).
+__global__ void p2p_silicon_probe_mesh_kernel(uint4* const* payloads,
+                                              uint32_t* const* flags,
+                                              uint32_t* result, int32_t self,
+                                              int32_t world_size,
+                                              int64_t timeout_cycles) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  for (int32_t j = 0; j < world_size; ++j) {
+    if (j == self) continue;
+    const uint4 magic = make_uint4(
+        0x1CA70000u | (static_cast<uint32_t>(self) << 8) |
+            static_cast<uint32_t>(j),
+        0xA5A55A5Au, ~static_cast<uint32_t>(self), ~static_cast<uint32_t>(j));
+    st_cg_v4_u32(payloads[j] + self, magic);
   }
+  __threadfence_system();
+  for (int32_t j = 0; j < world_size; ++j) {
+    if (j == self) continue;
+    st_release_sys_u32(flags[j] + self, 0x1CA7BEEFu);
+  }
+  const int64_t t0 = clock64();
+  uint32_t ok = 1u;
+  uint32_t* my_flags = flags[self];
+  const uint4* my_payloads = payloads[self];
+  for (int32_t i = 0; i < world_size; ++i) {
+    if (i == self) continue;
+    while (ld_acquire_sys_u32(my_flags + i) != 0x1CA7BEEFu) {
+      if (clock64() - t0 > timeout_cycles) {
+        ok = 0u;
+        break;
+      }
+    }
+    if (!ok) break;
+    const uint4 got = ld_global_cv_v4_u32(my_payloads + i);
+    const uint32_t exp_x = 0x1CA70000u | (static_cast<uint32_t>(i) << 8) |
+                           static_cast<uint32_t>(self);
+    if (got.x != exp_x || got.y != 0xA5A55A5Au ||
+        got.z != ~static_cast<uint32_t>(i) ||
+        got.w != ~static_cast<uint32_t>(self)) {
+      ok = 0u;
+      break;
+    }
+  }
+  *result = ok;
 }
 
 bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
   uint4* probe_bufs[kMaxP2PRanks] = {};
-  const size_t nbytes = static_cast<size_t>(world_size) * sizeof(uint4);
+  uint32_t* flag_bufs[kMaxP2PRanks] = {};
+  uint32_t* res_bufs[kMaxP2PRanks] = {};
+  uint4** dev_payload_tbl[kMaxP2PRanks] = {};
+  uint32_t** dev_flag_tbl[kMaxP2PRanks] = {};
+  cudaStream_t probe_streams[kMaxP2PRanks] = {};
+  int64_t timeout_cycles[kMaxP2PRanks] = {};
+  const size_t payload_bytes = static_cast<size_t>(world_size) * sizeof(uint4);
+  const size_t flag_bytes = static_cast<size_t>(world_size) * sizeof(uint32_t);
+  const size_t ptr_tbl_bytes = static_cast<size_t>(world_size) * sizeof(void*);
   auto cleanup = [&]() {
     for (int32_t r = 0; r < world_size; ++r) {
+      detail::ScopedDevice sd(dev_ids[r]);
+      if (probe_streams[r]) {
+        (void)cudaStreamDestroy(probe_streams[r]);
+        probe_streams[r] = nullptr;
+      }
+      if (dev_flag_tbl[r]) {
+        (void)cudaFree(dev_flag_tbl[r]);
+        dev_flag_tbl[r] = nullptr;
+      }
+      if (dev_payload_tbl[r]) {
+        (void)cudaFree(dev_payload_tbl[r]);
+        dev_payload_tbl[r] = nullptr;
+      }
+      if (res_bufs[r]) {
+        (void)cudaFree(res_bufs[r]);
+        res_bufs[r] = nullptr;
+      }
+      if (flag_bufs[r]) {
+        (void)cudaFree(flag_bufs[r]);
+        flag_bufs[r] = nullptr;
+      }
       if (probe_bufs[r]) {
-        detail::ScopedDevice sd(dev_ids[r]);
         (void)cudaFree(probe_bufs[r]);
         probe_bufs[r] = nullptr;
       }
@@ -30,69 +102,69 @@ bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
   };
   for (int32_t r = 0; r < world_size; ++r) {
     detail::ScopedDevice sd(dev_ids[r]);
-    if (sd.err != cudaSuccess || cudaMalloc(&probe_bufs[r], nbytes) != cudaSuccess ||
-        cudaMemset(probe_bufs[r], 0, nbytes) != cudaSuccess ||
+    int clock_khz = 1500000;
+    (void)cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, dev_ids[r]);
+    if (clock_khz <= 0) clock_khz = 1500000;
+    // 250 ms bounded wait: catches hung ACS/eGPU release-acquire paths cleanly.
+    timeout_cycles[r] = static_cast<int64_t>(clock_khz) * 250LL;
+    if (sd.err != cudaSuccess ||
+        cudaStreamCreateWithFlags(&probe_streams[r], cudaStreamNonBlocking) !=
+            cudaSuccess ||
+        cudaMalloc(&probe_bufs[r], payload_bytes) != cudaSuccess ||
+        cudaMalloc(&flag_bufs[r], flag_bytes) != cudaSuccess ||
+        cudaMalloc(&res_bufs[r], sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&dev_payload_tbl[r], ptr_tbl_bytes) != cudaSuccess ||
+        cudaMalloc(&dev_flag_tbl[r], ptr_tbl_bytes) != cudaSuccess ||
+        cudaMemset(probe_bufs[r], 0, payload_bytes) != cudaSuccess ||
+        cudaMemset(flag_bufs[r], 0, flag_bytes) != cudaSuccess ||
+        cudaMemset(res_bufs[r], 0, sizeof(uint32_t)) != cudaSuccess ||
         cudaDeviceSynchronize() != cudaSuccess) {
       (void)cudaGetLastError();
       cleanup();
       return false;
     }
   }
-  for (int32_t i = 0; i < world_size; ++i) {
-    detail::ScopedDevice sd(dev_ids[i]);
-    if (sd.err != cudaSuccess) {
+  for (int32_t r = 0; r < world_size; ++r) {
+    detail::ScopedDevice sd(dev_ids[r]);
+    if (sd.err != cudaSuccess ||
+        cudaMemcpyAsync(dev_payload_tbl[r], probe_bufs, ptr_tbl_bytes,
+                        cudaMemcpyHostToDevice, probe_streams[r]) !=
+            cudaSuccess ||
+        cudaMemcpyAsync(dev_flag_tbl[r], flag_bufs, ptr_tbl_bytes,
+                        cudaMemcpyHostToDevice, probe_streams[r]) !=
+            cudaSuccess) {
       (void)cudaGetLastError();
       cleanup();
       return false;
     }
-    for (int32_t j = 0; j < world_size; ++j) {
-      if (i == j) continue;
-      const uint4 magic = make_uint4(
-          0x1CA70000u | (static_cast<uint32_t>(i) << 8) |
-              static_cast<uint32_t>(j),
-          0xA5A55A5Au, ~static_cast<uint32_t>(i), ~static_cast<uint32_t>(j));
-      p2p_silicon_probe_write_kernel<<<1, 1>>>(probe_bufs[j] + i, magic);
-      if (cudaGetLastError() != cudaSuccess) {
-        (void)cudaGetLastError();
-        cleanup();
-        return false;
-      }
-    }
-  }
-  for (int32_t r = 0; r < world_size; ++r) {
-    detail::ScopedDevice sd(dev_ids[r]);
-    if (sd.err != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+    p2p_silicon_probe_mesh_kernel<<<1, 1, 0, probe_streams[r]>>>(
+        dev_payload_tbl[r], dev_flag_tbl[r], res_bufs[r], r, world_size,
+        timeout_cycles[r]);
+    if (cudaGetLastError() != cudaSuccess) {
       (void)cudaGetLastError();
       cleanup();
       return false;
     }
   }
   bool ok = true;
-  uint4 host_slots[kMaxP2PRanks] = {};
-  for (int32_t j = 0; j < world_size && ok; ++j) {
-    detail::ScopedDevice sd(dev_ids[j]);
+  for (int32_t r = 0; r < world_size; ++r) {
+    detail::ScopedDevice sd(dev_ids[r]);
+    uint32_t host_ok = 0u;
     if (sd.err != cudaSuccess ||
-        cudaMemcpy(host_slots, probe_bufs[j], nbytes,
+        cudaStreamSynchronize(probe_streams[r]) != cudaSuccess ||
+        cudaMemcpy(&host_ok, res_bufs[r], sizeof(uint32_t),
                    cudaMemcpyDeviceToHost) != cudaSuccess) {
       (void)cudaGetLastError();
       ok = false;
-      break;
+      continue;
     }
-    for (int32_t i = 0; i < world_size; ++i) {
-      if (i == j) continue;
-      const uint32_t exp_x = 0x1CA70000u | (static_cast<uint32_t>(i) << 8) |
-                             static_cast<uint32_t>(j);
-      if (host_slots[i].x != exp_x || host_slots[i].y != 0xA5A55A5Au ||
-          host_slots[i].z != ~static_cast<uint32_t>(i) ||
-          host_slots[i].w != ~static_cast<uint32_t>(j)) {
-        std::fprintf(
-            stderr,
-            "[1cat-comm] NVLink P2P silicon probe failed on GPU%d->GPU%d; "
-            "falling back to host-mapped zero-copy PCIe LL comm\n",
-            dev_ids[i], dev_ids[j]);
-        ok = false;
-        break;
-      }
+    if (host_ok != 1u) {
+      std::fprintf(
+          stderr,
+          "[1cat-comm] P2P silicon release/acquire probe failed on GPU%d; "
+          "falling back to host-mapped zero-copy PCIe LL comm\n",
+          dev_ids[r]);
+      ok = false;
     }
   }
   cleanup();
@@ -1089,9 +1161,12 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     group->device_ids[r] = dev_ids[r];
   }
 
-  // Probe full-mesh native-atomic NVLink P2P access for every (i, j) pair,
-  // followed by a <1 ms live silicon P2P write/readback verification.
-  // Any PCIe-only, partial-NVLink, ACS-blocked, or ONECAT_DISABLE_NVLINK=1
+  // Probe full-mesh GPU P2P access for every (i, j) pair, followed by a <1 ms
+  // live bidirectional release/acquire silicon probe. Our SM70 comm & HC peer
+  // kernels perform zero remote-GPU atomics (only remote st.global.cg/release
+  // writes and local acquire/cv loads), so working PCIe switch / PHB fabrics
+  // with Access=1 & NativeAtomic=0 run full direct P2P instead of downgrading
+  // to host-mapped PCIe LL. Any ACS-blocked, eGPU, or ONECAT_DISABLE_NVLINK=1
   // topology downgrades cleanly to host-mapped zero-copy PCIe LL comm.
   bool all_p2p = !onecat::detail::is_nvlink_disabled_by_env();
   for (int32_t i = 0; i < world_size && all_p2p; ++i) {
@@ -1100,18 +1175,14 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         continue;
       }
       int can_access = 0;
-      int native_atomic = 0;
       cudaError_t perr =
           cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]);
-      cudaError_t aerr = cudaDeviceGetP2PAttribute(
-          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, dev_ids[i],
-          dev_ids[j]);
-      if (perr != cudaSuccess || aerr != cudaSuccess) {
+      if (perr != cudaSuccess) {
         (void)cudaGetLastError();
         all_p2p = false;
         break;
       }
-      if (can_access == 0 || native_atomic == 0) {
+      if (can_access == 0) {
         all_p2p = false;
         break;
       }

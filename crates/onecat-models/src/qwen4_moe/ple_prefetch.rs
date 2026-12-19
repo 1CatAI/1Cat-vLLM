@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mem::{MmapReadOnly, decode_fp8_row_lut, prefetch_t0};
+use onecat_plan::PleResidencyPolicy;
 use tracing::info;
 
 const PLE_WARM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -21,6 +23,8 @@ const PLE_FG_COOLDOWN_MS: u64 = 250;
 const PLE_EVICT_PROBE_SAMPLES: usize = 512;
 const PLE_EVICT_MIN_FILE_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const PLE_EVICT_WINDOW_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const PLE_EVICT_COOLDOWN: Duration = Duration::from_secs(60);
+const PLE_REWARM_POLL_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WarmupOutcome {
@@ -30,7 +34,10 @@ struct WarmupOutcome {
 
 enum PrefetchEntry {
     Running(JoinHandle<WarmupOutcome>),
-    Finished { eviction_capped: bool },
+    Finished {
+        eviction_capped: bool,
+        finished_at: Instant,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +62,24 @@ static PLE_PREFETCH_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
 static PLE_PREFETCH_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PLE_PREFETCH_TRACKED: AtomicBool = AtomicBool::new(false);
 static PLE_PREFETCH_COMPLETED_ONCE: AtomicBool = AtomicBool::new(false);
+static PLE_POLICY_PIN: AtomicBool = AtomicBool::new(false);
+static PLE_POLICY_REWARM_PCT: AtomicU8 = AtomicU8::new(0);
 static PLE_PREFETCH_HANDLES: OnceLock<Mutex<HashMap<PathBuf, PrefetchEntry>>> = OnceLock::new();
+
+/// Configures process-wide opt-in PLE page-cache residency controls (`--ple-pin`, `--ple-rewarm`, #1932).
+pub fn configure_ple_residency(policy: PleResidencyPolicy) {
+    PLE_POLICY_PIN.store(policy.pin, Ordering::Release);
+    PLE_POLICY_REWARM_PCT.store(policy.rewarm_threshold_pct.unwrap_or(0), Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn current_ple_residency() -> PleResidencyPolicy {
+    let pct = PLE_POLICY_REWARM_PCT.load(Ordering::Acquire);
+    PleResidencyPolicy {
+        pin: PLE_POLICY_PIN.load(Ordering::Acquire),
+        rewarm_threshold_pct: (pct > 0).then_some(pct),
+    }
+}
 
 #[inline]
 fn monotonic_ms() -> u64 {
@@ -527,8 +551,11 @@ fn check_or_reap(key: &Path) -> PrefetchCheck {
         };
         match map.get(key) {
             None => return PrefetchCheck::NotStarted,
-            Some(PrefetchEntry::Finished { eviction_capped }) => {
-                return if *eviction_capped {
+            Some(PrefetchEntry::Finished {
+                eviction_capped,
+                finished_at,
+            }) => {
+                return if *eviction_capped && finished_at.elapsed() < PLE_EVICT_COOLDOWN {
                     PrefetchCheck::FinishedEvictionCapped
                 } else {
                     PrefetchCheck::FinishedClean
@@ -551,6 +578,7 @@ fn check_or_reap(key: &Path) -> PrefetchCheck {
         map.entry(key.to_path_buf())
             .or_insert(PrefetchEntry::Finished {
                 eviction_capped: outcome.eviction_capped,
+                finished_at: Instant::now(),
             });
     }
     if outcome.eviction_capped {
@@ -663,6 +691,63 @@ pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
         PLE_WARM_READ_SLICE,
         PLE_FG_COOLDOWN_MS,
     );
+}
+
+/// Applies configured `--ple-pin` / `--ple-rewarm` policy on rank 0 after mapping the PLE table (#1932).
+pub(crate) fn apply_ple_residency_policy(path: &Path, mmap: &Arc<MmapReadOnly>) -> Result<()> {
+    let policy = current_ple_residency();
+    if policy.pin {
+        join_ple_prefetch();
+        let t0 = Instant::now();
+        mmap.lock_pages()?;
+        record_already_warm(mmap.len() as u64);
+        info!(
+            table = %path.display(),
+            gib = format_args!("{:.2}", mmap.len() as f64 / (1024.0 * 1024.0 * 1024.0)),
+            elapsed_s = format_args!("{:.3}", t0.elapsed().as_secs_f64()),
+            "pinned shared PLE table in host RAM via mlock(2)"
+        );
+        return Ok(());
+    }
+    start_ple_prefetch_if_cold(path, mmap);
+    if let Some(threshold_pct) = policy.rewarm_threshold_pct {
+        start_ple_rewarm_watcher(path, mmap, threshold_pct);
+    }
+    Ok(())
+}
+
+/// Spawns a zero-hot-path-cost daemon thread that probes `mincore(2)` residency every 15s and
+/// triggers yielding background re-warm whenever residency drops below `threshold_pct` (#1932).
+pub(crate) fn start_ple_rewarm_watcher(path: &Path, mmap: &Arc<MmapReadOnly>, threshold_pct: u8) {
+    if mmap.len() < 4096 || threshold_pct == 0 {
+        return;
+    }
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let weak = Arc::downgrade(mmap);
+    let _ = thread::Builder::new().name("onecat-ple-rewarm".into()).spawn(move || {
+        let mut ticks = 0u64;
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let Some(map) = weak.upgrade() else { return; };
+            ticks += 1;
+            if ticks < PLE_REWARM_POLL_SECS { continue; }
+            ticks = 0;
+            if ple_prefetch_active()
+                || matches!(check_or_reap(&key), PrefetchCheck::Running | PrefetchCheck::FinishedEvictionCapped)
+            {
+                continue;
+            }
+            let (resident, sampled) = map.sampled_residency(256);
+            if sampled > 0 && resident * 100 < sampled * usize::from(threshold_pct) {
+                let pct = (resident as f64 * 100.0) / (sampled as f64);
+                info!(table = %key.display(), resident_pct = format_args!("{pct:.1}"), threshold_pct,
+                    "PLE page-cache residency dropped below threshold; triggering background re-warm");
+                let _ = spawn_ple_prefetch_with_slice(
+                    key.clone(), map.len() as u64, PLE_WARM_CHUNK_BYTES, PLE_WARM_READ_SLICE, PLE_FG_COOLDOWN_MS,
+                );
+            }
+        }
+    });
 }
 
 /// Starts asynchronous multi-threaded PLE page-cache warm-up before `WeightArena` loading

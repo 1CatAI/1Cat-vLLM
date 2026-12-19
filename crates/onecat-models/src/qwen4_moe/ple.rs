@@ -22,8 +22,8 @@ use super::linear::{linear_forward_fast, pack_m8_concat};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
 use super::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, apply_ple_residency_policy, decode_ple_rows_parallel,
+    decode_ple_rows_serial, prefetch_ple_row,
 };
 
 // ============================================================================
@@ -108,12 +108,12 @@ pub(super) fn init_ple_state(
         .checked_mul(ple_row_dim)
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
-    let mmap = MmapReadOnly::open_random(&table_path).with_context(|| {
+    let mmap = Arc::new(MmapReadOnly::open_random(&table_path).with_context(|| {
         format!(
             "failed to mmap local PLE sidecar '{}'",
             table_path.display()
         )
-    })?;
+    })?);
     anyhow::ensure!(
         mmap.len() == expected_bytes,
         "local PLE sidecar '{}' mapped {} bytes, expected {} bytes ({} rows x {} dim)",
@@ -124,7 +124,7 @@ pub(super) fn init_ple_state(
         ple_row_dim
     );
     if rank == 0 {
-        start_ple_prefetch_if_cold(&table_path, &mmap);
+        apply_ple_residency_policy(&table_path, &mmap)?;
     }
 
     let mut multipliers = [0i64; 3];
@@ -758,7 +758,7 @@ mod tests {
         let name = format!("onecat_ple_par_{}.bin", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, &bytes).unwrap();
-        let mmap = MmapReadOnly::open_random(&path).unwrap();
+        let mmap = Arc::new(MmapReadOnly::open_random(&path).unwrap());
         let _ = std::fs::remove_file(&path);
         let table = PleTable {
             mmap,

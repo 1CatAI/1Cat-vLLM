@@ -7031,6 +7031,15 @@ unsafe extern "C" {
         yarn_factor: f64,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_rope_init_fp64_cache_ex(
+        cos_sin_cache_fp32: *mut c_void,
+        max_position: i32,
+        rotary_dim: i32,
+        rope_theta: f64,
+        yarn_factor: f64,
+        yarn_original_max_position: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_qk_norm_rope_kv_write(
         desc: *const OnecatQkNormRopeKvDesc,
         stream: OnecatStream,

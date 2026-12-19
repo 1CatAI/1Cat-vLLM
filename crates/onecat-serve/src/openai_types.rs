@@ -5,9 +5,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine, TokenLogprobInfo, TokenOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -17,9 +14,8 @@ use crate::chat_template::{
     try_extract_content_and_media,
 };
 use crate::grammar::ResponseFormat;
-use crate::metrics::{ActiveRequestGuard, ServeMetrics};
+use crate::metrics::ServeMetrics;
 use crate::openai_multi_stream::CompletionOffsetTracker;
-use crate::otel::ActiveRequestSpan;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -285,18 +281,20 @@ pub struct TokenizeResponse {
     pub token_strs: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PromptTokensDetails {
-    pub cached_tokens: usize,
-}
+pub use crate::openai::openai_prompt::{
+    PromptTokensDetails, ResponseMetrics, SpeculativeDecodingMetrics, UsageTimings,
+};
+pub(crate) use crate::openai::openai_prompt::{openai_error, openai_stream_eof_error};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<UsageTimings>,
 }
 
 impl Usage {
@@ -312,7 +310,13 @@ impl Usage {
             prompt_tokens_details: Some(PromptTokensDetails {
                 cached_tokens: cached_tokens.min(prompt_tokens),
             }),
+            timings: None,
         }
+    }
+
+    pub fn with_timings(mut self, timings: Option<UsageTimings>) -> Self {
+        self.timings = timings;
+        self
     }
 }
 
@@ -377,6 +381,8 @@ pub struct ChatCompletionResponse {
     pub model: String,
     pub choices: Vec<ChatChoice>,
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ResponseMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -411,6 +417,8 @@ pub struct ChatCompletionChunk {
     pub choices: Vec<ChatChunkChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ResponseMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -474,40 +482,6 @@ pub fn format_qwen_chatml(messages: Vec<ChatMessage>) -> String {
     }
     out.push_str("<|im_start|>assistant\n");
     out
-}
-
-pub(crate) fn openai_error(
-    status: StatusCode,
-    err_type: &str,
-    message: impl Into<String>,
-) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": message.into(),
-                "type": err_type,
-                "code": status.as_u16()
-            }
-        })),
-    )
-        .into_response()
-}
-
-pub(crate) fn openai_stream_eof_error(
-    guard: ActiveRequestGuard,
-    span: &ActiveRequestSpan,
-    prompt_len: usize,
-    completion_tokens: usize,
-) -> Response {
-    span.record_tokens(prompt_len, completion_tokens);
-    guard.metrics().record_tokens(prompt_len, completion_tokens);
-    guard.finish_err();
-    openai_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "stream_eof",
-        "generation ended unexpectedly before completion",
-    )
 }
 
 pub(crate) fn inject_constraint_instruction(
@@ -659,6 +633,7 @@ pub(crate) struct CollectedChatChoice {
     pub logprobs_content: Vec<Value>,
     pub first_tok_t: Option<Instant>,
     pub last_tok_t: Option<Instant>,
+    pub telemetry: Option<onecat_engine::RequestTelemetry>,
 }
 
 pub(crate) async fn collect_chat_handle(
@@ -707,6 +682,9 @@ pub(crate) async fn collect_chat_handle_with(
         out.completion_tokens = tok.completion_tokens;
         if tok.matched_stop.is_some() {
             out.matched_stop = tok.matched_stop;
+        }
+        if let Some(t) = tok.telemetry {
+            out.telemetry = Some(*t);
         }
         if let Some(fr) = tok.finish_reason {
             out.finish = Some(fr);

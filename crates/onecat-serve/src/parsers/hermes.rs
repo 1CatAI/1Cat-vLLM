@@ -20,9 +20,25 @@ enum HermesState {
     Inside(InsideCall),
 }
 
+#[derive(Default)]
+struct JsonCallState {
+    started: bool,
+    tool_index: usize,
+    args_start: usize,
+    streaming_raw: bool,
+    streaming_quoted: bool,
+    scanned: usize,
+    emitted: usize,
+    emitted_any: bool,
+    depth: i32,
+    in_str: bool,
+    escape: bool,
+    args_done: bool,
+}
+
 enum CallDialect {
     Detecting,
-    Json,
+    Json(JsonCallState),
     Xml(XmlCallState),
 }
 
@@ -189,7 +205,10 @@ impl HermesQwenStreamParser {
         }
 
         match &mut call.dialect {
-            CallDialect::Json | CallDialect::Detecting => {}
+            CallDialect::Detecting => {}
+            CallDialect::Json(js) => {
+                step_json_slice(live, &mut self.next_index, js, out);
+            }
             CallDialect::Xml(xml) => {
                 step_xml_slice(
                     live,
@@ -214,9 +233,21 @@ impl HermesQwenStreamParser {
         self.process_live_call(call, end_pos, saw_close_tag, out);
         let wrapped_tc = call.end_tag == TC_END;
         match &mut call.dialect {
-            CallDialect::Json => {
+            CallDialect::Json(js) => {
                 let raw = &self.buf[..end_pos];
-                if let Some((name, args_str)) = extract_valid_json_call(raw) {
+                if js.started {
+                    if saw_close_tag && js.args_done && extract_valid_json_call(raw).is_some() {
+                        if js.streaming_quoted && !js.emitted_any {
+                            out.push(ToolDelta::ArgsDelta {
+                                index: js.tool_index,
+                                delta: "{}".to_string(),
+                            });
+                        }
+                        out.push(ToolDelta::Complete {
+                            index: js.tool_index,
+                        });
+                    }
+                } else if let Some((name, args_str)) = extract_valid_json_call(raw) {
                     let tool_index = self.next_index;
                     self.next_index += 1;
                     out.push(ToolDelta::Start {
@@ -239,7 +270,10 @@ impl HermesQwenStreamParser {
             CallDialect::Xml(xml) => {
                 if xml.started {
                     let tail = self.buf.get(xml.consumed_pos..end_pos).unwrap_or("");
-                    if saw_close_tag && !tail.contains(XML_PARAM_START) {
+                    if saw_close_tag
+                        && xml.active_param.is_none()
+                        && !tail.contains(XML_PARAM_START)
+                    {
                         emit_completed_xml_call(
                             xml,
                             &mut self.next_index,
@@ -250,6 +284,8 @@ impl HermesQwenStreamParser {
                         xml.started = false;
                         xml.tool_name.clear();
                         xml.raw_params.clear();
+                        xml.streamed_index = None;
+                        xml.active_param = None;
                     }
                 } else if !xml.completed_any {
                     let raw = &self.buf[..end_pos];
@@ -407,7 +443,7 @@ fn detect_dialect(live: &str) -> Option<CallDialect> {
         return None;
     }
     if trimmed.starts_with('{') {
-        return Some(CallDialect::Json);
+        return Some(CallDialect::Json(JsonCallState::default()));
     }
     if trimmed.starts_with(XML_FN_START) {
         return Some(CallDialect::Xml(XmlCallState::default()));
@@ -415,7 +451,172 @@ fn detect_dialect(live: &str) -> Option<CallDialect> {
     if XML_FN_START.starts_with(trimmed) {
         return None;
     }
-    Some(CallDialect::Json)
+    Some(CallDialect::Json(JsonCallState::default()))
+}
+
+fn step_json_slice(
+    live: &str,
+    next_index: &mut usize,
+    js: &mut JsonCallState,
+    out: &mut Vec<ToolDelta>,
+) {
+    if !js.started {
+        let Some(name) = extract_json_string_field(live, "name")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(args_start) = find_json_field_value_start(live, "arguments") else {
+            return;
+        };
+        let Some(&first) = live.as_bytes().get(args_start) else {
+            return;
+        };
+        match first {
+            b'{' | b'[' => {
+                let idx = *next_index;
+                *next_index += 1;
+                js.started = true;
+                js.tool_index = idx;
+                js.args_start = args_start;
+                js.streaming_raw = true;
+                out.push(ToolDelta::Start {
+                    index: idx,
+                    id: make_tool_call_id(),
+                    name,
+                });
+            }
+            b'"' => {
+                let idx = *next_index;
+                *next_index += 1;
+                js.started = true;
+                js.tool_index = idx;
+                js.args_start = args_start + 1;
+                js.streaming_quoted = true;
+                out.push(ToolDelta::Start {
+                    index: idx,
+                    id: make_tool_call_id(),
+                    name,
+                });
+            }
+            _ => return,
+        }
+    }
+
+    if js.args_done {
+        return;
+    }
+    if js.streaming_raw {
+        let bytes = live.as_bytes();
+        let mut i = js.args_start + js.scanned;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if js.in_str {
+                if js.escape {
+                    js.escape = false;
+                } else if b == b'\\' {
+                    js.escape = true;
+                } else if b == b'"' {
+                    js.in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => js.in_str = true,
+                    b'{' | b'[' => js.depth += 1,
+                    b'}' | b']' => {
+                        js.depth -= 1;
+                        if js.depth == 0 {
+                            js.scanned = (i + 1) - js.args_start;
+                            js.args_done = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if !js.args_done {
+            js.scanned = i - js.args_start;
+        }
+        if js.scanned > js.emitted {
+            let delta = &live[js.args_start + js.emitted..js.args_start + js.scanned];
+            if !delta.is_empty() {
+                js.emitted_any = true;
+                out.push(ToolDelta::ArgsDelta {
+                    index: js.tool_index,
+                    delta: delta.to_string(),
+                });
+            }
+            js.emitted = js.scanned;
+        }
+    } else if js.streaming_quoted {
+        let rest = &live[js.args_start + js.scanned..];
+        let (unescaped, consumed, closed) = decode_partial_json_string_body(rest);
+        js.scanned += consumed;
+        if closed {
+            js.args_done = true;
+        }
+        if !unescaped.is_empty() {
+            js.emitted_any = true;
+            out.push(ToolDelta::ArgsDelta {
+                index: js.tool_index,
+                delta: unescaped,
+            });
+        }
+    }
+}
+
+/// Incrementally unescapes complete JSON string body bytes (after opening `"`) until an
+/// unescaped closing `"` or an incomplete escape sequence at the tail.
+fn decode_partial_json_string_body(src: &str) -> (String, usize, bool) {
+    let bytes = src.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push_str(&src[plain_start..i]);
+                return (out, i + 1, true);
+            }
+            b'\\' => {
+                out.push_str(&src[plain_start..i]);
+                if i + 1 >= bytes.len() {
+                    return (out, i, false);
+                }
+                let esc = bytes[i + 1];
+                let step = if esc == b'u' {
+                    if i + 6 > bytes.len() {
+                        return (out, i, false);
+                    }
+                    let hex_ok = u16::from_str_radix(&src[i + 2..i + 6], 16).ok();
+                    if let Some(u) = hex_ok
+                        && (0xD800..=0xDBFF).contains(&u)
+                    {
+                        if i + 12 > bytes.len() {
+                            return (out, i, false);
+                        }
+                        12
+                    } else {
+                        6
+                    }
+                } else {
+                    2
+                };
+                let quoted = format!("\"{}\"", &src[i..i + step]);
+                if let Ok(decoded) = serde_json::from_str::<String>(&quoted) {
+                    out.push_str(&decoded);
+                }
+                i += step;
+                plain_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&src[plain_start..i]);
+    (out, i, false)
 }
 
 fn find_json_field_value_start(src: &str, key: &str) -> Option<usize> {

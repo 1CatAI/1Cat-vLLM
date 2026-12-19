@@ -105,6 +105,8 @@ pub(crate) fn evaluate_qwen4_single(
         config,
         model_cfg,
         dcp_size,
+        nvlink_full_mesh,
+        total_vram_bytes,
         max_step_tokens,
         max_batch,
         mtp_steps,
@@ -279,7 +281,7 @@ fn compute_qwen4_kv_block_bytes(
     let dcp_div = dcp_size.max(1) as u64;
     let main_bytes = (qsa_layers * 2 * (data_per_kv + scale_per_kv)) / dcp_div;
     let qsa_idx_bytes = if has_qsa_indexer {
-        qsa_layers * (block_size / 4).max(1) * 256
+        (qsa_layers + mtp_kv_layers as u64) * (block_size / 4).max(1) * 256
     } else {
         0
     };
@@ -388,7 +390,7 @@ fn estimate_qwen4_weights_bytes(
     } else {
         0.0
     };
-    let vision_bytes = if model_cfg.num_experts >= 512
+    let vision_bytes = if (model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers())
         && model_cfg.architecture.contains("ConditionalGeneration")
     {
         856.0 * (MIB as f64)
@@ -417,6 +419,8 @@ fn estimate_qwen4_scratch_bytes(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     dcp_size: usize,
+    nvlink_full_mesh: bool,
+    total_vram_bytes: u64,
     max_step_tokens: usize,
     max_batch: usize,
     spec_steps: usize,
@@ -464,11 +468,16 @@ fn estimate_qwen4_scratch_bytes(
         estimate_dcp_scratch_bytes(tp, dcp_size, max_step_tokens, local_q, model_cfg.head_dim);
     let total_layers = (num_kv_layers + num_gdn_layers) as u64;
     let moe_router_pack_bytes = total_layers * MIB;
+    let use_hc_1hop = tp == 4 && nvlink_full_mesh;
+    let skip_optional_hc_m8 = !use_hc_1hop && total_vram_bytes > 0 && total_vram_bytes < 24 * GIB;
     let hc_m8_pack_bytes = if use_hc {
-        if tp == 4 {
+        if use_hc_1hop {
             ((2 * total_layers + 3) * (((h * h) as u64) / 2 + 32 * 1024)).min(512 * MIB)
+        } else if skip_optional_hc_m8 {
+            0
         } else {
-            512 * MIB
+            let lowrank = if h >= 2560 { 320u64 } else { 256u64 };
+            ((2 * total_layers + 1) * 8 * (h as u64) * lowrank).clamp(512 * MIB, 768 * MIB)
         }
     } else {
         0

@@ -697,6 +697,9 @@ impl ContinuousScheduler {
 
             let (mut emitted, mut finished) = (0usize, false);
             if let Some(detok) = self.detok_states.get_mut(&meta.seq_id) {
+                if is_dspark_round {
+                    detok.record_spec_round(k_pp, j_pp);
+                }
                 let seq = &mut self.running[idx];
                 for (tj, &tok) in toks.iter().enumerate() {
                     emitted += 1;
@@ -794,6 +797,7 @@ impl ContinuousScheduler {
                                     completion_tokens: seq.generated_tokens.len(),
                                     logprob_info: None,
                                     matched_stop: None,
+                                    telemetry: None,
                                 });
                             }
                             finished_ids.push(seq_id);
@@ -910,6 +914,9 @@ impl ContinuousScheduler {
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
             stats.mtp_verified_tokens += j + 1;
+            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
+                detok.record_spec_round(k, j);
+            }
 
             for t in 0..=j {
                 sync_tokens[i * k1 + t] = seq_verify[t];
@@ -1096,6 +1103,9 @@ impl ContinuousScheduler {
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
             stats.mtp_verified_tokens += j + 1;
+            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
+                detok.record_spec_round(k, j);
+            }
 
             for t in 0..=j {
                 sync_tokens[i * k1 + t] = seq_verify[t];
