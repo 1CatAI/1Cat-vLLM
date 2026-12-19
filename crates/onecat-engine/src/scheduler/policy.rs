@@ -686,7 +686,8 @@ pub(super) fn aging_srpt_score(remaining_uncached: usize, age_secs: f64) -> f64 
 }
 
 /// Returns indices of prefilling sequences in scheduling priority order:
-/// - Preserves FIFO order when `preserve_fifo` is true (`PP=1`, `FCFS`, or symmetric tail-pack).
+/// - Preserves FIFO order when `preserve_fifo` is true (`FCFS`, symmetric tail-pack, or `PP=1` while
+///   every prompt left fits in the step's budget).
 /// - Otherwise orders by Uncached-Token Aging-SRPT so warm-cache / short deltas finish ahead of
 ///   cold long prompts with zero starvation.
 pub(super) fn order_prefill_indices(

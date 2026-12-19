@@ -59,11 +59,20 @@ impl ContinuousScheduler {
             self.policy.clear_pp_tail_hold();
         }
 
+        // Single stage keeps admission order only while every prompt left fits in the budget.
+        // Past that, FIFO let one long cold prompt take every chunk while short and cached prompts
+        // waited behind it, so the step goes by Aging-SRPT as in PP mode. FCFS keeps FIFO.
+        let prefill_left: usize = self
+            .running
+            .iter()
+            .filter(|s| s.is_prefilling())
+            .map(|s| s.req.prompt_tokens.len().saturating_sub(s.prompt_processed))
+            .sum();
         let prefill_order = super::policy::order_prefill_indices(
             &self.running,
             std::time::Instant::now(),
             hold_tails
-                || self.policy.pp_stages() <= 1
+                || (self.policy.pp_stages() <= 1 && prefill_left <= remaining_budget)
                 || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
         );
         for idx in prefill_order {
