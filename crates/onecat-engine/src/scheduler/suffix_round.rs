@@ -19,8 +19,12 @@ impl ContinuousScheduler {
     /// every draftable row has a strong full-width match at the widest captured K.
     ///
     /// Mixed or missing matches leave the round to the model drafter unchanged (a partial
-    /// override would still pay the draft forward). Sampled, logprob or grammar-constrained rows
-    /// also stay on the model drafter: their verify path consumes the model's logits.
+    /// override would still pay the draft forward).
+    ///
+    /// Sampled rows qualify while they only need their best tokens (`candidate_rank`): rejection
+    /// sampling takes every draft as a point mass, so where it came from cannot change the output
+    /// distribution. Rows with penalties, bias, logprobs or a grammar need full logits each round
+    /// and stay on the model drafter.
     pub(super) fn try_suffix_round(&mut self, rows: &[usize]) -> Option<ScheduledMtpRound> {
         if !self.suffix.active() || rows.is_empty() || rows.len() > self.mtp_max_batch {
             return None;
@@ -29,7 +33,7 @@ impl ContinuousScheduler {
         self.suffix.retain_live(&live);
         if rows.iter().any(|&i| {
             let req = &self.running[i].req;
-            req.token_mask.is_some() || !req.sampling.is_pure_greedy()
+            req.token_mask.is_some() || req.sampling.candidate_rank().is_none()
         }) {
             return None;
         }
@@ -62,20 +66,24 @@ impl ContinuousScheduler {
         // advance once per round regardless of its neighbours. Each row drafts its widest
         // available width; the round verifies the narrowest of those (a captured width).
         let mut per_row: Vec<Vec<i32>> = Vec::with_capacity(rows.len());
-        let mut all_hit = true;
         for &i in rows {
             let seq = &self.running[i];
-            match self.suffix.draft_widest(
+            per_row.extend(self.suffix.draft_widest(
                 seq.req.id,
                 &seq.req.prompt_tokens,
                 &seq.generated_tokens,
                 &widths,
-            ) {
-                Some(d) => per_row.push(d),
-                None => all_hit = false,
-            }
+            ));
         }
-        if !all_hit {
+        if per_row.len() < rows.len() {
+            if !per_row.is_empty() {
+                tracing::debug!(
+                    target: "onecat_engine::spec_round",
+                    matched = per_row.len(),
+                    rows = rows.len(),
+                    "suffix drafts matched only part of the batch"
+                );
+            }
             return None;
         }
         let k = per_row.iter().map(Vec::len).min()?;
@@ -84,10 +92,8 @@ impl ContinuousScheduler {
             drafts.extend_from_slice(&d[..k]);
         }
         let mut round = self.build_mtp_round(rows, k)?;
-        if !round.round.materialize_logits {
-            round.round.external_drafts = drafts;
-            round.suffix_round = true;
-        }
+        round.round.external_drafts = drafts;
+        round.suffix_round = true;
         Some(round)
     }
 }

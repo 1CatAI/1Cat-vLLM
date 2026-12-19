@@ -39,7 +39,7 @@ impl Qwen4MoeRank {
         // Stage 2 (wide verification): host-proposed (suffix) drafts may verify up to the fused
         // GDN ceiling even when the model drafter is shallower; model-drafted rounds stay at
         // the drafter's own step count.
-        let ext_candidate = !round.materialize_logits && !round.external_drafts.is_empty();
+        let ext_candidate = !round.external_drafts.is_empty();
         let (k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key) = {
             let df = self.dflash2_ref()?;
             let max_k = if ext_candidate {
@@ -82,12 +82,10 @@ impl Qwen4MoeRank {
                 k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key,
             )
         };
-        // Host-proposed drafts replace MTP_DRAFT on greedy rounds. DFlash2 context KV is still
-        // refreshed by MTP_SYNC from this round's verify taps, so skipping the draft is lossless.
+        // Host-proposed drafts replace MTP_DRAFT. DFlash2 context KV is still refreshed by
+        // MTP_SYNC from this round's verify taps, so skipping the draft is lossless.
         // A malformed batch falls back to DFlash2's own drafts; the returned drafts say which ran.
-        let use_ext = !round.materialize_logits
-            && !round.external_drafts.is_empty()
-            && round.external_drafts.len() == actual_b * k;
+        let use_ext = ext_candidate && round.external_drafts.len() == actual_b * k;
 
         let dummy_kv = self.shared.kv_arena.dummy_block;
         let block_size_i32 = self.shared.kv_arena.block_size;

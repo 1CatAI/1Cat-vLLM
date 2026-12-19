@@ -18,7 +18,7 @@ pub(crate) struct SuffixSwitch {
 }
 
 impl OnecatEngine {
-    /// Turns model-free suffix drafts on or off for subsequent greedy speculative rounds.
+    /// Turns model-free suffix drafts on or off for subsequent speculative rounds.
     ///
     /// Fails when the loaded drafter cannot verify host drafts: only DFlash2 can (its context
     /// KV is refreshed from the verify pass), and only on a single-node engine.

@@ -157,8 +157,8 @@ pub struct MtpRoundInput {
     pub rope_pos_deltas: Vec<i32>,
     /// Optional host-proposed drafts (`[num_seqs * K]`, row-major) from a model-free proposer
     /// (suffix matcher). Empty: the runner's own drafter proposes. Only honored by runners whose
-    /// `accepts_external_drafts()` is `true`, and only on greedy rounds (`!materialize_logits`);
-    /// the round's returned drafts always state which tokens were actually verified.
+    /// `accepts_external_drafts()` is `true`; the round's returned drafts always state which
+    /// tokens were actually verified.
     pub external_drafts: Vec<i32>,
 }
 
@@ -382,7 +382,7 @@ pub trait ModelRunner: Send {
         0
     }
 
-    /// Whether greedy speculative rounds can verify `MtpRoundInput::external_drafts` in place of
+    /// Whether speculative rounds can verify `MtpRoundInput::external_drafts` in place of
     /// this runner's own drafter (skipping the draft forward without desyncing drafter state).
     fn accepts_external_drafts(&self) -> bool {
         false

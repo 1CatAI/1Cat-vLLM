@@ -510,7 +510,7 @@ async fn main() -> Result<()> {
             let engine = Arc::new(OnecatEngine::start(cfg)?);
             if spec_suffix {
                 engine.set_suffix_drafts(true)?;
-                tracing::info!("model-free suffix drafts enabled for greedy speculative rounds");
+                tracing::info!("model-free suffix drafts enabled for speculative rounds");
             }
             for (lora_name, lora_path) in &startup_loras {
                 let info = engine.load_lora_adapter(lora_name, lora_path)?;

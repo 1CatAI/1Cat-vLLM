@@ -273,9 +273,10 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
-        /// Opt-in model-free suffix drafts: when every greedy sequence in a speculative round
-        /// repeats an earlier span (its own context or recent outputs), verify that span's
-        /// continuation instead of running the DFlash2 drafter. Output is unchanged.
+        /// Opt-in model-free suffix drafts: when every sequence in a speculative round repeats an
+        /// earlier span (its own context or recent outputs), verify that span's continuation
+        /// instead of running the DFlash2 drafter. Greedy output is unchanged; sampled output
+        /// (top_k 1..=32) keeps its distribution, but a fixed seed may give another text.
         #[arg(long)]
         spec_suffix: bool,
         #[arg(long)]
@@ -368,9 +369,10 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
-        /// Opt-in model-free suffix drafts: when every greedy sequence in a speculative round
-        /// repeats an earlier span (its own context or recent outputs), verify that span's
-        /// continuation instead of running the DFlash2 drafter. Output is unchanged.
+        /// Opt-in model-free suffix drafts: when every sequence in a speculative round repeats an
+        /// earlier span (its own context or recent outputs), verify that span's continuation
+        /// instead of running the DFlash2 drafter. Greedy output is unchanged; sampled output
+        /// (top_k 1..=32) keeps its distribution, but a fixed seed may give another text.
         #[arg(long)]
         spec_suffix: bool,
         #[arg(long)]

@@ -10,6 +10,11 @@ All notable changes to **1Cat-vLLM V2** (Pure-Rust 2024 + AOT SM70 CUDA 12.8) ar
 
 ### Added
 
+#### Suffix drafts for sampled requests (`--spec-suffix`)
+- Rounds where every request needs only its best tokens (`SamplingParams::candidate_rank`: greedy, or `top_k` 1..=32 without penalties, bias, logprobs or grammar) may verify suffix drafts; before, only greedy rounds did. Rejection sampling takes each draft as a point mass, so the output distribution is unchanged, but a fixed seed may give another text. No kernel or C ABI change.
+- TP2 on V100-PCIE, INT8 KV, temperature 1.0, `top_k` 20, renaming a struct across a file, total tok/s: C=1 730 -> 1176, C=2 1038 -> 1293, C=4 1160 -> 1348. Greedy texts and speed are unchanged.
+- Tests: `sampled_requests_take_suffix_drafts_while_their_best_tokens_are_enough`; `test_attn_ssm_spec` checks 16-token point-mass rounds with `top_k` and per-sequence seeds against the exact distribution.
+
 #### Speculative-round graphs for three sequences
 - `MTP_GRAPH_BUCKETS` and the boot-time priority buckets include 3, so three sequences no longer run the four-sequence graphs (decode buckets and the wide suffix tier are unchanged). TP2 on V100-PCIE, C=3: greedy code round p50 22.41 -> 19.08 ms (630 -> 770 tok/s), code at temperature 1.0 671 -> 747 tok/s, prose 458 -> 504 tok/s; C=1/2/4 rounds unchanged. About 100 MiB per GPU, same KV capacity.
 

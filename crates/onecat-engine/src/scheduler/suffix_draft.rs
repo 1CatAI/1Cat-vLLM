@@ -6,9 +6,10 @@
 //! a bounded corpus of recently finished outputs (repeated agent boilerplate).
 //!
 //! Runs once on the coordinator, so every TP rank verifies the same drafts. The target model
-//! verifies every drafted token, so greedy output is unchanged; only the round's speed changes.
-//! The corpus is shared across requests: a request's verified output can become another request's
-//! draft, which never alters that request's output.
+//! verifies every drafted token, so greedy output and the distribution of sampled output are
+//! unchanged; only the round's speed changes. The corpus is shared across requests: a request's
+//! verified output can become another request's draft. That never alters a greedy output or a
+//! sampling distribution, but which draws a fixed seed yields depends on the drafts it met.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

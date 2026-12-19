@@ -34,6 +34,7 @@ mod qsa;
 mod qsa_prefill;
 mod runner;
 mod shared;
+mod sp_hc;
 mod types;
 mod weights;
 

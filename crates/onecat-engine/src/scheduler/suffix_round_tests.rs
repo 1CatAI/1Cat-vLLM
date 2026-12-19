@@ -226,7 +226,7 @@ fn a_wide_tier_that_does_not_fit_the_gdn_window_falls_back_to_the_drafter_width(
 }
 
 #[test]
-fn switched_off_or_sampled_requests_keep_the_model_drafter() {
+fn the_switch_takes_effect_on_the_next_round() {
     let tok = tokenizer();
     let (mut sched, flag) = scheduler(false);
     let (req, _rx) = request(1, copy_prompt(), 0.0);
@@ -240,14 +240,35 @@ fn switched_off_or_sampled_requests_keep_the_model_drafter() {
     let drafts = verify[..K].to_vec();
     let _ = sched.commit_mtp_round(&round, &drafts, &verify, Some(1), &tok);
     assert!(next_round(&mut sched).suffix_round);
+}
 
-    let (mut sampled, _flag) = scheduler(true);
-    let (req, _rx) = request(2, copy_prompt(), 0.7);
-    sampled.enqueue(req);
-    copy_nine_tokens(&mut sampled, &tok);
-    let round = next_round(&mut sampled);
-    assert!(
-        !round.suffix_round,
-        "sampled rounds verify with the model's logits"
-    );
+/// The second round of a request that copies its prompt, under the given sampling parameters.
+fn round_while_copying(set: impl Fn(&mut SamplingParams)) -> ScheduledMtpRound {
+    let tok = tokenizer();
+    let (mut sched, _flag) = scheduler(true);
+    let (mut req, _rx) = request(2, copy_prompt(), 1.0);
+    set(&mut req.sampling);
+    sched.enqueue(req);
+    copy_nine_tokens(&mut sched, &tok);
+    next_round(&mut sched)
+}
+
+#[test]
+fn sampled_requests_take_suffix_drafts_while_their_best_tokens_are_enough() {
+    let round = round_while_copying(|s| s.top_k = 20);
+    assert!(round.suffix_round);
+    assert_eq!(round.round.external_drafts, (49..=55).collect::<Vec<i32>>());
+    assert!(round.round.materialize_logits && round.round.sampled_topk_only);
+
+    type Change = fn(&mut SamplingParams);
+    let needs_full_logits: [Change; 4] = [
+        |s| s.top_k = -1,
+        |s| s.top_k = 64,
+        |s| (s.top_k, s.repetition_penalty) = (20, 1.1),
+        |s| (s.top_k, s.logprobs) = (20, true),
+    ];
+    for change in needs_full_logits {
+        let round = round_while_copying(change);
+        assert!(!round.suffix_round && round.round.external_drafts.is_empty());
+    }
 }
