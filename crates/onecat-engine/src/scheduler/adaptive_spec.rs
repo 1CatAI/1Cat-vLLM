@@ -749,4 +749,30 @@ mod tests {
         }
         assert_eq!(clamped.active_k_for_batch(&[1]), 1);
     }
+
+    #[test]
+    fn bucket_capped_spec_widths_narrow_at_high_concurrency_and_keep_track_a_fixed() {
+        let tiers = vec![
+            (1, vec![7, 4, 2, 1]),
+            (2, vec![7, 4, 2, 1]),
+            (4, vec![7, 4, 2, 1]),
+            (8, vec![4, 2, 1]),
+            (16, vec![3, 2, 1]),
+        ];
+        let dyn_ctrl = AdaptiveSpecController::new(7, true).with_captured_spec_ks(tiers.clone());
+        let ids: Vec<u64> = (1..=16).collect();
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..1]), 7);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..2]), 7);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..4]), 7);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..8]), 4);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..16]), 3);
+        assert_eq!(dyn_ctrl.allowed_ks_for_rows(8), Some(vec![4, 2, 1]));
+        assert_eq!(dyn_ctrl.allowed_ks_for_rows(16), Some(vec![3, 2, 1]));
+
+        // Track A (`--no-spec-dynamic`) stays strictly fixed at `max_k` for all rows.
+        let fixed = AdaptiveSpecController::new(7, false);
+        assert_eq!(fixed.active_k_for_batch(&ids[..1]), 7);
+        assert_eq!(fixed.active_k_for_batch(&ids[..8]), 7);
+        assert_eq!(fixed.active_k_for_batch(&ids[..16]), 7);
+    }
 }

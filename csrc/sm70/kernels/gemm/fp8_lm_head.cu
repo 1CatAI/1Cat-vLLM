@@ -1207,8 +1207,8 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
   const bool topk_mode = (top_k > 1);
   if (total_m < 0 || n <= 0 || (n & 31) != 0 || k <= 0 || (k % k_align) != 0 ||
       top_k < 1 || top_k > 32 ||
-      (topk_mode && (!kInt4 || !kTop2 || !certify_mode ||
-                     (k != 2048 && k != 2560) || n < 32 * kQpn8LmGridX))) {
+      (topk_mode && (!kInt4 || !kTop2 || !certify_mode || k < 1024 ||
+                     (k % 128) != 0 || n < 32 * kQpn8LmGridX))) {
     onecat::detail::set_last_error(fn_name);
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1370,10 +1370,20 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
               <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
                   ah, wh, ov, oi, m, n, k, voff);
         }
+      } else if constexpr (kInt4) {
+        if (topk_mode) {
+          lm_head_certify_generic_stage2_kernel<true, true>
+              <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
+                  ah, wh, ov, oi, m, n, k, voff, top_k);
+        } else {
+          lm_head_certify_generic_stage2_kernel<true, false>
+              <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
+                  ah, wh, ov, oi, m, n, k, voff, 1);
+        }
       } else {
-        lm_head_certify_generic_stage2_kernel<kInt4>
+        lm_head_certify_generic_stage2_kernel<false, false>
             <<<static_cast<unsigned int>(m), 256u, 0, cu_stream>>>(
-                ah, wh, ov, oi, m, n, k, voff);
+                ah, wh, ov, oi, m, n, k, voff, 1);
       }
     } else {
       lm_head_int8_qpn8_argmax_stage2_kernel<<<static_cast<unsigned int>(m),

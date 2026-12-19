@@ -9,6 +9,7 @@ use super::dsml::{DsmlStreamParser, InklingToolStreamParser};
 use super::gemma4::Gemma4ToolStreamParser;
 use super::hermes::HermesQwenStreamParser;
 use super::mistral_tools::MistralToolStreamParser;
+use super::muse_glimmer::MuseGlimmerAtemStreamParser;
 use super::tool_schema::ToolParamSchemaIndex;
 
 /// Supported model-family tool call wire formats.
@@ -21,6 +22,7 @@ pub enum ToolParserKind {
     Inkling2,
     Gemma4,
     Mistral,
+    MuseGlimmer,
 }
 
 /// Incremental tool-call or visible text event emitted while streaming.
@@ -102,6 +104,7 @@ enum ParserInner {
     Inkling(InklingToolStreamParser),
     Gemma4(Gemma4ToolStreamParser),
     Mistral(MistralToolStreamParser),
+    MuseGlimmer(MuseGlimmerAtemStreamParser),
 }
 
 impl ToolCallStreamParser {
@@ -131,6 +134,9 @@ impl ToolCallStreamParser {
             ToolParserKind::Inkling2 => ParserInner::Inkling(InklingToolStreamParser::new(true)),
             ToolParserKind::Gemma4 => ParserInner::Gemma4(Gemma4ToolStreamParser::new()),
             ToolParserKind::Mistral => ParserInner::Mistral(MistralToolStreamParser::new()),
+            ToolParserKind::MuseGlimmer => {
+                ParserInner::MuseGlimmer(MuseGlimmerAtemStreamParser::new(true, tool_schemas))
+            }
         };
         Self { inner }
     }
@@ -138,6 +144,12 @@ impl ToolCallStreamParser {
     pub(crate) fn new_inkling_text_only() -> Self {
         Self {
             inner: ParserInner::Inkling(InklingToolStreamParser::new(false)),
+        }
+    }
+
+    pub(crate) fn new_muse_glimmer_text_only() -> Self {
+        Self {
+            inner: ParserInner::MuseGlimmer(MuseGlimmerAtemStreamParser::new(false, None)),
         }
     }
 
@@ -152,6 +164,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.has_in_flight_tool_call(),
             ParserInner::Gemma4(p) => p.has_in_flight_tool_call(),
             ParserInner::Mistral(p) => p.has_in_flight_tool_call(),
+            ParserInner::MuseGlimmer(p) => p.has_in_flight_tool_call(),
         }
     }
 
@@ -180,6 +193,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.push(delta),
             ParserInner::Gemma4(p) => p.push(delta),
             ParserInner::Mistral(p) => p.push(delta),
+            ParserInner::MuseGlimmer(p) => p.push(delta),
         };
         coalesce_tool_deltas(raw)
     }
@@ -209,6 +223,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.finish(),
             ParserInner::Gemma4(p) => p.finish(),
             ParserInner::Mistral(p) => p.finish(),
+            ParserInner::MuseGlimmer(p) => p.finish(),
         };
         coalesce_tool_deltas(raw)
     }
@@ -238,6 +253,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.finish_truncated(),
             ParserInner::Gemma4(p) => p.finish_truncated(),
             ParserInner::Mistral(p) => p.finish_truncated(),
+            ParserInner::MuseGlimmer(p) => p.finish_truncated(),
         };
         coalesce_tool_deltas(raw)
     }

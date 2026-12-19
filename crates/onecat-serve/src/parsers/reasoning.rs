@@ -19,6 +19,12 @@ const MISTRAL_THINK_START: &str = "[THINK]";
 const MISTRAL_THINK_END: &str = "[/THINK]";
 const MISTRAL_TOOL_START: &str = "[TOOL_CALLS]";
 
+const MUSE_SELF_START_FULL: &str = "<|start|>assistant to=self<|message|>";
+const MUSE_SELF_START_SP: &str = " to=self<|message|>";
+const MUSE_SELF_START: &str = "to=self<|message|>";
+const MUSE_END_EOM: &str = "<|eom|>";
+const MUSE_END_EOT: &str = "<|eot|>";
+
 /// Incremental output produced by `ReasoningStreamParser`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReasoningDelta {
@@ -37,6 +43,8 @@ pub enum ReasoningStyle {
     Gemma4,
     /// Mistral 5 / Tekken v15 `[THINK]...[/THINK]`.
     MistralThink,
+    /// Muse-Glimmer 1.5 Harmony `to=self<|message|>...<|eom|>`.
+    MuseGlimmer,
     /// Pass-through (all output emitted directly as `Content`).
     Disabled,
 }
@@ -237,6 +245,9 @@ impl ReasoningStreamParser {
             ReasoningStyle::Inkling => &[INKLING_MODEL_THINK_START, INKLING_THINK_START],
             ReasoningStyle::Gemma4 => &[GEMMA4_THINK_START],
             ReasoningStyle::MistralThink => &[MISTRAL_THINK_START],
+            ReasoningStyle::MuseGlimmer => {
+                &[MUSE_SELF_START_FULL, MUSE_SELF_START_SP, MUSE_SELF_START]
+            }
             ReasoningStyle::ThinkTag { .. } => &[THINK_START],
             ReasoningStyle::Disabled => &[],
         }
@@ -252,6 +263,7 @@ impl ReasoningStreamParser {
             ReasoningStyle::MistralThink => &[MISTRAL_THINK_END],
             ReasoningStyle::Inkling => &[INKLING_TEXT_START, INKLING_END_MSG, INKLING_TOOL_START],
             ReasoningStyle::Gemma4 => &[GEMMA4_THINK_END, GEMMA4_TOOL_START],
+            ReasoningStyle::MuseGlimmer => &[MUSE_END_EOM, MUSE_END_EOT],
             ReasoningStyle::Disabled => &[],
         }
     }

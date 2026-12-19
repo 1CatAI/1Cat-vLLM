@@ -41,7 +41,7 @@ pub(super) fn resolve_spec_capture_widths(
         .into_iter()
         .filter(|&k| (1..=max_k).contains(&k))
         .collect();
-    if !widths.contains(&max_k) {
+    if widths.is_empty() {
         widths.push(max_k);
     }
     widths.sort_unstable_by(|a, b| b.cmp(a));
@@ -219,7 +219,17 @@ pub(super) fn ensure_spec_graphs(
         && bucket.is_some_and(|b| {
             wide_tier_fits_verify_budget(b, k, ctx.spec_batch_limit.load(Ordering::Acquire), max_k)
         });
-    let k_graph_eligible = ((1..=max_k).contains(&k) && st.spec_capture_widths.contains(&k))
+    let k_graph_eligible = ((1..=max_k).contains(&k)
+        && bucket.map_or_else(
+            || st.spec_capture_widths.contains(&k),
+            |b| {
+                if ctx.plan.spec_dynamic {
+                    st.runner.spec_capture_widths_for_bucket(b).contains(&k)
+                } else {
+                    k == max_k
+                }
+            },
+        ))
         || (k_wide && st.suffix_capture_ks.contains(&k));
     if k_graph_eligible
         && let Some(bucket) = bucket

@@ -282,3 +282,75 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         "got: {int8_err}"
     );
 }
+
+#[test]
+fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
+    use crate::{CommAccelPolicy, ModelFamily, QuantScheme, SpecAccelPolicy};
+
+    let hw4 = full_mesh_v100s(4);
+    let mut nvfp4 = ModelConfig::from_json_value(&json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "quantization_config": {"quant_algo": "MIXED_PRECISION", "producer": "modelopt",
+            "quantized_layers": {"model.layers.0.self_attn.q_proj": {"quant_algo": "W4A16_NVFP4"}}},
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "vocab_size": 202048,
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 52,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128
+        }
+    }))
+    .unwrap();
+    assert_eq!(nvfp4.family, ModelFamily::MuseGlimmer);
+    assert_eq!(nvfp4.quant_scheme, QuantScheme::Nvfp4);
+    assert_eq!(
+        (nvfp4.unpadded_vocab_size, nvfp4.vocab_size),
+        (202048, 202240)
+    );
+    assert!(nvfp4.attn_output_gate && nvfp4.gemma_rms_norm);
+    assert_eq!(crate::capacity::extra_mtp_kv_layers(&nvfp4, 7, 4, None), 10);
+    assert_eq!(crate::capacity::extra_mtp_kv_layers(&nvfp4, 0, 4, None), 0);
+
+    nvfp4.has_dflash2 = true;
+    let cfg = EngineConfig {
+        tp_size: 4,
+        mtp_steps: 7,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &nvfp4).unwrap();
+    assert_eq!(plan.dcp_size, 1);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::DirectPushArRmsNorm);
+    assert_eq!(plan.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
+    assert_eq!(plan.mtp_steps, 7);
+
+    let bad_kv = EngineConfig {
+        kv_codec: KvCodecKind::Tq4Nc,
+        ..cfg.clone()
+    };
+    assert!(SM70ExecutionPlan::resolve(&bad_kv, &hw4, &nvfp4).is_err());
+
+    let bf16 = ModelConfig::from_json_value(&json!({
+        "architectures": ["MuseGlimmerForCausalLM"],
+        "model_type": "muse_glimmer",
+        "vocab_size": 202048,
+        "hidden_size": 6656,
+        "intermediate_size": 19968,
+        "num_hidden_layers": 52,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "head_dim": 128
+    }))
+    .unwrap();
+    assert_eq!(bf16.quant_scheme, QuantScheme::Fp16);
+    let plan_bf16 = SM70ExecutionPlan::resolve(&cfg, &hw4, &bf16).unwrap();
+    assert_eq!(
+        plan_bf16.accel.comm.policy,
+        CommAccelPolicy::DirectPushArRmsNorm
+    );
+    assert_eq!(plan_bf16.accel.spec.policy, SpecAccelPolicy::None);
+    assert_eq!(plan_bf16.dcp_size, 1);
+}

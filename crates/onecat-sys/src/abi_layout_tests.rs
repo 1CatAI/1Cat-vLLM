@@ -62,6 +62,71 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatCommRmsNormDesc, recv_only),
     ),
     (
+        "OnecatCommSandwichNormDesc",
+        None,
+        size_of::<ffi::OnecatCommSandwichNormDesc>(),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("hidden_inout"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, hidden_inout),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("residual_inout"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, residual_inout),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("post_norm_weight"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, post_norm_weight),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("next_norm_weight"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, next_norm_weight),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("k16_output"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, k16_output),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, num_tokens),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, hidden_size),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("post_eps"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, post_eps),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("next_eps"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, next_eps),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("post_gemma_style"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, post_gemma_style),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("next_gemma_style"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, next_gemma_style),
+    ),
+    (
+        "OnecatCommSandwichNormDesc",
+        Some("recv_only"),
+        offset_of!(ffi::OnecatCommSandwichNormDesc, recv_only),
+    ),
+    (
         "OnecatCommWideResDesc",
         None,
         size_of::<ffi::OnecatCommWideResDesc>(),

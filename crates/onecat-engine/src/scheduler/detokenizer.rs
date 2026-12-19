@@ -105,7 +105,10 @@ fn preserved_structural_tag<T: TokenizerDecode + ?Sized>(
         | "[/THINK]"
         | "[TOOL_CALLS]"
         | "[ARGS]"
-        | "[CALL_ID]" => Some(piece),
+        | "[CALL_ID]"
+        | "<|start|>"
+        | "<|message|>"
+        | "<|eom|>" => Some(piece),
         _ => None,
     }
 }

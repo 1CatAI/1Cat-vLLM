@@ -615,8 +615,8 @@ pub(super) fn linear_forward_m8_or_fast(
     stream: OnecatStream,
 ) -> Result<()> {
     if m > 0
-        && m <= 128
         && let Some(pw) = packed
+        && (m <= 40 || (m <= 128 && pw.n >= 4096))
     {
         let outs = [c];
         let ns = [pw.n];

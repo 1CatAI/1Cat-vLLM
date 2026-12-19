@@ -85,6 +85,8 @@ pub struct UnifiedLmHead {
     pub rank: usize,
     pub tp_size: usize,
     pub vocab_size: i32,
+    /// Original unpadded vocab size (`0` = `vocab_size`). Ranks owning tail rows mask to `-inf`.
+    pub unpadded_vocab_size: i32,
     pub hidden_size: i32,
     pub vocab_local: i32,
     pub vocab_offset: i32,
@@ -159,6 +161,7 @@ impl UnifiedLmHead {
             rank: cfg.rank,
             tp_size: cfg.tp_size,
             vocab_size: cfg.vocab_size,
+            unpadded_vocab_size: 0,
             hidden_size: cfg.hidden_size,
             vocab_local: cfg.vocab_local,
             vocab_offset: cfg.vocab_offset,
@@ -185,6 +188,12 @@ impl UnifiedLmHead {
             qpn4_draft: None,
             hot_qpn_draft: None,
         })
+    }
+
+    #[inline]
+    pub fn with_unpadded_vocab_size(mut self, unpadded: i32) -> Self {
+        self.unpadded_vocab_size = unpadded.clamp(0, self.vocab_size);
+        self
     }
 
     #[inline]
@@ -522,6 +531,7 @@ impl UnifiedLmHead {
             min_hmma_vocab,
             stream,
         )?;
+        self.mask_padded_tail_fp16(num_rows, stream)?;
         if self.vocab_owned() {
             ops_lm_head::local_argmax_fp16(
                 DevicePtr::from_buf(&self.d_logits),

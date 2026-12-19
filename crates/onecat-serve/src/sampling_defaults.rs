@@ -320,22 +320,25 @@ impl DefaultSamplingConfig {
     /// (DeepSeek-V4.1: T=1.0, top_p=1.0; Mistral 5: T=1.0, top_p=1.0, min_p=0.005).
     pub fn family_fallback(arch_hint: &str) -> Self {
         let low = arch_hint.to_ascii_lowercase();
-        if low.contains("deepseek_v4") || low.contains("deepseek-v4") || low.contains("deepseekv4")
-        {
+        let has = |keys: &[&str]| keys.iter().any(|k| low.contains(k));
+        if has(&["deepseek_v4", "deepseek-v4", "deepseekv4"]) {
             Self {
                 temperature: Some(1.0),
                 top_p: Some(1.0),
                 ..Self::default()
             }
-        } else if low.contains("mistral5")
-            || low.contains("mistral-5")
-            || low.contains("mistral_5")
-            || low.contains("nemochonk")
-        {
+        } else if has(&["mistral5", "mistral-5", "mistral_5", "nemochonk"]) {
             Self {
                 temperature: Some(1.0),
                 top_p: Some(1.0),
                 min_p: Some(0.005),
+                ..Self::default()
+            }
+        } else if crate::parsers::muse_glimmer::is_muse_glimmer_ident(&low) {
+            Self {
+                temperature: Some(1.0),
+                top_p: Some(0.95),
+                top_k: Some(64),
                 ..Self::default()
             }
         } else {

@@ -217,7 +217,8 @@ impl SpecCandidateSelector {
         }
         let use_qpn4_topk = lm_head.qpn4_draft().is_some()
             && lm_head.weight.as_fp16_ptr().is_some()
-            && matches!(lm_head.hidden_size, 2048 | 2560)
+            && lm_head.hidden_size >= 1024
+            && (lm_head.hidden_size % 128) == 0
             && (lm_head.vocab_local % 32) == 0
             && lm_head.vocab_local >= 10_240;
         let use_qpn8_topk = !use_qpn4_topk
@@ -311,6 +312,7 @@ impl SpecCandidateSelector {
                     0,
                     stream,
                 )?;
+                lm_head.mask_padded_tail_fp16(chunk as i32, stream)?;
                 let local_vocab = if lm_head.is_sharded() {
                     lm_head.vocab_local
                 } else {

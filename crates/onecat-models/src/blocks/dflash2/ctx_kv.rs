@@ -15,6 +15,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 
 use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
 use super::{DFlash2CtxScratchRef, DFlash2Shared, SharedDFlash2Engine};
@@ -247,9 +248,9 @@ impl DFlash2Shared {
             //    for arbitrary `cur_toks` (including long prefill chunks!).
             for (d, l) in self.layers.iter().enumerate() {
                 let mut kv_fused = false;
-                if cur_toks_i32 <= 128
-                    && dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
+                if dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
                     && let Some(ref pw) = l.m8_kv_ctx
+                    && (cur_toks_i32 <= 40 || (cur_toks_i32 <= 128 && pw.n >= 4096))
                 {
                     let outs_arr = [
                         DeviceMutPtr::from_buf(scratch.d_draft_k),
@@ -315,6 +316,37 @@ impl DFlash2Shared {
                         stream,
                     )?;
                     kv_fused = true;
+                }
+                if !kv_fused && (16..=512).contains(&cur_toks_i32) {
+                    let ws = [&l.k_proj, &l.v_proj];
+                    let outs = [
+                        (
+                            DeviceMutPtr::from_buf(scratch.d_draft_k),
+                            l.k_proj.out_features(),
+                        ),
+                        (
+                            DeviceMutPtr::from_buf(scratch.d_draft_v),
+                            l.v_proj.out_features(),
+                        ),
+                    ];
+                    let (ran, _) = try_forward_dense_linear_ex(
+                        sess,
+                        &DenseLinearExCall {
+                            a_fp16: DevicePtr::from_buf(scratch.d_ctx_hidden),
+                            a_k16: DevicePtr::null(),
+                            weights: &ws,
+                            outputs: &outs,
+                            out_k16: DeviceMutPtr::null(),
+                            ba_tail: None,
+                            dp: None,
+                            num_tokens: cur_toks_i32,
+                            fuse_silu_mul: false,
+                            ws_ptr,
+                            ws_bytes,
+                        },
+                        stream,
+                    )?;
+                    kv_fused = ran;
                 }
                 if !kv_fused {
                     linear_forward_fast(
