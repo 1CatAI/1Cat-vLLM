@@ -447,6 +447,14 @@ def get_flash_dense_forward() -> Callable[..., tuple[torch.Tensor, ...]] | None:
             _flash_attn_forward_lse = _flash_attn_forward
         except (ImportError, AttributeError):
             _flash_attn_forward_lse = None
+    # MLA prefill with TRITON_MLA + FLASH_ATTN does not run the
+    # FLASH_ATTN_V100 backend impl init that calls
+    # prepare_attention_runtime(), so the worker's runtime_resources has no
+    # "flash_v100" entry and bind_attention_operation() raises. Prepare it
+    # here before binding (idempotent; a no-op when no runtime resources are
+    # active).
+    if _flash_attn_forward_lse is not None:
+        prepare_attention_runtime()
     return bind_attention_operation(_flash_attn_forward_lse)
 
 
