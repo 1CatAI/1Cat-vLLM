@@ -30,7 +30,9 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{openai_finish_reason_error, validate_kv_capacity};
+use crate::openai::openai_prompt::{
+    ReasoningParse, openai_finish_reason_error, resolve_reasoning_parse, validate_kv_capacity,
+};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
@@ -399,15 +401,6 @@ pub async fn responses_handler(
         req.thinking_token_budget,
         None,
     );
-    let parse_reasoning = enable_thinking != Some(false)
-        || matches!(
-            state.parser_family,
-            ParserFamily::Gemma4
-                | ParserFamily::Inkling2
-                | ParserFamily::Mistral5
-                | ParserFamily::MuseGlimmer
-        );
-
     let rendered = state.chat_renderer.render(
         &msgs,
         &RenderOptions {
@@ -418,8 +411,10 @@ pub async fn responses_handler(
             extra_kwargs: None,
         },
     );
-    let implicit_thinking = enable_thinking != Some(false)
-        && (rendered.implicit_thinking || rendered.text.trim_end().ends_with("<think>"));
+    let ReasoningParse {
+        parse_reasoning,
+        implicit_thinking,
+    } = resolve_reasoning_parse(enable_thinking, state.parser_family, &rendered);
     let constraint = constraint.map(|c| {
         if parse_reasoning && !implicit_thinking && c.kind.is_json() {
             c.with_optional_thinking(state.parser_family)
