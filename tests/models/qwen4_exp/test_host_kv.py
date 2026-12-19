@@ -299,7 +299,10 @@ def test_bounded_staging_attention_matches_reference_and_changed_graph(rows):
     captured = outputs[1].clone()
     run()
     torch.testing.assert_close(outputs[1], captured, rtol=0, atol=0)
-    assert states[1].staging.numel() * 4 == states[0].staging.numel()
+    # Staging is sized to resolve_rows (max(rows, resolve_rows)), not rows:
+    # both states can resolve up to 32 rows even though the second stages 8.
+    assert states[1].staging.shape[0] == states[1].resolve_rows == 32
+    assert states[0].staging.shape[0] == states[0].resolve_rows == 32
 
 
 def test_host_cache_hot_pages_reused():

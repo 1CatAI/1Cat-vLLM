@@ -702,9 +702,11 @@ class HostQSAKV:
         workspace_key = (device.index, rows, self.resolve_rows, width, dim)
         if workspace_key not in _WORKSPACES:
             meta = self.resolve_rows
+            # Stage-2 miss rows can reach resolve_rows; size the shared
+            # staging tensor to meta rather than the 32-row staging cap.
             _WORKSPACES[workspace_key] = (
                 torch.zeros(
-                    (rows, 2, self.padded, 1, dim),
+                    (meta, 2, self.padded, 1, dim),
                     dtype=torch.float16,
                     device=device,
                 ),
@@ -1617,7 +1619,9 @@ class HostQSAKV:
 
     def _resolve(self, indices, block_table, token_to_req, positions, lengths, stage):
         rows = indices.shape[0]
-        capacity = self.rows if stage else self.resolve_rows
+        # Stage 1 (gather) is bounded by the Triton miss staging rows; stages
+        # 0 and 2 can cover every resolved row (max_num_seqs * (1 + MTP)).
+        capacity = self.rows if stage == 1 else self.resolve_rows
         if indices.shape[1] != self.width or rows > capacity:
             raise ValueError("Host KV selection exceeds fixed staging capacity")
         if block_table.shape[0] != lengths.numel():
