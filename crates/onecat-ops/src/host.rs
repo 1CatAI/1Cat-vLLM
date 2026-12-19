@@ -304,6 +304,33 @@ impl MmapReadOnly {
         self.len == 0
     }
 
+    /// Pins the mapped pages in host RAM via `mlock(2)` so OS page-cache pressure cannot evict
+    /// them (#1932). Locks in 256 MiB chunks and returns an actionable error mentioning
+    /// `RLIMIT_MEMLOCK` / `LimitMEMLOCK=infinity` on failure.
+    pub fn lock_pages(&self) -> Result<()> {
+        if self.len == 0 || self.ptr.is_null() {
+            return Ok(());
+        }
+        const CHUNK: usize = 256 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < self.len {
+            let chunk = (self.len - off).min(CHUNK);
+            let rc = unsafe { libc::mlock(self.ptr.add(off) as *const c_void, chunk) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                let total_gib = self.len as f64 / (1024.0 * 1024.0 * 1024.0);
+                let locked_gib = off as f64 / (1024.0 * 1024.0 * 1024.0);
+                bail!(
+                    "mlock failed while pinning PLE table ({total_gib:.2} GiB, locked {locked_gib:.2} GiB before error): {err}. \
+                     Raise RLIMIT_MEMLOCK (`ulimit -l unlimited` or systemd `LimitMEMLOCK=infinity`) \
+                     and verify available host RAM / cgroup memory limit."
+                );
+            }
+            off += chunk;
+        }
+        Ok(())
+    }
+
     /// Samples `samples` evenly-spaced 4KB pages via `mincore(2)` and returns
     /// `(resident_pages, sampled_pages)`. Always returns `(samples, samples)` on non-Linux.
     pub fn sampled_residency(&self, samples: usize) -> (usize, usize) {

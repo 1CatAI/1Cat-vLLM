@@ -243,6 +243,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
         w2_st_cg_u4(&g_skinny_w2_tile_y[tile][out_sl][c8],
                     *reinterpret_cast<const uint4*>(&s_y[warp][out_row][c8]));
       }
+      __syncwarp();
       my_inc += static_cast<unsigned>(cnt);
     }
     if (my_inc == 0u) return;
@@ -503,6 +504,7 @@ void skinny_moe_fp8_w2_ws_kernel(
                       local_tile * 32 + c8,
                   *reinterpret_cast<const uint4*>(&s_y[warp][out_row][c8]));
     }
+    __syncwarp();
   };
 
   if (cnt <= 8) {

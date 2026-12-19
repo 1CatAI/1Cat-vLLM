@@ -293,6 +293,7 @@ async fn time_stream_captures_prompt_and_cached_tokens_from_channel() {
         completion_tokens: 1,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     })
     .unwrap();
     tx.send(TokenOutput {
@@ -304,6 +305,7 @@ async fn time_stream_captures_prompt_and_cached_tokens_from_channel() {
         completion_tokens: 2,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     })
     .unwrap();
     let timing = time_stream(handle).await.unwrap();
@@ -681,6 +683,7 @@ async fn rsi_0064_warmup_tolerates_natural_eos_but_fails_real_errors_and_formal_
         completion_tokens: comp,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     };
 
     // 1. Warmup stream stopping naturally on token 1 (e.g. Flash-Next EOS 248046) succeeds cleanly.

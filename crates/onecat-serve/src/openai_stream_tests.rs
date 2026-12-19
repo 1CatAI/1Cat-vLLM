@@ -281,6 +281,7 @@ fn test_completions_logprobs_schema_includes_top_logprobs_and_text_offset() {
         completion_tokens: 2,
         logprob_info: Some(lp2),
         matched_stop: None,
+        telemetry: None,
     };
     let sse_lp = format_completion_token_logprob_with(&tok, 6, decode).unwrap();
     assert_eq!(sse_lp["text_offset"], json!([6]));
@@ -299,6 +300,7 @@ fn test_completions_logprobs_schema_includes_top_logprobs_and_text_offset() {
         completion_tokens: 3,
         logprob_info: Some(lp1),
         matched_stop: None,
+        telemetry: None,
     };
     let partial_lp = format_completion_token_logprob_with(&partial_tok, 7, decode).unwrap();
     assert_eq!(partial_lp["tokens"], json!([" world"]));
@@ -327,17 +329,19 @@ fn test_chat_sse_length_drops_unclosed_tool_call_and_keeps_closed_call() {
         .iter()
         .map(|p| serde_json::from_str::<Value>(p).unwrap())
         .collect();
-    assert!(
-        chunks
-            .iter()
-            .all(|c| c["choices"][0]["delta"].get("tool_calls").is_none())
-    );
+    // Incremental streaming (#1926) streams deltas live, but Length truncation MUST end with
+    // `finish_reason = "length"` (never `"tool_calls"`) and never leak raw XML into content.
+    let visible: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(visible, "Checking.\n");
     assert_eq!(
         chunks.last().unwrap()["choices"][0]["finish_reason"],
         "length"
     );
 
-    // Cleanly closed 1st call is emitted while trailing truncated 2nd call is dropped.
+    // Cleanly closed 1st call emits complete args while trailing truncated 2nd call ends with `length`.
     let parser2 = OutputStreamParser::new(ParserFamily::Qwen4, false, true, true);
     let mut driver2 = ChatSseDriver::new(
         "chatcmpl-len2".to_string(),
@@ -364,13 +368,17 @@ fn test_chat_sse_length_drops_unclosed_tool_call_and_keeps_closed_call() {
         .iter()
         .map(|p| serde_json::from_str::<Value>(p).unwrap())
         .collect();
-    let names: Vec<&str> = chunks2
+    let call0_args: String = chunks2
         .iter()
         .filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array())
         .flat_map(|arr| arr.iter())
-        .filter_map(|tc| tc["function"]["name"].as_str())
+        .filter(|tc| tc["index"] == 0)
+        .filter_map(|tc| tc["function"]["arguments"].as_str())
         .collect();
-    assert_eq!(names, vec!["lookup"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&call0_args).unwrap(),
+        json!({"id": 1})
+    );
     assert_eq!(
         chunks2.last().unwrap()["choices"][0]["finish_reason"],
         "length"
@@ -443,6 +451,7 @@ fn test_rsi0013_unmatched_stop_holdback_preserves_completion_labels_and_offsets(
                     top_logprobs: vec![(tid, lp)],
                 }),
                 matched_stop: None,
+                telemetry: None,
             };
             text.push_str(&tok.text_delta);
             let chunk_lp = format_completion_token_logprob_tracked_with(
@@ -486,6 +495,7 @@ fn test_rsi0013_unmatched_stop_holdback_preserves_completion_labels_and_offsets(
             top_logprobs: vec![(315, -0.09)],
         }),
         matched_stop: None,
+        telemetry: None,
     };
     let lp_val = format_completion_token_logprob_with(&flushed, 13, decode_raw).unwrap();
     assert_eq!(lp_val["tokens"], json!([" of"]));
@@ -538,6 +548,7 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
                 top_logprobs: vec![(tid, -0.01 * (idx as f32 + 1.0))],
             }),
             matched_stop: None,
+            telemetry: None,
         };
         let lp = format_chat_token_logprob_with(&tok, emoji_decode);
         payloads.extend(driver.push_token_full(
@@ -611,6 +622,7 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
                 top_logprobs: vec![(tid, -0.05)],
             }),
             matched_stop: None,
+            telemetry: None,
         };
         let chat_lp = format_chat_token_logprob_with(&tok, |id| {
             let s = utf_decode(id);
@@ -641,6 +653,7 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
             top_logprobs: vec![(5, -0.0001)],
         }),
         matched_stop: None,
+        telemetry: None,
     };
     let eos_lp = format_chat_token_logprob_with(&eos_tok, emoji_decode).unwrap();
     assert_eq!(eos_lp["token"], "<|im_end|>");
@@ -693,6 +706,7 @@ fn test_rsi0013_matched_stop_truncation_and_split_utf8_offsets() {
                 top_logprobs: vec![(tid, -0.5)],
             }),
             matched_stop: matched.map(str::to_string),
+            telemetry: None,
         };
         emitted_text.push_str(&tok.text_delta);
         let (lbl, off) =
@@ -721,6 +735,7 @@ fn test_rsi0013_matched_stop_truncation_and_split_utf8_offsets() {
                 top_logprobs: vec![(tid, -0.1)],
             }),
             matched_stop: None,
+            telemetry: None,
         };
         let (_lbl, off) = utf8_tracker.next_token_label_and_offset(&tok, decode_raw, decode_slice);
         split_offsets.push(off);

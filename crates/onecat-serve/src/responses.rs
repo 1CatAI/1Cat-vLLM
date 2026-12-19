@@ -394,17 +394,22 @@ pub async fn responses_handler(
     }
 
     let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let (enable_thinking, thinking_budget) = resolve_openai_thinking_controls(
+    let (explicit_et, thinking_budget) = resolve_openai_thinking_controls(
         reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")),
         req.thinking_token_budget,
         None,
     );
+    let (enable_thinking, extra_kwargs) =
+        crate::openai::openai_prompt::apply_default_kwargs_for_responses(
+            state.ops.config.default_chat_template_kwargs.as_ref(),
+            explicit_et,
+            reasoning_effort.is_some(),
+        );
     let parse_reasoning = enable_thinking != Some(false)
         || matches!(
             state.parser_family,
             ParserFamily::Gemma4 | ParserFamily::Inkling2 | ParserFamily::Mistral5
         );
-
     let rendered = state.chat_renderer.render(
         &msgs,
         &RenderOptions {
@@ -412,7 +417,7 @@ pub async fn responses_handler(
             enable_thinking,
             reasoning_effort,
             tools: tool_choice.template_tools(tools_slice),
-            extra_kwargs: None,
+            extra_kwargs: extra_kwargs.as_ref(),
         },
     );
     let implicit_thinking = enable_thinking != Some(false)
@@ -617,7 +622,8 @@ pub async fn responses_handler(
         parse_reasoning,
         parse_tools,
         tool_schemas,
-    );
+    )
+    .with_buffered_tool_calls();
     let mut events = parser.push(&full_text);
     events.extend(parser.finish_with_stop(finish, matched_stop.as_deref()));
     let had_truncated_tool_call = parser.had_truncated_tool_call();

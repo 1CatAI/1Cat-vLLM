@@ -152,6 +152,8 @@ pub(super) struct KvAndGdnCaches {
 
 pub(super) struct Qwen4KvBudgetArgs {
     pub usable_vram_bytes: usize,
+    pub total_vram_bytes: usize,
+    pub nvlink_full_mesh: bool,
     pub arena_bytes: usize,
     pub tp_size: usize,
     pub dcp_size: usize,
@@ -242,7 +244,7 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     let main_kv_per_block =
         (a.num_kv_layers * 2 * (main_kv_data_per_block + main_kv_scale_per_block)) / dcp_div;
     let idx_per_block = if a.has_qsa_indexer {
-        a.num_kv_layers * a.qsa_page_size_idx * a.qsa_indexer_dim * 2
+        (a.num_kv_layers + a.mtp_kv_layers) * a.qsa_page_size_idx * a.qsa_indexer_dim * 2
     } else {
         0
     };
@@ -319,12 +321,20 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     // + optional DFlash2 M8/aux/graphs (~480 MiB) + multi-tier spec graph node headroom (~48 MiB).
     let total_layers = a.num_kv_layers + a.num_gdn_layers;
     let moe_router_pack_bytes = total_layers * 1024 * 1024;
+    let use_hc_1hop = a.tp_size == 4 && a.nvlink_full_mesh;
+    let skip_optional_hc_m8 =
+        !use_hc_1hop && a.total_vram_bytes > 0 && a.total_vram_bytes < 24 * 1024 * 1024 * 1024;
     let hc_m8_pack_bytes = if a.use_hc {
-        if a.tp_size == 4 {
+        if use_hc_1hop {
             ((2 * total_layers + 3) * ((a.hidden_size * a.hidden_size) / 2 + 32 * 1024))
                 .min(512 * 1024 * 1024)
+        } else if skip_optional_hc_m8 {
+            // Optional `pack_hc_m8` (~658 MiB) is skipped on <24 GiB PCIe cards (#1930).
+            0
         } else {
-            512 * 1024 * 1024
+            let lowrank = if a.hidden_size >= 2560 { 320 } else { 256 };
+            ((2 * total_layers + 1) * 8 * a.hidden_size * lowrank)
+                .clamp(512 * 1024 * 1024, 768 * 1024 * 1024)
         }
     } else {
         0
@@ -483,8 +493,22 @@ pub(super) fn alloc_kv_and_gdn_caches(
     } else {
         0
     };
+    let live_usable_cap = onecat_ops::runtime::device_query(sess.device_id())
+        .ok()
+        .map(|info| {
+            let free = info.free_vram_bytes as usize;
+            let driver_headroom = 192 * 1024 * 1024;
+            (arena.manifest.arena_bytes as usize)
+                .saturating_add(free.saturating_sub(driver_headroom))
+        });
+    let effective_usable_vram = match live_usable_cap {
+        Some(cap) => (plan.vram.usable_vram_bytes as usize).min(cap),
+        None => plan.vram.usable_vram_bytes as usize,
+    };
     let mut budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
-        usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
+        usable_vram_bytes: effective_usable_vram,
+        total_vram_bytes: plan.vram.total_vram_bytes as usize,
+        nvlink_full_mesh: plan.nvlink_full_mesh,
         arena_bytes: arena.manifest.arena_bytes as usize,
         tp_size,
         dcp_size,

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
-use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine};
+use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine, RequestTelemetry};
 use serde_json::{Value, json};
 
 use crate::metrics::ActiveRequestGuard;
@@ -17,7 +17,7 @@ use crate::openai::openai_prompt::finish_reason_error_spec;
 pub(crate) use crate::openai_completion_stream::{CompletionSseMeta, stream_completion_sse};
 use crate::openai_types::{
     ChatChunkChoice, ChatCompletionChunk, ChatDelta, OpenAiFunctionCallDelta, OpenAiToolCallDelta,
-    Usage, format_chat_token_logprob,
+    ResponseMetrics, Usage, UsageTimings, format_chat_token_logprob,
 };
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::{OutputStreamParser, ParsedEvent};
@@ -39,6 +39,7 @@ pub struct ChatSseDriver {
     completion_tokens: usize,
     pending_logprobs: Vec<Value>,
     pending_token_ids: Vec<i32>,
+    request_telemetry: Option<RequestTelemetry>,
 }
 
 impl ChatSseDriver {
@@ -66,7 +67,13 @@ impl ChatSseDriver {
             completion_tokens: 0,
             pending_logprobs: Vec::new(),
             pending_token_ids: Vec::new(),
+            request_telemetry: None,
         }
+    }
+
+    /// Attaches per-request engine timings and speculative-decoding counters for the terminal usage frame (#1944).
+    pub fn set_request_telemetry(&mut self, telemetry: RequestTelemetry) {
+        self.request_telemetry = Some(telemetry);
     }
 
     pub fn with_return_token_ids(mut self, enabled: bool) -> Self {
@@ -233,6 +240,25 @@ impl ChatSseDriver {
         frames
     }
 
+    fn final_usage(&self) -> Usage {
+        let timings = self
+            .request_telemetry
+            .as_ref()
+            .and_then(UsageTimings::from_telemetry);
+        Usage::with_cache(
+            self.prompt_tokens,
+            self.cached_tokens,
+            self.completion_tokens,
+        )
+        .with_timings(timings)
+    }
+
+    fn final_metrics(&self) -> Option<ResponseMetrics> {
+        self.request_telemetry
+            .as_ref()
+            .and_then(ResponseMetrics::from_telemetry)
+    }
+
     fn emit_usage_chunk(&self, out: &mut Vec<String>) {
         if !self.include_usage || self.continuous_usage_stats {
             return;
@@ -243,11 +269,8 @@ impl ChatSseDriver {
             created: self.created,
             model: self.model.clone(),
             choices: Vec::new(),
-            usage: Some(Usage::with_cache(
-                self.prompt_tokens,
-                self.cached_tokens,
-                self.completion_tokens,
-            )),
+            usage: Some(self.final_usage()),
+            metrics: self.final_metrics(),
         };
         if let Ok(s) = serde_json::to_string(&chunk) {
             out.push(s);
@@ -279,6 +302,7 @@ impl ChatSseDriver {
                     finish_reason: None,
                 }],
                 usage: self.usage_if(self.continuous_usage_stats),
+                metrics: None,
             };
             if let Ok(s) = serde_json::to_string(&chunk) {
                 frames.push(s);
@@ -327,41 +351,38 @@ impl ChatSseDriver {
                 reasoning_content: None,
                 tool_calls: None,
             },
-            ParsedEvent::ToolStart { index, id, name } => {
+            ParsedEvent::ToolStart { index, id, name } => ChatDelta {
+                role: self.take_role(),
+                content: None,
+                reasoning_content: None,
+                tool_calls: Some(vec![OpenAiToolCallDelta {
+                    index,
+                    id: Some(id),
+                    kind: Some("function"),
+                    function: OpenAiFunctionCallDelta {
+                        name: Some(name),
+                        arguments: Some(String::new()),
+                    },
+                }]),
+            },
+            ParsedEvent::ToolArgsDelta { index, delta } => ChatDelta {
+                role: self.take_role(),
+                content: None,
+                reasoning_content: None,
+                tool_calls: Some(vec![OpenAiToolCallDelta {
+                    index,
+                    id: None,
+                    kind: None,
+                    function: OpenAiFunctionCallDelta {
+                        name: None,
+                        arguments: Some(delta),
+                    },
+                }]),
+            },
+            ParsedEvent::ToolComplete { .. } => {
                 self.saw_tool_call = true;
-                ChatDelta {
-                    role: self.take_role(),
-                    content: None,
-                    reasoning_content: None,
-                    tool_calls: Some(vec![OpenAiToolCallDelta {
-                        index,
-                        id: Some(id),
-                        kind: Some("function"),
-                        function: OpenAiFunctionCallDelta {
-                            name: Some(name),
-                            arguments: Some(String::new()),
-                        },
-                    }]),
-                }
+                return;
             }
-            ParsedEvent::ToolArgsDelta { index, delta } => {
-                self.saw_tool_call = true;
-                ChatDelta {
-                    role: self.take_role(),
-                    content: None,
-                    reasoning_content: None,
-                    tool_calls: Some(vec![OpenAiToolCallDelta {
-                        index,
-                        id: None,
-                        kind: None,
-                        function: OpenAiFunctionCallDelta {
-                            name: None,
-                            arguments: Some(delta),
-                        },
-                    }]),
-                }
-            }
-            ParsedEvent::ToolComplete { .. } => return,
         };
 
         let logprobs = self.take_pending_logprobs();
@@ -379,6 +400,7 @@ impl ChatSseDriver {
                 finish_reason: None,
             }],
             usage: self.usage_if(self.continuous_usage_stats),
+            metrics: None,
         };
         if let Ok(s) = serde_json::to_string(&chunk) {
             out.push(s);
@@ -391,7 +413,11 @@ impl ChatSseDriver {
         } else {
             finish.as_openai_str()
         };
-        let usage = self.usage_if(self.continuous_usage_stats);
+        let usage = self.continuous_usage_stats.then(|| self.final_usage());
+        let metrics = self
+            .continuous_usage_stats
+            .then(|| self.final_metrics())
+            .flatten();
         let logprobs = self.take_pending_logprobs();
         let token_ids = self.take_pending_token_ids();
         let chunk = ChatCompletionChunk {
@@ -412,6 +438,7 @@ impl ChatSseDriver {
                 finish_reason: Some(finish_str),
             }],
             usage,
+            metrics,
         };
         if let Ok(s) = serde_json::to_string(&chunk) {
             out.push(s);
@@ -500,6 +527,30 @@ pub(crate) fn stream_chat_sse(
                         .record_tokens(st.prompt_tokens, st.completion_tokens);
 
                     let is_end = tok.finish_reason.is_some();
+                    if is_end && !tok.finish_reason.is_some_and(FinishReason::is_error) {
+                        let telemetry = tok.telemetry.as_deref().cloned().unwrap_or_else(|| {
+                            let pf = st
+                                .first_tok_t
+                                .map_or(0.0, |ft| ft.duration_since(st.t_submit).as_secs_f64());
+                            let dec = match (st.first_tok_t, st.last_tok_t) {
+                                (Some(ft), Some(lt)) => {
+                                    lt.saturating_duration_since(ft).as_secs_f64()
+                                }
+                                _ => 0.0,
+                            };
+                            RequestTelemetry {
+                                queue_s: 0.0,
+                                prefill_s: pf,
+                                decode_s: dec,
+                                inference_s: pf + dec,
+                                ttft_s: pf,
+                                num_spec_steps: 0,
+                                num_draft_tokens: 0,
+                                num_accepted_draft_tokens: 0,
+                            }
+                        });
+                        st.driver.set_request_telemetry(telemetry);
+                    }
                     let lp = st
                         .want_logprobs
                         .then(|| format_chat_token_logprob(&st.engine, &tok))

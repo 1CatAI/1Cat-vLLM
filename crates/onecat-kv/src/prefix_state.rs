@@ -677,11 +677,41 @@ impl HybridPrefixCache {
 
         let effective_rebuild = rebuild_tokens.max(token_count.min(16));
         let mut evicted = Vec::new();
-        if let Some(old_bytes) = self
+        if let Some((old_bytes, pinned)) = self
             .entries
             .get(&block_hash)
-            .map(|e| boundary_len(&e.state))
+            .map(|e| (boundary_len(&e.state), e.ref_count > 0))
         {
+            if pinned {
+                let t = self.next_tick();
+                let clock = self.aging_clock;
+                let same = if let Some(e) = self.entries.get_mut(&block_hash) {
+                    e.token_count = token_count;
+                    e.lru_tick = t;
+                    if is_fork {
+                        e.is_fork = true;
+                    }
+                    if tier == CheckpointTier::Endpoint || e.is_fork {
+                        e.tier = CheckpointTier::Endpoint;
+                    }
+                    e.rebuild_tokens = e.rebuild_tokens.max(effective_rebuild);
+                    e.cost_priority = if e.tier == CheckpointTier::Superseded {
+                        clock
+                    } else {
+                        clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count)
+                    };
+                    matches!(
+                        (&e.state, &state),
+                        (HybridStateKind::GdnSlot(a), HybridStateKind::GdnSlot(b)) if a == b
+                    )
+                } else {
+                    false
+                };
+                if !same {
+                    self.recycle_if_gdn(&state);
+                }
+                return evicted;
+            }
             if !self.ensure_boundary_budget(
                 new_bytes.saturating_sub(old_bytes),
                 Some(block_hash),

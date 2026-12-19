@@ -42,7 +42,7 @@ pub(super) struct HcWeights {
 /// Read-only PLE N-gram table state, separated from `PinnedRing`/`ngram_ctx` so
 /// `prepare_batch_embeddings` can mutably borrow `pinned_ring` while reading `table`.
 pub(super) struct PleTable {
-    pub(super) mmap: MmapReadOnly,
+    pub(super) mmap: Arc<MmapReadOnly>,
     pub(super) num_rows: usize,
     pub(super) row_dim: usize,
     pub(super) eos_token_id: i64,

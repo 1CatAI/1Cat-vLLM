@@ -98,8 +98,13 @@ pub async fn chat_completions_handler(
             parallel_tool_calls: req.parallel_tool_calls,
             response_format: req.response_format,
             enable_thinking,
-            reasoning_effort: req.reasoning_effort,
-            chat_template_kwargs: req.chat_template_kwargs,
+            reasoning_effort: req.reasoning_effort.clone(),
+            chat_template_kwargs: openai_prompt::merge_chat_template_kwargs(
+                state.ops.config.default_chat_template_kwargs.as_ref(),
+                req.chat_template_kwargs,
+                enable_thinking.is_some(),
+                req.reasoning_effort.is_some(),
+            ),
             add_generation_prompt: true,
             min_pixels: req.min_pixels,
             max_pixels: req.max_pixels,
@@ -309,6 +314,27 @@ pub async fn chat_completions_handler(
         collected.iter().filter_map(|i| i.first_tok_t).min(),
         collected.iter().filter_map(|i| i.last_tok_t).max(),
     );
+    let single_telemetry = (collected.len() == 1).then(|| {
+        collected[0].telemetry.clone().unwrap_or_else(|| {
+            let pf = timing
+                .0
+                .map_or(0.0, |ft| ft.duration_since(t_submit).as_secs_f64());
+            let dec = match timing {
+                (Some(ft), Some(lt)) => lt.saturating_duration_since(ft).as_secs_f64(),
+                _ => 0.0,
+            };
+            onecat_engine::RequestTelemetry {
+                queue_s: 0.0,
+                prefill_s: pf,
+                decode_s: dec,
+                inference_s: pf + dec,
+                ttft_s: pf,
+                num_spec_steps: 0,
+                num_draft_tokens: 0,
+                num_accepted_draft_tokens: 0,
+            }
+        })
+    });
     let max_cached_tokens = collected.iter().map(|i| i.cached_tokens).min().unwrap_or(0);
     let mut choices = Vec::with_capacity(collected.len());
     for (index, item) in collected.into_iter().enumerate() {
@@ -371,13 +397,22 @@ pub async fn chat_completions_handler(
     }
 
     finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
+    let usage = Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens).with_timings(
+        single_telemetry
+            .as_ref()
+            .and_then(crate::openai_types::UsageTimings::from_telemetry),
+    );
+    let metrics = single_telemetry
+        .as_ref()
+        .and_then(crate::openai_types::ResponseMetrics::from_telemetry);
     let resp = ChatCompletionResponse {
         id: req_id,
         object: "chat.completion",
         created,
         model,
         choices,
-        usage: Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens),
+        usage,
+        metrics,
     };
     guard.finish_ok();
     Json(resp).into_response()

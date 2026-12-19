@@ -202,6 +202,19 @@ impl FinishReason {
     }
 }
 
+/// Per-request timing and speculative-decoding telemetry attached to the terminal `TokenOutput`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestTelemetry {
+    pub queue_s: f64,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub inference_s: f64,
+    pub ttft_s: f64,
+    pub num_spec_steps: usize,
+    pub num_draft_tokens: usize,
+    pub num_accepted_draft_tokens: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct TokenOutput {
     pub token_id: i32,
@@ -213,6 +226,8 @@ pub struct TokenOutput {
     pub logprob_info: Option<TokenLogprobInfo>,
     /// Exact stop sequence string that triggered `FinishReason::Stop`, if any.
     pub matched_stop: Option<String>,
+    /// Per-request timings and speculative decoding counters (populated on terminal token).
+    pub telemetry: Option<Box<RequestTelemetry>>,
 }
 
 /// Decoded multimodal image (or multi-frame video clip) attached to a `GenerateRequest`

@@ -31,7 +31,7 @@ pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use mistral5::Mistral5Rank;
-pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
+pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, configure_ple_residency, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 
 /// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.

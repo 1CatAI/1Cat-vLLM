@@ -16,8 +16,8 @@ pub use engine::{
     EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary,
     SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
-pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
-pub use onecat_plan::{PdRole, SchedulerPolicyConfig};
+pub use onecat_models::{PleWarmupSnapshot, configure_ple_residency, ple_warmup_status};
+pub use onecat_plan::{PdRole, PleResidencyPolicy, SchedulerPolicyConfig};
 pub use pd_disagg::PdOrchestrator;
 pub use pd_wire::{
     PdBoxFuture, PdHandshakeRequest, PdHandshakeResponse, PdPrefillRequest, PdPrefillResponse,
@@ -26,7 +26,7 @@ pub use pd_wire::{
 };
 pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
-    SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
+    RequestTelemetry, SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
 };
 pub use scheduler::{
     ContinuousScheduler, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,

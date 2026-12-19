@@ -587,11 +587,19 @@ pub async fn anthropic_count_tokens_handler(
     State(state): State<ServeState>,
     ApiJson(req): ApiJson<AnthropicCountTokensRequest>,
 ) -> Response {
-    let prepared = match prepare_anthropic_prompt(
-        &state.chat_renderer,
-        state.parser_family,
-        AnthropicPromptInput::from(req),
-    ) {
+    let mut input = AnthropicPromptInput::from(req);
+    input.chat_template_kwargs = crate::openai::openai_prompt::merge_chat_template_kwargs(
+        state.ops.config.default_chat_template_kwargs.as_ref(),
+        input.chat_template_kwargs,
+        input.thinking.is_some(),
+        input
+            .output_config
+            .as_ref()
+            .and_then(|c| c.effort.as_deref())
+            .is_some(),
+    );
+    let prepared = match prepare_anthropic_prompt(&state.chat_renderer, state.parser_family, input)
+    {
         Ok(p) => p,
         Err(err) => {
             return (

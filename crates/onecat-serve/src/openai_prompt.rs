@@ -9,7 +9,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use onecat_engine::{FinishReason, VisionImageInput};
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::ServeState;
 use crate::chat_template::{
@@ -22,7 +23,7 @@ use crate::grammar::{
 };
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai_types::{
-    ChatMessage, TokenizeRequest, TokenizeResponse, inject_constraint_instruction, openai_error,
+    ChatMessage, TokenizeRequest, TokenizeResponse, inject_constraint_instruction,
 };
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::ParserFamily;
@@ -90,6 +91,143 @@ pub(crate) fn openai_finish_reason_error(
         .record_tokens(prompt_tokens, completion_tokens);
     guard.finish_err();
     openai_error(status, err_type, err_msg)
+}
+
+/// Merges server-wide `--default-chat-template-kwargs` under per-request `chat_template_kwargs`
+/// (request wins). Explicit top-level `enable_thinking` or `reasoning_effort` request parameters
+/// also take precedence over matching keys in the server defaults.
+pub(crate) fn merge_chat_template_kwargs(
+    defaults: Option<&Map<String, Value>>,
+    req_kwargs: Option<Map<String, Value>>,
+    has_explicit_enable_thinking: bool,
+    has_explicit_reasoning_effort: bool,
+) -> Option<Map<String, Value>> {
+    let Some(defs) = defaults.filter(|m| !m.is_empty()) else {
+        return req_kwargs;
+    };
+    let mut merged = defs.clone();
+    if has_explicit_enable_thinking {
+        merged.remove("enable_thinking");
+    }
+    if has_explicit_reasoning_effort {
+        merged.remove("reasoning_effort");
+    }
+    if let Some(req) = req_kwargs {
+        for (k, v) in req {
+            merged.insert(k, v);
+        }
+    }
+    (!merged.is_empty()).then_some(merged)
+}
+
+/// Resolves `(effective_enable_thinking, merged_extra_kwargs)` for endpoints without per-request
+/// `chat_template_kwargs` (e.g. `/v1/responses`), applying server-wide defaults when omitted.
+pub(crate) fn apply_default_kwargs_for_responses(
+    defaults: Option<&Map<String, Value>>,
+    explicit_et: Option<bool>,
+    has_explicit_effort: bool,
+) -> (Option<bool>, Option<Map<String, Value>>) {
+    let extra =
+        merge_chat_template_kwargs(defaults, None, explicit_et.is_some(), has_explicit_effort);
+    let et = explicit_et.or_else(|| {
+        extra
+            .as_ref()
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(Value::as_bool)
+    });
+    (et, extra)
+}
+
+pub(crate) fn openai_error(
+    status: StatusCode,
+    err_type: &str,
+    message: impl Into<String>,
+) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message.into(),
+                "type": err_type,
+                "code": status.as_u16()
+            }
+        })),
+    )
+        .into_response()
+}
+
+pub(crate) fn openai_stream_eof_error(
+    guard: ActiveRequestGuard,
+    span: &ActiveRequestSpan,
+    prompt_len: usize,
+    completion_tokens: usize,
+) -> Response {
+    span.record_tokens(prompt_len, completion_tokens);
+    guard.metrics().record_tokens(prompt_len, completion_tokens);
+    guard.finish_err();
+    openai_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "stream_eof",
+        "generation ended unexpectedly before completion",
+    )
+}
+
+/// Prompt cache details included in OpenAI `usage.prompt_tokens_details`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptTokensDetails {
+    pub cached_tokens: usize,
+}
+
+/// Per-request phase timings included in single-choice OpenAI `usage.timings` (#1944).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageTimings {
+    pub queue_s: f64,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub inference_s: f64,
+    pub ttft_s: f64,
+}
+
+impl UsageTimings {
+    pub fn from_telemetry(t: &onecat_engine::RequestTelemetry) -> Option<Self> {
+        let vals = [t.queue_s, t.prefill_s, t.decode_s, t.inference_s, t.ttft_s];
+        vals.iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+            .then_some(Self {
+                queue_s: t.queue_s,
+                prefill_s: t.prefill_s,
+                decode_s: t.decode_s,
+                inference_s: t.inference_s,
+                ttft_s: t.ttft_s,
+            })
+    }
+}
+
+/// Per-request speculative decoding counters included in `metrics.speculative_decoding` (#1944).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeculativeDecodingMetrics {
+    pub num_spec_steps: usize,
+    pub num_draft_tokens: usize,
+    pub num_accepted_draft_tokens: usize,
+}
+
+/// Optional top-level `metrics` object on completed single-choice OpenAI responses (#1944).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResponseMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speculative_decoding: Option<SpeculativeDecodingMetrics>,
+}
+
+impl ResponseMetrics {
+    pub fn from_telemetry(t: &onecat_engine::RequestTelemetry) -> Option<Self> {
+        (t.num_spec_steps > 0).then_some(Self {
+            speculative_decoding: Some(SpeculativeDecodingMetrics {
+                num_spec_steps: t.num_spec_steps,
+                num_draft_tokens: t.num_draft_tokens,
+                num_accepted_draft_tokens: t.num_accepted_draft_tokens,
+            }),
+        })
+    }
 }
 
 /// Prompt-affecting fields shared verbatim between `/v1/chat/completions` and `/tokenize`
@@ -290,8 +428,13 @@ pub async fn tokenize_handler(
                     parallel_tool_calls: req.parallel_tool_calls,
                     response_format: req.response_format,
                     enable_thinking: req.enable_thinking,
-                    reasoning_effort: req.reasoning_effort,
-                    chat_template_kwargs: req.chat_template_kwargs,
+                    reasoning_effort: req.reasoning_effort.clone(),
+                    chat_template_kwargs: merge_chat_template_kwargs(
+                        state.ops.config.default_chat_template_kwargs.as_ref(),
+                        req.chat_template_kwargs,
+                        req.enable_thinking.is_some(),
+                        req.reasoning_effort.is_some(),
+                    ),
                     add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
                     min_pixels: req.min_pixels,
                     max_pixels: req.max_pixels,

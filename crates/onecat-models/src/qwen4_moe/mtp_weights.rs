@@ -424,6 +424,7 @@ pub(super) fn init_mtp_state(
         use_hc,
         tp_size,
         plan.nvlink_full_mesh,
+        plan.vram.total_vram_bytes,
         rank,
         hidden_size,
         hc_count,

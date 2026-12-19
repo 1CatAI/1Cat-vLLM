@@ -30,13 +30,35 @@ pub fn rope_init_fp64_cache(
     yarn_factor: f64,
     stream: OnecatStream,
 ) -> Result<()> {
+    rope_init_fp64_cache_ex(
+        cos_sin_cache_fp32,
+        max_position,
+        rotary_dim,
+        rope_theta,
+        yarn_factor,
+        0,
+        stream,
+    )
+}
+
+#[inline]
+pub fn rope_init_fp64_cache_ex(
+    cos_sin_cache_fp32: DeviceMutPtr,
+    max_position: i32,
+    rotary_dim: i32,
+    rope_theta: f64,
+    yarn_factor: f64,
+    yarn_original_max_position: i32,
+    stream: OnecatStream,
+) -> Result<()> {
     check(unsafe {
-        ffi::onecat_rope_init_fp64_cache(
+        ffi::onecat_rope_init_fp64_cache_ex(
             cos_sin_cache_fp32.as_mut_ptr(),
             max_position,
             rotary_dim,
             rope_theta,
             yarn_factor,
+            yarn_original_max_position,
             stream,
         )
     })?;

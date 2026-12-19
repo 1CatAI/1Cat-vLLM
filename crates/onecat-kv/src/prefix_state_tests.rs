@@ -587,3 +587,22 @@ fn paged_kv_pool_and_hybrid_cache_unit_eviction_reclaims_exclusive_kv_and_offloa
     pool.register_sequence(3, &p3, true).unwrap();
     pool.free_sequence(3);
 }
+
+#[test]
+fn issue_1937_pinned_gdn_checkpoint_not_overwritten_by_duplicate_insert() {
+    let mut hc = HybridPrefixCache::new_gdn(10, 4);
+    let slot_a = hc.alloc_checkpoint_slot().unwrap();
+    let slot_b = hc.alloc_checkpoint_slot().unwrap();
+    hc.insert_checkpoint(0xBEEF, 64, HybridStateKind::GdnSlot(slot_a));
+    assert!(hc.pin(0xBEEF));
+
+    // Re-inserting a new GDN slot for the same pinned block hash must keep `slot_a` intact
+    // (preventing in-flight restore UAF) and recycle the redundant `slot_b`.
+    hc.insert_checkpoint(0xBEEF, 64, HybridStateKind::GdnSlot(slot_b));
+    assert_eq!(
+        hc.get(0xBEEF).unwrap().state,
+        HybridStateKind::GdnSlot(slot_a)
+    );
+    assert_eq!(hc.free_gdn_slots(), 3);
+    hc.unpin(0xBEEF);
+}

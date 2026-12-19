@@ -212,6 +212,61 @@ bool test_rope_init_fp64_cache(OnecatSession sess, OnecatStream st) {
   }
   std::printf("       YaRN max abs error = %.3e\n", yarn_worst);
   CHECK_TRUE(yarn_worst < 1e-6, "YaRN RoPE cache error < 1e-6");
+
+  // #1935: Explicit original_max_position_embeddings fixes YaRN correction
+  // range independently of --max-context (Flash-Next: orig=262144, factor=4.0,
+  // rotary_dim=64, theta=10e6 -> correction range [14, 22], NOT [12, 20]).
+  const int32_t fn_orig = 262144;
+  const double fn_theta = 10000000.0;
+  const int32_t ctx_a = 2048;
+  const int32_t ctx_b = 4096;
+  DevBuf<float> d_fn_a(sess, static_cast<size_t>(ctx_a) * rot_dim);
+  DevBuf<float> d_fn_b(sess, static_cast<size_t>(ctx_b) * rot_dim);
+  CHECK_TRUE(d_fn_a.ptr != nullptr && d_fn_b.ptr != nullptr,
+             "alloc Flash-Next YaRN caches");
+  CHECK_OK(onecat_rope_init_fp64_cache_ex(d_fn_a.ptr, ctx_a, rot_dim, fn_theta,
+                                          yarn_factor, fn_orig, st));
+  CHECK_OK(onecat_rope_init_fp64_cache_ex(d_fn_b.ptr, ctx_b, rot_dim, fn_theta,
+                                          yarn_factor, fn_orig, st));
+  std::vector<float> h_fn_a, h_fn_b;
+  CHECK_TRUE(d_fn_a.download(h_fn_a, st) && d_fn_b.download(h_fn_b, st),
+             "download Flash-Next YaRN caches");
+  const double fn_log_t = std::log(fn_theta);
+  const double fn_low = std::floor(
+      (rot_dim * std::log(static_cast<double>(fn_orig) / (32.0 * 2.0 * kPi))) /
+      (2.0 * fn_log_t));
+  const double fn_high = std::ceil(
+      (rot_dim * std::log(static_cast<double>(fn_orig) / (1.0 * 2.0 * kPi))) /
+      (2.0 * fn_log_t));
+  CHECK_TRUE(static_cast<int>(fn_low) == 14 && static_cast<int>(fn_high) == 22,
+             "Flash-Next YaRN correction range is [14, 22]");
+  double fn_worst = 0.0;
+  double inv_diff = 0.0;
+  for (int32_t pos : {0, 17, 1024, 2047}) {
+    for (int32_t i = 0; i < half_dim; ++i) {
+      double inv_f = 1.0 / std::pow(fn_theta, (2.0 * i) / rot_dim);
+      double ramp = std::clamp(
+          (static_cast<double>(i) - fn_low) / (fn_high - fn_low), 0.0, 1.0);
+      double mask = 1.0 - ramp;
+      inv_f = (inv_f / yarn_factor) * (1.0 - mask) + inv_f * mask;
+      const double ang = static_cast<double>(pos) * inv_f;
+      const float ca = h_fn_a[pos * rot_dim + i];
+      const float sa = h_fn_a[pos * rot_dim + half_dim + i];
+      const float cb = h_fn_b[pos * rot_dim + i];
+      const float sb = h_fn_b[pos * rot_dim + half_dim + i];
+      inv_diff = std::max(inv_diff, static_cast<double>(std::abs(ca - cb)));
+      inv_diff = std::max(inv_diff, static_cast<double>(std::abs(sa - sb)));
+      fn_worst =
+          std::max(fn_worst, std::abs(static_cast<double>(ca) - std::cos(ang) * mscale));
+      fn_worst =
+          std::max(fn_worst, std::abs(static_cast<double>(sa) - std::sin(ang) * mscale));
+    }
+  }
+  std::printf("       Flash-Next YaRN [14,22] err=%.3e ctx_invariance=%.3e\n",
+              fn_worst, inv_diff);
+  CHECK_TRUE(fn_worst < 1e-6, "Flash-Next YaRN [14,22] error < 1e-6");
+  CHECK_TRUE(inv_diff == 0.0,
+             "YaRN coefficients invariant across --max-context");
   return true;
 }
 

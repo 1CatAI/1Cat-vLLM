@@ -428,3 +428,228 @@ fn rsi_0047_strict_schema_rejects_truncated_value_and_grammar_roundtrips_or_fail
     assert!(mask.has_closed_tool_call(&done));
     assert!(mask.allowed_token_bitmask(&done, 3).is_some());
 }
+
+#[test]
+fn issue_1926_hermes_json_and_qwen4_xml_stream_arguments_incrementally_before_close() {
+    let body = "fn main() {\n    println!(\"hello\");\n}\n".repeat(40);
+    let tools = [json!({
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }
+        }
+    })];
+    let schemas = ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+
+    // 1. Qwen4 XML streams live deltas BEFORE `</tool_call>`.
+    let xml_prefix = format!(
+        "<tool_call>\n<function=write_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=content>\n{body}"
+    );
+    let xml_suffix = "\n</parameter>\n</function>\n</tool_call>";
+    let mut xml_parser =
+        OutputStreamParser::with_tool_schemas(ParserFamily::Qwen4, false, false, true, schemas);
+    let (mut xml_started, mut xml_deltas, mut xml_args) = (false, 0usize, String::new());
+    for ch in xml_prefix.as_bytes().chunks(64) {
+        for ev in xml_parser.push(std::str::from_utf8(ch).unwrap()) {
+            match ev {
+                ParsedEvent::ToolStart { name, .. } => {
+                    assert_eq!(name, "write_file");
+                    xml_started = true;
+                }
+                ParsedEvent::ToolArgsDelta { delta, .. } => {
+                    xml_deltas += 1;
+                    xml_args.push_str(&delta);
+                }
+                ParsedEvent::ToolComplete { .. } => panic!("must not complete before close tag"),
+                _ => {}
+            }
+        }
+    }
+    assert!(xml_started && xml_deltas >= 10, "xml_deltas={xml_deltas}");
+    let mut xml_completed = false;
+    for ev in xml_parser
+        .push(xml_suffix)
+        .into_iter()
+        .chain(xml_parser.finish())
+    {
+        match ev {
+            ParsedEvent::ToolArgsDelta { delta, .. } => xml_args.push_str(&delta),
+            ParsedEvent::ToolComplete { .. } => xml_completed = true,
+            _ => {}
+        }
+    }
+    assert!(xml_completed);
+    assert_eq!(
+        serde_json::from_str::<Value>(&xml_args).unwrap(),
+        json!({ "path": "src/main.rs", "content": body })
+    );
+
+    // 2. Hermes JSON streams live deltas BEFORE `</tool_call>`.
+    let json_args_str =
+        serde_json::to_string(&json!({ "path": "src/main.rs", "content": body })).unwrap();
+    let json_prefix = format!(
+        "<tool_call>\n{{\"name\":\"write_file\",\"arguments\":{}",
+        &json_args_str[..json_args_str.len() - 4]
+    );
+    let json_suffix = format!(
+        "{}}}\n</tool_call>",
+        &json_args_str[json_args_str.len() - 4..]
+    );
+    let mut json_parser = OutputStreamParser::new(ParserFamily::Qwen, false, false, true);
+    let (mut json_started, mut json_deltas, mut json_args) = (false, 0usize, String::new());
+    for ch in json_prefix.as_bytes().chunks(64) {
+        for ev in json_parser.push(std::str::from_utf8(ch).unwrap()) {
+            match ev {
+                ParsedEvent::ToolStart { name, .. } => {
+                    assert_eq!(name, "write_file");
+                    json_started = true;
+                }
+                ParsedEvent::ToolArgsDelta { delta, .. } => {
+                    json_deltas += 1;
+                    json_args.push_str(&delta);
+                }
+                ParsedEvent::ToolComplete { .. } => panic!("must not complete before close tag"),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        json_started && json_deltas >= 10,
+        "json_deltas={json_deltas}"
+    );
+    let mut json_completed = false;
+    for ev in json_parser
+        .push(&json_suffix)
+        .into_iter()
+        .chain(json_parser.finish())
+    {
+        match ev {
+            ParsedEvent::ToolArgsDelta { delta, .. } => json_args.push_str(&delta),
+            ParsedEvent::ToolComplete { .. } => json_completed = true,
+            _ => {}
+        }
+    }
+    assert!(json_completed);
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_args).unwrap(),
+        json!({ "path": "src/main.rs", "content": body })
+    );
+}
+
+#[test]
+fn test_length_truncation_drops_unclosed_tool_calls_across_families() {
+    use super::parse_complete_with_finish;
+
+    // 1. Qwen4 XML truncated mid-parameter: must NOT emit broken/empty tool_calls.
+    let q4_trunc = concat!(
+        "<think>Need order info.</think>\nChecking.\n",
+        "<tool_call><function=get_order_details><parameter=order_id>\n#W123",
+    );
+    let p_q4 = parse_complete_with_finish(
+        ParserFamily::Qwen4,
+        q4_trunc,
+        false,
+        true,
+        true,
+        FinishReason::Length,
+    );
+    assert_eq!(p_q4.reasoning.as_deref(), Some("Need order info."));
+    assert_eq!(p_q4.content, "Checking.\n");
+    assert!(p_q4.tool_calls.is_empty());
+
+    // 2. Qwen4 XML with 1 closed param + 1 truncated param before `</function>`: dropped.
+    let q4_mid = concat!(
+        "<tool_call>\n<function=get_order_details>\n",
+        "<parameter=order_id>\n#W123\n</parameter>\n",
+        "<parameter=include_items>\ntru",
+    );
+    let p_mid = parse_complete_with_finish(
+        ParserFamily::Qwen4,
+        q4_mid,
+        false,
+        true,
+        true,
+        FinishReason::Length,
+    );
+    assert!(p_mid.tool_calls.is_empty());
+
+    // 3. Cleanly closed 1st call kept, trailing unclosed 2nd call dropped on Length.
+    let one_ok_one_trunc = concat!(
+        "<tool_call>\n<function=get_user>\n<parameter=id>\nu1\n</parameter>\n",
+        "</function>\n</tool_call>\n",
+        "<tool_call>\n<function=get_order_details>\n<parameter=order_id>\n#W123",
+    );
+    let p_keep = parse_complete_with_finish(
+        ParserFamily::Qwen4,
+        one_ok_one_trunc,
+        false,
+        true,
+        true,
+        FinishReason::Length,
+    );
+    assert_eq!(p_keep.tool_calls.len(), 1);
+    assert_eq!(p_keep.tool_calls[0].name, "get_user");
+    assert_eq!(p_keep.tool_calls[0].arguments, "{\"id\":\"u1\"}");
+
+    // 4. Streaming 1-char splits never emit ToolComplete on Length; buffered mode drops all deltas.
+    let mut sp = OutputStreamParser::new(ParserFamily::Qwen4, false, true, true);
+    let mut evs: Vec<_> = q4_trunc
+        .chars()
+        .flat_map(|c| sp.push(&c.to_string()))
+        .collect();
+    evs.extend(sp.finish_with_reason(FinishReason::Length));
+    assert!(sp.had_truncated_tool_call());
+    assert!(
+        evs.iter()
+            .all(|e| !matches!(e, ParsedEvent::ToolComplete { .. }))
+    );
+
+    let mut sb =
+        OutputStreamParser::new(ParserFamily::Qwen4, false, true, true).with_buffered_tool_calls();
+    let mut eb: Vec<_> = q4_trunc
+        .chars()
+        .flat_map(|c| sb.push(&c.to_string()))
+        .collect();
+    eb.extend(sb.finish_with_reason(FinishReason::Length));
+    assert!(eb.iter().all(|e| !matches!(
+        e,
+        ParsedEvent::ToolStart { .. }
+            | ParsedEvent::ToolArgsDelta { .. }
+            | ParsedEvent::ToolComplete { .. }
+    )));
+
+    // 5. Hermes JSON, DeepSeek DSML, Gemma4, and Inkling2 unclosed frames all drop cleanly.
+    let family_cases = [
+        (
+            ParserFamily::Qwen,
+            "<tool_call>{\"name\":\"get_order\",\"arguments\":{\"order_id\":\"#W123",
+        ),
+        (
+            ParserFamily::DeepSeekV41,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_order\">\n<｜DSML｜ parameter name=\"order_id\" string=\"true\">#W123",
+        ),
+        (
+            ParserFamily::Gemma4,
+            "<|tool_call>call:get_order{order_id:<|\"|>#W123",
+        ),
+        (
+            ParserFamily::Inkling2,
+            "<|message_model|>get_order<|content_invoke_tool_json|>{\"name\":\"get_order\",\"args\":{\"order_id\":\"#W123",
+        ),
+    ];
+    for (fam, raw) in family_cases {
+        let p = parse_complete_with_finish(fam, raw, false, true, true, FinishReason::Length);
+        assert!(
+            p.tool_calls.is_empty(),
+            "family {} leaked truncated tool call",
+            fam.as_str()
+        );
+    }
+}

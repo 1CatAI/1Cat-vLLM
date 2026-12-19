@@ -459,6 +459,7 @@ impl ContinuousScheduler {
                     entry.req.sampling.stop_strings.clone(),
                     entry.req.tx.clone(),
                 )
+                .with_queued_at(entry.enqueued_at)
             });
             let target_lane_tokens = self.target_lane_tokens_for(prompt_len, pfx.cached_tokens);
             let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);

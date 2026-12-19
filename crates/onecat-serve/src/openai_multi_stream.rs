@@ -294,6 +294,7 @@ pub(crate) fn unfold_multi_sse(
                                 model: u.model.clone(),
                                 choices: Vec::new(),
                                 usage: Some(usage),
+                                metrics: None,
                             })
                         };
                         if let Ok(p) = serialized {

@@ -112,6 +112,8 @@ pub struct ModelConfig {
     pub rotary_dim: usize,
     pub yarn_factor: f64,
     #[serde(default)]
+    pub yarn_original_max_position_embeddings: usize,
+    #[serde(default)]
     pub mrope_section: Option<[i32; 3]>,
     #[serde(default)]
     pub mrope_interleaved: Option<bool>,
@@ -324,6 +326,13 @@ impl ModelConfig {
             .and_then(|rp| rp.get("factor"))
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0);
+        let yarn_original_max_position_embeddings = rope_params
+            .and_then(|rp| rp.get("original_max_position_embeddings"))
+            .or_else(|| text.get("original_max_position_embeddings"))
+            .or_else(|| root.get("original_max_position_embeddings"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(0);
 
         let mrope_section = rope_params
             .and_then(|rp| rp.get("mrope_section"))
@@ -454,6 +463,7 @@ impl ModelConfig {
             partial_rotary_factor,
             rotary_dim,
             yarn_factor,
+            yarn_original_max_position_embeddings,
             mrope_section,
             mrope_interleaved,
             attn_output_gate,

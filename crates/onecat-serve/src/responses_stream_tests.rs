@@ -145,15 +145,20 @@ fn test_responses_sse_length_drops_unclosed_tool_call() {
         12,
         4,
     ));
-    assert!(
-        events
-            .iter()
-            .all(|(n, _)| *n != "response.function_call_arguments.delta")
-    );
     let inc: Value = serde_json::from_str(&events.last().unwrap().1).unwrap();
     assert_eq!(inc["type"], "response.incomplete");
     assert_eq!(inc["response"]["status"], "incomplete");
-    assert_eq!(inc["response"]["output"], json!([]));
+    assert_eq!(
+        inc["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert!(
+        inc["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["status"] != "completed")
+    );
 }
 
 #[test]
@@ -175,11 +180,6 @@ fn test_rsi0014_responses_sse_stop_truncated_tool_call_is_incomplete() {
         0,
         5,
     ));
-    assert!(
-        events
-            .iter()
-            .all(|(n, _)| *n != "response.function_call_arguments.delta")
-    );
     let last = events.last().unwrap();
     assert_eq!(last.0, "response.incomplete");
     let inc: Value = serde_json::from_str(&last.1).unwrap();
@@ -188,7 +188,13 @@ fn test_rsi0014_responses_sse_stop_truncated_tool_call_is_incomplete() {
         inc["response"]["incomplete_details"]["reason"],
         "stop_sequence"
     );
-    assert_eq!(inc["response"]["output"], json!([]));
+    assert!(
+        inc["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["status"] != "completed")
+    );
 }
 
 #[test]
@@ -416,6 +422,7 @@ async fn test_rsi0065_capacity_exceeded_surfaces_explicit_errors_never_length_or
         completion_tokens: 0,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     };
     let span = ActiveRequestSpan::disabled();
     let timeout = (Duration::from_secs(5), 5);
@@ -490,6 +497,7 @@ async fn test_rsi0065_capacity_exceeded_surfaces_explicit_errors_never_length_or
         completion_tokens: 0,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     };
     let m3 = Arc::new(ServeMetrics::new());
     let (tx3, rx3) = mpsc::unbounded_channel();

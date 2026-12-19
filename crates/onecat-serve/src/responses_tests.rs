@@ -600,6 +600,7 @@ async fn test_rsi0011_responses_nonstream_eof_503_stop_ok_and_client_cancel() {
         completion_tokens: ct,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     };
     let span = ActiveRequestSpan::disabled();
     let timeout = (Duration::from_secs(5), 5);

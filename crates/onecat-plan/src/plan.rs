@@ -509,11 +509,29 @@ impl SM70ExecutionPlan {
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         if vram.num_kv_blocks < 16 {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            let total_gib = min_total_vram as f64 / gib;
+            let free_gib = min_free_vram as f64 / gib;
+            let usable_gib = vram.usable_vram_bytes as f64 / gib;
+            let weights_gib = vram.estimated_weights_bytes as f64 / gib;
+            let scratch_gib = vram.activation_workspace_bytes as f64 / gib;
+            let gdn_gib = vram.gdn_state_bytes as f64 / gib;
+            let occupied_hint = if min_total_vram > 0 && min_free_vram * 5 < min_total_vram * 4 {
+                format!(
+                    "; note: only {free_gib:.2}/{total_gib:.2} GiB GPU VRAM is currently free \
+                     (another process may be occupying {:.2} GiB)",
+                    min_total_vram.saturating_sub(min_free_vram) as f64 / gib
+                )
+            } else {
+                String::new()
+            };
             bail!(
-                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {:.2} GiB weights",
+                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
+                 (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
+                 scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
+                 try --kv-codec fp8/int8, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
                 vram.num_kv_blocks,
                 vram.kv_capacity_tokens,
-                vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
         vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
