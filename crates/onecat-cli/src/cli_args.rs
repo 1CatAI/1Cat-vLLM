@@ -32,6 +32,17 @@ pub(crate) struct SchedulerCliArgs {
     pub(crate) pd_role: String,
 }
 
+/// Foreign Engram bridge paths for Qwen4-MoE; the bridge runs only when both are set.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ForeignEngramCliArgs {
+    /// Optional foreign DeepSeek-V4.1 Engram sidecar dir (engram_hash.safetensors + engram-{01,14}.rows + tokenizer.json).
+    #[arg(long)]
+    pub(crate) foreign_engram_dir: Option<PathBuf>,
+    /// Optional trained foreign Engram adapter safetensors for Qwen4-MoE (Layer 1 / Layer 14).
+    #[arg(long)]
+    pub(crate) foreign_engram_adapter: Option<PathBuf>,
+}
+
 impl SchedulerCliArgs {
     pub(crate) fn into_policy_config(self) -> anyhow::Result<SchedulerPolicyConfig> {
         let cfg = SchedulerPolicyConfig {
@@ -378,12 +389,8 @@ pub(crate) enum Commands {
         dflash2_dir: Option<PathBuf>,
         #[arg(long)]
         dspark_dir: Option<PathBuf>,
-        /// Optional foreign DeepSeek-V4.1 Engram sidecar dir (engram_hash.safetensors + engram-{01,14}.rows + tokenizer.json).
-        #[arg(long)]
-        foreign_engram_dir: Option<PathBuf>,
-        /// Optional trained foreign Engram adapter safetensors for Qwen4-MoE (Layer 1 / Layer 14).
-        #[arg(long)]
-        foreign_engram_adapter: Option<PathBuf>,
+        #[command(flatten)]
+        foreign_engram: Box<ForeignEngramCliArgs>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
         #[arg(long)]

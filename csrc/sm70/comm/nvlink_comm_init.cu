@@ -1089,29 +1089,17 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     group->device_ids[r] = dev_ids[r];
   }
 
-  // Probe full-mesh native-atomic NVLink P2P access for every (i, j) pair,
+  // Probe full-mesh direct P2P access (NVLink or PCIe) for every (i, j) pair,
   // followed by a <1 ms live silicon P2P write/readback verification.
-  // Any PCIe-only, partial-NVLink, ACS-blocked, or ONECAT_DISABLE_NVLINK=1
-  // topology downgrades cleanly to host-mapped zero-copy PCIe LL comm.
+  // Any partial-mesh, ACS-blocked, or ONECAT_DISABLE_NVLINK=1 topology
+  // downgrades cleanly to host-mapped zero-copy PCIe LL comm.
   bool all_p2p = !onecat::detail::is_nvlink_disabled_by_env();
   for (int32_t i = 0; i < world_size && all_p2p; ++i) {
     for (int32_t j = 0; j < world_size; ++j) {
       if (i == j) {
         continue;
       }
-      int can_access = 0;
-      int native_atomic = 0;
-      cudaError_t perr =
-          cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]);
-      cudaError_t aerr = cudaDeviceGetP2PAttribute(
-          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, dev_ids[i],
-          dev_ids[j]);
-      if (perr != cudaSuccess || aerr != cudaSuccess) {
-        (void)cudaGetLastError();
-        all_p2p = false;
-        break;
-      }
-      if (can_access == 0 || native_atomic == 0) {
+      if (!onecat::detail::has_direct_peer_access(dev_ids[i], dev_ids[j])) {
         all_p2p = false;
         break;
       }

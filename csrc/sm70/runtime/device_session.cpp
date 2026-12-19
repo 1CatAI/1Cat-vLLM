@@ -222,6 +222,15 @@ bool is_nvlink_disabled_by_env() noexcept {
   return disabled;
 }
 
+bool has_direct_peer_access(int32_t device_id, int32_t peer) noexcept {
+  int can_access = 0;
+  if (cudaDeviceCanAccessPeer(&can_access, device_id, peer) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return can_access != 0;
+}
+
 }  // namespace onecat::detail
 
 extern "C" {
@@ -298,16 +307,8 @@ OnecatStatus onecat_device_query(int32_t device_id,
       if (peer == device_id) {
         continue;
       }
-      int can_access = 0;
-      int native_atomic = 0;
-      cudaError_t perr = cudaDeviceCanAccessPeer(&can_access, device_id, peer);
-      cudaError_t aerr = cudaDeviceGetP2PAttribute(
-          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, device_id, peer);
-      if (perr == cudaSuccess && aerr == cudaSuccess && can_access != 0 &&
-          native_atomic != 0) {
+      if (onecat::detail::has_direct_peer_access(device_id, peer)) {
         peers_mask |= (1u << static_cast<uint32_t>(peer));
-      } else if (perr != cudaSuccess || aerr != cudaSuccess) {
-        (void)cudaGetLastError();
       }
     }
   }

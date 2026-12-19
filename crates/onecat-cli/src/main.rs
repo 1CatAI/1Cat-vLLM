@@ -383,8 +383,7 @@ async fn main() -> Result<()> {
             cache_dir,
             dflash2_dir,
             dspark_dir,
-            foreign_engram_dir,
-            foreign_engram_adapter,
+            foreign_engram,
             embed_from,
             model,
             served_name,
@@ -424,10 +423,11 @@ async fn main() -> Result<()> {
             scheduler,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
-            if foreign_engram_dir.is_some() || foreign_engram_adapter.is_some() {
+            let engram = *foreign_engram;
+            if engram.foreign_engram_dir.is_some() || engram.foreign_engram_adapter.is_some() {
                 onecat_models::qwen4_moe::set_foreign_engram_config(
-                    foreign_engram_dir,
-                    foreign_engram_adapter,
+                    engram.foreign_engram_dir,
+                    engram.foreign_engram_adapter,
                 );
             }
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora

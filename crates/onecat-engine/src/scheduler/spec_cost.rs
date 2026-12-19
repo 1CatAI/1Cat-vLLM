@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use super::{ContinuousScheduler, ScheduledMtpRound};
 
-pub(super) const MAX_K: usize = 15; // mirrors onecat_plan::SPEC_VERIFY_K_CEIL (Stage 2: wide verification)
+/// Widest priced round: the verification ceiling, which suffix rounds may reach.
+pub(super) const MAX_K: usize = onecat_plan::SPEC_VERIFY_K_CEIL;
 /// Concurrency threshold where narrower tiers are probed after `HIGH_CONCURRENCY_FULL_SAMPLES`
 /// whenever observed acceptance leaves room for a narrower tier to win (`< 68%` full yield).
 const HIGH_CONCURRENCY_PROBE_ROWS: usize = 8;

@@ -430,7 +430,7 @@ impl SpecTelemetryStats {
             regular_decode_batch_hist: [0; 65],
             suffix: self.suffix.delta(&before.suffix),
         };
-        for i in 0..8 {
+        for i in 0..SPEC_VERIFY_K_CEIL {
             out.rounds_by_k[i] = self.rounds_by_k[i].saturating_sub(before.rounds_by_k[i]);
             out.batch_rounds_by_k[i] =
                 self.batch_rounds_by_k[i].saturating_sub(before.batch_rounds_by_k[i]);

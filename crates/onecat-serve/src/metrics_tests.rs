@@ -62,7 +62,7 @@ fn test_metrics_counters_and_prometheus_output() {
             delivered_tokens: 62,
             trimmed_tokens: 18,
             spec_round_wall_us: 400_000,
-            rounds_by_k: [0, 2, 4, 6, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            rounds_by_k: [0, 2, 4, 6, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
             regular_decode_steps: 50,
             regular_decode_tokens: 50,
             regular_decode_wall_us: 750_000,
@@ -86,6 +86,10 @@ fn test_metrics_counters_and_prometheus_output() {
     assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"2\"} 2"));
     assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"4\"} 6"));
     assert!(body.contains("onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"8\"} 0"));
+    // Wide suffix rounds (k above the drafter's own width) are exported too.
+    assert!(body.contains(
+        "onecat_spec_decode_rounds_by_k{model=\"qwen4-moe\",width=\"15\"} 9\n# HELP onecat_regular_decode_steps_total"
+    ));
     assert!(body.contains("onecat_regular_decode_steps_total{model=\"qwen4-moe\"} 50"));
     assert!(body.contains("onecat_regular_decode_tokens_total{model=\"qwen4-moe\"} 50"));
     assert!(body.contains("onecat_regular_decode_avg_step_seconds{model=\"qwen4-moe\"} 0.015000"));
