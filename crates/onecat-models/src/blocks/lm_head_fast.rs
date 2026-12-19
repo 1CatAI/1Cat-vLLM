@@ -8,9 +8,11 @@ use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::lm_head as ops_lm_head;
+use onecat_ops::spec as ops_spec;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatBoundedLmHeadDesc, OnecatDtype, OnecatGemmInt8Qpn8Desc,
-    OnecatLmHeadQpnDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatQuantLayout, OnecatStream, Session,
+    OnecatLmHeadQpnDesc, OnecatLogitSoftcapDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatQuantLayout,
+    OnecatStream, Session,
 };
 
 use crate::LinearWeight;
@@ -19,6 +21,88 @@ use super::lm_head::UnifiedLmHead;
 use super::{is_unsupported, require_comm};
 
 impl UnifiedLmHead {
+    /// Masks padded tail vocabulary columns `[unpadded_vocab_size..vocab_size)` to `-inf` in
+    /// `self.d_logits` when this rank owns any tail rows (no-op for unpadded models and low ranks).
+    #[inline]
+    pub fn mask_padded_tail_fp16(&self, num_rows: i32, stream: OnecatStream) -> Result<()> {
+        let u = self.unpadded_vocab_size;
+        if u <= 0 || u >= self.vocab_size || num_rows <= 0 || (!self.sharded && self.rank != 0) {
+            return Ok(());
+        }
+        let (local_vocab, vocab_offset) = if self.sharded {
+            (self.vocab_local, self.vocab_offset)
+        } else {
+            (self.vocab_size, 0)
+        };
+        if vocab_offset + local_vocab <= u {
+            return Ok(());
+        }
+        ops_spec::logit_softcap_mask_fp16(
+            &OnecatLogitSoftcapDesc {
+                logits: self.d_logits.as_mut_ptr(),
+                num_rows,
+                local_vocab_size: local_vocab,
+                vocab_offset,
+                unpadded_vocab_size: u,
+                softcap: 0.0,
+                logits_fp32: false,
+            },
+            stream,
+        )
+    }
+
+    /// Applies optional `softcap * tanh(x / softcap)` and unpadded vocab tail mask on `d_logits`,
+    /// then updates `d_local_max_{vals,ids}` when `vocab_owned()` (TP-sharded or TP=1).
+    pub fn apply_softcap_mask_and_local_argmax(
+        &self,
+        num_rows: i32,
+        softcap: f32,
+        run_local_argmax: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if num_rows <= 0 || !self.is_active() || (!self.sharded && self.rank != 0) {
+            return Ok(());
+        }
+        let u = if self.unpadded_vocab_size > 0 {
+            self.unpadded_vocab_size
+        } else {
+            self.vocab_size
+        };
+        let (local_vocab, vocab_offset) = if self.sharded {
+            (self.vocab_local, self.vocab_offset)
+        } else {
+            (self.vocab_size, 0)
+        };
+        let needs_mask = u < self.vocab_size && vocab_offset + local_vocab > u;
+        if softcap > 0.0 || needs_mask {
+            ops_spec::logit_softcap_mask_fp16(
+                &OnecatLogitSoftcapDesc {
+                    logits: self.d_logits.as_mut_ptr(),
+                    num_rows,
+                    local_vocab_size: local_vocab,
+                    vocab_offset,
+                    unpadded_vocab_size: u,
+                    softcap: softcap.max(0.0),
+                    logits_fp32: false,
+                },
+                stream,
+            )?;
+        }
+        if run_local_argmax && self.vocab_owned() {
+            ops_lm_head::local_argmax_fp16(
+                DevicePtr::from_buf(&self.d_logits),
+                DeviceMutPtr::from_buf(&self.d_local_max_vals),
+                DeviceMutPtr::from_buf(&self.d_local_max_ids),
+                num_rows,
+                self.vocab_local,
+                self.vocab_offset,
+                stream,
+            )?;
+            self.mark_local_argmax_ready();
+        }
+        Ok(())
+    }
+
     /// Runs Qwen3.5/3.8 lossless `BoundedW8A8` Target Verify greedy argmax (`M <= 40`),
     /// falling back transparently to exact FP16 `project_and_local_argmax` + `finish_greedy_argmax`.
     #[allow(clippy::too_many_arguments)]

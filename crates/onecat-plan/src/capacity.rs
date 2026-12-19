@@ -33,6 +33,29 @@ pub struct VramBudget {
     pub kv_capacity_tokens: usize,
 }
 
+/// Additional target-equivalent KV layers reserved for speculative drafter KV caches.
+pub(crate) fn extra_mtp_kv_layers(
+    model_cfg: &ModelConfig,
+    mtp_steps: usize,
+    tp_size: usize,
+    df_kv_geom: Option<(usize, usize, usize)>,
+) -> u64 {
+    if mtp_steps == 0 {
+        return 0;
+    }
+    match model_cfg.family {
+        ModelFamily::Inkling2 => model_cfg.mtp_num_hidden_layers.max(1) as u64,
+        ModelFamily::MuseGlimmer => {
+            let tp = tp_size.max(1);
+            let target_kvh = (model_cfg.num_key_value_heads / tp).max(1);
+            let (df_l, df_kvh) = df_kv_geom.map_or((5, 8), |(l, kvh, _)| (l, kvh));
+            let df_local = (df_kvh / tp).max(1);
+            (df_l * df_local).div_ceil(target_kvh) as u64
+        }
+        _ => 1,
+    }
+}
+
 impl VramBudget {
     /// After loading the arena, count its bytes exactly once. Keep the pre-load limit even
     /// if other processes released memory, and never spend bytes a concurrent user took.
@@ -89,7 +112,9 @@ impl VramBudget {
         let block_size = config.block_size.max(1);
         let max_indexable = (i32::MAX as usize) / block_size - 1;
         let hard_max = match model_cfg.family {
-            ModelFamily::Qwen35Dense | ModelFamily::Inkling2 => conservative,
+            ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
+                conservative
+            }
             ModelFamily::DeepseekV41 => {
                 let arena_cap = 2_250_000usize.saturating_mul(block_size);
                 let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;

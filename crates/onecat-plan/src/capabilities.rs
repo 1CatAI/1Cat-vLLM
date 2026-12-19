@@ -10,6 +10,7 @@ use crate::model_config::{ModelConfig, ModelFamily};
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
 const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
+const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
 
 /// Declarative execution capabilities and policy invariants for a [`ModelFamily`].
 ///
@@ -128,6 +129,19 @@ impl ModelFamily {
                 extra_eos_token_ids: MISTRAL5_EXTRA_EOS,
                 uses_deepseek_prompt_format: false,
                 bos_prefix: Some("<s>"),
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
+            },
+            Self::MuseGlimmer => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: true,
+                uses_physical_kv_positions: false,
+                supports_decode_graph_with_rope_deltas: true,
+                supports_pipeline_parallel: false,
+                has_non_gdn_recurrent_prefix_state: false,
+                extra_eos_token_ids: MUSE_GLIMMER_EXTRA_EOS,
+                uses_deepseek_prompt_format: false,
+                bos_prefix: Some("<|begin_of_text|>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
             },

@@ -161,7 +161,10 @@ pub(crate) fn prepare_anthropic_prompt(
     let parse_reasoning = enable_thinking != Some(false)
         || matches!(
             parser_family,
-            ParserFamily::Gemma4 | ParserFamily::Inkling2 | ParserFamily::Mistral5
+            ParserFamily::Gemma4
+                | ParserFamily::Inkling2
+                | ParserFamily::Mistral5
+                | ParserFamily::MuseGlimmer
         );
 
     let rendered = chat_renderer.render(

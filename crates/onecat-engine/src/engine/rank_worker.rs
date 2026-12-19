@@ -385,7 +385,17 @@ fn execute_rank_mtp_round(
 
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
-    let k_graph_eligible = (1..=max_k).contains(&k) && st.spec_capture_widths.contains(&k);
+    let k_graph_eligible = (1..=max_k).contains(&k)
+        && dispatch.bucket.map_or_else(
+            || st.spec_capture_widths.contains(&k),
+            |b| {
+                if ctx.plan.spec_dynamic {
+                    st.runner.spec_capture_widths_for_bucket(b).contains(&k)
+                } else {
+                    k == max_k
+                }
+            },
+        );
     if k_graph_eligible
         && let Some(bucket) = dispatch.bucket
         && ctx.plan.enable_cudagraph

@@ -402,7 +402,10 @@ pub async fn responses_handler(
     let parse_reasoning = enable_thinking != Some(false)
         || matches!(
             state.parser_family,
-            ParserFamily::Gemma4 | ParserFamily::Inkling2 | ParserFamily::Mistral5
+            ParserFamily::Gemma4
+                | ParserFamily::Inkling2
+                | ParserFamily::Mistral5
+                | ParserFamily::MuseGlimmer
         );
 
     let rendered = state.chat_renderer.render(

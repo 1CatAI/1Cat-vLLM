@@ -7,7 +7,7 @@ use onecat_ops::DeviceInfo;
 use tracing::info;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
-use crate::capacity::VramBudget;
+use crate::capacity::{VramBudget, extra_mtp_kv_layers};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::mistral5_config::evaluate_mistral5_single;
@@ -639,11 +639,8 @@ fn compute_generic_vram_budget(
         .saturating_add(gdn_state_bytes);
     let kv_cache_bytes = usable_vram_bytes.saturating_sub(reserved);
 
-    let mtp_kv_layers = match (mtp_steps > 0, model_cfg.family) {
-        (true, ModelFamily::Inkling2) => model_cfg.mtp_num_hidden_layers.max(1) as u64,
-        (true, _) => 1u64,
-        (false, _) => 0u64,
-    };
+    let df_kv = pack_probe.and_then(|p| p.df_kv_geom);
+    let mtp_kv_layers = extra_mtp_kv_layers(model_cfg, mtp_steps, config.tp_size, df_kv);
     let local_full_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
     let full_layers = (local_full_layers as u64 + mtp_kv_layers).max(1);
     let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;

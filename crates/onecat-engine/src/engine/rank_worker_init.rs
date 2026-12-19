@@ -270,7 +270,7 @@ pub(super) fn resolve_spec_capture_widths(
         .into_iter()
         .filter(|&k| (1..=max_k).contains(&k))
         .collect();
-    if !widths.contains(&max_k) {
+    if widths.is_empty() {
         widths.push(max_k);
     }
     widths.sort_unstable_by(|a, b| b.cmp(a));
@@ -661,10 +661,16 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     if ctx.plan.enable_cudagraph && runner.has_mtp() && !spec_capture_widths.is_empty() {
         let eager_mtp =
             GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp);
-        let mut eager_common_ks: Option<Vec<usize>> = None;
+        let mut eager_ok = false;
+        let widths_for = |r: &dyn ModelRunner, b: usize| {
+            let ws = r.spec_capture_widths_for_bucket(b);
+            resolve_spec_capture_widths(max_k, ctx.plan.spec_dynamic, ws)
+        };
         for &bucket in &eager_mtp {
-            let mut ok_ks = Vec::with_capacity(spec_capture_widths.len());
-            for &k in &spec_capture_widths {
+            let b_widths = widths_for(runner.as_ref(), bucket);
+            let primary_k = b_widths.first().copied().unwrap_or(max_k);
+            let mut ok_ks = Vec::with_capacity(b_widths.len());
+            for &k in &b_widths {
                 let ok = capture_mtp_bucket_lockstep(
                     ctx,
                     runner.as_mut(),
@@ -680,7 +686,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                     ok_ks.push(k);
                 } else {
                     failed_mtp_tiers.insert((bucket, k));
-                    if k == max_k {
+                    if k == primary_k {
                         mtp_aborted = true;
                         break;
                     }
@@ -690,24 +696,21 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 break;
             }
             if !ok_ks.is_empty() {
-                if ok_ks.contains(&max_k) {
+                if ok_ks.contains(&primary_k) {
                     mtp_captured_buckets.push(bucket);
                 }
-                eager_common_ks = Some(match eager_common_ks {
-                    None => ok_ks.clone(),
-                    Some(prev) => prev.into_iter().filter(|k| ok_ks.contains(k)).collect(),
-                });
+                eager_ok = true;
                 captured_spec_ks.push((bucket, ok_ks));
             }
         }
         runner.set_mtp_capture_width(max_k);
-        if !mtp_aborted
-            && let Some(lazy_ks) = eager_common_ks
-            && !lazy_ks.is_empty()
-        {
+        if !mtp_aborted && eager_ok {
             for &bucket in &all_mtp {
                 if !eager_mtp.contains(&bucket) {
-                    captured_spec_ks.push((bucket, lazy_ks.clone()));
+                    let lazy_ks = widths_for(runner.as_ref(), bucket);
+                    if !lazy_ks.is_empty() {
+                        captured_spec_ks.push((bucket, lazy_ks));
+                    }
                 }
             }
         }

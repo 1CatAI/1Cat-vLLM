@@ -14,6 +14,7 @@ use crate::pack_dsv41::{
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
+use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
 use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw};
 use crate::safetensors::SafetensorsSource;
 use crate::source::WeightSource;
@@ -336,6 +337,27 @@ pub(super) fn dispatch_specialized_family(
             ..Dsv41PackOptions::default()
         };
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));
+    }
+    if arch.contains("muse_glimmer")
+        || arch.contains("museglimmer")
+        || mt.contains("muse_glimmer")
+        || mt.contains("museglimmer")
+    {
+        if opts.pp_size != 1 {
+            bail!(
+                "Muse-Glimmer packer requires pp_size=1 (got {})",
+                opts.pp_size
+            );
+        }
+        let mg_opts = MuseGlimmerPackOptions {
+            tp_size: opts.tp_size,
+            dflash2_dir: opts.dflash2_dir.clone(),
+            prepack_qpn2: opts.prepack_qpn2,
+            dedup_replicated: opts.dedup_replicated,
+        };
+        return Ok(Some(pack_muse_glimmer_to_onecw(
+            cfg_dir, out_dir, &mg_opts,
+        )?));
     }
     if arch.contains("gemma4") || mt.contains("gemma4") {
         if opts.pp_size != 1 {

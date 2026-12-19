@@ -266,6 +266,7 @@ pub fn build_tool_lark(
         ParserFamily::Inkling2 => Ok(build_inkling2_lark(tools, require_call, opts)),
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
         ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
+        ParserFamily::MuseGlimmer => Ok(build_hermes_qwen_lark(tools, require_call, opts)),
     }
 }
 
@@ -306,6 +307,7 @@ pub fn build_json_with_optional_thinking_lark(schema: &Value, family: ParserFami
         | ParserFamily::Qwen4
         | ParserFamily::DeepSeekV41
         | ParserFamily::DeepSeekV32
+        | ParserFamily::MuseGlimmer
         | ParserFamily::Generic => {
             let _ = writeln!(g, "start: think_block? WS? body");
             let _ = writeln!(g, "body: %json {schema_str}");

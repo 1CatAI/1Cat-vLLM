@@ -3,6 +3,8 @@
 
 #[path = "mistral_chat.rs"]
 pub(crate) mod mistral_chat;
+#[path = "muse_glimmer_chat.rs"]
+mod muse_glimmer_chat;
 
 use std::fs;
 use std::path::Path;
@@ -13,6 +15,8 @@ use serde_json::{Map, Value};
 use tracing::{debug, warn};
 
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
+use self::muse_glimmer_chat::render_muse_glimmer_chat;
+use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
 
 use crate::chat_template_pycompat::pycompat_unknown_method;
 use crate::chat_templates_builtin::{
@@ -44,6 +48,7 @@ pub enum TemplateFamily {
     Llama3,
     Gemma4,
     Mistral5,
+    MuseGlimmer,
 }
 
 impl TemplateFamily {
@@ -62,6 +67,8 @@ impl TemplateFamily {
             Some(Self::Inkling2)
         } else if is_mistral_ident(&s) {
             Some(Self::Mistral5)
+        } else if is_muse_glimmer_ident(&s) {
+            Some(Self::MuseGlimmer)
         } else if s.contains("llama") {
             Some(Self::Llama3)
         } else if s.contains("qwen4") {
@@ -92,6 +99,7 @@ impl TemplateFamily {
             Self::Llama3 => "llama3",
             Self::Gemma4 => "gemma4",
             Self::Mistral5 => "mistral5",
+            Self::MuseGlimmer => "muse_glimmer",
         }
     }
 
@@ -105,6 +113,7 @@ impl TemplateFamily {
             Self::Llama3 => "builtin_llama3",
             Self::Gemma4 => "builtin_gemma4",
             Self::Mistral5 => "builtin_mistral5",
+            Self::MuseGlimmer => "builtin_muse_glimmer",
         }
     }
 }
@@ -406,7 +415,12 @@ impl ChatTemplateRenderer {
                 map.insert(k.clone(), v.clone());
             }
         }
-        if matches!(
+        if self.fallback_family == TemplateFamily::MuseGlimmer
+            && (map.get("enable_thinking") == Some(&Value::Bool(false))
+                || map.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
+        {
+            map.insert("reasoning_effort".to_string(), Value::String("low".into()));
+        } else if matches!(
             self.fallback_family,
             TemplateFamily::Inkling2 | TemplateFamily::Mistral5
         ) && map.get("enable_thinking") == Some(&Value::Bool(false))
@@ -444,6 +458,9 @@ impl ChatTemplateRenderer {
             }
             TemplateFamily::Mistral5 => {
                 return (render_mistral5_chat(messages, opts), None);
+            }
+            TemplateFamily::MuseGlimmer => {
+                return (render_muse_glimmer_chat(messages, opts), None);
             }
             _ => {}
         }

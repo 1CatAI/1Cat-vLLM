@@ -109,6 +109,26 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
 OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// 1-stage zero-barrier sentinel-push AllReduce + fused post-RMSNorm + residual
+// add + next pre-RMSNorm (sandwich-norm, FP16, optional K16-packed twin output).
+typedef struct OnecatCommSandwichNormDesc {
+  void* hidden_inout;            // [num_tokens, hidden_size] FP16 (in: partial, out: next normed)
+  void* residual_inout;          // [num_tokens, hidden_size] FP16 (updated in place)
+  const void* post_norm_weight;  // [hidden_size] FP16
+  const void* next_norm_weight;  // [hidden_size] FP16
+  void* k16_output;              // Optional K16 output of `hidden_inout` (NULL when unused)
+  int32_t num_tokens;
+  int32_t hidden_size;
+  float post_eps;
+  float next_eps;
+  bool post_gemma_style;
+  bool next_gemma_style;
+  bool recv_only;
+} OnecatCommSandwichNormDesc;
+
+OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
+
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
 typedef struct OnecatCommWideResDesc {

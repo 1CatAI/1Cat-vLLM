@@ -323,6 +323,42 @@ impl Default for OnecatCommRmsNormDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatCommSandwichNormDesc {
+    pub hidden_inout: *mut c_void,
+    pub residual_inout: *mut c_void,
+    pub post_norm_weight: *const c_void,
+    pub next_norm_weight: *const c_void,
+    pub k16_output: *mut c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub post_eps: f32,
+    pub next_eps: f32,
+    pub post_gemma_style: bool,
+    pub next_gemma_style: bool,
+    pub recv_only: bool,
+}
+
+impl Default for OnecatCommSandwichNormDesc {
+    fn default() -> Self {
+        Self {
+            hidden_inout: std::ptr::null_mut(),
+            residual_inout: std::ptr::null_mut(),
+            post_norm_weight: std::ptr::null(),
+            next_norm_weight: std::ptr::null(),
+            k16_output: std::ptr::null_mut(),
+            num_tokens: 0,
+            hidden_size: 0,
+            post_eps: 0.0,
+            next_eps: 0.0,
+            post_gemma_style: false,
+            next_gemma_style: false,
+            recv_only: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatCommWideResDesc {
     pub streams_in: *const c_void,
     pub streams_out: *mut c_void,
@@ -6380,6 +6416,11 @@ unsafe extern "C" {
     pub fn onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_sandwich_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
