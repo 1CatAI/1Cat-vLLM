@@ -882,5 +882,145 @@ OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
 void preload_comm_allreduce_module(int world_size);
 void preload_comm_fused_norm_module(int world_size);
 void preload_comm_direct_push_module(int world_size);
+void preload_comm_sandwich_norm_module(int world_size);
+
+static __device__ __forceinline__ void st_cg_u32(uint32_t* ptr, uint32_t val) {
+  asm volatile("st.global.cg.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+}
+
+static __device__ __forceinline__ uint4 ld_vol_v4_noclob(const uint4* ptr) {
+  uint4 v;
+  asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr));
+  return v;
+}
+
+static __device__ __forceinline__ void st_cg_v4_noclob(uint4* ptr, uint4 v) {
+  asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+// 1-barrier bit-exact block sum reduction (every warp reduces warp_sums in parallel).
+static __device__ __forceinline__ float fast_block_reduce_sum(
+    float val, float* warp_sums) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+  const int num_warps = (static_cast<int>(blockDim.x) + 31) >> 5;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_down_sync(0xffffffffu, val, offset);
+  }
+  if (lane == 0) {
+    warp_sums[warp_id] = val;
+  }
+  __syncthreads();
+  float total = (lane < num_warps) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    total += __shfl_xor_sync(0xffffffffu, total, offset);
+  }
+  return total;
+}
+
+template <int WORLD_SIZE>
+static __device__ __forceinline__ void p2p_recv_peers_and_reset_u4(
+    uint4* self_rx, int p1, int p2, int p3, size_t row_u4, int col_i, uint4& v1,
+    uint4& v2, uint4& v3) {
+  constexpr size_t kChanStrideU4 = kPushMaxElems >> 3;
+  const uint4 kEmpty =
+      make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+  if constexpr (WORLD_SIZE == 2) {
+    uint4* rx1 =
+        self_rx + static_cast<size_t>(p1) * kChanStrideU4 + row_u4 + col_i;
+    do {
+      v1 = ld_volatile_v4_u32(rx1);
+    } while (push_has_sentinel_u4(v1));
+    st_cg_v4_u32(rx1, kEmpty);
+  } else {
+    uint4* rx1 =
+        self_rx + static_cast<size_t>(p1) * kChanStrideU4 + row_u4 + col_i;
+    uint4* rx2 =
+        self_rx + static_cast<size_t>(p2) * kChanStrideU4 + row_u4 + col_i;
+    uint4* rx3 =
+        self_rx + static_cast<size_t>(p3) * kChanStrideU4 + row_u4 + col_i;
+    v1 = ld_vol_v4_noclob(rx1);
+    v2 = ld_vol_v4_noclob(rx2);
+    v3 = ld_vol_v4_noclob(rx3);
+    if (__builtin_expect(push_has_sentinel_u4(v1) | push_has_sentinel_u4(v2) |
+                             push_has_sentinel_u4(v3),
+                         0)) {
+      uint32_t arrived = 0u;
+      if (!push_has_sentinel_u4(v1)) {
+        arrived |= 1u;
+        st_cg_v4_noclob(rx1, kEmpty);
+      }
+      if (!push_has_sentinel_u4(v2)) {
+        arrived |= 2u;
+        st_cg_v4_noclob(rx2, kEmpty);
+      }
+      if (!push_has_sentinel_u4(v3)) {
+        arrived |= 4u;
+        st_cg_v4_noclob(rx3, kEmpty);
+      }
+      while (arrived != 7u) {
+        if ((arrived & 1u) == 0u) {
+          v1 = ld_volatile_v4_u32(rx1);
+          if (!push_has_sentinel_u4(v1)) {
+            arrived |= 1u;
+            st_cg_v4_u32(rx1, kEmpty);
+          }
+        }
+        if ((arrived & 2u) == 0u) {
+          v2 = ld_volatile_v4_u32(rx2);
+          if (!push_has_sentinel_u4(v2)) {
+            arrived |= 2u;
+            st_cg_v4_u32(rx2, kEmpty);
+          }
+        }
+        if ((arrived & 4u) == 0u) {
+          v3 = ld_volatile_v4_u32(rx3);
+          if (!push_has_sentinel_u4(v3)) {
+            arrived |= 4u;
+            st_cg_v4_u32(rx3, kEmpty);
+          }
+        }
+      }
+    } else {
+      st_cg_v4_noclob(rx1, kEmpty);
+      st_cg_v4_noclob(rx2, kEmpty);
+      st_cg_v4_noclob(rx3, kEmpty);
+    }
+  }
+}
+
+template <int WORLD_SIZE>
+static __device__ __forceinline__ void p2p_recv_reduce_and_reset_u4(
+    uint4* self_rx, int p1, int p2, int p3, size_t row_u4, int col_i,
+    uint4 own_esc, float& a0, float& a1, float& a2, float& a3, float& a4,
+    float& a5, float& a6, float& a7) {
+  uint4 v1, v2, v3;
+  p2p_recv_peers_and_reset_u4<WORLD_SIZE>(self_rx, p1, p2, p3, row_u4, col_i,
+                                          v1, v2, v3);
+  if constexpr (WORLD_SIZE == 2) {
+    unpack_u4_to_f8(own_esc, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+  } else {
+    reduce4_sym_fp16_u4(own_esc, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+  }
+}
+
+static __device__ __forceinline__ void p2p_commit_push_gen_post_barrier(
+    const P2PDevTable* tbl, uint32_t gen) {
+  if (threadIdx.x == 0u) {
+    if (gridDim.x == 1u) {
+      st_cg_u32(tbl->push_gen, gen);
+    } else if (atomicAdd(tbl->push_done_counter, 1u) == gridDim.x - 1u) {
+      st_cg_u32(tbl->push_done_counter, 0u);
+      st_cg_u32(tbl->push_gen, gen);
+    }
+  }
+}
 
 }  // namespace onecat::comm

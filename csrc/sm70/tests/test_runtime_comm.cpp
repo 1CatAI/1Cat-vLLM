@@ -1136,6 +1136,177 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
     }
   }
 
+  // Test 7c2: 1-stage push Sandwich-RMSNorm (H=6656, M=16, post_gemma + next_gemma + K16 twin).
+  if (W == 2 || W == 4) {
+    const int32_t hidden_size = 6656;
+    const int32_t num_tokens = 16;
+    const float post_eps = 1e-8f;
+    const float next_eps = 1e-5f;
+    const size_t total_elems =
+        static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size);
+    const size_t act_bytes = total_elems * sizeof(uint16_t);
+    const size_t w_bytes = static_cast<size_t>(hidden_size) * sizeof(uint16_t);
+
+    for (bool next_gemma : {true, false}) {
+      std::vector<uint16_t> h_post_w(static_cast<size_t>(hidden_size));
+      std::vector<uint16_t> h_next_w(static_cast<size_t>(hidden_size));
+      for (int32_t d = 0; d < hidden_size; ++d) {
+        h_post_w[static_cast<size_t>(d)] =
+            float_to_fp16(0.15f * std::sin(static_cast<float>(d) * 0.011f));
+        h_next_w[static_cast<size_t>(d)] = float_to_fp16(
+            (next_gemma ? 0.1f : 1.0f) +
+            0.12f * std::cos(static_cast<float>(d) * 0.013f));
+      }
+      std::vector<uint16_t> h_res(total_elems);
+      for (size_t i = 0; i < total_elems; ++i) {
+        h_res[i] =
+            float_to_fp16(0.4f * std::cos(static_cast<float>(i % 521) * 0.019f));
+      }
+      std::vector<std::vector<uint16_t>> h_hid(
+          static_cast<size_t>(W), std::vector<uint16_t>(total_elems));
+      std::vector<void*> d_hid(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_res(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_pw(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_nw(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_k16(static_cast<size_t>(W), nullptr);
+      for (int32_t r = 0; r < W; ++r) {
+        const size_t ru = static_cast<size_t>(r);
+        CHECK_OK(onecat_vram_alloc(sessions[ru], act_bytes, &d_hid[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], act_bytes, &d_res[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], w_bytes, &d_pw[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], w_bytes, &d_nw[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], act_bytes, &d_k16[ru]));
+        for (size_t i = 0; i < total_elems; ++i) {
+          h_hid[ru][i] = float_to_fp16(
+              0.25f * std::sin(static_cast<float>(i % 739) * 0.017f +
+                               static_cast<float>(r) * 0.4f));
+        }
+        CHECK_OK(onecat_memcpy_h2d_async(d_hid[ru], h_hid[ru].data(), act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_res[ru], h_res.data(), act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_pw[ru], h_post_w.data(), w_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_nw[ru], h_next_w.data(), w_bytes,
+                                         streams[ru]));
+      }
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+      }
+
+      std::vector<double> ref_res(total_elems, 0.0);
+      std::vector<double> ref_out(total_elems, 0.0);
+      for (int32_t t = 0; t < num_tokens; ++t) {
+        std::vector<double> ar(static_cast<size_t>(hidden_size), 0.0);
+        double sq1 = 0.0;
+        for (int32_t d = 0; d < hidden_size; ++d) {
+          const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+          double acc = 0.0;
+          for (int32_t r = 0; r < W; ++r) {
+            acc += static_cast<double>(
+                fp16_to_float(h_hid[static_cast<size_t>(r)][idx]));
+          }
+          ar[static_cast<size_t>(d)] = acc;
+          sq1 += acc * acc;
+        }
+        const double inv1 =
+            1.0 / std::sqrt(sq1 / static_cast<double>(hidden_size) +
+                            static_cast<double>(post_eps));
+        double sq2 = 0.0;
+        for (int32_t d = 0; d < hidden_size; ++d) {
+          const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+          const double pw =
+              static_cast<double>(fp16_to_float(h_post_w[static_cast<size_t>(d)])) +
+              1.0;
+          const double post = ar[static_cast<size_t>(d)] * inv1 * pw;
+          const double rn =
+              static_cast<double>(fp16_to_float(h_res[idx])) + post;
+          ref_res[idx] = rn;
+          sq2 += rn * rn;
+        }
+        const double inv2 =
+            1.0 / std::sqrt(sq2 / static_cast<double>(hidden_size) +
+                            static_cast<double>(next_eps));
+        for (int32_t d = 0; d < hidden_size; ++d) {
+          const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+          const double nw =
+              static_cast<double>(fp16_to_float(h_next_w[static_cast<size_t>(d)])) +
+              (next_gemma ? 1.0 : 0.0);
+          ref_out[idx] = ref_res[idx] * inv2 * nw;
+        }
+      }
+
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   const size_t ru = static_cast<size_t>(r);
+                   OnecatCommSandwichNormDesc sd{};
+                   sd.hidden_inout = d_hid[ru];
+                   sd.residual_inout = d_res[ru];
+                   sd.post_norm_weight = d_pw[ru];
+                   sd.next_norm_weight = d_nw[ru];
+                   sd.k16_output = d_k16[ru];
+                   sd.num_tokens = num_tokens;
+                   sd.hidden_size = hidden_size;
+                   sd.post_eps = post_eps;
+                   sd.next_eps = next_eps;
+                   sd.post_gemma_style = true;
+                   sd.next_gemma_style = next_gemma;
+                   sd.recv_only = false;
+                   return onecat_comm_1stage_push_sandwich_norm_fp16(
+                              comms[ru], &sd, streams[ru]) == ONECAT_OK;
+                 }),
+                 "1-stage push sandwich norm failed");
+
+      double max_res_err = 0.0;
+      double max_out_err = 0.0;
+      std::vector<uint16_t> got_hid(total_elems);
+      std::vector<uint16_t> got_res(total_elems);
+      std::vector<uint16_t> got_k16(total_elems);
+      for (int32_t r = 0; r < W; ++r) {
+        const size_t ru = static_cast<size_t>(r);
+        CHECK_OK(onecat_stream_sync(streams[ru]));
+        CHECK_OK(onecat_memcpy_d2h_async(got_hid.data(), d_hid[ru], act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_d2h_async(got_res.data(), d_res[ru], act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_d2h_async(got_k16.data(), d_k16[ru], act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_stream_sync(streams[ru]));
+        for (int32_t t = 0; t < num_tokens; ++t) {
+          for (int32_t d = 0; d < hidden_size; ++d) {
+            const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+            max_res_err = std::max(
+                max_res_err,
+                std::fabs(static_cast<double>(fp16_to_float(got_res[idx])) -
+                          ref_res[idx]));
+            max_out_err = std::max(
+                max_out_err,
+                std::fabs(static_cast<double>(fp16_to_float(got_hid[idx])) -
+                          ref_out[idx]));
+            const size_t k16_idx =
+                (static_cast<size_t>(d >> 4) * static_cast<size_t>(num_tokens) +
+                 static_cast<size_t>(t)) *
+                    16u +
+                static_cast<size_t>(d & 15);
+            CHECK_TRUE(got_k16[k16_idx] == got_hid[idx],
+                       "1-stage push sandwich norm K16 twin mismatch");
+          }
+        }
+        onecat_vram_free(sessions[ru], d_hid[ru]);
+        onecat_vram_free(sessions[ru], d_res[ru]);
+        onecat_vram_free(sessions[ru], d_pw[ru]);
+        onecat_vram_free(sessions[ru], d_nw[ru]);
+        onecat_vram_free(sessions[ru], d_k16[ru]);
+      }
+      CHECK_TRUE(max_res_err <= 5e-3, "sandwich norm residual error too high");
+      CHECK_TRUE(max_out_err <= 5e-3, "sandwich norm output error too high");
+      std::printf(
+          "  [PASS] 1-Stage Push Sandwich-RMSNorm (next_gemma=%d, tokens=%d, "
+          "H=%d, K16=bit-exact): res_err=%.2e, out_err=%.2e\n",
+          static_cast<int>(next_gemma), num_tokens, hidden_size, max_res_err,
+          max_out_err);
+    }
+  }
+
   // Test 7d: 1-hop NVLink P2P Pair Exchange (`r <-> r ^ 1`, single + multi-chunk,
   // with and without fused `self_dst` copy).
   if ((W & 1) == 0) {

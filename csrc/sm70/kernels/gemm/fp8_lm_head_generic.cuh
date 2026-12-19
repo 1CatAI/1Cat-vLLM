@@ -436,13 +436,14 @@ void lm_head_int4_qpn4_generic_stage1_kernel(
   }
 }
 
-template <bool kTop4>
+template <bool kTop4, bool kTopK = false>
 __global__ __launch_bounds__(256, 4) void lm_head_certify_generic_stage2_kernel(
     const half* __restrict__ input, const half* __restrict__ fp16_weight,
     float* __restrict__ out_vals, int32_t* __restrict__ out_ids, int m, int n,
-    int k, int vocab_offset) {
-  __shared__ float s_wv[8];
-  __shared__ int32_t s_wi[8];
+    int k, int vocab_offset, int top_k = 1) {
+  constexpr int kSm = kTopK ? 64 : 8;
+  __shared__ float s_wv[kSm];
+  __shared__ int32_t s_wi[kSm];
 
   const int row = static_cast<int>(blockIdx.x);
   if (row >= m) return;
@@ -556,69 +557,118 @@ __global__ __launch_bounds__(256, 4) void lm_head_certify_generic_stage2_kernel(
 
   float exact_best_v = -3.402823466e+38f;
   int32_t exact_best_i = 0x7fffffff;
-  auto finalize_cand = [&](bool ok, float d, int32_t mi) {
-    if (!ok) return;
+  auto finalize_cand = [&](bool ok, float d, int32_t mi, int slot_idx) {
+    if (ok) {
 #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      d += __shfl_xor_sync(0xffffffffu, d, mask);
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        d += __shfl_xor_sync(0xffffffffu, d, mask);
+      }
     }
-    const float exact_v = __half2float(__float2half_rn(d));
-    if (exact_v > exact_best_v ||
-        (exact_v == exact_best_v && mi < exact_best_i)) {
-      exact_best_v = exact_v;
-      exact_best_i = mi;
+    if constexpr (kTopK) {
+      if (lane == 0) {
+        s_wv[slot_idx] = ok ? d : -3.402823466e+38f;
+        s_wi[slot_idx] = ok ? mi : 0x7fffffff;
+      }
+    } else if (ok) {
+      const float exact_v = __half2float(__float2half_rn(d));
+      if (exact_v > exact_best_v ||
+          (exact_v == exact_best_v && mi < exact_best_i)) {
+        exact_best_v = exact_v;
+        exact_best_i = mi;
+      }
     }
   };
 
-  // Certify top-4 distinct candidates per warp (32/rank = 128 globally across
-  // TP4) in a single 4-way interleaved pass over x_u4 (zero SMEM sort!).
+  // Certify top-4 (argmax) or top-8 (top-K: 64/rank = 256 globally on TP4)
+  // distinct candidates per warp in 4-way interleaved passes over x_u4.
   const uint4* x_u4 =
       reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k);
   const int k_u4 = k >> 3;
-  const int32_t mi0 = pick_next_cand();
-  const int32_t mi1 = pick_next_cand();
-  const int32_t mi2 = pick_next_cand();
-  const int32_t mi3 = pick_next_cand();
-  const int c0 = mi0 - vocab_offset;
-  const int c1 = mi1 - vocab_offset;
-  const int c2 = mi2 - vocab_offset;
-  const int c3 = mi3 - vocab_offset;
-  const bool ok0 = (mi0 != 0x7fffffff && c0 >= 0 && c0 < n);
-  const bool ok1 = (mi1 != 0x7fffffff && c1 >= 0 && c1 < n);
-  const bool ok2 = (mi2 != 0x7fffffff && c2 >= 0 && c2 < n);
-  const bool ok3 = (mi3 != 0x7fffffff && c3 >= 0 && c3 < n);
-  const uint4* w_u4_0 =
-      ok0 ? reinterpret_cast<const uint4*>(
-                fp16_weight + static_cast<size_t>(c0) * k)
-          : nullptr;
-  const uint4* w_u4_1 =
-      ok1 ? reinterpret_cast<const uint4*>(
-                fp16_weight + static_cast<size_t>(c1) * k)
-          : nullptr;
-  const uint4* w_u4_2 =
-      ok2 ? reinterpret_cast<const uint4*>(
-                fp16_weight + static_cast<size_t>(c2) * k)
-          : nullptr;
-  const uint4* w_u4_3 =
-      ok3 ? reinterpret_cast<const uint4*>(
-                fp16_weight + static_cast<size_t>(c3) * k)
-          : nullptr;
-  float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
-  for (int idx = lane; idx < k_u4; idx += 32) {
-    const uint4 x4 = __ldg(x_u4 + idx);
-    const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&x4.x));
-    const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&x4.y));
-    const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&x4.z));
-    const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&x4.w));
-    if (ok0) dot0 = acc_dot(dot0, x0, x1, x2, x3, __ldcs(w_u4_0 + idx));
-    if (ok1) dot1 = acc_dot(dot1, x0, x1, x2, x3, __ldcs(w_u4_1 + idx));
-    if (ok2) dot2 = acc_dot(dot2, x0, x1, x2, x3, __ldcs(w_u4_2 + idx));
-    if (ok3) dot3 = acc_dot(dot3, x0, x1, x2, x3, __ldcs(w_u4_3 + idx));
+  constexpr int kPasses = kTopK ? 2 : 1;
+#pragma unroll 1
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int32_t mi0 = pick_next_cand();
+    const int32_t mi1 = pick_next_cand();
+    const int32_t mi2 = pick_next_cand();
+    const int32_t mi3 = pick_next_cand();
+    const int c0 = mi0 - vocab_offset;
+    const int c1 = mi1 - vocab_offset;
+    const int c2 = mi2 - vocab_offset;
+    const int c3 = mi3 - vocab_offset;
+    const bool ok0 = (mi0 != 0x7fffffff && c0 >= 0 && c0 < n);
+    const bool ok1 = (mi1 != 0x7fffffff && c1 >= 0 && c1 < n);
+    const bool ok2 = (mi2 != 0x7fffffff && c2 >= 0 && c2 < n);
+    const bool ok3 = (mi3 != 0x7fffffff && c3 >= 0 && c3 < n);
+    const uint4* w_u4_0 =
+        ok0 ? reinterpret_cast<const uint4*>(
+                  fp16_weight + static_cast<size_t>(c0) * k)
+            : nullptr;
+    const uint4* w_u4_1 =
+        ok1 ? reinterpret_cast<const uint4*>(
+                  fp16_weight + static_cast<size_t>(c1) * k)
+            : nullptr;
+    const uint4* w_u4_2 =
+        ok2 ? reinterpret_cast<const uint4*>(
+                  fp16_weight + static_cast<size_t>(c2) * k)
+            : nullptr;
+    const uint4* w_u4_3 =
+        ok3 ? reinterpret_cast<const uint4*>(
+                  fp16_weight + static_cast<size_t>(c3) * k)
+            : nullptr;
+    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+    for (int idx = lane; idx < k_u4; idx += 32) {
+      const uint4 x4 = __ldg(x_u4 + idx);
+      const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&x4.x));
+      const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&x4.y));
+      const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&x4.z));
+      const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&x4.w));
+      if (ok0) dot0 = acc_dot(dot0, x0, x1, x2, x3, __ldcs(w_u4_0 + idx));
+      if (ok1) dot1 = acc_dot(dot1, x0, x1, x2, x3, __ldcs(w_u4_1 + idx));
+      if (ok2) dot2 = acc_dot(dot2, x0, x1, x2, x3, __ldcs(w_u4_2 + idx));
+      if (ok3) dot3 = acc_dot(dot3, x0, x1, x2, x3, __ldcs(w_u4_3 + idx));
+    }
+    const int base_slot = warp * 8 + pass * 4;
+    finalize_cand(ok0, dot0, mi0, base_slot + 0);
+    finalize_cand(ok1, dot1, mi1, base_slot + 1);
+    finalize_cand(ok2, dot2, mi2, base_slot + 2);
+    finalize_cand(ok3, dot3, mi3, base_slot + 3);
   }
-  finalize_cand(ok0, dot0, mi0);
-  finalize_cand(ok1, dot1, mi1);
-  finalize_cand(ok2, dot2, mi2);
-  finalize_cand(ok3, dot3, mi3);
+  if constexpr (kTopK) {
+    __syncthreads();
+    if (warp == 0) {
+      float va = s_wv[lane];
+      int32_t ia = s_wi[lane];
+      float vb = s_wv[lane + 32];
+      int32_t ib = s_wi[lane + 32];
+      const int tk = (top_k > 32) ? 32 : top_k;
+      for (int s = 0; s < tk; ++s) {
+        const bool a_win = (va > vb) || (va == vb && ia < ib);
+        float mv = a_win ? va : vb;
+        int32_t mi = a_win ? ia : ib;
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, mv, mask);
+          const int32_t oi = __shfl_xor_sync(0xffffffffu, mi, mask);
+          if (ov > mv || (ov == mv && oi < mi)) {
+            mv = ov;
+            mi = oi;
+          }
+        }
+        if (lane == 0) {
+          out_vals[static_cast<size_t>(row) * tk + s] = mv;
+          out_ids[static_cast<size_t>(row) * tk + s] = mi;
+        }
+        if (ia == mi && va == mv) {
+          va = -3.402823466e+38f;
+          ia = 0x7fffffff;
+        } else if (ib == mi && vb == mv) {
+          vb = -3.402823466e+38f;
+          ib = 0x7fffffff;
+        }
+      }
+    }
+    return;
+  }
   if (lane == 0) {
     s_wv[warp] = exact_best_v;
     s_wi[warp] = exact_best_i;

@@ -1358,7 +1358,9 @@ inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
   if (direct_push) {
     if (base_ctas <= 40 && num_k64 >= 32) {
       sk = 4;
-    } else if (base_ctas <= 40 && num_k64 >= 16) {
+    } else if (base_ctas <= 56 && num_k64 >= 24) {
+      sk = 3;
+    } else if (base_ctas <= 80 && num_k64 >= 16) {
       sk = 2;
     }
   } else {
@@ -1366,6 +1368,8 @@ inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
       sk = 8;
     } else if (base_ctas <= 40 && num_k64 >= 16) {
       sk = 4;
+    } else if (base_ctas <= 56 && num_k64 >= 24) {
+      sk = 3;
     } else if (base_ctas <= 80 && num_k64 >= 16) {
       sk = 2;
     } else if (base_ctas <= 40 && num_k64 >= 8) {
@@ -1376,7 +1380,7 @@ inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
     const size_t need = static_cast<size_t>(sk) * static_cast<size_t>(m) *
                         static_cast<size_t>(n_partials) * sizeof(float);
     if (need <= workspace_bytes) break;
-    sk >>= 1;
+    sk = (sk == 3) ? 2 : (sk >> 1);
   }
   return sk;
 }

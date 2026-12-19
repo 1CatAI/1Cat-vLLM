@@ -290,6 +290,9 @@ OnecatStatus launch_dense_splitk_reduce(
   if (sk == 4) {
     return launch_sk(std::integral_constant<int, 4>{});
   }
+  if (sk == 3) {
+    return launch_sk(std::integral_constant<int, 3>{});
+  }
   return launch_sk(std::integral_constant<int, 2>{});
 }
 
@@ -701,7 +704,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   if (desc->weight_dtype == ONECAT_DTYPE_FP16 ||
       desc->weight_dtype == ONECAT_DTYPE_BF16) {
     const bool want_tiled =
-        (m >= 17) && tiled_shape_ok &&
+        (m >= 9) && tiled_shape_ok &&
         (fuse_silu || push_world > 0 || num_w > 1 || num_o > 1 ||
          desc->weight_dtype == ONECAT_DTYPE_BF16);
     if (want_tiled) {

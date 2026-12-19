@@ -8,6 +8,7 @@ mod hermes;
 mod hermes_tests;
 mod hermes_xml;
 mod mistral_tools;
+pub(crate) mod muse_glimmer;
 pub mod reasoning;
 #[cfg(test)]
 mod stream_regression_tests;
@@ -26,6 +27,7 @@ use crate::chat_templates_deepseek::is_deepseek_v41_ident;
 pub(crate) use gemma4::find_gemma4_close_tag;
 pub(crate) use hermes::{find_hermes_close_tag, find_json_close_tag};
 pub(crate) use mistral_tools::has_mistral_closed_call;
+pub(crate) use muse_glimmer::{has_muse_glimmer_closed_call, is_muse_glimmer_ident};
 pub use reasoning::{ReasoningDelta, ReasoningStreamParser, ReasoningStyle, partial_tag_overlap};
 pub use tool_schema::{ParamTypeHint, ToolParamSchemaIndex};
 pub use tools::{ToolCallStreamParser, ToolDelta, ToolParserKind};
@@ -40,6 +42,7 @@ pub enum ParserFamily {
     Inkling2,
     Gemma4,
     Mistral5,
+    MuseGlimmer,
     Generic,
 }
 
@@ -59,6 +62,8 @@ impl ParserFamily {
             Some(Self::Inkling2)
         } else if is_mistral_ident(&s) {
             Some(Self::Mistral5)
+        } else if is_muse_glimmer_ident(&s) {
+            Some(Self::MuseGlimmer)
         } else if s.contains("qwen4") {
             Some(Self::Qwen4)
         } else if s.contains("qwen") {
@@ -89,6 +94,7 @@ impl ParserFamily {
             "inkling" | "inkling2" => Some(Self::Inkling2),
             "gemma" | "gemma4" => Some(Self::Gemma4),
             "mistral" | "mistral5" | "nemochonk" | "tekken" => Some(Self::Mistral5),
+            "muse_glimmer" | "muse-glimmer" | "museglimmer" | "atem" => Some(Self::MuseGlimmer),
             "generic" | "default" => Some(Self::Generic),
             _ => None,
         }
@@ -105,6 +111,7 @@ impl ParserFamily {
             Self::Inkling2 => ReasoningStyle::Inkling,
             Self::Gemma4 => ReasoningStyle::Gemma4,
             Self::Mistral5 => ReasoningStyle::MistralThink,
+            Self::MuseGlimmer => ReasoningStyle::MuseGlimmer,
         }
     }
 
@@ -116,6 +123,7 @@ impl ParserFamily {
             Self::Inkling2 => ToolParserKind::Inkling2,
             Self::Gemma4 => ToolParserKind::Gemma4,
             Self::Mistral5 => ToolParserKind::Mistral,
+            Self::MuseGlimmer => ToolParserKind::MuseGlimmer,
         }
     }
 
@@ -128,6 +136,7 @@ impl ParserFamily {
             Self::Inkling2 => "inkling2",
             Self::Gemma4 => "gemma4",
             Self::Mistral5 => "mistral5",
+            Self::MuseGlimmer => "muse_glimmer",
             Self::Generic => "generic",
         }
     }
@@ -216,6 +225,8 @@ impl OutputStreamParser {
             ToolCallStreamParser::with_tool_schemas(family.tool_parser_kind(), tool_schemas)
         } else if family == ParserFamily::Inkling2 {
             ToolCallStreamParser::new_inkling_text_only()
+        } else if family == ParserFamily::MuseGlimmer {
+            ToolCallStreamParser::new_muse_glimmer_text_only()
         } else {
             ToolCallStreamParser::new(ToolParserKind::None)
         };

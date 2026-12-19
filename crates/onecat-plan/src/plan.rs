@@ -368,12 +368,13 @@ impl SM70ExecutionPlan {
                 config.kv_codec.as_str()
             );
         }
-        if model_cfg.family == ModelFamily::Mistral5
-            && !matches!(
-                config.kv_codec,
-                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
-            )
-        {
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Mistral5 | ModelFamily::MuseGlimmer
+        ) && !matches!(
+            config.kv_codec,
+            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+        ) {
             bail!(
                 "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
                 model_cfg.family.as_str(),

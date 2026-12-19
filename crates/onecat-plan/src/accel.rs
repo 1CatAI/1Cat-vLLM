@@ -636,7 +636,8 @@ fn resolve_lm_head(
         ModelFamily::Inkling2
         | ModelFamily::Qwen35Dense
         | ModelFamily::Gemma4
-        | ModelFamily::Mistral5 => {
+        | ModelFamily::Mistral5
+        | ModelFamily::MuseGlimmer => {
             if model_cfg.quant_scheme == QuantScheme::Fp8Block && !model_cfg.tie_word_embeddings {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp8LmHead,
@@ -730,10 +731,14 @@ fn resolve_comm(
         );
     }
     if ctx.is_tp2_or_4_nvlink
-        && model_cfg.family == ModelFamily::Qwen35Dense
-        && !ctx.is_llama_qwen
-        && model_cfg.quant_scheme == QuantScheme::Nvfp4
-        && config.repack_qpn2_on_load
+        && ((model_cfg.family == ModelFamily::Qwen35Dense
+            && !ctx.is_llama_qwen
+            && model_cfg.quant_scheme == QuantScheme::Nvfp4
+            && config.repack_qpn2_on_load)
+            || (model_cfg.family == ModelFamily::MuseGlimmer
+                && (model_cfg.quant_scheme == QuantScheme::Fp16
+                    || (model_cfg.quant_scheme == QuantScheme::Nvfp4
+                        && config.repack_qpn2_on_load))))
     {
         return AccelDecision::active(
             CommAccelPolicy::DirectPushArRmsNorm,
@@ -746,7 +751,10 @@ fn resolve_comm(
     if ctx.is_tp4_nvlink
         && matches!(
             model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::DeepseekV41 | ModelFamily::Mistral5
+            ModelFamily::Qwen4Moe
+                | ModelFamily::DeepseekV41
+                | ModelFamily::Mistral5
+                | ModelFamily::MuseGlimmer
         )
     {
         let pp_note = if config.pp_size > 1 {

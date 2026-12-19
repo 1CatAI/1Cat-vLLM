@@ -8,6 +8,7 @@ pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
 pub mod mistral5;
+pub mod muse_glimmer;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 
@@ -31,6 +32,7 @@ pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use mistral5::Mistral5Rank;
+pub use muse_glimmer::MuseGlimmerRank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 
@@ -393,6 +395,15 @@ pub trait ModelRunner: Send {
         if k > 0 { vec![k] } else { Vec::new() }
     }
 
+    /// Optional per-bucket override for Track B (`spec_dynamic == true`) speculative draft widths.
+    /// Defaults to [`Self::spec_capture_widths`]; families whose decode-to-verify crossover drops
+    /// at higher concurrency (e.g. `MuseGlimmer`: `C<=4 -> K=7`, `C=8 -> K=4`, `C>=16 -> K=3/2`)
+    /// can return narrower sorted-descending tiers for larger buckets without model-name checks
+    /// in `onecat-engine`. Track A (`spec_dynamic == false`) always keeps `[mtp_steps()]`.
+    fn spec_capture_widths_for_bucket(&self, _bucket_size: usize) -> Vec<usize> {
+        self.spec_capture_widths()
+    }
+
     /// Selects the active draft width `k` for subsequent `prepare_mtp_*_capture` and
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.
     fn set_mtp_capture_width(&mut self, _k: usize) {}
@@ -734,6 +745,10 @@ pub fn build_model_runner(
         }
         ModelFamily::Mistral5 => {
             let runner = Mistral5Rank::new(sess, arena, model_cfg, plan, rank)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::MuseGlimmer => {
+            let runner = MuseGlimmerRank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
     }

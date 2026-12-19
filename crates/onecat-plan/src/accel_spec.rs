@@ -544,6 +544,26 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::MuseGlimmer => {
+            if drafter.has_dflash2 {
+                let mode = spec_mode_label(config, model_cfg, k);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::DFlash2Parallel,
+                        format!("DFlash2-{k} ({mode}) parallel block draft + {n_layers}L verify"),
+                    ),
+                    k,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no DFlash2 sidecar drafter weights present in model/pack",
+                    ),
+                    0,
+                )
+            }
+        }
         ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
             let mode = spec_mode_label(config, model_cfg, k);
             (

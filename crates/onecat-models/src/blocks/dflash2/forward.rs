@@ -23,6 +23,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use crate::blocks::{UnifiedLmHead, require_comm};
 
 use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
@@ -608,8 +609,8 @@ impl SharedDFlash2Engine {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        if num_tokens <= 128
-            && let Some(ref pw) = l.m8_qkv
+        if let Some(ref pw) = l.m8_qkv
+            && (num_tokens <= 40 || (num_tokens <= 128 && pw.n >= 4096))
         {
             let outs_arr = [
                 DeviceMutPtr::from_buf(&self.d_draft_q),
@@ -683,6 +684,43 @@ impl SharedDFlash2Engine {
                 stream,
             )?;
             return Ok(());
+        }
+        if (16..=512).contains(&num_tokens) {
+            let ws = [&l.q_proj, &l.k_proj, &l.v_proj];
+            let outs = [
+                (
+                    DeviceMutPtr::from_buf(&self.d_draft_q),
+                    l.q_proj.out_features(),
+                ),
+                (
+                    DeviceMutPtr::from_buf(&self.d_draft_k),
+                    l.k_proj.out_features(),
+                ),
+                (
+                    DeviceMutPtr::from_buf(&self.d_draft_v),
+                    l.v_proj.out_features(),
+                ),
+            ];
+            let (ran, _) = try_forward_dense_linear_ex(
+                sess,
+                &DenseLinearExCall {
+                    a_fp16: DevicePtr::from_buf(&self.d_draft_conv_out),
+                    a_k16: DevicePtr::null(),
+                    weights: &ws,
+                    outputs: &outs,
+                    out_k16: DeviceMutPtr::null(),
+                    ba_tail: None,
+                    dp: None,
+                    num_tokens,
+                    fuse_silu_mul: false,
+                    ws_ptr,
+                    ws_bytes,
+                },
+                stream,
+            )?;
+            if ran {
+                return Ok(());
+            }
         }
         linear_forward_fast(
             &l.q_proj,

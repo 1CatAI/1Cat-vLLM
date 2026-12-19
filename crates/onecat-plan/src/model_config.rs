@@ -18,6 +18,7 @@ pub enum ModelFamily {
     Inkling2,
     Gemma4,
     Mistral5,
+    MuseGlimmer,
 }
 
 impl ModelFamily {
@@ -29,6 +30,7 @@ impl ModelFamily {
             Self::Inkling2 => "inkling2",
             Self::Gemma4 => "gemma4",
             Self::Mistral5 => "mistral5",
+            Self::MuseGlimmer => "muse_glimmer",
         }
     }
 }
@@ -221,11 +223,11 @@ impl ModelConfig {
             }
         }
         if cfg.eos_token_ids.is_empty() {
-            cfg.eos_token_ids = if cfg.family == ModelFamily::Mistral5 {
-                vec![2]
-            } else {
+            cfg.eos_token_ids = match cfg.family {
+                ModelFamily::Mistral5 => vec![2],
+                ModelFamily::MuseGlimmer => vec![200_001, 200_008],
                 // Safe Qwen3.5/3.8 defaults (<|im_end|>, <|endoftext|>)
-                vec![248046, 248044, 151645, 151643]
+                _ => vec![248046, 248044, 151645, 151643],
             };
         }
         Ok(cfg)
@@ -263,8 +265,14 @@ impl ModelConfig {
                 || text.get("linear_num_key_heads").is_some()
                 || text.get("full_attention_interval").is_some());
 
-        let vocab_size = get_usize(text, "vocab_size", 248320);
-        let unpadded_vocab_size = get_usize(text, "unpadded_vocab_size", vocab_size);
+        let raw_vocab_size = get_usize(text, "vocab_size", 248320);
+        let unpadded_vocab_size = get_usize(text, "unpadded_vocab_size", raw_vocab_size);
+        // Muse-Glimmer's 202,048 vocab leaves 50,512 (not % 32) rows/rank on TP=4; pad to 256.
+        let vocab_size = if family == ModelFamily::MuseGlimmer {
+            raw_vocab_size.next_multiple_of(256)
+        } else {
+            raw_vocab_size
+        };
         let hidden_size = get_usize(text, "hidden_size", 5120);
         let intermediate_size = get_usize(text, "intermediate_size", 17408);
         let num_hidden_layers = get_usize(text, "num_hidden_layers", 64);
@@ -353,11 +361,15 @@ impl ModelConfig {
         let attn_output_gate = text
             .get("attn_output_gate")
             .and_then(|v| v.as_bool())
-            .unwrap_or(is_hybrid_qwen35 || family == ModelFamily::Qwen4Moe);
+            .unwrap_or(
+                is_hybrid_qwen35
+                    || matches!(family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer),
+            );
 
-        // Gemma 4 uses standard `x * w` RMSNorm (NOT Gemma2/3 `1 + w`), whereas Qwen3.5/3.8 &
-        // Qwen4 use `(1 + w)` RMSNorm. Standard Llama/Qwen2/Qwen2.5/Qwen3 also use `x * w`.
-        let gemma_rms_norm = is_hybrid_qwen35 || family == ModelFamily::Qwen4Moe;
+        // Gemma 4 uses standard `x * w` RMSNorm (NOT Gemma2/3 `1 + w`), whereas Qwen3.5/3.8,
+        // Qwen4, and Muse-Glimmer layer sandwich norms use `(1 + w)`.
+        let gemma_rms_norm =
+            is_hybrid_qwen35 || matches!(family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer);
 
         let layer_types =
             parse_layer_types(root, text, num_hidden_layers, family, is_hybrid_qwen35)?;
@@ -544,6 +556,12 @@ fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamil
         ModelFamily::Mistral5
     } else if a.contains("gemma4") || m.contains("gemma4") {
         ModelFamily::Gemma4
+    } else if a.contains("muse_glimmer")
+        || a.contains("museglimmer")
+        || m.contains("muse_glimmer")
+        || m.contains("museglimmer")
+    {
+        ModelFamily::MuseGlimmer
     } else if a.contains("qwen4")
         || m.contains("qwen4")
         || ((a.contains("qwen3_5")
@@ -736,7 +754,9 @@ fn parse_layer_types(
                 }
             }
             ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
-            ModelFamily::Inkling2 | ModelFamily::Gemma4 => LayerKind::FullAttention,
+            ModelFamily::Inkling2 | ModelFamily::Gemma4 | ModelFamily::MuseGlimmer => {
+                LayerKind::FullAttention
+            }
         };
         out.push(kind);
     }
