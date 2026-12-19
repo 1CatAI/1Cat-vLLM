@@ -33,6 +33,7 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm._custom_ops as ops
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ParallelConfig, VllmConfig, get_current_vllm_config
@@ -73,6 +74,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
+    _is_volta_or_turing_cuda,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -112,6 +114,19 @@ from .utils import (
 )
 
 logger = init_logger(__name__)
+
+
+def _glm53_sm70_dense_mla_enabled(config) -> bool:
+    """Dense-MLA fallback for GLM-5.3 on SM70 (VLLM_GLM53_SM70_DENSE_MLA=1).
+
+    Builds DeepseekV2MLAAttention without an indexer and with is_sparse=False
+    so backend selection falls through to TRITON_MLA (SM70 Flash-V100 dense
+    prefill + Triton decode). Exact for sequences <= index_topk (2048); beyond
+    that it is dense full attention instead of the trained DSA top-k pattern.
+    """
+    return envs.VLLM_GLM53_SM70_DENSE_MLA and (
+        getattr(config, "model_type", "") == "glm_moe_dsa"
+    )
 
 
 class DeepseekAttention(nn.Module):
@@ -602,6 +617,24 @@ class DeepseekV32IndexerCache(torch.nn.Module, AttentionLayerBase):
         return DeepseekV32IndexerBackend
 
 
+class _SharedIndexerRef:
+    """Minimal stand-in for Indexer on GLM-5.3 "shared" layers.
+
+    Shared layers have no indexer weights in the checkpoint and reuse the
+    previous "full" layer's top-k indices (HF modeling_glm_moe_dsa.py).
+    MultiHeadLatentAttentionWrapper skips the indexer call when skip_topk is
+    True; sparse MLA backends keep the indexer object for
+    `topk_indices_buffer`, so a lightweight holder keeps that interface
+    without building unused Indexer modules/caches on 57 of 78 layers.
+    """
+
+    __slots__ = ("topk_tokens", "topk_indices_buffer")
+
+    def __init__(self, topk_tokens: int, topk_indices_buffer: torch.Tensor | None):
+        self.topk_tokens = topk_tokens
+        self.topk_indices_buffer = topk_indices_buffer
+
+
 class Indexer(nn.Module):
     def __init__(
         self,
@@ -725,6 +758,16 @@ class Indexer(nn.Module):
             q = torch.cat([q_pe, q_nope], dim=-1)
             # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
             k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
+
+        if _is_volta_or_turing_cuda():
+            # SM70 has no native FP8. Keep the FP16 query in
+            # [tokens, n_head, head_dim] (RoPE already applied to the first
+            # rope_dim dims above), skip per-token FP8 quantisation, and fold
+            # only the scale constants into FP32 head weights. The SM70
+            # indexer kernels consume FP16 q with q_scale=None and the FP8
+            # indexer cache (sparse_attn_indexer.py asserts this).
+            weights = weights.float() * self.softmax_scale * self.n_head**-0.5
+            return self.indexer_op(hidden_states, q, k, weights)
 
         # we only quant q here since k quant is fused with cache insertion
         q = q.view(-1, self.head_dim)
@@ -992,41 +1035,63 @@ class DeepseekV2MLAAttention(nn.Module):
             self.scaling = self.scaling * mscale * mscale
 
         self.is_v32 = hasattr(config, "index_topk")
+        if _glm53_sm70_dense_mla_enabled(config):
+            # No indexer, is_sparse=False -> TRITON_MLA on SM70.
+            self.is_v32 = False
+            logger.info_once(
+                "GLM-5.3 SM70 dense MLA fallback enabled "
+                "(VLLM_GLM53_SM70_DENSE_MLA=1): no indexer, is_sparse=False."
+            )
 
         _skip_topk = False
         if self.is_v32:
-            self.indexer_rope_emb = get_rope(
-                qk_rope_head_dim,
-                max_position=max_position_embeddings,
-                rope_parameters=config.rope_parameters,
-                is_neox_style=not getattr(config, "indexer_rope_interleave", False),
-            )
-            self.indexer = Indexer(
-                vllm_config,
-                config,
-                hidden_size,
-                q_lora_rank,
-                quant_config,
-                cache_config,
-                topk_indices_buffer,
-                f"{prefix}.indexer",
-                is_inplace_rope=self.indexer_rope_emb.enabled(),
-            )
+            layer_id = extract_layer_index(prefix)
+            # GLM-5.3 (glm_moe_dsa) declares an explicit per-layer
+            # "full"/"shared" indexer map. Shared layers have no indexer
+            # weights in the checkpoint and reuse the previous full layer's
+            # top-k indices (HF modeling_glm_moe_dsa.py); they must not run
+            # an indexer with uninitialised weights.
+            _indexer_types = getattr(config, "indexer_types", None)
+            if _indexer_types is not None:
+                if 0 <= layer_id < len(_indexer_types):
+                    _skip_topk = _indexer_types[layer_id] == "shared"
+            else:
+                # Enable IndexCache for DeepSeek models to reduce redundant top-k
+                # token selection computations in sparse attention.
+                use_index_cache = getattr(config, "use_index_cache", False)
+                if use_index_cache:
+                    # IndexCache config
+                    # Refer: https://arxiv.org/abs/2603.12201 for more details.
+                    _index_topk_freq = getattr(config, "index_topk_freq", 1)
+                    _index_topk_pattern = getattr(config, "index_topk_pattern", None)
+                    if _index_topk_pattern is None:
+                        _skip_topk = max(layer_id - 1, 0) % _index_topk_freq != 0
+                    elif 0 <= layer_id < len(_index_topk_pattern):
+                        _skip_topk = _index_topk_pattern[layer_id] == "S"
 
-            # Enable IndexCache for DeepSeek models to reduce redundant top-k
-            # token selection computations in sparse attention.
-            use_index_cache = getattr(config, "use_index_cache", False)
-            if use_index_cache:
-                # IndexCache config
-                # Refer: https://arxiv.org/abs/2603.12201 for more details.
-                _index_topk_freq = getattr(config, "index_topk_freq", 1)
-                _index_topk_pattern = getattr(config, "index_topk_pattern", None)
-                layer_id = extract_layer_index(prefix)
-                if _index_topk_pattern is None:
-                    _skip_topk = max(layer_id - 1, 0) % _index_topk_freq != 0
-                elif 0 <= layer_id < len(_index_topk_pattern):
-                    _skip_topk = _index_topk_pattern[layer_id] == "S"
-
+            if _skip_topk:
+                self.indexer_rope_emb = None
+                self.indexer = _SharedIndexerRef(
+                    getattr(config, "index_topk", 0), topk_indices_buffer
+                )
+            else:
+                self.indexer_rope_emb = get_rope(
+                    qk_rope_head_dim,
+                    max_position=max_position_embeddings,
+                    rope_parameters=config.rope_parameters,
+                    is_neox_style=not getattr(config, "indexer_rope_interleave", False),
+                )
+                self.indexer = Indexer(
+                    vllm_config,
+                    config,
+                    hidden_size,
+                    q_lora_rank,
+                    quant_config,
+                    cache_config,
+                    topk_indices_buffer,
+                    f"{prefix}.indexer",
+                    is_inplace_rope=self.indexer_rope_emb.enabled(),
+                )
         else:
             self.indexer_rope_emb = None
             self.indexer = None
@@ -1223,7 +1288,9 @@ class DeepseekV2Model(nn.Module):
         self.device = current_platform.device_type
 
         self.vocab_size = config.vocab_size
-        self.is_v32 = hasattr(config, "index_topk")
+        self.is_v32 = hasattr(config, "index_topk") and not (
+            _glm53_sm70_dense_mla_enabled(config)
+        )
         if self.is_v32:
             topk_tokens = config.index_topk
             topk_indices_buffer = torch.empty(
@@ -1391,6 +1458,15 @@ class DeepseekV2Model(nn.Module):
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is not None:
                 continue  # skip spec decode layers for main model
+
+            # Skip indexer weights when this layer has no Indexer module
+            # (dense fallback disables all indexers; shared layers have
+            # none). Otherwise params_dict lookup below raises KeyError.
+            _idx_pos = name.find(".self_attn.indexer.")
+            if _idx_pos != -1:
+                _layer_prefix = name[:_idx_pos]
+                if f"{_layer_prefix}.self_attn.indexer.wq_b.weight" not in params_dict:
+                    continue
 
             is_fusion_moe_shared_experts_layer = (
                 rocm_aiter_moe_shared_expert_enabled and ("mlp.shared_experts" in name)

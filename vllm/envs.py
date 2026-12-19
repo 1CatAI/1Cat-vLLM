@@ -449,6 +449,7 @@ if TYPE_CHECKING:
     VLLM_SM70_DFLASH2_PROPOSAL_TEMPERATURE_SCALE: float = 1.0
     VLLM_SM70_DFLASH2_PROPOSAL_TOP_P: float = 1.0
     VLLM_GLM53_PP_MHC_MATERIALIZE: bool = False
+    VLLM_GLM53_SM70_DENSE_MLA: bool = False
     VLLM_SM70_DFLASH2_QUANT_LM_HEAD: bool = False
     VLLM_SM70_TP4_PUSH_ALLREDUCE: bool = True
     VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY: bool = True
@@ -7376,6 +7377,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+    ),
+    "VLLM_GLM53_SM70_DENSE_MLA": env_var(
+        lambda: bool(int(os.getenv("VLLM_GLM53_SM70_DENSE_MLA", "0"))),
+        description=(
+            "GLM-5.3 (glm_moe_dsa) on SM70: 1 = build the MLA layers without "
+            "an indexer (is_sparse=False, TRITON_MLA dense prefill). Exact "
+            "only for sequences <= index_topk (2048)."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
     ),
     # Allow DFlash2 candidate TopK when the shared target LM head is
     # quantized (e.g. compressed-tensors NVFP4 checkpoints, whose
