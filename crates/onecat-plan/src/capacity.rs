@@ -281,6 +281,15 @@ impl SM70ExecutionPlan {
         } else {
             "off".to_string()
         };
+        let short_prompt_str = self.scheduler.short_prompt_chunking.map_or_else(
+            || "off".to_string(),
+            |short| {
+                format!(
+                    "{} (prompts <= {} tokens)",
+                    short.chunk_tokens, short.threshold_tokens
+                )
+            },
+        );
         let dcp_str = if self.dcp_size > 1 {
             format!(" DCP={}", self.dcp_size)
         } else {
@@ -306,7 +315,7 @@ impl SM70ExecutionPlan {
              [6] MoE        : {} | Comm: {}\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
-             [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={}\n\
+             [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} short_prompt_chunk={short_prompt_str} prefix_cache={}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",

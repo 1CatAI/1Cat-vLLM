@@ -1055,12 +1055,16 @@ impl ContinuousScheduler {
         left: usize,
         remaining_budget: usize,
     ) -> usize {
-        let mut chunk = left.min(remaining_budget);
+        let seq = &self.running[seq_idx];
+        // The cap depends on the whole prompt length, so a long prompt with a large cached part
+        // stays long. Checkpoint targets below only ever shorten the chunk further.
+        let mut chunk = left
+            .min(remaining_budget)
+            .min(self.prefill_chunk_limit(seq.req.prompt_tokens.len()));
         let Some(ref hc) = self.hybrid_cache else {
             return chunk;
         };
         let bs = self.kv_pool.block_size();
-        let seq = &self.running[seq_idx];
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
 

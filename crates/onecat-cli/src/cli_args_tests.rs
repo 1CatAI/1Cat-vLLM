@@ -476,3 +476,72 @@ fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
     assert_eq!(decode, vec!["http://127.0.0.1:18002".to_string()]);
     assert_eq!(port, 18000);
 }
+
+/// Parses `onecat <command> --model m <extra...>` and returns the resolved scheduler policy.
+fn scheduler_policy_of(
+    command: &str,
+    extra: &[&str],
+) -> anyhow::Result<onecat_plan::SchedulerPolicyConfig> {
+    let args = ["onecat", command, "--model", "m"]
+        .into_iter()
+        .chain(extra.iter().copied());
+    match Cli::try_parse_from(args)?.command {
+        Commands::Serve { scheduler, .. }
+        | Commands::Plan { scheduler, .. }
+        | Commands::Bench { scheduler, .. } => scheduler.into_policy_config(),
+        other => panic!("expected a command with scheduler flags, got {other:?}"),
+    }
+}
+
+#[test]
+fn short_prompt_flags_are_off_by_default_and_parse_on_every_scheduler_command() {
+    for command in ["serve", "plan", "bench"] {
+        let default = scheduler_policy_of(command, &[]).unwrap();
+        assert_eq!(default.short_prompt_chunking, None, "{command}");
+        let short = scheduler_policy_of(
+            command,
+            &[
+                "--short-prompt-chunk",
+                "512",
+                "--short-prompt-threshold",
+                "12288",
+            ],
+        )
+        .unwrap()
+        .short_prompt_chunking
+        .unwrap();
+        assert_eq!(
+            (short.chunk_tokens, short.threshold_tokens),
+            (512, 12288),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn invalid_short_prompt_flag_combinations_are_startup_errors() {
+    for command in ["serve", "plan", "bench"] {
+        let invalid: [&[&str]; 4] = [
+            &["--short-prompt-chunk", "512"],
+            &["--short-prompt-threshold", "12288"],
+            &[
+                "--short-prompt-chunk",
+                "0",
+                "--short-prompt-threshold",
+                "100",
+            ],
+            &[
+                "--short-prompt-chunk",
+                "512",
+                "--short-prompt-threshold",
+                "0",
+            ],
+        ];
+        for flags in invalid {
+            assert!(
+                scheduler_policy_of(command, flags).is_err(),
+                "{command} {flags:?}"
+            );
+        }
+    }
+}

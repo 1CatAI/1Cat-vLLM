@@ -245,6 +245,7 @@ pub(crate) fn build_scheduler_status(st: &EngineStats, cfg: &SchedulerPolicyConf
         "radix_eviction_policy": cfg.radix_eviction_policy.as_str(),
         "hybrid_checkpoints_level": cfg.hybrid_checkpoints_level.as_str(),
         "prefix_state_vram_ratio": cfg.prefix_state_vram_ratio,
+        "short_prompt_chunking": cfg.short_prompt_chunking,
         "prefill_time_share_pct": sc.prefill_time_share_pct,
         "decode_time_share_pct": sc.decode_time_share_pct,
         "prefill_yields": sc.prefill_yields,
