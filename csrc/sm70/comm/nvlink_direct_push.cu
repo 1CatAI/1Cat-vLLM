@@ -1114,7 +1114,7 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
   const int self = comm->rank;
   const bool write_k16 = (k16_output != nullptr);
 
-  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 16);
+  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 64);
 
 #define LAUNCH_1STAGE(WS, RO, WK)                                             \
   onecat::comm::p2p_allreduce_push_rms_norm_fp16_kernel<WS, RO, WK>           \
@@ -1205,7 +1205,7 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
   const int self = comm->rank;
   const bool write_k16 = (k16_output != nullptr);
 
-  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 16);
+  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 64);
 
 #define LAUNCH_1STAGE_OW(WS, RO, WK)                                           \
   onecat::comm::p2p_allreduce_push_rms_norm_fp16_kernel<WS, RO, WK, true>      \
@@ -1336,7 +1336,7 @@ OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
 
   const int32_t vec_h = hidden_size >> 3;
   const int32_t threads = std::min<int32_t>(768, ((vec_h + 31) / 32) * 32);
-  const int32_t max_grid = (threads <= 384) ? 32 : 16;
+  const int32_t max_grid = (threads <= 384) ? 64 : 32;
   const int32_t grid = std::min<int32_t>(num_tokens, max_grid);
 
   const onecat::comm::CommWideResArgs args{
@@ -1419,7 +1419,7 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int32_t vec_h = desc->hidden_size >> 3;
   const int32_t threads = std::min<int32_t>(768, ((vec_h + 31) / 32) * 32);
-  const int32_t max_grid = (threads <= 384) ? 32 : 16;
+  const int32_t max_grid = (threads <= 384) ? 64 : 32;
   const int32_t grid = std::min<int32_t>(desc->num_tokens, max_grid);
   if (W == 4) {
     onecat::comm::p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel<4>

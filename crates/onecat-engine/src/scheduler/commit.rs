@@ -242,6 +242,7 @@ impl ContinuousScheduler {
                 mtp_seq_slots,
                 materialize_logits: !all_pure_greedy,
                 rope_pos_deltas,
+                draft_sampling: Vec::new(),
             },
             seq_ids,
             old_gdn_slots,

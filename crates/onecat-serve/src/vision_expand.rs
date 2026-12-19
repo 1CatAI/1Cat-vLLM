@@ -8,8 +8,9 @@ use anyhow::{Context, Result};
 use onecat_engine::VisionImageInput;
 use onecat_vision::deepseek_vit::plan_deepseek_v41_grid;
 use onecat_vision::{
-    RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image, resize_rgb_bilinear,
-    smart_resize_grid,
+    PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
+    PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image,
+    plan_pixtral_grid, resize_rgb_bicubic, resize_rgb_bilinear, smart_resize_grid,
 };
 
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
@@ -70,6 +71,32 @@ fn resize_if_needed(img: RgbImage, h: usize, w: usize) -> Result<RgbImage> {
     }
 }
 
+fn push_pixtral_grid_span(
+    tokens: &mut Vec<i32>,
+    meta: &VisionModelMetadata,
+    merged_h: usize,
+    merged_w: usize,
+) -> usize {
+    let offset = tokens.len();
+    let img_tok = meta.image_token_id;
+    let brk_tok = if meta.image_break_token_id >= 0 {
+        meta.image_break_token_id
+    } else {
+        PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID
+    };
+    let end_tok = if meta.vision_end_token_id >= 0 {
+        meta.vision_end_token_id
+    } else {
+        PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID
+    };
+    tokens.reserve(merged_h * (merged_w + 1));
+    for r in 0..merged_h {
+        tokens.resize(tokens.len() + merged_w, img_tok);
+        tokens.push(if r + 1 == merged_h { end_tok } else { brk_tok });
+    }
+    offset
+}
+
 fn push_vision_span(tokens: &mut Vec<i32>, meta: &VisionModelMetadata, count: usize) -> usize {
     if meta.vision_start_token_id >= 0 {
         tokens.push(meta.vision_start_token_id);
@@ -99,6 +126,32 @@ pub(super) fn expand_single_media_item(
         let chash = salt_content_hash(base_hash, prepped.width, prepped.height, gthw);
         let toff = push_vision_span(prompt_tokens, eff, n_tok);
         let mut v = VisionImageInput::new(prepped, chash, toff, n_tok);
+        v.grid_thw = Some(gthw);
+        return Ok((v, toff, gthw));
+    }
+    if !is_video && eff.arch == VisionArch::MistralPixtral {
+        let max_edge = if eff.max_image_edge > 0 {
+            eff.max_image_edge
+        } else {
+            PIXTRAL_DEFAULT_MAX_IMAGE_EDGE
+        };
+        let default_cap = max_edge.saturating_mul(max_edge);
+        let max_px_override =
+            (eff.max_pixels > 0 && eff.max_pixels < default_cap).then_some(eff.max_pixels);
+        let pg = plan_pixtral_grid(
+            first.height,
+            first.width,
+            eff.patch_size,
+            eff.merge_size,
+            max_edge,
+            max_px_override,
+        )?;
+        let gthw = [1i32, pg.merged_h as i32, pg.merged_w as i32];
+        let chash = salt_content_hash(base_hash, pg.width, pg.height, gthw);
+        let n_prompt = pg.num_prompt_tokens();
+        let toff = push_pixtral_grid_span(prompt_tokens, eff, pg.merged_h, pg.merged_w);
+        let resized = resize_rgb_bicubic(&frames.remove(0), pg.height, pg.width)?;
+        let mut v = VisionImageInput::new(resized, chash, toff, n_prompt);
         v.grid_thw = Some(gthw);
         return Ok((v, toff, gthw));
     }

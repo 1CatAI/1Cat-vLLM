@@ -7225,8 +7225,8 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
     DevBuf d_biases(sess, h_biases.size() * sizeof(float));
     CHECK_OK(copy_h2d(d_biases.ptr, h_biases, stream));
 
-    for (int M : {24, 32, 48}) {
-      const bool test_fused = (M <= 32);
+    for (int M : {24, 32, 48, 64, 400}) {
+      const bool test_fused = (M <= 64);
       const float rscale = 1.5f;
       std::vector<half> h_x(static_cast<size_t>(M) * kH);
       for (auto& v : h_x) v = f32_to_h(x_dist(rng_r));
@@ -7356,7 +7356,7 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
       }
     }
 
-    // Verify fused router M=33 guard returns INVALID_ARG.
+    // Verify fused router M=65 guard returns INVALID_ARG.
     OnecatMoeMxfp4LatentDesc bad_fr{};
     bad_fr.hidden_states = d_ws.ptr;
     bad_fr.w1_qcodes = d_w1c.ptr;
@@ -7371,7 +7371,7 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
     bad_fr.router_logits_fp32 = static_cast<const float*>(d_biases.ptr);
     bad_fr.out_expert_ids = static_cast<int32_t*>(d_ws.ptr);
     bad_fr.out_expert_weights = static_cast<float*>(d_ws.ptr);
-    bad_fr.num_tokens = 33;
+    bad_fr.num_tokens = 65;
     bad_fr.num_experts = E;
     bad_fr.top_k = kTopK;
     bad_fr.hidden_size = kH;
@@ -7379,7 +7379,7 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
     bad_fr.scale_mode = 0;
     CHECK_COND(onecat_moe_mxfp4_qpn_latent_forward(&bad_fr, stream) ==
                    ONECAT_ERR_INVALID_ARG,
-               "moe_latent fused router M=33 must return INVALID_ARG");
+               "moe_latent fused router M=65 must return INVALID_ARG");
   }
   return true;
 }
@@ -7416,9 +7416,9 @@ bool test_fp16_m16_packed(OnecatSession sess, OnecatStream stream) {
     return static_cast<double>(r * r);
   };
 
-  // 28a. Single-output parity across M = 9, 12, 16, 24, 32 (all tiles, warps,
+  // 28a. Single-output parity across M = 9, 12, 16, 24, 32, 48, 64 (all tiles, warps,
   //      beta=1.0, out_fp32, a_row_stride, dual_a K-concat).
-  for (int M : {9, 12, 16, 24, 32}) {
+  for (int M : {9, 12, 16, 24, 32, 48, 64}) {
     const int lda = kK + 16;
     std::vector<half> h_a(static_cast<size_t>(M) * lda, f32_to_h(0.0f));
     std::vector<half> h_c0(static_cast<size_t>(M) * kN);
@@ -7577,7 +7577,7 @@ bool test_fp16_m16_packed(OnecatSession sess, OnecatStream stream) {
     const void* srcs3[3] = {d_w0.ptr, d_w1.ptr, d_w2.ptr};
     CHECK_OK(onecat_fp16_pack_m8_concat(srcs3, ns, 3, d_wps.ptr, kK, 16, stream));
 
-    for (int M : {9, 12, 16, 24, 32}) {
+    for (int M : {9, 12, 16, 24, 32, 48, 64}) {
       const int lda0 = kK + 16, lda1 = kK + 32;
       std::vector<half> h_a0(static_cast<size_t>(M) * lda0, f32_to_h(0.0f));
       std::vector<half> h_a1(static_cast<size_t>(M) * lda1, f32_to_h(0.0f));
@@ -7671,7 +7671,7 @@ bool test_fp16_m16_packed(OnecatSession sess, OnecatStream stream) {
     const int32_t id_ns[1] = {kIdN};
     CHECK_OK(onecat_fp16_pack_m8_concat(id_srcs, id_ns, 1, d_idwp.ptr, kK, 16, stream));
 
-    for (int M : {12, 24, 32}) {
+    for (int M : {12, 24, 32, 48, 64}) {
       std::vector<half> h_ax(static_cast<size_t>(M) * kK, f32_to_h(0.0f));
       h_ax[3] = u16_to_h(0x7E00u);  // qNaN on row 0
       h_ax[static_cast<size_t>(M - 1) * kK + 7] = u16_to_h(0x7E00u);  // qNaN on last row
@@ -7725,27 +7725,27 @@ bool test_fp16_m16_packed(OnecatSession sess, OnecatStream stream) {
       }
     }
 
-    // Guard check: M = 33 must return ONECAT_ERR_INVALID_ARG on single & split.
+    // Guard check: M = 65 must return ONECAT_ERR_INVALID_ARG on single & split.
     OnecatGemmFp16M8PackedDesc bad{};
     bad.a = d_w.ptr;
     bad.w_packed = d_wp16.ptr;
     bad.c = d_w.ptr;
-    bad.m = 33;
+    bad.m = 65;
     bad.n = kN;
     bad.k = kK;
     bad.tile = 16;
     bad.warps = 8;
     bad.alpha = 1.0f;
     CHECK_COND(onecat_gemm_fp16_m8_packed(&bad, stream) == ONECAT_ERR_INVALID_ARG,
-               "m16_packed M=33 must return INVALID_ARG");
+               "m16_packed M=65 must return INVALID_ARG");
     void* o1[1] = {d_w.ptr};
     bad.outputs = o1;
     bad.n_list = nlist1;
     bad.num_outs = 1;
     CHECK_COND(onecat_gemm_fp16_m8_packed_split(&bad, stream) ==
                    ONECAT_ERR_INVALID_ARG,
-               "m16_packed_split M=33 must return INVALID_ARG");
-    std::printf("[PASS] m16_packed M=9..32 single+split+0-ULP Clamped-ReLU^2 & guards\n");
+               "m16_packed_split M=65 must return INVALID_ARG");
+    std::printf("[PASS] m16_packed M=9..64 single+split+0-ULP Clamped-ReLU^2 & guards\n");
   }
   return true;
 }

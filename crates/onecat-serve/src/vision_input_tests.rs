@@ -67,9 +67,11 @@ fn test_vision_meta() -> VisionModelMetadata {
         min_pixels: 32 * 32,
         max_pixels: 1280 * 32 * 32,
         max_image_tokens: 0,
+        max_image_edge: 0,
         vision_start_token_id: 248053,
         vision_end_token_id: 248054,
         image_token_id: 248056,
+        image_break_token_id: -1,
     }
 }
 
@@ -688,9 +690,11 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
         min_pixels: 544 * 544,
         max_pixels: 1024 * 42 * 42,
         max_image_tokens: 1024,
+        max_image_edge: 0,
         vision_start_token_id: -1,
         vision_end_token_id: -1,
         image_token_id: 129_264,
+        image_break_token_id: -1,
     };
     let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
     let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
@@ -742,4 +746,49 @@ fn validate_media_support_rejects_image_and_video_when_no_vision_tower_loaded() 
     assert!(err_img.to_string().contains("vision_unsupported"));
     let err_vid = validate_media_support(&[vid], false, "text-only-model").unwrap_err();
     assert!(err_vid.to_string().contains("vision_unsupported"));
+}
+
+#[test]
+fn test_mistral5_pixtral_2d_grid_and_unlimited_images() {
+    let meta = VisionModelMetadata {
+        arch: onecat_vision::VisionArch::MistralPixtral,
+        patch_size: 14,
+        temporal_patch_size: 1,
+        merge_size: 2,
+        min_pixels: 28 * 28,
+        max_pixels: 1540 * 1540,
+        max_image_tokens: 0,
+        max_image_edge: 1540,
+        vision_start_token_id: -1,
+        vision_end_token_id: 13,
+        image_token_id: 10,
+        image_break_token_id: 12,
+    };
+    let bounds = VisionPixelBounds::default();
+    let tok = |seg: &str| Ok(seg.bytes().map(i32::from).collect());
+    // 56x84 image -> 2x3 merged grid -> [10,10,10,12, 10,10,10,13] (8 prompt tokens, 0 vision_start).
+    let text = format!("Hi{VISION_PLACEHOLDER}!");
+    let img = DecodedMedia::Image {
+        image: RgbImage::solid(84, 56, [12, 34, 56]).unwrap(),
+        bounds,
+    };
+    let prep = expand_media_prompt_with(&text, vec![img], &meta, bounds, tok).unwrap();
+    assert_eq!(prep.mrope_position_delta, 0);
+    assert_eq!(prep.vision_images[0].grid_thw, Some([1, 2, 3]));
+    assert_eq!(prep.vision_images[0].num_vision_tokens, 8);
+    assert_eq!(
+        &prep.prompt_tokens[2..10],
+        &[10, 10, 10, 12, 10, 10, 10, 13]
+    );
+    // 20 images in one request: zero image count cap.
+    let text20 = (0..20).map(|_| VISION_PLACEHOLDER).collect::<String>();
+    let imgs20 = (0..20)
+        .map(|i| DecodedMedia::Image {
+            image: RgbImage::solid(28, 28, [i as u8, 0, 0]).unwrap(),
+            bounds,
+        })
+        .collect();
+    let prep20 = expand_media_prompt_with(&text20, imgs20, &meta, bounds, tok).unwrap();
+    assert_eq!(prep20.vision_images.len(), 20);
+    assert_eq!(prep20.prompt_tokens.len(), 40);
 }

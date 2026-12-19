@@ -23,6 +23,7 @@ use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
     Mistral5ScratchCfg, Mistral5Weights,
 };
+use super::vision::MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
 use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
 
 pub(super) const MIB: usize = 1024 * 1024;
@@ -490,6 +491,8 @@ fn alloc_mtp_state(
         bt_shadow: vec![Vec::new(); bt_rows],
         bt_shadow_valid: vec![false; bt_rows],
         last_t2s_key: None,
+        stochastic: None,
+        last_draft_dist: None,
     })
 }
 
@@ -501,6 +504,7 @@ pub(super) fn alloc_mistral5_runtime(
     weights: &Mistral5Weights,
     num_gdp_layers: usize,
     num_dsa_layers: usize,
+    has_vision: bool,
     rank: usize,
     stream: OnecatStream,
 ) -> Result<Mistral5RuntimeAlloc> {
@@ -676,13 +680,15 @@ pub(super) fn alloc_mistral5_runtime(
     let h_gdn_state_slots = PinnedBuf::filled(max_batch, gdn_pool.phys_dummy_slot)?;
     let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
 
+    let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
     let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
         free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
         safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
             + step_io_res
             + mtp_res
             + warmup_res
-            + prefill_lane_res,
+            + prefill_lane_res
+            + vision_res,
         kv_codec_kind: plan.kv_codec,
         num_dsa_layers,
         has_mtp,
@@ -738,18 +744,16 @@ pub(super) fn alloc_mistral5_runtime(
     let mtp_kv_layer = has_mtp
         .then(|| alloc_dsa_kv_layer(sess, &kv_layout, true, stream))
         .transpose()?;
+    let mtp_dims = [
+        hidden,
+        max_step_tokens,
+        usable_gdn,
+        mtp_steps,
+        mtp_mb,
+        max_batch,
+    ];
     let mtp = has_mtp
-        .then(|| {
-            let dims = [
-                hidden,
-                max_step_tokens,
-                usable_gdn,
-                mtp_steps,
-                mtp_mb,
-                max_batch,
-            ];
-            alloc_mtp_state(sess, dims, stream)
-        })
+        .then(|| alloc_mtp_state(sess, mtp_dims, stream))
         .transpose()?;
 
     ops_mem::stream_sync(stream)?;

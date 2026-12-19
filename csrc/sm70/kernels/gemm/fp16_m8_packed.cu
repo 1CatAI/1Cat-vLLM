@@ -4,6 +4,7 @@
 
 #include "fp16_gemm_common.cuh"
 #include "fp16_m16_packed.cuh"
+#include "fp16_m32_packed.cuh"
 #include "fp8_gemm_common.cuh"
 
 namespace {
@@ -1319,7 +1320,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   const int32_t a1_row_stride = desc->a1_row_stride;
   const bool dual_a = (a1 != nullptr);
   if (m == 0 || n == 0) return ONECAT_OK;
-  if (a == nullptr || w_packed == nullptr || c == nullptr || m < 0 || m > 32 ||
+  if (a == nullptr || w_packed == nullptr || c == nullptr || m < 0 || m > 64 ||
       n < 0 || k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
       (warps != 4 && warps != 8 && warps != 16) || (warps == 4 && tile != 32) ||
       (out_fp32 != 0 && (beta != 0.0f || clamp_limit != 0.0f)) ||
@@ -1362,6 +1363,11 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   SplitOutPod dummy{};
   const bool extra =
       (beta != 0.0f) || (clamp_limit != 0.0f) || (out_fp32 != 0) || dual_a;
+  if (m > 16) {
+    return onecat::sm70::fp16_detail::launch_fp16_m32_to_m64_packed(
+        c, ah, a1h, wh, m, n, k, k0, k1, tile, warps, a_row_stride,
+        a1_row_stride, alpha, beta, clamp_limit, out_fp32, extra, cu_stream);
+  }
   if (m > 8) {
     return onecat::sm70::fp16_detail::launch_fp16_m16_packed(
         c, ah, a1h, wh, m, n, k, k0, k1, tile, warps, a_row_stride,
@@ -1395,19 +1401,15 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
         "onecat_gemm_fp16_m8_packed_split: null desc");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const void* a = desc->a;
-  const void* w_packed = desc->w_packed;
+  const void *a = desc->a, *w_packed = desc->w_packed;
   void* const* outputs = desc->outputs;
   const int32_t* n_list = desc->n_list;
-  const int32_t num_outs = desc->num_outs;
-  const int32_t m = desc->m;
-  const int32_t k = desc->k;
-  const int32_t tile = desc->tile;
-  const int32_t warps = desc->warps;
+  const int32_t num_outs = desc->num_outs, m = desc->m, k = desc->k;
+  const int32_t tile = desc->tile, warps = desc->warps;
   const float alpha = desc->alpha;
   if (m == 0) return ONECAT_OK;
   if (a == nullptr || w_packed == nullptr || outputs == nullptr ||
-      n_list == nullptr || num_outs <= 0 || num_outs > 5 || m < 0 || m > 32 ||
+      n_list == nullptr || num_outs <= 0 || num_outs > 5 || m < 0 || m > 64 ||
       k <= 0 || (tile != 8 && tile != 16 && tile != 32) ||
       (warps != 8 && warps != 16) || desc->beta != 0.0f ||
       ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(w_packed) |
@@ -1415,8 +1417,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
        15u) != 0u ||
       (desc->a_row_stride != 0 &&
        (desc->a_row_stride < k || (desc->a_row_stride & 7) != 0))) {
-    onecat::detail::set_last_error(
-        "onecat_gemm_fp16_m8_packed_split: invalid args");
+    onecat::detail::set_last_error("onecat_gemm_fp16_m8_packed_split: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
   SplitOutPod pod{};
@@ -1425,8 +1426,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
     const uintptr_t out_align = ((desc->out_fp32 & (1 << i)) != 0) ? 3u : 1u;
     if (outputs[i] == nullptr || n_list[i] <= 0 ||
         (reinterpret_cast<uintptr_t>(outputs[i]) & out_align) != 0u) {
-      onecat::detail::set_last_error(
-          "onecat_gemm_fp16_m8_packed_split: invalid output slice");
+      onecat::detail::set_last_error("onecat_gemm_fp16_m8_packed_split: invalid output slice");
       return ONECAT_ERR_INVALID_ARG;
     }
     total_n += n_list[i];
@@ -1443,27 +1443,28 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
        desc->k1 != 0 ||
        (desc->a1_row_stride != 0 &&
         (desc->a1_row_stride < k || (desc->a1_row_stride & 7) != 0)))) {
-    onecat::detail::set_last_error(
-        "onecat_gemm_fp16_m8_packed_split: invalid N-split dual-A args");
+    onecat::detail::set_last_error("onecat_gemm_fp16_m8_packed_split: invalid N-split dual-A args");
     return ONECAT_ERR_INVALID_ARG;
   }
   const int split_per_warp = (tile == 8) ? 4 : ((tile == 16) ? 2 : 1);
   if ((total_n % tile) != 0 || (k % (16 * warps * split_per_warp)) != 0) {
-    onecat::detail::set_last_error(
-        "onecat_gemm_fp16_m8_packed_split: incompatible geometry");
+    onecat::detail::set_last_error("onecat_gemm_fp16_m8_packed_split: incompatible geometry");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_gemm_fp16_m8_packed_split");
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_gemm_fp16_m8_packed_split");
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  const auto* ah = static_cast<const half*>(a);
-  const auto* a1h = static_cast<const half*>(desc->a1);
-  const auto* wh = static_cast<const half*>(w_packed);
+  const auto *ah = static_cast<const half*>(a), *a1h = static_cast<const half*>(desc->a1),
+             *wh = static_cast<const half*>(w_packed);
   const bool extra = n_split_a || (desc->clamp_limit != 0.0f);
+  if (m > 16) {
+    return onecat::sm70::fp16_detail::launch_fp16_m32_to_m64_packed_split(
+        pod, ah, a1h, wh, m, total_n, k, desc->k0, tile, warps,
+        desc->a_row_stride, desc->a1_row_stride, alpha, desc->clamp_limit,
+        desc->out_fp32, extra, cu_stream);
+  }
   if (m > 8) {
     return onecat::sm70::fp16_detail::launch_fp16_m16_packed_split(
         pod, ah, a1h, wh, m, total_n, k, desc->k0, tile, warps,

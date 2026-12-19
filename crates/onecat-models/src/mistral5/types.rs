@@ -10,13 +10,14 @@ use onecat_weights::WeightArena;
 
 use onecat_plan::ModelConfig;
 
-use crate::LinearWeight;
 use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SpecGpuTimer, StepDeviceStaging, UnifiedLmHead,
     VocabParallelEmbed,
 };
+use crate::{DraftTopKDist, LinearWeight};
 
 use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
+use super::mtp_stochastic::MtpStochasticScratch;
 
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
 /// following FFN (`-`=Dense at `i+1`, `E`=Shortcut LatentMoE folded into checkpoint `layers.{i}`).
@@ -434,6 +435,9 @@ pub(super) struct Mistral5MtpState {
     pub(super) bt_shadow_valid: Vec<bool>,
     /// Cached `(eff_b, k1)` currently resident in `step_io.d_token_to_seq`.
     pub(super) last_t2s_key: Option<(usize, usize)>,
+    /// Lazy scratch & last-round Top-32 draft distribution for lossless stochastic drafting (`T > 0`).
+    pub(super) stochastic: Option<MtpStochasticScratch>,
+    pub(super) last_draft_dist: Option<DraftTopKDist>,
 }
 
 impl Mistral5MtpState {
@@ -691,6 +695,7 @@ pub struct Mistral5Rank {
     // Saved pre-KV free VRAM & post-warmup floor for TP-lockstep warmup_comm gates.
     pub(super) pre_kv_free_bytes: usize,
     pub(super) warmup_floor_bytes: usize,
+    pub(super) vision: super::vision::Mistral5VisionState,
 }
 
 impl Mistral5Rank {

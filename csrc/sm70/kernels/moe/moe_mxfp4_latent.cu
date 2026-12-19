@@ -13,6 +13,7 @@
 
 #include "moe_fused_common.cuh"
 #include "moe_latent_router.cuh"
+#include "moe_mxfp4_pf_bm128.cuh"
 
 #include <atomic>
 #include <type_traits>
@@ -26,13 +27,15 @@ using onecat::sm70::fp8_e4m3_to_half2_pow7_dup;
 using onecat::sm70::moe_detail::launch_moe_count_experts;
 using onecat::sm70::moe_detail::launch_moe_qpn_route_small_or_mid;
 using onecat::sm70::moe_detail::launch_moe_scatter_slots;
+using onecat::sm70::moe_detail::moe_latent_pf_bm128_kernel;
+using onecat::sm70::moe_detail::moe_latent_qpn_decode_bm16_kernel;
 using onecat::sm70::moe_detail::moe_latent_route_plan_small_kernel;
 using onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_kernel;
 using onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_mid_kernel;
 using onecat::sm70::moe_detail::qpn_dequant8_tm;
 using onecat::sm70::moe_detail::qpn_e8m0_to_half2;
 
-constexpr int kDecodeMaxTokens = 48;
+constexpr int kDecodeMaxTokens = 64;
 
 // Exact Clamped Squared-ReLU matching wide_res.cu::clamped_relu2_scalar
 // bit-for-bit: propagates NaN and rounds input & clamped value to FP16 before
@@ -517,15 +520,19 @@ __global__ __launch_bounds__(128, 4) void moe_latent_pf_bm64_kernel(
       const int ar0 = tid >> 3;
 
       if (has_nxt) {
+        constexpr int AMB = decltype(mb_tag)::value;
         const int nk = (ks + 1) << 6;
         const half* p0 = xrows[ar0];
-        const half* p1 = xrows[ar0 + 16];
         *reinterpret_cast<uint4*>(&As[nxt_b][ar0][ac]) =
             (p0 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p0 + nk + ac))
                             : make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 16][ac]) =
-            (p1 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p1 + nk + ac))
-                            : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (AMB > 2) {
+          const half* p1 = xrows[ar0 + 16];
+          *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 16][ac]) =
+              (p1 != nullptr)
+                  ? __ldg(reinterpret_cast<const uint4*>(p1 + nk + ac))
+                  : make_uint4(0u, 0u, 0u, 0u);
+        }
       }
 
       if (valid) {
@@ -545,15 +552,22 @@ __global__ __launch_bounds__(128, 4) void moe_latent_pf_bm64_kernel(
       }
 
       if (has_nxt) {
+        constexpr int AMB = decltype(mb_tag)::value;
         const int nk = (ks + 1) << 6;
-        const half* p2 = xrows[ar0 + 32];
-        const half* p3 = xrows[ar0 + 48];
-        *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 32][ac]) =
-            (p2 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p2 + nk + ac))
-                            : make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 48][ac]) =
-            (p3 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p3 + nk + ac))
-                            : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (AMB > 4) {
+          const half* p2 = xrows[ar0 + 32];
+          *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 32][ac]) =
+              (p2 != nullptr)
+                  ? __ldg(reinterpret_cast<const uint4*>(p2 + nk + ac))
+                  : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if constexpr (AMB > 6) {
+          const half* p3 = xrows[ar0 + 48];
+          *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 48][ac]) =
+              (p3 != nullptr)
+                  ? __ldg(reinterpret_cast<const uint4*>(p3 + nk + ac))
+                  : make_uint4(0u, 0u, 0u, 0u);
+        }
       }
 
       if (valid) {
@@ -902,6 +916,22 @@ inline void ensure_pf_bm64_max_smem() {
   }
 }
 
+template <bool IsW1, bool IsNvfp4>
+inline void ensure_pf_bm128_max_smem() {
+  static std::atomic<uint32_t> carve_mask{0u};
+  int cur_dev = 0;
+  (void)cudaGetDevice(&cur_dev);
+  const uint32_t dbit =
+      (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
+  if (dbit == 0u ||
+      (carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
+    (void)cudaFuncSetAttribute(moe_latent_pf_bm128_kernel<IsW1, IsNvfp4>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    if (dbit != 0u) carve_mask.fetch_or(dbit, std::memory_order_relaxed);
+  }
+}
+
 template <bool IsNvfp4, bool OutFp32>
 OnecatStatus moe_latent_run_chunk(
     const half* hidden, const uint8_t* w1_qcodes, const uint8_t* w1_qscales,
@@ -950,7 +980,7 @@ OnecatStatus moe_latent_run_chunk(
           perm, gids, goff, M, E, top_k, ngroups_max, routed_scale);
       st = check_kernel_launch("moe_latent_sigmoid_topk_plan_kernel");
       if (st != ONECAT_OK) return st;
-    } else if (router_logits_fp32 != nullptr && M <= 32 && S <= 512 &&
+    } else if (router_logits_fp32 != nullptr && M <= 64 && S <= 640 &&
                E <= 512 && top_k <= 16) {
       moe_latent_sigmoid_topk_plan_mid_kernel<<<1, 512, 0, cu_stream>>>(
           router_logits_fp32, router_biases, out_expert_ids, out_expert_weights,
@@ -992,9 +1022,16 @@ OnecatStatus moe_latent_run_chunk(
       if (st != ONECAT_OK) return st;
     }
 
+    const bool use_bm16 = (M > 16) && (S > E * 4);
     const dim3 grid_w1(static_cast<unsigned>(I >> 6),
                        static_cast<unsigned>(ngroups_max));
-    if ((H & 127) == 0) {
+    if (use_bm16) {
+      moe_latent_qpn_decode_bm16_kernel<true, IsNvfp4>
+          <<<grid_w1, 128, 0, cu_stream>>>(w1_qcodes, w1_qscales, w1_gscales,
+                                           hidden, inter_buf, perm, gids, goff,
+                                           I, H, top_k, clamp_limit);
+      st = check_kernel_launch("moe_latent_qpn_decode_bm16_kernel(w1)");
+    } else if ((H & 127) == 0) {
       moe_latent_qpn_decode_gemm_kernel<true, IsNvfp4, true>
           <<<grid_w1, 128, 0, cu_stream>>>(w1_qcodes, w1_qscales, w1_gscales,
                                            hidden, inter_buf, perm, gids, goff,
@@ -1012,7 +1049,13 @@ OnecatStatus moe_latent_run_chunk(
     void* w2_dst = defer_route_sum ? output : down_buf;
     const dim3 grid_w2(static_cast<unsigned>(H >> 6),
                        static_cast<unsigned>(ngroups_max));
-    if ((I & 127) == 0) {
+    if (use_bm16) {
+      moe_latent_qpn_decode_bm16_kernel<false, IsNvfp4>
+          <<<grid_w2, 128, 0, cu_stream>>>(w2_qcodes, w2_qscales, w2_gscales,
+                                           inter_buf, w2_dst, perm, gids, goff,
+                                           H, I, top_k, 0.0f);
+      st = check_kernel_launch("moe_latent_qpn_decode_bm16_kernel(w2)");
+    } else if ((I & 127) == 0) {
       moe_latent_qpn_decode_gemm_kernel<false, IsNvfp4, true>
           <<<grid_w2, 128, 0, cu_stream>>>(w2_qcodes, w2_qscales, w2_gscales,
                                            inter_buf, w2_dst, perm, gids, goff,
@@ -1082,31 +1125,61 @@ OnecatStatus moe_latent_run_chunk(
       "moe_latent cudaMemsetAsync(tile_cnt)");
   if (st != ONECAT_OK) return st;
 
-  moe_latent_build_mtiles_kernel<64>
-      <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
-         cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
-  st = check_kernel_launch("moe_latent_build_mtiles_kernel(64)");
-  if (st != ONECAT_OK) return st;
+  const bool use_bm128 = (S >= E * 48);
+  if (use_bm128) {
+    const int mt128 = (S + 127) / 128 + ngroups_max;
+    moe_latent_build_mtiles_kernel<128>
+        <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
+           cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
+    st = check_kernel_launch("moe_latent_build_mtiles_kernel(128)");
+    if (st != ONECAT_OK) return st;
 
-  ensure_pf_bm64_max_smem<true, IsNvfp4>();
-  ensure_pf_bm64_max_smem<false, IsNvfp4>();
+    ensure_pf_bm128_max_smem<true, IsNvfp4>();
+    ensure_pf_bm128_max_smem<false, IsNvfp4>();
 
-  const dim3 grid_w1(static_cast<unsigned>(((I >> 5) + 3) / 4),
-                     static_cast<unsigned>(mt64));
-  moe_latent_pf_bm64_kernel<true, IsNvfp4><<<grid_w1, 128, 0, cu_stream>>>(
-      w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, gids, goff,
-      tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit);
-  st = check_kernel_launch("moe_latent_pf_bm64_kernel(w1)");
-  if (st != ONECAT_OK) return st;
+    const dim3 grid_w1(static_cast<unsigned>(((I >> 5) + 3) / 4),
+                       static_cast<unsigned>(mt128));
+    moe_latent_pf_bm128_kernel<true, IsNvfp4><<<grid_w1, 256, 0, cu_stream>>>(
+        w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, gids, goff,
+        tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit);
+    st = check_kernel_launch("moe_latent_pf_bm128_kernel(w1)");
+    if (st != ONECAT_OK) return st;
 
-  const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
-                     static_cast<unsigned>(mt64));
-  moe_latent_pf_bm64_kernel<false, IsNvfp4><<<grid_w2, 128, 0, cu_stream>>>(
-      w2_qcodes, w2_qscales, w2_gscales, inter_buf,
-      static_cast<half*>(down_buf), perm, gids, goff, tile_grp, tile_base,
-      tile_cnt, H, I, top_k, 0.0f);
-  st = check_kernel_launch("moe_latent_pf_bm64_kernel(w2)");
-  if (st != ONECAT_OK) return st;
+    const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
+                       static_cast<unsigned>(mt128));
+    moe_latent_pf_bm128_kernel<false, IsNvfp4><<<grid_w2, 256, 0, cu_stream>>>(
+        w2_qcodes, w2_qscales, w2_gscales, inter_buf,
+        static_cast<half*>(down_buf), perm, gids, goff, tile_grp, tile_base,
+        tile_cnt, H, I, top_k, 0.0f);
+    st = check_kernel_launch("moe_latent_pf_bm128_kernel(w2)");
+    if (st != ONECAT_OK) return st;
+  } else {
+    moe_latent_build_mtiles_kernel<64>
+        <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
+           cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
+    st = check_kernel_launch("moe_latent_build_mtiles_kernel(64)");
+    if (st != ONECAT_OK) return st;
+
+    ensure_pf_bm64_max_smem<true, IsNvfp4>();
+    ensure_pf_bm64_max_smem<false, IsNvfp4>();
+
+    const dim3 grid_w1(static_cast<unsigned>(((I >> 5) + 3) / 4),
+                       static_cast<unsigned>(mt64));
+    moe_latent_pf_bm64_kernel<true, IsNvfp4><<<grid_w1, 128, 0, cu_stream>>>(
+        w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, gids, goff,
+        tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit);
+    st = check_kernel_launch("moe_latent_pf_bm64_kernel(w1)");
+    if (st != ONECAT_OK) return st;
+
+    const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
+                       static_cast<unsigned>(mt64));
+    moe_latent_pf_bm64_kernel<false, IsNvfp4><<<grid_w2, 128, 0, cu_stream>>>(
+        w2_qcodes, w2_qscales, w2_gscales, inter_buf,
+        static_cast<half*>(down_buf), perm, gids, goff, tile_grp, tile_base,
+        tile_cnt, H, I, top_k, 0.0f);
+    st = check_kernel_launch("moe_latent_pf_bm64_kernel(w2)");
+    if (st != ONECAT_OK) return st;
+  }
 
   const dim3 grid_sum(static_cast<unsigned>(ceil_div(H / 4, 64)),
                       static_cast<unsigned>(std::min(M, 65535)));
@@ -1258,12 +1331,12 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
                              desc->top_k))) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: defer_route_sum requires "
-        "single-chunk decode (num_tokens <= 48)");
+        "single-chunk decode (num_tokens <= 64)");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->router_logits_fp32 != nullptr &&
       (desc->out_expert_ids == nullptr || desc->out_expert_weights == nullptr ||
-       desc->num_tokens > 32 || desc->num_tokens * desc->top_k > 512 ||
+       desc->num_tokens > 64 || desc->num_tokens * desc->top_k > 640 ||
        desc->num_experts > 512 || desc->top_k > 16 ||
        latent_chunk_workspace_bytes(desc->num_tokens, desc->num_experts,
                                     desc->top_k, desc->hidden_size,

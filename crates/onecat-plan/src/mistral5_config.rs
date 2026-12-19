@@ -593,7 +593,8 @@ fn estimate_mistral5_weights_bytes(
         0.0
     };
     let vis_b = if c.architecture.contains("ConditionalGeneration") {
-        3.05 * (GIB as f64)
+        // Replicated patch_conv/norms/merger/adapter (~68 MiB) + TP-sharded 30L Pixtral ViT (~3.05 GiB / tp).
+        (68.0 * (MIB as f64)) + (3.05 * (GIB as f64)) / tp
     } else {
         0.0
     };
@@ -767,8 +768,13 @@ fn estimate_mistral5_scratch_bytes(
     let m8_b = estimate_mistral5_static_m8_bytes(config, c, mtp_kv_l, free_after_weights);
     let qpn_b = estimate_mistral5_lm_qpn_bytes(config, c, free_after_weights.saturating_sub(m8_b));
     let down_b = estimate_mistral5_down_rep_bytes(config, c, mtp_kv_l);
+    let vis_ws = if c.architecture.contains("ConditionalGeneration") {
+        256 * MIB
+    } else {
+        0
+    };
     let extra = if mtp_steps > 0 { 384 * MIB } else { 320 * MIB };
-    runtime_ws + act_b + logits_b + dcp_b + down_b + m8_b + qpn_b + extra
+    runtime_ws + act_b + logits_b + dcp_b + down_b + m8_b + qpn_b + vis_ws + extra
 }
 
 fn is_nope_value(v: Option<&Value>) -> bool {

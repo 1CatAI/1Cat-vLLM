@@ -6387,6 +6387,11 @@ unsafe extern "C" {
         desc: *const OnecatCommWideResDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommWideResDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommMoeRouteSumRmsNormDesc,

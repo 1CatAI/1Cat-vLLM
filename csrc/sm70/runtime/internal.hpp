@@ -38,7 +38,7 @@ inline constexpr size_t kFp16TinyNDoneElems = 64ull;
 // Eliminates process-global __device__ BSS contention across concurrent Mini-PD
 // streams while staying 100% CUDA-Graph safe (pre-allocated on session compute
 // and SM-partition streams).
-inline constexpr int32_t kMlaTopkMctaMaxRows = 32;
+inline constexpr int32_t kMlaTopkMctaMaxRows = 64;
 inline constexpr int32_t kMlaTopkMctaSplits = 20;
 inline constexpr size_t kMlaTopkMctaPartHistElems =
     2ull * static_cast<size_t>(kMlaTopkMctaMaxRows) *

@@ -8,10 +8,12 @@ mod layers;
 mod m8_pack;
 mod moe;
 mod mtp;
+mod mtp_stochastic;
 mod mtp_sync;
 mod prefill_lane;
 mod runner;
 pub mod types;
+mod vision;
 mod weights;
 
 #[cfg(test)]
@@ -32,6 +34,7 @@ use buffers::MIB;
 use m8_pack::{MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes};
 pub use types::{Mistral5BlockSpec, Mistral5Rank, build_mistral5_blocks};
 use types::{Mistral5Shared, Mistral5Weights, StaticM8Dims};
+use vision::Mistral5VisionState;
 
 const GIB: usize = 1024 * 1024 * 1024;
 
@@ -247,6 +250,8 @@ impl Mistral5Rank {
         let num_dsa_layers = blocks.iter().filter(|b| !b.is_gdp).count();
 
         let stream = sess.compute_stream();
+        let vision = Mistral5VisionState::from_arena(&arena, tp)?;
+        let has_vision = vision.has_vision();
         let weights =
             weights::load_mistral5_weights(sess, arena, model_cfg, plan, &blocks, rank, stream)?;
         let alloc = buffers::alloc_mistral5_runtime(
@@ -256,6 +261,7 @@ impl Mistral5Rank {
             &weights,
             num_gdp_layers,
             num_dsa_layers,
+            has_vision,
             rank,
             stream,
         )?;
@@ -351,6 +357,7 @@ impl Mistral5Rank {
             d_verify_out_gdn_slots: alloc.d_verify_out_gdn_slots,
             pre_kv_free_bytes: alloc.pre_kv_free_bytes,
             warmup_floor_bytes: alloc.warmup_floor_bytes,
+            vision,
         })
     }
 

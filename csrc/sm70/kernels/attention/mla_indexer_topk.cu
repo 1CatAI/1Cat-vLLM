@@ -1099,7 +1099,7 @@ OnecatStatus onecat_attn_mla_index_topk_merge(
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int64_t total_in = static_cast<int64_t>(desc->dcp_size) * desc->topk;
-  if (desc->sort_ascending == 0 && desc->num_rows <= 80 && total_in <= 8192) {
+  if (desc->sort_ascending == 0 && desc->num_rows <= 4096 && total_in <= 8192) {
     mla_index_topk_merge_reg_unsorted_kernel<<<
         static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
         desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,

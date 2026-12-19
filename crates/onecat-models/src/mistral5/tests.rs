@@ -391,32 +391,32 @@ fn m8_packed_geom_covers_all_mistral5_tp4_trunk_and_lm_head_shapes() {
 fn concurrent_m32_m8_and_moe_fusion_guards_and_scratch_sizing() {
     assert_eq!(M8_PACKED_MAX_TOKENS, 32);
 
-    // Fused router + route plan covers M=1..=32 (C=1..=8 verify) for 512E top-10.
+    // Fused router + route plan covers M=1..=64 (C=1..=16 verify) for 512E top-10.
     assert!(!can_fuse_router_plan(0, 512, 10));
-    for m in 1..=32 {
+    for m in 1..=64 {
         assert!(can_fuse_router_plan(m, 512, 10), "router M={m}");
     }
-    assert!(can_fuse_router_plan(32, 512, 16));
-    assert!(!can_fuse_router_plan(33, 512, 10));
-    assert!(!can_fuse_router_plan(32, 513, 10));
+    assert!(can_fuse_router_plan(40, 512, 16));
+    assert!(!can_fuse_router_plan(65, 512, 10));
+    assert!(!can_fuse_router_plan(64, 513, 10));
     assert!(!can_fuse_router_plan(32, 512, 17));
 
-    // `d_moe_normed` must always hold 32 * top_k * latent * 4 bytes even when max_step_tokens=512.
+    // `d_moe_normed` must always hold 64 * top_k * latent * 4 bytes even when max_step_tokens=512.
     let b_512 = moe_normed_scratch_bytes(512, 10, 768);
-    assert_eq!(b_512, 32 * 10 * 768 * 4);
-    assert_eq!(moe_normed_scratch_bytes(1024, 10, 768), 1024 * 768 * 2);
+    assert_eq!(b_512, 64 * 10 * 768 * 4);
+    assert_eq!(moe_normed_scratch_bytes(2048, 10, 768), 2048 * 768 * 2);
 
-    // Fused route-sum + 1-stage NVLink AR covers M=1..=32 cleanly.
+    // Fused route-sum + 1-stage NVLink AR covers M=1..=64 cleanly.
     assert!(!can_fuse_route_sum_ar(false, 16, 10, 768, b_512));
     assert!(!can_fuse_route_sum_ar(true, 0, 10, 768, b_512));
-    for m in 1..=32 {
+    for m in 1..=64 {
         assert!(
             can_fuse_route_sum_ar(true, m, 10, 768, b_512),
             "expected fused route_sum_ar at M={m}"
         );
     }
-    assert!(!can_fuse_route_sum_ar(true, 33, 10, 768, b_512 * 2));
-    assert!(!can_fuse_route_sum_ar(true, 32, 10, 768, b_512 - 1));
+    assert!(!can_fuse_route_sum_ar(true, 65, 10, 768, b_512 * 2));
+    assert!(!can_fuse_route_sum_ar(true, 64, 10, 768, b_512 - 1));
 }
 
 #[test]

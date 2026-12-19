@@ -195,7 +195,7 @@ impl PrefillLaneRunner for Mistral5PrefillLaneRunner {
         let dims = step.forward_dims();
         let _ = self
             .exec_view()
-            .forward_backbone(sess, comm, dims, None, None, stream)?;
+            .forward_backbone(sess, comm, dims, None, None, None, stream)?;
 
         // 5. Populate shared FP16 MTP3 KV + INT8 indexer cache for intermediate prefill chunks.
         if let Some(ref mtp_sc) = self.mtp_scratch

@@ -26,7 +26,7 @@ use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
 };
 
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
 const MAX_RECYCLED_GDN_HOST_BUFS: usize = 32;
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.

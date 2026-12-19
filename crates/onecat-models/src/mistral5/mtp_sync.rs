@@ -175,6 +175,7 @@ impl Mistral5Rank {
                 mtp.draft_d2h_inflight = false;
             }
             mtp.sync_launched_in_round = false;
+            mtp.last_draft_dist = None;
             let cap = mtp.h_round_meta.len();
             ensure!(off.total_len + 3 <= cap, "h_round_meta overflow");
             for (b, &phys_in_b) in phys_in.iter().enumerate().take(actual_b) {
@@ -228,8 +229,32 @@ impl Mistral5Rank {
         }
 
         let dst_stride = self.step_io.max_blocks_per_seq_cap as i32;
+        let use_stochastic = round.materialize_logits
+            && !round.draft_sampling.is_empty()
+            && round.draft_sampling.iter().any(|s| s.temperature > 0.0)
+            && self.can_run_stochastic_qpn8_draft(actual_b);
         self.spec_timer.mark_start(sess, stream)?;
-        if use_graph {
+        let mut stoch_drafts: Option<Vec<i32>> = None;
+        if use_stochastic {
+            let base_max_kv = round
+                .base_kv_lens
+                .iter()
+                .take(actual_b)
+                .copied()
+                .max()
+                .unwrap_or(0);
+            stoch_drafts = Some(self.run_mtp_draft_steps_stochastic(
+                sess,
+                comm,
+                actual_b,
+                eff_b,
+                k,
+                base_max_kv,
+                dst_stride,
+                &round.draft_sampling,
+                stream,
+            )?);
+        } else if use_graph {
             graph_cache.launch(
                 spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k),
                 stream,
@@ -250,7 +275,7 @@ impl Mistral5Rank {
         // so sampling starts immediately without a blocking `stream_sync` before rejection.
         let mut overlapped_draft_d2h = false;
         let n_drafts = actual_b * k;
-        if round.materialize_logits {
+        if round.materialize_logits && stoch_drafts.is_none() {
             let copy_stream = sess.copy_stream();
             if !copy_stream.is_null() && copy_stream != stream {
                 let mtp = self.mtp_mut()?;
@@ -305,6 +330,9 @@ impl Mistral5Rank {
                     .project_logits_only(sess, d_hid, rows, ws, ws_b, 32, 0, stream)?;
             }
             self.spec_timer.mark_after_verify(stream)?;
+            if let Some(drafts) = stoch_drafts {
+                return Ok((drafts, Vec::new()));
+            }
             let mtp = self.mtp_mut()?;
             if overlapped_draft_d2h {
                 mtp.draft_d2h_done_ev.sync()?;

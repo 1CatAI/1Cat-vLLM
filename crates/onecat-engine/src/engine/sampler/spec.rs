@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Target sampling for deterministic speculative drafts for MTP-4 / DFlash2-7.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
+use onecat_models::DraftTopKDist;
 use onecat_ops::comm as ops_comm;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::spec::{self as ops_spec, OnecatTpMergeSampleDesc};
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
@@ -18,6 +21,7 @@ use onecat_ops::{
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
 use crate::scheduler::PenaltyHistoryCsr;
 
+use super::leviathan::eval_leviathan_batch;
 use super::{
     Rank0HostBufs, SEED_STEP_MIX, SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask,
     shard_vocab_range, try_gather_shortlist, validate_seeds,
@@ -50,6 +54,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection(
     sharded: bool,
     sb: &SamplerBuffers,
     draft_tokens: &[i32],
+    draft_dist: Option<&DraftTopKDist>,
     sampling: &[SamplingParams],
     penalty_csr: Option<&PenaltyHistoryCsr>,
     num_seqs: i32,
@@ -67,6 +72,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection(
         sharded,
         sb,
         draft_tokens,
+        draft_dist,
         sampling,
         penalty_csr,
         &[],
@@ -89,6 +95,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     sharded: bool,
     sb: &SamplerBuffers,
     draft_tokens: &[i32],
+    draft_dist: Option<&DraftTopKDist>,
     sampling: &[SamplingParams],
     penalty_csr: Option<&PenaltyHistoryCsr>,
     token_masks: &[Option<(Arc<dyn TokenMaskProvider>, String)>],
@@ -146,11 +153,12 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         verify_k,
         local_vocab,
         vocab_offset,
+        draft_dist.is_some(),
         stream,
     )?;
-    let (packed, full_rows) = match gathered {
-        Some(batch) => (Some(batch.packed), batch.uncovered),
-        None => (None, std::iter::once(0..total_rows).collect()),
+    let (packed, host_packed_len, full_rows) = match gathered {
+        Some(batch) => (Some(batch.packed), batch.host_packed_len, batch.uncovered),
+        None => (None, 0, std::iter::once(0..total_rows).collect()),
     };
     let n_seqs = num_seqs as usize;
     let vk = verify_k.max(1) as usize;
@@ -207,6 +215,100 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     };
 
     let dt = OnecatDtype::ONECAT_DTYPE_FP16;
+    if let Some(q_dist) = draft_dist {
+        let mut uncovered_f16: HashMap<usize, Vec<u16>> = HashMap::new();
+        for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_rows_cap) {
+            let chunk_logits_ptr =
+                if let Some(full_buf) = full_logits_guard.as_deref().and_then(|opt| opt.as_ref()) {
+                    let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
+                    if chunk_rows == 1 {
+                        let src = DevicePtr::from_raw(logits_ptr).byte_add(row_start * local_v * 2);
+                        ops_comm::all_gather(
+                            c,
+                            src,
+                            DeviceMutPtr::from_buf(full_buf),
+                            local_v,
+                            dt,
+                            stream,
+                        )?;
+                        full_buf.as_ptr()
+                    } else if batch_gather_ok {
+                        let src = DevicePtr::from_raw(logits_ptr).byte_add(row_start * local_v * 2);
+                        ops_comm::all_gather(
+                            c,
+                            src,
+                            DeviceMutPtr::from_buf(full_buf),
+                            chunk_rows * local_v,
+                            dt,
+                            stream,
+                        )?;
+                        if rank == 0 {
+                            transpose_gathered_shards_fp16(
+                                full_buf,
+                                transpose_dst_off,
+                                world_size,
+                                chunk_rows,
+                                local_v,
+                                full_v,
+                                stream,
+                            )?;
+                            DevicePtr::from_buf_offset(full_buf, transpose_dst_off).as_ptr()
+                        } else {
+                            full_buf.as_ptr()
+                        }
+                    } else {
+                        for r in 0..chunk_rows {
+                            let src = DevicePtr::from_raw(logits_ptr)
+                                .byte_add((row_start + r) * local_v * 2);
+                            let dst = DeviceMutPtr::from_buf_offset(full_buf, r * full_v * 2);
+                            ops_comm::all_gather(c, src, dst, local_v, dt, stream)?;
+                        }
+                        full_buf.as_ptr()
+                    }
+                } else {
+                    DevicePtr::from_raw(logits_ptr)
+                        .byte_add(row_start * full_v * 2)
+                        .as_ptr()
+                };
+            if rank == 0 {
+                let mut host_chunk = vec![0u16; chunk_rows * full_v];
+                ops_mem::memcpy_d2h_slice_async(
+                    &mut host_chunk,
+                    DevicePtr::from_raw(chunk_logits_ptr),
+                    stream,
+                )?;
+                stream_sync(stream)?;
+                for r in 0..chunk_rows {
+                    uncovered_f16.insert(
+                        row_start + r,
+                        host_chunk[r * full_v..(r + 1) * full_v].to_vec(),
+                    );
+                }
+            }
+        }
+        if rank != 0 {
+            return Ok((Vec::new(), Vec::new(), None));
+        }
+        let h_sl = sb
+            .h_shortlist
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SamplerBuffers h_shortlist lock poisoned"))?;
+        return eval_leviathan_batch(
+            &h_sl.gathered_packed[..host_packed_len],
+            &uncovered_f16,
+            &full_rows,
+            q_dist,
+            draft_tokens,
+            sampling,
+            seq_seeds,
+            if sharded { world_size } else { 1 },
+            n_seqs,
+            vk,
+            want_logprobs,
+            max_top_lp,
+        );
+    }
+
     if let (Some(gathered_ptr), Some(b0)) = (packed, &r0_bufs) {
         // The standard sparse sampler also returns the requested logprobs.
         // Avoid a second merge and an independent draw for the same row.

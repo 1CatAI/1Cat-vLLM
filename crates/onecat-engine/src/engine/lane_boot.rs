@@ -712,6 +712,7 @@ mod tests {
                 mtp_seq_slots: vec![0; num_seqs as usize],
                 materialize_logits: false,
                 rope_pos_deltas: Vec::new(),
+                draft_sampling: Vec::new(),
             },
             seq_ids: vec![1; num_seqs as usize],
             sampling: Vec::new(),

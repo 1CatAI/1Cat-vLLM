@@ -26,31 +26,31 @@ use super::m8_pack::{
 };
 use super::types::{Mistral5ExecView, Mistral5LatentMoEWeights};
 
-/// Bytes for `d_moe_normed`: holds either `[max_tokens, latent]` FP16 or up to `32` tokens of
-/// deferred FP32 routed-expert partials (`32 * top_k * latent * 4`) for 1-stage NVLink route-sum AR.
+/// Bytes for `d_moe_normed`: holds either `[max_tokens, latent]` FP16 or up to `64` tokens of
+/// deferred FP32 routed-expert partials (`64 * top_k * latent * 4`) for 1-stage NVLink route-sum AR.
 #[inline]
 pub(super) fn moe_normed_scratch_bytes(max_tokens: usize, top_k: usize, latent: usize) -> usize {
     let fp16_bytes = max_tokens.saturating_mul(latent).saturating_mul(2);
-    let route_sum_f32_bytes = 32usize
+    let route_sum_f32_bytes = 64usize
         .saturating_mul(top_k)
         .saturating_mul(latent)
         .saturating_mul(4);
     fp16_bytes.max(route_sum_f32_bytes)
 }
 
-/// Returns `true` when SM70 LatentMoE can fuse Sigmoid+Bias Top-K + route planning (`M <= 32`).
+/// Returns `true` when SM70 LatentMoE can fuse Sigmoid+Bias Top-K + route planning (`M <= 64`).
 #[inline]
 pub(super) fn can_fuse_router_plan(num_tokens: i32, num_experts: i32, top_k: i32) -> bool {
     num_tokens > 0
-        && num_tokens <= 32
-        && num_tokens.saturating_mul(top_k) <= 512
+        && num_tokens <= 64
+        && num_tokens.saturating_mul(top_k) <= 640
         && num_experts <= 512
         && top_k > 0
         && top_k <= 16
 }
 
 /// Returns `true` when LatentMoE W2 can defer FP32 partials into `d_moe_normed` for fused
-/// 1-stage NVLink route-sum + AllReduce + latent RMSNorm (`M <= 32`, `top_k <= 32`).
+/// 1-stage NVLink route-sum + AllReduce + latent RMSNorm (`M <= 64`, `top_k <= 32`).
 #[inline]
 pub(super) fn can_fuse_route_sum_ar(
     fuse_routed_ar: bool,
@@ -59,7 +59,7 @@ pub(super) fn can_fuse_route_sum_ar(
     moe_latent_dim: i32,
     d_moe_normed_len: usize,
 ) -> bool {
-    if !fuse_routed_ar || num_tokens <= 0 || num_tokens > 32 || top_k <= 0 || top_k > 32 {
+    if !fuse_routed_ar || num_tokens <= 0 || num_tokens > 64 || top_k <= 0 || top_k > 32 {
         return false;
     }
     let down_f32_bytes = (num_tokens as usize)
@@ -384,6 +384,27 @@ impl Mistral5ExecView<'_> {
                 recv_only: false,
             };
             ops_comm::push_1stage_rms_norm_fp16_overwrite_res(c, &desc, stream)?;
+            &sc.d_moe_out
+        } else if (tp == 2 || tp == 4)
+            && comm.is_some_and(|c| c.has_nvlink_p2p())
+            && num_tokens > 64
+            && (num_tokens as usize).is_multiple_of(tp)
+            && (sh.moe_latent_dim & 7) == 0
+            && sh.moe_latent_dim <= 8192
+            && let Some(c) = comm
+        {
+            let desc = OnecatCommRmsNormDesc {
+                hidden_inout: sc.d_moe_out.as_mut_ptr(),
+                residual_inout: ptr::null_mut(),
+                norm_weight: moe.routed_norm.as_ptr(),
+                k16_output: ptr::null_mut(),
+                num_tokens,
+                hidden_size: sh.moe_latent_dim,
+                eps: sh.ctx.rms_eps,
+                gemma_style: false,
+                recv_only: false,
+            };
+            ops_comm::prefill_push_rs_rms_norm_ag_fp16(c, &desc, stream)?;
             &sc.d_moe_out
         } else {
             all_reduce_fp16(

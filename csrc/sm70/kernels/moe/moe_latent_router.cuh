@@ -222,16 +222,16 @@ __global__ __launch_bounds__(768, 1) void moe_latent_sigmoid_topk_plan_kernel(
 }
 
 // Fused 1-CTA 1-warp/token (512t = 16 warps) Sigmoid+Bias Top-K + 512-thread
-// SMEM Route Planner for concurrent decode/verify (M <= 32, S <= 512, E <= 512,
+// SMEM Route Planner for concurrent decode/verify (M <= 64, S <= 640, E <= 512,
 // top_k <= 16). Zero __syncthreads() in top-K loop, explicit scalar keys ->
-// regs <= 80, lmem == 0B, SMEM = 6.1 KiB.
+// regs <= 80, lmem == 0B, SMEM = 6.6 KiB.
 __global__ __launch_bounds__(512, 1) void moe_latent_sigmoid_topk_plan_mid_kernel(
     const float* __restrict__ logits_fp32,
     const float* __restrict__ router_biases, int32_t* __restrict__ out_ids,
     float* __restrict__ out_weights, int32_t* __restrict__ perm,
     int32_t* __restrict__ gids, int32_t* __restrict__ goff, int M, int E,
     int top_k, int ngroups_max, float routed_scale) {
-  __shared__ int32_t s_ids[512];
+  __shared__ int32_t s_ids[640];
   __shared__ int32_t s_cnt[512];
   __shared__ int32_t s_cur[512];
   __shared__ int32_t s_w_act[16];
@@ -321,8 +321,8 @@ __global__ __launch_bounds__(512, 1) void moe_latent_sigmoid_topk_plan_mid_kerne
   __syncthreads();
 
   const int S = M * top_k;
-  if (tid < S) {
-    const int32_t e = s_ids[tid];
+  for (int idx = tid; idx < S; idx += 512) {
+    const int32_t e = s_ids[idx];
     if (e >= 0 && e < E) {
       atomicAdd(&s_cnt[e], 1);
     }
@@ -388,11 +388,11 @@ __global__ __launch_bounds__(512, 1) void moe_latent_sigmoid_topk_plan_mid_kerne
   }
   __syncthreads();
 
-  if (tid < S) {
-    const int32_t e = s_ids[tid];
+  for (int idx = tid; idx < S; idx += 512) {
+    const int32_t e = s_ids[idx];
     if (e >= 0 && e < E) {
       const int pos = atomicAdd(&s_cur[e], 1);
-      perm[pos] = tid;
+      perm[pos] = idx;
     }
   }
 }

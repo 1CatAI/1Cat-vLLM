@@ -127,35 +127,23 @@ impl Mistral5ExecView<'_> {
                 k_bytes + w_bytes <= sc.d_idx_kw.len(),
                 "Mistral5 DSA d_idx_kw overflow"
             );
-            let out_q = DeviceMutPtr::from_buf(&sc.d_dsa_out);
-            let out_kv = DeviceMutPtr::from_buf(&sc.d_dsa_qkv);
-            let out_k = DeviceMutPtr::from_buf(&sc.d_idx_kw);
-            let out_w = DeviceMutPtr::from_buf_offset(&sc.d_idx_kw, k_bytes);
-            if f.pad_rows > 0 {
-                forward_m8_packed_split(
-                    &f.weight,
-                    args.normed_attn,
-                    &[
-                        out_q,
-                        out_kv,
-                        out_k,
-                        out_w,
-                        DeviceMutPtr::from_buf(&sc.d_update_tmp),
-                    ],
-                    &[f.q_dim, f.kv_dim, f.idx_dim, f.idx_heads, f.pad_rows],
-                    args.num_tokens,
-                    stream,
-                )?;
-            } else {
-                forward_m8_packed_split(
-                    &f.weight,
-                    args.normed_attn,
-                    &[out_q, out_kv, out_k, out_w],
-                    &[f.q_dim, f.kv_dim, f.idx_dim, f.idx_heads],
-                    args.num_tokens,
-                    stream,
-                )?;
-            }
+            let outs = [
+                DeviceMutPtr::from_buf(&sc.d_dsa_out),
+                DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
+                DeviceMutPtr::from_buf(&sc.d_idx_kw),
+                DeviceMutPtr::from_buf_offset(&sc.d_idx_kw, k_bytes),
+                DeviceMutPtr::from_buf(&sc.d_update_tmp),
+            ];
+            let dims = [f.q_dim, f.kv_dim, f.idx_dim, f.idx_heads, f.pad_rows];
+            let n_outs = if f.pad_rows > 0 { 5 } else { 4 };
+            forward_m8_packed_split(
+                &f.weight,
+                args.normed_attn,
+                &outs[..n_outs],
+                &dims[..n_outs],
+                args.num_tokens,
+                stream,
+            )?;
             (
                 false,
                 sc.d_dsa_qkv.as_ptr(),
@@ -217,36 +205,13 @@ impl Mistral5ExecView<'_> {
         };
 
         // 2. DCP-filtered MQA-1 KV cache write (FP16 / UE8M0 FP8 E4M3 / INT8).
-        let kv_desc = OnecatDcpMqaKvWriteDesc {
-            k_src_fp16: k_src_ptr,
-            v_src_fp16: v_src_ptr,
-            k_cache: args.kv_layer.k_cache.as_mut_ptr(),
-            v_cache: args.kv_layer.v_cache.as_mut_ptr(),
-            k_scales: DeviceMutPtr::from_opt_buf(args.kv_layer.k_scales.as_ref())
-                .as_typed_mut_ptr::<f32>(),
-            v_scales: DeviceMutPtr::from_opt_buf(args.kv_layer.v_scales.as_ref())
-                .as_typed_mut_ptr::<f32>(),
-            block_table: args.block_table.as_typed_ptr::<i32>(),
-            token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
-            positions: args.positions.as_typed_ptr::<i32>(),
-            num_tokens: args.num_tokens,
-            k_row_stride: kv_stride,
-            v_row_stride: kv_stride,
-            num_kv_heads: 1,
-            head_dim,
-            max_blocks_per_seq: args.max_blocks_per_seq,
-            block_size: sh.dsa_kv.block_size,
-            dcp_size: dcp as i32,
-            dcp_rank: sh.dcp_rank as i32,
-            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
-            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
-            kv_codec: args.kv_codec as i32,
-            fp8_amax_floor: 0.0,
-        };
-        ops_mla::dcp_mqa_kv_write(&kv_desc, stream)?;
+        self.write_dsa_kv(args, k_src_ptr, v_src_ptr, kv_stride, stream)?;
 
-        // 3. 4-head NoPE DSA Lightning Indexer -> d_idx_topk [T, dsa_topk] global token IDs.
-        self.run_dsa_indexer(sess, comm, args, kw_ready, mode_a_compacted, stream)?;
+        // 3. 4-head NoPE DSA Lightning Indexer -> d_idx_topk [T, dsa_topk] global token IDs
+        //    (returns `dense_causal = true` when `max_kv_len <= dsa_topk`, skipping indexer
+        //    scoring/topk/AG/merge while still populating `idx_k_cache_i8` for future tokens).
+        let dense_causal =
+            self.run_dsa_indexer(sess, comm, args, kw_ready, mode_a_compacted, stream)?;
 
         // 4. DCP Token-Sparse MQA-1 D=256 attention + optional LSE combine.
         let attn_out_src = self.run_dsa_sparse_mqa(
@@ -254,6 +219,7 @@ impl Mistral5ExecView<'_> {
             args,
             (local_q_heads, head_dim, local_q_dim),
             q_src_in_qkv,
+            dense_causal,
             dcp,
             num_tokens_u,
             ws_ptr,
@@ -302,7 +268,7 @@ impl Mistral5ExecView<'_> {
         if args.num_seqs <= 0 || args.num_tokens <= 0 {
             return Ok(());
         }
-        let (sh, sc, idx) = (self.shared, self.scratch, &args.dsa.indexer);
+        let (sh, sc) = (self.shared, self.scratch);
         let dcp = sh.dcp_size.max(1);
         ensure!(
             dcp == 1 || dcp == sh.ctx.tp_size,
@@ -311,7 +277,6 @@ impl Mistral5ExecView<'_> {
         );
         let (h, head_dim, local_q_heads) = (sh.ctx.hidden_size, sh.head_dim, sh.local_q_heads);
         let (local_q_dim, kv_dim) = (local_q_heads * head_dim, 2 * head_dim);
-        let (idx_dim, num_tokens_u) = (sh.dsa_head_dim, args.num_tokens as usize);
 
         // 1. Project only [wk; wv] (skipping wq) -> d_dsa_qkv [T, 2 * head_dim].
         gemm_fp16_nn(
@@ -326,9 +291,25 @@ impl Mistral5ExecView<'_> {
         )?;
 
         // 2. DCP-filtered MQA-1 KV cache write.
+        let v_ptr = DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr();
+        self.write_dsa_kv(args, sc.d_dsa_qkv.as_ptr(), v_ptr, kv_dim, stream)?;
+
+        // 3 & 4. Indexer K projection + LayerNorm + DCP-filtered per-64-group INT8 write.
+        self.write_dsa_indexer_k_only(sess, args, false, stream)
+    }
+
+    fn write_dsa_kv(
+        &self,
+        args: &DsaLayerArgs<'_>,
+        k_src_fp16: *const std::ffi::c_void,
+        v_src_fp16: *const std::ffi::c_void,
+        kv_stride: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = self.shared;
         let kv_desc = OnecatDcpMqaKvWriteDesc {
-            k_src_fp16: sc.d_dsa_qkv.as_ptr(),
-            v_src_fp16: DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
+            k_src_fp16,
+            v_src_fp16,
             k_cache: args.kv_layer.k_cache.as_mut_ptr(),
             v_cache: args.kv_layer.v_cache.as_mut_ptr(),
             k_scales: DeviceMutPtr::from_opt_buf(args.kv_layer.k_scales.as_ref())
@@ -339,68 +320,92 @@ impl Mistral5ExecView<'_> {
             token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
             positions: args.positions.as_typed_ptr::<i32>(),
             num_tokens: args.num_tokens,
-            k_row_stride: kv_dim,
-            v_row_stride: kv_dim,
+            k_row_stride: kv_stride,
+            v_row_stride: kv_stride,
             num_kv_heads: 1,
-            head_dim,
+            head_dim: sh.head_dim,
             max_blocks_per_seq: args.max_blocks_per_seq,
             block_size: sh.dsa_kv.block_size,
-            dcp_size: dcp as i32,
+            dcp_size: sh.dcp_size.max(1) as i32,
             dcp_rank: sh.dcp_rank as i32,
             virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
             phys_dummy_block: sh.dsa_kv.phys_dummy_block,
             kv_codec: args.kv_codec as i32,
             fp8_amax_floor: 0.0,
         };
-        ops_mla::dcp_mqa_kv_write(&kv_desc, stream)?;
+        ops_mla::dcp_mqa_kv_write(&kv_desc, stream)
+    }
 
-        // 3. Project only idx_wk (skipping wq_b & weights_proj) -> d_idx_kw [T, idx_dim].
-        let k_bytes = num_tokens_u * (idx_dim as usize) * 2;
+    fn run_dsa_indexer_prep(
+        &self,
+        args: &DsaLayerArgs<'_>,
+        weights_raw: *const std::ffi::c_void,
+        q_weights_out: *mut f32,
+        idx_heads: i32,
+        weights_scale: f32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (sh, sc, idx) = (self.shared, self.scratch, &args.dsa.indexer);
+        let prep_desc = OnecatDsaIndexerPrepDesc {
+            k_raw_fp16: sc.d_idx_kw.as_ptr(),
+            k_norm_weight_fp16: idx.k_norm_w.as_ptr(),
+            k_norm_bias_fp16: idx.k_norm_b.as_ptr(),
+            weights_raw_fp16: weights_raw,
+            k_cache_i8: args.kv_layer.idx_k_cache_i8.as_mut_ptr(),
+            k_scales_fp32: DeviceMutPtr::from_buf(&args.kv_layer.idx_k_scales_fp32)
+                .as_typed_mut_ptr::<f32>(),
+            q_weights_out_fp32: q_weights_out,
+            block_table: args.block_table.as_typed_ptr::<i32>(),
+            token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
+            positions: args.positions.as_typed_ptr::<i32>(),
+            num_tokens: args.num_tokens,
+            idx_heads,
+            max_blocks_per_seq: args.max_blocks_per_seq,
+            block_size: sh.dsa_kv.block_size,
+            dcp_size: sh.dcp_size.max(1) as i32,
+            dcp_rank: sh.dcp_rank as i32,
+            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
+            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
+            norm_eps: sh.dsa_norm_eps,
+            weights_scale,
+        };
+        ops_mla::dsa_indexer_prep_int8(&prep_desc, stream)
+    }
+
+    /// Writes only the DCP-filtered INT8 indexer K cache (used by intermediate KV-only MTP
+    /// chunks and by the exact short-context `max_kv_len <= dsa_topk` dense-causal fast path).
+    fn write_dsa_indexer_k_only(
+        &self,
+        sess: &Session,
+        args: &DsaLayerArgs<'_>,
+        k_already_in_scratch: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (sh, sc, idx) = (self.shared, self.scratch, &args.dsa.indexer);
+        let k_bytes = (args.num_tokens as usize) * (sh.dsa_head_dim as usize) * 2;
         ensure!(
             k_bytes <= sc.d_idx_kw.len(),
             "Mistral5 DSA d_idx_kw overflow: need {k_bytes} B > {} B",
             sc.d_idx_kw.len()
         );
-        gemm_fp16_nn(
-            sess,
-            args.normed_attn,
-            DevicePtr::from_buf(&idx.wk_weights_proj),
-            DeviceMutPtr::from_buf(&sc.d_idx_kw),
-            args.num_tokens,
-            idx_dim,
-            h,
-            stream,
-        )?;
-
-        // 4. Indexer K LayerNorm + DCP-filtered per-64-group symmetric INT8 write (no Q-weights).
-        let prep_desc = OnecatDsaIndexerPrepDesc {
-            k_raw_fp16: sc.d_idx_kw.as_ptr(),
-            k_norm_weight_fp16: idx.k_norm_w.as_ptr(),
-            k_norm_bias_fp16: idx.k_norm_b.as_ptr(),
-            weights_raw_fp16: ptr::null(),
-            k_cache_i8: args.kv_layer.idx_k_cache_i8.as_mut_ptr(),
-            k_scales_fp32: DeviceMutPtr::from_buf(&args.kv_layer.idx_k_scales_fp32)
-                .as_typed_mut_ptr::<f32>(),
-            q_weights_out_fp32: ptr::null_mut(),
-            block_table: args.block_table.as_typed_ptr::<i32>(),
-            token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
-            positions: args.positions.as_typed_ptr::<i32>(),
-            num_tokens: args.num_tokens,
-            idx_heads: 0,
-            max_blocks_per_seq: args.max_blocks_per_seq,
-            block_size: sh.dsa_kv.block_size,
-            dcp_size: dcp as i32,
-            dcp_rank: sh.dcp_rank as i32,
-            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
-            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
-            norm_eps: sh.dsa_norm_eps,
-            weights_scale: 0.0,
-        };
-        ops_mla::dsa_indexer_prep_int8(&prep_desc, stream)
+        if !k_already_in_scratch {
+            gemm_fp16_nn(
+                sess,
+                args.normed_attn,
+                DevicePtr::from_buf(&idx.wk_weights_proj),
+                DeviceMutPtr::from_buf(&sc.d_idx_kw),
+                args.num_tokens,
+                sh.dsa_head_dim,
+                sh.ctx.hidden_size,
+                stream,
+            )?;
+        }
+        self.run_dsa_indexer_prep(args, ptr::null(), ptr::null_mut(), 0, 0.0, stream)
     }
 
     /// Runs the 4-head NoPE DSA lightning indexer and writes `[T, dsa_topk]` global token IDs
     /// into `self.scratch.d_idx_topk`. All indexer weights are replicated across TP/DCP.
+    /// Returns `true` when `args.max_kv_len <= sh.dsa_topk` (exact dense-causal fast path).
     fn run_dsa_indexer(
         &self,
         sess: &Session,
@@ -409,7 +414,7 @@ impl Mistral5ExecView<'_> {
         kw_ready: bool,
         mode_a_compacted: &mut bool,
         stream: OnecatStream,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (sh, idx, sc) = (self.shared, &args.dsa.indexer, self.scratch);
         let (h, idx_heads, idx_dim) = (sh.ctx.hidden_size, sh.dsa_heads, sh.dsa_head_dim);
         let (topk, dcp, num_tokens_u) = (
@@ -418,6 +423,15 @@ impl Mistral5ExecView<'_> {
             args.num_tokens as usize,
         );
         let topk_u = topk as usize;
+
+        // Exact short-context fast path: when `max_kv_len <= dsa_topk`, every causal token
+        // `0..=pos` is strictly included in top-K. Populate `idx_k_cache_i8` for future
+        // long-context decode tokens, then skip q_input_norm, wq_b, weights_proj, indexer
+        // scoring, local top-K, pair AllGather, and top-K merge (0-ULP identical attention).
+        if args.max_kv_len > 0 && args.max_kv_len <= topk {
+            self.write_dsa_indexer_k_only(sess, args, kw_ready, stream)?;
+            return Ok(true);
+        }
 
         // 3a. q_input_norm (LayerNorm) + wq_b -> d_idx_q [T, idx_heads, idx_dim] FP16.
         let ln_desc = OnecatLayerNormDesc {
@@ -503,31 +517,16 @@ impl Mistral5ExecView<'_> {
         }
 
         // 3c. K LayerNorm + DCP-filtered per-64-group symmetric INT8 write + Q-weight scaling.
-        let prep_desc = OnecatDsaIndexerPrepDesc {
-            k_raw_fp16: sc.d_idx_kw.as_ptr(),
-            k_norm_weight_fp16: idx.k_norm_w.as_ptr(),
-            k_norm_bias_fp16: idx.k_norm_b.as_ptr(),
-            weights_raw_fp16: w_raw_mut.as_ptr(),
-            k_cache_i8: args.kv_layer.idx_k_cache_i8.as_mut_ptr(),
-            k_scales_fp32: DeviceMutPtr::from_buf(&args.kv_layer.idx_k_scales_fp32)
-                .as_typed_mut_ptr::<f32>(),
-            q_weights_out_fp32: DeviceMutPtr::from_buf(&sc.d_idx_q_weights)
-                .as_typed_mut_ptr::<f32>(),
-            block_table: args.block_table.as_typed_ptr::<i32>(),
-            token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
-            positions: args.positions.as_typed_ptr::<i32>(),
-            num_tokens: args.num_tokens,
+        let q_w_out = DeviceMutPtr::from_buf(&sc.d_idx_q_weights).as_typed_mut_ptr::<f32>();
+        let w_scale = ((idx_dim as f32) * (idx_heads as f32)).powf(-0.5);
+        self.run_dsa_indexer_prep(
+            args,
+            w_raw_mut.as_ptr(),
+            q_w_out,
             idx_heads,
-            max_blocks_per_seq: args.max_blocks_per_seq,
-            block_size: sh.dsa_kv.block_size,
-            dcp_size: dcp as i32,
-            dcp_rank: sh.dcp_rank as i32,
-            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
-            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
-            norm_eps: sh.dsa_norm_eps,
-            weights_scale: ((idx_dim as f32) * (idx_heads as f32)).powf(-0.5),
-        };
-        ops_mla::dsa_indexer_prep_int8(&prep_desc, stream)?;
+            w_scale,
+            stream,
+        )?;
 
         // 3d. Chunked Mode-A INT8 scoring + local Top-K (+ DCP AllGather & merge when dcp > 1).
         let block_size = sh.dsa_kv.block_size.max(1);
@@ -657,7 +656,7 @@ impl Mistral5ExecView<'_> {
             }
             row_start += rows;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Executes DCP Token-Sparse MQA-1 `D=256` attention (`q` in `self.scratch.d_dsa_out`)
@@ -669,6 +668,7 @@ impl Mistral5ExecView<'_> {
         args: &DsaLayerArgs<'_>,
         q_geom: (i32, i32, i32),
         q_src_in_qkv: bool,
+        dense_causal: bool,
         dcp: usize,
         num_tokens_u: usize,
         ws_ptr: DeviceMutPtr,
@@ -682,6 +682,11 @@ impl Mistral5ExecView<'_> {
             &sc.d_dsa_qkv
         } else {
             &sc.d_dsa_out
+        };
+        let non_q_buf = if q_src_in_qkv {
+            &sc.d_dsa_out
+        } else {
+            &sc.d_dsa_qkv
         };
         let out_chunk_b = (q_slice_elems * 2).next_multiple_of(16);
         let lse_chunk_b = (num_tokens_u * (local_q_heads as usize) * 4).next_multiple_of(16);
@@ -706,14 +711,20 @@ impl Mistral5ExecView<'_> {
             )
         } else {
             // Zero aliasing: write attention output into whichever of d_dsa_out / d_dsa_qkv does not hold Q.
-            let dst = if q_src_in_qkv {
-                sc.d_dsa_out.as_mut_ptr()
-            } else {
-                sc.d_dsa_qkv.as_mut_ptr()
-            };
-            (q_local_buf.as_ptr(), dst, ptr::null_mut(), 0, 0)
+            (
+                q_local_buf.as_ptr(),
+                non_q_buf.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+                0,
+            )
         };
 
+        let topk_ptr = if dense_causal {
+            ptr::null()
+        } else {
+            DevicePtr::from_buf(&sc.d_idx_topk).as_typed_ptr::<i32>()
+        };
         let mqa_desc = OnecatDcpTokenSparseMqaDesc {
             q: q_ptr,
             k_cache: args.kv_layer.k_cache.as_ptr(),
@@ -723,7 +734,7 @@ impl Mistral5ExecView<'_> {
             v_scales: DevicePtr::from_opt_buf(args.kv_layer.v_scales.as_ref())
                 .as_typed_ptr::<f32>(),
             block_table: args.block_table.as_typed_ptr::<i32>(),
-            topk_tokens: DevicePtr::from_buf(&sc.d_idx_topk).as_typed_ptr::<i32>(),
+            topk_tokens: topk_ptr,
             token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
             seq_lens: args.seq_lens.as_typed_ptr::<i32>(),
             query_positions: args.positions.as_typed_ptr::<i32>(),
@@ -736,7 +747,7 @@ impl Mistral5ExecView<'_> {
             num_tokens: args.num_tokens,
             max_q_len: args.max_q_len,
             top_k: sh.dsa_topk,
-            topk_stride: sh.dsa_topk,
+            topk_stride: if dense_causal { -1 } else { sh.dsa_topk },
             max_blocks_per_seq: args.max_blocks_per_seq,
             num_q_heads: local_q_heads,
             num_kv_heads: 1,
@@ -752,11 +763,7 @@ impl Mistral5ExecView<'_> {
         };
         ops_attn::attn_dcp_token_sparse_mqa(&mqa_desc, stream)?;
         if dcp == 1 {
-            return Ok(DevicePtr::from_buf(if q_src_in_qkv {
-                &sc.d_dsa_out
-            } else {
-                &sc.d_dsa_qkv
-            }));
+            return Ok(DevicePtr::from_buf(non_q_buf));
         }
 
         // Single fused NVLink AllToAll exchanging packed `[O_peer, LSE_peer]` per shard (1 RTT).
