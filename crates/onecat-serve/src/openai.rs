@@ -211,6 +211,7 @@ pub async fn chat_completions_handler(
         mrope_positions,
         mrope_position_delta,
         lora_adapter,
+        req.priority.unwrap_or(0),
         choice_specs,
     );
 
@@ -535,9 +536,11 @@ pub async fn completions_handler(
             (prompt_tokens, choice_specs)
         })
         .collect();
-    let mut handles = state
-        .engine
-        .submit_prompt_batch_with_lora(prompt_batch, lora_adapter);
+    let mut handles = state.engine.submit_prompt_batch_with_lora(
+        prompt_batch,
+        lora_adapter,
+        req.priority.unwrap_or(0),
+    );
     let req_id = format!("cmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
 

@@ -251,6 +251,7 @@ fn tekken_streaming_detokenizer_preserves_mistral_control_tags_and_split_utf8() 
         sampling: crate::request::SamplingParams::default(),
         token_mask: None,
         prefix_leader_id: None,
+        priority: 0,
         cancel: crate::request::CancellationToken::new(),
         tx,
     });

@@ -128,6 +128,7 @@ fn sleep_drains_delayed_rank1_pending_acks_without_result_collision() {
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         });
@@ -391,6 +392,7 @@ fn p0_5_coordinator_loop_rejects_unadmittable_waiting_without_spinning() {
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         });
@@ -552,6 +554,7 @@ fn p0_8_overlap_lookahead_eos_requeues_released_gdn_slots_to_next_step() {
                 },
                 token_mask: None,
                 prefix_leader_id: None,
+                priority: 0,
                 cancel: CancellationToken::new(),
                 tx,
             });

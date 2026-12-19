@@ -61,6 +61,9 @@ pub(crate) const NGRAM_PREFIX_SEED_WINDOW: usize = 16_384;
 pub(super) struct WaitingRequest {
     pub(super) req: GenerateRequest,
     pub(super) enqueued_at_cycle: u64,
+    /// First-enqueue arrival cycle, preserved across preempt / Prefill-Lane requeues; the
+    /// `--schedule-policy priority` tie-break key is `(priority, arrival_cycle)`.
+    pub(super) arrival_cycle: u64,
     pub(super) enqueued_at: Instant,
     pub(super) wait_steps: u64,
     pub(super) bypassed_by_long: bool,
@@ -105,6 +108,9 @@ pub(super) struct ActiveSequence {
     pub(super) prompt_processed: usize,
     pub(super) initial_uncached_tokens: usize,
     pub(super) admitted_at: Instant,
+    /// First-enqueue arrival cycle carried through waiting -> running -> lane transitions;
+    /// stable tie-break key for `--schedule-policy priority` ordering.
+    pub(super) arrival_cycle: u64,
     /// Timestamp of the most recent emitted output token for per-sequence Decode ITL measurement.
     pub(super) last_token_at: Option<Instant>,
     /// True logical KV length committed for this sequence (may be <= kv_pool.seq_len after MTP lookahead).
@@ -376,7 +382,7 @@ impl ContinuousScheduler {
         self
     }
 
-    /// Configures waiting-queue request ordering (`Lpm` | `Fcfs`).
+    /// Configures waiting-queue request ordering (`Lpm` | `Fcfs` | `Priority`).
     pub fn with_schedule_policy(mut self, policy: SchedulePolicy) -> Self {
         self.policy.set_schedule_policy(policy);
         self
@@ -614,6 +620,29 @@ impl ContinuousScheduler {
         self.extra_kv_blocks_needed(seq_id, start_pos, count) <= self.kv_pool.free_blocks()
     }
 
+    /// Index of the running sequence to sacrifice when KV pressure forces a preemption.
+    ///
+    /// Under `--schedule-policy priority` this is the least-precedent sequence (largest
+    /// `priority` value; latest `arrival_cycle` breaks ties). Otherwise it is the most recently
+    /// added sequence (last index). Callers must guarantee `self.running` is non-empty.
+    pub(super) fn pick_preemption_victim_idx(&self) -> usize {
+        if self.policy.schedule_policy() == SchedulePolicy::Priority && self.running.len() > 1 {
+            self.running
+                .iter()
+                .enumerate()
+                .max_by(|(ia, sa), (ib, sb)| {
+                    sa.req
+                        .priority
+                        .cmp(&sb.req.priority)
+                        .then_with(|| sa.arrival_cycle.cmp(&sb.arrival_cycle))
+                        .then_with(|| ia.cmp(ib))
+                })
+                .map_or(self.running.len() - 1, |(idx, _)| idx)
+        } else {
+            self.running.len() - 1
+        }
+    }
+
     pub(super) fn ensure_kv_slots(
         &mut self,
         seq_id: u64,
@@ -726,6 +755,7 @@ impl ContinuousScheduler {
         self.waiting.push_back(WaitingRequest {
             req,
             enqueued_at_cycle: cycle,
+            arrival_cycle: cycle,
             enqueued_at: Instant::now(),
             wait_steps: 0,
             bypassed_by_long: false,
@@ -926,13 +956,28 @@ impl ContinuousScheduler {
         }
         let mut rejected = 0usize;
         while !self.waiting.is_empty() {
-            let victim_idx = self
-                .waiting
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.wait_steps >= self.lpm_max_wait_steps)
-                .min_by_key(|(_, w)| w.enqueued_at_cycle)
-                .map_or(0, |(idx, _)| idx);
+            // Under `--schedule-policy priority` the queue head is the smallest
+            // `(priority, arrival_cycle)` entry, so that is the request actually blocking
+            // admission; LPM/FCFS keep the aged-oldest selection.
+            let victim_idx = if self.policy.schedule_policy() == SchedulePolicy::Priority {
+                self.waiting
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, wa), (_, wb)| {
+                        wa.req
+                            .priority
+                            .cmp(&wb.req.priority)
+                            .then_with(|| wa.arrival_cycle.cmp(&wb.arrival_cycle))
+                    })
+                    .map_or(0, |(idx, _)| idx)
+            } else {
+                self.waiting
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.wait_steps >= self.lpm_max_wait_steps)
+                    .min_by_key(|(_, w)| w.enqueued_at_cycle)
+                    .map_or(0, |(idx, _)| idx)
+            };
             let Some(entry) = self.waiting.remove(victim_idx) else {
                 break;
             };
@@ -1134,6 +1179,7 @@ impl ContinuousScheduler {
                 prompt_processed: plan.cached_tokens,
                 initial_uncached_tokens,
                 admitted_at: entry.enqueued_at,
+                arrival_cycle: entry.arrival_cycle,
                 last_token_at: None,
                 kv_len: plan.cached_tokens,
                 mtp_ready: false,
@@ -1214,8 +1260,8 @@ impl ContinuousScheduler {
                 }
             } else {
                 while self.running.len() > 1 {
-                    let last_idx = self.running.len() - 1;
-                    self.preempt_running_at(last_idx);
+                    let victim_idx = self.pick_preemption_victim_idx();
+                    self.preempt_running_at(victim_idx);
                     if let Some(step) = self.build_prefill_step(self.prefill_chunk) {
                         return Some(ScheduledWork::Standard(step));
                     }
@@ -1302,3 +1348,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+#[path = "priority_tests.rs"]
+mod priority_tests;

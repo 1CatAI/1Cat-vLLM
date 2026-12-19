@@ -41,6 +41,7 @@ fn make_req(
             sampling,
             token_mask,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         },

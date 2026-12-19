@@ -473,10 +473,27 @@ impl ContinuousScheduler {
     }
 
     /// Selects the next waiting queue index to admit using configured [`SchedulePolicy`]
-    /// (`Lpm` with L2 HiCache warm-hit prioritization & anti-starvation aging, or strict `Fcfs`).
+    /// (`Lpm` with L2 HiCache warm-hit prioritization & anti-starvation aging, strict `Fcfs`,
+    /// or per-request `Priority` ordering).
     pub(super) fn select_next_waiting_idx(&self) -> Option<usize> {
         if self.waiting.is_empty() {
             return None;
+        }
+
+        // Priority mode: among eligible requests (not awaiting a prefix leader, not lane-held),
+        // admit the smallest (priority, arrival_cycle); head-of-line blocking is intentional
+        // (a lower-precedence request never jumps ahead of an un-admittable higher-priority one).
+        if self.policy.schedule_policy() == SchedulePolicy::Priority {
+            return self
+                .waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    !self.is_waiting_on_prefix_leader(w)
+                        && !self.should_hold_long_waiting_for_lane(&w.req)
+                })
+                .min_by_key(|(_, w)| (w.req.priority, w.arrival_cycle))
+                .and_then(|(idx, w)| self.can_admit_request(&w.req).then_some(idx));
         }
 
         // Strict FCFS mode: preserve arrival order directly (skipping LPM & SJF reordering).

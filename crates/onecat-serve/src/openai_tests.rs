@@ -645,3 +645,68 @@ fn test_rsi0042_tokenize_chat_parity_and_stable_prefix_across_tool_choices() {
         .is_err()
     );
 }
+
+#[test]
+fn test_chat_and_completion_requests_parse_optional_priority() {
+    // Explicit integer priority is preserved (positive, zero, and negative values).
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "priority": 7
+    }))
+    .unwrap();
+    assert_eq!(chat.priority, Some(7));
+    let chat_zero: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "priority": 0
+    }))
+    .unwrap();
+    assert_eq!(chat_zero.priority, Some(0));
+    let chat_neg: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "priority": -3
+    }))
+    .unwrap();
+    assert_eq!(chat_neg.priority, Some(-3));
+
+    // Omitted priority deserializes to None; the handler default is 0.
+    let chat_omit: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4",
+        "messages": [{ "role": "user", "content": "hi" }]
+    }))
+    .unwrap();
+    assert_eq!(chat_omit.priority, None);
+    assert_eq!(chat_omit.priority.unwrap_or(0), 0);
+
+    // /v1/completions carries the same optional integer field.
+    let comp: CompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4",
+        "prompt": "hi",
+        "priority": 5
+    }))
+    .unwrap();
+    assert_eq!(comp.priority, Some(5));
+    let comp_omit: CompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4",
+        "prompt": "hi"
+    }))
+    .unwrap();
+    assert_eq!(comp_omit.priority, None);
+    assert_eq!(comp_omit.priority.unwrap_or(0), 0);
+
+    // Non-integer priority is rejected at the JSON boundary (surfaces as 400 upstream).
+    let bad_chat: Result<ChatCompletionRequest, _> = serde_json::from_value(json!({
+        "model": "qwen4",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "priority": "urgent"
+    }));
+    assert!(bad_chat.is_err());
+    let bad_comp: Result<CompletionRequest, _> = serde_json::from_value(json!({
+        "model": "qwen4",
+        "prompt": "hi",
+        "priority": 1.5
+    }));
+    assert!(bad_comp.is_err());
+}

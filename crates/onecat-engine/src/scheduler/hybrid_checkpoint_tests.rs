@@ -49,6 +49,7 @@ fn make_req(
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: cancel.clone(),
             tx,
         },

@@ -91,6 +91,7 @@ fn push_test_req(
             },
             token_mask: None,
             prefix_leader_id: None,
+            priority: 0,
             cancel: CancellationToken::new(),
             tx,
         });
@@ -99,7 +100,6 @@ fn push_test_req(
     shared.wake.notify_one();
     rx
 }
-
 fn collect_tokens(
     rx: &mut tokio_mpsc::UnboundedReceiver<crate::request::TokenOutput>,
     expected: usize,
