@@ -50,8 +50,8 @@ use onecat_weights::WeightArena;
 use tracing::info;
 
 use self::ple_prefetch::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, ple_ram_mode_is_anon,
+    prefetch_ple_row, record_already_warm, start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,

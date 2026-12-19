@@ -22,8 +22,8 @@ use super::linear::{linear_forward_fast, pack_m8_concat};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
 use super::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, ple_ram_mode_is_anon,
+    prefetch_ple_row, record_already_warm, start_ple_prefetch_if_cold,
 };
 
 // ============================================================================
@@ -108,12 +108,23 @@ pub(super) fn init_ple_state(
         .checked_mul(ple_row_dim)
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
-    let mmap = MmapReadOnly::open_random(&table_path).with_context(|| {
-        format!(
-            "failed to mmap local PLE sidecar '{}'",
-            table_path.display()
-        )
-    })?;
+    let use_anon_ram = ple_ram_mode_is_anon();
+    let t_ple = std::time::Instant::now();
+    let mmap = if use_anon_ram {
+        MmapReadOnly::open_ram_shared(&table_path).with_context(|| {
+            format!(
+                "failed to load local PLE sidecar '{}' into shared anonymous RAM",
+                table_path.display()
+            )
+        })?
+    } else {
+        MmapReadOnly::open_random(&table_path).with_context(|| {
+            format!(
+                "failed to mmap local PLE sidecar '{}'",
+                table_path.display()
+            )
+        })?
+    };
     anyhow::ensure!(
         mmap.len() == expected_bytes,
         "local PLE sidecar '{}' mapped {} bytes, expected {} bytes ({} rows x {} dim)",
@@ -124,7 +135,11 @@ pub(super) fn init_ple_state(
         ple_row_dim
     );
     if rank == 0 {
-        start_ple_prefetch_if_cold(&table_path, &mmap);
+        if use_anon_ram {
+            record_already_warm(mmap.len() as u64);
+        } else {
+            start_ple_prefetch_if_cold(&table_path, &mmap);
+        }
     }
 
     let mut multipliers = [0i64; 3];
@@ -147,14 +162,27 @@ pub(super) fn init_ple_state(
     let (_, conv_weight) = arena.get(&format!("layers.{ple_layer_idx}.ple.conv1d.weight"))?;
 
     if rank == 0 {
-        info!(
-            ple_layer_idx,
-            rows = ple_num_rows,
-            row_dim = ple_row_dim,
-            weight_scale = ws_v[0],
-            table = %table_path.display(),
-            "mapped RAM-resident PLE FP8 ngram table (0 VRAM)"
-        );
+        if mmap.is_anon_ram() {
+            info!(
+                ple_layer_idx,
+                rows = ple_num_rows,
+                row_dim = ple_row_dim,
+                weight_scale = ws_v[0],
+                gb = format_args!("{:.2}", mmap.len() as f64 / 1e9),
+                elapsed_s = format_args!("{:.3}", t_ple.elapsed().as_secs_f64()),
+                table = %table_path.display(),
+                "loaded dedicated RAM-resident PLE FP8 ngram table (0 VRAM, THP anonymous RAM, non-evictable)"
+            );
+        } else {
+            info!(
+                ple_layer_idx,
+                rows = ple_num_rows,
+                row_dim = ple_row_dim,
+                weight_scale = ws_v[0],
+                table = %table_path.display(),
+                "mapped RAM-resident PLE FP8 ngram table (0 VRAM)"
+            );
+        }
     }
 
     let (m8_kv_proj, m8_kv_ns) = if let (
