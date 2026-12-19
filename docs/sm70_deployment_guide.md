@@ -188,10 +188,12 @@ docker run --gpus all --ipc=host \
 |---|---|
 | `kv.capacity_tokens` | 全部请求共享的 GPU KV 容量，已排除保留块 |
 | `inference.prefill_yields` | 提示词尚未处理完时插入的解码轮数 |
-| `model.speculative.cost_samples_by_k` | 按草稿宽度 1 到 7 排列的耗时样本数。单次计时从派发到收齐同步回执，按整个批次计一次。掩码、缓存搬运和未发起同步的轮次不计入 |
+| `model.speculative.cost_samples_by_k` | 按草稿宽度 1 到 15 排列的耗时样本数，后缀草稿轮次不计入。单次计时从派发到收齐同步回执，按整个批次计一次。掩码、缓存搬运和未发起同步的轮次不计入 |
 | `model.speculative.cost_overrides` | 成本策略给出不同于接受率策略的宽度建议次数，含探测。实际调度还要检查上下文、KV 和状态槽 |
 
 使用 `--no-spec-dynamic` 可固定投机宽度做回归对照。普通解码请求仍可与投机请求分组轮转。固定宽度基准无法反映在线混合负载的等待时间。
+
+使用 `--spec-suffix`（`serve` 与 `bench`，默认关闭）可在一轮中所有请求都重复已有片段（自身上下文或近期输出）时，直接验证该片段的续写，跳过 DFlash2 起草。需要 `--dflash2-dir`、`--mtp-steps` 大于 0 和单机引擎。贪心输出不变；`top_k` 为 1 到 32 的采样输出分布不变，但固定种子可能得到不同文本。效果见 `/metrics` 的 `onecat_spec_suffix_*` 与 `onecat_spec_decode_rounds_by_k`，`width` 大于 `--mtp-steps` 的是宽后缀轮次。
 
 ### 生产安全参数
 

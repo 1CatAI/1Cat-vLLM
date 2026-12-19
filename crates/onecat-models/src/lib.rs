@@ -17,7 +17,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use onecat_ops::{Comm, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session};
+use onecat_ops::{
+    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+};
 use onecat_plan::{AccelerationProfile, ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_vision::RgbImage;
 use onecat_weights::WeightArena;
@@ -176,12 +178,21 @@ pub struct MtpRoundInput {
     /// When `true`, materialize exact `[num_seqs * (K + 1), local_vocab]` FP16 target verify
     /// logits into `runner.logits_ptr()` instead of running greedy-only quantized LM-head argmax.
     pub materialize_logits: bool,
+    /// Every row samples among its 32 best tokens at most, with unmodified logits. A runner may then
+    /// leave the logits out: the worker asks for [`ModelRunner::sampled_topk`] and, if it needs
+    /// them after all, for [`ModelRunner::materialize_round_logits`].
+    pub sampled_topk_only: bool,
     /// Optional per-sequence 1D M-RoPE position delta (`rope_pos = base_kv_len + delta + offset`)
     /// for multimodal speculative draft & verify rounds. Empty when all deltas are 0.
     pub rope_pos_deltas: Vec<i32>,
     /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
     /// Empty for pure-greedy rounds (zero overhead).
     pub draft_sampling: Vec<DraftSamplingSpec>,
+    /// Optional host-proposed drafts (`[num_seqs * K]`, row-major) from a model-free proposer
+    /// (suffix matcher). Empty: the runner's own drafter proposes. Only honored by runners whose
+    /// `accepts_external_drafts()` is `true`; the round's returned drafts always state which
+    /// tokens were actually verified.
+    pub external_drafts: Vec<i32>,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.
@@ -305,6 +316,27 @@ pub trait ModelRunner: Send {
     /// Device pointer to FP16 logits `[bucket_size_or_num_seqs, local_or_full_vocab]` on rank 0 (or all ranks when sharded).
     fn logits_ptr(&self) -> *const c_void;
 
+    /// Packed top-64 candidates of the last verify round's `num_rows` rows, or `Ok(false)` when the
+    /// runner cannot produce them. Only for rounds with `sampled_topk_only`.
+    fn sampled_topk(
+        &self,
+        _num_rows: i32,
+        _out_packed: DeviceMutPtr,
+        _stream: OnecatStream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Exact logits of the last verify round into `logits_ptr()`, for runners that left them out.
+    fn materialize_round_logits(
+        &self,
+        _sess: &Session,
+        _num_rows: i32,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether `lm_head.weight` is vocab-sharded across TP ranks.
     fn lm_head_is_sharded(&self) -> bool {
         false
@@ -386,6 +418,12 @@ pub trait ModelRunner: Send {
     /// Maximum batch size supported by MTP speculative decoding.
     fn mtp_max_batch(&self) -> usize {
         0
+    }
+
+    /// Whether speculative rounds can verify `MtpRoundInput::external_drafts` in place of
+    /// this runner's own drafter (skipping the draft forward without desyncing drafter state).
+    fn accepts_external_drafts(&self) -> bool {
+        false
     }
 
     /// Discrete speculative draft widths (`k`, sorted descending starting with `mtp_steps()`)

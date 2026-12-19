@@ -160,13 +160,15 @@ impl Qwen4MoeRank {
         let (k1, pos_ptr, slot_ptr) = {
             let df = self.dflash2_ref()?;
             (
-                active_k.clamp(1, df.shared.steps) + 1,
+                active_k.clamp(1, df.shared.steps.max(crate::blocks::GDN_VERIFY_TMAX - 1)) + 1,
                 df.ver_slot_ptr(1),
                 df.sync_slots(),
             )
         };
         let num_tokens = (bucket_size * k1) as i32;
-        self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
+        // Stage 2: a verify sync (k1 <= GDN_VERIFY_TMAX) takes the decode/verify ctx kernels.
+        let class_q = (k1 as i32).min(8);
+        self.populate_dflash2_context_kv(sess, num_tokens, class_q, pos_ptr, slot_ptr, stream)
     }
 
     pub(super) fn mtp_prefill_sync_impl(
@@ -234,7 +236,11 @@ impl Qwen4MoeRank {
             return Ok(());
         }
         let max_k = df.shared.steps;
-        let verified_k = df.last_verify_k.clamp(1, max_k);
+        // Stage 2 (wide verification): a suffix round may have verified beyond the drafter's
+        // depth; sync exactly the verified width (graph keys keep `steps` as their 4th part).
+        let verified_k = df
+            .last_verify_k
+            .clamp(1, max_k.max(crate::blocks::GDN_VERIFY_TMAX - 1));
         let eff_b = df.last_verify_eff_b.max(actual_b);
         let k1 = verified_k + 1;
         let num_tokens = (eff_b * k1) as i32;
@@ -250,7 +256,9 @@ impl Qwen4MoeRank {
             graph_cache.launch(sync_key, stream)?;
             return Ok(());
         }
-        self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
+        // Stage 2: a verify sync (k1 <= GDN_VERIFY_TMAX) takes the decode/verify ctx kernels.
+        let class_q = (k1 as i32).min(8);
+        self.populate_dflash2_context_kv(sess, num_tokens, class_q, pos_ptr, slot_ptr, stream)
     }
 
     /// Commits GDN verify accept, skips GPU launch if `MTP_SYNC_GRAPH` was already overlapped

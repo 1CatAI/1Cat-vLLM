@@ -14,8 +14,7 @@ use rayon::prelude::*;
 use super::engram_peer::EngramRamPool;
 use super::types::DSV41_ENGRAM_ROW_BYTES;
 
-pub(super) const DSV41_ENGRAM_CACHE_BITS: usize = 20;
-pub(super) const DSV41_ENGRAM_CACHE_SIZE: usize = 1 << DSV41_ENGRAM_CACHE_BITS;
+pub(crate) const DSV41_ENGRAM_CACHE_BITS: usize = 20;
 
 /// Locate Engram sidecars shipped with the pack or model (or their `engram/`
 /// subdirectories), with an optional `ONECAT_ENGRAM_DIR` fallback.
@@ -72,7 +71,7 @@ pub(super) fn engram_paths(
     ))
 }
 
-pub(super) fn open_engram_rows(path: &Path, layer: usize, rows: u64) -> Result<(Arc<File>, i32)> {
+pub(crate) fn open_engram_rows(path: &Path, layer: usize, rows: u64) -> Result<(Arc<File>, i32)> {
     let metadata = path.with_extension("json");
     let raw = std::fs::read(&metadata)
         .with_context(|| format!("missing Engram row metadata {}", metadata.display()))?;
@@ -99,10 +98,10 @@ pub(super) fn open_engram_rows(path: &Path, layer: usize, rows: u64) -> Result<(
 
 // Keep the CPU pool local to the stage. Each batch borrows its own buffers
 // until all reads finish, including when another batch is submitted concurrently.
-pub(super) struct EngramPreadPool(rayon::ThreadPool);
+pub(crate) struct EngramPreadPool(rayon::ThreadPool);
 
 impl EngramPreadPool {
-    pub(super) fn new(n_threads: usize) -> Result<Self> {
+    pub(crate) fn new(n_threads: usize) -> Result<Self> {
         Ok(Self(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(n_threads)
@@ -111,11 +110,11 @@ impl EngramPreadPool {
         ))
     }
 
-    pub(super) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+    pub(crate) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         self.0.spawn(job);
     }
 
-    pub(super) fn read_rows(&self, file: &File, row_ids: &[u64], raw: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_rows(&self, file: &File, row_ids: &[u64], raw: &mut [u8]) -> Result<()> {
         let read = |(dst, &id): (&mut [u8], &u64)| {
             file.read_exact_at(dst, id * DSV41_ENGRAM_ROW_BYTES as u64)
         };
@@ -134,27 +133,40 @@ impl EngramPreadPool {
     }
 }
 
-pub(super) struct EngramRowRamCache {
+pub(crate) struct EngramRowRamCache {
+    shift: u32,
     keys: Vec<u64>,
-    data: Vec<u8>, // [DSV41_ENGRAM_CACHE_SIZE * DSV41_ENGRAM_ROW_BYTES]
+    data: Vec<u8>, // [(1 << bits) * DSV41_ENGRAM_ROW_BYTES]
 }
 
 impl EngramRowRamCache {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        let bits = std::env::var("ONECAT_ENGRAM_CACHE_BITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|b| b.clamp(16, 25))
+            .unwrap_or(DSV41_ENGRAM_CACHE_BITS);
+        Self::with_bits(bits)
+    }
+
+    pub(crate) fn with_bits(bits: usize) -> Self {
+        let bits = bits.clamp(8, 25);
+        let size = 1usize << bits;
         Self {
-            keys: vec![u64::MAX; DSV41_ENGRAM_CACHE_SIZE],
-            data: vec![0u8; DSV41_ENGRAM_CACHE_SIZE * DSV41_ENGRAM_ROW_BYTES],
+            shift: (64 - bits) as u32,
+            keys: vec![u64::MAX; size],
+            data: vec![0u8; size * DSV41_ENGRAM_ROW_BYTES],
         }
     }
 
     #[inline]
-    fn slot(row_id: u64) -> usize {
-        (row_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - DSV41_ENGRAM_CACHE_BITS)) as usize
+    fn slot(&self, row_id: u64) -> usize {
+        (row_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
     #[inline]
-    pub(super) fn get(&self, row_id: u64) -> Option<&[u8]> {
-        let s = Self::slot(row_id);
+    pub(crate) fn get(&self, row_id: u64) -> Option<&[u8]> {
+        let s = self.slot(row_id);
         if self.keys[s] == row_id {
             let off = s * DSV41_ENGRAM_ROW_BYTES;
             Some(&self.data[off..off + DSV41_ENGRAM_ROW_BYTES])
@@ -164,15 +176,15 @@ impl EngramRowRamCache {
     }
 
     #[inline]
-    pub(super) fn put(&mut self, row_id: u64, bytes: &[u8]) {
-        let s = Self::slot(row_id);
+    pub(crate) fn put(&mut self, row_id: u64, bytes: &[u8]) {
+        let s = self.slot(row_id);
         self.keys[s] = row_id;
         let off = s * DSV41_ENGRAM_ROW_BYTES;
         self.data[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(bytes);
     }
 }
 
-pub(super) fn fill_engram_rows_cached(
+pub(crate) fn fill_engram_rows_cached(
     pread_pool: &EngramPreadPool,
     ram_cache_mu: &Mutex<EngramRowRamCache>,
     ram_pool: &EngramRamPool,

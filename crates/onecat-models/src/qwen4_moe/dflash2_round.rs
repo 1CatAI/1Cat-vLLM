@@ -36,30 +36,56 @@ impl Qwen4MoeRank {
         let has_rope_delta = round.rope_pos_deltas.iter().any(|&d| d != 0);
         self.has_rope_pos_delta = has_rope_delta;
         let actual_b = round.num_seqs as usize;
+        // Stage 2 (wide verification): host-proposed (suffix) drafts may verify up to the fused
+        // GDN ceiling even when the model drafter is shallower; model-drafted rounds stay at
+        // the drafter's own step count.
+        let ext_candidate = !round.external_drafts.is_empty();
         let (k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key) = {
             let df = self.dflash2_ref()?;
-            let max_k = df.shared.steps;
+            let max_k = if ext_candidate {
+                df.shared.steps.max(crate::blocks::GDN_VERIFY_TMAX - 1)
+            } else {
+                df.shared.steps
+            };
             let k = (round.mtp_steps as usize).clamp(1, max_k);
             let k1 = k + 1;
             let use_graph = !has_rope_delta
                 && bucket_size.is_some_and(|b| {
                     b <= df.shared.max_batch
-                        && graph_cache.has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k))
-                        && graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k))
+                        && (ext_candidate
+                            || graph_cache.has(spec_graph_key(
+                                MTP_DRAFT_GRAPH_BASE,
+                                b,
+                                k,
+                                df.shared.steps,
+                            )))
+                        && graph_cache.has(spec_graph_key(
+                            MTP_VERIFY_GRAPH_BASE,
+                            b,
+                            k,
+                            df.shared.steps,
+                        ))
                 });
             let eff_b = if use_graph {
                 bucket_size.unwrap_or(actual_b)
             } else {
                 actual_b
             };
-            let draft_key = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k);
-            let verify_key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k);
-            let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
-            let sub_key = spec_graph_key(0, eff_b, k, max_k) as usize;
+            // Graph keys keep `df.shared.steps` as their fourth component on both the capture
+            // and the execute side (the engine captures with `runner.mtp_steps()`), so wide
+            // suffix rounds find their graphs regardless of the clamped width above.
+            let draft_key = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, df.shared.steps);
+            let verify_key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, df.shared.steps);
+            let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, df.shared.steps);
+            let sub_key = spec_graph_key(0, eff_b, k, df.shared.steps) as usize;
             (
                 k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key,
             )
         };
+        // Host-proposed drafts replace MTP_DRAFT. DFlash2 context KV is still refreshed by
+        // MTP_SYNC from this round's verify taps, so skipping the draft is lossless.
+        // A malformed batch falls back to DFlash2's own drafts; the returned drafts say which ran.
+        let use_ext = ext_candidate && round.external_drafts.len() == actual_b * k;
 
         let dummy_kv = self.shared.kv_arena.dummy_block;
         let block_size_i32 = self.shared.kv_arena.block_size;
@@ -235,7 +261,11 @@ impl Qwen4MoeRank {
             let copy_stream = sess.copy_stream();
             self.dflash2_ref()?.ver_meta_safe_ev.record(stream)?;
             self.spec_timer.mark_start(sess, stream)?;
-            graph_cache.launch(draft_key, stream)?;
+            if use_ext {
+                self.upload_external_drafts(round, actual_b, eff_b, k, stream)?;
+            } else {
+                graph_cache.launch(draft_key, stream)?;
+            }
             self.spec_timer.mark_after_draft(stream)?;
             self.dflash2_ref()?.draft_ids_ready_ev.record(stream)?;
 
@@ -306,22 +336,40 @@ impl Qwen4MoeRank {
             } else {
                 ops_mem::stream_sync(copy_stream)?;
             }
+            if let (Some(df), Some(fe), Some(fe_scratch)) = (
+                self.dflash2.as_ref(),
+                self.shared.foreign_engram.as_deref(),
+                self.foreign_engram_scratch.as_mut(),
+            ) {
+                fe.prepare_split_verify_rows(
+                    fe_scratch,
+                    &round.last_accepted_tokens[..actual_b],
+                    &df.h_draft_ids[..actual_b * k],
+                    &df.h_ver_meta_slab[7 * s..7 * s + eff_b],
+                    &df.h_ver_meta_slab[11 * s..11 * s + total],
+                    actual_b,
+                    eff_b,
+                    k,
+                    copy_stream,
+                )?;
+            }
 
             if let Some(ref ple_scratch) = self.ple_scratch
                 && ple_scratch.pending_async_wait.replace(false)
             {
                 ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
             }
+            if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+                fe_scratch.wait_all_pending(stream)?;
+            }
             let df = self.dflash2_ref()?;
             if round.materialize_logits {
                 if use_short_graph && df.short_verify_l1_39_logit_graphs.has_bucket(sub_key) {
                     df.short_verify_l1_39_logit_graphs
                         .launch_bucket(sub_key, stream)?;
-                    verify_lm_head_done = true;
                 } else if df.long_verify_l1_39_logit_graphs.has_bucket(sub_key) {
                     df.long_verify_l1_39_logit_graphs
                         .launch_bucket(sub_key, stream)?;
-                    verify_lm_head_done = true;
                 } else if use_short_graph && df.short_verify_l1_39_graphs.has_bucket(sub_key) {
                     df.short_verify_l1_39_graphs
                         .launch_bucket(sub_key, stream)?;
@@ -339,7 +387,10 @@ impl Qwen4MoeRank {
             }
         } else {
             self.spec_timer.mark_start(sess, stream)?;
-            if use_graph {
+            if use_ext {
+                // Drafts are already on the host; the device copy keeps every verify path consistent.
+                self.upload_external_drafts(round, actual_b, eff_b, k, stream)?;
+            } else if use_graph {
                 graph_cache.launch(draft_key, stream)?;
             } else {
                 self.forward_dflash2_draft_inner(
@@ -355,7 +406,7 @@ impl Qwen4MoeRank {
             self.spec_timer.mark_after_draft(stream)?;
 
             // Read drafted tokens to host (needed for PLE ngram lookup + return value)
-            {
+            if !use_ext {
                 let df = self.dflash2_mut()?;
                 df.d_draft_out_ids
                     .copy_to_host_slice(&mut df.h_draft_ids[..eff_b * k], stream)?;
@@ -403,6 +454,28 @@ impl Qwen4MoeRank {
                         ple_async,
                     )?;
                 }
+                if let (Some(fe), Some(fe_scratch)) = (
+                    self.shared.foreign_engram.as_deref(),
+                    self.foreign_engram_scratch.as_mut(),
+                ) {
+                    let (fe_stream, fe_async) = if use_graph {
+                        (stream, false)
+                    } else {
+                        (sess.copy_stream(), true)
+                    };
+                    fe.prepare_batch_rows(
+                        fe_scratch,
+                        &df.h_ver_meta_slab[0..total],
+                        &df.h_ver_meta_slab[6 * s..6 * s + eff_b + 1],
+                        &df.h_ver_meta_slab[7 * s..7 * s + eff_b],
+                        Some(&df.h_ver_meta_slab[11 * s..11 * s + total]),
+                        eff_b,
+                        total,
+                        stream,
+                        fe_stream,
+                        fe_async,
+                    )?;
+                }
 
                 let slab_slots = df.verify_slots(has_rope_delta);
                 df.d_ver_meta_slab
@@ -421,6 +494,9 @@ impl Qwen4MoeRank {
                 {
                     ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
                 }
+                if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+                    fe_scratch.wait_all_pending(stream)?;
+                }
                 self.dflash2_ref()?
                     .short_verify_graphs
                     .launch_bucket(sub_key, stream)?;
@@ -430,6 +506,9 @@ impl Qwen4MoeRank {
                     && ple_scratch.pending_async_wait.replace(false)
                 {
                     ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
+                }
+                if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+                    fe_scratch.wait_all_pending(stream)?;
                 }
                 graph_cache.launch(verify_key, stream)?;
             } else {
@@ -454,7 +533,7 @@ impl Qwen4MoeRank {
         // 5. Target Verify LM Head: exact FP16 logits for non-greedy rejection sampling OR
         //    lossless QPN4/QPN8-certify + P2P-LL top1x for pure greedy (captured inside verify_l1_39_graphs!).
         if round.materialize_logits {
-            if !verify_lm_head_done {
+            if !verify_lm_head_done && !round.sampled_topk_only {
                 self.lm_head.project_logits_only(
                     sess,
                     DevicePtr::from_buf(&self.scratch.d_hidden),
@@ -513,7 +592,8 @@ impl Qwen4MoeRank {
             self.populate_dflash2_context_kv(
                 sess,
                 (eff_b * k1) as i32,
-                k1 as i32,
+                // Stage 2: verify syncs classify as decode/verify (see `Qwen4ExecView::path_q`).
+                (k1 as i32).min(8),
                 pos_ptr,
                 slot_ptr,
                 stream,
@@ -545,6 +625,32 @@ impl Qwen4MoeRank {
         };
         Ok((out_drafts, out_verify))
     }
+
+    /// Writes host-proposed drafts (`round.external_drafts`, `[actual_b * k]`) where MTP_DRAFT
+    /// leaves its argmax: `h_draft_ids` (host verify meta, PLE/Engram prep, returned drafts) and
+    /// `d_draft_out_ids` (scattered by the split verify Layer-0 graph). Padded rows get token 0.
+    fn upload_external_drafts(
+        &mut self,
+        round: &MtpRoundInput,
+        actual_b: usize,
+        eff_b: usize,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let df = self.dflash2_mut()?;
+        let (live, total) = (actual_b * k, eff_b * k);
+        anyhow::ensure!(
+            round.external_drafts.len() == live && total <= df.h_draft_ids.len(),
+            "external drafts: {} tokens for {actual_b}x{k} (buffer {})",
+            round.external_drafts.len(),
+            df.h_draft_ids.len()
+        );
+        df.h_draft_ids[..live].copy_from_slice(&round.external_drafts);
+        df.h_draft_ids[live..total].fill(0);
+        df.d_draft_out_ids
+            .copy_from_host_slice(&df.h_draft_ids[..total], stream)?;
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -563,8 +669,10 @@ fn fill_verify_meta_slab(
     let dummy_gdn_slot = gdn_pool.dummy_slot;
     let phys_dummy_gdn_slot = gdn_pool.phys_dummy_slot;
     gdn_pool.begin_verify_round_shared(k1);
-    let use_gdn_replay =
-        gdn_pool.verify_replay_enabled() && eff_b <= df.shared.max_batch && k1 <= 8;
+    // Stage 2 (wide verification): the fused replay kernel handles rounds up to GDN_VERIFY_TMAX.
+    let use_gdn_replay = gdn_pool.verify_replay_enabled()
+        && eff_b <= df.shared.max_batch
+        && k1 <= crate::blocks::GDN_VERIFY_TMAX;
     let s = df.meta_slot_elems;
 
     for i in 0..actual_b {

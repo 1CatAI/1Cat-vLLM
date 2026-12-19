@@ -68,6 +68,12 @@ void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
 bool is_nvlink_disabled_by_env() noexcept;
 
+// Whether `device_id` can read and write `peer` directly, over NVLink or PCIe.
+// The P2P collectives only load and store peer memory (their atomics stay on
+// local counters), so PCIe peers without native atomics qualify. Comm init
+// still verifies every link with a live write/readback before using it.
+bool has_direct_peer_access(int32_t device_id, int32_t peer) noexcept;
+
 // RAII device switcher so multi-GPU calls on one host thread never leak device
 // state.
 struct ScopedDevice {

@@ -17,6 +17,7 @@ use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Onecat
 use crate::blocks::{DcpAttentionState, StepDeviceStaging, StepStagingConfig};
 use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
 
+use super::foreign_engram::ForeignEngramScratch;
 use super::mtp_weights::Qwen4LaneMtpScratch;
 use super::shared::{Qwen4ExecView, Qwen4Scratch, Qwen4Shared};
 use super::types::{PleScratch, Qwen4DFlash2CtxScratch, TargetStepPtrs};
@@ -69,6 +70,7 @@ pub(super) struct Qwen4PrefillLaneRunner {
     d_embed_local_ids: Option<DeviceBuffer>,
     lane_hc_peer_pool: OnceLock<Option<HcPeerPool>>,
     ple_scratch: Option<PleScratch>,
+    foreign_engram_scratch: Option<ForeignEngramScratch>,
     df_scratch: Option<Qwen4DFlash2CtxScratch>,
     mtp_scratch: Option<Qwen4LaneMtpScratch>,
 
@@ -170,6 +172,18 @@ impl Qwen4PrefillLaneRunner {
             None
         };
 
+        let foreign_engram_scratch = if let Some(ref fe) = shared.foreign_engram {
+            Some(ForeignEngramScratch::alloc(
+                lane_sess,
+                fe.layers.len(),
+                shared.hyper_dim,
+                alloc_tokens,
+                stream,
+            )?)
+        } else {
+            None
+        };
+
         let df_scratch = match shared.dflash2.as_deref() {
             Some(df) => Some(Qwen4DFlash2CtxScratch::alloc(
                 lane_sess,
@@ -208,6 +222,7 @@ impl Qwen4PrefillLaneRunner {
             d_embed_local_ids,
             lane_hc_peer_pool: OnceLock::new(),
             ple_scratch,
+            foreign_engram_scratch,
             df_scratch,
             mtp_scratch,
             d_seq_lens_cblocks,
@@ -236,9 +251,11 @@ impl Qwen4PrefillLaneRunner {
             d_embed_local_ids: self.d_embed_local_ids.as_ref(),
             hc_peer_pool: &self.lane_hc_peer_pool,
             ple_scratch: self.ple_scratch.as_ref(),
+            foreign_engram_scratch: self.foreign_engram_scratch.as_ref(),
             df_aux_taps: self.df_scratch.as_ref().map(|s| s.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: false,
             sp_hc_graph_safe: false,
+            spec_verify_class: false,
         }
     }
 }
@@ -321,6 +338,23 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
         {
             ple.prepare_batch_embeddings(
                 ple_scratch,
+                &step.token_ids,
+                &step.query_start_loc,
+                &step.state_slots,
+                None,
+                num_seqs,
+                num_tokens,
+                stream,
+                sess.copy_stream(),
+                true,
+            )?;
+        }
+        if let (Some(fe), Some(fe_scratch)) = (
+            self.shared.foreign_engram.as_deref(),
+            self.foreign_engram_scratch.as_mut(),
+        ) {
+            fe.prepare_batch_rows(
+                fe_scratch,
                 &step.token_ids,
                 &step.query_start_loc,
                 &step.state_slots,

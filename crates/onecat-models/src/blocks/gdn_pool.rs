@@ -22,7 +22,7 @@ mod gdn_pool_replay;
 #[path = "gdn_slot_map.rs"]
 mod gdn_slot_map;
 pub use gdn_slot_map::{
-    GdnReplayTracker, GdnSlotMapper, compute_dynamic_prefix_gdn_slots,
+    GDN_VERIFY_TMAX, GdnReplayTracker, GdnSlotMapper, compute_dynamic_prefix_gdn_slots,
     compute_dynamic_prefix_gdn_slots_with_kv_floor, compute_prefix_gdn_slots,
     verify_replay_dims_eligible,
 };

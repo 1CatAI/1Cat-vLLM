@@ -27,6 +27,7 @@ use self::shortlist::try_gather_shortlist;
 pub(crate) use self::shortlist::{Shortlist, covers_nucleus_for, shortlist_for};
 #[cfg(test)]
 mod tests;
+mod topk_only;
 
 use self::spec::upload_staged_row_params;
 #[allow(unused_imports)]
@@ -34,6 +35,7 @@ pub(in crate::engine) use self::spec::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
 };
 pub(crate) use self::spec::{full_vocab_chunks, match_spec_samples};
+pub(in crate::engine) use self::topk_only::execute_sampled_topk_rejection;
 
 pub(in crate::engine) const SPARSE_TOPK_K: usize = SPARSE_TOPK_MAX_K;
 pub(in crate::engine) const SPARSE_TOPK_PACK_STRIDE: usize =

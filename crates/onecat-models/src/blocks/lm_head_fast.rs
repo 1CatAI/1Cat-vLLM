@@ -606,6 +606,49 @@ impl UnifiedLmHead {
         Ok(false)
     }
 
+    /// Writes each row's packed top-64 for sampling into `out_packed` without full FP16 logits
+    /// (`self.d_logits` holds the INT4 ones afterwards). `Ok(false)`: not available for this head
+    /// or row count, nothing was launched.
+    pub fn project_sampled_topk(
+        &self,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        out_packed: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let parts = if num_rows <= 8 { 10 } else { 5 };
+        if !self.vocab_owned()
+            || !(1..=32).contains(&num_rows)
+            || self.vocab_local < 65_536
+            || self.vocab_local % (parts * 8) != 0
+            || self.hidden_size % 256 != 0
+            || self.hidden_size > 4096
+        {
+            return Ok(false);
+        }
+        let (Some(pw4), Some(fp16_ptr)) = (self.qpn4_draft.as_ref(), self.weight.as_fp16_ptr())
+        else {
+            return Ok(false);
+        };
+        ops_lm_head::lm_head_int4_qpn4_sampled_topk_sm70(
+            &OnecatLmHeadQpnDesc {
+                input: lm_input.as_ptr(),
+                codes: pw4.codes.as_ptr(),
+                scales_f16: pw4.scales_f16.as_ptr(),
+                fp16_weight: fp16_ptr.as_ptr(),
+                m: num_rows,
+                n: self.vocab_local,
+                k: self.hidden_size,
+                vocab_offset: self.vocab_offset,
+                ..Default::default()
+            },
+            DeviceMutPtr::from_buf(&self.d_logits),
+            out_packed,
+            stream,
+        )?;
+        Ok(true)
+    }
+
     /// Projects `[num_rows, hidden_size]` into `self.d_logits` using prepacked INT8-QPN8 HMMA884
     /// (47 dB SQNR, 2x smaller HBM traffic for speculative draft logits), falling back to exact
     /// FP16 `project_logits_only` when QPN8 is unavailable or `num_rows > 512`.

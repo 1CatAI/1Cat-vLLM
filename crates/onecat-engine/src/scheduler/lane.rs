@@ -18,6 +18,10 @@ use super::vision_prefix::{
 };
 use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
 
+/// Smallest production lane chunk: keeps lane chunks away from decode-only global `__device__` BSS
+/// kernels and aligned to 4/block_size for TP4 SP-HC & checkpoints.
+pub(super) const MIN_LANE_CHUNK_TOKENS: usize = 129;
+
 /// One long-prompt request admitted into `WaitingForLane` with disjoint pre-allocated KV blocks,
 /// a logical GDN slot, and an optional MTP slot until `[0 .. target_lane_tokens)` finish on lane.
 pub(super) struct LaneJob {
@@ -103,6 +107,7 @@ impl ContinuousScheduler {
             enqueued_at: Instant::now(),
             wait_steps: self.lpm_max_wait_steps,
             bypassed_by_long: false,
+            shared_hold: None,
             preempted_generated_tokens: job.preempted_generated_tokens,
         });
     }
@@ -368,6 +373,12 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
             return 0;
         };
+        self.refresh_shared_prefill_holds();
+        // Multi-long burst coalescing (both simultaneous and staggered >= 4 long prompts with no
+        // active decoders and no waiting short prompts to protect): drain idle lane jobs into
+        // `running` and keep the burst on the 80-SM Main Path instead of splitting 4+4 across
+        // Main Path and the Restricted Lane. Small long arrivals (`1..3`), any waiting short
+        // prompt, or any active decode sequence still offload immediately (Mini-PD).
         if self.lane.jobs.iter().all(|j| j.computed_tokens == 0)
             && self.is_long_burst_coalesce_ready(plan.min_prompt_tokens)
         {
@@ -460,7 +471,17 @@ impl ContinuousScheduler {
                     entry.req.tx.clone(),
                 )
             });
-            let target_lane_tokens = self.target_lane_tokens_for(prompt_len, pfx.cached_tokens);
+            // On Hybrid GDN models, stop the Prefill Lane at the final block-aligned replay
+            // boundary `((prompt_len - 1) / bs) * bs` so the last lane chunk lands directly on
+            // that checkpoint target (saving the full recurrent prefix snapshot while keeping
+            // every lane chunk >= MIN_LANE_CHUNK_TOKENS), leaving only 1..=bs tail tokens for
+            // Main Path handoff. Pure-attention models keep `prompt_len - 1`.
+            let target_lane_tokens = self.target_lane_tokens_for(
+                prompt_len,
+                pfx.cached_tokens,
+                &pfx.checkpoint_targets,
+                &pfx.periodic_checkpoints,
+            );
             let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
@@ -480,6 +501,7 @@ impl ContinuousScheduler {
                 in_flight: false,
             });
             admitted += 1;
+            self.refresh_shared_prefill_holds();
         }
         admitted
     }
@@ -500,7 +522,8 @@ impl ContinuousScheduler {
             let (seq_id, start, end) = {
                 let j = &self.lane.jobs[chosen_idx];
                 let start = j.computed_tokens;
-                const MIN_LANE_CHUNK_TOKENS: usize = 129;
+                // Balance the penultimate lane chunk when a tiny tail (`< 129` tokens) would
+                // remain (see `MIN_LANE_CHUNK_TOKENS`).
                 let mut cap = j.target_lane_tokens;
                 if let Some(ref hc) = self.hybrid_cache {
                     for &target in &j.checkpoint_targets {
@@ -771,15 +794,31 @@ impl ContinuousScheduler {
     // Symmetric Main-Path -> Mini-PD Prefill Lane Demotion & Wave Coalescing
     // =========================================================================
 
-    #[inline]
-    fn target_lane_tokens_for(&self, prompt_len: usize, computed: usize) -> usize {
+    /// Where the lane hands a prompt over to the Main Path: the replay boundary, or a shared-prefix
+    /// fork less than one lane chunk before it. The lane cannot run the short piece between both,
+    /// so it would skip the fork checkpoint; the Main Path has no minimum and finishes the rest.
+    pub(super) fn target_lane_tokens_for(
+        &self,
+        prompt_len: usize,
+        computed: usize,
+        targets: &[usize],
+        periodic: &[usize],
+    ) -> usize {
         let bs = self.kv_pool.block_size().max(1);
         let replay_end = ((prompt_len.saturating_sub(1)) / bs) * bs;
-        if self.hybrid_cache.is_some() && replay_end > computed {
-            replay_end
-        } else {
-            prompt_len.saturating_sub(1)
+        if self.hybrid_cache.is_none() || replay_end <= computed {
+            return prompt_len.saturating_sub(1);
         }
+        targets
+            .iter()
+            .copied()
+            .find(|&t| {
+                t < replay_end
+                    && replay_end - t < MIN_LANE_CHUNK_TOKENS
+                    && t >= computed.saturating_add(MIN_LANE_CHUNK_TOKENS)
+                    && periodic.binary_search(&t).is_err()
+            })
+            .unwrap_or(replay_end)
     }
 
     #[inline]
@@ -801,7 +840,12 @@ impl ContinuousScheduler {
         if prompt_len < 2 || !plan.should_offload(prompt_len) {
             return false;
         }
-        let target = self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
+        let target = self.target_lane_tokens_for(
+            prompt_len,
+            seq.prompt_processed,
+            &seq.checkpoint_targets,
+            &seq.periodic_checkpoints,
+        );
         let remaining_lane = target.saturating_sub(seq.prompt_processed);
         remaining_lane >= plan.min_prompt_tokens
     }
@@ -942,8 +986,12 @@ impl ContinuousScheduler {
                     && (!self.kv_pool.has_hicache() || extra_blocks <= non_evictable_free);
                 if kv_ok && self.ensure_kv_slots(seq_id, start, need_tokens).is_ok() {
                     let seq = self.running.remove(idx);
-                    let target_lane_tokens =
-                        self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
+                    let target_lane_tokens = self.target_lane_tokens_for(
+                        prompt_len,
+                        seq.prompt_processed,
+                        &seq.checkpoint_targets,
+                        &seq.periodic_checkpoints,
+                    );
                     self.lane.jobs.push(LaneJob {
                         req: seq.req,
                         gdn_slot: seq.gdn_slot,

@@ -230,6 +230,11 @@ pub(crate) fn build_speculative_status(
             "rounds_by_k": st.spec.rounds_by_k,
             "regular_decode_steps": st.spec.regular_decode_steps,
             "regular_decode_tokens": st.spec.regular_decode_tokens,
+            // Share of the totals above verified from model-free suffix drafts (`--spec-suffix`).
+            "suffix_rounds": st.spec.suffix.seq_rounds,
+            "suffix_draft_proposed": st.spec.suffix.draft_proposed,
+            "suffix_draft_accepted": st.spec.suffix.draft_accepted,
+            "suffix_accept_rate": st.spec.suffix.accept_rate(),
         })
     })
 }

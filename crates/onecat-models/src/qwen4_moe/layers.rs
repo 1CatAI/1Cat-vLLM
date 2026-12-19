@@ -14,6 +14,7 @@ use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
 use super::Qwen4MoeRank;
 use super::shared::{Qwen4ExecView, qwen4_allow_hc_1hop_tp4};
+use super::sp_hc::tp4_sp_hc_dims_eligible;
 use super::types::{HcWeights, Qwen4AttnBlock, TargetStepPtrs};
 
 impl Qwen4ExecView<'_> {
@@ -42,7 +43,7 @@ impl Qwen4ExecView<'_> {
         // Gate 1-hop TP4 HCX (`p2p_ll`) strictly to decode / speculative verify (`max_q_len <= 8`)
         // so Main Path prefill (`M <= 512`) matches both larger prefill chunks (`M > 512`) and
         // `PrefillLane` (`p2p_ll == None`) bit-for-bit at pre-SP layers (RSI-0092).
-        let p2p_ll = if qwen4_allow_hc_1hop_tp4(max_q_len) {
+        let p2p_ll = if qwen4_allow_hc_1hop_tp4(self.path_q(max_q_len)) {
             p2p_ll
         } else {
             None
@@ -119,6 +120,9 @@ impl Qwen4ExecView<'_> {
                 {
                     ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
                 }
+                if let Some(fe_scratch) = self.foreign_engram_scratch {
+                    fe_scratch.wait_all_pending(stream)?;
+                }
                 return Ok(false);
             }
             // Layer-1 PLE runs BEFORE Layer 1's attn_hyper_connection.mix!
@@ -129,6 +133,31 @@ impl Qwen4ExecView<'_> {
                     sess,
                     ple,
                     ple_scratch,
+                    num_seqs,
+                    num_tokens,
+                    max_q_len,
+                    ptrs.state_slots,
+                    ptrs.out_state_slots,
+                    ptrs.q_start,
+                    ws_ptr,
+                    ws_bytes,
+                    stream,
+                )?;
+                hc_norm_done = false;
+                hc_inj_done = false;
+                hc_mix_done = false;
+                hc_mix_in_tap = None;
+            }
+            // Additive Foreign Engram adapters (DeepSeek-V4.1 L1 post-PLE and L14 pre-attn)
+            if let (Some(fe), Some(fe_scratch)) =
+                (sh.foreign_engram.as_deref(), self.foreign_engram_scratch)
+                && let Some((ch_pos, fe_layer)) = fe.layer_for(i)
+            {
+                self.run_foreign_engram_layer(
+                    sess,
+                    fe_scratch,
+                    ch_pos,
+                    fe_layer,
                     num_seqs,
                     num_tokens,
                     max_q_len,
@@ -662,25 +691,25 @@ impl Qwen4MoeRank {
         // When DFlash2/MTP graphs exist (or inside verify), keep `hc_peer` 100% GPU-self-clocked
         // (`skip_stage = false`, `write_to_d_hidden = true`) so host bank parity is never captured.
         let sp_hc_graph_safe = use_ver_slab || self.dflash2.is_some() || self.mtp.is_some();
-        let _ = self
-            .exec_view(sp_hc_graph_safe)
-            .forward_target_layers_range_with_ptrs(
-                sess,
-                comm,
-                p2p_ll,
-                &ptrs,
-                layer_start,
-                layer_end,
-                do_embed,
-                do_final_hc,
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-                None,
-                stream,
-            )?;
+        let mut view = self.exec_view(sp_hc_graph_safe);
+        view.spec_verify_class = use_ver_slab;
+        let _ = view.forward_target_layers_range_with_ptrs(
+            sess,
+            comm,
+            p2p_ll,
+            &ptrs,
+            layer_start,
+            layer_end,
+            do_embed,
+            do_final_hc,
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            None,
+            stream,
+        )?;
         Ok(())
     }
 
@@ -747,50 +776,3 @@ impl Qwen4MoeRank {
         }
     }
 }
-
-/// Minimum row count owned by any rank in TP=4 SP-HC sharding (owned by rank 3).
-/// Used for collective eligibility checks so all 4 ranks always enter or skip SP-HC together.
-#[inline]
-pub(super) fn tp4_sp_hc_min_rows(num_tokens: usize) -> usize {
-    let sp_lt = num_tokens.div_ceil(4);
-    num_tokens.saturating_sub(3 * sp_lt)
-}
-
-/// Rank-invariant TP=4 SP-HC geometry and scratch-buffer bounds check (shared by Qwen4-35B
-/// `H=2048, LORA=256`, Flash-Next 48L `H=2560, LORA=320`, and standalone HC-MTP models).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn tp4_sp_hc_dims_eligible(
-    hidden_size: i32,
-    hc_count: i32,
-    hc_lowrank: i32,
-    hyper_dim: i32,
-    mtp_needs_hyper: bool,
-    num_tokens: i32,
-    max_step_tokens: usize,
-    (d_hidden_bytes, d_hyper_bytes, d_hc_gate_logits_bytes): (usize, usize, usize),
-) -> bool {
-    if hidden_size <= 0
-        || (hidden_size % 8) != 0
-        || hc_count != 4
-        || hc_lowrank <= 0
-        || hc_count.checked_mul(hidden_size) != Some(hyper_dim)
-        || num_tokens < 128
-    {
-        return false;
-    }
-    let nt = num_tokens as usize;
-    let sp_lt = nt.div_ceil(4);
-    let h_bytes = (hidden_size as usize) * 2;
-    let hyper_bytes = (hyper_dim as usize) * 2;
-    4 * sp_lt <= max_step_tokens
-        && sp_lt * h_bytes <= 16 * 1024 * 1024
-        && 4 * sp_lt * h_bytes <= d_hidden_bytes
-        && sp_lt * hyper_bytes <= d_hc_gate_logits_bytes
-        && (!mtp_needs_hyper || 4 * sp_lt * hyper_bytes <= d_hyper_bytes)
-        && tp4_sp_hc_min_rows(nt) >= 32
-}
-
-#[cfg(test)]
-#[path = "layers_tests.rs"]
-mod tests;

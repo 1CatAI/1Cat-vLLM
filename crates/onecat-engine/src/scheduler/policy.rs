@@ -846,7 +846,18 @@ impl ContinuousScheduler {
         if rows.is_empty() || rows.len() > self.mtp_max_batch {
             return None;
         }
-        let allowed = self.adaptive_spec.allowed_ks_for_rows(rows.len())?;
+        let allowed: Vec<usize> = self
+            .adaptive_spec
+            .allowed_ks_for_rows(rows.len())?
+            .into_iter()
+            // Model-drafted rounds never exceed the drafter's own step count; the wide suffix
+            // tier (Stage 2) is consumed only by `try_suffix_round`, which reads the captured
+            // tiers directly.
+            .filter(|&k| k <= self.mtp_steps)
+            .collect();
+        if allowed.is_empty() {
+            return None;
+        }
         let dynamic = self.dynamic_spec_enabled();
         let width = if dynamic {
             let ids: Vec<_> = rows.iter().map(|&i| self.running[i].req.id).collect();
@@ -894,24 +905,27 @@ impl ContinuousScheduler {
         } else {
             vec![width]
         };
-        candidates.into_iter().find(|&k| {
-            if k == 0 || self.free_gdn_slots.len() < rows.len() * (k + 1) {
+        candidates.into_iter().find(|&k| self.width_fits(rows, k))
+    }
+
+    /// Whether a verify round of width `k` over `rows` fits GDN slots, KV blocks and context.
+    pub(super) fn width_fits(&self, rows: &[usize], k: usize) -> bool {
+        if k == 0 || self.free_gdn_slots.len() < rows.len() * (k + 1) {
+            return false;
+        }
+        let mut available = self.kv_pool.free_blocks();
+        for &idx in rows {
+            let seq = &self.running[idx];
+            if seq.kv_len.saturating_add(k + 1) > self.max_context {
                 return false;
             }
-            let mut available = self.kv_pool.free_blocks();
-            for &idx in rows {
-                let seq = &self.running[idx];
-                if seq.kv_len.saturating_add(k + 1) > self.max_context {
-                    return false;
-                }
-                let need = self.extra_kv_blocks_needed(seq.req.id, seq.kv_len, k + 1);
-                if need > available {
-                    return false;
-                }
-                available -= need;
+            let need = self.extra_kv_blocks_needed(seq.req.id, seq.kv_len, k + 1);
+            if need > available {
+                return false;
             }
-            true
-        })
+            available -= need;
+        }
+        true
     }
 
     pub(super) fn next_decode(&mut self) -> Option<ScheduledWork> {
@@ -934,6 +948,16 @@ impl ContinuousScheduler {
             return self
                 .build_decode_step(&ordinary)
                 .map(ScheduledWork::Standard);
+        }
+        if let Some(round) = self.try_suffix_round(&draft) {
+            tracing::debug!(
+                target: "onecat_engine::spec_round",
+                seq_ids = ?round.seq_ids,
+                active_k = round.round.mtp_steps,
+                "scheduled suffix-drafted speculative round"
+            );
+            self.policy.ordinary_due = !ordinary.is_empty();
+            return Some(ScheduledWork::MtpRound(round));
         }
         if let Some(k) = self.draft_width(&draft)
             && let Some(round) = self.build_mtp_round(&draft, k)

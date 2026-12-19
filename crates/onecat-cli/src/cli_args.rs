@@ -32,6 +32,17 @@ pub(crate) struct SchedulerCliArgs {
     pub(crate) pd_role: String,
 }
 
+/// Foreign Engram bridge paths for Qwen4-MoE; the bridge runs only when both are set.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ForeignEngramCliArgs {
+    /// Optional foreign DeepSeek-V4.1 Engram sidecar dir (engram_hash.safetensors + engram-{01,14}.rows + tokenizer.json).
+    #[arg(long)]
+    pub(crate) foreign_engram_dir: Option<PathBuf>,
+    /// Optional trained foreign Engram adapter safetensors for Qwen4-MoE (Layer 1 / Layer 14).
+    #[arg(long)]
+    pub(crate) foreign_engram_adapter: Option<PathBuf>,
+}
+
 impl SchedulerCliArgs {
     pub(crate) fn into_policy_config(self) -> anyhow::Result<SchedulerPolicyConfig> {
         let cfg = SchedulerPolicyConfig {
@@ -334,6 +345,12 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Opt-in model-free suffix drafts: when every sequence in a speculative round repeats an
+        /// earlier span (its own context or recent outputs), verify that span's continuation
+        /// instead of running the DFlash2 drafter. Greedy output is unchanged; sampled output
+        /// (top_k 1..=32) keeps its distribution, but a fixed seed may give another text.
+        #[arg(long)]
+        spec_suffix: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]
@@ -372,6 +389,8 @@ pub(crate) enum Commands {
         dflash2_dir: Option<PathBuf>,
         #[arg(long)]
         dspark_dir: Option<PathBuf>,
+        #[command(flatten)]
+        foreign_engram: Box<ForeignEngramCliArgs>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
         #[arg(long)]
@@ -420,6 +439,12 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Opt-in model-free suffix drafts: when every sequence in a speculative round repeats an
+        /// earlier span (its own context or recent outputs), verify that span's continuation
+        /// instead of running the DFlash2 drafter. Greedy output is unchanged; sampled output
+        /// (top_k 1..=32) keeps its distribution, but a fixed seed may give another text.
+        #[arg(long)]
+        spec_suffix: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]

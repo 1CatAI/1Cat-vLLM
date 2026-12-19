@@ -118,6 +118,20 @@ impl SamplingParams {
             || !self.logit_bias.is_empty()
     }
 
+    /// How many of the best tokens this request can sample from, when that is all it needs to know
+    /// of the logits: a `top_k` of at most 32 and nothing that changes or reports them.
+    pub fn candidate_rank(&self) -> Option<usize> {
+        if self.has_penalties_or_bias() || self.logprobs || self.top_logprobs > 0 {
+            return None;
+        }
+        if self.is_greedy() {
+            return Some(1);
+        }
+        usize::try_from(self.top_k)
+            .ok()
+            .filter(|k| (1..=32).contains(k))
+    }
+
     #[inline]
     pub fn is_pure_greedy(&self) -> bool {
         self.is_greedy()

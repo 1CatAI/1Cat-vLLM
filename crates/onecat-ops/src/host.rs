@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Safe host pointer wrappers, mmap tables, fadvise, prefetch, and LUT helpers.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{self, File};
 use std::mem::size_of;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 
@@ -241,11 +246,37 @@ impl HostMutPtr {
 // Safe Host OS / Memory-Mapped Table / Prefetch / LUT Helpers
 // ============================================================================
 
-/// Read-only `MAP_PRIVATE` memory mapping with `MADV_RANDOM` and page-residency probing.
-pub struct MmapReadOnly {
-    _file: File,
+/// Backing allocation for `MmapReadOnly` (either a file-backed read-only mmap or a shared
+/// anonymous THP-backed RAM buffer populated from disk).
+struct MmapBacking {
+    _file: Option<File>,
     ptr: *const u8,
     len: usize,
+    anon_ram: bool,
+}
+
+unsafe impl Send for MmapBacking {}
+unsafe impl Sync for MmapBacking {}
+
+impl Drop for MmapBacking {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut c_void, self.len);
+            }
+            self.ptr = ptr::null();
+            self.len = 0;
+        }
+    }
+}
+
+type SharedRamEntry = Arc<Mutex<Weak<MmapBacking>>>;
+static SHARED_RAM_TABLES: OnceLock<Mutex<HashMap<PathBuf, SharedRamEntry>>> = OnceLock::new();
+
+/// Read-only memory mapping (`MAP_PRIVATE` file mmap or shared THP-backed anonymous RAM)
+/// with page-residency probing.
+pub struct MmapReadOnly {
+    inner: Arc<MmapBacking>,
 }
 
 unsafe impl Send for MmapReadOnly {}
@@ -279,48 +310,174 @@ impl MmapReadOnly {
             let _ = libc::madvise(mapped, len, libc::MADV_RANDOM);
         }
         Ok(Self {
-            _file: file,
+            inner: Arc::new(MmapBacking {
+                _file: Some(file),
+                ptr: mapped as *const u8,
+                len,
+                anon_ram: false,
+            }),
+        })
+    }
+
+    /// Loads `path` into a process-shared, read-only, THP-backed anonymous RAM allocation
+    /// (`MAP_PRIVATE | MAP_ANONYMOUS` + `MADV_HUGEPAGE` + `mprotect(PROT_READ)`).
+    /// Concurrent TP ranks calling this with the same path share a single physical allocation
+    /// via `Arc`, and the source file's OS page cache is dropped afterward via `fadvise_dontneed`.
+    pub fn open_ram_shared(path: &Path) -> Result<Self> {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let file = File::open(&key)
+            .with_context(|| format!("failed to open RAM table file {}", key.display()))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("failed to stat {}", key.display()))?
+            .len() as usize;
+        if len == 0 {
+            bail!("RAM table file {} is empty", key.display());
+        }
+
+        let map = SHARED_RAM_TABLES.get_or_init(|| Mutex::new(HashMap::new()));
+        let entry_lock = {
+            let mut guard = map
+                .lock()
+                .map_err(|_| anyhow::anyhow!("SHARED_RAM_TABLES mutex poisoned"))?;
+            Arc::clone(
+                guard
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(Weak::new()))),
+            )
+        };
+        let mut slot = entry_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("RAM table entry mutex poisoned"))?;
+        if let Some(existing) = slot.upgrade()
+            && existing.len == len
+        {
+            return Ok(Self { inner: existing });
+        }
+
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED || mapped.is_null() {
+            bail!("anonymous mmap failed for {} ({len} bytes)", key.display());
+        }
+        // Wrap immediately so any error during parallel read or mprotect unmaps cleanly.
+        let backing = MmapBacking {
+            _file: None,
             ptr: mapped as *const u8,
             len,
-        })
+            anon_ram: true,
+        };
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::madvise(mapped, len, libc::MADV_HUGEPAGE);
+        }
+
+        const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+        let num_chunks = len.div_ceil(CHUNK_BYTES);
+        let threads = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .clamp(1, 16)
+            .min(num_chunks.max(1));
+        let next_chunk = AtomicUsize::new(0);
+        let had_error = AtomicBool::new(false);
+        let base_addr = mapped as usize;
+        thread::scope(|s| {
+            let (file_ref, next_ref, err_ref) = (&file, &next_chunk, &had_error);
+            for _ in 0..threads {
+                s.spawn(move || {
+                    loop {
+                        if err_ref.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if ci >= num_chunks {
+                            return;
+                        }
+                        let off = ci * CHUNK_BYTES;
+                        let take = (len - off).min(CHUNK_BYTES);
+                        // SAFETY: disjoint `[off..off+take]` slices inside `[0..len]` writable mmap.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((base_addr + off) as *mut u8, take)
+                        };
+                        if file_ref.read_exact_at(dst, off as u64).is_err() {
+                            err_ref.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if had_error.load(Ordering::Acquire) {
+            bail!("failed reading {} into anonymous RAM", key.display());
+        }
+
+        let rc = unsafe { libc::mprotect(mapped, len, libc::PROT_READ) };
+        if rc != 0 {
+            bail!("mprotect(PROT_READ) failed for {}", key.display());
+        }
+        // Release the duplicate OS page-cache copy of the source file now that it lives in RAM.
+        fadvise_dontneed(&file, 0, len as i64);
+
+        let arc = Arc::new(backing);
+        *slot = Arc::downgrade(&arc);
+        Ok(Self { inner: arc })
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        if self.len == 0 || self.ptr.is_null() {
+        if self.inner.len == 0 || self.inner.ptr.is_null() {
             &[]
         } else {
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+            unsafe { std::slice::from_raw_parts(self.inner.ptr, self.inner.len) }
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.inner.len
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.inner.len == 0
+    }
+
+    #[inline]
+    pub fn is_anon_ram(&self) -> bool {
+        self.inner.anon_ram
     }
 
     /// Samples `samples` evenly-spaced 4KB pages via `mincore(2)` and returns
-    /// `(resident_pages, sampled_pages)`. Always returns `(samples, samples)` on non-Linux.
+    /// `(resident_pages, sampled_pages)`. Always returns `(samples, samples)` for anonymous RAM
+    /// or non-Linux targets.
     pub fn sampled_residency(&self, samples: usize) -> (usize, usize) {
         const PAGE_SZ: usize = 4096;
-        if samples == 0 || self.len < PAGE_SZ || self.ptr.is_null() {
+        if self.inner.anon_ram
+            || samples == 0
+            || self.inner.len < PAGE_SZ
+            || self.inner.ptr.is_null()
+        {
             return (samples, samples);
         }
         #[cfg(target_os = "linux")]
         {
-            let total_pages = self.len / PAGE_SZ;
+            let total_pages = self.inner.len / PAGE_SZ;
             let mut resident = 0usize;
             for s in 0..samples {
                 let p_idx = (s * total_pages) / samples;
                 let mut flag: libc::c_uchar = 0;
                 let rc = unsafe {
                     libc::mincore(
-                        self.ptr.add(p_idx * PAGE_SZ) as *mut c_void,
+                        self.inner.ptr.add(p_idx * PAGE_SZ) as *mut c_void,
                         PAGE_SZ,
                         &mut flag,
                     )
@@ -344,15 +501,18 @@ impl MmapReadOnly {
         if len == 0 {
             return true;
         }
-        if self.ptr.is_null() || offset >= self.len {
+        if self.inner.ptr.is_null() || offset >= self.inner.len {
             return false;
+        }
+        if self.inner.anon_ram {
+            return true;
         }
         #[cfg(target_os = "linux")]
         {
             const PAGE_SZ: usize = 4096;
             const BATCH_PAGES: usize = 256; // 1 MiB per stack-allocated mincore batch
             let start = offset & !(PAGE_SZ - 1);
-            let end = offset.saturating_add(len).min(self.len);
+            let end = offset.saturating_add(len).min(self.inner.len);
             if end <= start {
                 return false;
             }
@@ -361,10 +521,10 @@ impl MmapReadOnly {
             while cur < end {
                 let remaining = end - cur;
                 let batch_pages = remaining.div_ceil(PAGE_SZ).min(BATCH_PAGES);
-                let batch_bytes = (batch_pages * PAGE_SZ).min(self.len - cur);
+                let batch_bytes = (batch_pages * PAGE_SZ).min(self.inner.len - cur);
                 let rc = unsafe {
                     libc::mincore(
-                        self.ptr.add(cur) as *mut c_void,
+                        self.inner.ptr.add(cur) as *mut c_void,
                         batch_bytes,
                         flags.as_mut_ptr(),
                     )
@@ -452,18 +612,6 @@ pub fn set_thread_numa_interleave_all() -> bool {
     }
 }
 
-impl Drop for MmapReadOnly {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
-                let _ = libc::munmap(self.ptr as *mut c_void, self.len);
-            }
-            self.ptr = ptr::null();
-            self.len = 0;
-        }
-    }
-}
-
 /// Hints to the OS kernel to drop cached pages for `[offset..offset+len]` of `file`.
 #[inline]
 pub fn fadvise_dontneed(file: &File, offset: i64, len: i64) {
@@ -522,7 +670,8 @@ pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MmapReadOnly, parse_numa_online_mask};
+    use super::*;
+    use std::io::Write;
 
     #[test]
     fn parse_numa_online_mask_handles_ranges_lists_and_invalid() {
@@ -558,5 +707,36 @@ mod tests {
         assert!(!mmap.is_range_resident(0, data.len()));
         drop(mmap);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_ram_shared_loads_exact_bytes_and_deduplicates() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "onecat_ram_shared_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i * 31 % 251) as u8).collect();
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+        }
+        let m1 = MmapReadOnly::open_ram_shared(&path).unwrap();
+        let m2 = MmapReadOnly::open_ram_shared(&path).unwrap();
+        assert!(m1.is_anon_ram());
+        assert!(m2.is_anon_ram());
+        assert_eq!(m1.len(), payload.len());
+        assert_eq!(m1.as_slice(), payload.as_slice());
+        assert_eq!(m1.as_slice().as_ptr(), m2.as_slice().as_ptr());
+        assert_eq!(m1.sampled_residency(32), (32, 32));
+        assert!(m1.is_range_resident(0, payload.len()));
+        drop(m1);
+        drop(m2);
+        let _ = fs::remove_file(&path);
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — ModelRunner trait implementation for Qwen4MoeRank (safe Rust).
+// onecat-loc-exempt: cohesive Qwen4-MoE runner state machine (DFlash2 capture, wide-suffix verify)
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
 };
-use onecat_plan::AccelerationProfile;
+use onecat_plan::{AccelerationProfile, SPEC_VERIFY_K_CEIL};
 
 use crate::blocks::{
     PoolingStrategy, build_dummy_embed_step, pool_and_normalize, read_fp16_hidden_f32,
@@ -49,6 +50,23 @@ impl ModelRunner for Qwen4MoeRank {
             // Overlap async pinned PCIe DMA of PLE embeddings on copy_stream with Layer 0!
             ple.prepare_batch_embeddings(
                 ple_scratch,
+                &input.token_ids,
+                &input.query_start_loc,
+                &input.state_slots,
+                None,
+                num_seqs,
+                num_tokens,
+                stream,
+                sess.copy_stream(),
+                true,
+            )?;
+        }
+        if let (Some(fe), Some(fe_scratch)) = (
+            self.shared.foreign_engram.as_deref(),
+            self.foreign_engram_scratch.as_mut(),
+        ) {
+            fe.prepare_batch_rows(
+                fe_scratch,
                 &input.token_ids,
                 &input.query_start_loc,
                 &input.state_slots,
@@ -133,6 +151,9 @@ impl ModelRunner for Qwen4MoeRank {
                 stream,
             )?;
             ple_scratch.pending_async_wait.set(false);
+        }
+        if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+            fe_scratch.zero_for_capture(bucket_size, stream)?;
         }
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
@@ -223,6 +244,19 @@ impl ModelRunner for Qwen4MoeRank {
         {
             ple.prepare_padded_decode_embeddings(
                 ple_scratch,
+                &input.token_ids,
+                &input.state_slots,
+                actual_b,
+                bucket_size,
+                stream,
+            )?;
+        }
+        if let (Some(fe), Some(fe_scratch)) = (
+            self.shared.foreign_engram.as_deref(),
+            self.foreign_engram_scratch.as_mut(),
+        ) {
+            fe.prepare_padded_decode_rows(
+                fe_scratch,
                 &input.token_ids,
                 &input.state_slots,
                 actual_b,
@@ -361,6 +395,38 @@ impl ModelRunner for Qwen4MoeRank {
         self.lm_head.is_sharded()
     }
 
+    fn sampled_topk(
+        &self,
+        num_rows: i32,
+        out_packed: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        if self.dflash2.is_none() {
+            return Ok(false);
+        }
+        let hidden = DevicePtr::from_buf(&self.scratch.d_hidden);
+        self.lm_head
+            .project_sampled_topk(hidden, num_rows, out_packed, stream)
+    }
+
+    fn materialize_round_logits(
+        &self,
+        sess: &Session,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.lm_head.project_logits_only(
+            sess,
+            DevicePtr::from_buf(&self.scratch.d_hidden),
+            num_rows,
+            DeviceMutPtr::from_buf(&self.scratch.d_workspace),
+            self.scratch.d_workspace.len(),
+            8,
+            0,
+            stream,
+        )
+    }
+
     fn greedy_argmax_prepared(
         &mut self,
         comm: Option<&Comm>,
@@ -436,12 +502,21 @@ impl ModelRunner for Qwen4MoeRank {
             .unwrap_or(0)
     }
 
+    /// DFlash2 refreshes its context KV in MTP_SYNC from the verify pass's own aux taps
+    /// (independent of who proposed the drafts), so a round may skip MTP_DRAFT and verify host
+    /// drafts instead. Native-MTP rounds chain draft hidden states and cannot.
+    fn accepts_external_drafts(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
     fn spec_capture_widths(&self) -> Vec<usize> {
         crate::blocks::dflash2::discrete_spec_capture_widths(self.mtp_steps())
     }
 
     fn set_mtp_capture_width(&mut self, k: usize) {
-        let max_k = self.mtp_steps().max(1);
+        // Stage 2 (wide verification): suffix-drafted rounds capture verify/sync graphs up to
+        // the fused-GDN verify ceiling, beyond the model drafter's own step count.
+        let max_k = self.mtp_steps().max(1).max(SPEC_VERIFY_K_CEIL);
         self.capture_spec_k = k.clamp(1, max_k);
     }
 

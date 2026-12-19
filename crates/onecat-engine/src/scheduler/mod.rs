@@ -12,11 +12,15 @@ mod loop_guard;
 mod pd_handoff;
 mod policy;
 pub(crate) mod prefix;
+mod shared_prefill;
 mod spec_cost;
+mod suffix_draft;
+mod suffix_round;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -64,6 +68,8 @@ pub(super) struct WaitingRequest {
     pub(super) enqueued_at: Instant,
     pub(super) wait_steps: u64,
     pub(super) bypassed_by_long: bool,
+    /// Set while an in-flight prompt is prefilling a long prefix this request shares.
+    pub(super) shared_hold: Option<shared_prefill::SharedPrefillHold>,
     /// Preserves already-generated tokens across KV OOM preemption so `max_tokens` stays exact.
     pub(super) preempted_generated_tokens: Vec<i32>,
 }
@@ -204,6 +210,8 @@ pub struct ScheduledMtpRound {
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops pending from earlier L2 admissions before this round.
     pub hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    /// Drafts came from the suffix drafter (`round.external_drafts`), not the model drafter.
+    pub suffix_round: bool,
 }
 
 // Hot-path per-step enum; kept inline to avoid per-step heap allocation.
@@ -229,6 +237,10 @@ pub struct StepCommitStats {
     pub mtp_accepted_tokens: usize,
     /// Raw verified speculative tokens (`j + 1` per round) before end-of-sequence/budget truncation.
     pub mtp_verified_tokens: usize,
+    /// Sequence-rounds verified from suffix drafts, and their proposed/accepted draft tokens.
+    pub suffix_rounds: usize,
+    pub suffix_draft_proposed: usize,
+    pub suffix_draft_accepted: usize,
     /// True when `rollback_seq_len` freed >= 1 physical KV block during an MTP round commit.
     pub rolled_back_kv_blocks: bool,
     /// True when >= 1 physical GDN/GDP slot was returned to `free_gdn_slots` during commit.
@@ -254,6 +266,7 @@ pub struct ContinuousScheduler {
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
+    pub(super) suffix: suffix_draft::SuffixDrafter,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
     pub(super) uses_physical_kv_positions: bool,
@@ -324,6 +337,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
+            suffix: suffix_draft::SuffixDrafter::default(),
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
             uses_physical_kv_positions: false,
@@ -413,6 +427,13 @@ impl ContinuousScheduler {
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
     pub fn with_spec_dynamic(mut self, enabled: bool) -> Self {
         self.adaptive_spec.set_enabled(enabled);
+        self
+    }
+
+    /// Opt-in suffix drafts (`OnecatEngine::set_suffix_drafts`): `enabled` is the runtime switch,
+    /// `supported` that every runner verifies host drafts and the engine is single-node.
+    pub fn with_suffix_drafts(mut self, enabled: Arc<AtomicBool>, supported: bool) -> Self {
+        self.suffix = suffix_draft::SuffixDrafter::new(enabled, supported);
         self
     }
 
@@ -729,6 +750,7 @@ impl ContinuousScheduler {
             enqueued_at: Instant::now(),
             wait_steps: 0,
             bypassed_by_long: false,
+            shared_hold: None,
             preempted_generated_tokens: Vec::new(),
         });
     }
@@ -786,6 +808,9 @@ impl ContinuousScheduler {
     /// Returns `true` when `w` is an `n > 1` sibling follower whose shared prefix `[0..replay_end)`
     /// is not yet cached and whose leader is still queued or prefilling before `replay_end`.
     pub(super) fn is_waiting_on_prefix_leader(&self, w: &WaitingRequest) -> bool {
+        if self.is_waiting_on_shared_prefill(w) {
+            return true;
+        }
         let Some(leader_id) = w.req.prefix_leader_id else {
             return false;
         };
@@ -1032,6 +1057,7 @@ impl ContinuousScheduler {
             && !self.free_gdn_slots.is_empty()
             && !self.waiting.is_empty()
         {
+            self.refresh_shared_prefill_holds();
             let Some(best_idx) = self.select_next_waiting_idx() else {
                 break;
             };
@@ -1302,3 +1328,6 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+#[cfg(test)]
+#[path = "shared_prefill_tests.rs"]
+mod shared_prefill_tests;

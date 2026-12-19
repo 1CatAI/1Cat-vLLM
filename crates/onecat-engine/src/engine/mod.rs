@@ -9,12 +9,14 @@ mod pd_api;
 mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
+mod rank_worker_spec;
 pub(crate) mod sampler;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
 mod single_node_dispatch;
+mod suffix_control;
 pub mod telemetry;
 pub(crate) mod types;
 
@@ -364,6 +366,11 @@ impl OnecatEngine {
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
             scheduler_policy: plan.scheduler,
         };
+        // Suffix drafts: every runner verifies host drafts (DFlash2) on a single-node engine.
+        let suffix_ok = plan.pp_size <= 1
+            && active_mtp_steps > 0
+            && reports.iter().all(|r| r.accepts_external_drafts);
+        shared.suffix.supported.store(suffix_ok, Ordering::Release);
         let scheduler = sched_cfg
             .build(
                 usable_kv_blocks,
@@ -375,7 +382,8 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
-            .with_captured_spec_ks(captured_spec_ks);
+            .with_captured_spec_ks(captured_spec_ks)
+            .with_suffix_drafts(Arc::clone(&shared.suffix.enabled), suffix_ok);
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);

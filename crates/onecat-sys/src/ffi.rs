@@ -6654,6 +6654,12 @@ unsafe extern "C" {
         top_k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_lm_head_int4_qpn4_sampled_topk_sm70(
+        desc: *const OnecatLmHeadQpnDesc,
+        coarse_logits: *mut c_void,
+        out_packed: *mut c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_lm_head_int8_qpn8_topk_sm70(
         desc: *const OnecatLmHeadQpnDesc,
         top_k: i32,

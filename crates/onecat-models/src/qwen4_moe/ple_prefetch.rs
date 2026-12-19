@@ -560,7 +560,16 @@ fn check_or_reap(key: &Path) -> PrefetchCheck {
     }
 }
 
-fn record_already_warm(file_len: u64) {
+/// Returns `true` when `ONECAT_PLE_RAM_MODE` requests dedicated anonymous RAM (`ram` / `anon`)
+/// rather than file-backed page-cache `mmap`.
+#[inline]
+pub(crate) fn ple_ram_mode_is_anon() -> bool {
+    std::env::var("ONECAT_PLE_RAM_MODE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "ram" | "anon"))
+}
+
+pub(crate) fn record_already_warm(file_len: u64) {
     if !ple_prefetch_active() {
         PLE_PREFETCH_BYTES_TOTAL.store(file_len, Ordering::Release);
         PLE_PREFETCH_BYTES_DONE.store(file_len, Ordering::Release);
@@ -668,6 +677,9 @@ pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
 /// Starts asynchronous multi-threaded PLE page-cache warm-up before `WeightArena` loading
 /// so 20 GB `ple_ngram_fp8.bin` warm-up overlaps 100% with 4-rank `.1cw` H2D loading.
 pub fn start_ple_prefetch_for_pack_dir(pack_dir: &Path) {
+    if ple_ram_mode_is_anon() {
+        return;
+    }
     let Some(bin_path) = resolve_ple_bin_path(pack_dir) else {
         return;
     };

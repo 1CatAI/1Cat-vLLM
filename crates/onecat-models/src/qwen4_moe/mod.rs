@@ -15,6 +15,7 @@ mod dflash2_forward;
 mod dflash2_ring;
 mod dflash2_round;
 mod dflash2_weights;
+mod foreign_engram;
 mod gdn;
 mod hc;
 mod hicache;
@@ -34,6 +35,7 @@ mod qsa;
 mod qsa_prefill;
 mod runner;
 mod shared;
+mod sp_hc;
 mod types;
 mod weights;
 
@@ -44,15 +46,17 @@ use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
 use onecat_plan::{
-    AccelDecision, AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy,
+    AccelDecision, AccelerationProfile, ModelConfig, SM70ExecutionPlan, SPEC_VERIFY_K_CEIL,
+    SpecAccelPolicy,
 };
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
 use tracing::info;
 
+pub use self::foreign_engram::set_foreign_engram_config;
 use self::ple_prefetch::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, ple_ram_mode_is_anon,
+    prefetch_ple_row, record_already_warm, start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
@@ -65,6 +69,7 @@ use crate::blocks::{
 
 use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
 use self::dflash2_weights::init_dflash2_state;
+use self::foreign_engram::{ForeignEngramScratch, init_foreign_engram_state};
 use self::mtp_weights::{
     Qwen4MtpState, count_mtp_layers, has_standalone_mtp_weights, init_mtp_state,
 };
@@ -89,6 +94,7 @@ pub struct Qwen4MoeRank {
     pub(super) hc_peer_pool: OnceLock<Option<HcPeerPool>>,
 
     ple_scratch: Option<PleScratch>,
+    foreign_engram_scratch: Option<ForeignEngramScratch>,
     dflash2: Option<DFlash2State>,
     mtp: Option<Qwen4MtpState>,
     pub(super) spec_timer: crate::blocks::SpecGpuTimer,
@@ -122,9 +128,11 @@ impl Qwen4MoeRank {
             d_embed_local_ids: None,
             hc_peer_pool: &self.hc_peer_pool,
             ple_scratch: self.ple_scratch.as_ref(),
+            foreign_engram_scratch: self.foreign_engram_scratch.as_ref(),
             df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: true,
             sp_hc_graph_safe,
+            spec_verify_class: false,
         }
     }
 
@@ -139,7 +147,9 @@ impl Qwen4MoeRank {
 
     #[inline]
     pub(super) fn active_capture_k(&self) -> usize {
-        let max_k = self.max_spec_steps();
+        // Stage 2 (wide verification): capture/verify widths may exceed the model drafter's
+        // own step count up to the fused GDN verify ceiling (suffix-drafted rounds).
+        let max_k = self.max_spec_steps().max(SPEC_VERIFY_K_CEIL);
         if max_k == 0 {
             0
         } else {
@@ -373,6 +383,20 @@ impl Qwen4MoeRank {
             sess,
             &arena,
             layers.len(),
+            rank,
+            hidden_size,
+            hyper_dim,
+            max_step_tokens,
+            gdn_pool.total_slots,
+            stream,
+        )? {
+            Some((sh, sc)) => (Some(sh), Some(sc)),
+            None => (None, None),
+        };
+
+        let (foreign_engram_shared, foreign_engram_scratch) = match init_foreign_engram_state(
+            sess,
+            &arena,
             rank,
             hidden_size,
             hyper_dim,
@@ -686,6 +710,7 @@ impl Qwen4MoeRank {
             k_idx_caches: caches.k_idx_caches,
             qsa_raw_k_rings: caches.qsa_raw_k_rings,
             ple: ple_shared,
+            foreign_engram: foreign_engram_shared,
             dflash2: dflash2.as_ref().map(|d| Arc::clone(&d.shared)),
             mtp: mtp.as_ref().map(|m| Arc::clone(&m.shared)),
         });
@@ -700,6 +725,7 @@ impl Qwen4MoeRank {
             vision,
             hc_peer_pool: OnceLock::new(),
             ple_scratch,
+            foreign_engram_scratch,
             dflash2,
             mtp,
             spec_timer: crate::blocks::SpecGpuTimer::default(),

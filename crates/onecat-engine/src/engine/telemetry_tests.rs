@@ -6,7 +6,7 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SPEC_VERIFY_K_CEIL};
 
 use super::{
     ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary, SpecRoundSample,
@@ -374,4 +374,18 @@ fn rsi_0073_resident_kv_summary_reports_warm_prefix_streams_ceiling() {
     let line = kv.summary_line();
     assert!(line.contains("prefix_gdn_slots=32"));
     assert!(line.contains("warm_prefix_streams=32 (gdn_prefix_slots)"));
+}
+
+#[test]
+fn spec_telemetry_delta_keeps_rounds_wider_than_the_model_drafter() {
+    let before = SpecTelemetryStats::default();
+    let mut now = before.clone();
+    for k in 1..=SPEC_VERIFY_K_CEIL {
+        now.rounds_by_k[k - 1] = k as u64;
+        now.batch_rounds_by_k[k - 1] = 2 * k as u64;
+    }
+    let delta = now.delta(&before);
+    assert_eq!(delta.rounds_by_k, now.rounds_by_k);
+    assert_eq!(delta.batch_rounds_by_k, now.batch_rounds_by_k);
+    assert!(delta.format_k_dist().contains("15:15"));
 }

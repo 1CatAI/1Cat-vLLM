@@ -278,6 +278,8 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
                 mtp_seq_slots: vec![0],
                 materialize_logits: false,
                 rope_pos_deltas: Vec::new(),
+                external_drafts: Vec::new(),
+                sampled_topk_only: false,
                 draft_sampling: Vec::new(),
             };
             let _slots = mgr.stage_mtp_verify(&round, 1, 128, stream)?;

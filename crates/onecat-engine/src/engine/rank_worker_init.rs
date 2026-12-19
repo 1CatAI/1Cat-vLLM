@@ -21,12 +21,15 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use super::rank_worker_spec::{capture_wide_suffix_tiers, resolve_spec_capture_widths};
 use super::sampler::SamplerBuffers;
 use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
 };
 
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
+/// Batch sizes with their own speculative-round graphs. A round's time grows with its rows: padding
+/// three sequences to four makes their K=7 round 17% longer (22.4 ms instead of 19.1 on V100-PCIE).
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 11] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64];
 const MAX_RECYCLED_GDN_HOST_BUFS: usize = 32;
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.
@@ -250,32 +253,9 @@ pub(super) struct ActiveRankState {
     pub(super) spec_capture_widths: Vec<usize>,
     pub(super) captured_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) failed_mtp_tiers: HashSet<(usize, usize)>,
-}
-
-/// Resolves the sorted-descending discrete draft widths (`1..=max_k`) eligible for CUDA Graph
-/// capture. Track A (`spec_dynamic == false`) captures ONLY `[max_k]`; Track B (`spec_dynamic ==
-/// true`) captures every legal width advertised by `ModelRunner::spec_capture_widths()`.
-pub(super) fn resolve_spec_capture_widths(
-    max_k: usize,
-    spec_dynamic: bool,
-    runner_widths: Vec<usize>,
-) -> Vec<usize> {
-    if max_k == 0 {
-        return Vec::new();
-    }
-    if !spec_dynamic {
-        return vec![max_k];
-    }
-    let mut widths: Vec<usize> = runner_widths
-        .into_iter()
-        .filter(|&k| (1..=max_k).contains(&k))
-        .collect();
-    if widths.is_empty() {
-        widths.push(max_k);
-    }
-    widths.sort_unstable_by(|a, b| b.cmp(a));
-    widths.dedup();
-    widths
+    /// Stage 2 (wide verification): widths whose verify+sync graphs captured for suffix
+    /// rounds (no draft graph — `upload_external_drafts` replaces it at execute time).
+    pub(super) suffix_capture_ks: Vec<usize>,
 }
 
 pub(super) fn query_used_vram(device_id: i32) -> u64 {
@@ -349,7 +329,7 @@ pub(super) fn capture_decode_bucket_lockstep(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_mtp_phase(
+pub(super) fn capture_mtp_phase(
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
     graph_barrier: &Barrier,
@@ -641,7 +621,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         captured_buckets.clone()
     };
 
-    // 2. Priority Eager multi-K MTP capture for [1, 2, 4] at boot; larger buckets capture lazily.
+    // 2. Priority Eager multi-K MTP capture for [1, 2, 3, 4] at boot; larger buckets capture lazily.
     let mut mtp_captured_buckets = Vec::new();
     let mut captured_mtp_tiers = HashSet::new();
     let mut failed_mtp_tiers = HashSet::new();
@@ -715,6 +695,23 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             }
         }
     }
+
+    // Stage 2 (wide verification): capture the verify+sync graphs of the widest suffix round
+    // on the eager buckets (Track B only; see `rank_worker_spec`).
+    let suffix_capture_ks = capture_wide_suffix_tiers(
+        ctx,
+        runner.as_mut(),
+        &graph_cache,
+        mtp_max_b,
+        &all_mtp,
+        max_k,
+        stream,
+        mtp_aborted,
+        &mut captured_mtp_tiers,
+        &mut failed_mtp_tiers,
+        &mut captured_spec_ks,
+    )?;
+
     let mtp_lazy_buckets = if ctx.plan.enable_cudagraph && runner.has_mtp() && !mtp_aborted {
         all_mtp
     } else {
@@ -754,6 +751,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
         gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),
         supports_embeddings: runner.supports_embeddings(),
+        accepts_external_drafts: runner.accepts_external_drafts(),
         has_vision_tower: runner.has_vision_tower(),
     };
     let state = ActiveRankState {
@@ -767,32 +765,19 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         spec_capture_widths,
         captured_mtp_tiers,
         failed_mtp_tiers,
+        suffix_capture_ks,
     };
     Ok((state, report))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_spec_capture_widths, should_clear_gdn_buf_on_evict};
+    use super::should_clear_gdn_buf_on_evict;
 
     #[test]
     fn gdn_host_buf_cleared_only_when_l2_slot_reassigned_to_different_hash() {
         assert!(!should_clear_gdn_buf_on_evict(None, 0xAAAA));
         assert!(!should_clear_gdn_buf_on_evict(Some(0xAAAA), 0xAAAA));
         assert!(should_clear_gdn_buf_on_evict(Some(0xAAAA), 0xBBBB));
-    }
-
-    #[test]
-    fn resolve_spec_capture_widths_respects_track_a_and_sanitizes_track_b() {
-        assert!(resolve_spec_capture_widths(0, true, vec![7, 3, 1]).is_empty());
-        assert_eq!(
-            resolve_spec_capture_widths(7, false, vec![7, 3, 1]),
-            vec![7]
-        );
-        assert_eq!(
-            resolve_spec_capture_widths(7, true, vec![1, 7, 3, 3, 0, 9]),
-            vec![7, 3, 1]
-        );
-        assert_eq!(resolve_spec_capture_widths(4, true, vec![]), vec![4]);
     }
 }

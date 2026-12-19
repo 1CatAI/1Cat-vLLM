@@ -330,6 +330,20 @@ pub(crate) fn format_mtp_summary_line(final_stats: &EngineStats) -> String {
         s.spec_batch_rounds,
         s.regular_decode_steps,
         s.regular_decode_tokens,
+    ) + &format_suffix_suffix(&s.suffix)
+}
+
+/// ` suffix_rounds=.. suffix_draft_accept_rate=..` when suffix drafts ran (`--spec-suffix`), else empty.
+fn format_suffix_suffix(sx: &onecat_engine::engine::telemetry::SuffixTelemetry) -> String {
+    if sx.seq_rounds == 0 {
+        return String::new();
+    }
+    format!(
+        " suffix_rounds={} suffix_draft_proposed={} suffix_draft_accepted={} suffix_draft_accept_rate={}",
+        sx.seq_rounds,
+        sx.draft_proposed,
+        sx.draft_accepted,
+        fmt_opt_pct(sx.accept_rate())
     )
 }
 

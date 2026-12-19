@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use super::{ContinuousScheduler, ScheduledMtpRound};
 
-pub(super) const MAX_K: usize = 7;
+/// Widest priced round: the verification ceiling, which suffix rounds may reach.
+pub(super) const MAX_K: usize = onecat_plan::SPEC_VERIFY_K_CEIL;
 /// Concurrency threshold where narrower tiers are probed after `HIGH_CONCURRENCY_FULL_SAMPLES`
 /// whenever observed acceptance leaves room for a narrower tier to win (`< 68%` full yield).
 const HIGH_CONCURRENCY_PROBE_ROWS: usize = 8;
@@ -25,7 +26,9 @@ const SPIKE_REJECT_RATIO: f64 = 1.75;
 /// Captures the SM70 memory-bandwidth-to-compute transition: at `rows == 1` weight reads dominate
 /// (~5.5% per extra verify token), rising smoothly to compute-bound GEMMs at `rows >= 8`
 /// (~15.5–20% per extra token, matching measured V100 Qwen4 ratios `1.00 : 1.37 : 1.92` for
-/// `k = 1, 3, 7`). Pure function of `(rows, k)` — completely immune to wall-clock jitter,
+/// `k = 1, 3, 7`). Widths beyond the measured `k = 7` frontier (Stage 2: wide verification,
+/// `k <= 15`) extend the same linear roofline per-row slope until online pricing calibrates a
+/// `(shape, k)` cell. Pure function of `(rows, k)` — completely immune to wall-clock jitter,
 /// host PLE page faults, and cross-request mutable probe state.
 pub(super) fn deterministic_relative_cost(rows: usize, k: usize) -> f64 {
     let slope = match rows {
@@ -220,7 +223,9 @@ impl ContinuousScheduler {
     /// The next worker barrier already drains all Sync acknowledgements. Retire the
     /// sample there instead of measuring just the verifier or synchronizing the stream.
     pub(crate) fn start_sync_sample(&mut self, scheduled: &ScheduledMtpRound, started: Instant) {
+        // Suffix rounds skip the model draft forward, so their timing would underprice K.
         if !self.dynamic_spec_enabled()
+            || scheduled.suffix_round
             || !scheduled.token_masks.is_empty()
             || !scheduled.hicache_prefetch_ops.is_empty()
             || !scheduled.hicache_evict_ops.is_empty()
@@ -264,7 +269,9 @@ mod tests {
     fn changes_width_only_when_benefit_is_measured_for_this_shape() {
         let shape = Shape::new(1, 1024, false);
         let mut costs = RoundCosts::default();
-        let yields = [0., 1.5, 1.9, 2.2, 2.6, 0., 0., 0.];
+        let yields = [
+            0., 1.5, 1.9, 2.2, 2.6, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
+        ];
         let pick = |c: &RoundCosts, s| c.choose(s, 4, &[4, 2], &yields);
         for bad in [0., -1., f64::NAN, f64::INFINITY] {
             costs.observe(shape, 2, bad);
@@ -288,8 +295,13 @@ mod tests {
         ] {
             assert_eq!(pick(&costs, other), 4);
         }
-        assert_eq!(costs.samples, [0, 15, 0, 8, 0, 0, 0]);
-        let high = [0., 2., 3., 4., 5., 0., 0., 0.];
+        assert_eq!(
+            costs.samples,
+            [0, 15, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let high = [
+            0., 2., 3., 4., 5., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
+        ];
         assert_eq!(costs.choose(shape, 4, &[4, 2], &high), 4);
     }
 
@@ -298,7 +310,9 @@ mod tests {
         let shape = Shape::new(8, 1024, false);
         let mut costs = RoundCosts::default();
         // High acceptance where low-concurrency would NOT probe, yet C=8 probes after 2 samples!
-        let yields = [0., 14.4, 20.0, 23.6, 26.0, 28.0, 30.0, 38.0];
+        let yields = [
+            0., 14.4, 20.0, 23.6, 26.0, 28.0, 30.0, 38.0, 0., 0., 0., 0., 0., 0., 0., 0.,
+        ];
         let captured = [7, 3, 1];
 
         // First 4 rounds sample full k=7 (replacing a cold lazy-capture spike on sample 1).
@@ -333,7 +347,9 @@ mod tests {
         let shape = Shape::new(32, 1024, false);
         let mut costs = RoundCosts::default();
         // ~7.0 tokens/round/seq across C=32 -> 224.0 > (1 + 0.68 * 7) * 32 = 184.32.
-        let yields = [0., 62.0, 92.0, 120.0, 146.0, 172.0, 198.0, 224.0];
+        let yields = [
+            0., 62.0, 92.0, 120.0, 146.0, 172.0, 198.0, 224.0, 0., 0., 0., 0., 0., 0., 0., 0.,
+        ];
         let captured = [7, 3, 1];
         for _ in 0..10 {
             assert_eq!(costs.choose(shape, 7, &captured, &yields), 7);
@@ -347,28 +363,40 @@ mod tests {
     fn deterministic_cost_narrows_low_accept_and_preserves_high_accept() {
         let captured = [7, 3, 1];
         // C=1 creative prose (~25% survival): expected[1]=1.25, [3]=1.33, [7]=1.33 -> narrows to 1.
-        let low_c1 = [0.0, 1.25, 1.31, 1.33, 1.33, 1.33, 1.33, 1.33];
+        let low_c1 = [
+            0.0, 1.25, 1.31, 1.33, 1.33, 1.33, 1.33, 1.33, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
         assert_eq!(
             RoundCosts::choose_deterministic(1, 7, &captured, &low_c1),
             1
         );
         // C=1 medium prose (~50% survival): expected[1]=1.50, [3]=1.875, [7]=1.992 -> narrows to 3.
-        let med_c1 = [0.0, 1.50, 1.75, 1.875, 1.9375, 1.96875, 1.984, 1.992];
+        let med_c1 = [
+            0.0, 1.50, 1.75, 1.875, 1.9375, 1.96875, 1.984, 1.992, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0,
+        ];
         assert_eq!(
             RoundCosts::choose_deterministic(1, 7, &captured, &med_c1),
             3
         );
         // C=1 high-accept code (~80% survival): stays at full k=7.
-        let high_c1 = [0.0, 1.80, 2.44, 2.952, 3.36, 3.69, 3.95, 4.16];
+        let high_c1 = [
+            0.0, 1.80, 2.44, 2.952, 3.36, 3.69, 3.95, 4.16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
         assert_eq!(
             RoundCosts::choose_deterministic(1, 7, &captured, &high_c1),
             7
         );
         // C=8 realistic chat (~55% survival, 8 rows): narrows below 7.
-        let chat_c8 = [0.0, 12.4, 14.8, 16.2, 16.9, 17.3, 17.6, 17.7];
+        let chat_c8 = [
+            0.0, 12.4, 14.8, 16.2, 16.9, 17.3, 17.6, 17.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
         assert!(RoundCosts::choose_deterministic(8, 7, &captured, &chat_c8) < 7);
         // C=16 high-accept bench (~90% survival, 16 rows): stays on full k=7.
-        let high_c16 = [0.0, 30.4, 43.36, 55.02, 65.52, 74.97, 83.47, 91.12];
+        let high_c16 = [
+            0.0, 30.4, 43.36, 55.02, 65.52, 74.97, 83.47, 91.12, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0,
+        ];
         assert_eq!(
             RoundCosts::choose_deterministic(16, 7, &captured, &high_c16),
             7

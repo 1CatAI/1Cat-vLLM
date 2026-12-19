@@ -191,7 +191,7 @@ impl Qwen4ExecView<'_> {
             && qwen4_allow_skinny_single_pass_moe(
                 self.allow_global_bss_decode_kernels(),
                 num_tokens,
-                max_q_len,
+                self.path_q(max_q_len),
             )
             && let (Some(w13_buf), Some(w2_buf), Some((rw_ptr, sw_ptr, sh_down_w, sh_gate_w))) = (
                 w13_scales_f16,
@@ -355,7 +355,7 @@ impl Qwen4ExecView<'_> {
             && qwen4_allow_skinny_single_pass_moe(
                 self.allow_global_bss_decode_kernels(),
                 num_tokens,
-                max_q_len,
+                self.path_q(max_q_len),
             )
             && let Some((rw_ptr, sw_ptr, sh_down_w, sh_gate_w)) =
                 self.resolve_skinny_router_shared_ptrs(moe, rw_packed, sw_packed)

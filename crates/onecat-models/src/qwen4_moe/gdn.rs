@@ -50,7 +50,8 @@ impl Qwen4ExecView<'_> {
             && sh.gdn_pool.verify_replay_enabled()
             && spec_max_b > 0
             && (num_seqs as usize) <= spec_max_b
-            && max_q_len <= 8;
+            // Stage 2 (wide verification): suffix rounds verify up to GDN_VERIFY_TMAX tokens.
+            && (max_q_len as usize) <= crate::blocks::GDN_VERIFY_TMAX;
         let mut gdn_in_fused = false;
         let mut ba_is_fused = false;
 

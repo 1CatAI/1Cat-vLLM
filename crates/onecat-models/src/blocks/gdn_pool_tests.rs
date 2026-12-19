@@ -244,7 +244,11 @@ fn non_decoupled_identity_mapper_and_eligibility_helpers() {
     assert!(verify_replay_dims_eligible(30, 128, 128, 4, 8, 16, 5));
     assert!(!verify_replay_dims_eligible(0, 128, 128, 4, 8, 16, 5));
     assert!(!verify_replay_dims_eligible(30, 64, 128, 4, 8, 16, 5));
-    assert!(!verify_replay_dims_eligible(30, 128, 128, 4, 8, 16, 9));
+    // Stage 2 (wide verification): rounds wider than the old 8-token frontier are eligible
+    // up to GDN_VERIFY_TMAX (= SPEC_VERIFY_K_CEIL + 1 = 16).
+    assert!(verify_replay_dims_eligible(30, 128, 128, 4, 8, 16, 9));
+    assert!(verify_replay_dims_eligible(30, 128, 128, 4, 8, 16, 16));
+    assert!(!verify_replay_dims_eligible(30, 128, 128, 4, 8, 16, 17));
     assert_eq!(
         compute_prefix_gdn_slots(false, 30, 12288, 524288, 384 << 20),
         0

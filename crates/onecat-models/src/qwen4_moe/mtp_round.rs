@@ -500,11 +500,31 @@ impl Qwen4MoeRank {
             } else {
                 ops_mem::stream_sync(copy_stream)?;
             }
+            if let (Some(mtp), Some(fe), Some(fe_scratch)) = (
+                self.mtp.as_ref(),
+                self.shared.foreign_engram.as_deref(),
+                self.foreign_engram_scratch.as_mut(),
+            ) {
+                fe.prepare_split_verify_rows(
+                    fe_scratch,
+                    &round.last_accepted_tokens[..actual_b],
+                    &mtp.h_round_out[..actual_b * k],
+                    &mtp.h_round_meta[off.v_ss..off.v_ss + eff_b],
+                    &mtp.h_round_meta[off.v_out_ss..off.v_out_ss + verify_tokens],
+                    actual_b,
+                    eff_b,
+                    k,
+                    copy_stream,
+                )?;
+            }
             drafts_on_host = true;
             if let Some(ref ple_scratch) = self.ple_scratch
                 && ple_scratch.pending_async_wait.replace(false)
             {
                 ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
+            }
+            if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+                fe_scratch.wait_all_pending(stream)?;
             }
             let mtp = self.mtp_ref()?;
             if use_short_graph && mtp.short_verify_l1_n_graphs.has_bucket(sub_key) {
@@ -514,7 +534,7 @@ impl Qwen4MoeRank {
                 mtp.long_verify_l1_n_graphs.launch_bucket(sub_key, stream)?;
             }
         } else {
-            if self.shared.ple.is_some() {
+            if self.shared.ple.is_some() || self.shared.foreign_engram.is_some() {
                 {
                     let mtp = self.mtp_mut()?;
                     ops_mem::memcpy_d2h_slice_async(
@@ -557,12 +577,38 @@ impl Qwen4MoeRank {
                         ple_async,
                     )?;
                 }
+                if let (Some(mtp), Some(fe), Some(fe_scratch)) = (
+                    self.mtp.as_ref(),
+                    self.shared.foreign_engram.as_deref(),
+                    self.foreign_engram_scratch.as_mut(),
+                ) {
+                    let (fe_stream, fe_async) = if use_graph {
+                        (stream, false)
+                    } else {
+                        (sess.copy_stream(), true)
+                    };
+                    fe.prepare_batch_rows(
+                        fe_scratch,
+                        &v_tokens,
+                        &mtp.h_round_meta[off.v_qs..off.v_qs + eff_b + 1],
+                        &mtp.h_round_meta[off.v_ss..off.v_ss + eff_b],
+                        Some(&mtp.h_round_meta[off.v_out_ss..off.v_out_ss + verify_tokens]),
+                        eff_b,
+                        verify_tokens,
+                        stream,
+                        fe_stream,
+                        fe_async,
+                    )?;
+                }
             }
             if use_short_graph && self.mtp_ref()?.short_verify_graphs.has_bucket(sub_key) {
                 if let Some(ref ple_scratch) = self.ple_scratch
                     && ple_scratch.pending_async_wait.replace(false)
                 {
                     ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
+                }
+                if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+                    fe_scratch.wait_all_pending(stream)?;
                 }
                 self.mtp_ref()?
                     .short_verify_graphs
@@ -572,6 +618,9 @@ impl Qwen4MoeRank {
                     && ple_scratch.pending_async_wait.replace(false)
                 {
                     ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
+                }
+                if let Some(ref fe_scratch) = self.foreign_engram_scratch {
+                    fe_scratch.wait_all_pending(stream)?;
                 }
                 graph_cache.launch(verify_key, stream)?;
             } else {

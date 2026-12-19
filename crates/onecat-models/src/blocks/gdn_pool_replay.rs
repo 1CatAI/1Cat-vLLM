@@ -8,7 +8,9 @@ use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DevicePtr, OnecatGdnVerify3In1Desc, OnecatStream, PinnedBuf, Session};
 use tracing::info;
 
-use super::{GdnReplayState, GdnReplayTracker, HybridGdnPool, verify_replay_dims_eligible};
+use super::{
+    GDN_VERIFY_TMAX, GdnReplayState, GdnReplayTracker, HybridGdnPool, verify_replay_dims_eligible,
+};
 
 impl HybridGdnPool {
     /// Initializes 3-in-1 fused GDN verify + deferred replay buffers when hardware & shape qualify.
@@ -50,7 +52,7 @@ impl HybridGdnPool {
         }
 
         let rbuf_layer_bytes = if enabled {
-            let seq_floats = 8usize
+            let seq_floats = GDN_VERIFY_TMAX
                 * ((self.k_heads_local as usize) * 128
                     + (self.v_heads_local as usize) * 128
                     + (self.v_heads_local as usize) * 2);
@@ -59,7 +61,7 @@ impl HybridGdnPool {
             0
         };
         let chist_layer_bytes = if enabled {
-            2 * max_batch * 8usize * (self.qkv_dim_local as usize) * 2
+            2 * max_batch * GDN_VERIFY_TMAX * (self.qkv_dim_local as usize) * 2
         } else {
             0
         };

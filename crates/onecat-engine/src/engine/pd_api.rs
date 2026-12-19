@@ -23,7 +23,7 @@ use super::telemetry::{ResidentKvSummary, print_ready_and_kv_banner};
 use super::types::{ControlCmd, EngineStats, RankInitReport, SharedState};
 
 /// Intersects per-bucket captured speculative widths across all TP ranks (sorted ascending by
-/// bucket, descending by `k`). Returns empty when MTP is inactive or no rank captured graphs.
+/// bucket, descending by `k`; up to the Stage 2 wide-suffix ceiling). Empty without MTP graphs.
 pub(super) fn intersect_captured_spec_ks(
     reports: &[RankInitReport],
     active_mtp_steps: usize,
@@ -40,7 +40,7 @@ pub(super) fn intersect_captured_spec_ks(
             .iter()
             .copied()
             .filter(|&k| {
-                (1..=active_mtp_steps).contains(&k)
+                (1..=active_mtp_steps.max(onecat_plan::SPEC_VERIFY_K_CEIL)).contains(&k)
                     && reports[1..].iter().all(|rep| {
                         rep.captured_spec_ks
                             .iter()

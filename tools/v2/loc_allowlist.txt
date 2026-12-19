@@ -18,3 +18,5 @@ crates/onecat-engine/src/scheduler/policy.rs 1150 # Cohesive SGLang-aligned sche
 crates/onecat-engine/src/scheduler/prefix.rs 1450 # Cohesive LPM/FCFS prefix admission, sparse multi-scale checkpoint planner, and FlashStates Unit Eviction sync
 crates/onecat-engine/src/scheduler/commit.rs 1350 # Cohesive standard, Jump-Forward, PP-Spec, and MTP/DFlash2 step commit & ITL telemetry
 crates/onecat-engine/src/scheduler/lane.rs 1300 # Cohesive Mini-PD Prefill Lane admission, chunk slicing, checkpoint commit, and symmetric demotion
+crates/onecat-engine/src/engine/sampler/spec.rs 950 # Cohesive sparse/shortlist/full-vocab spec-rejection sampler incl. sampled top-k suffix-draft path
+crates/onecat-models/src/qwen4_moe/runner.rs 900 # Cohesive Qwen4-MoE runner: DFlash2 capture, wide-suffix verify, and suffix-draft sampling state machine

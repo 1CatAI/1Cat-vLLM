@@ -15,6 +15,15 @@ mod qwen4_budget;
 pub mod scheduler_config;
 mod vram_budget;
 
+/// Widest speculative verification round, in draft tokens: a round verifies `k + 1` tokens
+/// (1 base + up to `k` drafts) with `k <= SPEC_VERIFY_K_CEIL`. Stage 2 (wide verification):
+/// the model drafter stays at its own depth (`mtp_steps`), while suffix-drafted rounds may
+/// verify up to this width. Verification capacity is `SPEC_VERIFY_K_CEIL + 1` tokens; this
+/// constant must mirror `kGdnVerifyTMax` in `csrc/sm70/kernels/ssm/gdn_verify_common.cuh` and the
+/// `GDN_VERIFY_TMAX` mirror in `onecat-models` (rollback buffers, eligibility, and budget
+/// sizing are all keyed off it).
+pub const SPEC_VERIFY_K_CEIL: usize = 15;
+
 pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
     LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, pack_has_dflash2,

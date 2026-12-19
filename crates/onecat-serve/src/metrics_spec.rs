@@ -49,16 +49,26 @@ pub(super) fn append_spec_telemetry(out: &mut String, escaped: &str, sp: &SpecTe
          # TYPE onecat_spec_decode_avg_round_seconds gauge\n\
          onecat_spec_decode_avg_round_seconds{{model=\"{escaped}\"}} {:.6}\n\
          # HELP onecat_spec_decode_rounds_by_k Cumulative speculative verification rounds at draft width k.\n\
-         # TYPE onecat_spec_decode_rounds_by_k counter\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"1\"}} {}\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"2\"}} {}\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"3\"}} {}\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"4\"}} {}\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"5\"}} {}\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"6\"}} {}\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"7\"}} {}\n\
-         onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"8\"}} {}\n\
-         # HELP onecat_regular_decode_steps_total Cumulative pure regular-decode GPU steps (no speculation).\n\
+         # TYPE onecat_spec_decode_rounds_by_k counter\n",
+        sp.draft_proposed,
+        sp.draft_accepted,
+        sp.verified_tokens,
+        sp.delivered_tokens,
+        sp.trimmed_tokens,
+        accept_ratio,
+        avg_round_s,
+    );
+    // Width k is recorded at `rounds_by_k[k - 1]`, up to the widest suffix round.
+    for (i, rounds) in sp.rounds_by_k.iter().enumerate() {
+        let k = i + 1;
+        let _ = writeln!(
+            out,
+            "onecat_spec_decode_rounds_by_k{{model=\"{escaped}\",width=\"{k}\"}} {rounds}"
+        );
+    }
+    let _ = write!(
+        out,
+        "# HELP onecat_regular_decode_steps_total Cumulative pure regular-decode GPU steps (no speculation).\n\
          # TYPE onecat_regular_decode_steps_total counter\n\
          onecat_regular_decode_steps_total{{model=\"{escaped}\"}} {}\n\
          # HELP onecat_regular_decode_tokens_total Cumulative tokens emitted by pure regular-decode GPU steps.\n\
@@ -67,25 +77,7 @@ pub(super) fn append_spec_telemetry(out: &mut String, escaped: &str, sp: &SpecTe
          # HELP onecat_regular_decode_avg_step_seconds Mean wall time per pure regular-decode GPU step.\n\
          # TYPE onecat_regular_decode_avg_step_seconds gauge\n\
          onecat_regular_decode_avg_step_seconds{{model=\"{escaped}\"}} {:.6}\n",
-        sp.draft_proposed,
-        sp.draft_accepted,
-        sp.verified_tokens,
-        sp.delivered_tokens,
-        sp.trimmed_tokens,
-        accept_ratio,
-        avg_round_s,
-        // The engine records width k at rounds_by_k[k - 1] (telemetry.rs, k in 1..=8).
-        sp.rounds_by_k[0],
-        sp.rounds_by_k[1],
-        sp.rounds_by_k[2],
-        sp.rounds_by_k[3],
-        sp.rounds_by_k[4],
-        sp.rounds_by_k[5],
-        sp.rounds_by_k[6],
-        sp.rounds_by_k[7],
-        sp.regular_decode_steps,
-        sp.regular_decode_tokens,
-        regular_avg_step_s,
+        sp.regular_decode_steps, sp.regular_decode_tokens, regular_avg_step_s,
     );
 }
 

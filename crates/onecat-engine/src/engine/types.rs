@@ -19,7 +19,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
     Session, SmPartition, Stream, comm as ops_comm, mem as ops_mem, stream_sync,
 };
-use onecat_plan::{ModelFamily, PrefillLanePlan, SchedulerPolicyConfig};
+use onecat_plan::{ModelFamily, PrefillLanePlan, SPEC_VERIFY_K_CEIL, SchedulerPolicyConfig};
 use onecat_weights::LoadTimings;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,7 @@ pub struct EngineStats {
     pub avg_queue_wait_ms: f64,
     pub mtp_steps: usize,
     pub mtp_rounds: u64,
-    pub spec_cost_samples_by_k: [u64; 7],
+    pub spec_cost_samples_by_k: [u64; SPEC_VERIFY_K_CEIL],
     pub spec_cost_overrides: u64,
     pub prefill_yields: u64,
     pub mtp_accepted_tokens: u64,
@@ -512,6 +512,7 @@ pub(super) struct RankInitReport {
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) supports_embeddings: bool,
+    pub(super) accepts_external_drafts: bool,
     pub(super) has_vision_tower: bool,
 }
 
@@ -537,6 +538,7 @@ pub(crate) struct SharedState {
     pub(super) spec_gpu_timing_enabled: AtomicBool,
     pub(super) spec_gpu_samples: Mutex<Vec<SpecGpuTimingSample>>,
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
+    pub(super) suffix: super::suffix_control::SuffixSwitch,
     #[allow(dead_code)]
     pub radix_digest_hashes: Arc<RwLock<Vec<u64>>>,
 }
@@ -568,6 +570,7 @@ impl SharedState {
             spec_gpu_timing_enabled: AtomicBool::new(false),
             spec_gpu_samples: Mutex::new(Vec::new()),
             spec_round_samples: Mutex::new(Vec::new()),
+            suffix: Default::default(),
             radix_digest_hashes: Arc::new(RwLock::new(Vec::new())),
         }
     }

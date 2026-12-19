@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 rayon = "1"
 serde_json.workspace = true
+tokenizers.workspace = true
 tracing.workspace = true
 onecat-ops.workspace = true
 onecat-plan.workspace = true

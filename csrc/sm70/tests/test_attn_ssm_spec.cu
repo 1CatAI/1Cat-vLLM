@@ -2222,7 +2222,8 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
                               const std::vector<int32_t>& tc_lens,
                               float v_scale, float s_scale, float rms_eps,
                               bool check_out_k16,
-                              bool compare_null_f16_degrades, uint32_t seed) {
+                              bool compare_null_f16_degrades, uint32_t seed,
+                              int32_t r1_per_seq = 6) {
   const int32_t num_seqs = static_cast<int32_t>(r0_lens.size());
   const int32_t num_k_heads = 2;
   const int32_t num_v_heads = 8;
@@ -2235,8 +2236,9 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
   const int32_t qkv_dim = 2 * q_dim + total_v;
   const int32_t num_slots = num_seqs + 2;
   const int32_t rbuf_nmax = num_seqs;
-  constexpr int32_t kTMax = 8;
-  constexpr int32_t kR1PerSeq = 6;
+  // Rollback/conv-history stride: mirrors `kGdnVerifyTMax` in gdn_verify.cu (Stage 2: 16).
+  constexpr int32_t kTMax = 16;
+  const int32_t kR1PerSeq = r1_per_seq;
 
   bool any_r0 = false;
   for (int32_t r : r0_lens) {
@@ -2687,6 +2689,35 @@ bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
                                 {0, 1, 2, 3, 5, 1, 2, 3},
                                 {4, 5, 3, 4, 5, 2, 3, 4}, 1e-4f, 5e-5f, 1e-13f,
                                 false, true, 9703u)) {
+    return false;
+  }
+
+  // 5. Stage 2 wide verification: 16-token rounds, replaying up to 15 accepted tokens.
+  if (!run_gdn_verify_3in1_case(sess, st, "wide VStrips=2 seq=4 R0={0,7,12,15} Tc<=16",
+                                {0, 7, 12, 15}, {16, 9, 16, 13}, 0.4f, 0.15f, 1e-6f,
+                                true, false, 9801u, 16)) {
+    return false;
+  }
+  if (!run_gdn_verify_3in1_case(sess, st, "wide VStrips=4 seq=8 R0={1,16,3,8,..}",
+                                {1, 16, 3, 8, 0, 11, 15, 5},
+                                {16, 16, 7, 12, 16, 1, 16, 9}, 0.4f, 0.15f, 1e-6f,
+                                false, false, 9802u, 16)) {
+    return false;
+  }
+  // 1-wave kernel variants (total_heads 8 -> 416t 32-lane, 16 -> 512t 16-lane).
+  if (!run_gdn_verify_3in1_case(sess, st, "wide 1wave-416 seq=1 R0=12 Tc=16",
+                                {12}, {16}, 0.4f, 0.15f, 1e-6f, true, false,
+                                9803u, 16)) {
+    return false;
+  }
+  if (!run_gdn_verify_3in1_case(sess, st, "wide 1wave-512 seq=2 R0={15,9}",
+                                {15, 9}, {16, 14}, 0.4f, 0.15f, -1e-6f, true,
+                                false, 9804u, 16)) {
+    return false;
+  }
+  if (!run_gdn_verify_3in1_case(sess, st, "wide 1wave-512 seq=2 R0={16,0}",
+                                {16, 0}, {11, 16}, 0.4f, 0.15f, 1e-6f, false,
+                                false, 9805u, 16)) {
     return false;
   }
   return true;
@@ -4386,6 +4417,89 @@ bool test_penalties_mask_topk_and_spec_rejection(OnecatSession sess,
     CHECK_TRUE(chi2 < 35.0, "spec rejection unbiased chi2 < 35.0");
     CHECK_TRUE(std::fabs(emp_acc - filt_probs[draft_idx]) < 0.03,
                "spec rejection accept rate matches p_draft");
+
+    // Part 3: host-proposed (point-mass) drafts at the widest round, verify_k = 16, with top_k and
+    // per-sequence seeds. Every emitted token, accepted, resampled or bonus, must follow the
+    // filtered target; a draft outside the kept set is never accepted and biases nothing.
+    const int32_t wn = 6000, wk = 16, wtoks = 8, wkeep = 5;
+    const float wlog[wtoks] = {6.0f, 4.0f, 3.5f, 3.0f, 2.5f, 2.0f, 1.0f, 0.0f};
+    double wz = 0.0, wkept = 0.0, wprob[wkeep];
+    for (int i = 0; i < wtoks; ++i) wz += std::exp(wlog[i] - wlog[0]);
+    for (int i = 0; i < wkeep; ++i) wkept += std::exp(wlog[i] - wlog[0]);
+    for (int i = 0; i < wkeep; ++i)
+      wprob[i] = std::exp(wlog[i] - wlog[0]) / wkept;
+    std::vector<uint32_t> w_pack(static_cast<size_t>(wn) * wk * pack_stride);
+    for (int32_t r = 0; r < wn * wk; ++r) {
+      uint32_t* p = &w_pack[static_cast<size_t>(r) * pack_stride];
+      for (int32_t i = 0; i < k; ++i) {
+        p[i] = f2u(i < wtoks ? wlog[i] : -INFINITY);
+        p[k + i] = static_cast<uint32_t>(i < wtoks ? tok_ids[i] : -1);
+      }
+      p[2 * k] = f2u(static_cast<float>(wlog[0] + std::log(wz)));
+      p[2 * k + 1] = f2u(-INFINITY);
+    }
+    std::vector<float> w_t(wn, 1.0f), w_p(wn, 1.0f);
+    std::vector<int32_t> w_k(wn, wkeep);
+    std::vector<uint64_t> w_s(wn);
+    for (int32_t i = 0; i < wn; ++i) w_s[i] = 0x9E3779B97F4A7C15ULL * (i + 1);
+    DevBuf<uint32_t> d_wpk(sess, w_pack.size());
+    DevBuf<float> d_wt(sess, wn), d_wp(sess, wn);
+    DevBuf<int32_t> d_wtk(sess, wn), d_wdr(sess, wn * (wk - 1)), d_wac(sess, wn),
+        d_wat(sess, wn * wk);
+    DevBuf<uint64_t> d_ws(sess, wn);
+    CHECK_TRUE(d_wpk.upload(w_pack, st) && d_wt.upload(w_t, st) &&
+                   d_wp.upload(w_p, st) && d_wtk.upload(w_k, st) &&
+                   d_ws.upload(w_s, st),
+               "ul wide rejection inputs");
+    for (const int32_t wdraft : {0, wkeep}) {  // likely token, then one outside top_k
+      std::vector<int32_t> w_dr(static_cast<size_t>(wn) * (wk - 1),
+                                tok_ids[wdraft]);
+      CHECK_TRUE(d_wdr.upload(w_dr, st), "ul wide drafts");
+      OnecatSpecRejectionTopkDesc wrd{};
+      wrd.gathered_packed = d_wpk.ptr;
+      wrd.draft_tokens = d_wdr.ptr;
+      wrd.temperatures = d_wt.ptr;
+      wrd.top_ps = d_wp.ptr;
+      wrd.top_ks = d_wtk.ptr;
+      wrd.out_accepted_counts = d_wac.ptr;
+      wrd.out_accepted_tokens = d_wat.ptr;
+      wrd.tp_size = 1;
+      wrd.num_seqs = wn;
+      wrd.verify_k = wk;
+      wrd.k = k;
+      wrd.draft_row_stride = wk - 1;
+      wrd.seeds = d_ws.ptr;
+      CHECK_OK(onecat_spec_rejection_sample_topk(&wrd, st));
+      std::vector<int32_t> wac, wat;
+      CHECK_TRUE(d_wac.download(wac, st) && d_wat.download(wat, st),
+                 "dl wide rejection outputs");
+      std::vector<int64_t> seen(wkeep, 0);
+      int64_t emitted = 0, full = 0;
+      for (int32_t q = 0; q < wn; ++q) {
+        CHECK_TRUE(wac[q] >= 1 && wac[q] <= wk, "wide accepted count in range");
+        full += wac[q] == wk;
+        for (int32_t j = 0; j < wac[q]; ++j, ++emitted) {
+          int idx = -1;
+          for (int i = 0; i < wkeep; ++i)
+            if (tok_ids[i] == wat[q * wk + j]) idx = i;
+          CHECK_TRUE(idx >= 0, "wide round emitted a token outside top_k");
+          ++seen[idx];
+        }
+      }
+      double wchi = 0.0;
+      for (int i = 0; i < wkeep; ++i) {
+        const double want = emitted * wprob[i];
+        wchi += (seen[i] - want) * (seen[i] - want) / want;
+      }
+      std::printf("       Wide point-mass drafts: draft=%d emitted=%lld full=%lld "
+                  "chi2=%.2f (df=%d)\n",
+                  wdraft, static_cast<long long>(emitted),
+                  static_cast<long long>(full), wchi, wkeep - 1);
+      CHECK_TRUE(wchi < 25.0, "wide point-mass drafts keep the target distribution");
+      const double p_full = wdraft == 0 ? std::pow(wprob[0], wk - 1) : 0.0;
+      CHECK_TRUE(std::fabs(static_cast<double>(full) / wn - p_full) < 0.015,
+                 "wide rounds are fully accepted as often as the target allows");
+    }
   }
 
   std::printf(

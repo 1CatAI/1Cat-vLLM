@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Target sampling for deterministic speculative drafts for MTP-4 / DFlash2-7.
+// onecat-loc-exempt: cohesive sparse/shortlist/full-vocab spec-rejection sampler core
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -477,6 +478,110 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         // executes FIFO on the same stream, shortlist host staging is double-buffered, and
         // rank 0's `all_gather` + `stream_sync` causally drains every peer collective before
         // the coordinator dispatches the next round.
+        Ok((Vec::new(), Vec::new(), None))
+    }
+}
+
+/// Rejection-sample already-gathered packed top-k rows (the sampled suffix-draft fast path).
+/// Stages row params through the same rank-0 machinery as
+/// [`execute_sparse_spec_rejection_masked`], draws provisional tokens with
+/// `tp_merge_topk_and_sample`, reads them back through the pinned rank-0 staging, and derives
+/// acceptance counts on the CPU with [`match_spec_samples`]. Callers certify top-k coverage and
+/// fall back to the exact path when the shortlist cannot cover the requested rank.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_gathered_rows(
+    rank: usize,
+    world_size: usize,
+    sharded: bool,
+    sb: &SamplerBuffers,
+    gathered_ptr: *const u32,
+    draft_tokens: &[i32],
+    sampling: &[SamplingParams],
+    num_seqs: i32,
+    verify_k: i32,
+    seq_seeds: &[u64],
+    stream: OnecatStream,
+) -> Result<SpecRejectionOutput> {
+    let total_rows = (num_seqs as usize) * (verify_k as usize);
+    if rank == 0 {
+        let want_logprobs = sampling.iter().any(|s| s.logprobs || s.top_logprobs > 0);
+        let max_top_lp = sampling
+            .iter()
+            .map(|s| s.top_logprobs)
+            .max()
+            .unwrap_or(0)
+            .min(MAX_TOP_LOGPROBS);
+        let (params, offsets) =
+            upload_staged_row_params(sb, sampling, seq_seeds, verify_k as usize, stream)?;
+        let b0 = resolve_rank0_spec_bufs(sb, params, offsets)?;
+        let merge = OnecatTpMergeSampleDesc {
+            gathered_packed: gathered_ptr,
+            temperatures: DevicePtr::from_buf_offset(b0.params, b0.offsets.temps)
+                .as_typed_ptr::<f32>(),
+            top_ps: DevicePtr::from_buf_offset(b0.params, b0.offsets.top_ps).as_typed_ptr::<f32>(),
+            top_ks: DevicePtr::from_buf_offset(b0.params, b0.offsets.top_ks).as_typed_ptr::<i32>(),
+            min_ps: DevicePtr::from_buf_offset(b0.params, b0.offsets.min_ps).as_typed_ptr::<f32>(),
+            seeds: DevicePtr::from_buf_offset(b0.params, b0.offsets.seeds).as_typed_ptr::<u64>(),
+            out_token_ids: b0.out_tokens.as_mut_ptr() as *mut i32,
+            out_token_logprobs: if want_logprobs {
+                b0.out_lp.as_mut_ptr() as *mut f32
+            } else {
+                ptr::null_mut()
+            },
+            out_top_logprob_vals: if max_top_lp > 0 {
+                b0.out_tlp_v.as_mut_ptr() as *mut f32
+            } else {
+                ptr::null_mut()
+            },
+            out_top_logprob_ids: if max_top_lp > 0 {
+                b0.out_tlp_i.as_mut_ptr() as *mut i32
+            } else {
+                ptr::null_mut()
+            },
+            top_logprobs_n: max_top_lp as i32,
+            tp_size: if sharded { world_size as i32 } else { 1 },
+            num_rows: total_rows as i32,
+            k: SPARSE_TOPK_K as i32,
+            ..OnecatTpMergeSampleDesc::default()
+        };
+        ops_spec::tp_merge_topk_and_sample(&merge, stream)?;
+        let mut h = b0
+            .host
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SamplerBuffers h_rank0 lock poisoned"))?;
+        let top_n = total_rows * max_top_lp;
+        b0.out_tokens
+            .copy_to_host_slice(&mut h.sampled_tokens[..total_rows], stream)?;
+        if want_logprobs {
+            b0.out_lp
+                .copy_to_host_slice(&mut h.lp_vals[..total_rows], stream)?;
+        }
+        if max_top_lp > 0 {
+            b0.out_tlp_v
+                .copy_to_host_slice(&mut h.top_vals[..top_n], stream)?;
+            b0.out_tlp_i
+                .copy_to_host_slice(&mut h.top_ids[..top_n], stream)?;
+        }
+        stream_sync(stream)?;
+        let (counts, accepted_tokens) = match_spec_samples(
+            draft_tokens,
+            &h.sampled_tokens[..total_rows],
+            num_seqs as usize,
+            verify_k as usize,
+        );
+        let logprobs = want_logprobs.then(|| {
+            build_spec_logprob_infos(
+                sampling,
+                verify_k as usize,
+                &h.lp_vals[..total_rows],
+                &h.top_vals[..top_n],
+                &h.top_ids[..top_n],
+                max_top_lp,
+            )
+        });
+        Ok((counts, accepted_tokens, logprobs))
+    } else {
+        stream_sync(stream)?;
         Ok((Vec::new(), Vec::new(), None))
     }
 }

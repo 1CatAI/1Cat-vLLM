@@ -254,6 +254,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            spec_suffix,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -371,6 +372,7 @@ async fn main() -> Result<()> {
                     bench_sampling,
                     prefix_mode,
                     spec_gpu_timing,
+                    spec_suffix,
                     scheduler_policy: sched_policy,
                 },
             )
@@ -381,6 +383,7 @@ async fn main() -> Result<()> {
             cache_dir,
             dflash2_dir,
             dspark_dir,
+            foreign_engram,
             embed_from,
             model,
             served_name,
@@ -401,6 +404,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            spec_suffix,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -419,6 +423,13 @@ async fn main() -> Result<()> {
             scheduler,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
+            let engram = *foreign_engram;
+            if engram.foreign_engram_dir.is_some() || engram.foreign_engram_adapter.is_some() {
+                onecat_models::qwen4_moe::set_foreign_engram_config(
+                    engram.foreign_engram_dir,
+                    engram.foreign_engram_adapter,
+                );
+            }
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
@@ -526,6 +537,10 @@ async fn main() -> Result<()> {
                 cfg,
                 sched_policy,
             )?);
+            if spec_suffix {
+                engine.set_suffix_drafts(true)?;
+                tracing::info!("model-free suffix drafts enabled for speculative rounds");
+            }
             for (lora_name, lora_path) in &startup_loras {
                 let info = engine.load_lora_adapter(lora_name, lora_path)?;
                 tracing::info!(

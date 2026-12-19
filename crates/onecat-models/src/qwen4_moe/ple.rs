@@ -22,8 +22,8 @@ use super::linear::{linear_forward_fast, pack_m8_concat};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
 use super::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, ple_ram_mode_is_anon,
+    prefetch_ple_row, record_already_warm, start_ple_prefetch_if_cold,
 };
 
 // ============================================================================
@@ -57,6 +57,14 @@ pub(super) fn init_ple_state(
     total_gdn_slots: usize,
     stream: OnecatStream,
 ) -> Result<Option<(Arc<PleShared>, PleScratch)>> {
+    if std::env::var("ONECAT_DISABLE_NATIVE_PLE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        if rank == 0 {
+            info!("native Qwen4 Layer-1 PLE disabled via ONECAT_DISABLE_NATIVE_PLE=1 (0 RAM PLE)");
+        }
+        return Ok(None);
+    }
     // Dynamic PLE discovery across all layers (RAM-mmappable ple_ngram_fp8.bin -> zero VRAM!)
     let mut found_meta = None;
     for li in 0..num_layers.max(2) {
@@ -108,12 +116,23 @@ pub(super) fn init_ple_state(
         .checked_mul(ple_row_dim)
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
-    let mmap = MmapReadOnly::open_random(&table_path).with_context(|| {
-        format!(
-            "failed to mmap local PLE sidecar '{}'",
-            table_path.display()
-        )
-    })?;
+    let use_anon_ram = ple_ram_mode_is_anon();
+    let t_ple = std::time::Instant::now();
+    let mmap = if use_anon_ram {
+        MmapReadOnly::open_ram_shared(&table_path).with_context(|| {
+            format!(
+                "failed to load local PLE sidecar '{}' into shared anonymous RAM",
+                table_path.display()
+            )
+        })?
+    } else {
+        MmapReadOnly::open_random(&table_path).with_context(|| {
+            format!(
+                "failed to mmap local PLE sidecar '{}'",
+                table_path.display()
+            )
+        })?
+    };
     anyhow::ensure!(
         mmap.len() == expected_bytes,
         "local PLE sidecar '{}' mapped {} bytes, expected {} bytes ({} rows x {} dim)",
@@ -124,7 +143,11 @@ pub(super) fn init_ple_state(
         ple_row_dim
     );
     if rank == 0 {
-        start_ple_prefetch_if_cold(&table_path, &mmap);
+        if use_anon_ram {
+            record_already_warm(mmap.len() as u64);
+        } else {
+            start_ple_prefetch_if_cold(&table_path, &mmap);
+        }
     }
 
     let mut multipliers = [0i64; 3];
@@ -147,14 +170,27 @@ pub(super) fn init_ple_state(
     let (_, conv_weight) = arena.get(&format!("layers.{ple_layer_idx}.ple.conv1d.weight"))?;
 
     if rank == 0 {
-        info!(
-            ple_layer_idx,
-            rows = ple_num_rows,
-            row_dim = ple_row_dim,
-            weight_scale = ws_v[0],
-            table = %table_path.display(),
-            "mapped RAM-resident PLE FP8 ngram table (0 VRAM)"
-        );
+        if mmap.is_anon_ram() {
+            info!(
+                ple_layer_idx,
+                rows = ple_num_rows,
+                row_dim = ple_row_dim,
+                weight_scale = ws_v[0],
+                gb = format_args!("{:.2}", mmap.len() as f64 / 1e9),
+                elapsed_s = format_args!("{:.3}", t_ple.elapsed().as_secs_f64()),
+                table = %table_path.display(),
+                "loaded dedicated RAM-resident PLE FP8 ngram table (0 VRAM, THP anonymous RAM, non-evictable)"
+            );
+        } else {
+            info!(
+                ple_layer_idx,
+                rows = ple_num_rows,
+                row_dim = ple_row_dim,
+                weight_scale = ws_v[0],
+                table = %table_path.display(),
+                "mapped RAM-resident PLE FP8 ngram table (0 VRAM)"
+            );
+        }
     }
 
     let (m8_kv_proj, m8_kv_ns) = if let (
@@ -748,48 +784,5 @@ impl Qwen4ExecView<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cold_parallel_ple_decode_matches_serial_and_direct_bit_for_bit() {
-        let (num_rows, row_dim, eos, n) = (512usize, 128usize, 151_645i64, 2071usize);
-        let bytes: Vec<u8> = (0..512 * 128).map(|i| (i % 251) as u8).collect();
-        let name = format!("onecat_ple_par_{}.bin", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, &bytes).unwrap();
-        let mmap = MmapReadOnly::open_random(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        let table = PleTable {
-            mmap,
-            num_rows,
-            row_dim,
-            eos_token_id: eos,
-            multipliers: [1_000_003, 1_000_033, 1_000_037],
-            head_offsets: std::array::from_fn(|h| (h as i64) * 32),
-            head_vocab_sizes: [32i64; 16],
-            fp8_lut: build_ple_fp8_to_fp16_lut(0.5),
-        };
-        let (emb_dim, qsl) = (16 * row_dim, [0usize, 36, 548, n]);
-        let (mut row_offs, mut direct) = (vec![0usize; n * 16], vec![0u16; n * emb_dim]);
-        for win in qsl.windows(2) {
-            let mut ctx = [eos, eos];
-            for tok in win[0]..win[1] {
-                let is_eos = tok.is_multiple_of(101);
-                let cur = if is_eos { eos } else { tok as i64 + 7 };
-                let out = &mut row_offs[tok * 16..(tok + 1) * 16];
-                table.compute_token_row_offs(cur, ctx[1], ctx[0], out);
-                let dst = &mut direct[tok * emb_dim..(tok + 1) * emb_dim];
-                table.fill_token_embedding_into(dst, cur, ctx[1], ctx[0]);
-                ctx = [ctx[1], cur];
-            }
-        }
-        let (mut serial, mut par) = (vec![0u16; n * emb_dim], vec![0u16; n * emb_dim]);
-        let raw = table.mmap.as_slice();
-        decode_ple_rows_serial(raw, &row_offs, row_dim, &table.fp8_lut, &mut serial);
-        decode_ple_rows_parallel(raw, &row_offs, row_dim, &table.fp8_lut, &mut par, n);
-        assert!(par.iter().any(|&v| v != 0));
-        assert_eq!(par, serial);
-        assert_eq!(par, direct);
-    }
-}
+#[path = "ple_tests.rs"]
+mod tests;

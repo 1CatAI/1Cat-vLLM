@@ -9,7 +9,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
 };
-use onecat_plan::{AccelerationProfile, LmHeadTop1Policy};
+use onecat_plan::{AccelerationProfile, LmHeadTop1Policy, SPEC_VERIFY_K_CEIL};
 
 use crate::blocks::PoolingStrategy;
 use crate::blocks::dflash2::DFlash2RoundLayout;
@@ -333,7 +333,9 @@ impl ModelRunner for Qwen35DenseRank {
 
     #[inline]
     fn set_mtp_capture_width(&mut self, k: usize) {
-        let max_k = self.mtp_steps().max(1);
+        // Stage 2 (wide verification): see qwen4_moe/runner.rs — capture widths may exceed
+        // the model drafter's step count up to the fused-GDN verify ceiling.
+        let max_k = self.mtp_steps().max(1).max(SPEC_VERIFY_K_CEIL);
         self.capture_spec_k = k.clamp(1, max_k);
     }
 

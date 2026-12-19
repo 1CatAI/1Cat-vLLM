@@ -14,6 +14,7 @@ use crate::blocks::{
     DcpAttentionState, HybridGdnPool, PagedKvArena, UnifiedLmHead, VisionBridge, VocabParallelEmbed,
 };
 
+use super::foreign_engram::{ForeignEngramScratch, ForeignEngramShared};
 use super::mtp_weights::{Qwen4MtpShared, Qwen4MtpState};
 use super::types::{
     DFlash2State, HcWeights, PleScratch, PleShared, Qwen4DFlash2Shared, Qwen4Layer,
@@ -76,6 +77,7 @@ pub(super) struct Qwen4Shared {
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
 
     pub(super) ple: Option<Arc<PleShared>>,
+    pub(super) foreign_engram: Option<Arc<ForeignEngramShared>>,
     pub(super) dflash2: Option<Arc<Qwen4DFlash2Shared>>,
     pub(super) mtp: Option<Arc<Qwen4MtpShared>>,
 }
@@ -245,9 +247,12 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
     pub(super) hc_peer_pool: &'a OnceLock<Option<HcPeerPool>>,
     pub(super) ple_scratch: Option<&'a PleScratch>,
+    pub(super) foreign_engram_scratch: Option<&'a ForeignEngramScratch>,
     pub(super) df_aux_taps: Option<&'a [DeviceBuffer]>,
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,
+    /// Speculative verify forward (verify slab): rows of up to `GDN_VERIFY_TMAX` tokens.
+    pub(super) spec_verify_class: bool,
 }
 
 /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /
@@ -307,7 +312,23 @@ impl Qwen4ExecView<'_> {
 
     #[inline]
     pub(super) fn allow_m8_decode_proj(&self, max_q_len: i32) -> bool {
-        qwen4_allow_m8_decode_proj(self.allow_global_bss_decode_kernels(), max_q_len)
+        qwen4_allow_m8_decode_proj(
+            self.allow_global_bss_decode_kernels(),
+            self.path_q(max_q_len),
+        )
+    }
+
+    /// Query length used to pick decode/verify vs prefill kernels for M-generic paths (M8
+    /// projections, skinny MoE, HCX). Stage 2 (wide verification): a speculative verify row of
+    /// up to `GDN_VERIFY_TMAX` tokens classifies as decode/verify, so wide suffix rounds run the
+    /// same graph-safe kernels as K <= 7 rounds; prefill chunks keep their real length.
+    #[inline]
+    pub(super) fn path_q(&self, max_q_len: i32) -> i32 {
+        if self.spec_verify_class && (max_q_len as usize) <= crate::blocks::GDN_VERIFY_TMAX {
+            max_q_len.min(8)
+        } else {
+            max_q_len
+        }
     }
 }
 
@@ -396,6 +417,17 @@ impl Qwen4Shared {
                     stream,
                 )?;
             }
+            if let Some(ref fe) = self.foreign_engram {
+                fe.reset_slot(s);
+                for layer in &fe.layers {
+                    ops_mem::memset_async(
+                        DeviceMutPtr::from_buf_offset(&layer.conv_state, s * layer.conv_slot_bytes),
+                        0,
+                        layer.conv_slot_bytes,
+                        stream,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -461,6 +493,23 @@ impl Qwen4Shared {
                 )?;
                 ple.copy_ctx(src_s, dst_log_s);
             }
+            if let Some(ref fe) = self.foreign_engram {
+                for layer in &fe.layers {
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf_offset(
+                            &layer.conv_state,
+                            dst_log_s * layer.conv_slot_bytes,
+                        ),
+                        DevicePtr::from_buf_offset(
+                            &layer.conv_state,
+                            src_s * layer.conv_slot_bytes,
+                        ),
+                        layer.conv_slot_bytes,
+                        stream,
+                    )?;
+                }
+                fe.copy_ctx(src_s, dst_log_s);
+            }
         }
         Ok(())
     }
@@ -517,6 +566,23 @@ impl Qwen4Shared {
                     stream,
                 )?;
                 ple.copy_ctx(src_log_s, dst_s);
+            }
+            if let Some(ref fe) = self.foreign_engram {
+                for layer in &fe.layers {
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf_offset(
+                            &layer.conv_state,
+                            dst_s * layer.conv_slot_bytes,
+                        ),
+                        DevicePtr::from_buf_offset(
+                            &layer.conv_state,
+                            src_log_s * layer.conv_slot_bytes,
+                        ),
+                        layer.conv_slot_bytes,
+                        stream,
+                    )?;
+                }
+                fe.copy_ctx(src_log_s, dst_s);
             }
         }
         Ok(())

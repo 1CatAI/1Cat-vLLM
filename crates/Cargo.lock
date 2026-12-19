@@ -1268,6 +1268,7 @@ dependencies = [
  "anyhow",
  "clap",
  "onecat-engine",
+ "onecat-models",
  "onecat-ops",
  "onecat-plan",
  "onecat-serve",
@@ -1318,6 +1319,7 @@ dependencies = [
  "onecat-weights",
  "rayon",
  "serde_json",
+ "tokenizers",
  "tracing",
 ]
 

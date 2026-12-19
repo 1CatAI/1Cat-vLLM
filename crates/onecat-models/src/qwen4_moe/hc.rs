@@ -17,6 +17,9 @@ use super::linear::linear_forward_fast;
 use super::shared::Qwen4ExecView;
 use super::types::HcWeights;
 
+/// Widest speculative verify round (rows x (k + 1) tokens) on the packed mHC path: 4 x 8.
+const HC_PACKED_VERIFY_MAX_TOKENS: i32 = 32;
+
 impl Qwen4ExecView<'_> {
     #[inline]
     fn fp16_inject_ptr(&self, hc: &HcWeights) -> Option<DevicePtr> {
@@ -47,11 +50,18 @@ impl Qwen4ExecView<'_> {
         }
     }
 
+    /// Packed mHC path (combine+norm, down+SiLU+inject, up+mix). Speculative verify rounds use it
+    /// up to `HC_PACKED_VERIFY_MAX_TOKENS`; other callers keep the 8-row limit and their kernels.
     #[inline]
     fn hc_m8_packed_eligible(&self, hc: &HcWeights, num_tokens: i32) -> bool {
         let sh = self.shared;
+        let max_tokens = if self.spec_verify_class {
+            HC_PACKED_VERIFY_MAX_TOKENS
+        } else {
+            8
+        };
         self.allow_global_bss_decode_kernels()
-            && num_tokens <= 8
+            && num_tokens <= max_tokens
             && sh.hidden_size == 2048
             && sh.hc_count == 4
             && sh.hc_lowrank == 256
@@ -130,7 +140,10 @@ impl Qwen4ExecView<'_> {
             };
             if force_inj_kernel
                 || next_inj.is_some()
-                || (num_tokens > 8 && sh.hc_count == 4 && matches!(sh.hidden_size, 2048 | 2560))
+                || (num_tokens > 8
+                    && !m8_fuses_inj
+                    && sh.hc_count == 4
+                    && matches!(sh.hidden_size, 2048 | 2560))
             {
                 let (next_w_inj, out_next_inj, inj_done) = match next_inj {
                     Some(w) => (w, DeviceMutPtr::from_buf(&sc.d_hc_inj), true),
@@ -321,7 +334,8 @@ impl Qwen4ExecView<'_> {
 
         // Fast Volta SM70 Packed M8 fused mHC path for 1 <= M <= 8 (~800 GB/s,
         // ZERO SMEM weight staging, ZERO K-loop syncs, 2 launches total!).
-        // For M >= 9, cuBLAS Volta HMMA884 SASS is 2-3.5x faster.
+        // Verify rounds keep it up to M = 32, one weight pass per 16 rows. Whole step in a CUDA
+        // Graph on V100-PCIE, generic vs packed: M=16 70.8 -> 26.7 us, M=32 79.0 -> 50.7.
         if m8_ok && let (Some(down_p), Some(up_p)) = (&hc.m8_down_packed, &hc.m8_up_packed) {
             let do_inj = compute_inject && !inj_done && hc.m8_down_has_inj;
             ops_hc::hc_down_silu_inj_m8_packed(
