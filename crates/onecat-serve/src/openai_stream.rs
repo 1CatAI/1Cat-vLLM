@@ -21,11 +21,17 @@ use crate::openai_types::{
 };
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::{OutputStreamParser, ParsedEvent};
+use crate::unix_now;
 
 /// Pure SSE state machine for `/v1/chat/completions` streaming (unit-testable without GPU).
 pub struct ChatSseDriver {
     req_id: String,
     model: String,
+    /// Request-start timestamp, used only for the FIRST chunk of the response
+    /// (OpenAI contract: one `created` per completion). Subsequent chunks are
+    /// stamped with the wall-clock time at emission so clients computing
+    /// decode throughput from per-chunk `created` deltas see real token
+    /// arrival times (issue #1948).
     created: u64,
     include_usage: bool,
     continuous_usage_stats: bool,
@@ -233,6 +239,18 @@ impl ChatSseDriver {
         frames
     }
 
+    /// Emission timestamp for a chunk (#1948): the first chunk of the response
+    /// carries the request-start `created` (OpenAI contract — one timestamp per
+    /// completion), every later chunk is stamped at emission time so per-chunk
+    /// `created` deltas reflect real token arrival.
+    fn chunk_created(&self) -> u64 {
+        if self.sent_role {
+            unix_now()
+        } else {
+            self.created
+        }
+    }
+
     fn emit_usage_chunk(&self, out: &mut Vec<String>) {
         if !self.include_usage || self.continuous_usage_stats {
             return;
@@ -240,7 +258,7 @@ impl ChatSseDriver {
         let chunk = ChatCompletionChunk {
             id: self.req_id.clone(),
             object: "chat.completion.chunk",
-            created: self.created,
+            created: self.chunk_created(),
             model: self.model.clone(),
             choices: Vec::new(),
             usage: Some(Usage::with_cache(
@@ -264,7 +282,7 @@ impl ChatSseDriver {
             let chunk = ChatCompletionChunk {
                 id: self.req_id.clone(),
                 object: "chat.completion.chunk",
-                created: self.created,
+                created: self.chunk_created(),
                 model: self.model.clone(),
                 choices: vec![ChatChunkChoice {
                     index: 0,
@@ -314,6 +332,9 @@ impl ChatSseDriver {
     }
 
     fn emit_parsed_event(&mut self, ev: ParsedEvent, out: &mut Vec<String>) {
+        // Snapshot the emission timestamp BEFORE the delta construction below
+        // consumes the first-chunk role marker (take_role() flips `sent_role`).
+        let created = self.chunk_created();
         let delta = match ev {
             ParsedEvent::Reasoning(r) => ChatDelta {
                 role: self.take_role(),
@@ -369,7 +390,7 @@ impl ChatSseDriver {
         let chunk = ChatCompletionChunk {
             id: self.req_id.clone(),
             object: "chat.completion.chunk",
-            created: self.created,
+            created,
             model: self.model.clone(),
             choices: vec![ChatChunkChoice {
                 index: 0,
@@ -397,7 +418,7 @@ impl ChatSseDriver {
         let chunk = ChatCompletionChunk {
             id: self.req_id.clone(),
             object: "chat.completion.chunk",
-            created: self.created,
+            created: self.chunk_created(),
             model: self.model.clone(),
             choices: vec![ChatChunkChoice {
                 index: 0,

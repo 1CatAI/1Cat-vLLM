@@ -98,6 +98,31 @@ pub struct OnecatEngine {
 }
 
 impl OnecatEngine {
+    /// Loads the tokenizer from `tok_path`, with the repo's preferred fallback order.
+    ///
+    /// Any truncation policy embedded in `tokenizer.json` is force-disabled: third-party
+    /// tokenizer packs (e.g. re-quants) have shipped `"truncation": {"max_length": 2048}`,
+    /// which `Tokenizer::from_file` honors on every `encode()` call — silently capping
+    /// prompts regardless of `--max-context` (issue #1949). Prompt length is enforced by
+    /// the scheduler's `enqueue()` check against `max_context`, not by the tokenizer.
+    pub(crate) fn load_tokenizer(tok_path: &std::path::Path) -> Result<Tokenizer> {
+        let mut tokenizer = Tokenizer::from_file(tok_path)
+            .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
+        if let Some(trunc) = tokenizer.get_truncation() {
+            warn!(
+                "tokenizer {} embeds a truncation policy (max_length={}, strategy={:?}); \
+                 disabling it — prompt length is enforced by the scheduler against max_context",
+                tok_path.display(),
+                trunc.max_length,
+                trunc.strategy
+            );
+        }
+        tokenizer
+            .with_truncation(None)
+            .map_err(|e| anyhow::anyhow!("failed to clear tokenizer truncation: {e}"))?;
+        Ok(tokenizer)
+    }
+
     /// Boots the single-process multi-thread TP1/TP2/TP4 engine with default scheduler policies.
     pub fn start(config: EngineConfig) -> Result<Self> {
         Self::start_with_scheduler_config(config, SchedulerPolicyConfig::default())
@@ -145,10 +170,7 @@ impl OnecatEngine {
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");
         }
-        let tokenizer = Arc::new(
-            Tokenizer::from_file(&tok_path)
-                .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?,
-        );
+        let tokenizer = Arc::new(Self::load_tokenizer(&tok_path)?);
 
         let mut eos_token_ids = model_cfg.eos_token_ids.clone();
         for &id in model_cfg.family.extra_eos_token_ids() {
@@ -718,5 +740,61 @@ impl OnecatEngine {
 impl Drop for OnecatEngine {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wordlevel_tokenizer_json(truncation: &str) -> String {
+        let entries: Vec<String> = (0..64u32).map(|i| format!("\"t{i}\":{i}")).collect();
+        format!(
+            r#"{{"version":"1.0","truncation":{truncation},"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"Whitespace"}},"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"t0"}}}}"#,
+            entries.join(",")
+        )
+    }
+
+    fn write_tok_file(truncation: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "onecat-tok-{}-{}",
+            std::process::id(),
+            truncation.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, wordlevel_tokenizer_json(truncation)).unwrap();
+        path
+    }
+
+    /// Regression test for issue #1949: a tokenizer pack embedding a truncation policy
+    /// must not truncate encode() output — prompt length belongs to the scheduler.
+    #[test]
+    fn tokenizer_embedded_truncation_is_disabled() {
+        let path = write_tok_file(
+            r#"{"direction":"Right","max_length":8,"strategy":"LongestFirst","stride":0}"#,
+        );
+        let tokenizer = OnecatEngine::load_tokenizer(&path).unwrap();
+        assert!(tokenizer.get_truncation().is_none());
+        // 20 whitespace-separated tokens, well past max_length=8.
+        let ids = tokenizer
+            .encode(
+                "t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 t20",
+                false,
+            )
+            .unwrap();
+        assert_eq!(ids.get_ids().len(), 20, "encode() must not truncate");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A tokenizer without an embedded truncation policy must load unchanged.
+    #[test]
+    fn tokenizer_without_truncation_loads_unchanged() {
+        let path = write_tok_file("null");
+        let tokenizer = OnecatEngine::load_tokenizer(&path).unwrap();
+        assert!(tokenizer.get_truncation().is_none());
+        let ids = tokenizer.encode("t1 t2 t3", false).unwrap();
+        assert_eq!(ids.get_ids().len(), 3);
+        let _ = std::fs::remove_file(&path);
     }
 }
