@@ -747,7 +747,8 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
     const __half* mqk_chunk = m_qk_buf + chunk_slot * (16LL * 48LL);
     const float g_end = __ldg(g_end_buf + chunk_slot);
 
-    // 1. Dynamic per-chunk scaling of S_0 into [-64, +64] FP16 + stage U, M_qk.
+    // 1. Overlap S_0 max-reduction with U, M_qk, W, and Q_exp HBM loads so
+    //    16 KiB global-memory latency hides behind the warp reduction.
     const float w_smax = gdp_warp_reduce_max(s.max_abs());
     if (lane == 0) sm.s_max[warp] = w_smax;
     if (tid < 48) {
@@ -759,6 +760,22 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
       const int32_t mc8 = (tid - mr * 6) * 8;
       *reinterpret_cast<uint4*>(&sm.s_mqk[mr][mc8]) =
           __ldg(reinterpret_cast<const uint4*>(mqk_chunk + mr * 48 + mc8));
+    }
+#pragma unroll
+    for (int32_t i = 0; i < 6; ++i) {
+      const int32_t idx = tid + i * 128;
+      const int32_t r = idx >> 4;
+      const int32_t c8 = (idx & 15) << 3;
+      *reinterpret_cast<uint4*>(&sm.wk.s_w[r][c8]) =
+          __ldg(reinterpret_cast<const uint4*>(w_chunk + r * 128 + c8));
+    }
+#pragma unroll
+    for (int32_t i = 0; i < 2; ++i) {
+      const int32_t idx = tid + i * 128;
+      const int32_t r = idx >> 4;
+      const int32_t c8 = (idx & 15) << 3;
+      *reinterpret_cast<uint4*>(&sm.s_qexp[r][c8]) =
+          __ldg(reinterpret_cast<const uint4*>(qexp_chunk + r * 128 + c8));
     }
     __syncthreads();
 
@@ -777,25 +794,10 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
           gdp_clamp_f2h2(s.v4 * inv_sc_s, s.v5 * inv_sc_s);
       *reinterpret_cast<half2*>(&sm.s_s[r_o][sk_col + 4]) =
           gdp_clamp_f2h2(s.v6 * inv_sc_s, s.v7 * inv_sc_s);
-#pragma unroll
-      for (int32_t i = 0; i < 6; ++i) {
-        const int32_t idx = tid + i * 128;
-        const int32_t r = idx >> 4;
-        const int32_t c8 = (idx & 15) << 3;
-        *reinterpret_cast<uint4*>(&sm.wk.s_w[r][c8]) =
-            __ldg(reinterpret_cast<const uint4*>(w_chunk + r * 128 + c8));
-      }
-#pragma unroll
-      for (int32_t i = 0; i < 2; ++i) {
-        const int32_t idx = tid + i * 128;
-        const int32_t r = idx >> 4;
-        const int32_t c8 = (idx & 15) << 3;
-        *reinterpret_cast<uint4*>(&sm.s_qexp[r][c8]) =
-            __ldg(reinterpret_cast<const uint4*>(qexp_chunk + r * 128 + c8));
-      }
       __syncthreads();
 
-      // 2. V_new[48, 8] = U[48, 8] - sc_s * (W[48, 128] @ S_fp16[8, 128]^T).
+      // 2. Compute V_new[48, 8] = U - sc_s * (W @ S^T) AND overlap O_inter
+      //    (warps 2..3) with V_new tiles 4..5 (warps 0..1) -> zero idle warps!
       auto run_ws_tile = [&](int32_t mt) {
         GdpMma8x8 acc;
         acc.zero();
@@ -834,6 +836,33 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
       run_ws_tile(warp);
       if (warp < 2) {
         run_ws_tile(4 + warp);
+      } else {
+        const int32_t qt = warp - 2;
+        GdpMma8x8 acc;
+        acc.zero();
+        const int32_t k0 = quad * 32;
+#pragma unroll
+        for (int32_t dk = 0; dk < 32; dk += 8) {
+          const uint4 qa = *reinterpret_cast<const uint4*>(
+              &sm.s_qexp[qt * 8 + mma_row][k0 + dk]);
+          const uint4 sb =
+              *reinterpret_cast<const uint4*>(&sm.s_s[mma_row][k0 + dk]);
+          acc.mma_rc(qa.x, qa.y, sb.x, sb.y);
+          acc.mma_rc(qa.z, qa.w, sb.z, sb.w);
+        }
+        acc.reduce_quads();
+        if (quad == 0) {
+          const int32_t rr0 = qt * 8 + r_e;
+          const int32_t rr2 = qt * 8 + r_o;
+          sm.s_o_inter[rr0][c_loc + 0] = acc.v0 * sc_s;
+          sm.s_o_inter[rr0][c_loc + 1] = acc.v1 * sc_s;
+          sm.s_o_inter[rr2][c_loc + 0] = acc.v2 * sc_s;
+          sm.s_o_inter[rr2][c_loc + 1] = acc.v3 * sc_s;
+          sm.s_o_inter[rr0][c_loc + 4] = acc.v4 * sc_s;
+          sm.s_o_inter[rr0][c_loc + 5] = acc.v5 * sc_s;
+          sm.s_o_inter[rr2][c_loc + 4] = acc.v6 * sc_s;
+          sm.s_o_inter[rr2][c_loc + 5] = acc.v7 * sc_s;
+        }
       }
     } else {
 #pragma unroll
@@ -843,8 +872,9 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
         const int32_t c = idx & 7;
         sm.s_vnew_f32[r][c] = __half2float(sm.s_u[r][c]);
       }
+      sm.s_o_inter[tid >> 3][tid & 7] = 0.0f;
     }
-    __syncthreads();  // Completes s_vnew_f32 and finishes reads of sm.wk.s_w.
+    __syncthreads();  // Completes s_vnew_f32, s_o_inter, and reads of sm.wk.s_w.
 
     // 3. Load K_rev[48, 128] into sm.wk.s_krev + dynamic-scale V_new -> FP16.
 #pragma unroll
@@ -879,39 +909,10 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
         has_v ? to_vh(vn2) : __float2half_rn(0.0f);
     __syncthreads();
 
-    // 4. Concurrently compute O_inter (warps 0..1) and O_intra (warps 2..3),
-    //    then update S[8, 128] across all 4 warps via MMA_884_CR!
+    // 4. Compute O_intra (warps 0..1) and update S[8, 128] across all 4 warps
+    //    via MMA_884_CR (O_inter is already complete from Step 2).
     if (warp < 2) {
       const int32_t qt = warp;
-      GdpMma8x8 acc;
-      acc.zero();
-      if (has_s) {
-        const int32_t k0 = quad * 32;
-#pragma unroll
-        for (int32_t dk = 0; dk < 32; dk += 8) {
-          const uint4 qa = *reinterpret_cast<const uint4*>(
-              &sm.s_qexp[qt * 8 + mma_row][k0 + dk]);
-          const uint4 sb =
-              *reinterpret_cast<const uint4*>(&sm.s_s[mma_row][k0 + dk]);
-          acc.mma_rc(qa.x, qa.y, sb.x, sb.y);
-          acc.mma_rc(qa.z, qa.w, sb.z, sb.w);
-        }
-        acc.reduce_quads();
-      }
-      if (quad == 0) {
-        const int32_t rr0 = qt * 8 + r_e;
-        const int32_t rr2 = qt * 8 + r_o;
-        sm.s_o_inter[rr0][c_loc + 0] = acc.v0 * sc_s;
-        sm.s_o_inter[rr0][c_loc + 1] = acc.v1 * sc_s;
-        sm.s_o_inter[rr2][c_loc + 0] = acc.v2 * sc_s;
-        sm.s_o_inter[rr2][c_loc + 1] = acc.v3 * sc_s;
-        sm.s_o_inter[rr0][c_loc + 4] = acc.v4 * sc_s;
-        sm.s_o_inter[rr0][c_loc + 5] = acc.v5 * sc_s;
-        sm.s_o_inter[rr2][c_loc + 4] = acc.v6 * sc_s;
-        sm.s_o_inter[rr2][c_loc + 5] = acc.v7 * sc_s;
-      }
-    } else {
-      const int32_t qt = warp - 2;
       GdpMma8x8 acc;
       acc.zero();
       if (has_v) {

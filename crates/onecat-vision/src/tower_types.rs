@@ -187,6 +187,20 @@ impl VisionLinear {
         beta: f32,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.forward_alpha(sess, input, output, m, 1.0, beta, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_alpha(
+        &self,
+        sess: &Session,
+        input: DevicePtr,
+        output: DeviceMutPtr,
+        m: i32,
+        alpha: f32,
+        beta: f32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let desc = OnecatGemmFp16Desc {
             a: input.as_ptr(),
             b: self.weight.as_ptr(),
@@ -195,7 +209,7 @@ impl VisionLinear {
             m,
             n: self.out_features,
             k: self.in_features,
-            alpha: 1.0,
+            alpha,
             beta,
             out_fp32: false,
             accumulate_fp32: true,

@@ -370,6 +370,17 @@ pub fn push_1stage_wide_res_rmsnorm_fp16(
     Ok(())
 }
 
+pub fn prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn all_reduce_1stage_push_wide_res_rmsnorm_fp16(
     comm: &Comm,

@@ -295,11 +295,58 @@ fn build_synthetic_mistral5(dir: &Path, nvfp4: bool, normalized_cfg_only: bool) 
         ("mtp_norm_e.weight", vec![64], 1.0),
         ("mtp_norm.weight", vec![64], 1.0),
         ("mtp_linear.weight", vec![64, 128], 0.25),
-        // Vision tensors that must be skipped cleanly in Stage 1.
-        ("vision_encoder.patch_conv.weight", vec![8, 8], 0.0),
-        ("patch_merger.merging_layer.weight", vec![8, 8], 0.0),
-        ("pre_mm_projector_norm.weight", vec![8], 1.0),
-        ("vision_language_adapter.w_in.weight", vec![8, 8], 0.0),
+        // Complete 1-layer synthetic Pixtral vision encoder + spatial merger + adapter.
+        ("vision_encoder.patch_conv.weight", vec![16, 3, 2, 2], 0.25),
+        ("vision_encoder.ln_pre.weight", vec![16], 1.0),
+        (
+            "vision_encoder.transformer.layers.0.attention_norm.weight",
+            vec![16],
+            1.0,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.attention.wq.weight",
+            vec![16, 16],
+            0.1,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.attention.wk.weight",
+            vec![16, 16],
+            0.2,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.attention.wv.weight",
+            vec![16, 16],
+            0.3,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.attention.wo.weight",
+            vec![16, 16],
+            0.4,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.ffn_norm.weight",
+            vec![16],
+            1.0,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.feed_forward.w1.weight",
+            vec![32, 16],
+            0.1,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.feed_forward.w3.weight",
+            vec![32, 16],
+            0.2,
+        ),
+        (
+            "vision_encoder.transformer.layers.0.feed_forward.w2.weight",
+            vec![16, 32],
+            0.3,
+        ),
+        ("pre_mm_projector_norm.weight", vec![16], 1.0),
+        ("patch_merger.merging_layer.weight", vec![16, 64], 0.5),
+        ("vision_language_adapter.w_in.weight", vec![64, 16], 0.25),
+        ("vision_language_adapter.w_out.weight", vec![64, 64], 0.25),
     ] {
         push_bf16(&mut items, k.into(), sh, v);
     }
@@ -377,11 +424,54 @@ fn mistral5_params_json_auto_detect_mxfp4_tp1_tp2_tp4_and_dedup() {
         let pm = read_json_file(&out.join("pack_meta.json"));
         assert_eq!(pm["has_mtp"], json!(true));
         assert_eq!(pm["expert_quant"], json!("mxfp4"));
-        assert_eq!(pm["skipped_vision_tensors"], json!(4));
+        assert_eq!(pm["has_vision"], json!(true));
+        assert_eq!(pm["vision_layers"], json!(1));
+        assert_eq!(pm["skipped_vision_tensors"], json!(0));
+        assert!(cfg.get("vision_encoder").is_some_and(|v| v.is_object()));
 
         let f0 = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
         let tpi = tp as i64;
-        assert!(!f0.has_tensor("vision_encoder.patch_conv.weight"));
+        assert_eq!(
+            shape_of(&f0, "vision_encoder.patch_conv.weight"),
+            vec![16, 12]
+        );
+        assert!(
+            f0.tensor("vision_encoder.patch_conv.weight")
+                .unwrap()
+                .replicated
+        );
+        assert_eq!(
+            shape_of(
+                &f0,
+                "vision_encoder.transformer.layers.0.attention.wqkv.weight"
+            ),
+            vec![48 / tpi, 16]
+        );
+        assert_eq!(
+            shape_of(
+                &f0,
+                "vision_encoder.transformer.layers.0.attention.wo.weight"
+            ),
+            vec![16, 16 / tpi]
+        );
+        assert_eq!(
+            shape_of(
+                &f0,
+                "vision_encoder.transformer.layers.0.feed_forward.w13.weight"
+            ),
+            vec![64 / tpi, 16]
+        );
+        assert_eq!(
+            shape_of(
+                &f0,
+                "vision_encoder.transformer.layers.0.feed_forward.w2.weight"
+            ),
+            vec![16, 32 / tpi]
+        );
+        assert_eq!(
+            shape_of(&f0, "patch_merger.merging_layer.weight"),
+            vec![16, 64]
+        );
         assert_eq!(shape_of(&f0, "embed_tokens.weight"), vec![16, 64]);
         assert!(f0.tensor("embed_tokens.weight").unwrap().replicated);
         assert_eq!(shape_of(&f0, "lm_head.weight"), vec![16 / tpi, 64]);

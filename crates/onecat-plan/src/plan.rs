@@ -15,7 +15,7 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 

@@ -219,8 +219,9 @@ impl Mistral5ExecView<'_> {
         ops_norm::wide_res_write_read_rmsnorm_fp16(&desc, stream)
     }
 
-    /// Fuses TP2/TP4 1-stage sentinel-push AllReduce directly into Wide Residual write+read+RMSNorm
-    /// when `fuse_ar` is enabled, falling back cleanly to `wide_res_step` otherwise.
+    /// Fuses TP2/TP4 NVLink AllReduce directly into Wide Residual write+read+RMSNorm:
+    /// - `fuse_ar_decode` (`M <= 64`): 1-stage sentinel-push AllReduce + Wide-Res + RMSNorm
+    /// - `fuse_ar_prefill` (`M > 64`, `M % TP == 0`): sequence-parallel RS + 1/TP Wide-Res + RMSNorm + AG
     #[allow(clippy::too_many_arguments)]
     fn wide_res_ar_step(
         &self,
@@ -229,10 +230,13 @@ impl Mistral5ExecView<'_> {
         update: DevicePtr,
         reads: &WideReadPair,
         num_tokens: i32,
-        fuse_ar: bool,
+        fuse_ar_decode: bool,
+        fuse_ar_prefill: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        if fuse_ar && let Some(c) = comm {
+        if (fuse_ar_decode || fuse_ar_prefill)
+            && let Some(c) = comm
+        {
             let sh = self.shared;
             let (h, eps, d_st) = (sh.ctx.hidden_size, sh.ctx.rms_eps, &self.scratch.d_streams);
             let desc = OnecatCommWideResDesc {
@@ -254,6 +258,9 @@ impl Mistral5ExecView<'_> {
                 eps1: eps,
                 eps2: eps,
             };
+            if fuse_ar_prefill {
+                return ops_comm::prefill_push_rs_wide_res_rmsnorm_ag_fp16(c, &desc, stream);
+            }
             return ops_comm::push_1stage_wide_res_rmsnorm_fp16(c, &desc, stream);
         }
         self.wide_res_step(Some(write_conn), update, reads, num_tokens, stream)
@@ -268,6 +275,7 @@ impl Mistral5ExecView<'_> {
         comm: Option<&Comm>,
         dims: GraphCaptureDims,
         out_state_slots: Option<DevicePtr>,
+        vision: Option<&mut super::vision::Mistral5VisionState>,
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<bool> {
@@ -287,6 +295,9 @@ impl Mistral5ExecView<'_> {
             num_tokens,
             stream,
         )?;
+        if let Some(vis) = vision {
+            vis.encode_and_scatter_if_pending(sess, comm, d_hid_m, num_tokens, stream)?;
+        }
         ops_norm::wide_res_init_fp16(
             d_hid_p,
             DeviceMutPtr::from_buf(&sc.d_streams),
@@ -310,13 +321,16 @@ impl Mistral5ExecView<'_> {
 
         let init_reads = self.block_pre_read(&sh.weights.blocks[0]);
         self.wide_res_step(None, DevicePtr::null(), &init_reads, num_tokens, stream)?;
-        let fuse_ar = self.allow_fused_1stage_ar
-            && (sh.ctx.tp_size == 2 || sh.ctx.tp_size == 4)
+        let wide_res_comm_ok = (sh.ctx.tp_size == 2 || sh.ctx.tp_size == 4)
             && sh.wide_streams == 3
             && comm.is_some_and(|c| c.has_nvlink_p2p())
-            && num_tokens <= 64
             && (h & 7) == 0
             && h <= 6144;
+        let fuse_ar_decode = self.allow_fused_1stage_ar && wide_res_comm_ok && num_tokens <= 64;
+        let fuse_ar_prefill = wide_res_comm_ok
+            && num_tokens > 64
+            && (num_tokens as usize).is_multiple_of(sh.ctx.tp_size);
+        let fuse_ar = fuse_ar_decode || fuse_ar_prefill;
         let mut mode_a_compacted = false;
         let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
 
@@ -389,7 +403,8 @@ impl Mistral5ExecView<'_> {
                     upd,
                     &next_reads,
                     num_tokens,
-                    fuse_ar,
+                    fuse_ar_decode,
+                    fuse_ar_prefill,
                     stream,
                 )?;
             } else {
@@ -407,7 +422,8 @@ impl Mistral5ExecView<'_> {
                     upd,
                     &ffn_r,
                     num_tokens,
-                    fuse_ar,
+                    fuse_ar_decode,
+                    fuse_ar_prefill,
                     stream,
                 )?;
                 match &block.ffn {
@@ -440,7 +456,8 @@ impl Mistral5ExecView<'_> {
                     upd,
                     &next_reads,
                     num_tokens,
-                    fuse_ar,
+                    fuse_ar_decode,
+                    fuse_ar_prefill,
                     stream,
                 )?;
             }

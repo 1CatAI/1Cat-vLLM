@@ -431,7 +431,7 @@ static bool try_init_batch_invariant_lt_algo(
   } else if (m <= 64 && n < 16384) {
     cands = kMidM;
     num_cands = 4;
-  } else if (m <= 128 || (n < 512 && m <= 512)) {
+  } else if (m <= 128 || n <= 512) {
     cands = kMedM;
     num_cands = 3;
   }
@@ -1286,7 +1286,7 @@ extern "C" OnecatStatus onecat_mtp_advance_draft(
   if (desc == nullptr || desc->meta == nullptr ||
       desc->mtp_d_draft_next_tok == nullptr || desc->actual_b < 0 ||
       desc->eff_b <= 0 || desc->actual_b > desc->eff_b || desc->k <= 0 ||
-      desc->step_s < 1 || desc->step_s >= desc->k) {
+      desc->step_s < 0 || desc->step_s >= desc->k) {
     onecat::detail::set_last_error(
         "onecat_mtp_advance_draft: invalid arguments");
     return ONECAT_ERR_INVALID_ARG;

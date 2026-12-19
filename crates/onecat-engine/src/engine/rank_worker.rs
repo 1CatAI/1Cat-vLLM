@@ -450,6 +450,7 @@ fn execute_rank_mtp_round(
             sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
         });
     }
+    let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
     let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
     let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
@@ -462,6 +463,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             n_seqs,
@@ -480,6 +482,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             &dispatch.token_masks,

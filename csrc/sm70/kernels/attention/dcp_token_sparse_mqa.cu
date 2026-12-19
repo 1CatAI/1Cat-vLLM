@@ -252,17 +252,19 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_kernel(
     kv_limit = (qpos >= 0) ? min(kv_limit, qpos + 1) : 0;
   }
 
+  const bool dense_causal = (topk_tokens == nullptr);
+  const int32_t eff_span = dense_causal ? min(top_k, kv_limit) : top_k;
   const int32_t j_beg =
       (num_splits > 1)
-          ? static_cast<int32_t>((static_cast<int64_t>(top_k) * split_id) /
+          ? static_cast<int32_t>((static_cast<int64_t>(eff_span) * split_id) /
                                  num_splits)
           : 0;
   int32_t j_end =
       (num_splits > 1)
           ? static_cast<int32_t>(
-                (static_cast<int64_t>(top_k) * (split_id + 1)) / num_splits)
-          : top_k;
-  if (!seq_valid || kv_limit <= 0 || top_k <= 0 || topk_tokens == nullptr) {
+                (static_cast<int64_t>(eff_span) * (split_id + 1)) / num_splits)
+          : eff_span;
+  if (!seq_valid || kv_limit <= 0 || eff_span <= 0) {
     j_end = j_beg;
   }
 
@@ -284,7 +286,9 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_kernel(
     int64_t cand_slot_h = -1;
     if (j < j_end) {
       const int32_t pos =
-          __ldg(topk_tokens + static_cast<int64_t>(tok) * topk_stride + j);
+          dense_causal
+              ? j
+              : __ldg(topk_tokens + static_cast<int64_t>(tok) * topk_stride + j);
       if (pos >= 0 && pos < kv_limit) {
         int32_t lb = 0;
         int32_t off = 0;
@@ -736,17 +740,19 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
     kv_limit = (qpos >= 0) ? min(kv_limit, qpos + 1) : 0;
   }
 
+  const bool dense_causal = (topk_tokens == nullptr);
+  const int32_t eff_span = dense_causal ? min(top_k, kv_limit) : top_k;
   const int32_t j_beg =
       (num_splits > 1)
-          ? static_cast<int32_t>((static_cast<int64_t>(top_k) * split_id) /
+          ? static_cast<int32_t>((static_cast<int64_t>(eff_span) * split_id) /
                                  num_splits)
           : 0;
   int32_t j_end =
       (num_splits > 1)
           ? static_cast<int32_t>(
-                (static_cast<int64_t>(top_k) * (split_id + 1)) / num_splits)
-          : top_k;
-  if (!seq_valid || kv_limit <= 0 || top_k <= 0 || topk_tokens == nullptr) {
+                (static_cast<int64_t>(eff_span) * (split_id + 1)) / num_splits)
+          : eff_span;
+  if (!seq_valid || kv_limit <= 0 || eff_span <= 0) {
     j_end = j_beg;
   }
 
@@ -793,7 +799,9 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
     int64_t cand_slot_h = -1;
     if (j < j_end) {
       const int32_t pos =
-          __ldg(topk_tokens + static_cast<int64_t>(tok) * topk_stride + j);
+          dense_causal
+              ? j
+              : __ldg(topk_tokens + static_cast<int64_t>(tok) * topk_stride + j);
       if (pos >= 0 && pos < kv_limit) {
         const int32_t lb = (blk_shift >= 0) ? (pos >> blk_shift)
                                             : (pos / block_size);
@@ -1263,7 +1271,9 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
   const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
   const int32_t blk_shift = compute_pow2_shift(d->block_size);
   const int32_t topk_stride =
-      (d->topk_stride > 0) ? d->topk_stride : d->top_k;
+      (d->topk_tokens == nullptr)
+          ? -1
+          : ((d->topk_stride > 0) ? d->topk_stride : d->top_k);
   const int32_t num_q_groups =
       (d->q_is_ag_layout != 0 && d->dcp_size > 1) ? d->dcp_size : 1;
   const int32_t q_per_kv_local = d->num_q_heads / d->num_kv_heads;
@@ -1293,8 +1303,8 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
   float* split_lse = nullptr;
   int32_t num_splits = 1;
   const bool split_eligible =
-      d->workspace != nullptr && d->workspace_bytes > 0 && d->num_tokens <= 48 &&
-      base_ctas < 64 && expected_owned >= 32 && (!use_q16 || d->top_k >= 256);
+      d->workspace != nullptr && d->workspace_bytes > 0 && d->num_tokens <= 64 &&
+      base_ctas < 80 && expected_owned >= 32 && (!use_q16 || d->top_k >= 256);
   if (split_eligible) {
     const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(d->workspace);
     const uintptr_t aligned_addr = (raw_addr + 15u) & ~static_cast<uintptr_t>(15u);
@@ -1382,7 +1392,8 @@ OnecatStatus onecat_attn_dcp_token_sparse_mqa(
   if (desc->q == nullptr || desc->k_cache == nullptr ||
       desc->v_cache == nullptr || desc->block_table == nullptr ||
       desc->seq_lens == nullptr || desc->out_local == nullptr ||
-      (desc->top_k > 0 && desc->topk_tokens == nullptr) ||
+      (desc->top_k > 0 && desc->topk_tokens == nullptr &&
+       desc->topk_stride != -1) ||
       (desc->dcp_size > 1 && desc->lse_local == nullptr)) {
     onecat::detail::set_last_error(
         "onecat_attn_dcp_token_sparse_mqa: null required tensor pointer");

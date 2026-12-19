@@ -28,6 +28,7 @@ pub mod pack_inkling2;
 pub mod pack_mistral5;
 mod pack_mistral5_layers;
 mod pack_mistral5_moe;
+mod pack_mistral5_vision;
 pub mod pack_ops;
 pub mod pack_qwen4;
 mod pack_qwen4_aux;

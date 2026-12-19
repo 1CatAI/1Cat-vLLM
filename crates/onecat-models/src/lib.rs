@@ -124,6 +124,32 @@ impl StepInput {
     }
 }
 
+/// Per-sequence sampling parameters passed into speculative draft rounds for lossless
+/// Leviathan stochastic drafting (`d_s ~ q_s` with zero output distribution shift).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DraftSamplingSpec {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub min_p: f32,
+    pub seed: u64,
+}
+
+/// Sparse Top-K normalized draft distribution `q(v)` returned alongside stochastic draft tokens
+/// for exact Leviathan rejection sampling (`accept w.p. min(1, p(d)/q(d))`, residual
+/// `norm(max(0, p - q))`).
+#[derive(Debug, Clone)]
+pub struct DraftTopKDist {
+    /// Draft token IDs `[num_seqs * k]`.
+    pub draft_tokens: Vec<i32>,
+    /// Candidate token IDs `[num_seqs * k * top_k]` (`-1` for unused slots).
+    pub ids: Vec<i32>,
+    /// Normalized draft probabilities `[num_seqs * k * top_k]` (`sum == 1.0` per row).
+    pub probs: Vec<f32>,
+    /// Number of candidate slots per `(seq, step)` row.
+    pub top_k: usize,
+}
+
 /// Host-side descriptor for one MTP k-step speculative draft + target verify round.
 #[derive(Debug, Clone)]
 pub struct MtpRoundInput {
@@ -151,6 +177,9 @@ pub struct MtpRoundInput {
     /// Optional per-sequence 1D M-RoPE position delta (`rope_pos = base_kv_len + delta + offset`)
     /// for multimodal speculative draft & verify rounds. Empty when all deltas are 0.
     pub rope_pos_deltas: Vec<i32>,
+    /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
+    /// Empty for pure-greedy rounds (zero overhead).
+    pub draft_sampling: Vec<DraftSamplingSpec>,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.
@@ -481,6 +510,12 @@ pub trait ModelRunner: Send {
     /// acceptance commit and can be piggybacked onto the next `WorkerCmd::MtpRound`.
     fn mtp_sync_launched_in_round(&self) -> bool {
         false
+    }
+
+    /// Consumes the sparse draft distribution `q` recorded during the immediately preceding
+    /// stochastic `execute_mtp_round` call (if any) for exact Leviathan rejection sampling.
+    fn take_last_draft_dist(&mut self) -> Option<DraftTopKDist> {
+        None
     }
 
     /// Enables or disables optional zero-extra-sync CUDA Event stage timing for speculative rounds.

@@ -192,6 +192,8 @@ pub(super) struct GatheredShortlist {
     pub packed: *const u32,
     /// Contiguous verify rows requiring a full-vocabulary draw.
     pub uncovered: Vec<Range<usize>>,
+    /// Number of packed `f32` elements copied into `sb.h_shortlist.gathered_packed` (0 if not copied).
+    pub host_packed_len: usize,
 }
 
 fn uncovered_rows(
@@ -233,6 +235,7 @@ pub(super) fn try_gather_shortlist(
     rows_per_seq: i32,
     local_vocab: i32,
     vocab_offset: i32,
+    force_host_copy_r0: bool,
     stream: OnecatStream,
 ) -> Result<Option<GatheredShortlist>> {
     if rows_per_seq <= 0
@@ -298,11 +301,12 @@ pub(super) fn try_gather_shortlist(
     // All sharded ranks see identical gathered bytes and must make the same
     // decision before entering any additional full-logit collectives.
     let mut uncovered = Vec::new();
-    if (sharded || rank == 0)
-        && sampling
-            .iter()
-            .any(|p| shortlist(p) == Shortlist::CheckNucleus)
-    {
+    let mut host_packed_len = 0usize;
+    let check_nucleus = sampling
+        .iter()
+        .any(|p| shortlist(p) == Shortlist::CheckNucleus);
+    let need_host = ((sharded || rank == 0) && check_nucleus) || (rank == 0 && force_host_copy_r0);
+    if need_host {
         let ranks = if sharded { world_size } else { 1 };
         let rows = num_rows as usize;
         let n_packed = ranks * rows * SPARSE_TOPK_PACK_STRIDE;
@@ -316,14 +320,18 @@ pub(super) fn try_gather_shortlist(
         let host = &mut h.gathered_packed[..n_packed];
         packed.copy_to_host_slice(host, stream)?;
         stream_sync(stream)?;
-        uncovered = uncovered_rows(host, sampling, rows_per_seq as usize);
-        if uncovered.first() == Some(&(0..rows)) {
-            return Ok(None);
+        host_packed_len = n_packed;
+        if check_nucleus {
+            uncovered = uncovered_rows(host, sampling, rows_per_seq as usize);
+            if uncovered.first() == Some(&(0..rows)) {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(GatheredShortlist {
         packed: packed.as_ptr() as *const u32,
         uncovered,
+        host_packed_len,
     }))
 }
 

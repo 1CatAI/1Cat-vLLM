@@ -134,6 +134,9 @@ typedef struct OnecatCommWideResDesc {
 OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
     OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream);
 
+OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream);
+
 // 1-stage zero-barrier sentinel-push AllReduce + deterministic FP32 MoE
 // route-sum + RMSNorm (FP16 output, decode M <= 32, top_k <= 32).
 typedef struct OnecatCommMoeRouteSumRmsNormDesc {

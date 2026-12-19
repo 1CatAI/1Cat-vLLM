@@ -20,6 +20,7 @@ use onecat_ops::{
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
 use crate::scheduler::PenaltyHistoryCsr;
 
+mod leviathan;
 mod shortlist;
 mod spec;
 use self::shortlist::try_gather_shortlist;
@@ -619,6 +620,7 @@ pub(in crate::engine) fn sample_standard_step(
         1,
         local_vocab,
         vocab_offset,
+        false,
         stream,
     )?
     .filter(|batch| batch.uncovered.is_empty())
