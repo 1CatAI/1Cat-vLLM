@@ -131,7 +131,9 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         return Ok(dir);
     }
     let (tp_size, pp_size, pp_stage) = (opts.tp_size, opts.pp_size, opts.pp_stage);
-    if pp_size != 1 && fmt != SourceFormat::Safetensors {
+    let ds_gguf =
+        fmt == SourceFormat::Gguf && crate::pack_dsv41_gguf::is_deepseek41_gguf(model_path);
+    if pp_size != 1 && fmt != SourceFormat::Safetensors && !ds_gguf {
         bail!(
             "direct auto-packing of {} models currently requires pp_size=1 (got pp={pp_size}); pass --pack-dir for multi-node PP",
             fmt.as_str()
@@ -191,6 +193,9 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     let summary = match fmt {
         SourceFormat::Safetensors => {
             pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
+        }
+        SourceFormat::Gguf if ds_gguf => {
+            crate::pack_dsv41_gguf::pack_stage_with_hf_options(model_path, staging.path(), opts)?
         }
         SourceFormat::Gguf => pack_gguf_to_onecw_with_dflash2(
             model_path,

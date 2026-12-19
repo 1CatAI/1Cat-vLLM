@@ -171,6 +171,57 @@ fn push_layer(items: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>, p: &
     }
 }
 
+/// A one-layer DSpark5 draft (hidden 32, 2 MXFP4 experts, vocab 8) in its HF safetensors
+/// layout; its experts split at TP 1 or 2.
+pub(crate) fn write_mini_dspark(dsdir: &Path) {
+    fs::create_dir_all(dsdir).unwrap();
+    fs::write(
+        dsdir.join("config.json"),
+        serde_json::to_vec(&json!({"num_hidden_layers": 1, "dspark_n_routed_experts": 2})).unwrap(),
+    )
+    .unwrap();
+    let mut d_items = vec![
+        (
+            "mtp.0.main_proj.weight".into(),
+            "F8_E4M3",
+            vec![32, 64],
+            vec![0x38; 32 * 64],
+        ),
+        (
+            "mtp.0.main_proj.scale".into(),
+            "F8_E8M0",
+            vec![2, 4],
+            vec![127u8; 8],
+        ),
+        (
+            "mtp.0.main_norm.weight".into(),
+            "BF16",
+            vec![32],
+            bf16(&[1.0; 32]),
+        ),
+        (
+            "mtp.0.norm.weight".into(),
+            "BF16",
+            vec![32],
+            bf16(&[1.0; 32]),
+        ),
+        (
+            "mtp.0.markov_head.embed.weight".into(),
+            "BF16",
+            vec![8, 16],
+            bf16(&vec![0.5; 128]),
+        ),
+        (
+            "mtp.0.markov_head.head.weight".into(),
+            "BF16",
+            vec![8, 16],
+            bf16(&vec![0.25; 128]),
+        ),
+    ];
+    push_layer(&mut d_items, "mtp.0");
+    write_st(&dsdir.join("model.safetensors"), &d_items);
+}
+
 #[test]
 fn pp_partition_defaults_and_custom_splits() {
     // 40-layer PP4 MUST default to [8, 12, 12, 8] to balance Stage 3's DSpark5 + LM head tail
@@ -247,51 +298,7 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
     push_layer(&mut items, "layers.1");
     write_st(&mdir.join("model.safetensors"), &items);
 
-    fs::write(
-        dsdir.join("config.json"),
-        serde_json::to_vec(&json!({"num_hidden_layers": 1, "dspark_n_routed_experts": 2})).unwrap(),
-    )
-    .unwrap();
-    let mut d_items = vec![
-        (
-            "mtp.0.main_proj.weight".into(),
-            "F8_E4M3",
-            vec![32, 64],
-            vec![0x38; 32 * 64],
-        ),
-        (
-            "mtp.0.main_proj.scale".into(),
-            "F8_E8M0",
-            vec![2, 4],
-            vec![127u8; 8],
-        ),
-        (
-            "mtp.0.main_norm.weight".into(),
-            "BF16",
-            vec![32],
-            bf16(&[1.0; 32]),
-        ),
-        (
-            "mtp.0.norm.weight".into(),
-            "BF16",
-            vec![32],
-            bf16(&[1.0; 32]),
-        ),
-        (
-            "mtp.0.markov_head.embed.weight".into(),
-            "BF16",
-            vec![8, 16],
-            bf16(&vec![0.5; 128]),
-        ),
-        (
-            "mtp.0.markov_head.head.weight".into(),
-            "BF16",
-            vec![8, 16],
-            bf16(&vec![0.25; 128]),
-        ),
-    ];
-    push_layer(&mut d_items, "mtp.0");
-    write_st(&dsdir.join("model.safetensors"), &d_items);
+    write_mini_dspark(&dsdir);
 
     let sum = pack_deepseek_v41_stage(
         &mdir,

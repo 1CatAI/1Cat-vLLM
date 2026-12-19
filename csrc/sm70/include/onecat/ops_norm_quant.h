@@ -348,6 +348,13 @@ OnecatStatus onecat_ngram_embed_decode_rows_fp16(const uint8_t* raw_rows,
                                                  int32_t row_bias,
                                                  OnecatStream stream);
 
+// GGUF IQ4_NL Engram rows (144 B = 8 blocks of fp16 d + 16 nibble bytes) -> FP16
+// [num_rows, 256], value = fp16(float(d) * kvalues_iq4nl[nibble]) as in ggml.
+OnecatStatus onecat_ngram_embed_decode_rows_iq4nl_fp16(const uint8_t* raw_rows,
+                                                       void* out_fp16,
+                                                       int32_t num_rows,
+                                                       OnecatStream stream);
+
 OnecatStatus onecat_ngram_embed_gate_fp32(const OnecatNgramGateDesc* desc,
                                           OnecatStream stream);
 

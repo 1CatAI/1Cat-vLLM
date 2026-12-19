@@ -7,12 +7,13 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_plan::model_config::ModelSources;
+use onecat_weights::{GgufSource, SourceDtype, WeightSource};
 use rayon::prelude::*;
 
 use super::engram_peer::EngramRamPool;
-use super::types::DSV41_ENGRAM_ROW_BYTES;
+use super::types::EngramRowCodec;
 
 pub(super) const DSV41_ENGRAM_CACHE_BITS: usize = 20;
 pub(super) const DSV41_ENGRAM_CACHE_SIZE: usize = 1 << DSV41_ENGRAM_CACHE_BITS;
@@ -54,10 +55,11 @@ pub(super) fn engram_paths(
             )
         })?
         .clone();
+    // An IQ4_NL set has no rows file: its json points into the Engram .gguf.
     let file = dirs
         .iter()
         .map(|dir| dir.join(&filename))
-        .find(|p| p.is_file())
+        .find(|p| p.is_file() || p.with_extension("json").is_file())
         .with_context(|| {
             format!(
                 "DeepSeek layer {layer} requires {filename} and its .json metadata in {}, {}, or ONECAT_ENGRAM_DIR",
@@ -72,29 +74,121 @@ pub(super) fn engram_paths(
     ))
 }
 
-pub(super) fn open_engram_rows(path: &Path, layer: usize, rows: u64) -> Result<(Arc<File>, i32)> {
+/// One layer's Engram rows: the file they are read from, where row 0 starts in it and how
+/// each row is stored. FP8 sidecars are a whole `engram-XX.rows` file; IQ4_NL rows are a
+/// tensor inside the Engram .gguf, read in place.
+pub(super) struct EngramRows {
+    pub(super) file: Arc<File>,
+    pub(super) path: PathBuf,
+    pub(super) base: u64,
+    pub(super) codec: EngramRowCodec,
+    pub(super) row_bias: i32,
+}
+
+impl EngramRows {
+    #[inline]
+    pub(super) fn row_bytes(&self) -> usize {
+        self.codec.row_bytes()
+    }
+
+    #[inline]
+    pub(super) fn row_offset(&self, row_id: u64) -> u64 {
+        self.base + row_id * self.row_bytes() as u64
+    }
+}
+
+/// Opens the rows `engram-XX.json` (next to `path`) describes. Without `codec` it is an FP8
+/// sidecar: `path` itself holds `rows` x 264 B. `codec: "iq4_nl"` points into the Engram
+/// .gguf: `file` (absolute, or relative to the json), `offset` (absolute byte offset of the
+/// tensor's data), `rows`, `row_bytes: 144`, optionally `tensor` (its GGUF name, checked).
+pub(super) fn open_engram_rows(path: &Path, layer: usize, rows: u64) -> Result<EngramRows> {
     let metadata = path.with_extension("json");
     let raw = std::fs::read(&metadata)
         .with_context(|| format!("missing Engram row metadata {}", metadata.display()))?;
     let meta: serde_json::Value =
         serde_json::from_slice(&raw).with_context(|| format!("invalid {}", metadata.display()))?;
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    if meta["layer"] != layer
-        || meta["row_bytes"] != DSV41_ENGRAM_ROW_BYTES
-        || meta["rows"] != rows
-        || rows.checked_mul(DSV41_ENGRAM_ROW_BYTES as u64) != Some(file.metadata()?.len())
-    {
+    let codec = EngramRowCodec::from_meta(meta["codec"].as_str())
+        .with_context(|| format!("invalid {}", metadata.display()))?;
+    let row_bytes = codec.row_bytes();
+    let (file_path, base) = match codec {
+        EngramRowCodec::Fp8Rows264 => (path.to_path_buf(), 0),
+        EngramRowCodec::Iq4Nl144 => {
+            let file = meta["file"]
+                .as_str()
+                .map(PathBuf::from)
+                .with_context(|| format!("missing file in {}", metadata.display()))?;
+            let file = match metadata.parent() {
+                Some(dir) if file.is_relative() => dir.join(file),
+                _ => file,
+            };
+            let offset = meta["offset"]
+                .as_u64()
+                .with_context(|| format!("missing or invalid offset in {}", metadata.display()))?;
+            (file, offset)
+        }
+    };
+    let file =
+        File::open(&file_path).with_context(|| format!("cannot open {}", file_path.display()))?;
+    let len = file.metadata()?.len();
+    let end = rows
+        .checked_mul(row_bytes as u64)
+        .and_then(|n| n.checked_add(base));
+    let fits = match codec {
+        EngramRowCodec::Fp8Rows264 => end == Some(len),
+        EngramRowCodec::Iq4Nl144 => end.is_some_and(|e| e <= len),
+    };
+    if meta["layer"] != layer || meta["row_bytes"] != row_bytes || meta["rows"] != rows || !fits {
         bail!(
-            "Engram layer {layer} needs {rows} rows of {DSV41_ENGRAM_ROW_BYTES} bytes, check {} and {}",
-            path.display(),
+            "Engram layer {layer} needs {rows} rows of {row_bytes} bytes, check {} and {}",
+            file_path.display(),
             metadata.display()
         );
     }
-    let bias = meta["row_bias"]
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .with_context(|| format!("missing or invalid row_bias in {}", metadata.display()))?;
-    Ok((Arc::new(file), bias))
+    if let Some(tensor) = meta["tensor"].as_str() {
+        check_gguf_rows(&file_path, tensor, base, rows).with_context(|| {
+            format!(
+                "{} does not match {}",
+                metadata.display(),
+                file_path.display()
+            )
+        })?;
+    }
+    let row_bias = match (codec, meta.get("row_bias")) {
+        (EngramRowCodec::Iq4Nl144, None) => 0,
+        (_, bias) => bias
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+            .with_context(|| format!("missing or invalid row_bias in {}", metadata.display()))?,
+    };
+    Ok(EngramRows {
+        file: Arc::new(file),
+        path: file_path,
+        base,
+        codec,
+        row_bias,
+    })
+}
+
+/// The GGUF tensor named in the json must be an IQ4_NL `[rows, 256]` table starting at `base`.
+fn check_gguf_rows(file: &Path, tensor: &str, base: u64, rows: u64) -> Result<()> {
+    let src = GgufSource::open(file)?;
+    let meta = src
+        .meta(tensor)
+        .with_context(|| format!("no tensor {tensor}"))?;
+    let (shard, offset) = src
+        .tensor_file_offset(tensor)
+        .with_context(|| format!("no tensor {tensor}"))?;
+    let same_file = std::fs::canonicalize(shard)? == std::fs::canonicalize(file)?;
+    ensure!(
+        same_file
+            && offset == base
+            && meta.dtype == SourceDtype::IQ4_NL
+            && meta.shape == [rows as usize, 256],
+        "{tensor} is {} {:?} at byte {offset}, expected IQ4_NL [{rows}, 256] at byte {base}",
+        meta.dtype.as_str(),
+        meta.shape
+    );
+    Ok(())
 }
 
 // Keep the CPU pool local to the stage. Each batch borrows its own buffers
@@ -115,20 +209,20 @@ impl EngramPreadPool {
         self.0.spawn(job);
     }
 
-    pub(super) fn read_rows(&self, file: &File, row_ids: &[u64], raw: &mut [u8]) -> Result<()> {
-        let read = |(dst, &id): (&mut [u8], &u64)| {
-            file.read_exact_at(dst, id * DSV41_ENGRAM_ROW_BYTES as u64)
-        };
+    pub(super) fn read_rows(
+        &self,
+        rows: &EngramRows,
+        row_ids: &[u64],
+        raw: &mut [u8],
+    ) -> Result<()> {
+        let rb = rows.row_bytes();
+        let read =
+            |(dst, &id): (&mut [u8], &u64)| rows.file.read_exact_at(dst, rows.row_offset(id));
         if row_ids.len() <= 4 {
-            raw.chunks_mut(DSV41_ENGRAM_ROW_BYTES)
-                .zip(row_ids)
-                .try_for_each(read)?;
+            raw.chunks_mut(rb).zip(row_ids).try_for_each(read)?;
         } else {
-            self.0.install(|| {
-                raw.par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
-                    .zip(row_ids)
-                    .try_for_each(read)
-            })?;
+            self.0
+                .install(|| raw.par_chunks_mut(rb).zip(row_ids).try_for_each(read))?;
         }
         Ok(())
     }
@@ -136,14 +230,16 @@ impl EngramPreadPool {
 
 pub(super) struct EngramRowRamCache {
     keys: Vec<u64>,
-    data: Vec<u8>, // [DSV41_ENGRAM_CACHE_SIZE * DSV41_ENGRAM_ROW_BYTES]
+    data: Vec<u8>, // [DSV41_ENGRAM_CACHE_SIZE * row_bytes]
+    row_bytes: usize,
 }
 
 impl EngramRowRamCache {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(row_bytes: usize) -> Self {
         Self {
             keys: vec![u64::MAX; DSV41_ENGRAM_CACHE_SIZE],
-            data: vec![0u8; DSV41_ENGRAM_CACHE_SIZE * DSV41_ENGRAM_ROW_BYTES],
+            data: vec![0u8; DSV41_ENGRAM_CACHE_SIZE * row_bytes],
+            row_bytes,
         }
     }
 
@@ -156,8 +252,8 @@ impl EngramRowRamCache {
     pub(super) fn get(&self, row_id: u64) -> Option<&[u8]> {
         let s = Self::slot(row_id);
         if self.keys[s] == row_id {
-            let off = s * DSV41_ENGRAM_ROW_BYTES;
-            Some(&self.data[off..off + DSV41_ENGRAM_ROW_BYTES])
+            let off = s * self.row_bytes;
+            Some(&self.data[off..off + self.row_bytes])
         } else {
             None
         }
@@ -167,8 +263,8 @@ impl EngramRowRamCache {
     pub(super) fn put(&mut self, row_id: u64, bytes: &[u8]) {
         let s = Self::slot(row_id);
         self.keys[s] = row_id;
-        let off = s * DSV41_ENGRAM_ROW_BYTES;
-        self.data[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(bytes);
+        let off = s * self.row_bytes;
+        self.data[off..off + self.row_bytes].copy_from_slice(bytes);
     }
 }
 
@@ -176,12 +272,13 @@ pub(super) fn fill_engram_rows_cached(
     pread_pool: &EngramPreadPool,
     ram_cache_mu: &Mutex<EngramRowRamCache>,
     ram_pool: &EngramRamPool,
-    file: &Arc<File>,
+    rows: &EngramRows,
     row_ids: &[u64],
     dst: &mut [u8],
 ) -> Result<()> {
+    let rb = rows.row_bytes();
     let active_rows = row_ids.len();
-    let active_bytes = active_rows * DSV41_ENGRAM_ROW_BYTES;
+    let active_bytes = active_rows * rb;
     if dst.len() > active_bytes {
         dst[active_bytes..].fill(0);
     }
@@ -206,7 +303,7 @@ pub(super) fn fill_engram_rows_cached(
         let (_, (peer_ids, peer_refs, mut peer_raw, peer_misses)) = pread_pool.0.join(
             || {
                 dst_active
-                    .par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
+                    .par_chunks_mut(rb)
                     .zip(row_ids.par_iter())
                     .for_each(|(out, &rid)| {
                         if rid < split_row
@@ -234,7 +331,7 @@ pub(super) fn fill_engram_rows_cached(
                         peer_refs.push((idx, u_idx));
                     }
                 }
-                let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+                let mut peer_raw = vec![0u8; peer_ids.len() * rb];
                 let peer_misses = if peer_ids.is_empty() {
                     Vec::new()
                 } else {
@@ -250,20 +347,18 @@ pub(super) fn fill_engram_rows_cached(
                 .collect();
             disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
             let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
-            let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-            pread_pool.read_rows(file, &sorted_ids, &mut disk_raw)?;
+            let mut disk_raw = vec![0u8; sorted_ids.len() * rb];
+            pread_pool.read_rows(rows, &sorted_ids, &mut disk_raw)?;
             for (d_idx, &(p_idx, _)) in disk_pos.iter().enumerate() {
-                let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
-                let dst_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
-                peer_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
-                    .copy_from_slice(&disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+                let src_off = d_idx * rb;
+                let dst_off = p_idx * rb;
+                peer_raw[dst_off..dst_off + rb].copy_from_slice(&disk_raw[src_off..src_off + rb]);
             }
         }
         for &(dst_idx, p_idx) in &peer_refs {
-            let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
-            let dst_off = dst_idx * DSV41_ENGRAM_ROW_BYTES;
-            dst_active[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
-                .copy_from_slice(&peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+            let src_off = p_idx * rb;
+            let dst_off = dst_idx * rb;
+            dst_active[dst_off..dst_off + rb].copy_from_slice(&peer_raw[src_off..src_off + rb]);
         }
         return Ok(());
     }
@@ -281,11 +376,11 @@ pub(super) fn fill_engram_rows_cached(
             if let Some(slab) = local_slab
                 && let Some(hit) = slab.get_row(rid)
             {
-                let off = idx * DSV41_ENGRAM_ROW_BYTES;
-                dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
+                let off = idx * rb;
+                dst[off..off + rb].copy_from_slice(hit);
             } else if let Some(hit) = cache.get(rid) {
-                let off = idx * DSV41_ENGRAM_ROW_BYTES;
-                dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
+                let off = idx * rb;
+                dst[off..off + rb].copy_from_slice(hit);
             } else {
                 miss_positions.push((idx, rid));
                 if let std::collections::hash_map::Entry::Vacant(e) = unique_map.entry(rid) {
@@ -301,7 +396,7 @@ pub(super) fn fill_engram_rows_cached(
     }
 
     // 2. Split unique misses into Tier 2 (remote IB peer RAM slab) and Tier 3 (disk pread).
-    let mut miss_raw = vec![0u8; unique_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+    let mut miss_raw = vec![0u8; unique_ids.len() * rb];
     let mut disk_pos: Vec<(usize, u64)> = Vec::new();
     let mut peer_pos: Vec<usize> = Vec::new();
     let mut peer_ids: Vec<u64> = Vec::new();
@@ -316,7 +411,7 @@ pub(super) fn fill_engram_rows_cached(
             }
         }
         if !peer_ids.is_empty() {
-            let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+            let mut peer_raw = vec![0u8; peer_ids.len() * rb];
             let peer_misses = peer.fetch_rows(&peer_ids, &mut peer_raw);
             let mut miss_iter = peer_misses.iter().copied().peekable();
             let mut cache = ram_cache_mu
@@ -327,11 +422,11 @@ pub(super) fn fill_engram_rows_cached(
                     miss_iter.next();
                     disk_pos.push((u_idx, peer_ids[p_idx]));
                 } else {
-                    let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
-                    let row_bytes = &peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES];
+                    let src_off = p_idx * rb;
+                    let row_bytes = &peer_raw[src_off..src_off + rb];
                     cache.put(peer_ids[p_idx], row_bytes);
-                    let dst_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
-                    miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(row_bytes);
+                    let dst_off = u_idx * rb;
+                    miss_raw[dst_off..dst_off + rb].copy_from_slice(row_bytes);
                 }
             }
         }
@@ -347,27 +442,26 @@ pub(super) fn fill_engram_rows_cached(
     if !disk_pos.is_empty() {
         disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
         let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
-        let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-        pread_pool.read_rows(file, &sorted_ids, &mut disk_raw)?;
+        let mut disk_raw = vec![0u8; sorted_ids.len() * rb];
+        pread_pool.read_rows(rows, &sorted_ids, &mut disk_raw)?;
         let mut cache = ram_cache_mu
             .lock()
             .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
         for (d_idx, &(u_idx, rid)) in disk_pos.iter().enumerate() {
-            let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
-            let row_bytes = &disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES];
+            let src_off = d_idx * rb;
+            let row_bytes = &disk_raw[src_off..src_off + rb];
             cache.put(rid, row_bytes);
-            let dst_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
-            miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(row_bytes);
+            let dst_off = u_idx * rb;
+            miss_raw[dst_off..dst_off + rb].copy_from_slice(row_bytes);
         }
     }
 
     // 4. Scatter resolved rows into destination buffer.
     for &(dst_idx, rid) in &miss_positions {
         let u_idx = unique_map[&rid];
-        let src_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
-        let dst_off = dst_idx * DSV41_ENGRAM_ROW_BYTES;
-        dst[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
-            .copy_from_slice(&miss_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+        let src_off = u_idx * rb;
+        let dst_off = dst_idx * rb;
+        dst[dst_off..dst_off + rb].copy_from_slice(&miss_raw[src_off..src_off + rb]);
     }
     Ok(())
 }

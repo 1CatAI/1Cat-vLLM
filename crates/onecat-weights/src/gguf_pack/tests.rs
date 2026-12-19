@@ -33,12 +33,12 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn push_str(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn push_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn str_val(s: &str) -> Vec<u8> {
+pub(crate) fn str_val(s: &str) -> Vec<u8> {
     let mut v = Vec::new();
     push_str(&mut v, s);
     v
@@ -57,7 +57,11 @@ fn encode_q8_rows(rows: usize, cols: usize, val_fn: impl Fn(usize, usize) -> i8)
     out
 }
 
-fn write_gguf(path: &Path, kvs: &[(&str, u32, Vec<u8>)], specs: &[(&str, &[u64], u32, &[u8])]) {
+pub(crate) fn write_gguf(
+    path: &Path,
+    kvs: &[(&str, u32, Vec<u8>)],
+    specs: &[(&str, &[u64], u32, &[u8])],
+) {
     let mut hdr = Vec::new();
     hdr.extend_from_slice(b"GGUF");
     hdr.extend_from_slice(&3u32.to_le_bytes());

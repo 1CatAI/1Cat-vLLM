@@ -7,8 +7,8 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
-    Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatGgmlType, OnecatQuantLayout,
+    OnecatStream, PinnedBuf, Session,
 };
 use onecat_weights::WeightArena;
 
@@ -137,10 +137,37 @@ pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
 pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
 pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
-pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
 pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
 pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
+
+/// How one 256-wide Engram head row is stored on disk, in RAM and in the per-step upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EngramRowCodec {
+    /// `onecat engram` sidecar rows: 256 E4M3 codes + 8 E8M0 scales, biased by `row_bias`.
+    Fp8Rows264,
+    /// GGUF IQ4_NL rows read in place from the Engram .gguf: 8 x (fp16 d + 16 B nibbles).
+    Iq4Nl144,
+}
+
+impl EngramRowCodec {
+    #[inline]
+    pub(super) const fn row_bytes(self) -> usize {
+        match self {
+            Self::Fp8Rows264 => 264,
+            Self::Iq4Nl144 => 144,
+        }
+    }
+
+    /// `codec` of an `engram-XX.json`; files written before it existed are FP8 rows.
+    pub(super) fn from_meta(codec: Option<&str>) -> Result<Self> {
+        match codec {
+            None | Some("fp8") => Ok(Self::Fp8Rows264),
+            Some("iq4_nl") => Ok(Self::Iq4Nl144),
+            Some(other) => anyhow::bail!("unknown Engram row codec '{other}'"),
+        }
+    }
+}
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
@@ -370,6 +397,30 @@ pub(super) struct MoeWeights {
     pub(super) moe_layout: OnecatQuantLayout,
     pub(super) shared_gate_up: LinearWeight,
     pub(super) shared_down: LinearWeight,
+    /// Routed experts as raw GGML blocks (GGUF packs); the MXFP4 fields are then unused.
+    pub(super) gguf: Option<GgufMoeExperts>,
+}
+
+/// One layer's routed experts in a GGUF pack: W13 `[E, 2 * I/tp, H]` and W2 `[E, H/tp, I]`.
+pub(super) struct GgufMoeExperts {
+    pub(super) w13: DevicePtr,
+    pub(super) w2: DevicePtr,
+    pub(super) w13_type: OnecatGgmlType,
+    pub(super) w2_type: OnecatGgmlType,
+    /// Per-expert base tables when part of the experts live in mapped host memory (offload).
+    pub(super) tables: Option<GgufExpertTables>,
+}
+
+/// Device tables `[E]` of each expert's W13 / W2 base (device bank or mapped host memory).
+pub(super) struct GgufExpertTables {
+    pub(super) w13: DeviceBuffer,
+    pub(super) w2: DeviceBuffer,
+    /// Where a large pass copies the layer's cold experts first (`None`: always read in place).
+    pub(super) staged: Option<super::moe_gguf_offload::ColdStaging>,
+    /// The load's placement (host copies of the tables and the host runs), for the slot cache.
+    pub(super) homes: Option<super::moe_gguf_cache::ExpertHomes>,
+    /// Device slots smaller passes swap routed host experts into (`None`: read in place).
+    pub(super) cache: Option<super::moe_gguf_cache::ExpertSlotCache>,
 }
 
 pub(super) struct DeepseekV41Layer {

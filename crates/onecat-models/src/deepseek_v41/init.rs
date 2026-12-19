@@ -20,9 +20,9 @@ use crate::blocks::{
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
-    DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
-    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
-    dsv41_engram_channel, resolve_dsv41_prefix_snapshot_slots,
+    DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_INDEX_TOPK, DSV41_PREFIX_SNAPSHOT_SLOTS_MAX,
+    DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig, dsv41_engram_channel,
+    resolve_dsv41_prefix_snapshot_slots,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -208,13 +208,14 @@ impl DeepseekV41Rank {
         let mut engram_channels = Vec::new();
         for layer in start_layer..end_layer {
             if let Some(ch) = dsv41_engram_channel(layer) {
+                let host = load_shared_engram_host(&model_cfg.sources, ch, max_engram_host_slots)?;
                 engram_channels.push(EngramChannel {
                     layer,
-                    host: load_shared_engram_host(&model_cfg.sources, ch, max_engram_host_slots)?,
                     raw: sess.alloc_zeroed(
-                        max_step_tokens * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES,
+                        max_step_tokens * DSV41_ENGRAM_HEADS * host.codec.row_bytes(),
                         stream,
                     )?,
+                    host,
                     pending: Mutex::new(None),
                     dma_ring: EngramDmaRing::new(sess)?,
                 });
@@ -562,7 +563,7 @@ impl DeepseekV41Rank {
         for _ in 0..layers.len() {
             win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes_per_layer, stream)?);
         }
-
+        super::moe_gguf_cache::attach_caches(sess, &mut layers, headroom_bytes, rank, stream)?;
         // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
         // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row.
         let mut bytes_per_phys_block = 0usize;

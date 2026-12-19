@@ -1371,6 +1371,34 @@ extern "C" OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes) {
       "onecat_pinned_alloc");
 }
 
+extern "C" OnecatStatus onecat_pinned_alloc_mapped(void** out_host, void** out_dev,
+                                                   size_t bytes) {
+  if (out_host == nullptr || out_dev == nullptr) {
+    onecat::detail::set_last_error("onecat_pinned_alloc_mapped: null out pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_host = nullptr;
+  *out_dev = nullptr;
+  if (bytes == 0) {
+    return ONECAT_OK;
+  }
+  OnecatStatus st = onecat::detail::check_cuda(
+      cudaHostAlloc(out_host, bytes, cudaHostAllocMapped | cudaHostAllocPortable),
+      "onecat_pinned_alloc_mapped");
+  if (st != ONECAT_OK) {
+    *out_host = nullptr;
+    return st;
+  }
+  st = onecat::detail::check_cuda(cudaHostGetDevicePointer(out_dev, *out_host, 0),
+                                  "onecat_pinned_alloc_mapped: device pointer");
+  if (st != ONECAT_OK) {
+    cudaFreeHost(*out_host);
+    *out_host = nullptr;
+    *out_dev = nullptr;
+  }
+  return st;
+}
+
 extern "C" OnecatStatus onecat_pinned_free(void* ptr) {
   if (ptr == nullptr) {
     return ONECAT_OK;

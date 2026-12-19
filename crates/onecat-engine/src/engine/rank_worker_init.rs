@@ -510,6 +510,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
+            expert_offload: super::expert_offload_config()?,
         };
 
         let arena = WeightArena::load_rank(
@@ -525,7 +526,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let mut rank_plan = ctx.plan.clone();
         let after_load = device_query(ctx.sess.device_id())?;
         rank_plan.vram = ctx.plan.vram.for_loaded_rank(
-            arena.manifest.arena_bytes,
+            arena.arena_bytes() as u64,
             after_load.free_vram_bytes,
             ctx.plan.block_size,
         );

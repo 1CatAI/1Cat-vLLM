@@ -6,6 +6,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+pub mod expert_offload_env;
 pub mod inkling2_layout;
 pub mod lane;
 pub mod mistral5_config;
@@ -24,6 +25,10 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{EngineConfig, KvCodecKind};
+pub use expert_offload_env::{
+    EXPERT_CACHE_MIN_KV_ENV, EXPERT_OFFLOAD_FRACTION_ENV, EXPERT_OFFLOAD_PROFILE_ENV,
+    ExpertOffloadSettings, expert_cache_min_kv_from_env, parse_expert_cache_min_kv,
+};
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};

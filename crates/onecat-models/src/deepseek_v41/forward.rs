@@ -21,9 +21,7 @@ use crate::{
 };
 
 use super::DeepseekV41Rank;
-use super::types::{
-    DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
-};
+use super::types::{DSV41_ENGRAM_HEADS, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS};
 
 impl DeepseekV41Rank {
     /// Warms up Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle before any CUDA Graph capture
@@ -516,7 +514,7 @@ impl ModelRunner for DeepseekV41Rank {
             ops_mem::memset_async(
                 DeviceMutPtr::from_buf(&channel.raw),
                 0,
-                bucket_size * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES,
+                bucket_size * DSV41_ENGRAM_HEADS * channel.host.codec.row_bytes(),
                 stream,
             )?;
         }

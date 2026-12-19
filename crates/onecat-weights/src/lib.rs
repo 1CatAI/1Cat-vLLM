@@ -5,6 +5,8 @@
 
 pub mod auto_pack;
 pub mod cache;
+pub mod expert_offload;
+mod expert_offload_load;
 pub mod format;
 pub mod gguf;
 pub mod gguf_dequant;
@@ -21,8 +23,12 @@ pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;
 mod pack_dsv41_dspark;
+pub mod pack_dsv41_gguf;
+mod pack_dsv41_gguf_emit;
+mod pack_dsv41_gguf_spec;
 mod pack_dsv41_layers;
 pub mod pack_engram;
+pub mod pack_engram_gguf;
 pub mod pack_gemma4;
 pub mod pack_inkling2;
 pub mod pack_mistral5;
@@ -50,6 +56,8 @@ pub use auto_pack::{
     resolve_or_prepare_pack_dir, resolve_or_prepare_pack_dir_with_options,
 };
 pub use cache::{PackCache, PackCacheKey, TempPackDir};
+pub use expert_offload::ExpertOffloadConfig;
+pub use expert_offload_load::ExpertColdBlock;
 pub use format::{
     ONECW_DATA_ALIGN, ONECW_FLAG_QPN2_PREPACKED, ONECW_FLAG_REPLICATED_OMITTED, ONECW_HEADER_BYTES,
     ONECW_MAGIC, ONECW_TENSOR_ALIGN, ONECW_VERSION, OnecwHeader, OnecwManifest, OnecwTensorMeta,
@@ -86,8 +94,15 @@ pub use pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, compute_stage_layer_range, pack_deepseek_v41_dspark,
     pack_deepseek_v41_stage, resolve_pp_partition,
 };
+pub use pack_dsv41_gguf::{
+    DSV41_GGUF_ARCH, Dsv41GgufPackOptions, is_deepseek41_gguf, pack_deepseek_v41_gguf_all_stages,
+    pack_deepseek_v41_gguf_stage,
+};
 pub use pack_engram::{
     ENGRAM_ROW_BYTES, EngramLayerStats, EngramPackOptions, EngramPackStats, pack_engram_sidecars,
+};
+pub use pack_engram_gguf::{
+    ENGRAM_IQ4NL_ROW_BYTES, dsv41_engram_wkv_gguf_name, write_dsv41_engram_sidecars_from_gguf,
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};

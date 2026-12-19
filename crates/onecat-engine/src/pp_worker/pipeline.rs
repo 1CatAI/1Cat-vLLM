@@ -13,8 +13,7 @@ use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame,
-    write_frame,
+    PpStepWire, PpWireFrame, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, write_frame,
 };
 
 pub(super) type VerifyReplyTuple = (u32, Vec<i32>, Vec<i32>, Vec<i32>);
@@ -248,22 +247,15 @@ impl PpCoordinator {
                     )
                 })?;
             }
-            let _ = self.stage0_pool.execute_local_step(frame)?;
+            self.run_stage0(frame)?;
         }
 
         // Collect tagged replies from final PP stage and reassemble in strict original seq order.
         let mut replies = Vec::with_capacity(actual_mbs);
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
         for mb_idx in 0..actual_mbs {
-            let (tag, reply) = read_frame(last_sock).with_context(|| {
+            let reply = self.read_final_reply().with_context(|| {
                 format!("failed reading pipelined TAG_TOKENS for micro-batch {mb_idx}")
             })?;
-            if tag != TAG_TOKENS {
-                bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-            }
             let (reply_mb_id, decoded) = StageStepReply::decode_tagged(&reply)?;
             match decoded {
                 StageStepReply::Standard { tokens, logprobs } => {
@@ -281,20 +273,14 @@ impl PpCoordinator {
             write_frame(sock, TAG_STEP, &payload)
                 .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;
         }
-        let _ = self.stage0_pool.execute_local_step(frame)?;
+        self.run_stage0(frame)?;
         Ok(())
     }
 
     pub(super) fn read_verify_reply(&mut self) -> Result<VerifyReplyTuple> {
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        let (tag, reply) = read_frame(last_sock)
+        let reply = self
+            .read_final_reply()
             .context("failed reading DSpark5 verify reply from final stage")?;
-        if tag != TAG_TOKENS {
-            bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-        }
         let (mb_id, decoded) = StageStepReply::decode_tagged(&reply)?;
         match decoded {
             StageStepReply::Verify6Dspark {

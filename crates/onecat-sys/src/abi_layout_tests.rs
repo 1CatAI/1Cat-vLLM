@@ -4447,6 +4447,246 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeGgufDesc, w2_type),
     ),
     (
+        "OnecatMoeGgufW13Desc",
+        None,
+        size_of::<ffi::OnecatMoeGgufW13Desc>(),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("hidden_states"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, hidden_states),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("w13_weight"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, w13_weight),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("expert_ids"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, expert_ids),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("inter_q8"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, inter_q8),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, workspace),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, workspace_bytes),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, num_tokens),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, num_experts),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, top_k),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, hidden_size),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("intermediate_size"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, intermediate_size),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("swiglu_limit"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, swiglu_limit),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("w13_type"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, w13_type),
+    ),
+    (
+        "OnecatMoeGgufW13Desc",
+        Some("w13_expert_ptrs"),
+        offset_of!(ffi::OnecatMoeGgufW13Desc, w13_expert_ptrs),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        None,
+        size_of::<ffi::OnecatMoeGgufW2Desc>(),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("inter_q8"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, inter_q8),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("w2_weight"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, w2_weight),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("expert_ids"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, expert_ids),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("expert_weights"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, expert_weights),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("output"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, output),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, num_tokens),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("num_slots"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, num_slots),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, num_experts),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, top_k),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("out_rows"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, out_rows),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("out_ld"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, out_ld),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("out_col_offset"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, out_col_offset),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("intermediate_size"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, intermediate_size),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("inter_ranks"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, inter_ranks),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("output_fp32"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, output_fp32),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("w2_type"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, w2_type),
+    ),
+    (
+        "OnecatMoeGgufW2Desc",
+        Some("w2_expert_ptrs"),
+        offset_of!(ffi::OnecatMoeGgufW2Desc, w2_expert_ptrs),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        None,
+        size_of::<ffi::OnecatMoeGgufExpertCacheDesc>(),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("expert_ids"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, expert_ids),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("w13_table"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, w13_table),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("w2_table"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, w2_table),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("state"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, state),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("addrs"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, addrs),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("jobs"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, jobs),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("host_stats"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, host_stats),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("w13_expert_bytes"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, w13_expert_bytes),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("w2_expert_bytes"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, w2_expert_bytes),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("num_routes"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, num_routes),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, num_experts),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("num_slots"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, num_slots),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("num_host"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, num_host),
+    ),
+    (
+        "OnecatMoeGgufExpertCacheDesc",
+        Some("max_swaps"),
+        offset_of!(ffi::OnecatMoeGgufExpertCacheDesc, max_swaps),
+    ),
+    (
         "OnecatMoeNvfp4PrepackDesc",
         None,
         size_of::<ffi::OnecatMoeNvfp4PrepackDesc>(),

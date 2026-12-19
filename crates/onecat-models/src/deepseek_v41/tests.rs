@@ -83,6 +83,7 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                     chunk_bytes: 16 * 1024 * 1024,
                     repack_qpn2: false,
                     strict_plan: false,
+                    expert_offload: None,
                 };
                 let arena = WeightArena::load_rank(
                     &sess,
@@ -263,7 +264,8 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
 #[test]
 fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
     use super::engram_io::{EngramPreadPool, engram_paths, open_engram_rows};
-    use super::types::DSV41_ENGRAM_ROW_BYTES as WIDTH;
+    use super::types::EngramRowCodec;
+    const WIDTH: usize = EngramRowCodec::Fp8Rows264.row_bytes();
     use onecat_plan::model_config::ModelSources;
     use std::fs;
 
@@ -288,17 +290,20 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
         path.with_extension("json"),
         br#"{"layer":1,"rows":32,"row_bytes":264,"row_bias":11}"#,
     )?;
-    let (file, bias) = open_engram_rows(&path, 1, 32)?;
-    assert_eq!(bias, 11);
+    let rows = open_engram_rows(&path, 1, 32)?;
+    assert_eq!(
+        (rows.row_bias, rows.codec, rows.base),
+        (11, EngramRowCodec::Fp8Rows264, 0)
+    );
     assert!(open_engram_rows(&path, 14, 32).is_err());
     let pool = EngramPreadPool::new(4)?;
     std::thread::scope(|scope| {
         for offset in 0..8 {
-            let (pool, file) = (&pool, &file);
+            let (pool, rows) = (&pool, &rows);
             scope.spawn(move || {
                 let ids: Vec<u64> = (offset..offset + 16).rev().collect();
                 let mut data = vec![0; WIDTH * ids.len()];
-                pool.read_rows(file, &ids, &mut data).unwrap();
+                pool.read_rows(rows, &ids, &mut data).unwrap();
                 for (chunk, id) in data.as_chunks::<WIDTH>().0.iter().zip(ids) {
                     assert!(chunk.iter().all(|&b| b == id as u8));
                 }
@@ -307,6 +312,130 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
     });
     fs::write(&path, [0u8; WIDTH])?;
     assert!(open_engram_rows(&path, 1, 32).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn engram_row_codecs_and_their_json_contract() -> Result<()> {
+    use super::types::EngramRowCodec as C;
+    assert_eq!(
+        (C::Fp8Rows264.row_bytes(), C::Iq4Nl144.row_bytes()),
+        (264, 144)
+    );
+    assert_eq!(C::from_meta(None)?, C::Fp8Rows264);
+    assert_eq!(C::from_meta(Some("fp8"))?, C::Fp8Rows264);
+    assert_eq!(C::from_meta(Some("iq4_nl"))?, C::Iq4Nl144);
+    assert!(C::from_meta(Some("q4_0")).is_err());
+    Ok(())
+}
+
+/// A minimal GGUF v3 file: one 2-D tensor (`ne = [256, rows]`) of `ggml_type` at a data offset
+/// that is not zero, after a padding tensor. Returns the absolute offset of the tensor's data.
+fn write_tiny_engram_gguf(path: &std::path::Path, name: &str, ggml_type: u32, rows: u64) -> u64 {
+    let pad_bytes = 64u64;
+    let row_bytes = 144u64;
+    let mut hdr = b"GGUF".to_vec();
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&2u64.to_le_bytes());
+    hdr.extend_from_slice(&0u64.to_le_bytes());
+    for (tname, ne, ty, rel) in [
+        ("pad", vec![pad_bytes], 24u32, 0u64),
+        (name, vec![256, rows], ggml_type, pad_bytes),
+    ] {
+        hdr.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(tname.as_bytes());
+        hdr.extend_from_slice(&(ne.len() as u32).to_le_bytes());
+        for d in ne {
+            hdr.extend_from_slice(&d.to_le_bytes());
+        }
+        hdr.extend_from_slice(&ty.to_le_bytes());
+        hdr.extend_from_slice(&rel.to_le_bytes());
+    }
+    hdr.resize(hdr.len().div_ceil(32) * 32, 0);
+    let base = hdr.len() as u64 + pad_bytes;
+    hdr.resize(base as usize, 0xAB);
+    hdr.extend((0..rows * row_bytes).map(|i| (i % 253) as u8));
+    std::fs::write(path, hdr).unwrap();
+    base
+}
+
+#[test]
+fn engram_iq4nl_rows_are_read_in_place_from_the_gguf_their_json_names() -> Result<()> {
+    use super::engram_io::{EngramPreadPool, engram_paths, open_engram_rows};
+    use super::types::EngramRowCodec;
+    use onecat_plan::model_config::ModelSources;
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("onecat-engram-iq4-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("pack").join("engram");
+    fs::create_dir_all(&dir)?;
+    for file in ["engram_hash.safetensors", "engram_small.safetensors"] {
+        fs::write(dir.join(file), [])?;
+    }
+    let gguf = root.join("engram.gguf");
+    let tensor = "blk.14.engram_embd.weight";
+    let rows = 12u64;
+    let base = write_tiny_engram_gguf(&gguf, tensor, 20, rows);
+    let sources = ModelSources {
+        model_dir: root.join("model"),
+        pack_dir: root.join("pack"),
+    };
+    // No rows file: the json alone makes the set, and the path is where its rows would be.
+    let path = dir.join("engram-14.rows");
+    let json = |meta: serde_json::Value| fs::write(dir.join("engram-14.json"), meta.to_string());
+    let good = serde_json::json!({
+        "layer": 14, "codec": "iq4_nl", "file": gguf, "offset": base, "rows": rows,
+        "row_bytes": 144, "tensor": tensor,
+    });
+    json(good.clone())?;
+    assert_eq!(engram_paths(&sources, 14)?.2, path);
+    let src = open_engram_rows(&path, 14, rows)?;
+    assert_eq!(
+        (src.codec, src.base, src.row_bias, src.path.as_path()),
+        (EngramRowCodec::Iq4Nl144, base, 0, gguf.as_path())
+    );
+    let ids = [11u64, 0, 5];
+    let mut got = vec![0u8; ids.len() * 144];
+    EngramPreadPool::new(2)?.read_rows(&src, &ids, &mut got)?;
+    let all = fs::read(&gguf)?;
+    for (chunk, &id) in got.chunks(144).zip(&ids) {
+        let off = (base + id * 144) as usize;
+        assert_eq!(chunk, &all[off..off + 144], "row {id}");
+    }
+
+    // A relative `file` is next to the json; `tensor` is optional.
+    let mut rel = good.clone();
+    rel["file"] = "../../engram.gguf".into();
+    rel.as_object_mut().unwrap().remove("tensor");
+    json(rel)?;
+    assert_eq!(open_engram_rows(&path, 14, rows)?.base, base);
+
+    // Wrong rows, row width, offset, tensor type or a table past the end of the file: refused.
+    for (key, value) in [
+        ("rows", serde_json::json!(rows + 1)),
+        ("row_bytes", serde_json::json!(264)),
+        ("offset", serde_json::json!(base + 144)),
+        ("tensor", serde_json::json!("pad")),
+        ("codec", serde_json::json!("q8_0")),
+    ] {
+        let mut bad = good.clone();
+        bad[key] = value;
+        json(bad)?;
+        assert!(open_engram_rows(&path, 14, rows).is_err(), "{key} accepted");
+    }
+    let q4 = write_tiny_engram_gguf(&root.join("q4.gguf"), tensor, 2, rows);
+    let mut wrong_type = good.clone();
+    wrong_type["file"] = root.join("q4.gguf").to_string_lossy().into_owned().into();
+    wrong_type["offset"] = q4.into();
+    json(wrong_type)?;
+    assert!(open_engram_rows(&path, 14, rows).is_err());
+    let mut past_end = good;
+    past_end["offset"] = (base + 16).into();
+    past_end.as_object_mut().unwrap().remove("tensor");
+    json(past_end)?;
+    assert!(open_engram_rows(&path, 14, rows).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }

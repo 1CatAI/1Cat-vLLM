@@ -101,6 +101,26 @@ pub fn ngram_embed_decode_rows_fp16(
     Ok(())
 }
 
+/// Decodes `num_rows` GGUF IQ4_NL Engram rows (144 B: 8 x (fp16 d + 16 B nibbles), 256
+/// values each) into FP16, the same `[num_rows, 256]` output as the FP8 row decode.
+#[inline]
+pub fn ngram_embed_decode_rows_iq4nl_fp16(
+    raw_rows: DevicePtr,
+    out_fp16: DeviceMutPtr,
+    num_rows: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_ngram_embed_decode_rows_iq4nl_fp16(
+            raw_rows.as_typed_ptr::<u8>(),
+            out_fp16.as_mut_ptr(),
+            num_rows,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn ngram_embed_gate_fp32(desc: &OnecatNgramGateDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_ngram_embed_gate_fp32(desc, stream) })?;
